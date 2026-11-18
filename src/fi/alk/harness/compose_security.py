@@ -336,7 +336,8 @@ def _deploy_violations(name: str, deploy: Any) -> list[str]:
         found.extend(
             f"{name}: deploy.resources.{key} field {field} is not allowed"
             for field in sorted(str(item) for item in section)
-            if field not in allowed[key] | {"devices"} and not field.startswith("x-")
+            if field not in allowed[key] | ({"devices"} if key == "reservations" else set())
+            and not field.startswith("x-")
         )
     return found
 

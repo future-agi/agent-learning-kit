@@ -3500,3 +3500,24 @@ def test_env_file_tags_are_read_and_the_normal_case_is_accepted(tmp_path, monkey
     config = provisioning._config(_env_environment(tmp_path))
     assert config["x-alk-env-files"] == {"agent": [str(tmp_path / "a.env")]}
     _validate_compose_security(config, source=tmp_path)
+
+
+# --- deploy.resources and security_opt -------------------------------------------------------
+
+
+def test_devices_under_limits_is_an_unknown_field(tmp_path):
+    with pytest.raises(ProvisionError) as error:
+        _validate_compose_security(
+            _svc(deploy={"resources": {"limits": {"devices": [_GPU]}}})
+        )
+    assert "agent: deploy.resources.limits field devices is not allowed" in str(
+        error.value
+    )
+    assert "host devices" not in str(error.value)
+
+
+def test_devices_under_reservations_is_still_a_host_device():
+    with pytest.raises(ProvisionError, match="agent: host devices"):
+        _validate_compose_security(
+            _svc(deploy={"resources": {"reservations": {"devices": [_GPU]}}})
+        )
