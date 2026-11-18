@@ -5,6 +5,7 @@ refused setting."""
 
 from __future__ import annotations
 
+import csv
 import os
 import posixpath
 import re
@@ -154,12 +155,17 @@ def _inside_source(path: Any, roots: tuple[str, ...], base: str | None = None) -
 def _cache_path_is_outside(entry: Any, key: str, roots: tuple[str, ...]) -> bool:
     """A ``type=local`` cache entry reads (``src``) or writes (``dest``) a path on the host."""
     if isinstance(entry, dict):
-        fields = {str(name): str(value) for name, value in entry.items()}
+        pairs = [(str(name), str(value)) for name, value in entry.items()]
     else:
-        fields = dict(
-            part.split("=", 1) for part in str(entry).split(",") if "=" in part
-        )
-    if fields.get("type") != "local":
+        # The builder reads an entry as a CSV record, so a field may be quoted and spaces around
+        # a name or value do not count; its names are case-insensitive.
+        try:
+            record = next(csv.reader([str(entry)], skipinitialspace=True), [])
+        except csv.Error:
+            record = str(entry).split(",")
+        pairs = [tuple(field.split("=", 1)) for field in record if "=" in field]
+    fields = {name.strip().lower(): value.strip() for name, value in pairs}
+    if fields.get("type", "").lower() != "local":
         return False
     return not _inside_source(fields.get(key, ""), roots)
 

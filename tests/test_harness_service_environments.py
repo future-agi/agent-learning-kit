@@ -3179,3 +3179,64 @@ def test_a_service_with_a_missing_env_file_and_ports_gets_one_override_entry(tmp
     assert "ports: !override" in generated
     assert document["services"]["crawl"]["ports"][0]["target"] == 11235
     assert document["services"]["other"]["env_file"] == []
+
+
+# --- cache entries are read as CSV with lowercase keys -------------------------------------
+
+
+def _cache_refusal(tmp_path, key, entry):
+    with pytest.raises(ProvisionError, match=f"agent: build.{key}"):
+        _validate_compose_security(
+            _svc(build={"context": ".", key: [entry]}), source=tmp_path
+        )
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        "TYPE=local,DEST=/tmp/x",
+        "Type=Local,Dest=/tmp/x",
+        "type=LOCAL,dest=/tmp/x",
+        '"type=local","dest=/tmp/x"',
+        "type = local,dest = /tmp/x",
+        " type=local , dest=/tmp/x",
+        'type=local,"dest=/tmp/x"',
+    ],
+)
+def test_a_cache_to_entry_in_any_spelling_of_local_is_rejected(tmp_path, entry):
+    _cache_refusal(tmp_path, "cache_to", entry)
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        "TYPE=local,SRC=/",
+        "Type=Local,Src=/etc",
+        '"type=local","src=/etc"',
+        "type = local,src=/",
+        "mode=max,Type=LOCAL,src=/etc",
+    ],
+)
+def test_a_cache_from_entry_in_any_spelling_of_local_is_rejected(tmp_path, entry):
+    _cache_refusal(tmp_path, "cache_from", entry)
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        {"cache_from": ["type=registry,ref=example.com/c"], "cache_to": ["type=inline"]},
+        {"cache_to": ["TYPE=Registry,REF=example.com/c,mode=max"]},
+        {"cache_to": ["type=gha"], "cache_from": ["type=gha"]},
+        {"cache_to": ['"type=local","dest={tmp}/cache"']},
+        {"cache_from": ["Type = Local , Src = {tmp}/cache"]},
+    ],
+)
+def test_other_cache_entries_are_accepted(tmp_path, build):
+    build = {
+        "context": ".",
+        **{
+            key: [item.replace("{tmp}", str(tmp_path)) for item in value]
+            for key, value in build.items()
+        },
+    }
+    _validate_compose_security(_svc(build=build), source=tmp_path)
