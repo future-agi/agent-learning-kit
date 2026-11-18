@@ -35,7 +35,9 @@ from urllib.parse import quote, urlsplit, urlunsplit
 import yaml
 
 from .compose_security import (
+    _ENV_FILE_DECLARED_KEY,
     _ENV_FILES_KEY,
+    _HARNESS_KEYS,
     _env_file_paths,
     _validate_compose_security,
 )
@@ -820,7 +822,110 @@ def _config(
         if isinstance(service, dict)
         and (listed := _env_file_paths(service.get("env_file")))
     }
+    value[_ENV_FILE_DECLARED_KEY] = sorted(_declared_env_file_services(environment))
     return value
+
+
+class _TagLoader(yaml.SafeLoader):
+    """Reads ``!reset`` and ``!override`` (and any other Compose tag) as the value they wrap."""
+
+
+def _construct_tagged(loader: yaml.SafeLoader, _suffix: str, node: yaml.Node) -> Any:
+    if isinstance(node, yaml.MappingNode):
+        return loader.construct_mapping(node, deep=True)
+    if isinstance(node, yaml.SequenceNode):
+        return loader.construct_sequence(node, deep=True)
+    return loader.construct_scalar(node)
+
+
+_TagLoader.add_multi_constructor("!", _construct_tagged)
+
+
+def _declared_env_file_services(environment: ProvisionedEnvironment) -> set[str]:
+    """Services that have an ``env_file`` in the raw Compose files, whatever the render says.
+
+    Reads the file, the override and every local file named by ``include`` or ``extends``,
+    recursively. A file that cannot be parsed but contains the text ``env_file`` counts as
+    naming one for every service (``*``); one that cannot be read at all contributes nothing,
+    because Compose could not read it either.
+    """
+    found: set[str] = set()
+    seen: set[str] = set()
+    documents: dict[str, dict[str, Any] | None] = {}
+
+    def load(path: str) -> dict[str, Any] | None:
+        if path not in documents:
+            try:
+                text = Path(path).read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError, ValueError):
+                documents[path] = None
+                return None
+            try:
+                document = yaml.load(text, Loader=_TagLoader)  # noqa: S506
+            except yaml.YAMLError:
+                document = None
+                if "env_file" in text:
+                    found.add("*")
+            documents[path] = document if isinstance(document, dict) else None
+        return documents[path]
+
+    def has_env_file(path: str, name: str, trail: frozenset[tuple[str, str]]) -> bool:
+        """True when service ``name`` of ``path`` has an env_file itself or through extends."""
+        if (path, name) in trail:
+            return False
+        document = load(path)
+        services = document.get("services") if document else None
+        service = services.get(name) if isinstance(services, dict) else None
+        if not isinstance(service, dict):
+            return False
+        if _env_file_paths(service.get("env_file")):
+            return True
+        extends = service.get("extends")
+        if isinstance(extends, str):
+            extends = {"service": extends}
+        if not isinstance(extends, dict) or not extends.get("service"):
+            return False
+        target = path
+        if extends.get("file"):
+            target = os.path.normpath(
+                os.path.join(os.path.dirname(path), str(extends["file"]))
+            )
+        return has_env_file(
+            target, str(extends["service"]), trail | {(path, name)}
+        )
+
+    def walk(path: str) -> None:
+        path = os.path.normpath(path)
+        if path in seen:
+            return
+        seen.add(path)
+        document = load(path)
+        if not document:
+            return
+        services = document.get("services")
+        if isinstance(services, dict):
+            for name in services:
+                if has_env_file(path, str(name), frozenset()):
+                    found.add(str(name))
+                service = services[name]
+                extends = service.get("extends") if isinstance(service, dict) else None
+                if isinstance(extends, dict) and extends.get("file"):
+                    walk(os.path.join(os.path.dirname(path), str(extends["file"])))
+        includes = document.get("include") or []
+        if not isinstance(includes, list):
+            includes = [includes]
+        for entry in includes:
+            targets = entry.get("path") if isinstance(entry, dict) else entry
+            if not isinstance(targets, list):
+                targets = [targets]
+            for target in targets:
+                if isinstance(target, str) and target and "://" not in target:
+                    walk(os.path.join(os.path.dirname(path), target))
+
+    for name in (environment.compose_file, environment.compose_override_file):
+        if name:
+            walk(os.path.join(environment.source, name))
+    return found
 
 
 def _started_services(
@@ -2977,7 +3082,7 @@ def start_runtime(
             process_overrides=process_overrides,
             # The env_file paths were for the check only; the job runs the resolved render as it was.
             config_text=json.dumps(
-                {key: item for key, item in validated.items() if key != _ENV_FILES_KEY}
+                {key: item for key, item in validated.items() if key not in _HARNESS_KEYS}
             ),
             extra_files=(str(agent_settings),) if agent_settings else (),
         )

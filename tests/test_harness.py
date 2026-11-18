@@ -350,6 +350,15 @@ services:
 
     def run(_environment, *arguments, **_kwargs):
         if "config" in arguments and "--format" in arguments:
+            if "--no-env-resolution" in arguments:
+                # The unresolved render keeps the file's own env_file as a path.
+                return json.dumps(
+                    {
+                        "services": {
+                            "agent": {"env_file": [str(source / ".env.local")]}
+                        }
+                    }
+                )
             return json.dumps(config)
         return ""
 
@@ -635,6 +644,15 @@ def test_compose_wins_when_contract_also_records_its_service_dockerfile(
 
     def run(_environment, *arguments, **_kwargs):
         if "config" in arguments and "--format" in arguments:
+            if "--no-env-resolution" in arguments:
+                # The unresolved render keeps the file's own env_file as a path.
+                return json.dumps(
+                    {
+                        "services": {
+                            "agent": {"env_file": [str(source / ".env.local")]}
+                        }
+                    }
+                )
             return json.dumps(
                 {
                     "services": {

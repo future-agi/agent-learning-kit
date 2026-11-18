@@ -3364,3 +3364,139 @@ def test_a_bind_that_is_not_a_socket_or_run_folder_is_accepted(tmp_path, volume)
     _validate_compose_security(
         {"services": {"agent": {"volumes": [volume]}}}, source=tmp_path
     )
+
+
+# --- env_file fails closed ------------------------------------------------------------------
+
+
+def _render_drops_env_file(monkeypatch, services=None):
+    import json
+
+    rendered = {"services": services or {"agent": {}}}
+    monkeypatch.setattr(
+        provisioning, "_run", lambda _e, *_a, **_k: json.dumps(rendered)
+    )
+
+
+def _env_config(tmp_path, monkeypatch, text, extra=None, override=None):
+    (tmp_path / "c.yml").write_text(text)
+    for name, content in (extra or {}).items():
+        target = tmp_path / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content)
+    environment = _env_environment(tmp_path)
+    if override is not None:
+        (tmp_path / "o.yml").write_text(override)
+        environment.compose_override_file = str(tmp_path / "o.yml")
+    _render_drops_env_file(monkeypatch)
+    return provisioning._config(environment)
+
+
+def test_a_render_that_drops_env_file_is_refused_when_the_file_has_one(
+    tmp_path, monkeypatch
+):
+    config = _env_config(
+        tmp_path,
+        monkeypatch,
+        "services:\n  agent:\n    image: x\n    env_file: [/etc/hosts]\n",
+    )
+    with pytest.raises(
+        ProvisionError, match="agent: env_file could not be checked"
+    ) as error:
+        _validate_compose_security(config, source=tmp_path)
+    assert "/etc/hosts" not in str(error.value)
+
+
+def test_a_render_that_drops_env_file_is_refused_for_the_override_file(
+    tmp_path, monkeypatch
+):
+    config = _env_config(
+        tmp_path,
+        monkeypatch,
+        "services:\n  agent:\n    image: x\n",
+        override="services:\n  agent:\n    env_file:\n      - path: /etc/hosts\n",
+    )
+    with pytest.raises(ProvisionError, match="agent: env_file could not be checked"):
+        _validate_compose_security(config, source=tmp_path)
+
+
+def test_a_render_that_drops_env_file_is_refused_through_an_include(
+    tmp_path, monkeypatch
+):
+    config = _env_config(
+        tmp_path,
+        monkeypatch,
+        "include:\n  - sub/inner.yml\nservices:\n  agent:\n    image: x\n",
+        extra={
+            "sub/inner.yml": "include:\n  - path: deeper.yml\nservices: {}\n",
+            "sub/deeper.yml": "services:\n  agent:\n    env_file: /etc/hosts\n",
+        },
+    )
+    with pytest.raises(ProvisionError, match="agent: env_file could not be checked"):
+        _validate_compose_security(config, source=tmp_path)
+
+
+def test_a_render_that_drops_env_file_is_refused_through_extends(
+    tmp_path, monkeypatch
+):
+    config = _env_config(
+        tmp_path,
+        monkeypatch,
+        "services:\n  agent:\n    extends:\n      file: base.yml\n      service: b\n",
+        extra={
+            "base.yml": "services:\n  b:\n    extends:\n      service: c\n"
+            "  c:\n    env_file: /etc/hosts\n"
+        },
+    )
+    with pytest.raises(ProvisionError, match="agent: env_file could not be checked"):
+        _validate_compose_security(config, source=tmp_path)
+
+
+def test_a_file_that_cannot_be_parsed_but_names_env_file_is_refused(
+    tmp_path, monkeypatch
+):
+    config = _env_config(
+        tmp_path,
+        monkeypatch,
+        "services:\n  agent: [unclosed\n    env_file: /etc/hosts\n",
+    )
+    with pytest.raises(ProvisionError, match="env_file could not be checked"):
+        _validate_compose_security(config, source=tmp_path)
+
+
+def test_a_file_that_cannot_be_parsed_and_does_not_name_env_file_is_ignored(
+    tmp_path, monkeypatch
+):
+    config = _env_config(tmp_path, monkeypatch, "services:\n  agent: [unclosed\n")
+    _validate_compose_security(config, source=tmp_path)
+
+
+def test_no_env_file_in_the_files_and_none_in_the_render_is_accepted(
+    tmp_path, monkeypatch
+):
+    config = _env_config(
+        tmp_path,
+        monkeypatch,
+        "include:\n  - inner.yml\nservices:\n  agent:\n    image: x\n"
+        "    environment:\n      env_file: not-a-key\n",
+        extra={
+            "inner.yml": "services:\n  db:\n    image: y\n    env_file: !reset []\n"
+        },
+    )
+    assert config["x-alk-env-files"] == {}
+    _validate_compose_security(config, source=tmp_path)
+
+
+def test_env_file_tags_are_read_and_the_normal_case_is_accepted(tmp_path, monkeypatch):
+    import json
+
+    (tmp_path / "c.yml").write_text(
+        "services:\n  agent:\n    image: x\n    env_file: !override [./a.env]\n"
+    )
+    unresolved = {"services": {"agent": {"env_file": [str(tmp_path / "a.env")]}}}
+    monkeypatch.setattr(
+        provisioning, "_run", lambda _e, *_a, **_k: json.dumps(unresolved)
+    )
+    config = provisioning._config(_env_environment(tmp_path))
+    assert config["x-alk-env-files"] == {"agent": [str(tmp_path / "a.env")]}
+    _validate_compose_security(config, source=tmp_path)

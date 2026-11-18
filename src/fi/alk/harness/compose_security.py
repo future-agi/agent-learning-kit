@@ -16,6 +16,11 @@ from typing import Any
 # Added by ``_config`` to the render it returns: the ``env_file`` paths of each service, read
 # from a render that does not resolve them. Not a Compose key; it never reaches ``compose run``.
 _ENV_FILES_KEY = "x-alk-env-files"
+# Services whose Compose files (the file, the override and what they include or extend) name an
+# ``env_file``, read from the files themselves. ``*`` stands for a file that could not be parsed
+# but names one. Like ``_ENV_FILES_KEY`` it is the harness's own and never reaches the run.
+_ENV_FILE_DECLARED_KEY = "x-alk-env-file-declared"
+_HARNESS_KEYS = (_ENV_FILES_KEY, _ENV_FILE_DECLARED_KEY)
 
 
 def _env_file_paths(entries: Any) -> list[str]:
@@ -461,6 +466,11 @@ def _validate_compose_security(
             violations.append(f"{name}: env_file path with a variable")
         elif any(not _inside_source(path, roots) for path in env_files):
             violations.append(f"{name}: env_file outside the project")
+        # Fail closed: when the files themselves name an env_file for this service and no path
+        # was recorded for it, the unresolved render did not show what Compose read.
+        declared = config.get(_ENV_FILE_DECLARED_KEY) or ()
+        if (name in declared or "*" in declared) and not env_files:
+            violations.append(f"{name}: env_file could not be checked")
         # A lifecycle hook is an exec in the service's container. ``privileged`` gives it every
         # capability with no seccomp or AppArmor profile, which the service's own flag refuses.
         # ``user`` and ``environment`` stay inside the container and are accepted as on the service.
