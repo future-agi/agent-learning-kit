@@ -75,29 +75,63 @@ def _is_daemon_socket_path(path: str) -> bool:
     )
 
 
+def _bind_source(volume: Any, root: str | None = None) -> str | None:
+    """The host path a bind (long or short form) names, or None for any other mount.
+
+    ``root`` is the job's source; a relative source is read from there.
+    """
+    if isinstance(volume, dict):
+        if str(volume.get("type") or "bind") != "bind":
+            return None
+        source = str(volume.get("source") or "")
+    else:
+        source = str(volume).split(":", 1)[0]
+    if not source.startswith("/"):
+        if root is None or not source:
+            return None
+        source = posixpath.join(root, source)
+    return source
+
+
+def _clean(path: str) -> str:
+    return posixpath.normpath(re.sub(r"/{2,}", "/", path))
+
+
+# Folders the kernel fills with views of other processes and of the host: ``/proc/1/root`` is the
+# host's root as seen by the daemon, so a bind of anything below it can name a socket or a folder
+# that is refused elsewhere.
+_KERNEL_FOLDERS = ("/proc", "/sys")
+
+
+def _mounts_kernel_folder(volume: Any, root: str | None = None) -> bool:
+    """True for a bind whose source is ``/proc`` or ``/sys`` or beneath either.
+
+    Read the spelled path, not only the resolved one: where ``/proc/1/root`` cannot be read the
+    resolved path stays as written, and the daemon resolves it with its own rights.
+    """
+    source = _bind_source(volume, root)
+    if source is None:
+        return False
+    return any(
+        path == folder or path.startswith(folder + "/")
+        for path in (_clean(source), _clean(os.path.realpath(source)))
+        for folder in _KERNEL_FOLDERS
+    )
+
+
 def _mounts_docker_socket(volume: Any, root: str | None = None) -> bool:
     """True for a bind (long or short form) whose source, once resolved, is the socket or a parent.
 
     The runner resolves the source on the host before Docker mounts it, so a link in the job's
     own folder that points at the socket mounts the socket: compare the real path as well.
-    ``root`` is the job's source; a relative source is read from there.
     """
-    if isinstance(volume, dict):
-        if str(volume.get("type") or "bind") != "bind":
-            return False
-        source = str(volume.get("source") or "")
-    else:
-        text = str(volume)
-        if "docker.sock:" in text:
-            return True
-        source = text.split(":", 1)[0]
-    if not source.startswith("/"):
-        if root is None or not source:
-            return False
-        source = posixpath.join(root, source)
+    if not isinstance(volume, dict) and "docker.sock:" in str(volume):
+        return True
+    source = _bind_source(volume, root)
+    if source is None:
+        return False
     return any(
-        _is_daemon_socket_path(posixpath.normpath(re.sub(r"/{2,}", "/", path)))
-        for path in (source, os.path.realpath(source))
+        _is_daemon_socket_path(_clean(path)) for path in (source, os.path.realpath(source))
     )
 
 
@@ -424,6 +458,8 @@ def _validate_compose_security(
                 continue  # already reported above
             violations.append(f"{name}: field {key} is not allowed")
         for volume in service.get("volumes") or []:
+            if _mounts_kernel_folder(volume, root):
+                violations.append(f"{name}: /proc or /sys mount")
             if _mounts_docker_socket(volume, root):
                 violations.append(f"{name}: Docker socket mount")
             # ``image`` mounts another image's root filesystem; ``npipe`` and ``cluster`` are

@@ -3240,3 +3240,46 @@ def test_other_cache_entries_are_accepted(tmp_path, build):
         },
     }
     _validate_compose_security(_svc(build=build), source=tmp_path)
+
+
+# --- /proc and /sys ---------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "/proc/1/root/run/docker.sock",
+        "/proc/self/root/var/run",
+        "/proc/1/root",
+        "/sys/fs/cgroup",
+        "/proc",
+        "/sys",
+        "/proc/",
+        "/sys/../proc/1/root",
+        "//proc//1/root",
+        "/srv/../proc/self/root",
+    ],
+)
+@pytest.mark.parametrize("form", ["long", "short"])
+def test_a_bind_under_proc_or_sys_is_rejected(source, form):
+    volume = (
+        {"type": "bind", "source": source, "target": "/h"}
+        if form == "long"
+        else f"{source}:/h:ro"
+    )
+    with pytest.raises(ProvisionError, match="agent: /proc or /sys mount") as error:
+        _validate_compose_security({"services": {"agent": {"volumes": [volume]}}})
+    assert "docker.sock" not in str(error.value)
+
+
+@pytest.mark.parametrize("source", ["/procfs", "/system", "/srv/proc", "/sysdata/x"])
+def test_a_bind_beside_proc_or_sys_is_accepted(source):
+    _validate_compose_security(
+        {
+            "services": {
+                "agent": {
+                    "volumes": [{"type": "bind", "source": source, "target": "/h"}]
+                }
+            }
+        }
+    )
