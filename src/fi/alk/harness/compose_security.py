@@ -9,6 +9,7 @@ import csv
 import os
 import posixpath
 import re
+import stat
 from collections.abc import Sequence
 from typing import Any
 
@@ -65,6 +66,18 @@ def _docker_socket_paths() -> frozenset[str]:
     return named | {os.path.realpath(path) for path in named}
 
 
+def _run_folders() -> frozenset[str]:
+    """``/run`` and ``/var/run`` as spelled and as resolved on this host (they are one place)."""
+    return frozenset({"/run", "/var/run", os.path.realpath("/run"), os.path.realpath("/var/run")})
+
+
+def _is_unix_socket(path: str) -> bool:
+    try:
+        return stat.S_ISSOCK(os.stat(path).st_mode)
+    except (OSError, ValueError):
+        return False
+
+
 def _is_daemon_socket_path(path: str) -> bool:
     # ``/var/run`` is ``/run`` on a Linux host, so read both spellings of the same place.
     lexical = re.sub(r"^/var/run(?=/|$)", "/run", path)
@@ -72,6 +85,13 @@ def _is_daemon_socket_path(path: str) -> bool:
         path in _docker_socket_paths()
         or lexical in _docker_socket_paths()
         or bool(_ROOTLESS_SOCKET.match(lexical))
+        or any(
+            candidate == folder or candidate.startswith(folder + "/")
+            for candidate in (path, lexical)
+            for folder in _run_folders()
+        )
+        or posixpath.basename(path).lower().endswith(".sock")
+        or _is_unix_socket(path)
     )
 
 
@@ -120,10 +140,14 @@ def _mounts_kernel_folder(volume: Any, root: str | None = None) -> bool:
 
 
 def _mounts_docker_socket(volume: Any, root: str | None = None) -> bool:
-    """True for a bind (long or short form) whose source, once resolved, is the socket or a parent.
+    """True for a bind (long or short form) whose source, once resolved, is a runtime socket or a
+    folder that holds one.
 
     The runner resolves the source on the host before Docker mounts it, so a link in the job's
-    own folder that points at the socket mounts the socket: compare the real path as well.
+    own folder that points at the socket mounts the socket: compare the real path as well. What
+    counts is what the path is, not a list of runtimes: ``/run`` and ``/var/run`` and everything
+    beneath them (every runtime keeps its sockets there), any name ending in ``.sock``, and any
+    path that is a Unix socket on this host.
     """
     if not isinstance(volume, dict) and "docker.sock:" in str(volume):
         return True

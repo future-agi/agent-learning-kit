@@ -707,11 +707,9 @@ def test_a_bind_of_the_docker_socket_or_a_parent_is_rejected(source, form):
 @pytest.mark.parametrize(
     "volume",
     [
-        {"type": "bind", "source": "/var/run/other", "target": "/h"},
         {"type": "bind", "source": "/srv/data", "target": "/h"},
         {"type": "bind", "source": "./data", "target": "/h"},
         {"type": "volume", "source": "data", "target": "/h"},
-        {"type": "bind", "source": "/run/userdata", "target": "/h"},
         "/srv/data:/h",
         "./data:/h",
         "data:/h",
@@ -2967,22 +2965,6 @@ def test_a_bind_of_another_daemon_socket_or_its_folder_is_rejected(source, form)
         _validate_compose_security({"services": {"agent": {"volumes": [volume]}}})
 
 
-@pytest.mark.parametrize(
-    "source",
-    ["/run/userdata", "/run/user/1000/app.sock", "/run/containerdata", "/run/user-x"],
-)
-def test_a_bind_beside_another_daemon_socket_is_accepted(source):
-    _validate_compose_security(
-        {
-            "services": {
-                "agent": {
-                    "volumes": [{"type": "bind", "source": source, "target": "/h"}]
-                }
-            }
-        }
-    )
-
-
 _GPU = {"driver": "nvidia", "capabilities": ["gpu"], "count": "all"}
 
 
@@ -3282,4 +3264,103 @@ def test_a_bind_beside_proc_or_sys_is_accepted(source):
                 }
             }
         }
+    )
+
+
+# --- runtime sockets by what the path is ----------------------------------------------------
+
+
+_RUNTIME_SOCKETS = [
+    "/run/podman/podman.sock",
+    "/run/buildkit/buildkitd.sock",
+    "/run/containerd/containerd.sock",
+    "/run/docker/containerd/containerd.sock",
+    "/run/user/1000/docker.sock",
+    "/run/user/1000/docker",
+    "/var/run/crio/crio.sock",
+    "/srv/x/agent.sock",
+    "/srv/x/AGENT.SOCK",
+    "/var/run/other",
+    "/run/userdata",
+    "/run/user/1000/app.sock",
+    "/run/user-x",
+    "/run/containerdata",
+    "/var/run/anything/at/all",
+]
+
+
+@pytest.mark.parametrize("source", _RUNTIME_SOCKETS)
+@pytest.mark.parametrize("form", ["long", "short"])
+def test_a_bind_of_a_runtime_socket_or_run_folder_is_rejected(source, form):
+    volume = (
+        {"type": "bind", "source": source, "target": "/h"}
+        if form == "long"
+        else f"{source}:/h:ro"
+    )
+    with pytest.raises(ProvisionError, match="agent: Docker socket mount"):
+        _validate_compose_security({"services": {"agent": {"volumes": [volume]}}})
+
+
+@pytest.mark.parametrize("form", ["long", "short"])
+def test_a_real_unix_socket_in_a_temp_folder_is_rejected(form):
+    import tempfile
+
+    with tempfile.TemporaryDirectory(dir="/tmp") as folder:
+        path = os.path.join(folder, "listener")
+        listener = socket.socket(socket.AF_UNIX)
+        try:
+            listener.bind(path)
+            volume = (
+                {"type": "bind", "source": path, "target": "/h"}
+                if form == "long"
+                else f"{path}:/h"
+            )
+            with pytest.raises(ProvisionError, match="agent: Docker socket mount"):
+                _validate_compose_security(
+                    {"services": {"agent": {"volumes": [volume]}}}, source=folder
+                )
+        finally:
+            listener.close()
+
+
+def test_a_link_to_a_real_unix_socket_is_rejected(tmp_path):
+    import tempfile
+
+    with tempfile.TemporaryDirectory(dir="/tmp") as folder:
+        path = os.path.join(folder, "listener")
+        listener = socket.socket(socket.AF_UNIX)
+        try:
+            listener.bind(path)
+            link = _link(tmp_path, path, name="plain")
+            with pytest.raises(ProvisionError, match="agent: Docker socket mount"):
+                _validate_compose_security(
+                    {
+                        "services": {
+                            "agent": {
+                                "volumes": [
+                                    {"type": "bind", "source": link, "target": "/h"}
+                                ]
+                            }
+                        }
+                    },
+                    source=tmp_path,
+                )
+        finally:
+            listener.close()
+
+
+@pytest.mark.parametrize(
+    "volume",
+    [
+        {"type": "bind", "source": "/srv/data", "target": "/h"},
+        {"type": "bind", "source": "./data", "target": "/h"},
+        {"type": "volume", "source": "data", "target": "/h"},
+        "/srv/data:/h",
+        "./data:/h",
+        "data:/h",
+    ],
+)
+def test_a_bind_that_is_not_a_socket_or_run_folder_is_accepted(tmp_path, volume):
+    _validate_compose_security(
+        {"services": {"agent": {"volumes": [volume]}}}, source=tmp_path
     )
