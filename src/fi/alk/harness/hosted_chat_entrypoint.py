@@ -901,6 +901,7 @@ class HostedChatRuntime:
         # adds only new or changed endings, not the whole history of them.
         self._endings: dict[str, dict[str, Any]] | None = None
         self._pending_endings: dict[str, dict[str, Any]] = {}
+        self._loose_ending_paths: set[Path] = set()
         self._skipped_endings: set[str] = set()
         # The rebuild command this sandbox runs.
         self._nudge: dict[str, Any] | None = None
@@ -2601,7 +2602,9 @@ class HostedChatRuntime:
         if self._control_only():
             # A command id is an opaque wire value, not a workspace path.
             digest = hashlib.sha256(message_id.encode()).hexdigest()
-            self._write_dotfile(f"{_ENDING_PREFIX}{digest}.json", {message_id: ending})
+            name = f"{_ENDING_PREFIX}{digest}.json"
+            self._write_dotfile(name, {message_id: ending})
+            self._loose_ending_paths.add(self.workspace / name)
             self._pending_endings[message_id] = ending
         else:
             # A stale shard must not shadow this update on the next restart.
@@ -2630,7 +2633,10 @@ class HostedChatRuntime:
     def _read_ending_shards(self) -> dict[str, dict[str, Any]]:
         shards = {}
         for path in self.workspace.glob(f"{_ENDING_PREFIX}*.json"):
-            shards.update(self._read_ending_file(path))
+            loose = self._read_ending_file(path)
+            if loose:
+                shards.update(loose)
+                self._loose_ending_paths.add(path)
         return shards
 
     def _consolidate_ending_shards(self) -> None:
@@ -2639,7 +2645,8 @@ class HostedChatRuntime:
             # Install the complete history atomically before removing any shard.
             self._write_dotfile(_TURN_ENDINGS, self._read_turn_endings())
             for path in shards:
-                path.unlink()
+                path.unlink(missing_ok=True)
+            self._loose_ending_paths.clear()
 
     def _read_ending_file(self, path: Path) -> dict[str, dict[str, Any]]:
         try:
@@ -3579,10 +3586,25 @@ class HostedChatRuntime:
                 for key, ending in new_endings.items():
                     if self._pending_endings.get(key) is ending:
                         del self._pending_endings[key]
+                self._compact_turn_endings()
                 return {"control_only": True, "stored": True}
         async with self._checkpoint_lock:
             self._consolidate_ending_shards()
             return await self.client.checkpoint(self.workspace)
+
+    def _compact_turn_endings(self) -> None:
+        # A concurrent ending may have been recorded while the append was in flight.
+        # Keep its loose file until the coordinator acknowledges it.
+        if self._pending_endings:
+            return
+        endings = self._read_turn_endings()
+        # Pay for rewriting the snapshot only after a proportional batch of new files.
+        if len(self._loose_ending_paths) < max(32, len(endings) // 8):
+            return
+        self._write_dotfile(_TURN_ENDINGS, endings)
+        for path in self._loose_ending_paths:
+            path.unlink(missing_ok=True)
+        self._loose_ending_paths.clear()
 
     def _coordinator_state_key(self) -> dict[str, str]:
         return {
@@ -3638,6 +3660,7 @@ class HostedChatRuntime:
         for shard in self.workspace.glob(f"{_ENDING_PREFIX}*.json"):
             if all(key in endings for key in self._read_ending_file(shard)):
                 shard.unlink(missing_ok=True)
+                self._loose_ending_paths.discard(shard)
         self.conversation = self._conversation()
 
     def _provider_sessions(self) -> dict[str, str]:

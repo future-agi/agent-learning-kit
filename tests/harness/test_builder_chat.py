@@ -2081,6 +2081,67 @@ def test_reused_workspace_reuploads_only_shards_without_coordinator_endings(
     assert name not in entries[-1]["files"]
 
 
+def test_control_only_compacts_acknowledged_endings_in_batches(tmp_path, monkeypatch):
+    client = LosingClient(control_only=True)
+    runtime = _runtime(tmp_path, client, monkeypatch)
+    aggregate = ".futureagi-turn-endings.json"
+    loose = ".futureagi-turn-ending-*.json"
+    snapshot_sizes = []
+    write = runtime._write_dotfile
+
+    def record_write(name, body):
+        if name == aggregate:
+            snapshot_sizes.append(len(body))
+        write(name, body)
+
+    monkeypatch.setattr(runtime, "_write_dotfile", record_write)
+    expected = {}
+    tokens = iter(range(1024))
+    monkeypatch.setattr(
+        runtime, "_turn_usage", lambda: {"usage": {"tokens_in": next(tokens)}}
+    )
+    for i in range(1024):
+        key = f"turn/{i}"
+        expected[key] = runtime._end_turn(
+            key, ("failed", "success", "interrupted")[i % 3]
+        )
+        asyncio.run(runtime._checkpoint())
+
+    assert len(list(tmp_path.glob(loose))) < len(expected) // 4
+    # Count records encoded, not just snapshot writes: fixed-size intervals would
+    # still serialize a quadratically growing number of historical records.
+    assert 0 < sum(snapshot_sizes) < 12 * len(expected)
+    for _ in range(2):
+        restarted = _runtime(tmp_path, client, monkeypatch)
+        assert restarted._read_turn_endings() == expected
+
+
+def test_control_only_compaction_preserves_inflight_replacement(tmp_path, monkeypatch):
+    client = LosingClient(control_only=True)
+    runtime = _runtime(tmp_path, client, monkeypatch)
+    for i in range(64):
+        runtime._end_turn(str(i), "success")
+    append = client.append_session
+
+    async def interrupted_append(*args):
+        await append(*args)
+        runtime._end_turn("inflight", "failed")
+        runtime._end_turn("inflight", "interrupted")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(client, "append_session", interrupted_append)
+        asyncio.run(runtime._checkpoint())
+    restarted = _runtime(tmp_path, client, monkeypatch)
+    asyncio.run(restarted._restore_coordinator_state())
+    assert restarted._turn_ending("inflight")["outcome"] == "interrupted"
+    asyncio.run(restarted._checkpoint())
+    added = client.sessions["futureagi-coordinator-state"][-1]["files"][
+        ".futureagi-turn-endings.json"
+    ]
+    assert added == {"inflight": restarted._turn_ending("inflight")}
+    assert len(list(tmp_path.glob(".futureagi-turn-ending-*.json"))) < 64
+
+
 def test_an_endings_file_that_is_not_an_object_is_ignored(tmp_path, monkeypatch):
     from fi.alk.harness import spend
 
