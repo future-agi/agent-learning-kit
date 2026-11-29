@@ -2056,6 +2056,9 @@ async def play_this_attempt(
     held-case round that changed only some cases and nothing they share (`mark_replay`), only those are played again
     and the rest keep their results."""
     keys, removed = _replay_keys(authoring)
+    if keys is not None and allowed_keys is not None:
+        # A current hold supersedes a prior success even for an unchanged case.
+        removed.update(live_proof.load_live(authoring).keys() - allowed_keys)
     live_proof.forget_live(authoring, None if keys is None else keys | removed)
     if allowed_keys is not None:
         keys = allowed_keys if keys is None else keys & allowed_keys
