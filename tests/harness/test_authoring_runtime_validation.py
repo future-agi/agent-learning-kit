@@ -1680,7 +1680,7 @@ def test_connect_only_validation_walks_only_scenarios_whose_setup_does_something
     assert calls == ["provision", "reset", "close"]
 
 
-def _validate_with_stubs(tmp_path, monkeypatch, *, runtime=None, certified=None):
+def _validate_with_stubs(tmp_path, monkeypatch, *, runtime=None, certified=None, run_evidence=None, strict=False):
     """validate_once over a generic voice contract with every collaborator stubbed; the clones made."""
     from fi.alk.harness import (
         action_certification,
@@ -1749,10 +1749,21 @@ def _validate_with_stubs(tmp_path, monkeypatch, *, runtime=None, certified=None)
     async def no_invariants(*args, **kwargs):
         return []
 
+    original_check = source_data_invariants.check_invariants
+
+    async def case_checks(_world, _checks, *, scenario_key=None):
+        if scenario_key == "0":
+            await original_check(
+                SimpleNamespace(query=lambda _sql: [{"record": "private detail"}]),
+                [{"name": "no_overlap", "violations_sql": "SELECT record", "evidence": []}],
+            )
+
     def author_bundle(**kwargs):
+        from fi.alk.harness.bundle_v2 import EnvironmentBundleV2
+
         kwargs["output"].mkdir()
         (kwargs["output"] / "contract.json").write_text("{}")
-        return SimpleNamespace(
+        return EnvironmentBundleV2.model_construct(
             runtime=BundleRuntimeV2(
                 kind=RuntimeKindV2.PROCESS,
                 evidence_seam=EvidenceSeam.HTTP_TOOL,
@@ -1776,7 +1787,7 @@ def _validate_with_stubs(tmp_path, monkeypatch, *, runtime=None, certified=None)
         (
             authoring_runtime_validation,
             "_write_runtime_evidence",
-            lambda **kwargs: None,
+            lambda **kwargs: run_evidence.update(kwargs) if run_evidence is not None else None,
         ),
         (authoring_runtime_validation, "_freeze_certified_bundle", lambda *args: None),
         (process_runtime, "ProcessRuntimeProvider", Provider),
@@ -1812,7 +1823,7 @@ def _validate_with_stubs(tmp_path, monkeypatch, *, runtime=None, certified=None)
             lambda *, unlink: SimpleNamespace(attempt_id="test", expires_at=None),
         ),
         (source_data_invariants, "author_invariants", no_invariants),
-        (source_data_invariants, "check_invariants", no_invariants),
+        (source_data_invariants, "check_invariants", case_checks if run_evidence is not None else no_invariants),
         (
             scenario_source,
             "load_scenarios",
@@ -1832,14 +1843,30 @@ def _validate_with_stubs(tmp_path, monkeypatch, *, runtime=None, certified=None)
         scenario_count=10,
         seed=0,
         runtime=SimpleNamespace(cpu_units=4, memory_mb=8192),
-        metadata={"generic_harness_v1": True},
+        metadata={"generic_harness_v1": True, "certify_only": strict},
     )
 
     assert (
-        asyncio.run(validate_once(job, tmp_path, authoring, secrets_path=original))
+        asyncio.run(
+            validate_once(job, tmp_path, authoring, secrets_path=original, reuse_invariants_only=run_evidence is not None)
+        )
         == 10
     )
     return clones
+
+
+def test_run_seal_holds_only_the_case_that_breaks_a_source_invariant(tmp_path, monkeypatch):
+    evidence = {}
+    _validate_with_stubs(tmp_path, monkeypatch, run_evidence=evidence)
+    assert evidence["count"] == 9
+    assert evidence["manifest"].metadata["scenario_invariant_failures"] == {"0": ["no_overlap"]}
+    passed = tmp_path / "authoring" / "generic-harness" / "setup-checks-passed.json"
+    assert json.loads(passed.read_text()) == list("123456789")
+
+
+def test_strict_pair_validation_still_rejects_the_same_case(tmp_path, monkeypatch):
+    with pytest.raises(RuntimeValidationError, match="no_overlap"):
+        _validate_with_stubs(tmp_path, monkeypatch, run_evidence={}, strict=True)
 
 
 def test_a_build_whose_live_proof_crashes_leaves_its_cases_unplayed(tmp_path, monkeypatch):

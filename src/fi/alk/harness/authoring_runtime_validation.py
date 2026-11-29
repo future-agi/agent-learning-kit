@@ -156,6 +156,11 @@ def _write_runtime_evidence(
         "runtime-only agent tool effects are verified during calls, not setup certification",
         "chat readiness proves one representative ingress turn, not task success or every conversation path",
     ]
+    if held := getattr(manifest, "metadata", {}).get(bundle_v2.SCENARIO_INVARIANT_FAILURES):
+        limitations.append(
+            f"{len(held)} scenarios failed source invariants and cannot execute; "
+            "setup readiness counts only runnable scenarios"
+        )
     if chat_ingress is CheckStatus.NOT_APPLICABLE:
         limitations.append(
             "chat ingress is not applicable to voice or external connect-only runtimes"
@@ -884,7 +889,7 @@ async def validate_once(
     from .process_preflight import preflight_bundle
     from .process_runtime import ProcessRuntimeError
     from .scenario_source import does_nothing, load_scenarios
-    from .source_data_invariants import author_invariants, check_invariants
+    from .source_data_invariants import SourceInvariantViolation, author_invariants, check_invariants
     from .tool_certification import ToolAvailability, certify_tool_inventory
 
     broker_socket = None
@@ -1137,6 +1142,9 @@ async def validate_once(
 
             baseline_state_digest: str | None = None
             cleared: list = []
+            held_invariants: dict[str, list[str]] = {}
+            # --certify-only serves both a run cache miss and a strict, run-less validation.
+            run_seal = generic and reuse_invariants_only and job.metadata.get("certify_only") is not True
 
             # A failure under an in-place reset is re-checked once against a full restart.
             in_place = os.environ.get("ALK_VALIDATION_RESET_IN_PLACE", "1") != "0"
@@ -1150,6 +1158,10 @@ async def validate_once(
                     for scenario in own:
                         try:
                             await check_setup(scenario, invariants, against)
+                        except SourceInvariantViolation as exc:
+                            held_invariants[scenario.scenario_key] = [
+                                outbound.redact_outbound_text(name, extra_secret_values=secret_values) for name in exc.names
+                            ]
                         except RuntimeValidationError as exc:
                             failures.append(str(exc))
                             diagnostics.extend(exc.diagnostics)
@@ -1222,6 +1234,8 @@ async def validate_once(
                                 scenario_key=scenario.scenario_key,
                             )
                         except Exception as exc:
+                            if run_seal and isinstance(exc, SourceInvariantViolation):
+                                raise
                             detail = f"{scenario.scenario_key}: source data: {exc}"
                             raise RuntimeValidationError(
                                 phase,
@@ -1282,7 +1296,7 @@ async def validate_once(
                     )
                     _freeze_certified_bundle(bundle, authoring)
                 return len(scenarios)
-            if generic:
+            async def check_chat(suite):
                 from .chat_call_runner import (
                     _scenario_document,
                     _with_scenario_edits,
@@ -1300,12 +1314,17 @@ async def validate_once(
                             "runtime",
                             "generated_runtime_plan_invalid: unsupported chat ingress",
                         )
-                    if not scenarios:
-                        raise RuntimeValidationError(
-                            "environment",
-                            "Chat readiness requires a representative scenario",
+                    if not suite:
+                        if not held_invariants:
+                            raise RuntimeValidationError("environment", "Chat readiness requires a representative scenario")
+                        # All cases will produce error receipts. Prove ingress without any invalid setup.
+                        await _probe_runtime_readiness(
+                            job=job, source=source, authoring=authoring, manifest=manifest, contract=contract,
+                            provider=provider, runtime=runtime, factory=factory, work=work,
+                            values=target_secret_values, redactions=redaction_values,
                         )
-                    representative = _representative_chat_scenario(scenarios, bundle)
+                        return CheckStatus.PASSED
+                    representative = _representative_chat_scenario(suite, bundle)
                     await check_setup(representative, [])
                     endpoint = runtime.endpoints.get("target_http")
                     if endpoint is None:
@@ -1378,6 +1397,10 @@ async def validate_once(
                         work_directory=work,
                     )
                     chat_ingress = CheckStatus.PASSED
+                return chat_ingress
+
+            if generic and not run_seal:
+                chat_ingress = await check_chat(scenarios)
             phase = "environment"
             await provider.reset(runtime, work_directory=work)
             baseline = await factory.create(runtime, rng=random.Random(job.seed or 0))
@@ -1477,6 +1500,9 @@ async def validate_once(
                 f"invariants, complete in {time.monotonic() - started:.0f}s",
                 flush=True,
             )
+            runnable = [one for one in scenarios if one.scenario_key not in held_invariants]
+            if run_seal:
+                chat_ingress = await check_chat(runnable)
             if not readiness_only:
                 # While the stack is up, play each case's reference and controls through the
                 # service-backed and MCP Toolbox tools for real; never fails validation.
@@ -1492,6 +1518,7 @@ async def validate_once(
                         factory=factory,
                         work=work,
                         seed=job.seed or 0,
+                        **({"allowed_keys": {one.scenario_key for one in runnable}} if held_invariants else {}),
                     )
                 except Exception as exc:  # noqa: BLE001 - live proofs only add evidence
                     why = outbound.redact_outbound_text(f"{type(exc).__name__}: {exc}").splitlines()[0][:300]
@@ -1514,11 +1541,17 @@ async def validate_once(
                         "environment",
                         "Final reset did not restore the certified baseline",
                     )
+                if held_invariants:
+                    manifest = manifest.model_copy(
+                        update={"metadata": {**manifest.metadata, bundle_v2.SCENARIO_INVARIANT_FAILURES: held_invariants}}
+                    )
+                    manifest = manifest.model_copy(update={"digest": bundle_v2.seal_bundle_v2(manifest)})
+                    (bundle / bundle_v2.BUNDLE_V2_MANIFEST).write_text(manifest.model_dump_json(indent=2) + "\n")
                 _write_runtime_evidence(
                     job=job,
                     authoring=authoring,
                     manifest=manifest,
-                    count=len(scenarios),
+                    count=len(scenarios) - len(held_invariants),
                     external_provider=False,
                     tool_report=tool_report,
                     action_report=action_report,
@@ -1666,6 +1699,11 @@ async def prove_on_sealed_runtime(
             from .scenario_tools import load_scenarios
             from .proofs import proof_key
 
+            if held := manifest.metadata.get(bundle_v2.SCENARIO_INVARIANT_FAILURES):
+                runnable = {proof_key(one) for one in load_scenarios(authoring)} - set(held)
+                keys = runnable if keys is None else keys & runnable
+                if not keys:
+                    return {}
             cases = sum(1 for one in load_scenarios(authoring) if keys is None or proof_key(one) in keys)
             runtimes = await provider.provision(
                 manifest,
@@ -2011,6 +2049,7 @@ async def play_this_attempt(
     factory,
     work: Path,
     seed: int,
+    allowed_keys: set[str] | None = None,
 ) -> dict[str, live_proof.LiveResult]:
     """Play this validation attempt's cases on its live runtime. Only this attempt's plays count: an earlier attempt's
     results are dropped first, since a repair between attempts may have changed the cases they were played on. After a
@@ -2018,6 +2057,8 @@ async def play_this_attempt(
     and the rest keep their results."""
     keys, removed = _replay_keys(authoring)
     live_proof.forget_live(authoring, None if keys is None else keys | removed)
+    if allowed_keys is not None:
+        keys = allowed_keys if keys is None else keys & allowed_keys
     if keys is not None:
         print(f"runtime validation: proving again only the {len(keys)} cases the round changed", flush=True)
     live = await live_proof.prove_live(

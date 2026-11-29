@@ -1725,6 +1725,40 @@ def test_two_scenarios_pass_over_two_worlds() -> None:
     asyncio.run(scenario())
 
 
+def test_invariant_hold_emits_a_receipt_without_setup_and_runs_the_next_case() -> None:
+    from types import SimpleNamespace
+
+    async def scenario():
+        outbound = FakeOutbound()
+        pool, _ = _pool(1, outbound=outbound)
+        pool._bundle = SimpleNamespace(metadata={"scenario_invariant_failures": {"original": ["no_overlap"]}})
+        await pool.start()
+        runner = FakeCallRunner({"good": _call_outcome()})
+        scheduler = hs.HostedScheduler(
+            pool=pool, world_factory=FakeWorldFactory(), call_runner=runner, outbound=outbound, job_seed=1
+        )
+        setups = []
+        held = FakeScenario("expanded", "id-held", setup_fn=lambda _: setups.append("held"))
+        held.source_scenario_key = "original"
+        good = FakeScenario(
+            "good", "id-good", sub_goals=[FakeSubGoal("goal", lambda w, c: None)],
+            setup_fn=lambda _: setups.append("good"), requires_tool_evidence=False,
+        )
+        try:
+            result = await scheduler.run([held, good])
+            assert result.aborted is None
+            assert setups == ["good"]
+            assert runner.calls == [("good", 0)]
+            receipts = {one.scenario_id: one for one in result.receipts}
+            assert receipts["id-held"].failure.message == "Source data invariants failed: no_overlap"
+            assert receipts["id-held"].status == "errored"
+            assert receipts["id-good"].status == "passed"
+        finally:
+            await pool.close()
+
+    asyncio.run(scenario())
+
+
 def test_a_not_held_check_is_failed_not_errored() -> None:
     async def scenario() -> None:
         outbound = FakeOutbound()
