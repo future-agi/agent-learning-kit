@@ -14,9 +14,10 @@ import json
 import os
 import subprocess
 import time
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence
+from typing import Any
 
 import requests
 import yaml
@@ -65,7 +66,7 @@ def _is_number(value: Any) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
-def load_gates(spec: str) -> List[Dict[str, Any]]:
+def load_gates(spec: str) -> list[dict[str, Any]]:
     """Load gates from a YAML or JSON file, or from inline YAML or JSON.
 
     Accepted shapes: a list of gates, or a mapping with a ``gates`` list. Each gate is
@@ -102,7 +103,7 @@ def load_gates(spec: str) -> List[Dict[str, Any]]:
     if len(data) > MAX_GATES:
         raise GateError(ExitCode.CONFIG_ERROR, f"{len(data)} gates given; at most {MAX_GATES} are allowed.")
 
-    gates: List[Dict[str, Any]] = []
+    gates: list[dict[str, Any]] = []
     for index, raw in enumerate(data, start=1):
         where = f"gate {index} in {source}"
         if not isinstance(raw, dict):
@@ -113,7 +114,7 @@ def load_gates(spec: str) -> List[Dict[str, Any]]:
         template = raw.get("eval_template")
         if not isinstance(template, str) or not template.strip():
             raise GateError(ExitCode.CONFIG_ERROR, f"{where} needs an 'eval_template' name.")
-        gate: Dict[str, Any] = {"eval_template": template.strip()}
+        gate: dict[str, Any] = {"eval_template": template.strip()}
         if raw.get("min") is not None:
             minimum = raw["min"]
             if not _is_number(minimum) or not 0 <= minimum <= 100:
@@ -130,7 +131,7 @@ def load_gates(spec: str) -> List[Dict[str, Any]]:
     return gates
 
 
-def _group_key(row: Dict[str, Any]) -> str:
+def _group_key(row: dict[str, Any]) -> str:
     return json.dumps(
         [row["eval_template"], row.get("model_name"), row.get("config")],
         sort_keys=True,
@@ -138,7 +139,7 @@ def _group_key(row: Dict[str, Any]) -> str:
     )
 
 
-def load_eval_data(path: Path) -> List[Dict[str, Any]]:
+def load_eval_data(path: Path) -> list[dict[str, Any]]:
     """Read eval data from a JSONL file into evaluate-pipeline ``eval_data`` items.
 
     Each line is one object ``{eval_template, inputs, model_name?, config?}``. In
@@ -155,7 +156,7 @@ def load_eval_data(path: Path) -> List[Dict[str, Any]]:
     except (OSError, UnicodeDecodeError) as exc:
         raise GateError(ExitCode.DATA_ERROR, f"Cannot read data file {path}: {exc}")
 
-    groups: Dict[str, Dict[str, Any]] = {}
+    groups: dict[str, dict[str, Any]] = {}
     for number, line in enumerate(text.splitlines(), start=1):
         stripped = line.strip()
         if not stripped or stripped.startswith("#"):
@@ -223,7 +224,7 @@ def load_eval_data(path: Path) -> List[Dict[str, Any]]:
     return list(groups.values())
 
 
-def default_version(env: Optional[Dict[str, str]] = None) -> str:
+def default_version(env: dict[str, str] | None = None) -> str:
     """The short commit SHA: from ``GITHUB_SHA``, else ``git rev-parse --short HEAD``."""
     env = os.environ if env is None else env
     sha = (env.get("GITHUB_SHA") or "").strip()
@@ -287,7 +288,7 @@ def _error_text(body: Any, response: requests.Response) -> str:
 
 def _retry_after(response: requests.Response, fallback: float) -> float:
     """Seconds to wait after a 429: the Retry-After header, else the body's retry_after."""
-    candidates: List[Any] = [response.headers.get("Retry-After") if response.headers else None]
+    candidates: list[Any] = [response.headers.get("Retry-After") if response.headers else None]
     body = _json_body(response)
     if isinstance(body, dict):
         nested = body.get("result")
@@ -316,7 +317,7 @@ class GateClient:
     def _url(self, route: str) -> str:
         return f"{self.base_url.rstrip('/')}/{route}"
 
-    def _post(self, route: str, payload: Dict[str, Any]) -> requests.Response:
+    def _post(self, route: str, payload: dict[str, Any]) -> requests.Response:
         return self.session.post(
             self._url(route),
             json=payload,
@@ -328,10 +329,10 @@ class GateClient:
             timeout=REQUEST_TIMEOUT_SECONDS,
         )
 
-    def submit(self, payload: Dict[str, Any]) -> requests.Response:
+    def submit(self, payload: dict[str, Any]) -> requests.Response:
         return self._post(Routes.evaluate_pipeline.value, payload)
 
-    def verdict(self, payload: Dict[str, Any]) -> requests.Response:
+    def verdict(self, payload: dict[str, Any]) -> requests.Response:
         return self._post(VERDICT_ROUTE, payload)
 
 
@@ -343,7 +344,7 @@ def _auth_error(response: requests.Response, body: Any) -> GateError:
     )
 
 
-def _not_found(project: str, candidate: str, baseline: Optional[str]) -> GateError:
+def _not_found(project: str, candidate: str, baseline: str | None) -> GateError:
     versions = f"version '{candidate}'"
     if baseline:
         versions += f" or baseline version '{baseline}'"
@@ -361,9 +362,9 @@ def _not_found(project: str, candidate: str, baseline: Optional[str]) -> GateErr
 class GateOptions:
     project: str
     version: str
-    gates: List[Dict[str, Any]]
-    baseline_version: Optional[str] = None
-    eval_data: Optional[List[Dict[str, Any]]] = None
+    gates: list[dict[str, Any]]
+    baseline_version: str | None = None
+    eval_data: list[dict[str, Any]] | None = None
     submit: bool = True
     timeout: float = DEFAULT_TIMEOUT_SECONDS
     poll_interval: float = DEFAULT_POLL_INTERVAL_SECONDS
@@ -374,10 +375,10 @@ class GateOptions:
 class GateOutcome:
     exit_code: ExitCode
     status: str  # completed | processing | error
-    verdict: Optional[str]
+    verdict: str | None
     message: str
-    result: Optional[Dict[str, Any]] = None
-    notes: List[str] = field(default_factory=list)
+    result: dict[str, Any] | None = None
+    notes: list[str] = field(default_factory=list)
 
 
 def exit_code_for(verdict: str, inconclusive: str) -> ExitCode:
@@ -388,7 +389,7 @@ def exit_code_for(verdict: str, inconclusive: str) -> ExitCode:
     return ExitCode.ASSERTION_FAILED
 
 
-def _enforce_semantics(result: Dict[str, Any], options: GateOptions, notes: List[str]) -> str:
+def _enforce_semantics(result: dict[str, Any], options: GateOptions, notes: list[str]) -> str:
     """The verdict to act on: the server's, made stricter where the contract requires it.
 
     ``max_drop`` without a baseline, and a gate the server reports no result for, are
@@ -420,13 +421,16 @@ def run_gate(
     options: GateOptions,
     client: GateClient,
     *,
-    sleep: Callable[[float], None] = time.sleep,
-    clock: Callable[[], float] = time.monotonic,
-    log: Callable[[str], None] = lambda message: None,
+    sleep: Callable[[float], None] | None = None,
+    clock: Callable[[], float] | None = None,
+    log: Callable[[str], None] | None = None,
 ) -> GateOutcome:
     """Submit (unless ``submit`` is off), poll the verdict and map it to an exit code."""
+    sleep = sleep or time.sleep
+    clock = clock or time.monotonic
+    log = log or (lambda message: None)
     deadline = clock() + max(0.0, options.timeout)
-    notes: List[str] = []
+    notes: list[str] = []
     if not options.baseline_version and any("max_drop" in gate for gate in options.gates):
         notes.append("A gate sets max_drop but no baseline version was given: it can only be inconclusive.")
 
@@ -445,7 +449,7 @@ def run_gate(
         if options.submit:
             _submit(options, client, wait, log)
 
-        verdict_payload: Dict[str, Any] = {
+        verdict_payload: dict[str, Any] = {
             "project_name": options.project,
             "candidate_version": options.version,
             "gates": options.gates,
@@ -581,7 +585,7 @@ def _fmt_delta(value: Any) -> str:
     return "0" if text in ("+0", "-0") else text
 
 
-def _threshold(gate: Dict[str, Any]) -> str:
+def _threshold(gate: dict[str, Any]) -> str:
     parts = []
     if gate.get("min") is not None:
         parts.append(f"min {_fmt(gate['min'])}")
@@ -594,9 +598,9 @@ def _cell(text: str) -> str:
     return text.replace("|", "\\|").replace("\n", " ")
 
 
-def gate_rows(outcome: GateOutcome, gates: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+def gate_rows(outcome: GateOutcome, gates: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
     """One row per configured gate, filled from the server's result where it has one."""
-    reported: Dict[str, Dict[str, Any]] = {}
+    reported: dict[str, dict[str, Any]] = {}
     if outcome.result and isinstance(outcome.result.get("gates"), list):
         for gate in outcome.result["gates"]:
             if isinstance(gate, dict) and gate.get("eval_template"):
@@ -619,7 +623,7 @@ def gate_rows(outcome: GateOutcome, gates: Sequence[Dict[str, Any]]) -> List[Dic
     return rows
 
 
-def build_report(outcome: GateOutcome, options: GateOptions) -> Dict[str, Any]:
+def build_report(outcome: GateOutcome, options: GateOptions) -> dict[str, Any]:
     return {
         "kind": "fi.ci.gate.v1",
         "project": options.project,
@@ -638,7 +642,7 @@ def build_report(outcome: GateOutcome, options: GateOptions) -> Dict[str, Any]:
     }
 
 
-def _result_cell(row: Dict[str, Any]) -> str:
+def _result_cell(row: dict[str, Any]) -> str:
     if row["passed"] is True:
         text = "pass"
     elif row["passed"] is False:
@@ -650,7 +654,7 @@ def _result_cell(row: Dict[str, Any]) -> str:
     return text
 
 
-def render_summary(report: Dict[str, Any]) -> str:
+def render_summary(report: dict[str, Any]) -> str:
     """Markdown: a headline and a table of gate, candidate, baseline, delta, threshold, result."""
     verdict = report["verdict"]
     if verdict:

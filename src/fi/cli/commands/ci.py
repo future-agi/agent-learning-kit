@@ -1,11 +1,11 @@
 """``fi ci``: commands for CI/CD pipelines."""
+# ruff: noqa: B008 - Typer declares options as argument defaults.
 
 from __future__ import annotations
 
 import json
 import os
 from pathlib import Path
-from typing import Optional
 
 import typer
 
@@ -38,7 +38,7 @@ def _log(message: str) -> None:
     typer.echo(message, err=True)
 
 
-def _write(path: Optional[Path], text: str, what: str) -> None:
+def _write(path: Path | None, text: str, what: str) -> None:
     if path is None:
         return
     try:
@@ -51,15 +51,15 @@ def _write(path: Optional[Path], text: str, what: str) -> None:
 @ci_app.command("gate")
 def gate(
     project: str = typer.Option(..., "--project", help="Project name on Future AGI."),
-    version: Optional[str] = typer.Option(
+    version: str | None = typer.Option(
         None,
         "--version",
         help="Candidate version. Default: the short commit SHA from GITHUB_SHA, else `git rev-parse --short HEAD`.",
     ),
-    baseline_version: Optional[str] = typer.Option(
+    baseline_version: str | None = typer.Option(
         None, "--baseline-version", help="Version to compare against; required by max_drop gates."
     ),
-    data: Optional[Path] = typer.Option(
+    data: Path | None = typer.Option(
         None,
         "--data",
         help="JSONL eval data: one {eval_template, inputs, model_name?, config?} object per line.",
@@ -80,12 +80,12 @@ def gate(
         "--inconclusive",
         help="How an inconclusive verdict exits: fail (exit 2) or pass (exit 3).",
     ),
-    report: Optional[Path] = typer.Option(None, "--report", help="Write a JSON report here."),
-    summary: Optional[Path] = typer.Option(None, "--summary", help="Write a markdown summary here."),
+    report: Path | None = typer.Option(None, "--report", help="Write a JSON report here."),
+    summary: Path | None = typer.Option(None, "--summary", help="Write a markdown summary here."),
     no_submit: bool = typer.Option(
         False, "--no-submit", help="Do not submit data; only fetch the verdict for an existing version."
     ),
-    base_url: Optional[str] = typer.Option(
+    base_url: str | None = typer.Option(
         None, "--base-url", help=f"Platform URL. Default: FI_BASE_URL, else {DEFAULT_BASE_URL}."
     ),
 ) -> None:
@@ -101,7 +101,7 @@ def gate(
         fi ci gate --project my-agent --no-submit --version abc1234 \\
             --baseline-version 9f8e7d6 --gates '[{eval_template: toxicity, max_drop: 2}]'
     """
-    options: Optional[GateOptions] = None
+    options: GateOptions | None = None
     resolved_version = version or ""
     try:
         if inconclusive not in ("fail", "pass"):
