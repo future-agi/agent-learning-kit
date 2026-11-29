@@ -24,6 +24,7 @@ import sqlite3
 import sys
 from dataclasses import asdict
 from pathlib import Path
+from types import SimpleNamespace
 
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "src"))
@@ -135,45 +136,53 @@ def _status() -> dict:
 
 async def _stream_turn(coro_factory):
     """Run one piece of work and stream its events, ending with the fresh status."""
-    global running
     queue: asyncio.Queue = asyncio.Queue()
+    listening = True
+
+    def emit(event):
+        if listening:
+            queue.put_nowait(_payload(event))
+
+    def done(outcome, error):
+        emit(
+            SimpleNamespace(
+                kind="done",
+                text="",
+                tool="",
+                detail={"outcome": outcome, "error": error},
+            )
+        )
 
     async def work():
-        try:
-            await coro_factory(lambda event: queue.put_nowait(_payload(event)))
-        except asyncio.CancelledError:
-            queue.put_nowait(
-                _payload(
-                    type("E", (), {"kind": "done", "text": "", "tool": "", "detail": {
-                        "outcome": "stopped",
-                        "error": "stopped. The stage is closed; say something to start it again."}})()
-                )
-            )
-            raise
-        except Exception as failed:
-            queue.put_nowait(
-                _payload(
-                    type("E", (), {"kind": "done", "text": "", "tool": "", "detail": {
-                        "outcome": "failed", "error": f"{type(failed).__name__}: {failed}"}})()
-                )
-            )
-        finally:
-            queue.put_nowait(None)
+        global running
+        async with busy:
+            running = asyncio.current_task()
+            try:
+                try:
+                    await coro_factory(emit)
+                except asyncio.CancelledError:
+                    # A refresh detaches the reader, not the turn. The worker owns cleanup
+                    # even if Stop comes from a new page; keep busy until the stage closes.
+                    running = None
+                    if conversation is not None:
+                        await conversation.close()
+                    done(
+                        "stopped",
+                        "stopped. The stage is closed; say something to start it again.",
+                    )
+            except Exception as failed:
+                done("failed", f"{type(failed).__name__}: {failed}")
+            finally:
+                running = None
+                queue.put_nowait(None)
 
     task = asyncio.create_task(work())
-    running = task
-    while True:
-        item = await queue.get()
-        if item is None:
-            break
-        yield item
-    running = None
     try:
+        while (item := await queue.get()) is not None:
+            yield item
         await task
-    except asyncio.CancelledError:
-        # Whatever the stage was in the middle of is not resumable, so it is closed and the
-        # next message opens it again. Everything already saved to disk is untouched.
-        await conversation.close()
+    finally:
+        listening = False
     yield f"data: {json.dumps({'kind': 'status', 'detail': _status()}, default=str)}\n\n"
 
 
@@ -344,13 +353,12 @@ async def say(said: Said):
                 tools[-1]["failed"] = bool((event.detail or {}).get("is_error"))
             on_event(event)
 
-        async with busy:
-            if not text:
-                entered = await conversation.advance(on_event=watch)
-                if entered is None and conversation.stage is None:
-                    await conversation.start(on_event=watch)
-            else:
-                await conversation.say(text, on_event=watch)
+        if not text:
+            entered = await conversation.advance(on_event=watch)
+            if entered is None and conversation.stage is None:
+                await conversation.start(on_event=watch)
+        else:
+            await conversation.say(text, on_event=watch)
 
         sessions.remember(
             current.path,
@@ -411,8 +419,7 @@ async def run_scenarios(said: Said):
                     "transcript": one.transcript, "actions": one.actions,
                 }})())
 
-        async with busy:
-            await run_suite(chosen, contract, out, on_result=result, on_exchange=exchange)
+        await run_suite(chosen, contract, out, on_result=result, on_exchange=exchange)
 
     return StreamingResponse(_stream_turn(run), media_type="text/event-stream")
 

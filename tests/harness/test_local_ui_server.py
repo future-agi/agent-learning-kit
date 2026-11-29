@@ -47,3 +47,37 @@ def test_world_previews_table_with_reserved_name(ui, tmp_path):
             "rows": [{"item": "notebook"}],
         }
     ]
+
+
+def test_stop_after_stream_disconnect_closes_stage(ui, monkeypatch):
+    async def check():
+        async def say(text, on_event):
+            on_event(SimpleNamespace(kind="text", text="hello", tool="", detail={}))
+            await asyncio.Event().wait()
+
+        busy_during_close = []
+
+        async def close():
+            busy_during_close.append(ui.busy.locked())
+
+        conversation = SimpleNamespace(
+            stage_name="understand", say=say, close=AsyncMock(side_effect=close)
+        )
+        monkeypatch.setattr(ui, "conversation", conversation)
+        monkeypatch.setattr(ui, "running", None)
+        monkeypatch.setattr(ui, "busy", asyncio.Lock())
+        response = await ui.say(ui.Said(text="hello"))
+        stream = response.body_iterator
+        assert "hello" in await anext(stream)
+        await stream.aclose()
+        assert ui.busy.locked()
+
+        task = ui.running
+        assert (await ui.stop())["stopped"]
+        await asyncio.gather(task, return_exceptions=True)
+        conversation.close.assert_awaited_once()
+        assert busy_during_close == [True]
+        assert not ui.busy.locked()
+        assert ui.running is None
+
+    asyncio.run(check())
