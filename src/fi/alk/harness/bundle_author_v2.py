@@ -61,6 +61,7 @@ from .bundle_v2 import (
     Seed,
     Sentinel,
     SourceProcess,
+    SCENARIO_INVARIANT_FAILURES,
     StartedCheck,
     StoreBaseline,
     StoreEntry,
@@ -5248,7 +5249,16 @@ def reseal_scenarios(authoring: str | Path, *, skip: Iterable[str] = ()) -> str 
     bundle = authoring_root / "environment-bundle"
     if not (bundle / BUNDLE_V2_MANIFEST).is_file():
         return None
+    from .source_data_invariants import ARTIFACT as INVARIANT_REVIEW
+
     manifest = load_bundle_v2(bundle)
+    review = authoring_root / INVARIANT_REVIEW
+    if manifest.metadata.get(SCENARIO_INVARIANT_FAILURES) or (
+        review.is_file() and json.loads(review.read_text(encoding="utf-8")).get("checks")
+    ):
+        # This edit path cannot run setup against the staged seed. Neither retaining old
+        # holds nor clearing them is proof: only the runtime may issue the new readiness count.
+        raise BundleAuthorError("Scenario edits with source-data invariants require fresh runtime validation")
     count = sum(1 for path in (authoring_root / "scenarios").iterdir() if path.is_dir())
     staging = Path(tempfile.mkdtemp(prefix=".environment-bundle.", dir=authoring_root))
     try:

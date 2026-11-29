@@ -6219,6 +6219,29 @@ def test_a_certified_bundle_is_reused_only_while_it_seeds_world_sqlite(
             ]
 
 
+@pytest.mark.parametrize("previously_held", [False, True])
+def test_invariant_sensitive_edits_require_runtime_revalidation(tmp_path: Path, previously_held: bool) -> None:
+    from fi.alk.harness.bundle_v2 import SCENARIO_INVARIANT_FAILURES, seal_bundle_v2
+    from fi.alk.harness.source_data_invariants import ARTIFACT
+
+    _, authoring, _, bundle, manifest = _places(tmp_path, ir_seed=True)
+    if previously_held:
+        manifest = manifest.model_copy(update={"metadata": {**manifest.metadata, SCENARIO_INVARIANT_FAILURES: {"one": ["no_overlap"]}}})
+        manifest = manifest.model_copy(update={"digest": seal_bundle_v2(manifest)})
+        (bundle / "manifest.json").write_text(manifest.model_dump_json(indent=2) + "\n")
+    else:
+        # Even with no earlier holds, an edited setup can introduce the first violation.
+        (authoring / ARTIFACT).write_text(json.dumps({"checks": [{"name": "no_overlap"}]}))
+    (authoring / "scenarios" / "one" / "scenario.json").write_text(
+        json.dumps({"name": "one", "instruction": "Changed", "sub_goals": ["works"]}),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(BundleAuthorError, match="fresh runtime validation"):
+        reseal_scenarios(authoring)
+    assert load_bundle_v2(bundle).digest == manifest.digest
+
+
 def test_reseal_without_a_sealed_bundle_changes_nothing(tmp_path: Path) -> None:
     assert reseal_scenarios(_authoring(tmp_path)) is None
 
