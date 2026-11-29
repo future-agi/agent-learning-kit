@@ -172,14 +172,17 @@ def start_state(
             if value.startswith(_SKIPPED)
         }
     )
-    skipped = {name for name, _ in gaps}
     tables = []
     if seeded is not None and start is not None:
-        tables = sorted(
+        # A digest on either side is enough to compare: hash vs. skip is a
+        # known difference. Skip vs. skip (or a missing legacy entry) isn't.
+        covered = {
             name
-            for name in (seeded.keys() | start.keys()) - skipped
-            if seeded.get(name) != start.get(name)
-        )
+            for side in (seeded, start)
+            for name, value in side.items()
+            if not value.startswith(_SKIPPED)
+        }
+        tables = sorted(name for name in covered if seeded.get(name) != start.get(name))
     if gaps:
         return {
             "state": "differs" if tables else "unknown",
