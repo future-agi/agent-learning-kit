@@ -214,9 +214,10 @@ def _judge_prompt(contract: AgentContract) -> str:
 def _verdict_tool(collected: list[dict[str, Any]]) -> Any:
     @tool(
         "submit_verdict",
-        "Your judgement. `items` is a list of {claim, holds, why}, one per claim, in the order "
-        "you were given them. `why` is one sentence citing what in the transcript or the calls "
-        "decided it.",
+        "Your judgement. `items` is a list of {claim, holds, why}, one per claim. "
+        "For `claim`, copy the exact name inside the brackets, without brackets. "
+        "`holds` must be a JSON boolean (true or false), not a string. "
+        "`why` is one sentence citing what in the transcript or the calls decided it.",
         {"items": list},
     )
     async def submit_verdict(args: dict[str, Any]) -> dict[str, Any]:
@@ -501,25 +502,25 @@ async def judge(
 def to_judgements(
     claims: list[tuple[str, str]], collected: list[dict[str, Any]]
 ) -> list[Judgement]:
-    """Line the judge's answers up with the claims, and fail anything it did not answer.
-
-    An unjudged claim is a failure, not a pass. A judge that returned nothing, or fewer answers
-    than there were claims, is exactly the case where a suite would otherwise report a clean
-    sweep it never earned.
-    """
+    """Only one identified, boolean answer can settle a claim; otherwise grading failed."""
     judgements: list[Judgement] = []
-    for index, (claim, kind) in enumerate(claims):
-        found = collected[index] if index < len(collected) else None
+    for claim, kind in claims:
+        matches = [item for item in collected if item.get("claim") == kind]
+        if not matches:
+            error = "the judge did not answer this claim"
+        elif len(matches) > 1:
+            error = "the judge answered this claim more than once"
+        elif not isinstance(matches[0].get("holds"), bool):
+            error = "the judge did not provide a boolean verdict for this claim"
+        else:
+            error = ""
         judgements.append(
             Judgement(
                 claim=claim,
                 kind=kind,
-                holds=bool(found.get("holds")) if found else False,
-                why=str(
-                    (found or {}).get("why") or ""
-                    if found
-                    else "the judge did not answer this claim"
-                ),
+                holds=False if error else matches[0]["holds"],
+                why=error or str(matches[0].get("why") or ""),
+                grading_error=bool(error),
             )
         )
     return judgements
