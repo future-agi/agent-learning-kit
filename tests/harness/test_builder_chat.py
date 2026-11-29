@@ -2057,6 +2057,30 @@ def test_checkpoint_retries_only_a_locally_persisted_ending(tmp_path, monkeypatc
     assert name not in entries[-1]["files"]
 
 
+def test_reused_workspace_reuploads_only_shards_without_coordinator_endings(
+    tmp_path, monkeypatch
+):
+    client = LosingClient(control_only=True)
+    runtime = _runtime(tmp_path, client, monkeypatch)
+    stale = runtime._end_turn("recorded", "failed")
+    pending = runtime._end_turn("pending", "interrupted")
+    authoritative = {**stale, "outcome": "success", "usage": {"tokens_in": 23}}
+    name = ".futureagi-turn-endings.json"
+    entries = client.sessions["futureagi-coordinator-state"] = [
+        {"files": {name: {"recorded": stale}}},
+        {"files": {name: {"recorded": authoritative}}},
+    ]
+
+    restarted = _runtime(tmp_path, client, monkeypatch)
+    asyncio.run(restarted._restore_coordinator_state())
+    assert restarted._turn_ending("recorded") == authoritative
+    assert restarted._turn_ending("pending") == pending
+    asyncio.run(restarted._checkpoint())
+    assert entries[-1]["files"][name] == {"pending": pending}
+    asyncio.run(restarted._checkpoint())
+    assert name not in entries[-1]["files"]
+
+
 def test_an_endings_file_that_is_not_an_object_is_ignored(tmp_path, monkeypatch):
     from fi.alk.harness import spend
 

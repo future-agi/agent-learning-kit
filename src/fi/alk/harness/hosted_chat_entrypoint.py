@@ -2621,12 +2621,17 @@ class HostedChatRuntime:
     def _read_turn_endings(self) -> dict[str, dict[str, Any]]:
         if self._endings is None:
             endings = self._read_ending_file(self.workspace / _TURN_ENDINGS)
-            for path in self.workspace.glob(f"{_ENDING_PREFIX}*.json"):
-                endings.update(self._read_ending_file(path))
+            endings.update(self._read_ending_shards())
             if self._control_only():
                 self._pending_endings.update(endings)
             self._endings = endings
         return self._endings
+
+    def _read_ending_shards(self) -> dict[str, dict[str, Any]]:
+        shards = {}
+        for path in self.workspace.glob(f"{_ENDING_PREFIX}*.json"):
+            shards.update(self._read_ending_file(path))
+        return shards
 
     def _consolidate_ending_shards(self) -> None:
         shards = list(self.workspace.glob(f"{_ENDING_PREFIX}*.json"))
@@ -2641,6 +2646,9 @@ class HostedChatRuntime:
             body = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return {}
+        return self._valid_endings(body)
+
+    def _valid_endings(self, body: Any) -> dict[str, dict[str, Any]]:
         if not isinstance(body, dict):
             return {}
         endings: dict[str, dict[str, Any]] = {}
@@ -3620,18 +3628,16 @@ class HostedChatRuntime:
             else:
                 path.unlink(missing_ok=True)
         path = self.workspace / _TURN_ENDINGS
-        if endings or local_only:
-            temporary = path.with_suffix(".tmp")
-            temporary.write_text(json.dumps({**endings, **local_only}), encoding="utf-8")
-            temporary.replace(path)
+        # Install the reconciled snapshot before discarding superseded local shards.
+        self._endings = {**self._valid_endings(endings), **local_only}
+        self._pending_endings = local_only
+        if self._endings:
+            self._write_dotfile(_TURN_ENDINGS, self._endings)
         else:
             path.unlink(missing_ok=True)
-        # Local records can include an ending whose coordinator append failed.
-        self._endings = None
-        self._pending_endings.clear()
-        for key, value in self._read_turn_endings().items():
-            if endings.get(key) == value:
-                self._pending_endings.pop(key, None)
+        for shard in self.workspace.glob(f"{_ENDING_PREFIX}*.json"):
+            if all(key in endings for key in self._read_ending_file(shard)):
+                shard.unlink(missing_ok=True)
         self.conversation = self._conversation()
 
     def _provider_sessions(self) -> dict[str, str]:
