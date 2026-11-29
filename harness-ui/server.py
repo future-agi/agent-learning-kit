@@ -35,9 +35,10 @@ from pydantic import BaseModel  # noqa: E402
 from fi.alk.harness import sessions  # noqa: E402
 from fi.alk.harness.chat import Conversation  # noqa: E402
 from fi.alk.harness.config import chosen_model, credentials_hint  # noqa: E402
-from fi.alk.harness.run import run_suite  # noqa: E402
+from fi.alk.harness.run import LocalAgent, RepositoryChatTarget, run_suite  # noqa: E402
 from fi.alk.harness.scenarios import load as load_scenarios  # noqa: E402
 from fi.alk.harness.understand import load as load_contract  # noqa: E402
+from fi.alk.harness.world.snapshot import require_source_implementation  # noqa: E402
 
 app = FastAPI(title="harness")
 
@@ -385,8 +386,21 @@ async def run_scenarios(said: Said):
     out = current.path if current else None
     contract = load_contract(out) if out else None
     scenarios = load_scenarios(out) if out else []
-    if not contract or not scenarios:
-        return JSONResponse({"error": "nothing to run yet: need a contract and scenarios"}, 400)
+    if out is None or not contract or not scenarios:
+        return JSONResponse(
+            {"error": "nothing to run yet: need a contract and scenarios"}, 400
+        )
+
+    target = LocalAgent.key
+    try:
+        require_source_implementation(out)
+        if contract.runtime or contract.tool_entrypoints or contract.implementation:
+            if contract.modality == "voice":
+                raise ValueError("Repository voice agents require the voice runner.")
+            RepositoryChatTarget.require_interface(contract)
+            target = RepositoryChatTarget.key
+    except (OSError, RuntimeError, ValueError) as failed:
+        return JSONResponse({"error": str(failed)}, status_code=400)
 
     only = [name for name in said.text.split() if name]
     chosen = [s for s in scenarios if s.name in only] if only else scenarios
@@ -409,7 +423,14 @@ async def run_scenarios(said: Said):
                 }})())
 
         async with busy:
-            await run_suite(chosen, contract, out, on_result=result, on_exchange=exchange)
+            await run_suite(
+                chosen,
+                contract,
+                out,
+                target=target,
+                on_result=result,
+                on_exchange=exchange,
+            )
 
     return StreamingResponse(_stream_turn(run), media_type="text/event-stream")
 
