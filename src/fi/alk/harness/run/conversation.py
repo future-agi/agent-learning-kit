@@ -132,7 +132,7 @@ class Transcript:
         over says nothing about the agent, and scoring it as a failure is how a harness invents
         findings.
         """
-        return [call for call in self.calls if not call.ok and not call.refused]
+        return [call for call in self.calls if call.ok is False and not call.refused]
 
 
 # What the simulated person is asked for on the turn that has no conversation behind it. It says

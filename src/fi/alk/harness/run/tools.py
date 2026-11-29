@@ -327,6 +327,7 @@ def run_tools(
         schema({"concurrency": int, "model": str}, []),
     )
     async def run_simulation(args: dict[str, Any]) -> dict[str, Any]:
+        from .grade import pass_summary
         from .simulation import simulate
 
         if authenticity_error:
@@ -353,13 +354,16 @@ def run_tools(
             on_case_done=produced.append,
         )
         results[:] = load_results(destination)
+        grades = pass_summary(
+            summary["passed"], summary["scenarios"], summary.get("unrunnable", 0)
+        )
         lines = [
-            f"{summary['run_id']}: {summary['passed']}/{summary['scenarios']} passed "
+            f"{summary['run_id']}: {grades} "
             f"in {summary['seconds']}s, ${summary['spent_usd']}",
             "",
         ]
         for one in summary["results"]:
-            mark = "PASS" if one["passed"] else "FAIL"
+            mark = "VOID" if one["problems"] else ("PASS" if one["passed"] else "FAIL")
             note = f"  {one['problems'][0]}" if one["problems"] else ""
             audio = "  [recording]" if one["recording"] else ""
             lines.append(

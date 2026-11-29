@@ -105,6 +105,7 @@ def every_run(destination: Path) -> list[dict[str, Any]]:
                     "finished": False,
                     "scenarios": len(done),
                     "passed": sum(1 for one in done if one.get("passed")),
+                    "unrunnable": sum(bool(one["problems"]) for one in done),
                     "seconds": round(sum(one.get("seconds") or 0 for one in done), 1),
                     "results": done,
                 }
@@ -289,7 +290,7 @@ async def simulate(
         # A scenario that could not be executed is an infrastructure/harness outcome, not a
         # weak-agent grade.  The CLI and hosted worker use this count to keep those two result
         # classes distinct all the way to the platform.
-        "unrunnable": sum(1 for one in results if one.problems),
+        "unrunnable": sum(one.unrunnable for one in results),
         "spent_usd": round(sum(one.spent_usd for one in results), 4),
         # Averaged across the scenarios that reported them, so a suite has one line per metric
         # rather than a number nobody compares. Only over the runs that actually measured it:
@@ -474,8 +475,9 @@ async def _typed_to(
     transcript = await converse(
         agent, scenario, contract, world_root=world_root, model=roles["user"]
     )
-    if require_tool_workflow and not transcript.calls:
-        return _missing_tool_evidence(scenario, transcript)
+    ungraded = ungraded_tool_result(scenario, transcript, require_tool_workflow)
+    if ungraded is not None:
+        return ungraded
     catalogue = load_catalogue(world_root)
     settled = grade_sub_goals(world, scenario, catalogue, transcript.calls)
     ending = ", ".join(
@@ -499,7 +501,6 @@ async def _typed_to(
         state_failures=[f"{one.name}: {one.said}" for one in settled if not one.held],
         conduct=judgements,
         checkpoints=checkpoints(settled, judgements),
-        crashes=[f"{call.name}: {call.error}" for call in transcript.crashed()],
         ended=transcript.ended,
         turns=len(transcript.exchanges),
         calls=len(transcript.calls),
@@ -515,12 +516,26 @@ async def _typed_to(
     return result
 
 
-def _missing_tool_evidence(scenario: Scenario, transcript: Transcript) -> Result:
+def ungraded_tool_result(
+    scenario: Scenario, transcript: Transcript, require_tool_workflow: bool = False
+) -> Result | None:
+    crashes = [f"{call.name}: {call.error}" for call in transcript.crashed()]
+    if crashes:
+        ended = "world_failed"
+        problems = [f"world_failed: {crash}" for crash in crashes]
+    elif require_tool_workflow and not transcript.calls:
+        ended = "evidence_missing"
+        problems = ["evidence_missing: required tool workflow captured no tool calls"]
+    else:
+        return None
     return Result(
         scenario=scenario.name,
         tests=scenario.tests,
-        problems=["evidence_missing: required tool workflow captured no tool calls"],
-        ended="evidence_missing",
+        problems=problems,
+        ended=ended,
+        crashes=crashes,
+        calls=len(transcript.calls),
+        calls_detail=_calls_of(transcript.calls),
         turns=len(transcript.exchanges),
         spent_usd=transcript.spent_usd,
         transcript=transcript.spoken(),
@@ -750,7 +765,8 @@ async def _spoken_to(
     # In that case the bound world is still exact evidence: setup calls were cleared in prepare,
     # caller hydration uses record=False, and every remaining call arrived through this call's
     # private webhook. Do not erase that evidence merely because the optional trace is absent.
-    if semantic:
+    # A worker trace cannot overrule a handler exception recorded by the world itself.
+    if semantic and not Transcript(calls=list(world.calls)).crashed():
         world.calls = semantic
     spoken = str(case.get("transcript") or "")
     # Every track that exists, copied in beside the result so a run is self-contained and the
@@ -785,8 +801,9 @@ async def _spoken_to(
         calls=list(world.calls),
         ended=str((case.get("metadata") or {}).get("status") or "finished"),
     )
-    if require_tool_workflow and not world.calls:
-        result = _missing_tool_evidence(scenario, spoken_transcript)
+    ungraded = ungraded_tool_result(scenario, spoken_transcript, require_tool_workflow)
+    if ungraded is not None:
+        result = ungraded
         result.exchanges = _timed_exchanges(
             spoken_transcript.exchanges, spoken_times(case)
         )

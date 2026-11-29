@@ -126,6 +126,11 @@ class Result:
         return [item for item in self.conduct if item.unmeasured]
 
     @property
+    def unrunnable(self) -> bool:
+        """Whether execution failed in the world rather than in the submitted agent."""
+        return bool(self.crashes or self.problems)
+
+    @property
     def passed(self) -> bool:
         # A result with no checkpoint at all measured nothing, so it cannot have passed. Reaching
         # here means every sub-goal this scenario named went missing between writing it and running
@@ -135,8 +140,7 @@ class Result:
             bool(self.checkpoints)
             and not self.state_failures
             and not self.conduct_failures
-            and not self.crashes
-            and not self.problems
+            and not self.unrunnable
         )
 
     @property
@@ -145,7 +149,7 @@ class Result:
 
     def line(self) -> str:
         mark = "PASS" if self.passed else "FAIL"
-        if self.crashes:
+        if self.unrunnable:
             mark = "VOID"
         scored = (
             f"{self.met}/{len(self.checkpoints)} checkpoints"
@@ -594,12 +598,16 @@ def checkpoints(settled: list[Outcome], judged: list[Judgement]) -> list[Checkpo
     return checks
 
 
+def pass_summary(passed: int, total: int, unrunnable: int) -> str:
+    graded = total - unrunnable
+    grade = f"{passed}/{graded} scenarios passed" if graded else "no gradable scenarios"
+    return f"{grade}, {unrunnable} unrunnable" if unrunnable else grade
+
+
 def summarise(results: list[Result]) -> str:
     passed = [result for result in results if result.passed]
-    void = [result for result in results if result.crashes]
     lines = [
-        f"{len(passed)}/{len(results)} scenarios passed"
-        + (f", {len(void)} void (the world crashed)" if void else ""),
+        pass_summary(len(passed), len(results), sum(r.unrunnable for r in results)),
         "",
     ]
     for result in results:
@@ -630,6 +638,7 @@ def as_json(results: list[Result]) -> str:
                 "scenario": result.scenario,
                 "tests": result.tests,
                 "passed": result.passed,
+                "unrunnable": result.unrunnable,
                 "ended": result.ended,
                 "turns": result.turns,
                 "calls": result.calls,
