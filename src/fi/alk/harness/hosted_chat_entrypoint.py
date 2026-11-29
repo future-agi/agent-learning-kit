@@ -2750,6 +2750,17 @@ class HostedChatRuntime:
 
         journal = self._read_journal()
         state = str(journal.get(message_id) or "")
+        if self._control_only() and state not in {"completed", "ended"}:
+            # Older writers could stop after persisting the ending but before its
+            # journal write. Redelivery tells us whether a failed turn was a rebuild.
+            ending = self._read_turn_endings().get(message_id)
+            if ending is not None:
+                if ending["outcome"] == "success":
+                    journal[message_id] = "completed"
+                    self._write_journal(journal)
+                else:
+                    self._journal_unsuccessful(journal, message_id)
+                state = journal[message_id]
         if state == "completed":
             if self._nudge is not None:
                 # The turn's final workspace, holding its result, is what lands.
@@ -3577,7 +3588,29 @@ class HostedChatRuntime:
         entries = body.get("entries") or []
         if not entries:
             return
-        files = entries[-1]["files"]
+        # Each entry holds only the endings added since the one before it.
+        endings: dict[str, Any] = {}
+        for entry in entries:
+            added = (entry.get("files") or {}).get(_TURN_ENDINGS)
+            if isinstance(added, dict):
+                endings.update(added)
+        files = dict(entries[-1]["files"])
+        # Take the local pair before replacing either file. Only a turn with a
+        # durable ending absent from the coordinator can bring its marker along.
+        local_only = {
+            key: value
+            for key, value in self._read_turn_endings().items()
+            if key not in endings
+        }
+        if local_only:
+            journal = self._read_journal()
+            terminal = {
+                key: journal[key]
+                for key in local_only
+                if journal.get(key) in {"completed", "ended"}
+            }
+            if terminal:
+                files[_JOURNAL] = {**files.get(_JOURNAL, {}), **terminal}
         for name in (_JOURNAL, _PENDING_QUESTION):
             path = self.workspace / name
             if name in files:
@@ -3586,16 +3619,10 @@ class HostedChatRuntime:
                 temporary.replace(path)
             else:
                 path.unlink(missing_ok=True)
-        # Each entry holds only the endings added since the one before it.
-        endings: dict[str, Any] = {}
-        for entry in entries:
-            added = (entry.get("files") or {}).get(_TURN_ENDINGS)
-            if isinstance(added, dict):
-                endings.update(added)
         path = self.workspace / _TURN_ENDINGS
-        if endings:
+        if endings or local_only:
             temporary = path.with_suffix(".tmp")
-            temporary.write_text(json.dumps(endings), encoding="utf-8")
+            temporary.write_text(json.dumps({**endings, **local_only}), encoding="utf-8")
             temporary.replace(path)
         else:
             path.unlink(missing_ok=True)

@@ -1721,6 +1721,57 @@ def _lose_then_replay(
     return [event for event in client.events if event["kind"] == "turn_completed"]
 
 
+@pytest.mark.parametrize(
+    ("kind", "outcome", "local_marker", "legacy", "terminal"),
+    [
+        ("user_message", "failed", "completed", True, "completed"),
+        ("nudge", "interrupted", "ended", False, "ended"),
+        ("user_message", "interrupted", "retried", False, "completed"),
+        ("nudge", "failed", "retried", True, "ended"),
+        ("nudge", "success", "retried", False, "completed"),
+    ],
+)
+def test_restart_pairs_local_undelivered_ending_with_terminal_marker(
+    tmp_path, monkeypatch, kind, outcome, local_marker, legacy, terminal
+):
+    client = LosingClient(control_only=True)
+    client.lost = True  # Redelivery succeeds.
+    journal, aggregate = ".futureagi-conversation.json", ".futureagi-turn-endings.json"
+    entries = client.sessions["futureagi-coordinator-state"] = [
+        {"files": {journal: {"turn": "retried", "remote": "completed"}}}
+    ]
+    runtime = _runtime(tmp_path, client, monkeypatch)
+    monkeypatch.setattr(runtime, "_turn_usage", lambda: {"usage": {"tokens_in": 13}})
+    ending = runtime._end_turn("turn", outcome)
+    if legacy:
+        next(tmp_path.glob(".futureagi-turn-ending-*.json")).unlink()
+        (tmp_path / aggregate).write_text(json.dumps({"turn": ending}))
+    runtime._write_journal({"turn": local_marker, "unrelated": "completed"})
+
+    restarted = _runtime(tmp_path, client, monkeypatch)
+    asyncio.run(restarted._restore_coordinator_state())
+    if local_marker in {"completed", "ended"}:
+        assert restarted._read_journal()["turn"] == local_marker
+    asyncio.run(
+        restarted._handle(
+            {"sequence": 1, "message_id": "turn", "kind": kind, "payload": {}}
+        )
+    )
+    assert restarted._read_journal() == {"turn": terminal, "remote": "completed"}
+    expected = {**ending, "replayed": True} if terminal == "completed" else ending
+    assert client.events[-1]["payload"] == expected
+    assert not any(e["kind"] == "turn_interrupted" for e in client.events)
+    assert any(e["kind"] == "checkpoint_committed" for e in client.events) == (
+        kind == "nudge" and terminal == "completed"
+    )
+    asyncio.run(restarted._checkpoint())
+    assert any(
+        e["files"].get(aggregate) == {"turn": ending}
+        and e["files"][journal]["turn"] == terminal
+        for e in entries
+    )
+
+
 def test_a_turn_whose_ending_was_lost_replays_its_usage_after_a_restart(
     tmp_path, monkeypatch
 ):
