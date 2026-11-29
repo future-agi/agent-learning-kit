@@ -735,7 +735,9 @@ def _eval_cli(args: Sequence[str]) -> int:
 
     try:
         command = get_command(app)
-        command.main(
+        # Outside standalone mode Click returns a command's exit code (typer.Exit)
+        # instead of raising SystemExit, so it is passed on here.
+        result = command.main(
             args=list(args),
             prog_name="agent-learn eval-cli",
             standalone_mode=False,
@@ -749,7 +751,7 @@ def _eval_cli(args: Sequence[str]) -> int:
             return int(exit_code) if isinstance(exit_code, int) else 1
         print(f"agent-learn eval-cli: {exc}", file=sys.stderr)
         return 1
-    return 0
+    return result if isinstance(result, int) and not isinstance(result, bool) else 0
 
 
 def _run(args: Sequence[str]) -> int:
