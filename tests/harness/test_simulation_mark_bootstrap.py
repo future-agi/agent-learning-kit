@@ -870,7 +870,11 @@ print(json.dumps({
         _export_run(
             tmp_path,
             script,
-            {"FI_BASE_URL": COLLECTOR, "FI_GRPC_URL": "elsewhere.test:4317"},
+            {
+                "FI_BASE_URL": COLLECTOR,
+                "FI_GRPC_URL": "elsewhere.test:4317",
+                "FI_ALLOW_INSECURE_HTTP": "1",
+            },
         )
     )
 
@@ -900,7 +904,12 @@ print(json.dumps({
     "grpc_env": no_ingest(sent(GRPCSpanExporter(insecure=True))),
 }))
 """
-    elsewhere = {"FI_BASE_URL": "http://elsewhere.test:4318", "FI_GRPC_URL": "elsewhere.test:4317"}
+    elsewhere = {
+        "FI_BASE_URL": "http://elsewhere.test:4318",
+        "FI_GRPC_URL": "elsewhere.test:4317",
+        # These tests cover key selection, not the destination's transport policy.
+        "FI_ALLOW_INSECURE_HTTP": "1",
+    }
     reported = _reported(_export_run(tmp_path, script, elsewhere))
 
     assert reported == {"http": True, "grpc": True, "http_env": True, "grpc_env": True}
@@ -918,7 +927,12 @@ print(json.dumps({
     "grpc": sent(GRPCSpanExporter(endpoint="elsewhere.test:4317", insecure=True, headers=theirs)),
 }))
 """
-    elsewhere = {"FI_BASE_URL": "http://elsewhere.test:4318", "FI_GRPC_URL": "elsewhere.test:4317"}
+    elsewhere = {
+        "FI_BASE_URL": "http://elsewhere.test:4318",
+        "FI_GRPC_URL": "elsewhere.test:4317",
+        # These tests cover key selection, not the destination's transport policy.
+        "FI_ALLOW_INSECURE_HTTP": "1",
+    }
     hooked = _reported(_export_run(tmp_path, script, elsewhere))
     unhooked = _reported(
         _run(
@@ -947,7 +961,11 @@ print(json.dumps({
     "http_explicit": kept(explicit, {**ours, "x-team": "a"}),
 }))
 """
-    collector = {"FI_BASE_URL": COLLECTOR, "FI_GRPC_URL": "collector.test:4318"}
+    collector = {
+        "FI_BASE_URL": COLLECTOR,
+        "FI_GRPC_URL": "collector.test:4318",
+        "FI_ALLOW_INSECURE_HTTP": "1",
+    }
     reported = _reported(_export_run(tmp_path, script, collector))
 
     assert reported == {"grpc": True, "grpc_env": True, "http_explicit": True}
@@ -959,7 +977,11 @@ def test_traceai_headers_that_cannot_be_read_send_the_ingest_key_and_log_the_fai
     script = TRACEAI + """
 print(json.dumps(sent(HTTPSpanExporter(headers=42))))
 """
-    result = _export_run(tmp_path, script, {"FI_BASE_URL": COLLECTOR})
+    result = _export_run(
+        tmp_path,
+        script,
+        {"FI_BASE_URL": COLLECTOR, "FI_ALLOW_INSECURE_HTTP": "1"},
+    )
     reported = _reported(result)
 
     assert {key: reported.get(key) for key in OUR_AUTH} == OUR_AUTH
