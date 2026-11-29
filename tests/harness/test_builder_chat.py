@@ -1915,6 +1915,39 @@ def test_workspace_mode_restores_control_shards_before_archiving(
         asyncio.run(workspace._run_platform_simulation({}))
 
 
+def test_workspace_checkpoint_retries_unread_ending_shard(tmp_path, monkeypatch):
+    control = _runtime(tmp_path, LosingClient(control_only=True), monkeypatch)
+    ending = control._end_turn("retry", "interrupted")
+    shard, = tmp_path.glob(".futureagi-turn-ending-*.json")
+    original = shard.read_bytes()
+    client = BuilderClient()
+    workspace = _runtime(tmp_path, client, monkeypatch)
+    read_text = Path.read_text
+
+    def fail_shard_read(path, *args, **kwargs):
+        if path == shard:
+            raise OSError("transient shard read failure")
+        return read_text(path, *args, **kwargs)
+
+    archived = []
+
+    async def archive(root):
+        archived.append(json.loads((root / ".futureagi-turn-endings.json").read_text()))
+        return {}
+
+    monkeypatch.setattr(client, "checkpoint", archive)
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "read_text", fail_shard_read)
+        with pytest.raises(OSError, match="transient shard read failure"):
+            asyncio.run(workspace._checkpoint())
+    assert shard.read_bytes() == original
+    assert not archived
+
+    asyncio.run(workspace._checkpoint())
+    assert archived == [{"retry": ending}]
+    assert not shard.exists()
+
+
 def test_workspace_checkpoint_archives_one_ending_file_and_replays_turns(tmp_path, monkeypatch):
     import io
     import tarfile

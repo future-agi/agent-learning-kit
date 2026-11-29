@@ -2696,7 +2696,7 @@ class HostedChatRuntime:
     def _read_ending_file(self, path: Path) -> Any:
         try:
             return json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        except (FileNotFoundError, ValueError):
             return {}
 
     def _valid_endings(self, body: Any) -> dict[str, dict[str, Any]]:
