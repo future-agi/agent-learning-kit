@@ -1624,7 +1624,9 @@ def _sealed_tree(tmp_path: Path, monkeypatch, capabilities: dict, kind=None) -> 
         encoding="utf-8",
     )
     manifest = SimpleNamespace(
-        runtime=SimpleNamespace(kind=kind or RuntimeKindV2.PROCESS), capabilities=capabilities
+        runtime=SimpleNamespace(kind=kind or RuntimeKindV2.PROCESS),
+        capabilities=capabilities,
+        metadata={},
     )
     monkeypatch.setattr(bundle_v2, "load_bundle_v2", lambda path: manifest)
     return authoring

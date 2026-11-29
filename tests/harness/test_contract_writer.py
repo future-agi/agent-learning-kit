@@ -1433,9 +1433,11 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
      "_probe_runtime_readiness"): (1, _READS + " (the readiness record)"),
     ("fi.alk.harness.authoring_runtime_validation", "validate_once", "author_invariants"): (
         1, _READS + " (the invariants file)"),
-    ("fi.alk.harness.authoring_runtime_validation", "validate_once", "probe_chat_ingress"): (
+    ("fi.alk.harness.authoring_runtime_validation", "validate_once.check_chat", "_probe_runtime_readiness"): (
+        1, _READS + " (the readiness record when no case has a valid setup)"),
+    ("fi.alk.harness.authoring_runtime_validation", "validate_once.check_chat", "probe_chat_ingress"): (
         1, _READS + " (the ingress probe record)"),
-    ("fi.alk.harness.authoring_runtime_validation", "validate_once", "probe_chat_workflow"): (
+    ("fi.alk.harness.authoring_runtime_validation", "validate_once.check_chat", "probe_chat_workflow"): (
         1, _READS + " (the workflow probe record)"),
     # Added by dev's actors (2aed5a4d): pre_run.refresh_stale rewrites a scenario's pre_run session
     # in its scenario.json when the actor record changed; pre_run.py never names the contract.
@@ -1456,16 +1458,16 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
         1, _READS + " (the runtime workspace's job and secrets copy)"),
     ("fi.alk.harness.authoring_runtime_validation", "prove_on_sealed_runtime", "prove_live"): (
         1, _READS + " (the live proofs file)"),
-    ("fi.alk.harness.authoring_runtime_validation", "validate_once", "record_tool_routing"): (
+    ("fi.alk.harness.authoring_runtime_validation", "validate_once.check_chat", "record_tool_routing"): (
         1, _READS + " (the tool routing observations)"),
-    ("fi.alk.harness.authoring_runtime_validation", "validate_once", "request_uncovered_tools"): (
+    ("fi.alk.harness.authoring_runtime_validation", "validate_once.check_chat", "request_uncovered_tools"): (
         1, _READS + " (the tool requests ledger and the routing observations)"),
     ("fi.alk.harness.authoring_runtime_validation", "_validate_and_repair", "record"): (
         2, _READS + " (the check's failure record, failure_record.record)"),
     ("fi.alk.harness.hosted_agent_reading", "_read", "write_text"): (
         1, _READS + " (the agent reading's document, agent.json)"),
     ("fi.alk.harness.authoring_runtime_validation", "validate_once", "write_text"): (
-        1, _READS + " (validation records)"),
+        2, _READS + " (generic-harness/setup-checks-passed.json and the bundle's manifest.json)"),
     ("fi.alk.harness.bundle_author_v2", "_reuse_certified_bundle", "Path.rename"): (
         3, _READS + " (its digest); moves bundle folders"),
     ("fi.alk.harness.bundle_author_v2", "_reuse_certified_bundle", "shutil.copy2"): (
