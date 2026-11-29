@@ -111,29 +111,31 @@ class Session:
 
 
 def _runs(path: Path) -> list[dict[str, Any]]:
-    # A completed timestamped simulation is the authoritative run record.  ``runs.json`` is the
-    # compatibility file written by the older chat/local runner and may still be present after a
-    # voice simulation.  Looking at it first made the Runs tab keep showing a discarded local
-    # attempt while the Simulations page correctly showed the newer WebRTC calls.
-    modern = sorted((path / "runs").glob("run-*/run.json"))
-    if modern:
+    # The local runner rewrites runs.json, while simulations and WebRTC campaigns
+    # keep separate completion files. Compare completion times across all layouts.
+    records = [
+        *(path / "runs").glob("run-*/run.json"),
+        *(path / "webrtc-runs").glob("run_*/results.json"),
+    ]
+    local = path / "runs.json"
+    if local.is_file():
+        records.append(local)
+    if not records:
+        return []
+    # Prefer the richer timestamped report on filesystems with coarse timestamps.
+    found = max(
+        records,
+        key=lambda p: (
+            p.stat().st_mtime_ns,
+            p.name == "run.json",
+            p.name == "runs.json",
+            p.parent.name,
+        ),
+    )
+    if found.name == "run.json":
         from .run.simulation import read_run
 
-        newest = modern[-1]
-        return list(read_run(path, newest.parent.name).get("scenarios") or [])
-
-    found = path / "runs.json"
-    if not found.exists():
-        # The suite runner writes one rich timestamped folder per suite. The RL Environment's
-        # Runs tab predates that layout and reads this flattened view; without the bridge, the
-        # Simulations page showed the call while the adjacent Runs tab and stage badge said zero.
-        # Native WebRTC campaigns preserve richer per-case artifacts in timestamped folders.
-        # Show the newest completed campaign in the same Runs tab instead of making a
-        # successful external call campaign look as though nothing has ever run.
-        batches = sorted((path / "webrtc-runs").glob("run_*/results.json"))
-        if not batches:
-            return []
-        found = batches[-1]
+        return list(read_run(path, found.parent.name).get("scenarios") or [])
     try:
         loaded = json.loads(found.read_text(encoding="utf-8"))
         if not isinstance(loaded, list):
