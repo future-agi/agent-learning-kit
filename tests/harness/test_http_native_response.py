@@ -397,6 +397,22 @@ def test_response_event_ids_deduplicate_history_per_thread(native_app):
     first, repeated = invoke(wrapper), invoke(wrapper)
     assert len(first.metadata["native_completed_tools"]) == 1
     assert repeated.metadata["native_completed_tools"] == []
+
+
+def test_response_event_id_with_changed_payload_is_not_deduplicated(native_app):
+    base, state = native_app
+    state["payload"] = copy.deepcopy(PAIR_PAYLOAD)
+    wrapper = create_chat_wrapper(
+        interface(completed_tools=None, completed_tool_events=EVENTS),
+        base,
+        secret_values={},
+    )
+    first = invoke(wrapper)
+    state["payload"]["output"][1]["output"] = "fixture 60"
+    changed = invoke(wrapper)
+
+    assert first.metadata["native_completed_tools"][0]["result"] == "fixture 84"
+    assert changed.metadata["native_completed_tools"][0]["result"] == "fixture 60"
     other_thread = asyncio.run(
         wrapper.call(
             AgentInput(thread_id="other", messages=[], new_message={"content": "read"})

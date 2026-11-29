@@ -37,6 +37,10 @@ from fi.simulate.agent.wrapper import (
 from fi.simulate.agent.wrapper import AgentWrapper
 
 
+def _event_fingerprint(*values: Any) -> str:
+    return json.dumps(values, sort_keys=True, separators=(",", ":"), default=str)
+
+
 def validate_http_headers(values: Mapping[str, str]) -> dict[str, str]:
     forbidden = {
         "host",
@@ -255,6 +259,7 @@ class HTTPAgentWrapper(AgentWrapper):
             self._setup_secret_values[name] = value
         self._correlation_id: str | None = None
         self._observed_event_ids: set[tuple[str, str]] = set()
+        self._observed_event_fingerprints: dict[tuple[str, str], str] = {}
         self._response_text = ""
         self._response_status = 0
         self._setup_complete = False
@@ -1052,8 +1057,6 @@ class HTTPAgentWrapper(AgentWrapper):
             identity = ("response:" + str(thread_id), key)
             if spec.id_path:
                 identities.add(key)
-            if spec.id_path and identity in self._observed_event_ids:
-                continue
             if (
                 not isinstance(name, str)
                 or not name.strip()
@@ -1064,6 +1067,15 @@ class HTTPAgentWrapper(AgentWrapper):
                 raise ValueError("invalid completed tool row")
             result_error = _tool_result_error(result, spec.result_error_path)
             json.dumps([arguments, result], allow_nan=False)
+            fingerprint = _event_fingerprint(
+                name, arguments, result, error, result_error
+            )
+            if (
+                spec.id_path
+                and identity in self._observed_event_ids
+                and self._observed_event_fingerprints.get(identity) == fingerprint
+            ):
+                continue
             completed.append(
                 {
                     "name": name,
@@ -1074,6 +1086,8 @@ class HTTPAgentWrapper(AgentWrapper):
                     **({"id": key} if key else {}),
                 }
             )
+            if spec.id_path:
+                self._observed_event_fingerprints[identity] = fingerprint
         if spec.id_path:
             observed = {("response:" + str(thread_id), key) for key in identities}
             if len(self._observed_event_ids) + len(observed) > 10000:
@@ -1209,8 +1223,6 @@ class HTTPAgentWrapper(AgentWrapper):
         identities = set()
         for key, action in actions.items():
             identity = (correlation, key)
-            if correlation is not None and identity in self._observed_event_ids:
-                continue
             name = _select_response_value(action, spec.name_path)
             arguments = _select_response_value(action, spec.arguments_path)
             if isinstance(arguments, str):
@@ -1244,6 +1256,15 @@ class HTTPAgentWrapper(AgentWrapper):
                 False if failure else _tool_result_error(result, spec.result_error_path)
             )
             json.dumps([arguments, result], allow_nan=False)
+            fingerprint = _event_fingerprint(
+                name, arguments, result, error, result_error
+            )
+            if (
+                correlation is not None
+                and identity in self._observed_event_ids
+                and self._observed_event_fingerprints.get(identity) == fingerprint
+            ):
+                continue
             completed.append(
                 {
                     "name": name,
@@ -1256,6 +1277,7 @@ class HTTPAgentWrapper(AgentWrapper):
             )
             if correlation is not None:
                 identities.add(identity)
+                self._observed_event_fingerprints[identity] = fingerprint
         if len(self._observed_event_ids) + len(identities) > 10000:
             raise _ResponseFailure(
                 "tool_events",
