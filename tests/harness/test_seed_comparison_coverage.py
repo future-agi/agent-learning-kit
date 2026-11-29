@@ -35,3 +35,20 @@ def test_seed_receipt_identifies_incomplete_table_comparison(
     assert receipt["against"] == "sealed_seed"
     assert receipt["tables"] == []
     assert receipt["skipped"] == [{"table": "orders", "why": "over 5000 rows"}]
+
+
+def test_changed_covered_table_proves_difference_despite_skipped_table():
+    orders = (["id"], [{"id": i} for i in range(world_snapshot.MAX_ROWS + 1)])
+
+    def digest(value):
+        return world_snapshot.digest(
+            world_snapshot.from_rows(
+                {"orders": orders, "settings": (["id"], [{"id": 1, "v": value}])}
+            )
+        )
+
+    assert world_snapshot.start_state(digest("a"), digest("b")) == {
+        "state": "differs",
+        "tables": ["settings"],
+        "skipped": [{"table": "orders", "why": "over 5000 rows"}],
+    }

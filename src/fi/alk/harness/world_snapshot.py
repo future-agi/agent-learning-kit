@@ -182,7 +182,7 @@ def start_state(
         )
     if gaps:
         return {
-            "state": "unknown",
+            "state": "differs" if tables else "unknown",
             "tables": tables,
             "skipped": [{"table": name, "why": why} for name, why in gaps],
         }
