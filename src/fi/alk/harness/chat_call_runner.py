@@ -408,7 +408,12 @@ def chat_door(
 
     def handle(call: Any) -> tuple[bool, Any, str] | None:
         made = len(getattr(world, "calls", []))
-        result = world.handle_tool_call({"name": call.name, "arguments": call.arguments})
+        tool_call = {"name": call.name, "arguments": call.arguments}
+        if isinstance(world, GeneratedWorld) and call.actor == AGENT:
+            # Let the door record a generated handler crash as its executor fault, not as a rule refusal.
+            result = world.handle_tool_call(tool_call, raise_on_crash=True)
+        else:
+            result = world.handle_tool_call(tool_call)
         if call.actor != AGENT and hasattr(world, "calls"):
             # An actor's action is in the action log, never in the agent's own calls that grading reads.
             del world.calls[made:]

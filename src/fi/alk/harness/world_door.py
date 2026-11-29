@@ -1266,7 +1266,6 @@ class WorldDoor:
                 fault=fault,
                 status=504,
                 body=None,
-                refusal_code=None,
                 original=_response(ran),
             )
             self._write(call, logged, key=key, wait=True)
