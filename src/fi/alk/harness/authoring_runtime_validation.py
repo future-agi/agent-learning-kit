@@ -1317,6 +1317,10 @@ async def validate_once(
                     if not suite:
                         if not held_invariants:
                             raise RuntimeValidationError("environment", "Chat readiness requires a representative scenario")
+                        # Setup checks may have changed the world before every scenario was held. Start
+                        # the readiness probe from a fresh runtime baseline, rather than capturing that
+                        # mutated state as the baseline the probe is meant to certify.
+                        await provider.reset(runtime, work_directory=work)
                         # All cases will produce error receipts. Prove ingress without any invalid setup.
                         await _probe_runtime_readiness(
                             job=job, source=source, authoring=authoring, manifest=manifest, contract=contract,
@@ -1501,6 +1505,14 @@ async def validate_once(
                 flush=True,
             )
             runnable = [one for one in scenarios if one.scenario_key not in held_invariants]
+            if generic and held_invariants:
+                # The held-case metadata is part of the sealed bundle identity. Publish that
+                # identity before chat readiness, whose receipt must carry the digest of the
+                # bundle that will ultimately be frozen.
+                manifest = manifest.model_copy(
+                    update={"metadata": {**manifest.metadata, bundle_v2.SCENARIO_INVARIANT_FAILURES: held_invariants}}
+                )
+                manifest = manifest.model_copy(update={"digest": bundle_v2.seal_bundle_v2(manifest)})
             if run_seal:
                 chat_ingress = await check_chat(runnable)
             if not readiness_only:
@@ -1542,10 +1554,6 @@ async def validate_once(
                         "Final reset did not restore the certified baseline",
                     )
                 if held_invariants:
-                    manifest = manifest.model_copy(
-                        update={"metadata": {**manifest.metadata, bundle_v2.SCENARIO_INVARIANT_FAILURES: held_invariants}}
-                    )
-                    manifest = manifest.model_copy(update={"digest": bundle_v2.seal_bundle_v2(manifest)})
                     (bundle / bundle_v2.BUNDLE_V2_MANIFEST).write_text(manifest.model_dump_json(indent=2) + "\n")
                 _write_runtime_evidence(
                     job=job,
