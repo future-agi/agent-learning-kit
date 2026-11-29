@@ -2614,9 +2614,14 @@ class HostedChatRuntime:
                 version = self._ending_version(previous)
                 if version not in predecessors:
                     predecessors.append(version)
-            self._write_dotfile(name, {
-                "version": 1, "predecessors": predecessors, "endings": {message_id: ending},
-            })
+            self._write_dotfile(
+                name,
+                {
+                    "version": 1,
+                    "predecessors": predecessors,
+                    "endings": {message_id: ending},
+                },
+            )
             self._loose_ending_paths.add(self.workspace / name)
             self._pending_endings[message_id] = ending
         else:
@@ -2647,17 +2652,24 @@ class HostedChatRuntime:
         encoded = json.dumps(ending, sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(encoded.encode()).hexdigest()
 
-    def _read_ending_shard(self, path: Path) -> tuple[dict[str, dict[str, Any]], list[str] | None]:
+    def _read_ending_shard(
+        self, path: Path
+    ) -> tuple[dict[str, dict[str, Any]], list[str] | None]:
         body = self._read_ending_file(path)
         if isinstance(body, dict) and body.get("version") == 1:
             lineage = body.get("predecessors")
-            return self._valid_endings(body.get("endings")), lineage if isinstance(lineage, list) else []
+            return self._valid_endings(body.get("endings")), lineage if isinstance(
+                lineage, list
+            ) else []
         return self._valid_endings(body), None
 
     def _load_turn_endings(
-        self, remote: dict[str, dict[str, Any]],
+        self,
+        remote: dict[str, dict[str, Any]],
     ) -> tuple[dict[str, dict[str, Any]], list[Path]]:
-        endings = self._valid_endings(self._read_ending_file(self.workspace / _TURN_ENDINGS))
+        endings = self._valid_endings(
+            self._read_ending_file(self.workspace / _TURN_ENDINGS)
+        )
         endings.update(remote)
         superseded = []
         for path in self.workspace.glob(f"{_ENDING_PREFIX}*.json"):
@@ -3672,7 +3684,9 @@ class HostedChatRuntime:
         # A missing ending or a proven local replacement can bring its marker along.
         remote = self._valid_endings(endings)
         reconciled, superseded = self._load_turn_endings(remote)
-        local_only = {key: value for key, value in reconciled.items() if value != remote.get(key)}
+        local_only = {
+            key: value for key, value in reconciled.items() if value != remote.get(key)
+        }
         if local_only:
             journal = self._read_journal()
             terminal = {

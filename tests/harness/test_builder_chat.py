@@ -1776,9 +1776,11 @@ def test_restart_pairs_local_undelivered_ending_with_terminal_marker(
     )
     assert len(entries) == 2
     if kind == "user_message":
-        asyncio.run(restarted._handle(
-            {"sequence": 1, "message_id": "turn", "kind": kind, "payload": {}}
-        ))
+        asyncio.run(
+            restarted._handle(
+                {"sequence": 1, "message_id": "turn", "kind": kind, "payload": {}}
+            )
+        )
         assert len(entries) == 2  # Already stored: no second append.
 
 
@@ -1790,9 +1792,11 @@ def test_workspace_replays_control_shard_without_terminal_marker(tmp_path, monke
 
     client = BuilderClient()
     workspace = _runtime(tmp_path, client, monkeypatch)
-    asyncio.run(workspace._handle(
-        {"sequence": 1, "message_id": "turn", "kind": "user_message", "payload": {}}
-    ))
+    asyncio.run(
+        workspace._handle(
+            {"sequence": 1, "message_id": "turn", "kind": "user_message", "payload": {}}
+        )
+    )
     assert client.events[-1]["payload"] == {**ending, "replayed": True}
     assert workspace._read_journal()["turn"] == "completed"
 
@@ -1918,7 +1922,7 @@ def test_workspace_mode_restores_control_shards_before_archiving(
 def test_workspace_checkpoint_retries_unread_ending_shard(tmp_path, monkeypatch):
     control = _runtime(tmp_path, LosingClient(control_only=True), monkeypatch)
     ending = control._end_turn("retry", "interrupted")
-    shard, = tmp_path.glob(".futureagi-turn-ending-*.json")
+    (shard,) = tmp_path.glob(".futureagi-turn-ending-*.json")
     original = shard.read_bytes()
     client = BuilderClient()
     workspace = _runtime(tmp_path, client, monkeypatch)
@@ -2203,20 +2207,27 @@ def test_control_only_compaction_preserves_inflight_replacement(tmp_path, monkey
 
 
 @pytest.mark.parametrize("legacy", [False, True])
-def test_interrupted_restore_workspace_replay_keeps_remote_ending(tmp_path, monkeypatch, legacy):
+def test_interrupted_restore_workspace_replay_keeps_remote_ending(
+    tmp_path, monkeypatch, legacy
+):
     client = LosingClient(control_only=True)
     runtime = _runtime(tmp_path, client, monkeypatch)
     first = runtime._end_turn("retry", "failed")
     asyncio.run(runtime._checkpoint())
     stale = runtime._end_turn("retry", "interrupted")
     if legacy:
-        shard, = tmp_path.glob(".futureagi-turn-ending-*.json")
+        (shard,) = tmp_path.glob(".futureagi-turn-ending-*.json")
         shard.write_text(json.dumps({"retry": stale}))
     remote = {**first, "outcome": "success", "usage": {"tokens_in": 23}}
     name = ".futureagi-turn-endings.json"
-    client.sessions["futureagi-coordinator-state"].append({"files": {
-        name: {"retry": remote}, ".futureagi-conversation.json": {"retry": "completed"},
-    }})
+    client.sessions["futureagi-coordinator-state"].append(
+        {
+            "files": {
+                name: {"retry": remote},
+                ".futureagi-conversation.json": {"retry": "completed"},
+            }
+        }
+    )
     restarted = _runtime(tmp_path, client, monkeypatch)
     write = restarted._write_dotfile
 
@@ -2230,10 +2241,19 @@ def test_interrupted_restore_workspace_replay_keeps_remote_ending(tmp_path, monk
         asyncio.run(restarted._restore_coordinator_state())
     replay = BuilderClient()
     workspace = _runtime(tmp_path, replay, monkeypatch)
-    asyncio.run(workspace._handle({
-        "sequence": 1, "message_id": "retry", "kind": "user_message", "payload": {"content": "hello"},
-    }))
-    assert [event["payload"] for event in replay.events if event["kind"] == "turn_completed"] == [
+    asyncio.run(
+        workspace._handle(
+            {
+                "sequence": 1,
+                "message_id": "retry",
+                "kind": "user_message",
+                "payload": {"content": "hello"},
+            }
+        )
+    )
+    assert [
+        event["payload"] for event in replay.events if event["kind"] == "turn_completed"
+    ] == [
         {**remote, "replayed": True},
     ]
 
