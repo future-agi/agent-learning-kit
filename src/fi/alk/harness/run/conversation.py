@@ -122,6 +122,7 @@ class Transcript:
             lines.append(
                 f"{f'[{actor}] ' if actor else ''}{call.name}({call.arguments})"
                 f" -> {outcome}: {call.error or call.result}"
+                + (" [tool record truncated]" if call.truncated else "")
             )
         return "\n".join(lines)
 

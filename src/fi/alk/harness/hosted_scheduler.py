@@ -48,6 +48,7 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable, Mapping, Protocol, Sequence
 
 from . import observability
+from .check_evidence import check_calls
 from .job import FailureDomain, HarnessStage
 from .checks import check_reads, reference_of, takes_reference
 from .joint_judge import OFF_SCRIPT
@@ -791,9 +792,9 @@ async def _invoke(
     # executor was saturated; the world itself never touched anything).
     started_flag = threading.Event()
 
-    def _run() -> object:
+    def _run(phase_args: tuple[object, ...]) -> object:
         started_flag.set()
-        return fn(*args)
+        return fn(*phase_args)
 
     async def _call() -> object:
         from .isolated_process import run_json_worker
@@ -851,6 +852,11 @@ async def _invoke(
                     json.dumps(event, sort_keys=True),
                 )
             if "error" in result:
+                if result.get("evidence_unavailable"):
+                    # Never include a worker exception's text: it can contain private evidence.
+                    raise EvidenceUnavailable(
+                        f"{phase} could not read complete evidence"
+                    )
                 error_types = {
                     error.__name__: error
                     for error in (
@@ -878,10 +884,15 @@ async def _invoke(
         # the event loop afterward, where real suspension/cancellation actually works — this is
         # the kept "awaitable" branch.
         loop = asyncio.get_running_loop()
-        result = await loop.run_in_executor(executor, _run)
-        if inspect.isawaitable(result):
-            result = await result
-        return result
+        with contextlib.ExitStack() as stack:
+            phase_args = args
+            if phase == "check" and len(args) > 1 and isinstance(args[1], Sequence):
+                calls = stack.enter_context(check_calls(args[1]))
+                phase_args = (args[0], calls, *args[2:])
+            value = await loop.run_in_executor(executor, _run, phase_args)
+            if inspect.isawaitable(value):
+                value = await value
+            return value
 
     loop = asyncio.get_running_loop()
     started = loop.time()

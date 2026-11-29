@@ -138,6 +138,55 @@ def test_a_large_tool_result_is_cut_without_breaking_the_trace_line(
     assert record["arguments"] == {"query": "q" * 2000 + " [cut from 30000 characters]"}
 
 
+def test_truncation_survives_tool_trace_readers_and_evidence_views(
+    tmp_path: Path,
+) -> None:
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    from fi.alk.harness.call_runner import _upload_tool_trace, collect_file_tool_calls
+    from fi.alk.harness.judge import _dump_calls
+    from fi.alk.harness.process_runtime import EnvironmentRuntime, RuntimeState
+    from fi.alk.harness.run.conversation import Transcript
+    from fi.alk.harness.run.simulation import _calls_of, _semantic_calls
+    from fi.alk.harness.world.runtime import trace_row
+
+    records = _run_agent(
+        tmp_path,
+        "def search(n):\n    return 'x' * n\n",
+        ["search"],
+        "from agent import search\nsearch(20000)\nsearch(1)\n",
+    )
+    assert [r.get("truncated") for r in records] == [True, None]
+    path = tmp_path / "calls.jsonl"
+    runtime = EnvironmentRuntime(
+        runtime_id="trace-test",
+        world_index=0,
+        bundle_digest="sha256:" + "0" * 64,
+        state=RuntimeState.READY,
+        metadata={"tool_trace_path": str(path)},
+    )
+    calls = collect_file_tool_calls(runtime, strict=True)
+    local = _semantic_calls(path)
+    for batch in (calls, local):
+        assert [c.truncated for c in batch] == [True, False]
+        assert batch[0].result == records[0]["output"]
+    upload = AsyncMock()
+    asyncio.run(_upload_tool_trace(upload, calls, scenario_key="search", binding=None))
+    uploaded = [
+        json.loads(row) for row in upload.upload_artifact.call_args.args[0].splitlines()
+    ]
+    for rows in (
+        [trace_row(c) for c in calls],
+        _calls_of(local),
+        json.loads(_dump_calls(calls)),
+        uploaded,
+    ):
+        assert [row.get("truncated") for row in rows] == [True, None]
+    assert "truncated" in Transcript(calls=local).actions().splitlines()[0]
+    assert "truncated" not in Transcript(calls=local).actions().splitlines()[1]
+
+
 def test_a_cut_keeps_the_type_of_every_value_that_fits(tmp_path: Path) -> None:
     (tmp_path / "agent.py").write_text(
         "def list_slots(clinic_id, days):\n"

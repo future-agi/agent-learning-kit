@@ -750,6 +750,7 @@ def _call(call: Any) -> dict[str, Any]:
         "refused": bool(getattr(call, "refused", False)),
         "error": str(getattr(call, "error", "") or ""),
         **({"at": round(float(at), 1)} if at else {}),
+        **({"truncated": True} if getattr(call, "truncated", False) else {}),
     }
 
 

@@ -1207,6 +1207,7 @@ async def _upload_tool_trace(
                 "error": call.error,
                 "refused": call.refused,
                 "at": call.at,
+                **({"truncated": True} if call.truncated else {}),
             },
             sort_keys=True,
             default=str,
@@ -3282,10 +3283,12 @@ def _read_file_tool_calls(
             arguments = {}
         output = record.get("output")
         # The proxy's failure answer the agent's tool handed back as its value is a failed call, never a result.
-        failed = door_failure(_structured(output))
+        # The tracer already bounded this value. A second cut would remove its cut note.
+        value = _structured(output, already_bounded=record.get("truncated") is True)
+        failed = door_failure(value)
         is_error = bool(record.get("is_error", False)) or failed is not None
         raw_at = record.get("at")
-        result = None if is_error else _structured(output)
+        result = None if is_error else value
         if record.get("source") == _SPAN_SOURCE:
             if _langchain_arguments(arguments):
                 result = _unwrapped_result(result)
@@ -4105,7 +4108,7 @@ def _framework_message(result: Any) -> bool:
     )
 
 
-def _structured(value: Any) -> Any:
+def _structured(value: Any, *, already_bounded: bool = False) -> Any:
     """A tool result that arrives as the text of a dict or list is read back into one, so checks see one shape."""
     if not isinstance(value, str):
         return value
@@ -4118,7 +4121,7 @@ def _structured(value: Any) -> Any:
                 continue
             if isinstance(parsed, (dict, list)):
                 return parsed
-    return _truncate(value)
+    return value if already_bounded else _truncate(value)
 
 
 def _truncate(value: str, *, limit: int = _RESULT_TRUNCATE_CHARS) -> str:
