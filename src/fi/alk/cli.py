@@ -746,6 +746,10 @@ def _eval_cli(args: Sequence[str]) -> int:
         code = exc.code
         return int(code) if isinstance(code, int) else 1
     except Exception as exc:
+        # A usage error (a missing or bad option): Click shows it and gives its exit code.
+        if callable(getattr(exc, "show", None)) and isinstance(getattr(exc, "exit_code", None), int):
+            exc.show()
+            return int(exc.exit_code)
         if exc.__class__.__name__ == "Exit":
             exit_code = getattr(exc, "exit_code", 0)
             return int(exit_code) if isinstance(exit_code, int) else 1

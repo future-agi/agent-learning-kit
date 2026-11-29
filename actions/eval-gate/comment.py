@@ -52,7 +52,9 @@ def find_comment(request: Request, api: str, repo: str, number: int, marker: str
         if not comments:
             return None
         for comment in comments:
-            if marker in (comment.get("body") or ""):
+            # Only a bot's comment (the job token's) is ours to edit; a person may quote the marker.
+            author = comment.get("user") or {}
+            if author.get("type") == "Bot" and marker in (comment.get("body") or ""):
                 return int(comment["id"])
         if len(comments) < 100:
             return None
@@ -92,7 +94,12 @@ def main(argv: list[str] | None = None) -> int:
     try:
         action = upsert_comment(github_request(token), api, repo, int(number), summary, marker)
     except urllib.error.HTTPError as exc:
-        hint = " The workflow needs `permissions: pull-requests: write`." if exc.code in (403, 404) else ""
+        hint = (
+            " The workflow needs `permissions: pull-requests: write`; on a pull request from a fork"
+            " the token is read-only and cannot comment."
+            if exc.code in (403, 404)
+            else ""
+        )
         print(f"::warning::eval-gate could not comment on the pull request (HTTP {exc.code}).{hint}")
         return 0
     except (urllib.error.URLError, OSError, ValueError) as exc:

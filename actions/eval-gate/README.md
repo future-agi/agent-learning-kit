@@ -44,10 +44,10 @@ What it does:
 | 0 | Every gate passed. |
 | 2 | A gate failed, or the verdict was inconclusive with `inconclusive: fail`. |
 | 3 | Inconclusive with `inconclusive: pass` (the action lets the job pass). |
-| 4 | Configuration error: bad gates, or an unknown project or version (the server does not say which). |
+| 4 | Configuration error: a missing or bad option, bad gates, or an unknown project or version (the server does not say which). |
 | 5 | Data error: the data file is missing, not JSONL, or rejected. |
-| 6 | API or authentication error. |
-| 7 | Timed out while the evaluations were still processing. |
+| 6 | API or authentication error, including a platform that stays unreachable or failing until the timeout. |
+| 7 | Timed out while the evaluations were still processing (or still rate limited). |
 
 ## Gates
 

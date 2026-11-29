@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 
 import typer
+from typer.core import TyperCommand
 
 from fi.cli.assertions.exit_codes import ExitCode
 from fi.cli.ci_gate import (
@@ -48,7 +49,20 @@ def _write(path: Path | None, text: str, what: str) -> None:
         _log(f"Could not write the {what} to {path}: {exc}")
 
 
-@ci_app.command("gate")
+class GateCommand(TyperCommand):
+    """A missing or malformed option is a config error (exit 4), not a failed gate (exit 2)."""
+
+    def make_context(self, info_name, args, parent=None, **extra):  # type: ignore[no-untyped-def]
+        try:
+            return super().make_context(info_name, args, parent=parent, **extra)
+        except Exception as exc:
+            # Matched by name: Typer may ship its own copy of Click's exception classes.
+            if any(cls.__name__ == "UsageError" for cls in type(exc).__mro__):
+                exc.exit_code = int(ExitCode.CONFIG_ERROR)  # type: ignore[attr-defined]
+            raise
+
+
+@ci_app.command("gate", cls=GateCommand)
 def gate(
     project: str = typer.Option(..., "--project", help="Project name on Future AGI."),
     version: str | None = typer.Option(

@@ -33,6 +33,7 @@ DEFAULT_TIMEOUT_SECONDS = 900.0
 DEFAULT_POLL_INTERVAL_SECONDS = 10.0
 # Back-off cap for 429 and transient errors while polling.
 MAX_BACKOFF_SECONDS = 120.0
+MIN_RETRY_SECONDS = 1.0
 REQUEST_TIMEOUT_SECONDS = 60.0
 
 VERDICTS = ("pass", "fail", "inconclusive")
@@ -299,7 +300,8 @@ def _retry_after(response: requests.Response, fallback: float) -> float:
         if value is None or isinstance(value, bool):
             continue
         try:
-            return min(max(0.0, float(value)), MAX_BACKOFF_SECONDS)
+            # Floored at a second, so a "Retry-After: 0" cannot turn back-off into a tight loop.
+            return min(max(MIN_RETRY_SECONDS, float(value)), MAX_BACKOFF_SECONDS)
         except (TypeError, ValueError):
             continue
     return fallback
@@ -317,7 +319,7 @@ class GateClient:
     def _url(self, route: str) -> str:
         return f"{self.base_url.rstrip('/')}/{route}"
 
-    def _post(self, route: str, payload: dict[str, Any]) -> requests.Response:
+    def _post(self, route: str, payload: dict[str, Any], timeout: float) -> requests.Response:
         return self.session.post(
             self._url(route),
             json=payload,
@@ -326,14 +328,14 @@ class GateClient:
                 "X-Secret-Key": self.secret_key,
                 "Content-Type": "application/json",
             },
-            timeout=REQUEST_TIMEOUT_SECONDS,
+            timeout=timeout,
         )
 
-    def submit(self, payload: dict[str, Any]) -> requests.Response:
-        return self._post(Routes.evaluate_pipeline.value, payload)
+    def submit(self, payload: dict[str, Any], timeout: float = REQUEST_TIMEOUT_SECONDS) -> requests.Response:
+        return self._post(Routes.evaluate_pipeline.value, payload, timeout)
 
-    def verdict(self, payload: dict[str, Any]) -> requests.Response:
-        return self._post(VERDICT_ROUTE, payload)
+    def verdict(self, payload: dict[str, Any], timeout: float = REQUEST_TIMEOUT_SECONDS) -> requests.Response:
+        return self._post(VERDICT_ROUTE, payload, timeout)
 
 
 def _auth_error(response: requests.Response, body: Any) -> GateError:
@@ -411,9 +413,12 @@ def _enforce_semantics(result: dict[str, Any], options: GateOptions, notes: list
     if missing:
         notes.append(f"No result was reported for gate(s) {', '.join(missing)}; treating the verdict as inconclusive.")
         return "inconclusive"
-    if any(isinstance(gate, dict) and gate.get("passed") is not True for gate in reported):
-        notes.append("The server reported pass while a gate did not pass; treating the verdict as fail.")
+    if any(isinstance(gate, dict) and gate.get("passed") is False for gate in reported):
+        notes.append("The server reported pass while a gate failed; treating the verdict as fail.")
         return "fail"
+    if any(isinstance(gate, dict) and gate.get("passed") is not True for gate in reported):
+        notes.append("The server reported pass while a gate had no result; treating the verdict as inconclusive.")
+        return "inconclusive"
     return verdict
 
 
@@ -445,9 +450,13 @@ def run_gate(
         sleep(max(0.0, min(seconds, left)))
         return True
 
+    def request_timeout() -> float:
+        """A request never runs much past the deadline: at most the time left (and a second)."""
+        return min(REQUEST_TIMEOUT_SECONDS, max(MIN_RETRY_SECONDS, remaining()))
+
     try:
         if options.submit:
-            _submit(options, client, wait, log)
+            _submit(options, client, wait, request_timeout, log)
 
         verdict_payload: dict[str, Any] = {
             "project_name": options.project,
@@ -458,15 +467,21 @@ def run_gate(
             verdict_payload["baseline_version"] = options.baseline_version
 
         backoff = options.poll_interval
+        # Until the route has answered "processing", running out of time on transport or
+        # server errors is an API error (6), not a timeout while processing (7).
+        seen_processing = False
         last_status = "processing"
         while True:
             try:
-                response = client.verdict(verdict_payload)
+                response = client.verdict(verdict_payload, timeout=request_timeout())
             except requests.RequestException as exc:
                 log(f"Verdict request failed ({exc.__class__.__name__}); retrying.")
                 backoff = min(max(backoff * 2, 1.0), MAX_BACKOFF_SECONDS)
                 if not wait(backoff):
-                    raise GateError(ExitCode.TIMEOUT_ERROR, f"Timed out after {options.timeout:g}s; the last verdict request failed: {exc}")
+                    raise GateError(
+                        ExitCode.TIMEOUT_ERROR if seen_processing else ExitCode.API_ERROR,
+                        f"Gave up after {options.timeout:g}s; the last verdict request failed: {exc}",
+                    )
                 continue
             body = _json_body(response)
             code = response.status_code
@@ -481,9 +496,10 @@ def run_gate(
                 delay = _retry_after(response, backoff) if code == 429 else backoff
                 log(f"Verdict route returned HTTP {code}; waiting {delay:g}s.")
                 if not wait(delay):
+                    # A rate limit is the server pacing a live run; a server error is not.
                     raise GateError(
-                        ExitCode.TIMEOUT_ERROR,
-                        f"Timed out after {options.timeout:g}s; the verdict route last returned HTTP {code}.",
+                        ExitCode.TIMEOUT_ERROR if code == 429 or seen_processing else ExitCode.API_ERROR,
+                        f"Gave up after {options.timeout:g}s; the verdict route last returned HTTP {code}.",
                     )
                 continue
             if code != 200:
@@ -505,6 +521,7 @@ def run_gate(
                 )
             if last_status != "processing":
                 raise GateError(ExitCode.API_ERROR, f"The verdict route returned an unknown status: {last_status!r}.")
+            seen_processing = True
             backoff = options.poll_interval
             log("Evaluations are still processing.")
             if not wait(options.poll_interval):
@@ -529,6 +546,7 @@ def _submit(
     options: GateOptions,
     client: GateClient,
     wait: Callable[[float], bool],
+    request_timeout: Callable[[], float],
     log: Callable[[str], None],
 ) -> None:
     """Send the eval data once. A 429 was not accepted, so it is retried; nothing else is."""
@@ -542,7 +560,7 @@ def _submit(
     backoff = options.poll_interval
     while True:
         try:
-            response = client.submit(payload)
+            response = client.submit(payload, timeout=request_timeout())
         except requests.RequestException as exc:
             # The request may have reached the server; sending it again could run it twice.
             raise GateError(ExitCode.API_ERROR, f"Submitting the eval data failed: {exc}")

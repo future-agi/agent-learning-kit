@@ -630,3 +630,82 @@ def test_agent_learn_eval_cli_passes_the_exit_code_on(monkeypatch, files, env, c
          "--data", str(files["data"]), "--base-url", BASE]
     )
     assert code == ExitCode.ASSERTION_FAILED
+
+
+def test_usage_errors_are_config_errors(monkeypatch, files, env, clock):
+    from fi.alk import cli as alk_cli
+
+    _install(monkeypatch, FakeSession({}))
+    missing = CliRunner().invoke(app, ["ci", "gate", "--gates", str(files["gates"])])
+    bad_number = CliRunner().invoke(
+        app, ["ci", "gate", "--project", "p", "--gates", str(files["gates"]), "--timeout", "soon"]
+    )
+
+    assert missing.exit_code == ExitCode.CONFIG_ERROR
+    assert bad_number.exit_code == ExitCode.CONFIG_ERROR
+    assert alk_cli._eval_cli(["ci", "gate", "--gates", str(files["gates"])]) == ExitCode.CONFIG_ERROR
+
+
+def test_server_errors_until_the_timeout_are_api_errors(monkeypatch, files, env, clock):
+    session = FakeSession({SUBMIT_URL: [_response(200, {})], VERDICT_URL: [_response(503, None)]})
+    _install(monkeypatch, session)
+
+    assert _invoke(files, "--timeout", "30").exit_code == ExitCode.API_ERROR
+
+
+def test_unreachable_verdict_route_is_an_api_error(monkeypatch, files, env, clock):
+    session = FakeSession({VERDICT_URL: [requests.ConnectionError("refused")]})
+    _install(monkeypatch, session)
+
+    assert _invoke(files, "--no-submit", "--timeout", "30", data=False).exit_code == ExitCode.API_ERROR
+
+
+def test_server_errors_after_processing_time_out_as_processing(monkeypatch, files, env, clock):
+    session = FakeSession(
+        {SUBMIT_URL: [_response(200, {})], VERDICT_URL: [_response(200, PROCESSING), _response(502, None)]}
+    )
+    _install(monkeypatch, session)
+
+    assert _invoke(files, "--timeout", "30").exit_code == ExitCode.TIMEOUT_ERROR
+
+
+def test_retry_after_zero_still_backs_off(monkeypatch, files, env, clock):
+    session = FakeSession(
+        {
+            SUBMIT_URL: [_response(200, {})],
+            VERDICT_URL: [_response(429, None, {"Retry-After": "0"}), _response(200, _completed("pass", PASSING))],
+        }
+    )
+    _install(monkeypatch, session)
+
+    assert _invoke(files).exit_code == ExitCode.SUCCESS
+    assert clock.sleeps == [1.0]
+
+
+def test_requests_are_bounded_by_the_time_left(monkeypatch, files, env, clock):
+    session = FakeSession({SUBMIT_URL: [_response(200, {})], VERDICT_URL: [_response(200, PROCESSING)]})
+    seen: list[Any] = []
+    real_post = session.post
+
+    def post(url, json=None, headers=None, timeout=None):
+        seen.append(timeout)
+        return real_post(url, json=json, headers=headers, timeout=timeout)
+
+    session.post = post  # type: ignore[method-assign]
+    _install(monkeypatch, session)
+
+    _invoke(files, "--timeout", "12")
+
+    assert seen[0] == 12.0
+    assert max(seen) <= 12.0 and min(seen) >= 1.0
+
+
+def test_a_passing_verdict_with_a_gate_without_result_is_inconclusive(monkeypatch, files, env, clock):
+    gates = [_gate("task_completion", True, min=80), _gate("toxicity", None, max_drop=2, reason="zero_samples")]
+    session = FakeSession(
+        {SUBMIT_URL: [_response(200, {})], VERDICT_URL: [_response(200, _completed("pass", gates))]}
+    )
+    _install(monkeypatch, session)
+
+    assert _invoke(files, "--inconclusive", "pass").exit_code == ExitCode.ASSERTION_WARNING
+    assert _report(files)["verdict"] == "inconclusive"

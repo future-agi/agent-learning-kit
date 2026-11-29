@@ -121,8 +121,10 @@ def test_comment_is_created_once_with_the_marker():
 
 def test_comment_with_the_marker_is_updated_in_place_across_pages():
     comment = _comment_module()
-    first = [{"id": i, "body": "other"} for i in range(100)]
-    github = FakeGitHub([first, [{"id": 321, "body": "<!-- m -->\nold"}]])
+    bot = {"login": "github-actions[bot]", "type": "Bot"}
+    first = [{"id": i, "body": "other", "user": bot} for i in range(99)]
+    first.append({"id": 99, "body": "quoting <!-- m -->", "user": {"login": "someone", "type": "User"}})
+    github = FakeGitHub([first, [{"id": 321, "body": "<!-- m -->\nold", "user": bot}]])
 
     action = comment.upsert_comment(github, "https://api.github.com", "o/r", 7, "new", "<!-- m -->")
 
