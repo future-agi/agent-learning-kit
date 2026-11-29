@@ -500,8 +500,13 @@ class HostedWorld(HttpObservationHandle):
         self._store.restore(database)
 
     def _workspace_restore(self, workspaces) -> None:
+        # Resolve and check every root before touching the first one. A later
+        # root can refuse its snapshot (e.g. on size) just as the first can.
+        current = self._workspace_snapshot()
+        if current.keys() != workspaces.keys():
+            raise WorldUsageError("checkpoint does not cover this world's workspaces")
         for name, saved in workspaces.items():
-            files.restore(self._workspace(name), saved)
+            files.restore(self._workspace(name), saved, current=current[name])
 
     # -- internal -----------------------------------------------------------------------------
 
@@ -624,7 +629,12 @@ class ReadOnlyWorld(HttpObservationHandle):
         try:
             result = self._http_client.observe(name, parameters)
         finally:
-            changed = self.__world.checkpoint() != checkpoint
+            try:
+                changed = self.__world.checkpoint() != checkpoint
+            except WorldStateTooLarge:
+                # The comparison was refused, not the original rollback handle.
+                self.__world.revert(checkpoint)
+                raise
             if changed:
                 self.__world.revert(checkpoint)
         if changed:
