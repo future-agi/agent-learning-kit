@@ -6983,6 +6983,35 @@ def test_native_node_refuses_a_member_of_a_parent_workspace(
         _plan_source_process(tmp_path, **_node_plan_kwargs(member))
 
 
+@pytest.mark.parametrize(
+    ("workspaces", "workdir", "is_member"),
+    [
+        (["packages/*"], "apps/support", False),
+        (["apps/*"], "apps/nested/support", False),
+        ({"packages": ["./{apps,packages}/**/sup?ort/"]}, "apps/nested/support", True),
+        (["apps/*", "!apps/support"], "apps/support", False),
+        (["apps/*", "!apps/support", "apps/support"], "apps/support", True),
+        (["apps/*"], "apps/.support", False),
+    ],
+)
+def test_native_node_checks_workspace_membership(
+    tmp_path: Path, workspaces, workdir: str, is_member: bool
+) -> None:
+    from fi.alk.harness.bundle_author_v2 import _plan_source_process
+
+    (tmp_path / "package.json").write_text(json.dumps({"workspaces": workspaces}))
+    _node_package(tmp_path / "packages/docs", name="docs")
+    member = tmp_path / workdir
+    _node_package(member)
+    if is_member:
+        with pytest.raises(BundleAuthorError, match="runtime_node_layout_unsupported"):
+            _plan_source_process(tmp_path, **_node_plan_kwargs(member))
+    else:
+        process = _plan_source_process(tmp_path, **_node_plan_kwargs(member))
+        assert process.working_directory == workdir
+        assert process.build_commands[-1] == _NPM_INSTALL_ARGV
+
+
 def test_native_node_admits_a_package_nested_under_an_unrelated_parent(tmp_path: Path) -> None:
     """A parent package.json with no workspaces does not own the nested package's install."""
     from fi.alk.harness.bundle_author_v2 import _plan_source_process
