@@ -2146,12 +2146,13 @@ def test_control_only_compaction_preserves_inflight_replacement(tmp_path, monkey
     runtime = _runtime(tmp_path, client, monkeypatch)
     for i in range(64):
         runtime._end_turn(str(i), "success")
+    runtime._end_turn("inflight", "failed")
     append = client.append_session
 
     async def interrupted_append(*args):
         await append(*args)
-        runtime._end_turn("inflight", "failed")
         runtime._end_turn("inflight", "interrupted")
+        runtime._end_turn("new", "success")
 
     with monkeypatch.context() as patch:
         patch.setattr(client, "append_session", interrupted_append)
@@ -2163,8 +2164,45 @@ def test_control_only_compaction_preserves_inflight_replacement(tmp_path, monkey
     added = client.sessions["futureagi-coordinator-state"][-1]["files"][
         ".futureagi-turn-endings.json"
     ]
-    assert added == {"inflight": restarted._turn_ending("inflight")}
+    assert restarted._turn_ending("new")["outcome"] == "success"
+    assert added == {key: restarted._turn_ending(key) for key in ("inflight", "new")}
     assert len(list(tmp_path.glob(".futureagi-turn-ending-*.json"))) < 64
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_interrupted_restore_workspace_replay_keeps_remote_ending(tmp_path, monkeypatch, legacy):
+    client = LosingClient(control_only=True)
+    runtime = _runtime(tmp_path, client, monkeypatch)
+    first = runtime._end_turn("retry", "failed")
+    asyncio.run(runtime._checkpoint())
+    stale = runtime._end_turn("retry", "interrupted")
+    if legacy:
+        shard, = tmp_path.glob(".futureagi-turn-ending-*.json")
+        shard.write_text(json.dumps({"retry": stale}))
+    remote = {**first, "outcome": "success", "usage": {"tokens_in": 23}}
+    name = ".futureagi-turn-endings.json"
+    client.sessions["futureagi-coordinator-state"].append({"files": {
+        name: {"retry": remote}, ".futureagi-conversation.json": {"retry": "completed"},
+    }})
+    restarted = _runtime(tmp_path, client, monkeypatch)
+    write = restarted._write_dotfile
+
+    def stop_after_replace(filename, body):
+        write(filename, body)
+        if filename == name:
+            raise OSError("stopped after replace")
+
+    monkeypatch.setattr(restarted, "_write_dotfile", stop_after_replace)
+    with pytest.raises(OSError, match="stopped after replace"):
+        asyncio.run(restarted._restore_coordinator_state())
+    replay = BuilderClient()
+    workspace = _runtime(tmp_path, replay, monkeypatch)
+    asyncio.run(workspace._handle({
+        "sequence": 1, "message_id": "retry", "kind": "user_message", "payload": {"content": "hello"},
+    }))
+    assert [event["payload"] for event in replay.events if event["kind"] == "turn_completed"] == [
+        {**remote, "replayed": True},
+    ]
 
 
 def test_an_endings_file_that_is_not_an_object_is_ignored(tmp_path, monkeypatch):

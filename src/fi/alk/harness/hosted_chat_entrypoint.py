@@ -2603,7 +2603,20 @@ class HostedChatRuntime:
             # A command id is an opaque wire value, not a workspace path.
             digest = hashlib.sha256(message_id.encode()).hexdigest()
             name = f"{_ENDING_PREFIX}{digest}.json"
-            self._write_dotfile(name, {message_id: ending})
+            predecessors = []
+            previous = endings.get(message_id)
+            if previous is not None:
+                path = self.workspace / name
+                if path in self._loose_ending_paths:
+                    loose, lineage = self._read_ending_shard(path)
+                    if loose.get(message_id) == previous and lineage:
+                        predecessors.extend(lineage)
+                version = self._ending_version(previous)
+                if version not in predecessors:
+                    predecessors.append(version)
+            self._write_dotfile(name, {
+                "version": 1, "predecessors": predecessors, "endings": {message_id: ending},
+            })
             self._loose_ending_paths.add(self.workspace / name)
             self._pending_endings[message_id] = ending
         else:
@@ -2623,21 +2636,53 @@ class HostedChatRuntime:
 
     def _read_turn_endings(self) -> dict[str, dict[str, Any]]:
         if self._endings is None:
-            endings = self._read_ending_file(self.workspace / _TURN_ENDINGS)
-            endings.update(self._read_ending_shards())
+            endings, _ = self._load_turn_endings({})
             if self._control_only():
                 self._pending_endings.update(endings)
             self._endings = endings
         return self._endings
 
-    def _read_ending_shards(self) -> dict[str, dict[str, Any]]:
-        shards = {}
+    @staticmethod
+    def _ending_version(ending: dict[str, Any]) -> str:
+        encoded = json.dumps(ending, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(encoded.encode()).hexdigest()
+
+    def _read_ending_shard(self, path: Path) -> tuple[dict[str, dict[str, Any]], list[str] | None]:
+        body = self._read_ending_file(path)
+        if isinstance(body, dict) and body.get("version") == 1:
+            lineage = body.get("predecessors")
+            return self._valid_endings(body.get("endings")), lineage if isinstance(lineage, list) else []
+        return self._valid_endings(body), None
+
+    def _load_turn_endings(
+        self, remote: dict[str, dict[str, Any]],
+    ) -> tuple[dict[str, dict[str, Any]], list[Path]]:
+        endings = self._valid_endings(self._read_ending_file(self.workspace / _TURN_ENDINGS))
+        endings.update(remote)
+        superseded = []
         for path in self.workspace.glob(f"{_ENDING_PREFIX}*.json"):
-            loose = self._read_ending_file(path)
+            loose, lineage = self._read_ending_shard(path)
             if loose:
-                shards.update(loose)
                 self._loose_ending_paths.add(path)
-        return shards
+            legacy_conflict = False
+            for key, value in loose.items():
+                previous = endings.get(key)
+                if previous is None or value == previous:
+                    endings[key] = value
+                elif lineage is None:
+                    if key in remote:
+                        legacy_conflict = True
+                    else:
+                        endings[key] = value  # legacy workspace: aggregate, then shards
+                elif self._ending_version(previous) in lineage:
+                    endings[key] = value
+            if legacy_conflict:
+                # Old shards have no compare condition. Resolve the conflict on disk
+                # before installing the aggregate: cleanup can be interrupted.
+                self._write_dotfile(path.name, {key: endings[key] for key in loose})
+            if all(key in remote and endings[key] == remote[key] for key in loose):
+                superseded.append(path)
+        return endings, superseded
 
     def _consolidate_ending_shards(self) -> None:
         shards = list(self.workspace.glob(f"{_ENDING_PREFIX}*.json"))
@@ -2648,12 +2693,11 @@ class HostedChatRuntime:
                 path.unlink(missing_ok=True)
             self._loose_ending_paths.clear()
 
-    def _read_ending_file(self, path: Path) -> dict[str, dict[str, Any]]:
+    def _read_ending_file(self, path: Path) -> Any:
         try:
-            body = json.loads(path.read_text(encoding="utf-8"))
+            return json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return {}
-        return self._valid_endings(body)
 
     def _valid_endings(self, body: Any) -> dict[str, dict[str, Any]]:
         if not isinstance(body, dict):
@@ -3625,13 +3669,10 @@ class HostedChatRuntime:
             if isinstance(added, dict):
                 endings.update(added)
         files = dict(entries[-1]["files"])
-        # Take the local pair before replacing either file. Only a turn with a
-        # durable ending absent from the coordinator can bring its marker along.
-        local_only = {
-            key: value
-            for key, value in self._read_turn_endings().items()
-            if key not in endings
-        }
+        # A missing ending or a proven local replacement can bring its marker along.
+        remote = self._valid_endings(endings)
+        reconciled, superseded = self._load_turn_endings(remote)
+        local_only = {key: value for key, value in reconciled.items() if value != remote.get(key)}
         if local_only:
             journal = self._read_journal()
             terminal = {
@@ -3651,16 +3692,15 @@ class HostedChatRuntime:
                 path.unlink(missing_ok=True)
         path = self.workspace / _TURN_ENDINGS
         # Install the reconciled snapshot before discarding superseded local shards.
-        self._endings = {**self._valid_endings(endings), **local_only}
+        self._endings = reconciled
         self._pending_endings = local_only
         if self._endings:
             self._write_dotfile(_TURN_ENDINGS, self._endings)
         else:
             path.unlink(missing_ok=True)
-        for shard in self.workspace.glob(f"{_ENDING_PREFIX}*.json"):
-            if all(key in endings for key in self._read_ending_file(shard)):
-                shard.unlink(missing_ok=True)
-                self._loose_ending_paths.discard(shard)
+        for shard in superseded:
+            shard.unlink(missing_ok=True)
+            self._loose_ending_paths.discard(shard)
         self.conversation = self._conversation()
 
     def _provider_sessions(self) -> dict[str, str]:
