@@ -397,6 +397,12 @@ def test_response_event_ids_deduplicate_history_per_thread(native_app):
     first, repeated = invoke(wrapper), invoke(wrapper)
     assert len(first.metadata["native_completed_tools"]) == 1
     assert repeated.metadata["native_completed_tools"] == []
+    other_thread = asyncio.run(
+        wrapper.call(
+            AgentInput(thread_id="other", messages=[], new_message={"content": "read"})
+        )
+    )
+    assert len(other_thread.metadata["native_completed_tools"]) == 1
 
 
 def test_response_event_id_with_changed_payload_is_not_deduplicated(native_app):
@@ -413,12 +419,26 @@ def test_response_event_id_with_changed_payload_is_not_deduplicated(native_app):
 
     assert first.metadata["native_completed_tools"][0]["result"] == "fixture 84"
     assert changed.metadata["native_completed_tools"][0]["result"] == "fixture 60"
-    other_thread = asyncio.run(
-        wrapper.call(
-            AgentInput(thread_id="other", messages=[], new_message={"content": "read"})
-        )
+
+
+def test_changed_completed_rows_reach_hosted_call_history(native_app):
+    base, state = native_app
+    config = interface()
+    world = SimpleNamespace(calls=[])
+    target = HostedChatTarget(
+        wrapper=create_chat_wrapper(config, base, secret_values={}),
+        contract=SimpleNamespace(runtime=SimpleNamespace(interface=config)),
+        world=world,
+        scenario_key="one",
+        scenario_id="one",
     )
-    assert len(other_thread.metadata["native_completed_tools"]) == 1
+    for path in ("first.txt", "second.txt", "second.txt"):
+        state["payload"]["tool_calls"][0]["tool_arguments"] = {"path": path}
+        asyncio.run(target.say("read fixture"))
+    assert [call.arguments["path"] for call in world.calls] == [
+        "first.txt",
+        "second.txt",
+    ]
 
 
 @pytest.mark.parametrize(
