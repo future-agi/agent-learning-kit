@@ -2054,6 +2054,7 @@ class HostedChatRuntime:
         for _attempt in range(3):
             try:
                 async with self._checkpoint_lock:
+                    self._consolidate_ending_shards()
                     stored = await self.client.checkpoint(self.workspace)
                     digest = str(stored.get("digest") or "")
                     result = (
@@ -2603,7 +2604,8 @@ class HostedChatRuntime:
             self._write_dotfile(f"{_ENDING_PREFIX}{digest}.json", {message_id: ending})
             self._pending_endings[message_id] = ending
         else:
-            # A workspace checkpoint packs every file. Keep a single archive member.
+            # A stale shard must not shadow this update on the next restart.
+            self._consolidate_ending_shards()
             self._write_dotfile(_TURN_ENDINGS, {**endings, message_id: ending})
         endings[message_id] = ending
         return ending
@@ -2619,12 +2621,20 @@ class HostedChatRuntime:
     def _read_turn_endings(self) -> dict[str, dict[str, Any]]:
         if self._endings is None:
             endings = self._read_ending_file(self.workspace / _TURN_ENDINGS)
+            for path in self.workspace.glob(f"{_ENDING_PREFIX}*.json"):
+                endings.update(self._read_ending_file(path))
             if self._control_only():
-                for path in self.workspace.glob(f"{_ENDING_PREFIX}*.json"):
-                    endings.update(self._read_ending_file(path))
                 self._pending_endings.update(endings)
             self._endings = endings
         return self._endings
+
+    def _consolidate_ending_shards(self) -> None:
+        shards = list(self.workspace.glob(f"{_ENDING_PREFIX}*.json"))
+        if shards:
+            # Install the complete history atomically before removing any shard.
+            self._write_dotfile(_TURN_ENDINGS, self._read_turn_endings())
+            for path in shards:
+                path.unlink()
 
     def _read_ending_file(self, path: Path) -> dict[str, dict[str, Any]]:
         try:
@@ -3249,7 +3259,9 @@ class HostedChatRuntime:
                 queue.task_done()
 
     async def _run_platform_simulation(self, _args: dict[str, Any]) -> dict[str, Any]:
-        status = await self.client.rerun(self.workspace)
+        async with self._checkpoint_lock:
+            self._consolidate_ending_shards()
+            status = await self.client.rerun(self.workspace)
         return {
             "content": [
                 {
@@ -3550,6 +3562,7 @@ class HostedChatRuntime:
                         del self._pending_endings[key]
                 return {"control_only": True, "stored": True}
         async with self._checkpoint_lock:
+            self._consolidate_ending_shards()
             return await self.client.checkpoint(self.workspace)
 
     def _coordinator_state_key(self) -> dict[str, str]:

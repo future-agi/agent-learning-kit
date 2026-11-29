@@ -1800,6 +1800,45 @@ def test_a_lost_failed_or_interrupted_ending_comes_back_in_a_fresh_sandbox(
     assert payload["usage"]["usd"] == 0.02
 
 
+@pytest.mark.parametrize("operation", ["replay", "checkpoint", "save", "rerun"])
+def test_workspace_mode_restores_control_shards_before_archiving(
+    tmp_path, monkeypatch, operation
+):
+    name = ".futureagi-turn-endings.json"
+    old = {"command_message_id": "old", "outcome": "success"}
+    (tmp_path / name).write_text(
+        json.dumps({"old": old, "retry": {**old, "command_message_id": "retry"}})
+    )
+    control = _runtime(tmp_path, LosingClient(control_only=True), monkeypatch)
+    ending = control._end_turn("retry", "interrupted")
+    expected = {"old": old, "retry": ending}
+
+    client = BuilderClient()
+    workspace = _runtime(tmp_path, client, monkeypatch)
+    if operation == "replay":
+        assert workspace._turn_ending("retry") == ending
+        return
+
+    async def archive(root):
+        assert sorted(p.name for p in root.glob(".futureagi-turn-ending*.json")) == [
+            name
+        ]
+        assert json.loads((root / name).read_text()) == expected
+        return {"digest": "synthetic", "state": "running", "stage": "builder"}
+
+    monkeypatch.setattr(client, "checkpoint", archive)
+    if operation == "checkpoint":
+        asyncio.run(workspace._checkpoint())
+    elif operation == "save":
+        monkeypatch.setattr(
+            "fi.alk.harness.bundle_author_v2.reseal_scenarios", lambda root: None
+        )
+        assert asyncio.run(workspace._save_changes(force=True))["applied"]
+    else:
+        monkeypatch.setattr(client, "rerun", archive, raising=False)
+        asyncio.run(workspace._run_platform_simulation({}))
+
+
 def test_workspace_checkpoint_archives_one_ending_file_and_replays_turns(tmp_path, monkeypatch):
     import io
     import tarfile
