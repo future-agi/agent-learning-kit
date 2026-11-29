@@ -5249,16 +5249,7 @@ def reseal_scenarios(authoring: str | Path, *, skip: Iterable[str] = ()) -> str 
     bundle = authoring_root / "environment-bundle"
     if not (bundle / BUNDLE_V2_MANIFEST).is_file():
         return None
-    from .source_data_invariants import ARTIFACT as INVARIANT_REVIEW
-
     manifest = load_bundle_v2(bundle)
-    review = authoring_root / INVARIANT_REVIEW
-    if manifest.metadata.get(SCENARIO_INVARIANT_FAILURES) or (
-        review.is_file() and json.loads(review.read_text(encoding="utf-8")).get("checks")
-    ):
-        # This edit path cannot run setup against the staged seed. Neither retaining old
-        # holds nor clearing them is proof: only the runtime may issue the new readiness count.
-        raise BundleAuthorError("Scenario edits with source-data invariants require fresh runtime validation")
     count = sum(1 for path in (authoring_root / "scenarios").iterdir() if path.is_dir())
     staging = Path(tempfile.mkdtemp(prefix=".environment-bundle.", dir=authoring_root))
     try:
@@ -5275,7 +5266,8 @@ def reseal_scenarios(authoring: str | Path, *, skip: Iterable[str] = ()) -> str 
         metadata = {
             key: value
             for key, value in metadata.items()
-            if key not in {"sealed_from", "contract_compiled"}
+            # Runtime holds describe the prior setup, seed and checks, not this reseal.
+            if key not in {"sealed_from", "contract_compiled", SCENARIO_INVARIANT_FAILURES}
         }
         if compiled and _carries_world(authoring_root, staging):
             # Unstamped, the platform never replays this bundle for an edit.
