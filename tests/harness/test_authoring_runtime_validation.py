@@ -1680,8 +1680,9 @@ def test_connect_only_validation_walks_only_scenarios_whose_setup_does_something
     assert calls == ["provision", "reset", "close"]
 
 
-def _validate_with_stubs(tmp_path, monkeypatch, *, runtime=None, certified=None, run_evidence=None, strict=False):
-    """validate_once over a generic voice contract with every collaborator stubbed; the clones made."""
+def _validate_with_stubs(tmp_path, monkeypatch, *, runtime=None, certified=None, run_evidence=None,
+                         strict=False, held_keys=("0",), chat_events=None):
+    """Run validate_once on a synthetic runtime; return the database clones requested."""
     from fi.alk.harness import (
         action_certification,
         authoring_runtime_validation,
@@ -1711,14 +1712,17 @@ def _validate_with_stubs(tmp_path, monkeypatch, *, runtime=None, certified=None,
         async def provision(self, *args, work_directory, **kwargs):
             (work_directory / "artifacts").mkdir()
             (work_directory / "artifacts" / "build.json").write_text("{}")
-            return [SimpleNamespace(endpoints={}, world_index=0)]
+            endpoints = {"target_http": SimpleNamespace(address="http://unused.invalid")} if chat_events is not None else {}
+            return [SimpleNamespace(endpoints=endpoints, world_index=0)]
 
         async def clone_world_database(self, runtime, name):
             clones.append(name)
-            return runtime
+            return runtime if chat_events is None else None
 
         async def reset(self, *args, **kwargs):
-            pass
+            if chat_events is not None:
+                chat_events.append(("reset", world.state))
+            world.state = "baseline"
 
         async def close(self, **kwargs):
             pass
@@ -1732,7 +1736,27 @@ def _validate_with_stubs(tmp_path, monkeypatch, *, runtime=None, certified=None,
             pass
 
         async def create(self, *args, **kwargs):
-            return World()
+            return world
+
+    world = World()
+    world.state = "baseline"
+
+    def setup(target):
+        if chat_events is not None:
+            target.state = "dirty-setup"
+
+    if chat_events is not None:
+        from fi.alk.harness import chat_call_runner, chat_readiness
+
+        runtime = SimpleNamespace(source_subfolder="", interface=SimpleNamespace(kind="http", include_tools=False))
+
+        async def chat(_request):
+            chat_events.append(("chat", world.state))
+            world.state = "dirty-chat"
+            return SimpleNamespace(metadata={"external_agent": {"success": True}}, content="hello", tool_calls=[])
+
+        monkeypatch.setattr(chat_readiness, "create_chat_wrapper", lambda *a, **kw: SimpleNamespace(call=chat))
+        monkeypatch.setattr(chat_call_runner, "_scenario_document", lambda bundle, key: {"scenario_key": key})
 
     class Store:
         RUNTIME_EVIDENCE = CERTIFICATION = "unused"
@@ -1752,7 +1776,7 @@ def _validate_with_stubs(tmp_path, monkeypatch, *, runtime=None, certified=None,
     original_check = source_data_invariants.check_invariants
 
     async def case_checks(_world, _checks, *, scenario_key=None):
-        if scenario_key == "0":
+        if scenario_key in held_keys:
             await original_check(
                 SimpleNamespace(query=lambda _sql: [{"record": "private detail"}]),
                 [{"name": "no_overlap", "violations_sql": "SELECT record", "evidence": []}],
@@ -1773,7 +1797,7 @@ def _validate_with_stubs(tmp_path, monkeypatch, *, runtime=None, certified=None,
     for module, name, value in (
         (authoring_runtime_validation, "_database_lanes", lambda: 3),
         (authoring_runtime_validation, "_world_isolation_status", lambda output: None),
-        (authoring_runtime_validation, "world_state_digest", lambda world: "baseline"),
+        (authoring_runtime_validation, "world_state_digest", lambda world: world.state),
         (
             authoring_runtime_validation,
             "_GeneratedWorldActionAdapter",
@@ -1798,7 +1822,8 @@ def _validate_with_stubs(tmp_path, monkeypatch, *, runtime=None, certified=None,
             "AgentContract",
             SimpleNamespace(
                 model_validate_json=lambda text: SimpleNamespace(
-                    modality="voice", runtime=runtime
+                    modality="voice" if chat_events is None else "text",
+                    runtime=runtime, tools=[], tool_entrypoints=[], dependencies=[],
                 )
             ),
         ),
@@ -1830,7 +1855,8 @@ def _validate_with_stubs(tmp_path, monkeypatch, *, runtime=None, certified=None,
             lambda bundle: [
                 SimpleNamespace(
                     scenario_key=str(i),
-                    setup=lambda world: None,
+                    scenario_id=str(i),
+                    setup=setup,
                     ready=lambda world: True,
                 )
                 for i in range(10)
@@ -1862,6 +1888,35 @@ def test_run_seal_holds_only_the_case_that_breaks_a_source_invariant(tmp_path, m
     assert evidence["manifest"].metadata["scenario_invariant_failures"] == {"0": ["no_overlap"]}
     passed = tmp_path / "authoring" / "generic-harness" / "setup-checks-passed.json"
     assert json.loads(passed.read_text()) == list("123456789")
+
+
+def test_all_held_run_seal_resets_dirty_setup_before_chat(tmp_path, monkeypatch):
+    events, evidence = [], {}
+    _validate_with_stubs(tmp_path, monkeypatch, run_evidence=evidence,
+                         held_keys=tuple(map(str, range(10))), chat_events=events)
+
+    assert evidence["count"] == 0
+    index = events.index(("chat", "baseline"))
+    assert events[index - 1:index + 2] == [
+        ("reset", "dirty-setup"), ("chat", "baseline"), ("reset", "dirty-chat"),
+    ]
+    receipt = json.loads((tmp_path / "authoring/generic-harness/runtime-readiness.json").read_text())
+    assert (receipt["status"], receipt["reset"]) == ("passed", "equivalent")
+
+
+def test_mixed_run_seal_chat_receipt_names_final_manifest(tmp_path, monkeypatch):
+    from fi.alk.harness.bundle_v2 import seal_bundle_v2
+
+    evidence = {}
+    _validate_with_stubs(tmp_path, monkeypatch, run_evidence=evidence, chat_events=[])
+
+    manifest = evidence["manifest"]
+    assert manifest.metadata["scenario_invariant_failures"] == {"0": ["no_overlap"]}
+    path, = (tmp_path / "authoring/generic-harness/chat-readiness").glob("*.json")
+    receipt = json.loads(path.read_text())
+    assert receipt["status"] == "passed"
+    assert receipt["scenario_key"] in set("123456789")
+    assert receipt["bundle_digest"] == manifest.digest == seal_bundle_v2(manifest)
 
 
 def test_strict_pair_validation_still_rejects_the_same_case(tmp_path, monkeypatch):
