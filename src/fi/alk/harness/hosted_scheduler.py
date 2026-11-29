@@ -2998,7 +2998,13 @@ class HostedScheduler:
             )
         # A task sub-goal's `False` fails the scenario, an unsettled one leaves it undecided. Worker sub-goals sit beside
         # the verdict, never in it: the product plan's hand-off journey asks for both, aggregate and per worker.
-        if failed:
+        if call_outcome.duplicates:
+            # A confirmed duplicate fails the trial even when the judge cannot settle a task sub-goal.
+            status = "failed"
+            note = "; ".join(
+                one for one in (note, duplicate_reason(call_outcome.duplicates)) if one
+            )
+        elif failed:
             status = "failed"
         elif any(result.held is None and result.subject == "task" for result in sub_goal_results):
             undecided = [result for result in sub_goal_results if result.held is None and result.subject == "task"]
@@ -3022,12 +3028,6 @@ class HostedScheduler:
             )
         else:
             status = "passed"
-        if call_outcome.duplicates:
-            # The world applied a write twice after the agent's answer was lost: a failure of the agent's, whatever
-            # the sub-goals say. A graded receipt carries no `failure` (that is an errored run's), so why is its reason,
-            # beside any note on the trial.
-            status = "failed"
-            note = "; ".join(one for one in (note, duplicate_reason(call_outcome.duplicates)) if one)
         return ResultReceipt(
             scenario_key=scenario.scenario_key,
             scenario_id=scenario.scenario_id,
