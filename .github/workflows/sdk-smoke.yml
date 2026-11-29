@@ -375,6 +375,8 @@ jobs:
           tests/test_harness_secrets.py
           tests/test_evals_openai_instrumentor.py
           tests/test_live_mcp_worker_errors.py
+          tests/test_ci_gate.py
+          tests/test_eval_gate_action.py
           tests/harness/test_grade.py
           tests/harness/test_vertex_gemini_backend.py
           tests/harness/test_claude_workers.py
