@@ -1752,6 +1752,16 @@ def test_restart_pairs_local_undelivered_ending_with_terminal_marker(
     asyncio.run(restarted._restore_coordinator_state())
     if local_marker in {"completed", "ended"}:
         assert restarted._read_journal()["turn"] == local_marker
+
+    emit = client.emit
+
+    async def check_before_ack(kind, **kwargs):
+        if kind == "turn_completed":
+            assert entries[-1]["files"].get(aggregate) == {"turn": ending}
+            assert entries[-1]["files"][journal]["turn"] == terminal
+        return await emit(kind, **kwargs)
+
+    monkeypatch.setattr(client, "emit", check_before_ack)
     asyncio.run(
         restarted._handle(
             {"sequence": 1, "message_id": "turn", "kind": kind, "payload": {}}
@@ -1764,12 +1774,27 @@ def test_restart_pairs_local_undelivered_ending_with_terminal_marker(
     assert any(e["kind"] == "checkpoint_committed" for e in client.events) == (
         kind == "nudge" and terminal == "completed"
     )
-    asyncio.run(restarted._checkpoint())
-    assert any(
-        e["files"].get(aggregate) == {"turn": ending}
-        and e["files"][journal]["turn"] == terminal
-        for e in entries
-    )
+    assert len(entries) == 2
+    if kind == "user_message":
+        asyncio.run(restarted._handle(
+            {"sequence": 1, "message_id": "turn", "kind": kind, "payload": {}}
+        ))
+        assert len(entries) == 2  # Already stored: no second append.
+
+
+def test_workspace_replays_control_shard_without_terminal_marker(tmp_path, monkeypatch):
+    control = _runtime(tmp_path, LosingClient(control_only=True), monkeypatch)
+    control._write_journal({"turn": "retried"})
+    monkeypatch.setattr(control, "_turn_usage", lambda: {"usage": {"tokens_in": 13}})
+    ending = control._end_turn("turn", "success")
+
+    client = BuilderClient()
+    workspace = _runtime(tmp_path, client, monkeypatch)
+    asyncio.run(workspace._handle(
+        {"sequence": 1, "message_id": "turn", "kind": "user_message", "payload": {}}
+    ))
+    assert client.events[-1]["payload"] == {**ending, "replayed": True}
+    assert workspace._read_journal()["turn"] == "completed"
 
 
 def test_a_turn_whose_ending_was_lost_replays_its_usage_after_a_restart(

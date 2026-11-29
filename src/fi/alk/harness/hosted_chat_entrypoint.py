@@ -2765,7 +2765,8 @@ class HostedChatRuntime:
 
         journal = self._read_journal()
         state = str(journal.get(message_id) or "")
-        if self._control_only() and state not in {"completed", "ended"}:
+        repair_marker = False
+        if state not in {"completed", "ended"}:
             # Older writers could stop after persisting the ending but before its
             # journal write. Redelivery tells us whether a failed turn was a rebuild.
             ending = self._read_turn_endings().get(message_id)
@@ -2776,27 +2777,26 @@ class HostedChatRuntime:
                 else:
                     self._journal_unsuccessful(journal, message_id)
                 state = journal[message_id]
-        if state == "completed":
-            if self._nudge is not None:
+                repair_marker = True
+        if state in {"completed", "ended"}:
+            if state == "completed":
+                replay = {**self._turn_ending(message_id), "replayed": True}
+            else:
+                replay = self._turn_ending(message_id, outcome="failed")
+            if state == "completed" and self._nudge is not None:
                 # The turn's final workspace, holding its result, is what lands.
                 await self.client.emit(
                     "checkpoint_committed",
                     stage=self.conversation.stage_name,
                     payload=await self._checkpoint(),
                 )
+            elif repair_marker or message_id in self._pending_endings:
+                # Store the recovered pair before acknowledging, without promoting a rebuild.
+                await self._checkpoint()
             await self.client.emit(
                 "turn_completed",
                 stage=self.conversation.stage_name,
-                payload={**self._turn_ending(message_id), "replayed": True},
-                acknowledge_through=sequence,
-            )
-            return
-        if state == "ended":
-            # A rebuild turn that did not succeed fails again; nothing of it lands.
-            await self.client.emit(
-                "turn_completed",
-                stage=self.conversation.stage_name,
-                payload=self._turn_ending(message_id, outcome="failed"),
+                payload=replay,
                 acknowledge_through=sequence,
             )
             return
