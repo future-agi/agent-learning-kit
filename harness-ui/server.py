@@ -438,8 +438,9 @@ async def world():
             "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")]
         tables = []
         for name in names:
-            count = db.execute(f"SELECT count(*) FROM {name}").fetchone()[0]
-            cursor = db.execute(f"SELECT * FROM {name} LIMIT 200")
+            identifier = '"' + name.replace('"', '""') + '"'
+            count = db.execute(f"SELECT count(*) FROM {identifier}").fetchone()[0]
+            cursor = db.execute(f"SELECT * FROM {identifier} LIMIT 200")
             columns = [col[0] for col in cursor.description]
             rows = [dict(zip(columns, row)) for row in cursor.fetchall()]
             tables.append({"name": name, "count": count, "columns": columns, "rows": rows})
