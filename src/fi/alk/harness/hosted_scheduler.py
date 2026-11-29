@@ -2716,6 +2716,7 @@ class HostedScheduler:
         worker_names = self._worker_names
         sub_goal_results: list[SubGoalResult] = []
         judged_pending: list[tuple[int, Any]] = []
+        judge_groups: dict[str, tuple[Sequence[Any], list[Any]]] = {}
         off_script = ""
         checked: dict[int, _Verdict] = {}
         check_handle = world.read_only()
@@ -2832,6 +2833,7 @@ class HostedScheduler:
                 if both:
                     checked[len(sub_goal_results)] = verdict
                 judged_pending.append((len(sub_goal_results), goal))
+                judge_groups.setdefault(worker, (lane, []))[1].append(goal)
                 sub_goal_results.append(
                     SubGoalResult(name=goal.name, held=None, reason=None, judged=True)
                 )
@@ -2862,23 +2864,42 @@ class HostedScheduler:
             # A scenario's judged sub-goals can run together, but judge batches from parallel
             # worlds must not overlap on the shared provider session.
             async with self._judge_batch_lock:
-                offered = {"scenario": scenario, "recording": call_outcome.recording}
+                offered: dict[str, Any] = {
+                    "scenario": scenario,
+                    "recording": call_outcome.recording,
+                }
                 if call_outcome.call_actors or call_outcome.world_actions:
                     offered["actors"] = {
                         "summary": list(call_outcome.call_actors),
                         "actions": list(call_outcome.world_actions),
                         "briefs": dict(call_outcome.actor_briefs),
                     }
-                joint_verdicts, off_script = await self._judge_jointly(
-                    [goal for _, goal in judged_pending], check_handle, calls, call_outcome, offered
-                )
+                # Batch only goals that see the same worker's actions. The empty subject
+                # is the whole trial. An omitted verdict falls back with the same calls.
+                verdicts: dict[tuple[str, str], Any] = {}
+                alone: list[tuple[str, Any, Sequence[Any]]] = []
+                for subject, (subject_calls, goals) in judge_groups.items():
+                    decided, note_off_script = await self._judge_jointly(
+                        goals, check_handle, subject_calls, call_outcome, offered
+                    )
+                    off_script = off_script or note_off_script
+                    verdicts.update(
+                        {(subject, name): value for name, value in decided.items()}
+                    )
+                    alone.extend(
+                        (subject, g, subject_calls)
+                        for g in goals
+                        if g.name not in decided
+                    )
                 try:
                     accepted = inspect.signature(self._judge).parameters
                 except (TypeError, ValueError):
                     accepted = {}
-                context = {name: value for name, value in offered.items() if name in accepted}
+                context = {
+                    name: value for name, value in offered.items() if name in accepted
+                }
 
-                async def _settle(goal: Any) -> Any:
+                async def _settle(goal: Any, subject_calls: Sequence[Any]) -> Any:
                     # Awaited, not called inline: calling an injected judge whose signature does
                     # not match raises while the coroutines are still being built, which is
                     # outside `gather`'s net and errors the scenario. Inside a coroutine it is
@@ -2886,16 +2907,23 @@ class HostedScheduler:
                     return await self._judge(
                         goal,
                         check_handle,
-                        calls,
+                        subject_calls,
                         messages=call_outcome.messages,
                         **context,
                     )
 
-                alone = [goal for _, goal in judged_pending if goal.name not in joint_verdicts]
-                settled = await asyncio.gather(*(_settle(goal) for goal in alone), return_exceptions=True)
-                verdicts = {**joint_verdicts, **{goal.name: outcome for goal, outcome in zip(alone, settled)}}
+                settled = await asyncio.gather(
+                    *(_settle(g, selected) for _, g, selected in alone),
+                    return_exceptions=True,
+                )
+                verdicts.update(
+                    {
+                        (subject, g.name): value
+                        for (subject, g, _), value in zip(alone, settled)
+                    }
+                )
             for slot, goal in judged_pending:
-                outcome = verdicts[goal.name]
+                outcome = verdicts[getattr(goal, "worker", ""), goal.name]
                 if isinstance(outcome, BaseException):
                     logger.warning("judge could not run for %s: %r", goal.name, outcome)
                     held, why = None, ""

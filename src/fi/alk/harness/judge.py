@@ -744,6 +744,12 @@ def _call(call: Any) -> dict[str, Any]:
     at = getattr(call, "at", 0.0) or 0.0
     return {
         "name": getattr(call, "name", ""),
+        **({"worker_id": worker} if (worker := getattr(call, "worker_id", "")) else {}),
+        **(
+            {"worker_label": label}
+            if (label := getattr(call, "worker_label", ""))
+            else {}
+        ),
         "arguments": getattr(call, "arguments", None) or {},
         "result": getattr(call, "result", None),
         "ok": bool(getattr(call, "ok", False)),
