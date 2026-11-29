@@ -76,7 +76,10 @@ class WorkspaceService:
             return {"error": type(error).__name__, "message": str(error)}
         except UnicodeError:
             # A path or content no file name or UTF-8 file can hold: the scenario's mistake.
-            return {"error": "WorldUsageError", "message": "workspace text is not valid UTF-8"}
+            return {
+                "error": "WorldUsageError",
+                "message": "workspace text is not valid UTF-8",
+            }
 
     def _answer(self, request: dict[str, Any]) -> dict[str, Any]:
         operation = request.get("op")
@@ -102,11 +105,13 @@ class WorkspaceService:
             while len(self._snapshots) > _SNAPSHOTS_KEPT:
                 self._snapshots.pop(next(iter(self._snapshots)))
             return {"digest": digest}
-        if operation == "revert":
+        if operation in ("revert", "verify_checkpoint"):
             saved = self._snapshots.get(_text(request, "digest"))
             if saved is None:
                 raise WorldUsageError("revert names no snapshot this phase took")
-            self._world._workspace_restore(saved)
+            self._world._workspace_restore(
+                saved, read_only=self._read_only or operation == "verify_checkpoint"
+            )
             return {}
         raise WorldUsageError("unknown workspace request")
 

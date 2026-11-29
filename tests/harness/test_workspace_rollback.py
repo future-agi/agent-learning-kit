@@ -68,3 +68,29 @@ def test_refused_later_workspace_leaves_entire_pair_untouched(world, monkeypatch
         "after",
     )
     assert world.read_file("second", "2") == "after"
+
+
+def test_readonly_service_preserves_interleaved_writer(world):
+    service = world._workspace_service(read_only=True)
+    world.write_file("first", "record", "before")
+    checkpoint = service({"op": "checkpoint"})
+    world.write_file("first", "record", "new revision")
+    reply = service({"op": "revert", **checkpoint})
+    assert world.read_file("first", "record") == "new revision"
+    assert reply["error"] == "WorldReadOnly"
+
+
+def test_local_observation_conflict_preserves_both_resources(world, monkeypatch):
+    from fi.alk.harness.world.errors import WorldReadOnly
+
+    readonly = world.read_only()
+
+    def observe(*_):
+        world.write_file("second", "record", "new revision")
+        world._store.value = "after"
+
+    monkeypatch.setattr(readonly._http_client, "observe", observe)
+    with pytest.raises(WorldReadOnly):
+        readonly.observe("status")
+    assert world._store.value == "after"
+    assert world.read_file("second", "record") == "new revision"

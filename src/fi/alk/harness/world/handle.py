@@ -135,7 +135,9 @@ class HostedWorld(HttpObservationHandle):
         bundle's MCP Toolbox at `mcp_toolbox`."""
         self._tool_proxy = str(tool_proxy or "").rstrip("/")
         self._mcp_toolbox = str(mcp_toolbox or "").rstrip("/")
-        self.endpoint_for = {name: str(path).strip("/") for name, path in endpoint_for.items() if path}
+        self.endpoint_for = {
+            name: str(path).strip("/") for name, path in endpoint_for.items() if path
+        }
         self.runtime_tools = set(runtime_tools) | set(self.endpoint_for)
 
     # -- reading ------------------------------------------------------------------------------
@@ -292,15 +294,23 @@ class HostedWorld(HttpObservationHandle):
         from ..world_door import EvidenceUnavailable, is_attempt, logged_outcome
 
         try:
-            rows = self._read_log("SELECT * FROM public._alk_tool_trace ORDER BY at, id")
+            rows = self._read_log(
+                "SELECT * FROM public._alk_tool_trace ORDER BY at, id"
+            )
         except Exception as exc:  # noqa: BLE001 - told apart below: no log, or a log out of reach
             try:
-                present = self._read_log("SELECT to_regclass('public._alk_tool_trace') IS NOT NULL AS present")
+                present = self._read_log(
+                    "SELECT to_regclass('public._alk_tool_trace') IS NOT NULL AS present"
+                )
             except Exception:  # noqa: BLE001 - the database itself is out of reach
-                raise EvidenceUnavailable("the world's action log could not be read") from exc
+                raise EvidenceUnavailable(
+                    "the world's action log could not be read"
+                ) from exc
             if present and not present[0].get("present"):
                 return []
-            raise EvidenceUnavailable("the world's action log could not be read") from exc
+            raise EvidenceUnavailable(
+                "the world's action log could not be read"
+            ) from exc
         return [
             row
             for row in rows
@@ -397,20 +407,33 @@ class HostedWorld(HttpObservationHandle):
         world uses for a submitted service. An `MCP_ROUTE` endpoint is a `tools/call` to the MCP Toolbox."""
 
         if endpoint.startswith(MCP_ROUTE):
-            return self._forward_mcp(endpoint[len(MCP_ROUTE):], arguments, record_as=record_as, record=record)
+            return self._forward_mcp(
+                endpoint[len(MCP_ROUTE) :],
+                arguments,
+                record_as=record_as,
+                record=record,
+            )
         if not self._tool_proxy:
-            raise WorldUnavailable("no tool proxy is bound to this world, so no tool can be played")
+            raise WorldUnavailable(
+                "no tool proxy is bound to this world, so no tool can be played"
+            )
         args = dict(arguments or {})
         name = record_as or endpoint.strip("/")
         at = time.time()
         try:
-            response = requests.post(f"{self._tool_proxy}/{endpoint.strip('/')}", json=args, timeout=timeout)
+            response = requests.post(
+                f"{self._tool_proxy}/{endpoint.strip('/')}", json=args, timeout=timeout
+            )
             try:
                 body: Any = response.json()
             except ValueError:
                 body = response.text
             refused = response.status_code >= 400
-            error = (json.dumps(body, default=str) if not isinstance(body, str) else body) if refused else ""
+            error = (
+                (json.dumps(body, default=str) if not isinstance(body, str) else body)
+                if refused
+                else ""
+            )
             call = Call(
                 name=name,
                 arguments=args,
@@ -422,22 +445,41 @@ class HostedWorld(HttpObservationHandle):
                 refusal_code=refusal_code_for(response.status_code),
             )
         except requests.RequestException as exc:
-            call = Call(name=name, arguments=args, ok=False, error=f"{type(exc).__name__}: {exc}", at=at)
+            call = Call(
+                name=name,
+                arguments=args,
+                ok=False,
+                error=f"{type(exc).__name__}: {exc}",
+                at=at,
+            )
         if record:
             self.calls.append(call)
         return call
 
     def _forward_mcp(
-        self, tool: str, arguments: Mapping[str, Any] | None, *, record_as: str, record: bool
+        self,
+        tool: str,
+        arguments: Mapping[str, Any] | None,
+        *,
+        record_as: str,
+        record: bool,
     ) -> Call:
         """Call `tool` on the bundle's MCP Toolbox, the server the agent's own toolbox client reaches."""
         if not self._mcp_toolbox:
-            raise WorldUnavailable(f"no MCP Toolbox is bound to this world, so {tool} cannot be played")
+            raise WorldUnavailable(
+                f"no MCP Toolbox is bound to this world, so {tool} cannot be played"
+            )
         args = dict(arguments or {})
         at = time.time()
         ok, result, error, refused = mcp_tool_call(self._mcp_toolbox, tool, args)
         call = Call(
-            name=record_as or tool, arguments=args, result=result, ok=ok, refused=refused, error=error, at=at
+            name=record_as or tool,
+            arguments=args,
+            result=result,
+            ok=ok,
+            refused=refused,
+            error=error,
+            at=at,
         )
         if record:
             self.calls.append(call)
@@ -484,27 +526,34 @@ class HostedWorld(HttpObservationHandle):
         workspaces = self._workspace_snapshot()
         return (self._store.freeze(), workspaces)
 
-    def revert(self, checkpoint: Any) -> None:
-        """Restore a checkpoint captured before a probe or smoke action."""
+    def revert(self, checkpoint: Any, *, read_only: bool = False) -> None:
+        """Restore a checkpoint, without writing workspace files for a read-only caller."""
 
         if self._workspace_channel is not None:
             database, digest = checkpoint
-            self._workspace_channel.request("revert", digest=digest)
+            operation = "verify_checkpoint" if read_only else "revert"
+            self._workspace_channel.request(operation, digest=digest)
             self._store.restore(database)
             return
         if not self._workspace_roots:
             self._store.restore(checkpoint)
             return
         database, workspaces = checkpoint
-        self._workspace_restore(workspaces)
+        self._workspace_restore(workspaces, read_only=read_only)
         self._store.restore(database)
 
-    def _workspace_restore(self, workspaces) -> None:
+    def _workspace_restore(self, workspaces, *, read_only: bool = False) -> None:
         # Resolve and check every root before touching the first one. A later
         # root can refuse its snapshot (e.g. on size) just as the first can.
         current = self._workspace_snapshot()
         if current.keys() != workspaces.keys():
             raise WorldUsageError("checkpoint does not cover this world's workspaces")
+        if read_only:
+            # Native writers leave no ownership information. Even an unchanged
+            # tree must not be rewritten: a writer could arrive after this check.
+            if current != workspaces:
+                raise WorldReadOnly("workspace changed during a read-only phase")
+            return
         for name, saved in workspaces.items():
             files.restore(self._workspace(name), saved, current=current[name])
 
@@ -633,10 +682,10 @@ class ReadOnlyWorld(HttpObservationHandle):
                 changed = self.__world.checkpoint() != checkpoint
             except WorldStateTooLarge:
                 # The comparison was refused, not the original rollback handle.
-                self.__world.revert(checkpoint)
+                self.__world.revert(checkpoint, read_only=True)
                 raise
             if changed:
-                self.__world.revert(checkpoint)
+                self.__world.revert(checkpoint, read_only=True)
         if changed:
             raise WorldReadOnly("observation changed the world")
         return result
@@ -709,7 +758,9 @@ class ReadOnlyWorld(HttpObservationHandle):
         raise AttributeError(name)
 
 
-def mcp_request(address: str, method: str, params: Mapping[str, Any], *, timeout: float = 30.0) -> dict[str, Any]:
+def mcp_request(
+    address: str, method: str, params: Mapping[str, Any], *, timeout: float = 30.0
+) -> dict[str, Any]:
     """One JSON-RPC request to the stateless, JSON-answering MCP server at `address` (the bundle's MCP Toolbox), as
     its parsed response. A transport failure or a non-JSON answer raises `requests.RequestException` or `ValueError`."""
     response = requests.post(
@@ -720,23 +771,33 @@ def mcp_request(address: str, method: str, params: Mapping[str, Any], *, timeout
     )
     body = response.json()
     if not isinstance(body, dict):
-        raise ValueError(f"MCP {method} answered {type(body).__name__}, not a JSON-RPC response")
+        raise ValueError(
+            f"MCP {method} answered {type(body).__name__}, not a JSON-RPC response"
+        )
     return body
 
 
-def mcp_tool_call(address: str, tool: str, arguments: Mapping[str, Any]) -> tuple[bool, Any, str, bool]:
+def mcp_tool_call(
+    address: str, tool: str, arguments: Mapping[str, Any]
+) -> tuple[bool, Any, str, bool]:
     """`(ok, result, error, refused)` of one `tools/call`. A tool error or a JSON-RPC error is a refusal, as an
     HTTP 4xx is behind the tool proxy; a server that cannot be reached is a failure, not a refusal. The result is the
     tool's text content, parsed as JSON where it is JSON."""
 
     try:
-        body = mcp_request(address, "tools/call", {"name": tool, "arguments": dict(arguments)})
+        body = mcp_request(
+            address, "tools/call", {"name": tool, "arguments": dict(arguments)}
+        )
     except (requests.RequestException, ValueError) as exc:
         return False, None, f"{type(exc).__name__}: {exc}", False
     if "error" in body:
         return False, None, json.dumps(body["error"], default=str), True
     result = body.get("result") if isinstance(body.get("result"), dict) else {}
-    texts = [str(item.get("text") or "") for item in result.get("content") or [] if isinstance(item, dict)]
+    texts = [
+        str(item.get("text") or "")
+        for item in result.get("content") or []
+        if isinstance(item, dict)
+    ]
     text = "\n".join(texts)
     try:
         value: Any = json.loads(text) if text else None

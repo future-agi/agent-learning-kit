@@ -40,13 +40,22 @@ def test_workspace_is_created_before_real_source_build(tmp_path):
     source = tmp_path / "source"
     source.mkdir()
     process = SourceProcess(
-        name="agent", working_directory=".", user="svc-agent",
+        name="agent",
+        working_directory=".",
+        user="svc-agent",
         workspaces={"project": "workspace/project"},
-        build_commands=[[sys.executable, "-c",
-                         "from pathlib import Path; Path('workspace/project/built.txt').write_text('built')"]],
+        build_commands=[
+            [
+                sys.executable,
+                "-c",
+                "from pathlib import Path; Path('workspace/project/built.txt').write_text('built')",
+            ]
+        ],
         run_command=[sys.executable, "-c", "pass"],
     )
-    built = build_process_tree(process, source_root=source, build_root=tmp_path / "build")
+    built = build_process_tree(
+        process, source_root=source, build_root=tmp_path / "build"
+    )
     assert (built / "workspace/project/built.txt").read_text() == "built"
     assert not (source / "workspace").exists()
 
@@ -160,21 +169,44 @@ def test_a_worker_cannot_make_the_harness_reach_outside_its_world(tmp_path, phas
     os.link(outside / "secret.txt", root / "hardlink")
     requests = [
         {"op": "read_file", "workspace": "project", "path": "../outside/secret.txt"},
-        {"op": "read_file", "workspace": "project", "path": str(outside / "secret.txt")},
+        {
+            "op": "read_file",
+            "workspace": "project",
+            "path": str(outside / "secret.txt"),
+        },
         {"op": "read_file", "workspace": "project", "path": "link/secret.txt"},
         {"op": "read_file", "workspace": "project", "path": "leaf"},
         {"op": "read_file", "workspace": "project", "path": "hardlink"},
-        {"op": "write_file", "workspace": "project", "path": "link/planted.txt", "content": "x"},
+        {
+            "op": "write_file",
+            "workspace": "project",
+            "path": "link/planted.txt",
+            "content": "x",
+        },
         {"op": "write_file", "workspace": "project", "path": "leaf", "content": "x"},
-        {"op": "write_file", "workspace": "project", "path": "hardlink", "content": "x"},
-        {"op": "read_file", "workspace": "other", "path": "secret.txt", "root": str(outside)},
+        {
+            "op": "write_file",
+            "workspace": "project",
+            "path": "hardlink",
+            "content": "x",
+        },
+        {
+            "op": "read_file",
+            "workspace": "other",
+            "path": "secret.txt",
+            "root": str(outside),
+        },
         {"op": "write_file", "workspace": "project", "path": "ok.txt", "content": 5},
         {"op": "unlink", "workspace": "project", "path": "link"},
     ]
 
-    replies = json.loads(phase(_RAW_REQUESTS.format(entry="setup", requests=requests), w))
+    replies = json.loads(
+        phase(_RAW_REQUESTS.format(entry="setup", requests=requests), w)
+    )
 
-    assert [sorted(reply) for reply in replies] == [["error", "message"]] * len(requests)
+    assert [sorted(reply) for reply in replies] == [["error", "message"]] * len(
+        requests
+    )
     assert "held back" not in json.dumps(replies)
     assert sorted(path.name for path in outside.iterdir()) == ["secret.txt"]
     assert (outside / "secret.txt").read_text() == "held back"
@@ -184,33 +216,54 @@ def test_a_worker_cannot_make_the_harness_reach_outside_its_world(tmp_path, phas
 def test_a_revert_handle_the_harness_never_issued_is_refused(tmp_path, phase):
     w = world(tmp_path / "workspace")
     w.write_file("project", "a.txt", "one")
-    forged = [{"op": "revert", "digest": "0" * 64}, {"op": "revert", "digest": str(tmp_path)}]
+    forged = [
+        {"op": "revert", "digest": "0" * 64},
+        {"op": "revert", "digest": str(tmp_path)},
+    ]
 
     replies = json.loads(phase(_RAW_REQUESTS.format(entry="setup", requests=forged), w))
 
-    assert replies == [
-        {"error": "WorldUsageError", "message": "revert names no snapshot this phase took"}
-    ] * 2
+    assert (
+        replies
+        == [
+            {
+                "error": "WorldUsageError",
+                "message": "revert names no snapshot this phase took",
+            }
+        ]
+        * 2
+    )
     assert (tmp_path / "workspace/a.txt").read_text() == "one"
 
 
 def test_a_read_only_phase_cannot_write_through_the_channel(tmp_path, phase):
     w = world(tmp_path / "workspace")
-    requests = [{"op": "write_file", "workspace": "project", "path": "x.txt", "content": "x"}]
+    requests = [
+        {"op": "write_file", "workspace": "project", "path": "x.txt", "content": "x"}
+    ]
 
     replies = json.loads(
-        phase(_RAW_REQUESTS.format(entry="check", requests=requests), w.read_only(), "check")
+        phase(
+            _RAW_REQUESTS.format(entry="check", requests=requests),
+            w.read_only(),
+            "check",
+        )
     )
 
-    assert replies == [{"error": "WorldReadOnly", "message": "write_file reached a read-only handle"}]
+    assert replies == [
+        {"error": "WorldReadOnly", "message": "write_file reached a read-only handle"}
+    ]
     assert not (tmp_path / "workspace/x.txt").exists()
 
 
 @pytest.mark.parametrize(
-    "call", ["write_file('project', 'x.txt', '\\ud800')", "read_file('project', '\\ud800')"],
+    "call",
+    ["write_file('project', 'x.txt', '\\ud800')", "read_file('project', '\\ud800')"],
     ids=["content", "path"],
 )
-def test_text_no_file_can_hold_is_the_scenario_s_mistake_not_the_world_s(tmp_path, phase, call):
+def test_text_no_file_can_hold_is_the_scenario_s_mistake_not_the_world_s(
+    tmp_path, phase, call
+):
     from fi.alk.harness.hosted_scheduler import _PhaseMisuse
 
     w = world(tmp_path / "workspace")
@@ -239,7 +292,9 @@ _BREAKS_THE_CHANNEL = """def setup(world):
     ],
     ids=["deep-nesting", "not-json", "unread-reply"],
 )
-def test_a_worker_that_breaks_its_channel_keeps_its_phase_outcome(tmp_path, phase, body):
+def test_a_worker_that_breaks_its_channel_keeps_its_phase_outcome(
+    tmp_path, phase, body
+):
     # unread-reply: the worker exits before reading; on Linux the harness then reads ECONNRESET.
     w = world(tmp_path / "workspace")
     w.write_file("project", "a.txt", "one")
@@ -262,7 +317,10 @@ class _Served:
         )
         self._serving.start()
         self.world = HostedWorld(
-            Store(), 0, random.Random(0), {},
+            Store(),
+            0,
+            random.Random(0),
+            {},
             _validate_baseline=False,
             workspace_channel=WorkspaceClient(child.detach()),
             **world_options,
@@ -274,10 +332,11 @@ class _Served:
         assert not self._serving.is_alive()
 
 
-def test_a_worker_checkpoint_is_a_digest_and_revert_restores_the_harness_snapshot(tmp_path):
+@pytest.mark.parametrize("read_only", [True, False])
+def test_worker_checkpoint_digest_and_workspace_revert(tmp_path, read_only):
     w = world(tmp_path / "workspace")
     w.write_file("project", "a.txt", "one")
-    served = _Served(w, read_only=True)
+    served = _Served(w, read_only=read_only)
     try:
         remote = served.world
         checkpoint = remote.checkpoint()
@@ -285,11 +344,16 @@ def test_a_worker_checkpoint_is_a_digest_and_revert_restores_the_harness_snapsho
         assert checkpoint[0] == "baseline" and len(checkpoint[1]) == 64
         (tmp_path / "workspace/a.txt").write_text("two")  # what the agent might do
         assert remote.checkpoint() != checkpoint
-        remote.revert(checkpoint)
-        assert (tmp_path / "workspace/a.txt").read_text() == "one"
-        assert remote.read_file("project", "a.txt") == "one"
-        with pytest.raises(WorldReadOnly):
-            remote.write_file("project", "a.txt", "three")
+        if read_only:
+            with pytest.raises(WorldReadOnly):
+                remote.revert(checkpoint)
+            with pytest.raises(WorldReadOnly):
+                remote.write_file("project", "a.txt", "three")
+        else:
+            remote.revert(checkpoint)
+        expected = "two" if read_only else "one"
+        assert (tmp_path / "workspace/a.txt").read_text() == expected
+        assert remote.read_file("project", "a.txt") == expected
     finally:
         served.close()
 
@@ -321,7 +385,8 @@ def test_an_observation_that_changes_the_workspace_is_refused_and_undone(tmp_pat
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     served = _Served(
-        w, read_only=True,
+        w,
+        read_only=True,
         endpoints={"app": f"http://127.0.0.1:{server.server_port}"},
         observations=named.CATALOGUE,
     )
@@ -333,7 +398,7 @@ def test_an_observation_that_changes_the_workspace_is_refused_and_undone(tmp_pat
         writes["on"] = True
         with pytest.raises(WorldReadOnly):
             readonly.observe("history", {"session": "abc", "limit": 3})
-        assert (root / "a.txt").read_text() == "one"
+        assert (root / "a.txt").read_text() == "changed while observed"
     finally:
         served.close()
         server.shutdown()
