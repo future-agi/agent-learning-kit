@@ -42,6 +42,7 @@ def test_refused_post_observation_checkpoint_uses_original_pair(world, monkeypat
 
     def observe(*_):
         world._store.value = "after"
+        world.write_file("first", "record", "observation")
         world._store.refuse_checkpoint = True
 
     monkeypatch.setattr(readonly._http_client, "observe", observe)
@@ -84,13 +85,24 @@ def test_local_observation_conflict_preserves_both_resources(world, monkeypatch)
     from fi.alk.harness.world.errors import WorldReadOnly
 
     readonly = world.read_only()
+    world.write_file("first", "record", "before")
 
     def observe(*_):
-        world.write_file("second", "record", "new revision")
+        world.write_file("first", "record", "observation")
         world._store.value = "after"
 
+    # A second writer puts back the original text after the observation. Comparing
+    # with the pre-observation state would wrongly allow the database rollback.
+    freeze = world._store.freeze
+
+    def freeze_with_writer():
+        if world._store.value == "after":
+            world.write_file("first", "record", "before")
+        return freeze()
+
+    monkeypatch.setattr(world._store, "freeze", freeze_with_writer)
     monkeypatch.setattr(readonly._http_client, "observe", observe)
     with pytest.raises(WorldReadOnly):
         readonly.observe("status")
     assert world._store.value == "after"
-    assert world.read_file("second", "record") == "new revision"
+    assert world.read_file("first", "record") == "before"
