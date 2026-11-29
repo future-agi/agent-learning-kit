@@ -388,7 +388,10 @@ async def run_scenarios(said: Said):
     if not contract or not scenarios:
         return JSONResponse({"error": "nothing to run yet: need a contract and scenarios"}, 400)
 
-    only = [name for name in said.text.split() if name]
+    only = set(said.text.split())
+    unknown = only.difference(s.name for s in scenarios)
+    if unknown:
+        return JSONResponse({"error": f"unknown scenarios: {', '.join(sorted(unknown))}"}, 400)
     chosen = [s for s in scenarios if s.name in only] if only else scenarios
 
     async def run(on_event):
