@@ -1738,7 +1738,10 @@ def test_invariant_hold_emits_a_receipt_without_setup_and_runs_the_next_case() -
             pool=pool, world_factory=FakeWorldFactory(), call_runner=runner, outbound=outbound, job_seed=1
         )
         setups = []
-        held = FakeScenario("expanded", "id-held", setup_fn=lambda _: setups.append("held"))
+        held = FakeScenario(
+            "expanded", "id-held", sub_goals=[FakeSubGoal("goal", lambda w, c: None)],
+            setup_fn=lambda _: setups.append("held"),
+        )
         held.source_scenario_key = "original"
         good = FakeScenario(
             "good", "id-good", sub_goals=[FakeSubGoal("goal", lambda w, c: None)],
@@ -1752,7 +1755,10 @@ def test_invariant_hold_emits_a_receipt_without_setup_and_runs_the_next_case() -
             receipts = {one.scenario_id: one for one in result.receipts}
             assert receipts["id-held"].failure.message == "Source data invariants failed: no_overlap"
             assert receipts["id-held"].status == "errored"
+            assert receipts["id-held"].call is None
+            assert [(g.name, g.held) for g in receipts["id-held"].sub_goals] == [("goal", None)]
             assert receipts["id-good"].status == "passed"
+            assert [(g.name, g.held) for g in receipts["id-good"].sub_goals] == [("goal", True)]
         finally:
             await pool.close()
 
