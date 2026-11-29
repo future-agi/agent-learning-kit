@@ -1699,8 +1699,13 @@ async def prove_on_sealed_runtime(
             from .scenario_tools import load_scenarios
             from .proofs import proof_key
 
-            if held := manifest.metadata.get(bundle_v2.SCENARIO_INVARIANT_FAILURES):
-                runnable = {proof_key(one) for one in load_scenarios(authoring)} - set(held)
+            held_metadata = manifest.metadata.get(bundle_v2.SCENARIO_INVARIANT_FAILURES)
+            if held_metadata:
+                # A positive hold marker is safety-critical evidence. Treat malformed metadata
+                # as an invalid bundle instead of silently proving cases that should be held.
+                if not isinstance(held_metadata, dict):
+                    raise ValueError("malformed scenario invariant failure metadata")
+                runnable = {proof_key(one) for one in load_scenarios(authoring)} - set(held_metadata)
                 keys = runnable if keys is None else keys & runnable
                 if not keys:
                     return {}
