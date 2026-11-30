@@ -2993,3 +2993,168 @@ def test_the_process_may_still_turn_on_an_instrumentor_that_declined_for_the_hoo
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout.split() == ["True", "instrument", "False"]
+
+
+# A call as traceAI's CrewAI instrumentor (0.1.11) records it: its arguments inside an object that names the tool, its
+# result as JSON, and a value it withheld put as a marker.
+_CREWAI_CALL = """
+crewai = trace.get_tracer({scope!r}, "0.1.11")
+with crewai.start_as_current_span("Agent.kickoff_async", attributes={{"gen_ai.span.kind": "AGENT"}}):
+    with crewai.start_as_current_span("CrewStructuredTool.ainvoke", attributes={{
+        "gen_ai.span.kind": "TOOL", "gen_ai.tool.name": "look_up", "input.value": {sent!r},
+    }}) as one:
+        one.set_attribute("output.value", {back!r})
+"""
+_WITHHELD = "__REDACTED__"
+
+
+def _crewai_call(tmp_path: Path, sent, back, scope: str = "traceai_crewai") -> list[dict]:
+    return _run(tmp_path, _CREWAI_CALL.format(scope=scope, sent=sent, back=back))
+
+
+def _wrapped(tool_args) -> str:
+    return json.dumps({"tool_name": "look_up", "tool_args": tool_args})
+
+
+@pytest.mark.parametrize(
+    ("sent", "back", "arguments", "output", "omitted"),
+    [
+        (_wrapped({"order_id": "A-1"}), '"Order A-1: shipped."', '{"order_id": "A-1"}', "Order A-1: shipped.", ""),
+        (_wrapped({"order_id": "A-1"}), '{"status": "shipped"}', '{"order_id": "A-1"}', '{"status": "shipped"}', ""),
+        (_wrapped({"n": 1}), json.dumps('{"status": "shipped"}'), '{"n": 1}', '{"status": "shipped"}', ""),
+        # `invoke` is also given its arguments as JSON text.
+        (_wrapped('{"order_id": "A-1"}'), "7", '{"order_id": "A-1"}', "7", ""),
+        (_wrapped({}), "null", "{}", "", ""),
+        (_wrapped(None), "true", "", "true", ""),
+        # The tool's own arguments may carry the same names, inside.
+        (_wrapped({"tool_name": "x", "tool_args": {}}), '"ok"', '{"tool_name": "x", "tool_args": {}}', "ok", ""),
+        (_wrapped({"session_id": _WITHHELD}), '"ok"', '{"session_id": "__REDACTED__"}', "ok", "input"),
+        (_wrapped({"order_id": "A-1"}), json.dumps({"token": _WITHHELD}), '{"order_id": "A-1"}',
+         '{"token": "__REDACTED__"}', "output"),
+        (_wrapped({"order_id": "A-1"}), json.dumps(json.dumps({"token": _WITHHELD})), '{"order_id": "A-1"}',
+         '{"token": "__REDACTED__"}', "output"),
+        (_wrapped({"order_id": "A-1"}), '"[omitted unparseable structured data]"', '{"order_id": "A-1"}',
+         "[omitted unparseable structured data]", "output"),
+        (_wrapped({"a": "[omitted runtime object]"}), '"ok"', '{"a": "[omitted runtime object]"}', "ok", "input"),
+        (_wrapped({"a": "[omitted oversized structured data]"}), '"ok"',
+         '{"a": "[omitted oversized structured data]"}', "ok", "input"),
+        (_wrapped({"a": "[omitted]"}), '"ok"', '{"a": "[omitted]"}', "ok", "input"),
+        # The customer asked for content not to be recorded.
+        (_WITHHELD, _WITHHELD, _WITHHELD, _WITHHELD, "input output"),
+        # `ToolUsage._use` with no parsed call.
+        ("{}", '"ok"', "{}", "ok", ""),
+        ('["tool_name", "tool_args"]', "[1]", '["tool_name", "tool_args"]', "[1]", ""),
+    ],
+)
+def test_a_crewai_call_is_written_with_its_own_arguments_and_result(
+    tmp_path: Path, sent: str, back: str, arguments: str, output: str, omitted: str
+) -> None:
+    (line,) = _crewai_call(tmp_path, sent, back)
+
+    assert (line["name"], line["arguments"], line["output"]) == ("look_up", arguments, output)
+    assert (line.get("input_omitted", False), line.get("output_omitted", False)) == (
+        "input" in omitted, "output" in omitted
+    )
+
+
+def test_the_arguments_are_taken_out_before_the_line_is_cut(tmp_path: Path) -> None:
+    (line,) = _crewai_call(tmp_path, _wrapped({"note": "x" * 5000}), json.dumps("y" * 5000))
+
+    assert line["arguments"].startswith('{"note": "xxx') and len(line["arguments"]) == 4096
+    assert line["output"] == "y" * 4096
+    assert line["input_omitted"] is True and line["output_omitted"] is True
+
+
+@pytest.mark.parametrize("scope", ["probe", "traceai_crewai_other", "openinference.instrumentation.crewai"])
+def test_only_that_instrumentor_s_calls_are_read_that_way(tmp_path: Path, scope: str) -> None:
+    sent, back = _wrapped({"session_id": _WITHHELD}), json.dumps("[omitted]")
+    (line,) = _crewai_call(tmp_path, sent, back, scope)
+
+    assert (line["arguments"], line["output"]) == (sent, back)
+    assert "input_omitted" not in line and "output_omitted" not in line
+
+
+def test_a_crewai_hand_off_written_at_its_start_has_its_own_arguments_too(tmp_path: Path) -> None:
+    records = _run(
+        tmp_path,
+        """
+        crewai = trace.get_tracer("traceai_crewai", "0.1.11")
+        with crewai.start_as_current_span("Tool.run", attributes={
+            "gen_ai.span.kind": "TOOL", "gen_ai.tool.name": "ask",
+            "input.value": '{"tool_name": "ask", "tool_args": {"token": "__REDACTED__"}}',
+        }):
+            with span("Worker", **{"gen_ai.span.kind": "AGENT", "gen_ai.agent.name": "Worker"}):
+                pass
+        """,
+    )
+    opened = next(one for one in records if one.get("opened"))
+    assert opened["arguments"] == '{"token": "__REDACTED__"}' and opened["input_omitted"] is True
+
+
+_CREWAI_OBSERVER = {
+    "source": "crewai", "agent_id": "b1", "agent_key": "0a1b2c", "agent_role": "Support agent", "event_id": "e-1",
+}
+
+
+@pytest.mark.parametrize("own", [{}, _CREWAI_OBSERVER], ids=["tracer", "observer"])
+@pytest.mark.parametrize("join", ["", call_runner.SPANS_INTO_AN_EMPTY_LIST], ids=["default", "callback"])
+@pytest.mark.parametrize(
+    ("arguments", "result", "sent", "back"),
+    [
+        ({"order_id": "A-1"}, "Order A-1: shipped.", {"order_id": "A-1"}, "Order A-1: shipped."),
+        ({"order_id": "A-1"}, {"status": "shipped"}, {"order_id": "A-1"}, {"status": "shipped"}),
+        ({"order_id": "A-1"}, '{"status": "shipped"}', {"order_id": "A-1"}, '{"status": "shipped"}'),
+        ({"order_id": "A-1"}, '["a", "b"]', {"order_id": "A-1"}, '["a", "b"]'),
+        ({"order_id": "A-1"}, "[A-1] shipped", {"order_id": "A-1"}, "[omitted unparseable structured data]"),
+        ({"order_id": "A-1"}, {"token": "t"}, {"order_id": "A-1"}, {"token": _WITHHELD}),
+        ({"order_id": "A-1"}, '{"token": "t"}', {"order_id": "A-1"}, json.dumps({"token": _WITHHELD})),
+        ({"session_id": "s"}, "ok", {"session_id": _WITHHELD}, "ok"),
+        ({"order_id": "A-1", "pin": "1"}, "ok", {"order_id": "A-1", "pin": _WITHHELD}, "ok"),
+        ({}, "ok", {}, "ok"),
+        ({"order_id": "A-1"}, None, {"order_id": "A-1"}, None),
+    ],
+)
+def test_a_crewai_call_its_tracer_and_its_span_both_saw_is_one_call(
+    tmp_path: Path, own: dict, join: str, arguments, result, sent, back
+) -> None:
+    (line,) = _crewai_call(tmp_path, _wrapped(sent), json.dumps(back))
+    written = {"name": "look_up", "arguments": arguments, "output": result, "is_error": False, "at": line["at"], **own}
+    trace = tmp_path / "calls.jsonl"
+    trace.write_text(json.dumps(written) + "\n" + json.dumps(line) + "\n")
+    runtime = EnvironmentRuntime(
+        runtime_id="rt-1",
+        world_index=0,
+        bundle_digest="sha256:" + "0" * 64,
+        state=RuntimeState.READY,
+        endpoints={},
+        metadata={"tool_trace_path": str(trace), **({"tool_spans_join": join} if join else {})},
+    )
+
+    (call,) = call_runner.graded_calls(call_runner.collect_seam_calls(runtime, None, ()))
+
+    assert call.arguments == arguments
+    assert (call.source, call.seen_by) == ("tracer", ["span"])
+
+
+def test_two_crewai_calls_that_differ_are_still_two(tmp_path: Path) -> None:
+    (line,) = _crewai_call(tmp_path, _wrapped({"order_id": "A-2"}), '"ok"')
+    written = {"name": "look_up", "arguments": {"order_id": "A-1"}, "output": "ok", "is_error": False, "at": 1.0}
+    (tmp_path / "calls.jsonl").write_text(json.dumps(written) + "\n" + json.dumps(line) + "\n")
+
+    assert len(_sealed(tmp_path)) == 2
+
+
+def test_a_call_only_a_crewai_span_saw_has_the_arguments_the_tool_was_given(tmp_path: Path) -> None:
+    _crewai_call(tmp_path, _wrapped({"order_id": "A-1"}), json.dumps('{"status": "shipped"}'))
+
+    (row,) = _sealed(tmp_path)
+
+    assert row["arguments"] == {"order_id": "A-1"} and row["result"] == {"status": "shipped"}
+
+
+def test_the_build_installs_the_crewai_instrumentor_that_watches_an_agent_s_own_kickoff() -> None:
+    # 0.1.11 is the first release that watches `Agent.kickoff_async` and a tool called natively; 0.1.10 watches a
+    # crew's kickoff alone. The recorder above reads what it writes.
+    from fi.alk.harness.generated_runtime import FRAMEWORK_INSTRUMENTORS
+
+    assert dict(FRAMEWORK_INSTRUMENTORS)["crewai"] == "traceai-crewai==0.1.11"

@@ -90,6 +90,17 @@ _TOOL_RESULT_KEYS = (
     "claude_agent.tool.output",
     "pydantic_ai.tool.result",
 )
+# traceAI's CrewAI instrumentor puts a tool's arguments in an object that also names the tool, writes the result as
+# JSON, and puts one of these where it withheld a value.
+_CREWAI_SCOPE = "traceai_crewai"
+_CREWAI_CALL = {"tool_name", "tool_args"}
+_CREWAI_WITHHELD = (
+    "__REDACTED__",
+    "[omitted]",
+    "[omitted runtime object]",
+    "[omitted oversized structured data]",
+    "[omitted unparseable structured data]",
+)
 _LIVE_SPANS_MAX = 4096
 _TRACE_LINE_MAX = 65536
 _PAYLOAD_MAX = 4096
@@ -197,6 +208,31 @@ def _bounded(record, key, value, flag) -> None:
     record[key] = value[:_PAYLOAD_MAX]
     if len(value) > _PAYLOAD_MAX:
         record[flag] = True
+
+
+def _payload(record, key, span, keys, flag) -> None:
+    """Put a tool span's arguments or result in the record, as the tool itself was given or gave them."""
+    value = _first(span.attributes or {}, keys) or ""
+    if getattr(getattr(span, "instrumentation_scope", None), "name", None) == _CREWAI_SCOPE:
+        if any(marker in value for marker in _CREWAI_WITHHELD):
+            # Not whole: nothing to hold against what another tracer recorded of this call.
+            record[flag] = True
+        value = _crewai_payload(value, keys is _TOOL_ARGUMENT_KEYS)
+    _bounded(record, key, value, flag)
+
+
+def _crewai_payload(value, arguments):
+    try:
+        read = json.loads(value)
+    except (ValueError, RecursionError):
+        return value
+    if arguments:
+        if not (isinstance(read, dict) and set(read) == _CREWAI_CALL):
+            return value
+        read = read["tool_args"]
+    if read is None:
+        return ""
+    return read if isinstance(read, str) else json.dumps(read)
 
 
 def _transfer_target(attributes):
@@ -382,12 +418,7 @@ class _ToolSpans:
             "delegated_to": name[:256],
             "opened": True,
         }
-        _bounded(
-            record,
-            "arguments",
-            _first(attributes, _TOOL_ARGUMENT_KEYS) or "",
-            "input_omitted",
-        )
+        _payload(record, "arguments", handing, _TOOL_ARGUMENT_KEYS, "input_omitted")
         holder = self._above(tool_id, ("AGENT",))
         if holder is not None:
             record["parent_event_id"] = _hex(holder.get_span_context().span_id)
@@ -878,18 +909,8 @@ class _ToolSpans:
             "parent_span_id": parent_span_id,
             "relationship": relationship,
         }
-        _bounded(
-            record,
-            "arguments",
-            _first(attributes, _TOOL_ARGUMENT_KEYS) or "",
-            "input_omitted",
-        )
-        _bounded(
-            record,
-            "output",
-            _first(attributes, _TOOL_RESULT_KEYS) or "",
-            "output_omitted",
-        )
+        _payload(record, "arguments", span, _TOOL_ARGUMENT_KEYS, "input_omitted")
+        _payload(record, "output", span, _TOOL_RESULT_KEYS, "output_omitted")
         worker = (
             _graph_worker(attributes)
             or _first(attributes, ("gen_ai.agent.name",))
