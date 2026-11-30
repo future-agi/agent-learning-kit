@@ -224,15 +224,21 @@ def _payload(record, key, span, keys, flag) -> None:
 def _crewai_payload(value, arguments):
     try:
         read = json.loads(value)
+        if arguments:
+            if not (isinstance(read, dict) and set(read) == _CREWAI_CALL):
+                return value
+            read = read["tool_args"]
+        if read is None:
+            return ""
+        if not isinstance(read, str):
+            return json.dumps(read)
+        # Out of its JSON, text may hold what cannot be stored: a NUL is left out (as in `_first`), and half of a
+        # surrogate pair leaves the value as it was written.
+        read = read.replace("\x00", "")
+        read.encode("utf-8")
+        return read
     except (ValueError, RecursionError):
         return value
-    if arguments:
-        if not (isinstance(read, dict) and set(read) == _CREWAI_CALL):
-            return value
-        read = read["tool_args"]
-    if read is None:
-        return ""
-    return read if isinstance(read, str) else json.dumps(read)
 
 
 def _transfer_target(attributes):

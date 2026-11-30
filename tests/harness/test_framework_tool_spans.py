@@ -3057,6 +3057,25 @@ def test_a_crewai_call_is_written_with_its_own_arguments_and_result(
     )
 
 
+@pytest.mark.parametrize(
+    ("sent", "back", "arguments", "output"),
+    [
+        # A NUL is never stored, and half of a surrogate pair cannot be: neither may come out of the JSON it was in.
+        (_wrapped("a\x00b"), json.dumps("c\x00d"), "ab", "cd"),
+        (_wrapped("a"), json.dumps("c\ud800d"), "a", json.dumps("c\ud800d")),
+        (_wrapped("a\udfff"), '"c"', _wrapped("a\udfff"), "c"),
+        (_wrapped("\U0001f600"), json.dumps("\U0001f600"), "\U0001f600", "\U0001f600"),
+    ],
+)
+def test_a_crewai_call_is_written_with_nothing_that_cannot_be_stored(
+    tmp_path: Path, sent: str, back: str, arguments: str, output: str
+) -> None:
+    (line,) = _crewai_call(tmp_path, sent, back)
+
+    assert (line["arguments"], line["output"]) == (arguments, output)
+    json.dumps([line["arguments"], line["output"]], ensure_ascii=False).encode("utf-8")
+
+
 def test_the_arguments_are_taken_out_before_the_line_is_cut(tmp_path: Path) -> None:
     (line,) = _crewai_call(tmp_path, _wrapped({"note": "x" * 5000}), json.dumps("y" * 5000))
 
