@@ -30,9 +30,13 @@ means "your model did the wrong thing"; ``None`` means "nobody knows". Training 
 if it were zero teaches a model that correct behaviour was wrong, so ``graded`` is the field to
 branch on and ``reward`` is only meaningful once it is true.
 
-Retries are deliberately narrow. An action carries an id, and re-sending the same id reconnects
-to that action rather than performing it again -- which is what makes a dropped response safe
-for a write like a refund. That window is short, so this client reconnects once and then reports
+``finish()`` ends the rollout the way any Open Reward Standard client does: it calls the terminal
+tool the environment advertises, which freezes the episode, grades it and returns the reward,
+and then releases the world.
+
+Retries are deliberately narrow. An action carries an id, and re-sending the same call with the
+same id reconnects to that action rather than performing it again -- which is what makes a
+dropped response safe for a write like a refund, even when the first request never arrived. That window is short, so this client reconnects once and then reports
 the ambiguity instead of guessing. It never retries a write on a fresh id, because a second
 refund is a real second refund.
 """
@@ -102,7 +106,9 @@ class Transport(Protocol):
 
     def stream(
         self, method: str, url: str, *, headers: Mapping[str, str], json_body: Any = None
-    ) -> Iterator[tuple[str, Any]]: ...
+    ) -> Iterator[tuple[str, str]]:
+        """Server-sent events as (event name, raw data). Data is text, not decoded JSON."""
+        ...
 
 
 class RequestsTransport:
@@ -125,8 +131,8 @@ class RequestsTransport:
 
     def stream(
         self, method: str, url: str, *, headers: Mapping[str, str], json_body: Any = None
-    ) -> Iterator[tuple[str, Any]]:
-        """Server-sent events, yielded as (event name, data) as they arrive."""
+    ) -> Iterator[tuple[str, str]]:
+        """Server-sent events, yielded as (event name, raw data) as they arrive."""
         with self._session.request(
             method,
             url,
@@ -135,19 +141,26 @@ class RequestsTransport:
             timeout=self.timeout,
             stream=True,
         ) as response:
+            if response.status_code >= 400:
+                # A 5xx may have come after the action landed, so it is ambiguous; a 4xx is not.
+                refused = f"the service refused with {response.status_code}: {response.text}"
+                raise (ActionAmbiguous if response.status_code >= 500 else TrainerError)(refused)
             name = ""
+            data: list[str] = []
             for raw in response.iter_lines(decode_unicode=True):
-                line = (raw or "").strip()
+                line = raw or ""
                 if not line:
+                    # A blank line ends one event; its data lines are joined with newlines.
+                    if name:
+                        yield name, "\n".join(data)
+                    name, data = "", []
                     continue
-                if line.startswith("event:"):
-                    name = line.split(":", 1)[1].strip()
-                elif line.startswith("data:"):
-                    payload = line.split(":", 1)[1].strip()
-                    try:
-                        yield name, json.loads(payload)
-                    except ValueError:
-                        yield name, {"raw": payload}
+                field, _, value = line.partition(":")
+                value = value[1:] if value.startswith(" ") else value
+                if field == "event":
+                    name = value
+                elif field == "data":
+                    data.append(value)
 
 
 class Episode:
@@ -168,7 +181,8 @@ class Episode:
         self._headers = {**headers, "X-Session-ID": session_id}
         self._transport = transport
         self._finished = False
-        self._last_action: str | None = None
+        self._last_action: tuple[str, str, Mapping[str, Any]] | None = None
+        self._terminal_tool: str | None = None
 
     # --- reading the episode -----------------------------------------------------------
 
@@ -185,11 +199,17 @@ class Episode:
 
     def tools(self) -> list[dict[str, Any]]:
         """The tools this task permits, with their argument names."""
+        listing = self._listing()
+        return list(listing.get("tools") or [])
+
+    def _listing(self) -> Mapping[str, Any]:
         status, body = self._transport.request(
             "GET", f"{self._base}/{self._environment}/task_tools", headers=self._headers
         )
         self._raise_for(status, body)
-        return list(body or [])
+        listing = body if isinstance(body, Mapping) else {}
+        self._terminal_tool = (listing.get("terminal_tool") or {}).get("name")
+        return listing
 
     # --- acting ------------------------------------------------------------------------
 
@@ -202,87 +222,103 @@ class Episode:
         if self._finished:
             raise TrainerError("this episode is finished; open a new one")
         action_id = _action_id or uuid.uuid4().hex
-        self._last_action = action_id
-        return self._run(tool, arguments, action_id)
+        self._last_action = (action_id, tool, arguments)
+        return self._to_result(tool, self._run(tool, arguments, action_id))
 
     def say(self, message: str, *, tool: str = "say") -> ToolResult:
         """Speak to the simulated person. Dialogue is an action, so its order is preserved."""
         return self.call(tool, message=message)
 
     def reconnect(self) -> ToolResult | None:
-        """Re-fetch the last action's result after a dropped connection.
+        """Re-send the last action under its own id, to recover from a dropped connection.
 
-        Returns ``None`` when nothing has been sent yet. The service keeps a completed result
-        only briefly, so this is for an immediate reconnect, not for reading history later.
+        Returns ``None`` when nothing has been sent yet. If the first request landed, the
+        service replays its result and does not act again; if it never arrived, the service
+        runs it now, once. Either way the action happens exactly once. The service keeps a
+        completed result only briefly, so this is for an immediate retry, not for history.
         """
         if self._last_action is None:
             return None
-        return self._run(None, {}, self._last_action, reconnecting=True)
+        action_id, tool, arguments = self._last_action
+        return self._to_result(tool, self._run(tool, arguments, action_id, reconnecting=True))
 
     def _run(
         self,
-        tool: str | None,
+        tool: str,
         arguments: Mapping[str, Any],
         action_id: str,
         *,
         reconnecting: bool = False,
-    ) -> ToolResult:
-        body: dict[str, Any] = {"task_id": action_id}
-        if tool is not None:
-            body["name"] = tool
-            body["input"] = dict(arguments)
-        chunks: list[str] = []
-        final: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        """One call's `RunToolOutput`, reassembled from the stream: chunks, then the end."""
+        pieces: list[str] = []
+        final: str | None = None
         raised: str | None = None
         for name, data in self._transport.stream(
             "POST",
             f"{self._base}/{self._environment}/call",
             headers=self._headers,
-            json_body=body,
+            json_body={"name": tool, "input": dict(arguments), "task_id": action_id},
         ):
             if name == "chunk":
-                chunks.append(str(data.get("data") or ""))
+                pieces.append(data)
             elif name == "end":
-                final = data
+                pieces.append(data)
+                final = "".join(pieces)
             elif name == "error":
-                raised = str(data.get("error") or "the action failed")
+                raised = data or "the action failed"
 
         if raised is not None:
-            # The service could not say whether the action landed. Reconnect once, then stop.
+            # The service could not say whether the action landed. Re-send the same call under
+            # the same id once, then stop: the service replays or runs it, never both.
             if reconnecting:
                 raise ActionAmbiguous(raised)
-            recovered = self._run(None, {}, action_id, reconnecting=True)
-            return recovered
+            return self._run(tool, arguments, action_id, reconnecting=True)
         if final is None:
-            raise ActionAmbiguous(
-                f"the stream for action {action_id} ended without a result"
-            )
-        if chunks and final.get("chunked"):
-            try:
-                final = json.loads("".join(chunks))
-            except ValueError as exc:
-                raise TrainerError(f"the chunked result could not be read: {exc}") from exc
-        return ToolResult(
-            tool=tool or "(reconnect)",
-            ok=bool(final.get("ok")),
-            output=final.get("output"),
-            error=None if final.get("ok") else str(final.get("error") or "refused"),
-        )
+            raise ActionAmbiguous(f"the stream for action {action_id} ended without a result")
+        try:
+            return json.loads(final)
+        except ValueError as exc:
+            raise TrainerError(f"the result could not be read: {exc}") from exc
+
+    @staticmethod
+    def _to_result(tool: str, payload: Mapping[str, Any]) -> ToolResult:
+        """A `RunToolOutput` as the participant sees it. The tool's own result rides in a text
+        block as JSON, so it is decoded back to the value the tool returned."""
+        if not payload.get("ok"):
+            return ToolResult(tool=tool, ok=False, error=str(payload.get("error") or "refused"))
+        blocks = (payload.get("output") or {}).get("blocks") or []
+        text = "\n".join(str(b.get("text") or "") for b in blocks if b.get("type") == "text")
+        try:
+            output: Any = json.loads(text) if text else None
+        except ValueError:
+            output = text
+        return ToolResult(tool=tool, ok=True, output=output)
 
     # --- finishing ---------------------------------------------------------------------
 
     def finish(self) -> EpisodeResult:
-        """Close the episode and read its reward. Safe to call once; the context manager will."""
+        """Grade the episode and release it. Safe to call once; the context manager will not."""
         if self._finished:
             raise TrainerError("this episode is already finished")
-        status, body = self._transport.request(
-            "POST", f"{self._base}/delete", headers=self._headers
-        )
         self._finished = True
+        try:
+            if self._terminal_tool is None:
+                self._listing()
+            if self._terminal_tool is None:
+                raise TrainerError("this environment advertises no terminal tool to end an episode")
+            payload = self._run(self._terminal_tool, {}, uuid.uuid4().hex)
+        finally:
+            status, body = self._transport.request(
+                "POST", f"{self._base}/delete", headers=self._headers
+            )
         self._raise_for(status, body)
-        grading = (body or {}).get(GRADING_FIELD) or {}
+        if not payload.get("ok"):
+            raise TrainerError(f"the terminal tool was refused: {payload.get('error')}")
+        output = payload.get("output") or {}
+        grading = (output.get("metadata") or {}).get(GRADING_FIELD) or {}
         graded = bool(grading.get("graded"))
-        reward = body.get("reward") if isinstance(body, Mapping) else None
+        reward = output.get("reward")
         return EpisodeResult(
             # Guard rather than trust: a null reward with graded=True would otherwise read as a
             # usable label, which is the one mistake this type exists to prevent.
@@ -294,13 +330,18 @@ class Episode:
         )
 
     def _close_quietly(self) -> None:
-        """Release the world on the way out of a failed block, without masking the error."""
+        """Release the world on the way out of a block that never finished, without masking an error.
+
+        Nobody reads a reward here, so it only releases: grading an abandoned trial would spend
+        a judge call on a label no one will use.
+        """
         if self._finished:
             return
+        self._finished = True
         try:
-            self.finish()
+            self._transport.request("POST", f"{self._base}/delete", headers=self._headers)
         except Exception:  # noqa: BLE001 - the original failure matters more than this one
-            self._finished = True
+            pass
 
     @staticmethod
     def _raise_for(status: int, body: Any) -> None:
@@ -364,9 +405,15 @@ def episode(
     client = transport or RequestsTransport()
     headers = _headers(api_key)
 
-    status, body = client.request("POST", f"{base}/create_session", headers=headers)
-    Episode._raise_for(status, body)
-    session_id = str((body or {}).get("sid") or "")
+    # /create_session is SSE; the session id is the `task_id` event's data.
+    session_id = next(
+        (
+            data.strip()
+            for name, data in client.stream("POST", f"{base}/create_session", headers=headers)
+            if name == "task_id"
+        ),
+        "",
+    )
     if not session_id:
         raise TrainerError("the service did not return a session id")
 
