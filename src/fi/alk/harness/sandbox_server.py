@@ -14,6 +14,7 @@ import ipaddress
 import json
 import logging
 import os
+import threading
 from pathlib import Path
 from pathlib import PurePosixPath
 import re
@@ -2556,13 +2557,21 @@ def _authorize(authorization: str | None = Header(default=None)) -> None:
     )
 
 
-def create_app(root: Path | None = None, releases: Any | None = None) -> FastAPI:
+def create_app(
+    root: Path | None = None, releases: Any | None = None, serve_rl: bool | None = None
+) -> FastAPI:
     """The sandbox app. With ``releases``, it also serves the external-trainer protocol.
 
     ``releases`` is passed in rather than discovered because only the caller standing this
     sandbox up knows whether it is holding a release a trainer may drive. A sandbox running an
     ordinary simulation gets none, and exposes no trainer surface at all.
+
+    ``serve_rl`` (default: ``ALK_SANDBOX_RL_SERVE``) starts a sandbox that will be *told* what
+    to serve: it adds ``POST /rl/serve``, through which Platform loads one locked environment
+    after staging it, and the trainer routes answer as if no environment exists until then.
     """
+    if serve_rl is None:
+        serve_rl = os.getenv("ALK_SANDBOX_RL_SERVE", "").lower() in ("1", "true", "yes")
     # No schema or docs pages: they skip the token check, and a closed server shows nothing to
     # a caller without one.
     sandbox = LocalSandbox(
@@ -2717,12 +2726,104 @@ def create_app(root: Path | None = None, releases: Any | None = None) -> FastAPI
     # a trainer may drive. Behind the same `_authorize` as every other route: a second app
     # would mean a second port to open and a second auth story. Absent otherwise, so a sandbox
     # running an ordinary simulation exposes no trainer surface at all.
+    if releases is None and serve_rl:
+        releases = _ServedReleases()
+
+        @app.post("/rl/serve", dependencies=[Depends(_authorize)])
+        def serve_rl_environment(request: ServeRequest) -> dict[str, Any]:
+            # A plain def: loading copies the world and splits the suite, so it runs off the loop.
+            return releases.serve(sandbox.root, request)
+
     if releases is not None:
         from .ors_routes import ors_router
 
         app.include_router(ors_router(releases, authorize=Depends(_authorize)))
 
     return app
+
+
+class ServeRequest(BaseModel):
+    """What Platform tells an RL sandbox to serve: one locked environment, staged on disk.
+
+    ``bundle_root`` holds the sealed releases as ``environment/`` and ``suite/``; ``roster`` is
+    the lock's split, scenario key to split name, which is authoritative over any computed one.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    environment: str = Field(min_length=1)
+    bundle_root: str = Field(min_length=1)
+    roster: dict[str, str]
+
+
+class _ServedReleases:
+    """The trainer protocol over whatever `/rl/serve` loaded: nothing until then, one after.
+
+    Until something is served every environment is unknown, so the routes answer 404 and
+    `/list_environments` is empty: an unloaded RL sandbox offers a trainer nothing to drive.
+    """
+
+    def __init__(self) -> None:
+        self._loaded: Any | None = None
+        self._lock = threading.Lock()
+
+    def serve(self, root: Path, request: ServeRequest) -> dict[str, Any]:
+        from .bundle_releases import BundleReleases
+        from .releases import ReleaseError
+
+        bundle = Path(request.bundle_root).resolve()
+        # Platform names a path inside this sandbox; nothing outside the sandbox root is loadable.
+        if not bundle.is_relative_to(Path(root).resolve()):
+            raise HTTPException(status_code=400, detail="bundle_root is outside the sandbox root")
+        environment_root, suite_root = bundle / "environment", bundle / "suite"
+        if not (environment_root.is_dir() and suite_root.is_dir()):
+            raise HTTPException(status_code=400, detail="bundle_root needs environment/ and suite/")
+        with self._lock:
+            # One locked environment per sandbox, fixed once served, so a session cannot be
+            # repointed at another release halfway through.
+            if self._loaded is not None:
+                raise HTTPException(status_code=409, detail="this sandbox is already serving")
+            try:
+                loaded = BundleReleases(
+                    [(environment_root, suite_root)],
+                    rosters={request.environment: request.roster},
+                )
+            except ReleaseError as exc:
+                raise HTTPException(status_code=400, detail=f"{exc.code}: {exc.detail}") from exc
+            if loaded.environments() != [request.environment]:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"bundle holds {loaded.environments()}, not {request.environment!r}",
+                )
+            self._loaded = loaded
+        tasks = sum(
+            len(loaded.task_handles(request.environment, split.name))
+            for split in loaded.splits(request.environment)
+        )
+        return {"environment": request.environment, "tasks": tasks}
+
+    def _served(self) -> Any:
+        if self._loaded is None:
+            raise KeyError("nothing is served yet")
+        return self._loaded
+
+    def environments(self) -> list[str]:
+        return [] if self._loaded is None else self._loaded.environments()
+
+    def splits(self, environment: str):
+        return self._served().splits(environment)
+
+    def tools(self, environment: str):
+        return self._served().tools(environment)
+
+    def task_handles(self, environment: str, split: str):
+        return self._served().task_handles(environment, split)
+
+    def open_episode(self, environment, *, split, index, task):
+        return self._served().open_episode(environment, split=split, index=index, task=task)
+
+    def grade(self, episode):
+        return self._served().grade(episode)
 
 
 app = create_app()
