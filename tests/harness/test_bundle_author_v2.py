@@ -10371,3 +10371,73 @@ def test_a_node_options_value_with_v1_options_still_seals(tmp_path, channel):
     sealed = _seal_node(tmp_path, files, ["node", "server.js"], runtime=runtime)
     control = next(p for p in sealed.processes if p.name == sealed.runtime.control_service)
     assert control.environment["NODE_OPTIONS"] == value
+
+
+_STORE_URL = "postgresql://app:app@postgres:5432/app"
+
+
+# What reaches the agent for each way a Compose file sets a database address, with a value saved
+# under the name and without. Only an address written out (its login may be interpolated) becomes
+# the world's. "missing" is the plan's own refusal.
+@pytest.mark.parametrize(
+    "written, unsaved, saved",
+    [
+        pytest.param(_STORE_URL, "world", "world", id="written-out"),
+        pytest.param(
+            "postgresql://app:${PGPASS:-app}@postgres:5432/app", "world", "world", id="login-interpolated"
+        ),
+        pytest.param(f"${{DATABASE_URL:-{_STORE_URL}}}", _STORE_URL, "saved", id="default"),
+        pytest.param(f"${{DATABASE_URL-{_STORE_URL}}}", _STORE_URL, "saved", id="default-if-unset"),
+        pytest.param("${DATABASE_URL}", "missing", "saved", id="bare"),
+        pytest.param("${DATABASE_URL:?set it}", "missing", "saved", id="required"),
+    ],
+)
+def test_the_database_address_an_agent_gets_by_how_its_compose_file_sets_it(
+    tmp_path: Path, written: str, unsaved: str, saved: str
+) -> None:
+    import test_process_runtime as spawning
+
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "agent.py").write_text("print(1)\n", encoding="utf-8")
+    (source / "requirements.txt").write_text("", encoding="utf-8")
+    (source / "Dockerfile").write_text(
+        'FROM python:3.12\nCOPY . .\nCMD ["python","agent.py"]\n', encoding="utf-8"
+    )
+    (source / "compose.yaml").write_text(
+        "services:\n  postgres:\n    image: postgres:16\n  agent:\n    build: .\n"
+        '    command: ["python","agent.py"]\n    environment:\n'
+        f'      DATABASE_URL: "{written}"\n    depends_on: [postgres]\n',
+        encoding="utf-8",
+    )
+    runtime = {
+        "language": "python",
+        "execution": "compose",
+        "compose_file": "compose.yaml",
+        "service": "agent",
+        "required_environment": {"agent": ["DATABASE_URL"]},
+        "interface": {"kind": "http", "port": 8080},
+    }
+
+    def reaches(values: dict[str, str]) -> str:
+        job = _job(
+            connector="auto", with_secrets=bool(values), secret_aliases=tuple(values)
+        )
+        try:
+            plan = resolve_environment_plan(
+                source,
+                job,
+                contract_modality="chat",
+                contract_interface_kind="http",
+                contract_runtime=runtime,
+            )
+        except BundleAuthorError as exc:
+            assert str(exc).startswith("target_runtime_configuration_missing: agent:DATABASE_URL")
+            return "missing"
+        agent = next(process for process in plan.processes if process.name == "agent")
+        got = spawning._spawned_environment(agent, tmp_path / str(len(values)), values)
+        value = got["DATABASE_URL"]
+        return "world" if value == "postgresql://localhost:15432/w0" else value
+
+    assert reaches({}) == unsaved
+    assert reaches({"DATABASE_URL": "saved"}) == saved
