@@ -2769,6 +2769,7 @@ class _ServedReleases:
 
     def serve(self, root: Path, request: ServeRequest) -> dict[str, Any]:
         from .bundle_releases import BundleReleases
+        from .episode_customer import StageCustomer
         from .releases import ReleaseError
 
         bundle = Path(request.bundle_root).resolve()
@@ -2787,6 +2788,8 @@ class _ServedReleases:
                 loaded = BundleReleases(
                     [(environment_root, suite_root)],
                     rosters={request.environment: request.roster},
+                    # The trainer's model is the agent; the person it serves is the hosted chat customer.
+                    customer=StageCustomer.for_scenario,
                 )
             except ReleaseError as exc:
                 raise HTTPException(status_code=400, detail=f"{exc.code}: {exc.detail}") from exc

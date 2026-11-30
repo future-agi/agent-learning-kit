@@ -515,3 +515,31 @@ def test_a_customer_that_cannot_open_releases_the_world(built, judge):
         assert person.closed == 1
     finally:
         releases.close()
+
+
+def test_a_grade_names_the_releases_task_and_split_it_scored(releases, built):
+    """T32: the digests pin the world, checks and sub-goals; with the task and split, a reward
+    can be traced to exactly what produced it."""
+    from fi.alk.harness.releases import load_environment_release, load_suite_release
+
+    episode = releases.open_episode(ENV, split=None, index=None, task=TASK)
+    _play(episode, _solution(releases))
+    decision = releases.grade(episode)
+    environment = load_environment_release(built / "environment")
+    suite = load_suite_release(built / "suite")
+    assert decision.provenance == {
+        "environment": {"name": environment.name, "digest": environment.digest},
+        "suite": {"name": suite.name, "digest": suite.digest},
+        "task": TASK,
+        "split": releases._releases[ENV].splits[TASK],
+    }
+
+
+def test_an_event_started_scenario_is_refused_rather_than_given_a_person(releases):
+    """The hosted path plays no person for a scenario that starts with an event."""
+    release = releases._releases[ENV]
+    scenarios = dict(release.scenarios)
+    scenarios[TASK] = scenarios[TASK].model_copy(update={"starts_with": object()})
+    object.__setattr__(release, "scenarios", scenarios)
+    with pytest.raises(TaskUnavailable, match="starts with an event"):
+        releases.open_episode(ENV, split=None, index=None, task=TASK)

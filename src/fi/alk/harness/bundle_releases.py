@@ -26,7 +26,7 @@ import shutil
 import tempfile
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
@@ -101,6 +101,8 @@ class _Release:
     scenarios: Mapping[str, Scenario]
     # Scenario key -> split name: every task that is served, and no other.
     splits: Mapping[str, str]
+    # The sealed releases by name and digest: the digests pin the world, the checks and the sub-goals.
+    identity: Mapping[str, Any]
 
 
 class _Catalogue:
@@ -141,9 +143,16 @@ class _Trial:
     """
 
     def __init__(
-        self, scenario: Scenario, world: GeneratedWorld, catalogue: Catalogue, speech_tool: str | None = None
+        self,
+        scenario: Scenario,
+        world: GeneratedWorld,
+        catalogue: Catalogue,
+        speech_tool: str | None = None,
+        provenance: Mapping[str, Any] | None = None,
     ) -> None:
         self.scenario = scenario
+        # What this trial plays: the releases by digest, the task and its split. Stamped on its grade.
+        self.provenance = dict(provenance or {})
         self.speech_tool = speech_tool
         self.world = world
         self.catalogue = catalogue
@@ -262,6 +271,10 @@ class BundleReleases:
             simulator_root=simulator_root,
             scenarios=scenarios,
             splits=splits,
+            identity={
+                "environment": {"name": environment.name, "digest": environment.digest},
+                "suite": {"name": suite.name, "digest": suite.digest},
+            },
         )
 
     def close(self) -> None:
@@ -313,6 +326,10 @@ class BundleReleases:
             scenario = without_actors(scenario)
         if has_actors(scenario):
             raise TaskUnavailable(f"{task}: its actors cannot act in a trainer episode yet")
+        if getattr(scenario, "starts_with", None) is not None:
+            # The hosted path invokes such an agent once with the event and plays no person; nothing delivers
+            # that event to a trainer yet, and a simulated customer here would be a person who is not there.
+            raise TaskUnavailable(f"{task}: it starts with an event, not a person, which a trainer episode cannot deliver yet")
         # A customer opens the conversation, and its opening is the first thing the trainer reads, as it is the first
         # thing the hosted chat agent is given: the episode adds no prompt of its own, so nothing is said twice.
         # Without one, the persona's opening message stands in for it.
@@ -342,7 +359,13 @@ class BundleReleases:
             return Episode(
                 episode_id=uuid.uuid4().hex,
                 prompt=prompt,
-                door=_Trial(scenario, world, release.catalogue, speech),  # type: ignore[arg-type]  # door-shaped, plus the trial
+                door=_Trial(
+                    scenario,
+                    world,
+                    release.catalogue,
+                    speech,
+                    provenance={**release.identity, "task": task, "split": release.splits[task]},
+                ),  # type: ignore[arg-type]  # door-shaped, plus the trial
                 catalogue=release.tools,
                 customer=customer,
                 speech_tool=speech or "say",
@@ -352,6 +375,12 @@ class BundleReleases:
             raise
 
     def grade(self, episode: Episode) -> Decision | None:
+        """The episode's terminal decision, stamped with what it scored (T32), on every path."""
+        decision = self._grade(episode)
+        # `_grade` has already refused an episode these releases did not open.
+        return None if decision is None else replace(decision, provenance=episode.door.provenance)
+
+    def _grade(self, episode: Episode) -> Decision | None:
         trial = episode.door
         if not isinstance(trial, _Trial):
             raise ValueError(f"episode {episode.episode_id} was not opened by these releases")

@@ -114,3 +114,10 @@ def test_serving_needs_the_sandbox_token(client, sandbox_root, roster):
     body = {"environment": "retail", "bundle_root": str(sandbox_root / "staged"), "roster": roster}
     assert client.post("/rl/serve", json=body).status_code == 401
     assert client.post("/rl/serve", json=body, headers={"Authorization": "Bearer wrong"}).status_code == 401
+
+
+def test_a_served_environment_has_a_customer_to_talk_to(client, sandbox_root, roster):
+    """Production wiring: the trainer's model is the agent, so it gets the speech tool."""
+    assert _serve(client, sandbox_root, roster).status_code == 200
+    names = {tool["name"] for tool in client.get("/retail/tools", headers=AUTH).json()["tools"]}
+    assert "say" in names
