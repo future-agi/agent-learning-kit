@@ -29,9 +29,14 @@ from fi.alk.harness.backends.files import (
     secret_text,
 )
 
+# The platform's own credential root, denied as a path rather than a name.
+ROOT_RULES = ["Read(//run/futureagi/**)"]
 # Written out by hand, never built from the module's list: removing a glob there must fail here.
 # Each sample is matched by its own glob and no other.
 TABLE: tuple[tuple[str, str], ...] = (
+    # The approved source cases a reviewed build grades against, kept from the writing session.
+    ("**/reviewed-source-job.json", "work/reviewed-source-job.json"),
+    ("**/reviewed-source-snapshot.json", "reviewed-source-snapshot.json"),
     ("**/.env*", ".envrc"),
     ("**/*.env", "deploy/prod.env"),
     ("**/*.env.*", "deploy/prod.env.example"),
@@ -173,7 +178,7 @@ def test_every_glob_is_one_the_cli_takes_as_written() -> None:
     assert set(backups) == {f"{glob}.bak" for glob in [*exact, "**/*.kubeconfig"]}
     assert len(set(backups)) == len(backups)
     # The CLI's deny rules come from the same derived list.
-    assert secret_read_rules() == [f"Read(//{glob})" for glob in ALL_SECRET_GLOBS]
+    assert secret_read_rules() == [f"Read(//{glob})" for glob in ALL_SECRET_GLOBS] + ROOT_RULES
     assert all(f"Read(//{glob})" in secret_read_rules() for glob in backups)
 
 
@@ -234,7 +239,7 @@ def test_near_misses_are_not_refused(name: str) -> None:
 def test_every_claude_session_carries_the_rules() -> None:
     from fi.alk.harness.backends.claude import ClaudeBackend
 
-    rules = [f"Read(//{glob})" for glob in ALL_SECRET_GLOBS]
+    rules = [f"Read(//{glob})" for glob in ALL_SECRET_GLOBS] + ROOT_RULES
     assert secret_read_rules() == rules
     for gated in (True, False):
         spec = SessionSpec(
