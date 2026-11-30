@@ -112,12 +112,20 @@ way.
 
 The ready environments are the vertical environments of
 `src/fi/alk/environments/README.md` (`READY_ENVIRONMENTS` in
-`fi.alk.environments.ready`). On a release push or a manual run on `main`, the
-`ready-environments-publish` job seals each one with its suite proved on PostgreSQL
-16, packs it as `ready-environment-<name>.tar.gz`, and attaches the archives and
+`fi.alk.environments.ready`). On a release push to `main`, once the `pypi` deployment
+is approved and the SDK upload succeeds, the `ready-environments-publish` job seals
+each one with its suite proved on PostgreSQL 16, packs it as
+`ready-environment-<name>.tar.gz`, and attaches the archives and
 `ready-environments.json` (each archive's SHA-256 and both release digests) to the
-GitHub release `ready-environments-v<version>`. No approval is needed and no secret
-beyond the workflow's own token: the archives are built from `main` and are public.
+GitHub release `ready-environments-v<version>`. A release abandoned at approval
+leaves no GitHub release and no pin pull request. No secret is needed beyond the
+workflow's own token: the archives are built from `main` and are public. A manual run
+never creates the release; it seals again and checks that the published one holds the
+same environments. Runs of one version queue behind each other.
+
+Sealing fails a release whose archive would break the platform's limits (64 MiB per
+archive, 20,000 files or 512 MiB unpacked; `MAX_*` in `fi.alk.environments.ready`,
+mirroring future-agi's `simulate/services/ready_environments.py`).
 
 `ready-environments-pin` then opens a pull request to `dev` in
 `future-agi/future-agi` that writes that list, with the release's download URL, to
@@ -128,9 +136,10 @@ SHA-256 and both digests. Dev gets them on its next deploy, production when the 
 reaches `main`.
 
 The same source seals to the same digests and packs to the same bytes, so a rerun for
-a version already published is a no-op, an environment unchanged between releases is
-not registered again, and a release whose archives would differ from those already
-published under its version fails: bump the version instead. Pull requests that
+a version already published is a no-op (the environments are compared, not the commit
+the list names), an environment unchanged between releases is not registered again,
+and a release whose archives would differ from those already published under its
+version fails: bump the version instead. Pull requests that
 change these inputs seal one environment twice on PostgreSQL
 (`ready-environments-check`). To seal them by hand:
 

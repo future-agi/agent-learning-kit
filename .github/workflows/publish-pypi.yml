@@ -425,6 +425,9 @@ jobs:
   # PostgreSQL, attached to the `ready-environments-v<version>` GitHub release with the list that
   # names them (fi.alk.environments.ready). A pull request in future-agi then pins that list; the
   # platform registers what it names on every deploy (`manage.py seed_ready_environments`).
+  # A release push publishes them only once the SDK upload was approved and went through, so a
+  # release abandoned at approval leaves no GitHub release or pin pull request. A manual run never
+  # creates the release: it checks that the published one still holds what this commit seals.
   ready-environments-check:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
@@ -454,16 +457,36 @@ jobs:
             pytest -q -rs tests/harness/test_ready_environments.py | tee pytest.out
           ! grep -q "SKIPPED" pytest.out
 
+  ready-environments-version:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: v
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([a-z0-9.]*)$ ]] || { echo "::error::unexpected version shape"; exit 1; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
   ready-environments-publish:
-    needs: sdk-check
-    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || needs.sdk-check.outputs.publish == 'true') }}
+    needs: [sdk-check, sdk-publish, ready-environments-version]
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && needs.ready-environments-version.result == 'success' && (github.event_name == 'workflow_dispatch' || (needs.sdk-check.outputs.publish == 'true' && needs.sdk-publish.result == 'success')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
     permissions:
       contents: write
     concurrency:
-      group: ready-environments-${{ github.sha }}
+      group: ready-environments-${{ needs.ready-environments-version.outputs.version }}
       cancel-in-progress: false
+    env:
+      VERSION: ${{ needs.ready-environments-version.outputs.version }}
     services:
       postgres:
         image: postgres:16
@@ -490,10 +513,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          version="$(uv version --short)"
+          [[ "$(uv version --short)" == "$VERSION" ]] || { echo "::error::pyproject.toml is not at ${VERSION}"; exit 1; }
           uv run --frozen --python 3.12 --extra harness-stores \
             python -m fi.alk.environments.ready --out dist/ready-environments \
-            --version "$version" --revision "$GITHUB_SHA"
+            --version "$VERSION" --revision "$GITHUB_SHA"
       - name: Attach them to the ready-environments release
         id: publish
         env:
@@ -501,34 +524,39 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          version="$(uv version --short)"
-          tag="ready-environments-v${version}"
+          tag="ready-environments-v${VERSION}"
           out=dist/ready-environments
+          list="$out/ready-environments.json"
           if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            # A release's archives never change: a rerun of the same source seals the same bytes.
+            # A release's archives never change: the same source seals the same environments. The
+            # list also names the commit, which a later run on the same version does not share.
             mkdir -p "$RUNNER_TEMP/published"
             gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern ready-environments.json \
               --dir "$RUNNER_TEMP/published"
-            if ! cmp -s "$RUNNER_TEMP/published/ready-environments.json" "$out/ready-environments.json"; then
+            published="$RUNNER_TEMP/published/ready-environments.json"
+            if ! cmp -s <(jq -S .environments "$published") <(jq -S .environments "$list"); then
               echo "::error::${tag} is already published with other archives. Bump the version to publish these."
               exit 1
             fi
             echo "${tag} is already published with these archives"
+            list="$published"
+          elif [[ "$GITHUB_EVENT_NAME" != push ]]; then
+            echo "::error::${tag} is not published. A release push publishes it once the pypi deployment is approved; a manual run only checks a published one."
+            exit 1
           else
             gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
-              --title "Ready environments ${version}" --latest=false \
-              --notes "The ready environments agent-learning-kit ${version} ships, sealed with their suites proved on PostgreSQL. future-agi registers what ready-environments.json names (manage.py seed_ready_environments)." \
+              --title "Ready environments ${VERSION}" --latest=false \
+              --notes "The ready environments agent-learning-kit ${VERSION} ships, sealed with their suites proved on PostgreSQL. future-agi registers what ready-environments.json names (manage.py seed_ready_environments)." \
               "$out"/*
           fi
           {
-            echo "version=${version}"
+            echo "version=${VERSION}"
             echo "download_url=https://github.com/${GITHUB_REPOSITORY}/releases/download/${tag}/"
-            echo "manifest=$(jq -c . "$out/ready-environments.json")"
+            echo "manifest=$(jq -c . "$list")"
           } >> "$GITHUB_OUTPUT"
           {
-            echo "## Ready environments ${version}"
-            jq -r '.environments[] | "- `\(.name)`: environment `\(.environment)`, suite `\(.suite)`"' \
-              "$out/ready-environments.json"
+            echo "## Ready environments ${VERSION}"
+            jq -r '.environments[] | "- `\(.name)`: environment `\(.environment)`, suite `\(.suite)`"' "$list"
           } >> "$GITHUB_STEP_SUMMARY"
 
   ready-environments-pin:
@@ -537,7 +565,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     concurrency:
-      group: ready-environments-pin-${{ github.sha }}
+      group: ready-environments-pin-${{ needs.ready-environments-publish.outputs.version }}
       cancel-in-progress: false
     env:
       VERSION: ${{ needs.ready-environments-publish.outputs.version }}
