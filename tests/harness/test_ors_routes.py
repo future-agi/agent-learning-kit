@@ -575,3 +575,32 @@ def test_the_customer_leaving_an_ungraded_trial_still_yields_null() -> None:
     assert output["finished"] is True
     assert output["reward"] is None
     assert output["metadata"]["futureagi_grading"]["graded"] is False
+
+
+# --- which rules scored a reward ---------------------------------------------------------
+
+
+def test_every_reward_names_the_definition_that_scored_it() -> None:
+    """T32: a reward is comparable to another only under the same rules, so it says which."""
+    from fi.alk.harness.terminal_verdict import REWARD_DEFINITION
+
+    for decision in (
+        Decision(status=Status.PASSED),
+        Decision(status=Status.ERRORED, failure_code="judge_undecided", failure_detail="x"),
+    ):
+        client = _client(_Releases(decision))
+        grading = _finish(client, _open(client))["output"]["metadata"]["futureagi_grading"]
+        assert grading["reward_definition"] == REWARD_DEFINITION
+        assert "provenance" not in grading, "absent unless the grader knows what it scored"
+
+
+def test_a_grader_that_knows_what_it_scored_says_so() -> None:
+    provenance = {
+        "environment": {"name": "retail-returns", "digest": "sha256:" + "a" * 64},
+        "suite": {"name": "retail-returns", "digest": "sha256:" + "b" * 64},
+        "task": "ORD-1041",
+        "split": "train",
+    }
+    client = _client(_Releases(Decision(status=Status.PASSED, provenance=provenance)))
+    grading = _finish(client, _open(client))["output"]["metadata"]["futureagi_grading"]
+    assert grading["provenance"] == provenance

@@ -34,9 +34,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Protocol, Sequence
+from typing import Any, Mapping, Protocol, Sequence
 
 from .judge import UNMEASURED
+
+# The reward definition. Bump it whenever `decide` or `reward_for` changes what a trial earns, so
+# every reward names the rules that scored it and two rewards are comparable only when it matches
+# (T32). The sealed releases' digests pin the checks and sub-goals; this pins the decision.
+REWARD_DEFINITION = "futureagi.reward.v1"
 
 # A trial's outcome carries no training label unless it was actually graded.
 REWARD_PASS = 1.0
@@ -70,6 +75,9 @@ class Decision:
     # Set only when `status` is ERRORED: the operational fault's code, as ReceiptFailure uses.
     failure_code: str | None = None
     failure_detail: str | None = None
+    # What was scored: the releases by digest, the task and its split. Set by a grader that knows
+    # them; the hosted scheduler's receipt carries the same facts by its own route and leaves it unset.
+    provenance: Mapping[str, Any] | None = None
 
     @property
     def graded(self) -> bool:

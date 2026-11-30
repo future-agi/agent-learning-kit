@@ -47,7 +47,7 @@ from .episode_driver import (
     PublicTool,
     ToolNotPermitted,
 )
-from .terminal_verdict import Decision, Status, reward_for
+from .terminal_verdict import REWARD_DEFINITION, Decision, Status, reward_for
 
 # The spec's own limits, carried here so a caller does not have to rediscover them.
 SESSION_IDLE_SECONDS = 15 * 60
@@ -308,12 +308,17 @@ def grading_status(decision: Decision) -> dict[str, Any]:
     `graded` is the field a trainer must branch on. When it is false the reward is null and the
     sample carries no label — never a zero, which would train against behaviour nobody judged.
     """
-    return {
+    status: dict[str, Any] = {
         "graded": decision.graded,
         "status": decision.status.value,
         "code": decision.failure_code,
         "detail": decision.failure_detail,
+        # Which rules produced this reward: a trainer must not pool rewards across definitions.
+        "reward_definition": REWARD_DEFINITION,
     }
+    if decision.provenance is not None:
+        status["provenance"] = dict(decision.provenance)
+    return status
 
 
 # --- actions ---------------------------------------------------------------------------

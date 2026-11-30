@@ -33,7 +33,7 @@ from fi.alk.harness.ors_adapter import (
     terminal_output,
     tools_response,
 )
-from fi.alk.harness.terminal_verdict import Decision, Status
+from fi.alk.harness.terminal_verdict import REWARD_DEFINITION, Decision, Status
 from fi.alk.harness.world_door import Outcome, ToolCall
 
 
@@ -414,6 +414,7 @@ def test_an_ungraded_trial_reports_null_reward_and_says_why() -> None:
         "status": "errored",
         "code": "judge_undecided",
         "detail": "no decision",
+        "reward_definition": REWARD_DEFINITION,
     }
 
 
