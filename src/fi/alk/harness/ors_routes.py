@@ -9,22 +9,30 @@ authenticates the trainer, resolves which release and split it may touch, and pr
 Mounted as a router on the existing sandbox app, with that app's own authorization dependency.
 A second FastAPI app would mean a second port to open and a second auth story.
 
-Deliberately not implemented: `/num_tasks`, `/task` and `/task_range`, which are read-only
-conveniences a client can get from `/tasks`, and `/ping`, which matters only once Platform owns
-session expiry. Add them when the pinned reference client is shown to need them.
+Wire shapes follow the reference implementation (`openreward` 0.1.170), read as source; see
+`ORS_CONFORMANCE.md`. `/ping` is served because the reference client pings every ten seconds for
+a session's whole life and declares the session dead after five failures. Deliberately not
+served: `/num_tasks`, `/task` and `/task_range`, read-only conveniences that the client's normal
+flow never calls (it lists tasks with `/tasks`); add them if a trainer is shown to need them.
+
+The reference redirects a bare path (`/call`, `/tools`, ...) to the default environment, and its
+client uses bare paths unless told an environment name, so those six are redirected here too.
 """
 
 from __future__ import annotations
 
-from typing import Any, Callable, Iterator, Protocol
+from typing import Any, Callable, Iterator, Protocol, Sequence
 
 from fastapi import APIRouter, Header, HTTPException, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import RedirectResponse, StreamingResponse
+from pydantic import BaseModel
 
 from . import ors_adapter
-from .episode_driver import Episode
+from .episode_driver import Episode, PublicTool
 from .ors_adapter import OrsError, SessionStore, Split
 from .terminal_verdict import Decision
+
+_SSE_HEADERS = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
 
 
 class Releases(Protocol):
@@ -37,6 +45,10 @@ class Releases(Protocol):
     def environments(self) -> list[str]: ...
 
     def splits(self, environment: str) -> list[Split]: ...
+
+    def tools(self, environment: str) -> Sequence[PublicTool]:
+        """The environment's published tools, for `/tools`, which needs no session."""
+        ...
 
     def task_handles(self, environment: str, split: str) -> list[str]: ...
 
@@ -66,6 +78,24 @@ def _refuse(exc: OrsError) -> HTTPException:
     return HTTPException(status_code=exc.status, detail=exc.detail)
 
 
+class _ListTasks(BaseModel):
+    split: str
+
+
+class _CreateBody(BaseModel):
+    env_name: str | None = None
+    task_spec: Any = None
+    split: str | None = None
+    index: int | None = None
+
+
+class _ToolCall(BaseModel):
+    # `name` is optional only so a bare `{"task_id"}` reconnect parses; see `call_events`.
+    name: str = ""
+    input: dict[str, Any] = {}
+    task_id: str | None = None
+
+
 def ors_router(
     releases: Releases,
     *,
@@ -93,6 +123,14 @@ def ors_router(
         except OrsError as exc:
             raise _refuse(exc) from exc
 
+    def _environment(name: str | None) -> str:
+        """A known environment name; the first one when none is given, as the reference does."""
+        known = releases.environments()
+        name = name or (known[0] if known else "")
+        if name not in known:
+            raise HTTPException(status_code=404, detail=f"unknown environment {name!r}")
+        return name
+
     # --- discovery ---------------------------------------------------------------------
 
     @router.get("/list_environments")
@@ -101,46 +139,73 @@ def ors_router(
 
     @router.get("/{environment}/splits")
     async def splits(environment: str) -> list[dict[str, Any]]:
-        return ors_adapter.splits_response(releases.splits(environment))
+        return ors_adapter.splits_response(releases.splits(_environment(environment)))
 
     @router.post("/{environment}/tasks")
-    async def tasks(environment: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
-        split = str((body or {}).get("split") or "train")
+    async def tasks(environment: str, body: _ListTasks) -> dict[str, Any]:
+        environment = _environment(environment)
+        if body.split not in [one.name for one in releases.splits(environment)]:
+            raise HTTPException(status_code=400, detail="Invalid split")
         return ors_adapter.tasks_response(
-            environment, releases.task_handles(environment, split)
+            environment, releases.task_handles(environment, body.split)
         )
+
+    @router.get("/{environment}/tools")
+    async def tools(environment: str) -> dict[str, Any]:
+        """Needs no session: the reference client asks before it has one."""
+        return ors_adapter.tools_response(releases.tools(_environment(environment)))
 
     # --- lifecycle ---------------------------------------------------------------------
 
     @router.post("/create_session")
-    async def create_session() -> dict[str, Any]:
-        return ors_adapter.create_session(sessions)
+    async def create_session() -> StreamingResponse:
+        return StreamingResponse(
+            ors_adapter.create_session(sessions),
+            media_type="text/event-stream",
+            headers=_SSE_HEADERS,
+        )
+
+    @router.post("/ping")
+    async def ping(
+        x_session_id: str | None = Header(default=None, alias="X-Session-ID"),
+    ) -> dict[str, Any]:
+        try:
+            return ors_adapter.ping(sessions, x_session_id)
+        except OrsError as exc:
+            raise _refuse(exc) from exc
 
     @router.post("/create")
     async def create(
-        body: dict[str, Any] | None = None,
+        body: _CreateBody,
         x_session_id: str | None = Header(default=None, alias="X-Session-ID"),
     ) -> dict[str, Any]:
         session = _session(x_session_id)
-        request = body or {}
-        task = request.get("task_spec")
-        split = request.get("split")
-        index = request.get("index")
-        # The spec allows exactly one of the two forms; both or neither is a 400.
-        if (task is None) == (split is None and index is None):
+        try:
+            ors_adapter.check_unopened(session)
+        except OrsError as exc:
+            raise _refuse(exc) from exc
+        environment = _environment(body.env_name)
+        # The reference's rule: a task handle, or a split together with an index; never both,
+        # never neither, never half of the second form.
+        has_task = body.task_spec is not None
+        has_index = body.split is not None and body.index is not None
+        if has_task == has_index or (body.split is None) != (body.index is None):
             raise HTTPException(
                 status_code=400, detail="give exactly one of task_spec, or split with index"
             )
+        if not has_task and body.split not in [one.name for one in releases.splits(environment)]:
+            raise HTTPException(status_code=400, detail="Invalid split")
         try:
             episode = releases.open_episode(
-                str(request.get("env_name") or ""),
-                split=str(split) if split is not None else None,
-                index=int(index) if index is not None else None,
-                task=str(task) if task is not None else None,
+                environment,
+                split=body.split,
+                index=body.index,
+                task=str(body.task_spec) if has_task else None,
             )
         except (KeyError, ValueError, IndexError) as exc:
             # A handle or index that resolves to nothing is the caller's error, not a fault.
-            raise HTTPException(status_code=400, detail=f"unknown task: {exc}") from exc
+            detail = f"unknown task: {exc}" if has_task else "Invalid index"
+            raise HTTPException(status_code=400, detail=detail) from exc
         try:
             return ors_adapter.create_episode(session, episode)
         except OrsError as exc:
@@ -157,38 +222,32 @@ def ors_router(
     async def task_tools(
         environment: str,
         x_session_id: str | None = Header(default=None, alias="X-Session-ID"),
-    ) -> list[dict[str, Any]]:
-        return ors_adapter.tools_response(_episode(x_session_id).observe())
-
-    @router.get("/{environment}/tools")
-    async def tools(
-        environment: str,
-        x_session_id: str | None = Header(default=None, alias="X-Session-ID"),
-    ) -> list[dict[str, Any]]:
-        """The spec separates shared tools from task tools. This environment has one set."""
-        return await task_tools(environment, x_session_id)
+    ) -> dict[str, Any]:
+        """This environment has one set of tools, so these are the same as `/tools`."""
+        return ors_adapter.tools_response(_episode(x_session_id).observe().tools)
 
     # --- acting ------------------------------------------------------------------------
 
     @router.post("/{environment}/call")
     async def call(
         environment: str,
-        request: Request,
+        body: _ToolCall,
         x_session_id: str | None = Header(default=None, alias="X-Session-ID"),
     ) -> StreamingResponse:
+        _episode(x_session_id)  # refuse before streaming: a status code can't follow a 200
         session = _session(x_session_id)
-        body = await request.json() if await request.body() else {}
 
         def stream() -> Iterator[str]:
             yield from ors_adapter.call_events(
                 session,
-                name=str(body.get("name") or ""),
-                arguments=body.get("input") or {},
-                task_id=body.get("task_id"),
+                name=body.name,
+                arguments=body.input,
+                task_id=body.task_id,
+                grade=releases.grade,
             )
 
         # The spec says a server returns SSE regardless of the Accept header.
-        return StreamingResponse(stream(), media_type="text/event-stream")
+        return StreamingResponse(stream(), media_type="text/event-stream", headers=_SSE_HEADERS)
 
     # --- finishing ---------------------------------------------------------------------
 
@@ -196,10 +255,8 @@ def ors_router(
     async def delete(
         x_session_id: str | None = Header(default=None, alias="X-Session-ID"),
     ) -> dict[str, Any]:
-        session = _session(x_session_id)
         try:
-            decision = releases.grade(ors_adapter.require_episode(session))
-            return ors_adapter.delete_episode(session, decision=decision)
+            return ors_adapter.delete_episode(sessions, x_session_id)
         except OrsError as exc:
             raise _refuse(exc) from exc
 
@@ -208,8 +265,23 @@ def ors_router(
         x_session_id: str | None = Header(default=None, alias="X-Session-ID"),
     ) -> dict[str, Any]:
         """Optional in the spec. Forgets the id; `/delete` is what releases the world."""
-        if x_session_id:
-            sessions.forget(x_session_id)
-        return {"ok": True}
+        if not x_session_id:
+            raise HTTPException(status_code=400, detail="missing X-Session-ID header")
+        sessions.forget(x_session_id)
+        return {"sid": x_session_id}
+
+    # --- bare paths --------------------------------------------------------------------
+
+    async def _to_default_environment(request: Request) -> RedirectResponse:
+        # 308 keeps the method and body, which a POST to /call needs.
+        target = f"/{_environment(None)}{request.url.path}"
+        return RedirectResponse(
+            f"{target}?{request.url.query}" if request.url.query else target, status_code=308
+        )
+
+    for path in ("/splits", "/tasks", "/tools", "/task_tools", "/prompt", "/call"):
+        router.add_api_route(
+            path, _to_default_environment, methods=["GET", "POST"], include_in_schema=False
+        )
 
     return router

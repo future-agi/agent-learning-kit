@@ -13,6 +13,7 @@ import pytest
 from fi.alk.harness.episode_driver import Episode, PublicTool
 from fi.alk.harness.ors_adapter import (
     CHUNK_BYTES,
+    TERMINAL_TOOL,
     GRADING_FIELD,
     OrsError,
     SessionStore,
@@ -24,6 +25,7 @@ from fi.alk.harness.ors_adapter import (
     delete_episode,
     grading_status,
     health,
+    ping,
     prompt_blocks,
     splits_response,
     task_range,
@@ -69,15 +71,34 @@ def _episode(door: _Door | None = None) -> Episode:
     )
 
 
-def _events(stream) -> list[tuple[str, dict]]:
-    """SSE text parsed back into (event name, data) pairs."""
-    parsed: list[tuple[str, dict]] = []
+def _events(stream) -> list[tuple[str, str]]:
+    """SSE text parsed back into (event name, raw data) pairs."""
+    parsed: list[tuple[str, str]] = []
     for block in "".join(stream).split("\n\n"):
-        if not block.strip():
+        if not block.strip("\n"):
             continue
-        lines = dict(line.split(": ", 1) for line in block.strip().split("\n"))
-        parsed.append((lines["event"], json.loads(lines["data"])))
+        fields = dict(line.partition(": ")[::2] for line in block.split("\n"))
+        parsed.append((fields["event"], fields["data"]))
     return parsed
+
+
+def _result(events: list[tuple[str, str]]) -> dict:
+    """The `RunToolOutput`, reassembled the way the reference client does."""
+    return json.loads("".join(data for name, data in events if name in ("chunk", "end")))
+
+
+def _grade(decision: Decision | None = None):
+    return lambda episode: decision if decision is not None else Decision(status=Status.PASSED)
+
+
+def _call(session, **kwargs):
+    return _events(call_events(session, grade=kwargs.pop("grade", _grade()), **kwargs))
+
+
+def _new(store: SessionStore):
+    """A session, minted through `/create_session` and read the way a client reads it."""
+    sid = _events(create_session(store))[0][1]
+    return store.require(sid)
 
 
 # --- discovery -------------------------------------------------------------------------
@@ -119,20 +140,30 @@ def test_the_prompt_is_blocks_and_includes_dialogue_so_far() -> None:
 
 
 def test_published_tools_expose_names_only_no_routes() -> None:
-    body = tools_response(_episode().observe())
+    listing = tools_response(_episode().observe().tools)
+    body = listing["tools"]
     assert [tool["name"] for tool in body] == ["look_up_order", "refund", "say"]
     assert set(body[0]["input_schema"]["properties"]) == {"order_id"}
-    assert "effect" not in body[0] and "world_action" not in body[0]
+    assert set(body[0]) == {"name", "description", "input_schema"}
+
+
+def test_the_terminal_tool_never_collides_with_a_published_one() -> None:
+    free = tools_response([PublicTool("refund")])["terminal_tool"]["name"]
+    assert free == TERMINAL_TOOL
+    taken = tools_response([PublicTool(TERMINAL_TOOL)])["terminal_tool"]["name"]
+    assert taken != TERMINAL_TOOL and taken not in {TERMINAL_TOOL}
 
 
 # --- session lifecycle -----------------------------------------------------------------
 
 
-def test_a_session_is_minted_empty_then_instantiated() -> None:
-    """The spec's split: /create_session only generates an id."""
+def test_a_session_is_minted_as_sse_empty_then_instantiated() -> None:
+    """The spec's split: /create_session only generates an id, announced as `task_id` data."""
     store = SessionStore()
-    sid = create_session(store)["sid"]
-    session = store.require(sid)
+    events = _events(create_session(store))
+    assert [name for name, _ in events] == ["task_id", "end"]
+    assert events[1][1] == ""
+    session = store.require(events[0][1])
     assert session.episode is None
     create_episode(session, _episode())
     assert session.episode is not None
@@ -141,7 +172,7 @@ def test_a_session_is_minted_empty_then_instantiated() -> None:
 def test_one_episode_per_session_is_the_specs_own_shape() -> None:
     """Creating twice on one id is the spec's 400 "Session already exists"."""
     store = SessionStore()
-    session = store.require(create_session(store)["sid"])
+    session = _new(store)
     create_episode(session, _episode())
     with pytest.raises(OrsError) as raised:
         create_episode(session, _episode())
@@ -159,9 +190,9 @@ def test_a_missing_header_unknown_session_and_deleted_session_differ() -> None:
         store.require("nope")
     assert unknown.value.status == 404
 
-    session = store.require(create_session(store)["sid"])
+    session = _new(store)
     create_episode(session, _episode())
-    delete_episode(session)
+    delete_episode(store, session.sid)
     with pytest.raises(OrsError) as gone:
         store.require(session.sid)
     assert gone.value.status == 410
@@ -169,10 +200,24 @@ def test_a_missing_header_unknown_session_and_deleted_session_differ() -> None:
 
 def test_calling_before_create_is_refused() -> None:
     store = SessionStore()
-    session = store.require(create_session(store)["sid"])
-    events = _events(call_events(session, name="refund", arguments={"order_id": "o1"}))
+    session = _new(store)
+    events = _call(session, name="refund", arguments={"order_id": "o1"})
     assert events[0][0] == "task_id"
-    assert events[-1] == ("error", events[-1][1]) and "no episode" in events[-1][1]["error"]
+    assert events[-1][0] == "error" and "no episode" in events[-1][1]
+
+
+def test_ping_needs_a_live_session() -> None:
+    store = SessionStore()
+    session = _new(store)
+    with pytest.raises(OrsError) as before:
+        ping(store, session.sid)
+    assert before.value.status == 404
+    create_episode(session, _episode())
+    assert ping(store, session.sid) == {"status": "ok"}
+    delete_episode(store, session.sid)
+    with pytest.raises(OrsError) as after:
+        ping(store, session.sid)
+    assert after.value.status == 404
 
 
 # --- actions ---------------------------------------------------------------------------
@@ -180,71 +225,181 @@ def test_calling_before_create_is_refused() -> None:
 
 def test_the_event_order_is_task_id_then_end() -> None:
     store = SessionStore()
-    session = store.require(create_session(store)["sid"])
+    session = _new(store)
     create_episode(session, _episode())
-    events = _events(
-        call_events(session, name="refund", arguments={"order_id": "o1"}, task_id="t1")
-    )
+    events = _call(session, name="refund", arguments={"order_id": "o1"}, task_id="t1")
     assert [name for name, _ in events] == ["task_id", "end"]
-    assert events[0][1] == {"task_id": "t1"}
-    assert events[1][1] == {"ok": True, "output": {"ok": True}}
+    assert events[0][1] == "t1"
+    assert _result(events) == {
+        "ok": True,
+        "output": {
+            "blocks": [{"type": "text", "text": '{"ok": true}'}],
+            "metadata": None,
+            "reward": None,
+            "finished": False,
+        },
+    }
+
+
+def test_no_task_id_means_the_server_issues_one() -> None:
+    store = SessionStore()
+    session = _new(store)
+    create_episode(session, _episode())
+    events = _call(session, name="refund", arguments={"order_id": "o1"})
+    assert events[0][0] == "task_id" and events[0][1]
+    assert events[0][1] in session.results
 
 
 def test_a_reconnect_replays_rather_than_acting_twice() -> None:
     """The spec's reconnection rule, and the reason a lost response is safe."""
     door = _Door()
     store = SessionStore()
-    session = store.require(create_session(store)["sid"])
+    session = _new(store)
     create_episode(session, _episode(door))
 
-    first = _events(call_events(session, name="refund", arguments={"order_id": "o1"}, task_id="t1"))
-    again = _events(call_events(session, name="refund", arguments={"order_id": "o1"}, task_id="t1"))
+    first = _call(session, name="refund", arguments={"order_id": "o1"}, task_id="t1")
+    again = _call(session, name="refund", arguments={"order_id": "o1"}, task_id="t1")
+    bare = _call(session, name="", task_id="t1")
 
-    assert first[-1][1] == again[-1][1], "the replay must return the original result"
+    assert _result(first) == _result(again) == _result(bare), "the replay must return the original"
     assert len(door.calls) == 1, "a reconnect must not reach the world a second time"
 
 
-def test_an_unpublished_tool_ends_with_ok_false_not_a_crash() -> None:
+def test_a_bare_unknown_task_id_is_an_error_and_executes_nothing() -> None:
+    """The reference's rule. Only an unknown id *with a tool name* is our extension."""
+    door = _Door()
     store = SessionStore()
-    session = store.require(create_session(store)["sid"])
+    session = _new(store)
+    create_episode(session, _episode(door))
+    assert _call(session, name="", task_id="made-up") == [("error", "unknown task_id")]
+    assert door.calls == []
+
+
+def test_an_unpublished_tool_is_not_found_not_a_crash() -> None:
+    store = SessionStore()
+    session = _new(store)
     create_episode(session, _episode())
-    events = _events(call_events(session, name="query", arguments={}, task_id="t1"))
+    events = _call(session, name="query", arguments={}, task_id="t1")
     assert events[-1][0] == "end"
-    assert events[-1][1]["ok"] is False
+    body = _result(events)
+    assert body["ok"] is False and body["reason"] == "not_found"
+
+
+def test_an_undeclared_argument_is_input_validation() -> None:
+    door = _Door()
+    store = SessionStore()
+    session = _new(store)
+    create_episode(session, _episode(door))
+    body = _result(_call(session, name="refund", arguments={"sql": "x"}, task_id="t1"))
+    assert body["reason"] == "input_validation"
+    assert door.calls == []
 
 
 def test_a_refused_action_reports_a_code_and_no_output() -> None:
     door = _Door(Outcome(outcome="refused", status=403, refusal_code="not_permitted"))
     store = SessionStore()
-    session = store.require(create_session(store)["sid"])
+    session = _new(store)
     create_episode(session, _episode(door))
-    events = _events(call_events(session, name="refund", arguments={"order_id": "o1"}, task_id="t1"))
-    assert events[-1][1] == {"ok": False, "error": "not_permitted"}
+    body = _result(_call(session, name="refund", arguments={"order_id": "o1"}, task_id="t1"))
+    assert body == {"ok": False, "error": "not_permitted", "reason": None}
 
 
-def test_a_large_payload_is_chunked_before_end() -> None:
-    big = {"rows": ["x" * 200 for _ in range(60)]}
+def test_a_large_payload_is_chunked_and_the_concatenation_is_the_json() -> None:
+    big = {"rows": ["a b " * 60 for _ in range(60)]}
     door = _Door(Outcome(outcome="committed", status=200, result=big))
     store = SessionStore()
-    session = store.require(create_session(store)["sid"])
+    session = _new(store)
     create_episode(session, _episode(door))
-    events = _events(call_events(session, name="look_up_order", arguments={"order_id": "o1"}, task_id="t1"))
+    events = _call(session, name="look_up_order", arguments={"order_id": "o1"}, task_id="t1")
     names = [name for name, _ in events]
-    assert names[0] == "task_id" and names[-1] == "end"
-    assert "chunk" in names
-    rebuilt = json.loads("".join(data["data"] for name, data in events if name == "chunk"))
-    assert rebuilt["output"] == big
+    assert names[0] == "task_id" and names[-1] == "end" and names.count("end") == 1
+    assert names.count("chunk") >= 2, "the payload must be larger than one chunk"
+    body = _result(events)
+    assert json.loads(body["output"]["blocks"][0]["text"]) == big
+    # No chunk may start with a space: the reference client left-strips each event's data.
+    assert all(not data.startswith(" ") for name, data in events if name in ("chunk", "end"))
     assert len(json.dumps(big).encode()) > CHUNK_BYTES
+
+
+def test_chunks_survive_a_boundary_that_lands_on_a_space() -> None:
+    """Every possible alignment of the cut against runs of spaces still reassembles."""
+    for pad in range(0, 8):
+        text = "x" * (CHUNK_BYTES - 60 + pad) + " " * 40 + "tail"
+        door = _Door(Outcome(outcome="committed", status=200, result=text))
+        store = SessionStore()
+        session = _new(store)
+        create_episode(session, _episode(door))
+        events = _call(session, name="look_up_order", arguments={"order_id": "o1"}, task_id="t")
+        # Strip the way the reference client does, then rebuild.
+        stripped = "".join(data.lstrip() for name, data in events if name in ("chunk", "end"))
+        assert json.loads(stripped)["output"]["blocks"][0]["text"] == json.dumps(text)
+
+
+# --- the terminal tool -----------------------------------------------------------------
+
+
+def _terminal(session, grade=None, **kwargs):
+    name = tools_response(session.episode.observe().tools)["terminal_tool"]["name"]
+    return _call(session, name=name, grade=grade or _grade(), **kwargs)
+
+
+def test_the_terminal_tool_freezes_grades_and_finishes() -> None:
+    door = _Door()
+    store = SessionStore()
+    session = _new(store)
+    create_episode(session, _episode(door))
+    output = _result(_terminal(session))["output"]
+    assert output["finished"] is True and output["reward"] == 1.0 and output["blocks"] == []
+    assert output["metadata"][GRADING_FIELD]["graded"] is True
+    assert session.episode.observe().closed is True
+    assert door.calls == [], "the terminal tool is not a world action"
+
+
+def test_nothing_runs_after_the_terminal_tool() -> None:
+    door = _Door()
+    graded: list[int] = []
+    store = SessionStore()
+    session = _new(store)
+    create_episode(session, _episode(door))
+    _terminal(session, grade=lambda ep: graded.append(1) or Decision(status=Status.PASSED))
+    for events in (
+        _call(session, name="refund", arguments={"order_id": "o1"}),
+        _terminal(session),
+    ):
+        assert _result(events) == {
+            "ok": False, "error": "the episode is finished", "reason": "episode_finished"
+        }
+    assert door.calls == [] and graded == [1]
+
+
+def test_a_release_with_no_decision_is_an_ungraded_trial_not_a_crash() -> None:
+    session = _new(SessionStore())
+    create_episode(session, _episode())
+    events = _call(session, name=TERMINAL_TOOL, grade=lambda episode: None)
+    output = _result(events)["output"]
+    assert output["reward"] is None and output["metadata"][GRADING_FIELD]["graded"] is False
+
+
+def test_a_grader_that_raises_leaves_the_terminal_call_retryable() -> None:
+    session = _new(SessionStore())
+    create_episode(session, _episode())
+
+    def boom(episode):
+        raise RuntimeError("judge down")
+
+    assert _terminal(session, grade=boom)[-1][0] == "error"
+    assert session.finished is False
+    assert _result(_terminal(session))["output"]["reward"] == 1.0
 
 
 # --- reward ----------------------------------------------------------------------------
 
 
 def test_a_graded_pass_reports_reward_one_and_graded_true() -> None:
-    body = terminal_output(Decision(status=Status.PASSED))
+    body = terminal_output(Decision(status=Status.PASSED))["output"]
     assert body["reward"] == 1.0
     assert body["finished"] is True
-    assert body[GRADING_FIELD]["graded"] is True
+    assert body["metadata"][GRADING_FIELD]["graded"] is True
 
 
 def test_an_ungraded_trial_reports_null_reward_and_says_why() -> None:
@@ -252,9 +407,9 @@ def test_an_ungraded_trial_reports_null_reward_and_says_why() -> None:
     decision = Decision(
         status=Status.ERRORED, failure_code="judge_undecided", failure_detail="no decision"
     )
-    body = terminal_output(decision)
+    body = terminal_output(decision)["output"]
     assert body["reward"] is None, "never 0 for an ungraded trial"
-    assert body[GRADING_FIELD] == {
+    assert body["metadata"][GRADING_FIELD] == {
         "graded": False,
         "status": "errored",
         "code": "judge_undecided",
@@ -267,10 +422,12 @@ def test_grading_status_is_what_a_trainer_branches_on() -> None:
     assert grading_status(Decision(status=Status.ERRORED))["graded"] is False
 
 
-def test_delete_preserves_the_grade_it_is_given() -> None:
+def test_delete_is_idempotent_and_carries_no_grade() -> None:
     store = SessionStore()
-    session = store.require(create_session(store)["sid"])
+    session = _new(store)
     create_episode(session, _episode())
-    body = delete_episode(session, decision=Decision(status=Status.PASSED))
-    assert body["reward"] == 1.0
-    assert body[GRADING_FIELD]["graded"] is True
+    assert delete_episode(store, session.sid) == {"sid": session.sid}
+    assert delete_episode(store, session.sid) == {"sid": session.sid}
+    assert delete_episode(store, "unknown") == {"sid": "unknown"}
+    with pytest.raises(OrsError):
+        delete_episode(store, None)

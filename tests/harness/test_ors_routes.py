@@ -61,6 +61,9 @@ class _Releases:
 
         return [Split("train", SplitType.TRAIN), Split("test", SplitType.TEST)]
 
+    def tools(self, environment: str):
+        return _Catalogue().published()
+
     def task_handles(self, environment: str, split: str):
         return list(self.HANDLES)
 
@@ -86,18 +89,32 @@ def _client(releases: _Releases) -> TestClient:
     return TestClient(app)
 
 
-def _events(text: str) -> list[tuple[str, dict]]:
+def _events(text: str) -> list[tuple[str, str]]:
+    """SSE text as (event, raw data) pairs. Data is raw text, not JSON."""
     parsed = []
     for block in text.split("\n\n"):
-        if not block.strip():
+        if not block.strip("\n"):
             continue
-        fields = dict(line.split(": ", 1) for line in block.strip().split("\n"))
-        parsed.append((fields["event"], json.loads(fields["data"])))
+        fields = {}
+        for line in block.split("\n"):
+            key, _, value = line.partition(": ")
+            fields[key] = value
+        parsed.append((fields["event"], fields["data"]))
     return parsed
 
 
+def _result(text: str) -> dict:
+    """A `/call` response reassembled the way the reference client does: chunks plus end."""
+    events = _events(text)
+    return json.loads("".join(data for name, data in events if name in ("chunk", "end")))
+
+
+def _new_sid(client: TestClient) -> str:
+    return _events(client.post("/create_session").text)[0][1]
+
+
 def _open(client: TestClient, *, task: str = "ORD-1041") -> str:
-    sid = client.post("/create_session").json()["sid"]
+    sid = _new_sid(client)
     response = client.post(
         "/create",
         json={"env_name": "retail-returns", "task_spec": task},
@@ -125,6 +142,14 @@ def test_tasks_lists_opaque_handles_for_a_split() -> None:
     assert body == {"env_name": "retail-returns", "tasks": ["ORD-1041", "ORD-2298"]}
 
 
+def test_tasks_needs_a_split_the_environment_has() -> None:
+    client = _client(_Releases())
+    unknown = client.post("/retail-returns/tasks", json={"split": "nope"})
+    assert (unknown.status_code, unknown.json()["detail"]) == (400, "Invalid split")
+    assert client.post("/retail-returns/tasks", json={}).status_code == 422
+    assert client.post("/nope/tasks", json={"split": "train"}).status_code == 404
+
+
 # --- lifecycle -------------------------------------------------------------------------
 
 
@@ -148,7 +173,7 @@ def test_creating_twice_on_one_session_is_a_400() -> None:
 
 def test_both_or_neither_task_form_is_a_400() -> None:
     client = _client(_Releases())
-    sid = client.post("/create_session").json()["sid"]
+    sid = _new_sid(client)
     for body in [
         {"env_name": "retail-returns"},
         {"env_name": "retail-returns", "task_spec": "ORD-1041", "split": "train", "index": 0},
@@ -159,7 +184,7 @@ def test_both_or_neither_task_form_is_a_400() -> None:
 
 def test_an_unknown_handle_is_the_callers_error_not_a_fault() -> None:
     client = _client(_Releases())
-    sid = client.post("/create_session").json()["sid"]
+    sid = _new_sid(client)
     response = client.post(
         "/create",
         json={"env_name": "retail-returns", "task_spec": "ORD-9999"},
@@ -167,6 +192,33 @@ def test_an_unknown_handle_is_the_callers_error_not_a_fault() -> None:
     )
     assert response.status_code == 400
     assert "unknown task" in response.json()["detail"]
+
+
+def test_the_split_and_index_form_is_validated() -> None:
+    client = _client(_Releases())
+    sid = _new_sid(client)
+    headers = {"X-Session-ID": sid}
+
+    def create(**body):
+        return client.post("/create", json=body, headers=headers)
+
+    assert create(split="nope", index=0).json()["detail"] == "Invalid split"
+    assert create(split="train", index=9).json()["detail"] == "Invalid index"
+    assert create(split="train").status_code == 400, "half of the second form"
+    assert create(env_name="nope", split="train", index=0).status_code == 404
+    # env_name is optional and defaults to the first environment.
+    assert create(split="train", index=0).json() == {"sid": sid}
+
+
+def test_a_second_create_is_refused_before_a_world_is_built() -> None:
+    releases = _Releases()
+    client = _client(releases)
+    sid = _open(client)
+    again = client.post(
+        "/create", json={"task_spec": "ORD-2298"}, headers={"X-Session-ID": sid}
+    )
+    assert (again.status_code, again.json()["detail"]) == (400, "Session already exists")
+    assert releases.opened == ["ORD-1041"], "the refusal must come before open_episode"
 
 
 def test_a_missing_header_and_an_unknown_session_differ() -> None:
@@ -186,9 +238,32 @@ def test_a_deleted_session_is_410_so_a_late_retry_is_not_a_bug() -> None:
     )
 
 
+def test_delete_is_quiet_and_idempotent() -> None:
+    """The reference client calls /delete in a `finally` and again from dead-session teardown."""
+    client = _client(_Releases())
+    sid = _open(client)
+    headers = {"X-Session-ID": sid}
+    assert client.post("/delete", headers=headers).json() == {"sid": sid}
+    assert client.post("/delete", headers=headers).json() == {"sid": sid}
+    assert client.post("/delete", headers={"X-Session-ID": "never-existed"}).status_code == 200
+    assert client.post("/delete").status_code == 400, "no header is still a bad request"
+
+
+def test_ping_answers_only_for_a_live_session() -> None:
+    client = _client(_Releases())
+    assert client.post("/ping").status_code == 400
+    assert client.post("/ping", headers={"X-Session-ID": "nope"}).status_code == 404
+    sid = _new_sid(client)
+    assert client.post("/ping", headers={"X-Session-ID": sid}).status_code == 404, "no episode yet"
+    client.post("/create", json={"task_spec": "ORD-1041"}, headers={"X-Session-ID": sid})
+    assert client.post("/ping", headers={"X-Session-ID": sid}).json() == {"status": "ok"}
+    client.post("/delete", headers={"X-Session-ID": sid})
+    assert client.post("/ping", headers={"X-Session-ID": sid}).status_code == 404
+
+
 def test_calling_before_create_is_refused() -> None:
     client = _client(_Releases())
-    sid = client.post("/create_session").json()["sid"]
+    sid = _new_sid(client)
     response = client.get("/retail-returns/prompt", headers={"X-Session-ID": sid})
     assert response.status_code == 400
     assert "no episode" in response.json()["detail"]
@@ -208,11 +283,26 @@ def test_the_prompt_comes_back_as_blocks() -> None:
 def test_task_tools_and_tools_agree_and_expose_no_routes() -> None:
     client = _client(_Releases())
     sid = _open(client)
-    headers = {"X-Session-ID": sid}
-    task_tools = client.get("/retail-returns/task_tools", headers=headers).json()
-    assert client.get("/retail-returns/tools", headers=headers).json() == task_tools
-    assert {tool["name"] for tool in task_tools} == {"look_up_order", "refund"}
-    assert all("world_action" not in tool and "effect" not in tool for tool in task_tools)
+    task_tools = client.get("/retail-returns/task_tools", headers={"X-Session-ID": sid}).json()
+    # `/tools` needs no session at all.
+    assert client.get("/retail-returns/tools").json() == task_tools
+    assert {tool["name"] for tool in task_tools["tools"]} == {"look_up_order", "refund"}
+    assert all(set(tool) == {"name", "description", "input_schema"} for tool in task_tools["tools"])
+    terminal = task_tools["terminal_tool"]["name"]
+    assert terminal not in {tool["name"] for tool in task_tools["tools"]}
+
+
+def test_bare_paths_redirect_to_the_default_environment() -> None:
+    """The reference client uses bare paths unless it is told an environment name."""
+    client = _client(_Releases())
+    assert client.get("/tools").json() == client.get("/retail-returns/tools").json()
+    assert client.get("/splits").json() == client.get("/retail-returns/splits").json()
+    sid = _open(client)
+    response = client.post(
+        "/call", json={"name": "refund", "input": {"order_id": "ORD-1041"}},
+        headers={"X-Session-ID": sid},
+    )
+    assert _result(response.text)["ok"] is True
 
 
 def test_an_action_streams_sse_in_the_specs_order() -> None:
@@ -227,7 +317,16 @@ def test_an_action_streams_sse_in_the_specs_order() -> None:
     assert response.headers["content-type"].startswith("text/event-stream")
     events = _events(response.text)
     assert [name for name, _ in events] == ["task_id", "end"]
-    assert events[1][1] == {"ok": True, "output": {"refunded": True}}
+    assert events[0][1] == "t1", "the task_id event carries the raw id, not JSON"
+    assert _result(response.text) == {
+        "ok": True,
+        "output": {
+            "blocks": [{"type": "text", "text": '{"refunded": true}'}],
+            "metadata": None,
+            "reward": None,
+            "finished": False,
+        },
+    }
 
 
 def test_resending_an_action_id_replays_rather_than_acting_again() -> None:
@@ -238,11 +337,22 @@ def test_resending_an_action_id_replays_rather_than_acting_again() -> None:
     headers = {"X-Session-ID": sid}
     first = client.post("/retail-returns/call", json=body, headers=headers).text
     second = client.post("/retail-returns/call", json=body, headers=headers).text
-    assert _events(first)[-1] == _events(second)[-1]
+    assert _result(first) == _result(second)
     assert len(releases.door.calls) == 1, "a replay must not reach the world twice"
 
 
-def test_an_unpublished_tool_ends_with_ok_false() -> None:
+def test_a_bare_reconnect_to_an_unknown_id_executes_nothing() -> None:
+    releases = _Releases()
+    client = _client(releases)
+    sid = _open(client)
+    response = client.post(
+        "/retail-returns/call", json={"task_id": "never-issued"}, headers={"X-Session-ID": sid}
+    )
+    assert _events(response.text) == [("error", "unknown task_id")]
+    assert releases.door.calls == []
+
+
+def test_an_unpublished_tool_is_not_found_and_never_reaches_the_world() -> None:
     releases = _Releases()
     client = _client(releases)
     sid = _open(client)
@@ -251,20 +361,37 @@ def test_an_unpublished_tool_ends_with_ok_false() -> None:
         json={"name": "query", "input": {"sql": "select 1"}, "task_id": "t1"},
         headers={"X-Session-ID": sid},
     )
-    events = _events(response.text)
-    assert events[-1][1]["ok"] is False
+    body = _result(response.text)
+    assert body["ok"] is False and body["reason"] == "not_found"
     assert releases.door.calls == []
+
+
+def test_calling_before_create_is_refused_before_the_stream_opens() -> None:
+    client = _client(_Releases())
+    sid = _new_sid(client)
+    response = client.post(
+        "/retail-returns/call", json={"name": "refund", "input": {}}, headers={"X-Session-ID": sid}
+    )
+    assert response.status_code == 400 and "no episode" in response.json()["detail"]
 
 
 # --- finishing -------------------------------------------------------------------------
 
 
-def test_delete_returns_the_reward_and_what_it_means() -> None:
+def _finish(client: TestClient, sid: str, task_id: str | None = None) -> dict:
+    """End the episode the way a stock client does: call the advertised terminal tool."""
+    headers = {"X-Session-ID": sid}
+    name = client.get("/retail-returns/tools").json()["terminal_tool"]["name"]
+    body = {"name": name, "input": {}, **({"task_id": task_id} if task_id else {})}
+    return _result(client.post("/retail-returns/call", json=body, headers=headers).text)
+
+
+def test_the_terminal_tool_returns_the_reward_and_what_it_means() -> None:
     client = _client(_Releases())
     sid = _open(client)
-    body = client.post("/delete", headers={"X-Session-ID": sid}).json()
-    assert body["reward"] == 1.0
-    assert body["futureagi_grading"]["graded"] is True
+    output = _finish(client, sid)["output"]
+    assert output["reward"] == 1.0 and output["finished"] is True
+    assert output["metadata"]["futureagi_grading"]["graded"] is True
 
 
 def test_an_ungraded_trial_returns_a_null_reward_over_http() -> None:
@@ -276,24 +403,45 @@ def test_an_ungraded_trial_returns_a_null_reward_over_http() -> None:
     )
     client = _client(releases)
     sid = _open(client)
-    body = client.post("/delete", headers={"X-Session-ID": sid}).json()
-    assert body["reward"] is None
-    assert body["futureagi_grading"]["graded"] is False
-    assert body["futureagi_grading"]["code"] == "judge_undecided"
+    output = _finish(client, sid)["output"]
+    assert output["reward"] is None
+    assert output["metadata"]["futureagi_grading"]["graded"] is False
+    assert output["metadata"]["futureagi_grading"]["code"] == "judge_undecided"
+
+
+def test_a_call_after_the_terminal_tool_is_episode_finished() -> None:
+    releases = _Releases()
+    client = _client(releases)
+    sid = _open(client)
+    _finish(client, sid)
+    after = client.post(
+        "/retail-returns/call",
+        json={"name": "refund", "input": {"order_id": "ORD-1041"}},
+        headers={"X-Session-ID": sid},
+    )
+    assert _result(after.text)["reason"] == "episode_finished"
+    assert releases.door.calls == []
+    assert _finish(client, sid)["reason"] == "episode_finished", "never graded twice"
+
+
+def test_delete_carries_no_reward() -> None:
+    client = _client(_Releases())
+    sid = _open(client)
+    assert client.post("/delete", headers={"X-Session-ID": sid}).json() == {"sid": sid}
 
 
 def test_delete_session_forgets_the_id() -> None:
     client = _client(_Releases())
     sid = _open(client)
     client.post("/delete", headers={"X-Session-ID": sid})
-    assert client.post("/delete_session", headers={"X-Session-ID": sid}).json() == {"ok": True}
+    assert client.post("/delete_session", headers={"X-Session-ID": sid}).json() == {"sid": sid}
     # Forgotten rather than remembered-as-deleted, so it now reads as unknown.
     assert (
         client.get("/retail-returns/prompt", headers={"X-Session-ID": sid}).status_code == 404
     )
 
 
-@pytest.mark.parametrize("path", ["/num_tasks", "/task", "/task_range", "/ping"])
+@pytest.mark.parametrize("path", ["/num_tasks", "/task", "/task_range"])
 def test_the_unimplemented_conveniences_are_absent_rather_than_broken(path: str) -> None:
     """Named in the module docstring: a client gets a clean 404, not a half-working route."""
     client = _client(_Releases())

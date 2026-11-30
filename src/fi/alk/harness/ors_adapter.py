@@ -6,11 +6,14 @@ here on purpose: Platform owns transport, authentication and tenancy, and mounti
 whatever it already serves should not drag a second framework into the harness. It also means
 the protocol can be tested without a server.
 
-**Provisional until the reference client is pinned.** The architecture section requires
-capturing a real ORS client's request and response fixtures before the API is frozen, and
-warns that a FutureAGI-only demo cannot establish compatibility. This module is written from
-the published specification, so treat its shapes as a first pass to check against that client,
-not as a settled contract. Anything the spec leaves undefined is marked below.
+The wire is checked against the reference implementation's source (`openreward` 0.1.170:
+`environments/server.py`, `reconnect.py`, `types.py` and the client), not only the published
+spec. `ORS_CONFORMANCE.md` records the comparison and `tests/harness/test_ors_reference_conformance.py`
+keeps it from drifting. Two things here are deliberate extensions of the standard, each marked
+where it lives:
+
+* a client-chosen `task_id` on a first `/call` is executed once and replayed (see `call_events`);
+* `reward: null` means *ungraded*, explained by `output.metadata.futureagi_grading`.
 
 What the spec gives us, and what it does not:
 
@@ -20,10 +23,12 @@ What the spec gives us, and what it does not:
 * **Splits are first class**, typed `train`, `validation` or `test`, which maps directly onto
   what T28 needs.
 * **Actions are tool calls and nothing else**, streamed back over SSE.
-* **Reward is an optional number whose null the spec never defines**, and the only error
-  channel is the one an invalid action already uses. So an ungraded trial is reported as a null
-  reward plus `futureagi_grading`, our own field (decision 6). A generic client sees only null,
-  which is why the meaning has to live in our SDK and our docs.
+* **The reward arrives on a terminal tool.** The client ends a rollout by calling the tool named
+  in the tool listing's `terminal_tool`; that call freezes and grades the episode and returns
+  `finished: true` with the reward. `/delete` only tears down.
+* **Reward is an optional number whose null the spec never defines**, so an ungraded trial is
+  reported as a null reward plus `futureagi_grading`, our own metadata field (decision 6). A
+  generic client sees only null, which is why the meaning has to live in our SDK and our docs.
 """
 
 from __future__ import annotations
@@ -32,15 +37,16 @@ import json
 import uuid
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Iterator, Mapping
+from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 
 from .episode_driver import (
     Episode,
     EpisodeClosed,
     PublicObservation,
+    PublicTool,
     ToolNotPermitted,
 )
-from .terminal_verdict import Decision, reward_for
+from .terminal_verdict import Decision, Status, reward_for
 
 # The spec's own limits, carried here so a caller does not have to rediscover them.
 SESSION_IDLE_SECONDS = 15 * 60
@@ -51,6 +57,20 @@ CHUNK_BYTES = 4096
 
 # Our extension, named so it is obviously not the standard's.
 GRADING_FIELD = "futureagi_grading"
+
+# The terminal tool a client calls to end a rollout. Not in the model-visible `tools` list; it is
+# advertised only as `terminal_tool`. `terminal_tool_name` keeps it clear of any published tool.
+TERMINAL_TOOL = "end_conversation"
+_TERMINAL_DESCRIPTION = (
+    "End the episode. Freezes it, grades the trial and returns the reward with finished=true. "
+    "The message is not used: grading reads what happened in the world."
+)
+# A release that cannot grade an episode yet yields no decision; that is an ungraded trial.
+_UNGRADED = Decision(
+    status=Status.ERRORED,
+    failure_code="not_gradable",
+    failure_detail="the release returned no decision for this episode",
+)
 
 
 class SplitType(str, Enum):
@@ -87,8 +107,10 @@ class Session:
     sid: str
     episode: Episode | None = None
     deleted: bool = False
-    # Completed action results, keyed by task_id, for reconnect replay within the linger window.
-    results: dict[str, dict[str, Any]] = field(default_factory=dict)
+    # Set by the terminal tool. Every later call is `episode_finished`.
+    finished: bool = False
+    # Completed action results (the `RunToolOutput` JSON), keyed by task_id, for replay.
+    results: dict[str, str] = field(default_factory=dict)
 
 
 class SessionStore:
@@ -121,6 +143,10 @@ class SessionStore:
         if session.deleted:
             raise OrsError(410, f"session {sid} was deleted; sessions are not reusable")
         return session
+
+    def get(self, sid: str) -> Session | None:
+        """The session if it exists at all, deleted or not. No refusal: callers decide."""
+        return self._sessions.get(sid)
 
     def forget(self, sid: str) -> None:
         self._sessions.pop(sid, None)
@@ -162,31 +188,59 @@ def prompt_blocks(observation: PublicObservation) -> list[dict[str, Any]]:
     return blocks
 
 
-def tools_response(observation: PublicObservation) -> list[dict[str, Any]]:
-    """The published tools, in the shape a tool-calling client expects.
+def terminal_tool_name(published: Iterable[str]) -> str:
+    """The terminal tool's name, never one a release publishes.
 
-    Argument types are not carried: the catalogue publishes names, and a type the environment
-    does not actually enforce would be a promise we have not made.
+    A collision would let a published tool shadow the end of the episode, or the other way
+    round, so the name moves rather than the release's tools.
     """
-    return [
-        {
-            "name": tool.name,
-            "description": tool.description,
-            "input_schema": {
-                "type": "object",
-                "properties": {name: {} for name in tool.arguments},
-            },
-        }
-        for tool in observation.tools
-    ]
+    taken = set(published)
+    name = TERMINAL_TOOL
+    while name in taken:
+        name += "_"
+    return name
+
+
+def tools_response(tools: Sequence[PublicTool]) -> dict[str, Any]:
+    """`ListToolsOutput`: the published tools and the terminal tool.
+
+    Each tool is exactly `{name, description, input_schema}`, because the reference client
+    builds a `ToolSpec` from it and rejects anything else. Argument types are not carried: the
+    catalogue publishes names, and a type the environment does not actually enforce would be a
+    promise we have not made. The terminal tool takes no argument (`arg` null), which the
+    standard defines as "grades from environment state, not from the message".
+    """
+    return {
+        "tools": [
+            {
+                "name": tool.name,
+                "description": tool.description,
+                "input_schema": {
+                    "type": "object",
+                    "properties": {name: {} for name in tool.arguments},
+                },
+            }
+            for tool in tools
+        ],
+        "terminal_tool": {
+            "name": terminal_tool_name(tool.name for tool in tools),
+            "arg": None,
+            "description": _TERMINAL_DESCRIPTION,
+        },
+    }
 
 
 # --- episode lifecycle -----------------------------------------------------------------
 
 
-def create_session(store: SessionStore) -> dict[str, Any]:
-    """`/create_session`. Mints an id and nothing else; `/create` builds the world."""
-    return {"sid": store.create().sid}
+def create_session(store: SessionStore) -> Iterator[str]:
+    """`/create_session`, as SSE. Mints an id and nothing else; `/create` builds the world.
+
+    The reference client reads the sid from the `task_id` event's raw data.
+    """
+    sid = store.create().sid
+    yield _event("task_id", sid)
+    yield _event("end", "")
 
 
 def create_episode(session: Session, episode: Episode) -> dict[str, Any]:
@@ -196,10 +250,15 @@ def create_episode(session: Session, episode: Episode) -> dict[str, Any]:
     exists". That is what makes one-episode-per-session the standard's shape and not a
     limitation of ours.
     """
-    if session.episode is not None:
-        raise OrsError(400, f"session {session.sid} already has an episode")
+    check_unopened(session)
     session.episode = episode
     return {"sid": session.sid}
+
+
+def check_unopened(session: Session) -> None:
+    """The 400 for a second `/create`. Separate so a route can refuse before building a world."""
+    if session.episode is not None:
+        raise OrsError(400, "Session already exists")
 
 
 def require_episode(session: Session) -> Episode:
@@ -208,19 +267,35 @@ def require_episode(session: Session) -> Episode:
     return session.episode
 
 
-def delete_episode(session: Session, *, decision: Decision | None = None) -> dict[str, Any]:
-    """`/delete`. Tears the episode down and reports the terminal grade if there is one.
+def ping(store: SessionStore, sid: str | None) -> dict[str, Any]:
+    """`/ping`: the reference client's keepalive, sent every ten seconds for a session's life.
 
-    Closing an episode that already finished preserves its grade rather than regrading it.
+    Only a live session answers; anything else is a 404, which the client counts toward
+    declaring the session dead. Expiry itself is Platform's, so this refreshes nothing.
     """
-    episode = require_episode(session)
-    episode.freeze()
-    session.deleted = True
-    body: dict[str, Any] = {"ok": True}
-    if decision is not None:
-        body["reward"] = reward_for(decision)
-        body[GRADING_FIELD] = grading_status(decision)
-    return body
+    if not sid:
+        raise OrsError(400, "missing X-Session-ID header")
+    session = store.get(sid)
+    if session is None or session.deleted or session.episode is None:
+        raise OrsError(404, "Active environment not found")
+    return {"status": "ok"}
+
+
+def delete_episode(store: SessionStore, sid: str | None) -> dict[str, Any]:
+    """`/delete`. Tears the episode down. Quietly 200 for a session it does not know.
+
+    The reference client calls this in a `finally`, and again from its dead-session teardown,
+    so it must be idempotent; a refusal on a clean shutdown helps no one. It no longer carries
+    the reward, which the terminal tool returns. Freezing is a no-op on a finished episode.
+    """
+    if not sid:
+        raise OrsError(400, "missing X-Session-ID header")
+    session = store.get(sid)
+    if session is not None and not session.deleted:
+        if session.episode is not None:
+            session.episode.freeze()
+        session.deleted = True
+    return {"sid": sid}
 
 
 def grading_status(decision: Decision) -> dict[str, Any]:
@@ -240,9 +315,54 @@ def grading_status(decision: Decision) -> dict[str, Any]:
 # --- actions ---------------------------------------------------------------------------
 
 
-def _event(name: str, data: Any) -> str:
-    """One SSE event, framed as the spec requires."""
-    return f"event: {name}\ndata: {json.dumps(data)}\n\n"
+def _event(name: str, data: str) -> str:
+    """One SSE event. `data` is raw text, never JSON-encoded.
+
+    The reference client concatenates the data of every `chunk` and the final `end` and parses
+    the result, and reads `task_id` data as the bare id, so quoting any of it breaks a client.
+    """
+    lines = "".join(f"data: {line}\n" for line in data.split("\n"))
+    return f"event: {name}\n{lines}\n"
+
+
+def run_tool_success(
+    blocks: list[dict[str, Any]],
+    *,
+    metadata: Mapping[str, Any] | None = None,
+    reward: float | None = None,
+    finished: bool = False,
+) -> dict[str, Any]:
+    """`RunToolSuccess`. All four `output` keys are mandatory: the client subscripts them."""
+    return {
+        "ok": True,
+        "output": {
+            "blocks": blocks,
+            "metadata": dict(metadata) if metadata is not None else None,
+            "reward": reward,
+            "finished": finished,
+        },
+    }
+
+
+def run_tool_error(error: str, reason: str | None = None) -> dict[str, Any]:
+    """`RunToolError`. `reason` is one of not_found, name_collision, input_validation,
+    episode_finished, or null for a refusal the vocabulary has no word for."""
+    return {"ok": False, "error": error, "reason": reason}
+
+
+def terminal_output(decision: Decision) -> dict[str, Any]:
+    """The terminal tool's result: the reward, `finished`, and what the reward means.
+
+    `reward` is null for an ungraded trial. A client reading only the standard's fields sees
+    that null and nothing more, so `futureagi_grading` in `metadata` is what tells it whether to
+    keep the sample.
+    """
+    return run_tool_success(
+        [],
+        metadata={GRADING_FIELD: grading_status(decision)},
+        reward=reward_for(decision),
+        finished=True,
+    )
 
 
 def call_events(
@@ -251,75 +371,91 @@ def call_events(
     name: str,
     arguments: Mapping[str, Any] | None = None,
     task_id: str | None = None,
+    grade: Callable[[Episode], Decision | None],
 ) -> Iterator[str]:
     """`/{env}/call` as an SSE stream.
 
-    The spec's order: `task_id` always first, then `chunk` events for a large payload, then
-    `end` carrying the final JSON. A raised action sends `error` and **no** `end`.
+    The framing is the reference's: `task_id` first, with the bare id as data, then the
+    `RunToolOutput` JSON cut into `chunk` events with the last piece sent as `end`; the
+    concatenation of every chunk and the `end` is the JSON. A raised action sends `error`.
 
-    `task_id` is the spec's reconnection key, not an idempotency key: a reconnect with a known
-    id replays the stored result instead of acting again, and results linger only 60 seconds.
-    It is also the episode's action id here, so a replayed action is refused by the door rather
-    than committed twice — which is what makes a lost response safe. The spec does not define
-    retry semantics beyond reconnection, so a client must not retry an ambiguous write blindly.
+    `task_id` is how the reference resumes a dropped connection: a known id replays the stored
+    result, an unknown id is `error: unknown task_id` and executes nothing.
+
+    **Deliberate extension.** An unknown `task_id` that arrives *with a tool name* is executed
+    once under that key and replayed afterwards. ORS would reject it. Ours is stronger: with
+    only server-issued ids, a POST whose response is lost before the id arrives cannot be
+    retried safely, and PR 5 requires that it can. A stock client never sends an id on a first
+    call, so it is unaffected. The id is also the episode's action id, so even a replay that
+    outlives the stored result is refused by the door rather than committed twice. A bare id
+    with no tool name is a pure reconnect and keeps the reference behaviour.
     """
     action_id = task_id or uuid.uuid4().hex
-    yield _event("task_id", {"task_id": action_id})
-
     stored = session.results.get(action_id)
-    if stored is not None:
-        # A reconnect: replay, do not act again.
-        yield from _emit_end(stored)
+    if task_id and stored is None and not name:
+        yield _event("error", "unknown task_id")
         return
+    yield _event("task_id", action_id)
+
+    if stored is None:
+        try:
+            body = _run_tool(session, action_id, name, arguments or {}, grade)
+        except Exception as exc:  # noqa: BLE001 - the spec's `error` event is for a raised action
+            yield _event("error", f"{type(exc).__name__}: {exc}")
+            return
+        stored = session.results[action_id] = json.dumps(body, separators=(",", ":"))
+    yield from _emit(stored)
+
+
+def _run_tool(
+    session: Session,
+    action_id: str,
+    name: str,
+    arguments: Mapping[str, Any],
+    grade: Callable[[Episode], Decision | None],
+) -> dict[str, Any]:
+    """One call, as the `RunToolOutput` it answers with."""
+    episode = require_episode(session)
+    if session.finished:
+        return run_tool_error("the episode is finished", "episode_finished")
+    published = {tool.name for tool in episode.observe().tools}
+
+    if name == terminal_tool_name(published):
+        # Freeze before grading so nothing lands between the two, and mark finished only once
+        # grading returned: a grader that raised leaves the call retryable, not half-finished.
+        episode.freeze()
+        decision = grade(episode) or _UNGRADED
+        session.finished = True
+        return terminal_output(decision)
 
     try:
-        episode = require_episode(session)
-        receipt = episode.step(action_id=action_id, tool=name, arguments=arguments or {})
-    except ToolNotPermitted as exc:
-        yield _event("end", {"ok": False, "error": str(exc)})
-        return
+        receipt = episode.step(action_id=action_id, tool=name, arguments=arguments)
     except EpisodeClosed as exc:
-        yield _event("end", {"ok": False, "error": str(exc)})
-        return
-    except Exception as exc:  # noqa: BLE001 - the spec's `error` event is for a raised action
-        yield _event("error", {"error": f"{type(exc).__name__}: {exc}"})
-        return
+        return run_tool_error(str(exc), "episode_finished")
+    except ToolNotPermitted as exc:
+        return run_tool_error(str(exc), "input_validation" if name in published else "not_found")
 
     public = receipt.public
-    body: dict[str, Any] = (
-        {"ok": True, "output": public.output}
-        if public.ok
-        else {"ok": False, "error": public.error}
-    )
-    session.results[action_id] = body
-    yield from _emit_end(body)
+    if not public.ok:
+        return run_tool_error(public.error or "refused")
+    return run_tool_success([{"type": "text", "text": json.dumps(public.output)}])
 
 
-def _emit_end(body: Mapping[str, Any]) -> Iterator[str]:
-    """`end`, preceded by `chunk` events when the payload is large.
+def _emit(encoded: str) -> Iterator[str]:
+    """The JSON as `chunk` events and a final `end`.
 
-    The spec has the client concatenate chunk data with the final `end` data, so the chunks
-    carry the oversized field and `end` carries the rest.
+    A chunk never starts with a space: the reference client left-strips each event's data, so a
+    boundary landing before a space would silently delete it and corrupt the reassembled JSON.
+    The cut moves past the spaces instead. The JSON is ASCII-escaped, so no cut can split a
+    character or put a newline in an event.
     """
-    encoded = json.dumps(body)
-    if len(encoded.encode()) <= CHUNK_BYTES:
-        yield _event("end", dict(body))
-        return
-    for index in range(0, len(encoded), CHUNK_BYTES):
-        yield _event("chunk", {"data": encoded[index : index + CHUNK_BYTES]})
-    yield _event("end", {"chunked": True})
-
-
-def terminal_output(decision: Decision, output: Any = None) -> dict[str, Any]:
-    """A final `ToolOutput`: the reward, `finished`, and what the reward means.
-
-    `reward` is null for an ungraded trial. A client reading only the standard's fields sees
-    that null and nothing more, so `futureagi_grading` is what tells it whether to keep the
-    sample.
-    """
-    return {
-        "output": output,
-        "reward": reward_for(decision),
-        "finished": True,
-        GRADING_FIELD: grading_status(decision),
-    }
+    start = 0
+    while True:
+        stop = start + CHUNK_BYTES
+        while stop < len(encoded) and encoded[stop] == " ":
+            stop += 1
+        if stop >= len(encoded):
+            yield _event("end", encoded[start:])
+            return
+        yield _event("chunk", encoded[start:stop])
+        start = stop
