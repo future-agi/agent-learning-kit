@@ -127,7 +127,11 @@ def test_with_one_fixed_user_a_world_s_database_resets_as_before():
     ]
 
 
-def test_an_authoring_lane_is_the_harness_s_alone():
+def test_a_per_user_world_is_never_checked_on_a_lane_without_its_roles():
+    # Authoring validation checks each scenario's setup on a lane when the provider offers one. A lane carries no
+    # world role, and under per-user isolation the world store refuses a world without its roles
+    # (`no_world_role`), which failed every hosted build in the scenarios phase. The provider offers no lane there,
+    # so validation uses the world's own runtimes, which carry its roles.
     provider, runtime, statements = runtime_tests._clone_provider(
         [BaselineStrategy.TEMPLATE_DATABASE]
     )
@@ -137,18 +141,30 @@ def test_an_authoring_lane_is_the_harness_s_alone():
             "endpoints": {
                 **runtime.endpoints,
                 "db": runtime.endpoints["db"].model_copy(
-                    update={"tool_address": "postgresql://alk_w0:x@localhost:14000/w0"}
+                    update={
+                        "tool_address": "postgresql://alk_w0:x@localhost:14000/w0",
+                        "store_address": "postgresql://alk_w0_store:x@localhost:14000/w0",
+                        "log_address": "postgresql://alk_w0_log:x@localhost:14000/w0",
+                    }
                 ),
             }
         }
     )
 
-    lane = asyncio.run(provider.clone_world_database(runtime, "lane3"))
+    assert asyncio.run(provider.clone_world_database(runtime, "lane3")) is None
+    assert not [s for s in statements if "lane3" in s]
 
-    assert 'REVOKE ALL ON DATABASE "lane3" FROM PUBLIC' in statements
-    assert not [s for s in statements if "GRANT" in s or "ROLE" in s]
-    # The world role's address would still name w0: a handler child on a lane has none.
-    assert lane.endpoints["db"].tool_address is None
+
+def test_the_world_store_refuses_a_world_without_its_roles_under_per_user_isolation(monkeypatch):
+    from fi.alk.harness import privilege
+    from fi.alk.harness.world.stores import StoreError
+    from fi.alk.harness.world.stores.postgres import attached_world_store
+
+    provider, runtime, _ = runtime_tests._clone_provider([BaselineStrategy.TEMPLATE_DATABASE])
+    monkeypatch.setattr(privilege, "_mode", privilege.IsolationMode.PER_USER)
+
+    with pytest.raises(StoreError, match="no_world_role"):
+        attached_world_store(runtime.endpoints["db"].model_copy(update={"tool_address": None}))
 
 
 def test_each_world_s_role_has_a_password_of_its_own():
