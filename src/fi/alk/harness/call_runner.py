@@ -5396,6 +5396,7 @@ class CallRunnerImpl:
                     if key in {
                         "operation", "exception_type", "provider_code", "http_status",
                         "sip_status_code", "stop_reason", "turn_count", "minimum_turn_count",
+                        "close_reason", "error_type", "cause", "status_code",
                     }
                 }
                 logger.warning(

@@ -1487,6 +1487,43 @@ def test_scenario_attempt_counter_increments_per_scenario_key_across_retries(
 # =================================================================================================
 
 
+def test_a_failed_calls_log_line_keeps_what_closed_the_simulators_session(
+    tmp_path: Path, caplog
+) -> None:
+    _job_obj, context = _context(tmp_path=tmp_path)
+    _write_scenario_doc(context.bundle_dir, scenario_key="k1")
+    kept = {
+        "close_reason": "error",
+        "error_type": "stt_error",
+        "cause": "APIStatusError",
+        "status_code": "401",
+    }
+
+    async def place_call(spec):
+        return _report(
+            case_status=CaseStatus.FAILED,
+            failure=SimulationFailure(
+                stage=FailureStage.RUNNING,
+                code="livekit_simulator_session_closed",
+                message="The simulator's voice session closed",
+                details={**kept, "error_label": "livekit.plugins.deepgram.stt.STT"},
+            ),
+        )
+
+    caplog.set_level("WARNING")
+    _run_expect_abort(
+        cr.CallRunnerImpl(FakeAdapter(), context, place_call=place_call),
+        _FakeScenario("k1"),
+        _runtime(metadata={"livekit_agent_name": "agent-w0"}),
+    )
+    [line] = [
+        record.getMessage()
+        for record in caplog.records
+        if record.msg.startswith("voice_call_failed")
+    ]
+    assert json.loads(line.partition("details=")[2]) == kept
+
+
 def test_agent_unavailable_status_raises_world_unavailable(tmp_path: Path) -> None:
     """Verified against engines/livekit.py: AGENT_UNAVAILABLE fires ONLY on a readiness-stage
     timeout with a session started but no target dispatched -- exactly "dispatch fails, agent

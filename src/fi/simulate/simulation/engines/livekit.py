@@ -5599,8 +5599,6 @@ _SESSION_ERROR_SOURCES = {
     "stt_error": "speech-to-text",
     "tts_error": "text-to-speech",
     "llm_error": "language model",
-    "realtime_model_error": "realtime model",
-    "interruption_detection_error": "interruption detection",
 }
 
 
@@ -5610,7 +5608,8 @@ class _SimulatorSessionClosed(Exception):
     livekit-agents closes a session on an unrecoverable STT, TTS or LLM error and records
     that error on its close event. Its message is never kept: like every error here, it may
     carry a provider's response. Kept are the close reason, which model failed, the
-    plugin's label, the cause's type and an HTTP status.
+    plugin's label, the cause's type and its status: an HTTP status, or the code a
+    plugin's websocket closed with.
     """
 
     def __init__(self, close_event: Any) -> None:
