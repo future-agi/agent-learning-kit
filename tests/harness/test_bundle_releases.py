@@ -135,6 +135,10 @@ def test_only_tools_the_world_executes_are_published(releases, built):
     world = episode.door.world
     published = {tool.name for tool in episode.observe().tools}
     assert published and all(name in world.handlers and prove.executes(world, name) for name in published)
+    # The same tools, sessionless, before any episode exists (`GET /{env}/tools`).
+    assert releases.tools(ENV) == list(episode.observe().tools)
+    with pytest.raises(KeyError):
+        releases.tools("no_such_environment")
     # A tool the world would only record, never run, answers with a hollow success: never published.
     world.runtime_tools = {"get_order"}
     assert "get_order" not in {t.name for t in _Catalogue(load_tools(built / "environment"), world).published()}

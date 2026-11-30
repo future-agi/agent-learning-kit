@@ -60,6 +60,7 @@ from .scenario import Scenario
 from .suite_splits import split_suite
 from .terminal_verdict import Decision, Status, decide
 from .world.runtime import Call, GeneratedWorld
+from .world.snapshot import restore
 from .world_door import Outcome, ToolCall, routed_faults
 
 # `judge(goal, world, calls, *, messages, scenario) -> (held, why)`, sync or async: `judge_sub_goal`'s shape.
@@ -79,7 +80,8 @@ class _Release:
 
     name: str
     world_root: Path
-    tools: tuple[ToolDefinition, ...]
+    # The tools every world restored from `world_root` executes: its handlers and bindings are the snapshot's.
+    tools: _Catalogue
     catalogue: Catalogue
     scenarios: Mapping[str, Scenario]
     # Scenario key -> split name: every task that is served, and no other.
@@ -212,10 +214,15 @@ class BundleReleases:
         world_root = Path(self._scratch.name) / environment.name / WORLD
         shutil.copytree(environment_root / WORLD, world_root)
         apply_policy_profile(world_root, load_policy(environment_root), suite.policy_profile)
+        probe = restore(world_root)
+        try:
+            tools = _Catalogue(load_tools(environment_root), probe)
+        finally:
+            probe.close()
         return _Release(
             name=environment.name,
             world_root=world_root,
-            tools=tuple(load_tools(environment_root)),
+            tools=tools,
             catalogue=load_catalogue(suite_root),
             scenarios=scenarios,
             splits=splits,
@@ -232,6 +239,9 @@ class BundleReleases:
     def splits(self, environment: str) -> list[Split]:
         names = sorted(set(self._release(environment).splits.values()))
         return [Split(name, _SPLIT_TYPES.get(name, SplitType.VALIDATION)) for name in names]
+
+    def tools(self, environment: str) -> list[PublicTool]:
+        return list(self._release(environment).tools.published())
 
     def task_handles(self, environment: str, split: str) -> list[str]:
         splits = self._release(environment).splits
@@ -270,6 +280,9 @@ class BundleReleases:
         prompt = (scenario.persona.initial_message if scenario.persona is not None else "").strip()
         if not prompt:
             raise TaskUnavailable(f"{task}: no opening message, and no simulated customer to open the conversation")
+        unrunnable = {step.tool for step in scenario.solution} - {one.name for one in release.tools.published()}
+        if unrunnable:
+            raise TaskUnavailable(f"{task}: this world cannot run {', '.join(sorted(unrunnable))}")
         try:
             world, applied, ready = prepared(scenario, release.world_root)
         except RuntimeError as exc:
@@ -277,16 +290,11 @@ class BundleReleases:
         if not (applied.ok and ready.ok):
             world.close()
             raise TaskUnavailable(f"{task}: the world is not ready: {applied.said or ready.said}")
-        catalogue = _Catalogue(release.tools, world)
-        unrunnable = {step.tool for step in scenario.solution} - {one.name for one in catalogue.published()}
-        if unrunnable:
-            world.close()
-            raise TaskUnavailable(f"{task}: this world cannot run {', '.join(sorted(unrunnable))}")
         return Episode(
             episode_id=uuid.uuid4().hex,
             prompt=prompt,
             door=_Trial(scenario, world, release.catalogue),  # type: ignore[arg-type]  # door-shaped, plus the trial
-            catalogue=catalogue,
+            catalogue=release.tools,
         )
 
     def grade(self, episode: Episode) -> Decision | None:
