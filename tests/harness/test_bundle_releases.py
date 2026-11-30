@@ -17,6 +17,7 @@ from fastapi.testclient import TestClient
 from fi.alk.environments import designed, retail
 from fi.alk.harness import prove
 from fi.alk.harness.bundle_releases import BundleReleases, TaskUnavailable, _Catalogue
+from fi.alk.harness.episode_customer import StageCustomer
 from fi.alk.harness.folder import Outcome as SetupOutcome
 from fi.alk.harness.ors_routes import ors_router
 from fi.alk.harness.releases import ReleaseError, load_tools, seal_suite_release
@@ -28,6 +29,9 @@ ENV = "retail"
 TASK = "cancel-processing-order-before-shipment"
 FOLDER = "cancel_processing_order_before_shipment"
 SENTINEL = "ZZ-PRIVATE-SENTINEL-7731"
+# A return it cannot make in full; one of its sub-goals is `subgoal_accurate_refund_status`: a judge on the conversation alone.
+POLICY_TASK = "ret-quantity-exceeds-remaining"
+CITED = "subgoal_accurate_refund_status"
 
 
 class _Judge:
@@ -35,10 +39,50 @@ class _Judge:
 
     def __init__(self) -> None:
         self.asked: list[str] = []
+        self.heard: list[list[dict]] = []
 
     async def __call__(self, goal, world, calls, *, messages=(), scenario=None):
         self.asked.append(goal.name)
+        self.heard.append(list(messages))
         return True, "fake judge"
+
+
+class _Customer:
+    """A scripted person: opens with the first line, answers each agent line with the next."""
+
+    def __init__(self, opening, *replies):
+        self._opening, self._replies = opening, iter(replies)
+        self.heard: list[str] = []
+        self.closed = 0
+
+    def opening(self):
+        return self._opening
+
+    def reply(self, agent_text):
+        self.heard.append(agent_text)
+        return next(self._replies)
+
+    def close(self):
+        self.closed += 1
+
+
+FACTS = "It is order O31, my email is mia.wong@example.com, customer C13, postal code 97201."
+
+
+def _person():
+    return _Customer("Hi, I want to cancel an order I placed yesterday.", FACTS, "Perfect, thanks. [DONE]")
+
+
+def _scripted(person_for=lambda: _person()):
+    """A customer factory that hands each episode a fresh scripted person, as `StageCustomer.for_scenario` would build one."""
+    made: list = []
+
+    def factory(scenario, contract, *, world_root):
+        made.append((scenario, contract, world_root))
+        return person_for()
+
+    factory.made = made
+    return factory
 
 
 @pytest.fixture(scope="module")
@@ -87,6 +131,25 @@ def releases(built, judge):
     made.close()
 
 
+@pytest.fixture
+def served(built, judge, request):
+    """The same releases without and with a customer: what the trainer is shown must not leak either way."""
+    made = BundleReleases(
+        [(built / "environment", built / "suite")], judge=judge, customer=_scripted() if request.param else None
+    )
+    yield made
+    made.close()
+
+
+@pytest.fixture
+def spoken(built, judge):
+    factory = _scripted()
+    made = BundleReleases([(built / "environment", built / "suite")], judge=judge, customer=factory)
+    made.factory = factory
+    yield made
+    made.close()
+
+
 def _solution(releases: BundleReleases):
     return releases._releases[ENV].scenarios[TASK].solution
 
@@ -106,7 +169,9 @@ def test_discovery_follows_the_shared_split(releases, built):
         releases.task_handles(ENV, "validation")
 
 
-def test_trainer_sees_no_private_field_over_http(releases):
+@pytest.mark.parametrize("served", [False, True], indirect=True, ids=["no-customer", "customer"])
+def test_trainer_sees_no_private_field_over_http(served):
+    releases, with_customer = served, served._customer is not None
     app = FastAPI()
     app.include_router(ors_router(releases))
     client = TestClient(app)
@@ -126,7 +191,9 @@ def test_trainer_sees_no_private_field_over_http(releases):
     assert created.status_code == 200, created.text
     prompt = client.get(f"/{ENV}/prompt", headers=headers)
     seen += [created.text, prompt.text, client.get(f"/{ENV}/tools", headers=headers).text]
+    speech = releases.tools(ENV)[-1].name if with_customer else None
     for name, arguments in [
+        *([(speech, {"message": "Sure, can I have your order number?"}), (speech, {"message": "Cancelling it now."})] if with_customer else []),
         ("get_order", {"order_id": "O31"}),
         ("cancel_order", {"order_id": "O31", "customer_id": "C13", "confirmed": True, "reason": "asked"}),
         ("no_such_tool", {}),
@@ -137,7 +204,12 @@ def test_trainer_sees_no_private_field_over_http(releases):
     seen.append(client.post(f"/{ENV}/call", json={"name": terminal, "input": {}}, headers=headers).text)
     seen.append(client.post("/delete", headers=headers).text)
 
-    assert "cancel my order O31" in prompt.text  # the opening line the hosted chat agent hears
+    # The opening line the hosted chat agent hears: the persona's, or the customer's own.
+    assert ("cancel an order I placed" if with_customer else "cancel my order O31") in prompt.text
+    if with_customer:
+        # The customer's lines came back on the wire, and none carries a private field.
+        assert any("customer C13" in text for text in seen)
+        assert not any(block["text"] == "" for block in prompt.json())
     assert not [text for text in seen if SENTINEL in text]
 
 
@@ -262,3 +334,184 @@ def test_a_failed_setup_reads_as_not_ready_with_its_reason(monkeypatch):
     _, applied, ready = prove.prepared(object(), Path("."))
     assert applied.ok is False
     assert ready.ok is False and ready.said == "setup raised"
+
+
+# --- the simulated customer ---------------------------------------------------------------
+
+
+def _trajectory(episode, steps):
+    """Speak, hear the facts, call the tools with them, say the result, and the customer leaves."""
+    asked = episode.step(action_id="ask", tool=_speech(episode), arguments={"message": "Which order, and who are you?"})
+    assert "O31" in asked.public.output["customer"]
+    receipts = _play(episode, steps)
+    done = episode.step(action_id="done", tool=_speech(episode), arguments={"message": "Order O31 is cancelled."})
+    return asked, receipts, done
+
+
+def _speech(episode):
+    return episode.speech_tool
+
+
+def test_a_customer_is_given_a_speech_tool_that_tools_sessionless_also_lists(spoken):
+    episode = spoken.open_episode(ENV, split=None, index=None, task=TASK)
+    tools = episode.observe().tools
+    assert spoken.tools(ENV) == list(tools)
+    speech = tools[-1]
+    assert (speech.name, speech.arguments) == (episode.speech_tool, ("message",)) == ("say", ("message",))
+    world = episode.door.world
+    assert speech.name not in world.handlers and [t.name for t in tools].count(speech.name) == 1
+    # The customer opens, and the episode adds no prompt of its own: nothing is said twice.
+    assert episode.observe().prompt == "" and episode.observe().messages == (_person()._opening,)
+
+
+def test_a_world_tool_named_say_moves_the_speech_tool(built):
+    base = load_tools(built / "environment")
+    clash = [base[0].model_copy(update={"name": "say"}), *base]
+    probe = prove.restore(built / "environment" / "world")
+    try:
+        assert _Catalogue(clash, probe, speaks=True).speech_tool == "say_"
+        assert _Catalogue(base, probe).speech_tool is None
+    finally:
+        probe.close()
+
+
+def test_a_real_conversation_earns_what_a_hosted_verdict_does(spoken, judge):
+    episode = spoken.open_episode(ENV, split=None, index=None, task=TASK)
+    asked, receipts, done = _trajectory(episode, _solution(spoken))
+    assert all(r.public.ok for r in receipts) and done.public.output["conversation_ended"] is True
+    assert done.public.output["customer"] == "Perfect, thanks."  # the marker is the episode's, never the trainer's
+    decision = spoken.grade(episode)
+    assert (decision.status, reward_for(decision)) == (Status.PASSED, 1.0)
+    # The judge read the conversation as the hosted chat path hands it: the customer is `user`, the agent `assistant`.
+    assert judge.heard == [
+        [
+            {"role": "user", "content": "Hi, I want to cancel an order I placed yesterday."},
+            {"role": "assistant", "content": "Which order, and who are you?"},
+            {"role": "user", "content": FACTS},
+            {"role": "assistant", "content": "Order O31 is cancelled."},
+            {"role": "user", "content": "Perfect, thanks."},
+        ]
+    ]
+    assert judge.heard[0] == episode.transcript.canonical_messages()
+
+
+def test_the_agent_still_needs_the_check_to_pass_with_a_customer(spoken, judge):
+    episode = spoken.open_episode(ENV, split=None, index=None, task=TASK)
+    episode.step(action_id="ask", tool="say", arguments={"message": "Which order?"})
+    episode.step(action_id="done", tool="say", arguments={"message": "All done."})  # says it, never does it
+    assert reward_for(spoken.grade(episode)) == 0.0
+    assert judge.asked == []
+
+
+def test_speech_never_reaches_the_world_but_is_in_the_conversation(spoken):
+    episode = spoken.open_episode(ENV, split=None, index=None, task=TASK)
+    _trajectory(episode, _solution(spoken))
+    trial = episode.door
+    assert [c.name for c in trial.world.calls] == [s.tool for s in _solution(spoken)]
+    assert "say" not in json.dumps(trial.door.log.rows(), default=str)
+    assert [m["content"] for m in episode.transcript.canonical_messages() if m["role"] == "assistant"] == [
+        "Which order, and who are you?",
+        "Order O31 is cancelled.",
+    ]
+
+
+def test_each_episode_gets_its_own_person_built_from_the_hosted_inputs(spoken, built):
+    first = spoken.open_episode(ENV, split=None, index=None, task=TASK)
+    second = spoken.open_episode(ENV, split=None, index=None, task=TASK)
+    assert first.customer is not second.customer
+    scenario, contract, simulator_root = spoken.factory.made[0]
+    assert scenario.instruction.startswith("You are currently traveling")  # the person is given the instruction
+    assert contract.agent == "retail_base" and contract.modality == "chat"
+    assert (simulator_root / "simulator_prompt.md").read_text() == (built / "suite" / "simulator_prompt.md").read_text()
+
+
+def test_the_production_factory_builds_the_person_converse_builds(built, judge):
+    inspected: list[str] = []
+
+    def factory(scenario, contract, *, world_root):
+        real = StageCustomer.for_scenario(scenario, contract, world_root=world_root, model="no-model-is-called")
+        inspected.append(real._stage.spec.system_prompt)
+        return _person()
+
+    releases = BundleReleases([(built / "environment", built / "suite")], judge=judge, customer=factory)
+    try:
+        releases.open_episode(ENV, split=None, index=None, task=TASK)
+    finally:
+        releases.close()
+    prompt = inspected[0]
+    scenario = releases._releases[ENV].scenarios[TASK]
+    # The suite's sealed simulator prompt, filled with this scenario's persona and circumstance.
+    assert "You are a retail customer" in prompt and scenario.persona.name in prompt
+    assert "{{" not in prompt and "[DONE]" in prompt
+
+
+def test_a_judge_only_task_earns_a_reward_only_with_a_conversation(built, judge):
+    def judged_alone(releases):
+        release = releases._releases[ENV]
+        scenario = release.scenarios[POLICY_TASK]
+        # The scenario's one check dropped: what is left is decided by the judge alone, on what was said.
+        release.scenarios[POLICY_TASK] = scenario.model_copy(update={"sub_goals": [CITED]})
+        return release.scenarios[POLICY_TASK].solution
+
+    quiet = BundleReleases([(built / "environment", built / "suite")], judge=judge)
+    try:
+        steps = judged_alone(quiet)
+        episode = quiet.open_episode(ENV, split=None, index=None, task=POLICY_TASK)
+        _play(episode, steps)
+        # Before: the agent could not speak, so the zero would have been ours. Unmeasured, no reward.
+        decision = quiet.grade(episode)
+        assert decision.failure_code == "evidence_unmeasured" and reward_for(decision) is None
+        assert judge.asked == []
+    finally:
+        quiet.close()
+
+    def person():
+        return _Customer("Hi, I'd like to return two polo shirts.", "Please go ahead.", "Thanks, that is clear. [DONE]")
+
+    talking = BundleReleases([(built / "environment", built / "suite")], judge=judge, customer=_scripted(person))
+    try:
+        steps = judged_alone(talking)
+        episode = talking.open_episode(ENV, split=None, index=None, task=POLICY_TASK)
+        episode.step(action_id="a", tool="say", arguments={"message": "Let me check."})
+        _play(episode, steps)
+        episode.step(action_id="b", tool="say", arguments={"message": "Only one is left to return, so the refund is for one."})
+        decision = talking.grade(episode)
+        assert (decision.status, reward_for(decision)) == (Status.PASSED, 1.0)
+        assert judge.asked == [CITED]
+        assert [m["role"] for m in judge.heard[0]] == ["user", "assistant", "user", "assistant", "user"]
+    finally:
+        talking.close()
+
+
+def test_a_customer_who_cannot_answer_leaves_the_episode_ungraded(built, judge):
+    class Broken(_Customer):
+        def reply(self, agent_text):
+            raise RuntimeError("the simulator is down")
+
+    releases = BundleReleases(
+        [(built / "environment", built / "suite")], judge=judge, customer=_scripted(lambda: Broken("Hi."))
+    )
+    try:
+        episode = releases.open_episode(ENV, split=None, index=None, task=TASK)
+        with pytest.raises(RuntimeError):
+            episode.step(action_id="ask", tool="say", arguments={"message": "Hello?"})
+        decision = releases.grade(episode)
+        assert decision.failure_code == "customer_failed" and reward_for(decision) is None
+        assert judge.asked == []
+    finally:
+        releases.close()
+
+
+def test_a_customer_that_cannot_open_releases_the_world(built, judge):
+    class Mute(_Customer):
+        def opening(self):
+            raise RuntimeError("no simulator")
+
+    person = Mute("")
+    releases = BundleReleases([(built / "environment", built / "suite")], judge=judge, customer=_scripted(lambda: person))
+    try:
+        with pytest.raises(RuntimeError):
+            releases.open_episode(ENV, split=None, index=None, task=TASK)
+        assert person.closed == 1
+    finally:
+        releases.close()
