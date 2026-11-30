@@ -41,6 +41,10 @@ def test_one_release_workflow():
         "release-pr",
         "template-publish",
         "deployment-bump",
+        "ready-environments-check",
+        "ready-environments-version",
+        "ready-environments-publish",
+        "ready-environments-pin",
     }
 
 
@@ -137,6 +141,73 @@ def test_deployment_pr_only_after_certification():
     )
 
 
+def test_ready_environments_publish_only_after_the_pypi_upload():
+    # An approval abandoned at `pypi` leaves no GitHub release and no pin pull request.
+    assert _needs("ready-environments-publish") == {
+        "sdk-check",
+        "sdk-publish",
+        "ready-environments-version",
+    }
+    assert JOBS["ready-environments-publish"]["if"] == (
+        "${{ !cancelled() && github.ref == 'refs/heads/main'"
+        " && needs.ready-environments-version.result == 'success'"
+        " && (github.event_name == 'workflow_dispatch'"
+        " || (needs.sdk-check.outputs.publish == 'true'"
+        " && needs.sdk-publish.result == 'success')) }}"
+    )
+    assert JOBS["ready-environments-version"]["if"] == (
+        "github.event_name != 'pull_request' && github.ref == 'refs/heads/main'"
+    )
+    assert _needs("ready-environments-pin") == {"ready-environments-publish"}
+    assert JOBS["ready-environments-pin"]["if"] == (
+        "${{ !cancelled() && needs.ready-environments-publish.result == 'success' }}"
+    )
+
+
+def test_ready_environments_runs_of_one_version_never_race():
+    version = "needs.ready-environments-version.outputs.version"
+    publish = JOBS["ready-environments-publish"]
+    assert publish["concurrency"] == {
+        "group": "ready-environments-${{ %s }}" % version,
+        "cancel-in-progress": False,
+    }
+    assert publish["env"] == {"VERSION": "${{ %s }}" % version}
+    pin = JOBS["ready-environments-pin"]["concurrency"]
+    assert pin == {
+        "group": "ready-environments-pin-${{ needs.ready-environments-publish.outputs.version }}",
+        "cancel-in-progress": False,
+    }
+    for job in ("ready-environments-publish", "ready-environments-pin"):
+        assert "github.sha" not in JOBS[job]["concurrency"]["group"], job
+
+
+def _publish_script() -> str:
+    (step,) = [
+        s for s in _steps("ready-environments-publish") if s.get("id") == "publish"
+    ]
+    return step["run"]
+
+
+def test_a_published_version_is_compared_by_its_environments_only():
+    # The list names the commit too, which a later manual run of the same version does not share.
+    script = _publish_script()
+    compare = [line.strip() for line in script.splitlines() if "cmp " in line]
+    assert compare == [
+        'if ! cmp -s <(jq -S .environments "$published") <(jq -S .environments "$list"); then'
+    ]
+    assert "already published with other archives" in script
+    # Once published, the pin carries the published list, not this run's commit.
+    assert 'list="$published"' in script
+    assert 'echo "manifest=$(jq -c . "$list")"' in script
+
+
+def test_a_manual_run_never_creates_the_ready_environments_release():
+    script = _publish_script()
+    branches = script.index('elif [[ "$GITHUB_EVENT_NAME" != push ]]; then')
+    assert branches < script.index("gh release create")
+    assert script.count("gh release create") == 1
+
+
 def test_deployment_pr_targets_main_in_both_regions():
     checkouts = [
         step["with"]
@@ -175,7 +246,7 @@ def test_secrets_stay_in_their_job():
     for job in JOBS:
         dumped = _dump(job)
         assert ("RELEASE_BOT_" in dumped) == (
-            job in {"deployment-bump", "release-pr"}
+            job in {"deployment-bump", "release-pr", "ready-environments-pin"}
         ), job
         assert ("E2B_API_KEY" in dumped) == (job == "template-publish"), job
         assert ("id-token" in dumped) == (job == "sdk-publish"), job
@@ -188,6 +259,7 @@ def test_each_bot_token_reaches_one_repository():
     for job, repository in (
         ("release-pr", "agent-learning-kit"),
         ("deployment-bump", "deployment"),
+        ("ready-environments-pin", "future-agi"),
     ):
         minted = [
             step["with"]
