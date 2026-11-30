@@ -549,21 +549,55 @@ def _lines_before(stream, position: int) -> Iterator[tuple[str, int]]:
         yield carry.decode("utf-8", errors="replace"), 0
 
 
+def _continues(line: str) -> bool:
+    """A line that belongs to the record before it rather than starting one (see ``_iter_records``)."""
+    return line[:1] in (" ", "\t") or not line.strip() or line.startswith(_CHAINED)
+
+
+def _one_record(lines: list[str]) -> bool:
+    return sum(1 for _ in _iter_records(lines)) == 1
+
+
 def _scan_start(stream, size: int) -> int:
-    """Where to start reading: the last _SCANNED_BYTES, moved back past any run of one line that reaches into it
-    (it collapses to one note, so whatever came before it, the error that started it say, is kept)."""
+    """Where to start reading: the last _SCANNED_BYTES, moved back past any run of one record that reaches into it
+    (it collapses to one note, so whatever came before it, the error that started it say, is kept). Records are
+    told apart as ``_iter_records`` does, so a repeated record of several lines extends the scan like one line."""
     offset = max(0, size - _SCANNED_BYTES)
     if not offset:
         return 0
     stream.seek(offset)
     stream.readline()
-    start = stream.tell()
-    first = stream.readline()
-    if not first:
-        return offset
-    shape = _shape([first.decode("utf-8", errors="replace")])
+    # The first record that starts inside the window: skip the continuation lines of one that began before it.
+    while True:
+        start = stream.tell()
+        raw = stream.readline()
+        if not raw:
+            return offset
+        header = raw.decode("utf-8", errors="replace")
+        if not _continues(header):
+            break
+    first = [header]
+    while True:
+        mark = stream.tell()
+        raw = stream.readline()
+        line = raw.decode("utf-8", errors="replace")
+        if not raw or not _continues(line):
+            stream.seek(mark)
+            break
+        first.append(line)
+    if not _one_record(first):
+        return max(0, start - _KEPT_CHARS)
+    shape = _shape(first)
+    # Back from it, a record at a time: continuation lines gather until the line that starts their record.
+    pending: list[str] = []
     for line, begins in _lines_before(stream, start - 1):
-        if _shape([line + "\n"]) != shape:
+        text = line + "\n"
+        if _continues(text):
+            pending.append(text)
+            continue
+        record = [text, *reversed(pending)]
+        pending = []
+        if _shape(record) != shape or not _one_record(record):
             break
         start = begins
     return max(0, start - _KEPT_CHARS)

@@ -1395,3 +1395,22 @@ def test_a_root_error_before_more_repeated_noise_than_the_scan_reads_survives(tm
 
     assert root.decode() in body
     assert body.endswith("INFO poll pending\n")
+
+
+def test_a_root_error_before_more_repeated_multiline_records_than_the_scan_reads_survives(tmp_path):
+    """The same, for a repeated record of a header and an indented continuation: the scan moves back a whole
+    record at a time, as the collapse groups them, so the error before the run is kept."""
+    from fi.alk.harness import process_diagnostics
+
+    root = b"ERROR root HTTP 402\n"
+    record = b"INFO poll pending\n  detail still pending\n"
+    noise = record * 500_000
+    assert len(noise) > process_diagnostics._SCANNED_BYTES
+
+    body = _retained_bytes(tmp_path, root + noise)
+
+    assert root.decode() in body
+    assert body.endswith(
+        "[earlier copies of the next 2 lines omitted: 499999]\n"
+        "INFO poll pending\n  detail still pending\n"
+    )
