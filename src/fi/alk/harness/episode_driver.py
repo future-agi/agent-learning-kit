@@ -21,6 +21,10 @@ world, so three rules are enforced here and tested as security properties, not c
   never fields of the public one. Keeping them apart is what stops an error path leaking what
   the response body does not.
 
+With a simulated customer injected, the customer speaks first and answers each line the agent
+says, so a trainer plays the agent in the same conversation a hosted run has. Their words come
+back inside the speech action's result; they hear only what the agent said.
+
 Actions are serialized per episode: a world is a mutable thing and two concurrent writes from
 the same prior state are never valid. A repeated ``action_id`` replays the first result
 through the door's own idempotency rather than acting twice.
@@ -28,12 +32,17 @@ through the door's own idempotency rather than acting twice.
 
 from __future__ import annotations
 
+import logging
 import threading
-from dataclasses import dataclass, field
+import time
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Any, Mapping, Protocol, Sequence
 
+from .run.conversation import DONE, FINISHED, GAVE_UP, RAN_OUT, STUCK, Exchange, Transcript
 from .world_door import AGENT, Outcome, ToolCall, WorldDoor
+
+_log = logging.getLogger(__name__)
 
 # Outcomes the door reports for an action that reached the world and settled.
 _SETTLED = frozenset({"committed", "duplicate"})
@@ -47,6 +56,18 @@ class EndReason(str, Enum):
     CANCELLED = "cancelled"
     EXPIRED = "expired"
     FAILED = "infrastructure_failure"
+    # The simulated customer ended the conversation. Two reasons because the hosted path keeps
+    # two (`finished`, `gave-up`), and a person who left satisfied is not one who gave up.
+    CUSTOMER_DONE = "customer_done"
+    CUSTOMER_GAVE_UP = "customer_gave_up"
+
+
+# How the hosted path names the same endings, so a transcript reads the same from either.
+_TRANSCRIPT_ENDED = {
+    EndReason.CUSTOMER_DONE: FINISHED,
+    EndReason.CUSTOMER_GAVE_UP: GAVE_UP,
+    EndReason.STEP_LIMIT: RAN_OUT,
+}
 
 
 class EpisodeClosed(RuntimeError):
@@ -106,7 +127,11 @@ class StepReceipt:
 
 @dataclass(frozen=True)
 class PublicObservation:
-    """The participant's view of the episode: the task, its tools, and the dialogue so far."""
+    """The participant's view of the episode: the task, its tools, and the dialogue so far.
+
+    ``messages`` is what the agent has said to the participant. With a customer it is instead
+    what the customer has said to the agent, opening line first: the agent knows its own words.
+    """
 
     episode_id: str
     prompt: str
@@ -131,6 +156,31 @@ class ToolCatalogue(Protocol):
         ...
 
 
+class Customer(Protocol):
+    """The simulated person on the other end of the conversation, as an episode needs it.
+
+    Synchronous and unaware of how the person is produced, like ``door`` and ``catalogue``:
+    whoever builds the episode injects one, so this seam stays testable without a model. It
+    sees only what the agent said. It is given no tool results, no world state and nothing a
+    grader holds, so nothing it writes can carry them.
+    """
+
+    def opening(self) -> str:
+        """The person's first words, spoken before the agent has said anything."""
+        ...
+
+    def reply(self, agent_text: str) -> str:
+        """The person's next words, raw: an end marker (``[DONE]`` / ``[STUCK]``) is the episode's to read.
+
+        ``agent_text`` is ``"(no response)"`` when the agent said nothing, as the hosted path tells it.
+        """
+        ...
+
+    def close(self) -> None:
+        """Release whatever the person holds. Safe to call more than once."""
+        ...
+
+
 @dataclass
 class Episode:
     """One trainer's episode against one leased world.
@@ -144,6 +194,10 @@ class Episode:
     door: WorldDoor
     catalogue: ToolCatalogue
     step_limit: int | None = None
+    # With a customer, the agent's words to them are the published tool named here, and what
+    # they answer comes back in that action's result. Without one, nothing below changes.
+    customer: Customer | None = None
+    speech_tool: str = "say"
 
     _sequence: int = field(default=0, init=False)
     _closed: bool = field(default=False, init=False)
@@ -152,6 +206,23 @@ class Episode:
     # One action at a time: a world is mutable, so two writes from the same prior state are
     # never both valid. A retried action_id still replays through the door's idempotency.
     _lock: threading.Lock = field(default_factory=threading.Lock, init=False)
+    _transcript: Transcript | None = field(default=None, init=False)
+    # What each speech action's customer said, by action_id: a retried action gets the same
+    # reply back instead of a second turn from a person who has already answered.
+    _heard: dict[str, dict[str, Any]] = field(default_factory=dict, init=False)
+
+    def __post_init__(self) -> None:
+        if self.customer is None:
+            return
+        self._transcript = Transcript()
+        try:
+            opening = self.customer.opening()
+        except BaseException:
+            self._close_customer()
+            raise
+        # The person speaks first, so their line is the first thing the trainer reads.
+        self._record("customer", opening)
+        self._messages.append(opening)
 
     def observe(self) -> PublicObservation:
         """The participant's view. Safe to call on a closed episode."""
@@ -190,7 +261,10 @@ class Episode:
             sequence = self._sequence
             call = self._call_for(tool, arguments or {}, action_id)
             outcome = self.door.enter(call)
-        return self._receipt(action_id, sequence, tool, call.action, outcome)
+            receipt = self._receipt(action_id, sequence, tool, call.action, outcome)
+            if self.customer is not None and tool == self.speech_tool and receipt.public.ok:
+                receipt = self._customer_replies(receipt, str((arguments or {}).get("message", "")))
+        return receipt
 
     def say(self, *, action_id: str, tool: str, message: str) -> StepReceipt:
         """Speak to the simulated participant through a declared speech tool.
@@ -198,10 +272,22 @@ class Episode:
         Dialogue is an action like any other so that who spoke, and in what order, survives in
         the same log grading reads. The message is recorded as participant-visible.
         """
+        if self.customer is not None and tool != self.speech_tool:
+            raise ToolNotPermitted(f"{tool!r} is not this episode's speech tool")
         receipt = self.step(action_id=action_id, tool=tool, arguments={"message": message})
-        if receipt.public.ok:
+        # With a customer the dialogue is theirs to carry: the trainer knows what it said.
+        if receipt.public.ok and self.customer is None:
             self._messages.append(message)
         return receipt
+
+    @property
+    def transcript(self) -> Transcript | None:
+        """The conversation as the hosted path records it, for grading. None without a customer.
+
+        Grader-side only: it is not a field of any public type. It holds nothing the trainer
+        was not told, but ``ended`` is for the grader to read, not to hand back.
+        """
+        return self._transcript
 
     def freeze(self, reason: EndReason = EndReason.COMPLETED) -> PublicObservation:
         """Stop accepting actions and record why. Idempotent, and never changes a recorded reason.
@@ -220,6 +306,53 @@ class Episode:
         if not self._closed:
             self._closed = True
             self._end_reason = reason
+            if self._transcript is not None:
+                self._transcript.ended = _TRANSCRIPT_ENDED.get(reason, "")
+            self._close_customer()
+
+    def _close_customer(self) -> None:
+        """Let the person go. A failed teardown is logged, never raised: it must not undo a stop."""
+        if self.customer is None:
+            return
+        try:
+            self.customer.close()
+        except Exception:  # noqa: BLE001 - freezing is not cleanup
+            _log.warning("episode %s: closing the customer failed", self.episode_id, exc_info=True)
+
+    def _record(self, speaker: str, text: str) -> None:
+        assert self._transcript is not None
+        self._transcript.exchanges.append(Exchange(speaker, text, time.time()))
+
+    def _customer_replies(self, receipt: StepReceipt, said: str) -> StepReceipt:
+        """The customer answers one delivered line, and their words join the action's result.
+
+        Tool calls never reach here: as in ``converse``, the person speaks only after the
+        agent's text. Caller holds the lock.
+        """
+        public = receipt.public
+        if public.action_id in self._heard:
+            return replace(receipt, public=replace(public, output=self._heard[public.action_id]))
+        self._record("agent", said or "(said nothing)")
+        try:
+            raw = self.customer.reply(said or "(no response)")  # type: ignore[union-attr]
+        except BaseException:
+            # A person who cannot answer is an infrastructure failure, not a trainer mistake:
+            # stop, so the trial is refused grading rather than scored on half a conversation.
+            self._stop(EndReason.FAILED)
+            raise
+        said_back = raw.strip()
+        left = DONE in said_back or STUCK in said_back
+        # The marker is the episode's signal, not the trainer's: only the words come back.
+        words = said_back.replace(DONE, "").replace(STUCK, "").strip() if left else said_back
+        if words or not left:
+            self._record("customer", words)
+        if words:
+            self._messages.append(words)
+        output = {"result": public.output, "customer": words, "conversation_ended": left}
+        self._heard[public.action_id] = output
+        if left:
+            self._stop(EndReason.CUSTOMER_GAVE_UP if STUCK in said_back else EndReason.CUSTOMER_DONE)
+        return replace(receipt, public=replace(public, output=output))
 
     def _reject_unpublished(self, tool: str, arguments: Mapping[str, Any]) -> None:
         """Refuse anything the release does not publish, before the world is touched.

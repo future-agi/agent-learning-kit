@@ -1,0 +1,108 @@
+"""The simulated customer for a trainer's episode: the hosted chat path's person, made synchronous.
+
+``converse()`` runs the customer as an async ``Stage`` whose session lives across the whole
+conversation. An ``Episode`` is synchronous and serialized by a lock, so this adapter owns one
+private event loop on one dedicated thread and runs every call of that one Stage on it. The
+session therefore persists between turns (never one ``asyncio.run`` per turn, which would build
+a new loop each time and strand the Stage's session on a dead one), and ``close()`` stops the
+Stage, the loop and the thread.
+
+Everything that decides what the person says is imported from ``conversation`` rather than
+copied, so a trainer's episode and a hosted run cannot drift into different people.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import threading
+from typing import Any
+
+from .contract import AgentContract
+from .run.conversation import after_unwritten_opening, customer_opens, customer_stage
+from .scenario import Scenario
+
+
+class StageCustomer:
+    """A ``Customer`` backed by an async ``Stage``, driven from synchronous code.
+
+    Not thread-safe by itself: the ``Episode`` calls it under its own lock.
+    """
+
+    def __init__(self, stage: Any, instruction: str) -> None:
+        self._stage = stage
+        self._instruction = instruction
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._thread: threading.Thread | None = None
+        self._entered = False
+        self._closed = False
+        # Set when the opening line was written for the person, so their next turn says so.
+        self._unwritten_opening: str | None = None
+
+    @classmethod
+    def for_scenario(
+        cls,
+        scenario: Scenario,
+        contract: AgentContract,
+        *,
+        world_root: Any = None,
+        model: str | None = None,
+    ) -> "StageCustomer":
+        """The same person ``converse()`` would play for this scenario."""
+        stage = customer_stage(scenario, contract, world_root=world_root, model=model)
+        return cls(stage, scenario.instruction)
+
+    def opening(self) -> str:
+        if self._closed:
+            raise RuntimeError("this customer is closed")
+        self._start_loop()
+        self._run(self._enter())
+        said, unwritten = self._run(customer_opens(self._stage, self._instruction))
+        self._unwritten_opening = said if unwritten else None
+        return said
+
+    def reply(self, agent_text: str) -> str:
+        if not self._entered or self._closed:
+            raise RuntimeError("the customer has not opened, or is closed")
+        heard = agent_text
+        if self._unwritten_opening is not None:
+            heard = after_unwritten_opening(self._unwritten_opening, heard)
+            self._unwritten_opening = None
+        return self._run(self._stage.say(heard)).text.strip()
+
+    def close(self) -> None:
+        """Stop the Stage, then the loop and its thread. Safe to call again, and after a failed open."""
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            if self._entered:
+                self._run(self._stage.__aexit__(None, None, None))
+        finally:
+            self._stop_loop()
+
+    # --- the bridge --------------------------------------------------------------------
+
+    async def _enter(self) -> None:
+        await self._stage.__aenter__()
+        self._entered = True
+
+    def _start_loop(self) -> None:
+        if self._loop is not None:
+            return
+        loop = asyncio.new_event_loop()
+        thread = threading.Thread(target=loop.run_forever, name="episode-customer", daemon=True)
+        thread.start()
+        self._loop, self._thread = loop, thread
+
+    def _run(self, coroutine: Any) -> Any:
+        assert self._loop is not None
+        return asyncio.run_coroutine_threadsafe(coroutine, self._loop).result()
+
+    def _stop_loop(self) -> None:
+        loop, thread = self._loop, self._thread
+        if loop is None or thread is None:
+            return
+        loop.call_soon_threadsafe(loop.stop)
+        thread.join()
+        loop.close()
+        self._loop = self._thread = None
