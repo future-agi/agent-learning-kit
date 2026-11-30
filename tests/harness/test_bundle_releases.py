@@ -112,7 +112,15 @@ def test_trainer_sees_no_private_field_over_http(releases):
     client = TestClient(app)
     seen = [client.get("/list_environments").text, client.get(f"/{ENV}/splits").text]
     seen.append(client.post(f"/{ENV}/tasks", json={"split": "train"}).text)
-    sid = client.post("/create_session").json()["sid"]
+    # `/create_session` is SSE: the session id is the `task_id` event's raw data.
+    opened = client.post("/create_session").text
+    sid = next(
+        line.removeprefix("data: ")
+        for block in opened.split("\n\n")
+        if "event: task_id" in block
+        for line in block.split("\n")
+        if line.startswith("data: ")
+    )
     headers = {"X-Session-ID": sid}
     created = client.post("/create", json={"env_name": ENV, "task_spec": TASK}, headers=headers)
     assert created.status_code == 200, created.text
@@ -124,6 +132,9 @@ def test_trainer_sees_no_private_field_over_http(releases):
         ("no_such_tool", {}),
     ]:
         seen.append(client.post(f"/{ENV}/call", json={"name": name, "input": arguments}, headers=headers).text)
+    # The reward and its grading metadata arrive on the terminal tool, so it is swept too.
+    terminal = client.get(f"/{ENV}/tools").json()["terminal_tool"]["name"]
+    seen.append(client.post(f"/{ENV}/call", json={"name": terminal, "input": {}}, headers=headers).text)
     seen.append(client.post("/delete", headers=headers).text)
 
     assert "cancel my order O31" in prompt.text  # the opening line the hosted chat agent hears
