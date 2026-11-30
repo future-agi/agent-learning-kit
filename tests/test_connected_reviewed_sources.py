@@ -729,6 +729,7 @@ def test_prospective_policy_question_does_not_test_an_unrelated_order_lookup():
 def test_ordinary_cases_must_not_grade_uncited_source_facts():
     from fi.alk.harness.design.reviewed_sources import bind_scenario
     from fi.alk.harness.reviewed_build import ReviewedBuild
+    from fi.alk.harness.source_grounding import INDEPENDENT_SCENARIO_GUIDANCE
 
     cases = [
         {"id": "escalation", "policy_reference": "Escalate refunds above $425 with code ORCHID-72."},
@@ -746,7 +747,7 @@ def test_ordinary_cases_must_not_grade_uncited_source_facts():
         args = {"instruction": situation, "tests": tests}
         with pytest.raises(ReleaseError, match="source_case_required"):
             reviewed.bind(args, [])
-        assert "other documented behaviors" in bind_scenario(reviewed.evidence, args)
+        assert bind_scenario(reviewed.evidence, args) == INDEPENDENT_SCENARIO_GUIDANCE
     for arg in (
         {"instruction": "Ask about returning a gift.", "tests": "Requests the receipt or alternate order identification."},
         {"instruction": "Ask about a sales tax.", "tests": "Explains the 18% sales tax."},

@@ -1117,7 +1117,14 @@ def test_reviewed_sources_execute_through_local_runtime(tmp_path: Path) -> None:
         "customer_id": "synthetic_0001",
         "name": "Person 0001",
     }
-    assert "Document not found: hidden-policy:page:1" in tool_messages["hidden-read"]
+    (hidden_read,) = [
+        event.payload
+        for event in case.result.events
+        if event.type == "tool_execution" and event.name == "read_document"
+    ]
+    assert hidden_read["success"] is False
+    assert hidden_read["error"] == "document_not_found"
+    assert hidden_read["result"] == {"document": None, "id": "hidden-policy:page:1"}
     assert {
         message["tool_call_id"]
         for message in case.result.messages
