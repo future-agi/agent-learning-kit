@@ -9440,8 +9440,7 @@ class ProcessRuntimeProvider:
             or context is None
             or build_output is None
             or not _stores_reset_in_place(manifest)
-            # Under per-user isolation every world store runs as the world's own roles
-            # (`attached_world_store`), and a lane has none: the world's runtimes are used instead.
+            # Per-user worlds run only as their own roles, which a lane lacks.
             or context.require_declared_user
         ):
             return None
