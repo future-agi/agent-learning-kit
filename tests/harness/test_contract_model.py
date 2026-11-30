@@ -4073,10 +4073,26 @@ def test_a_env_line_that_holds_a_secret_or_sets_nothing_is_refused(root, file, w
 @pytest.mark.parametrize(
     "written, name",
     [
-        pytest.param("MODEL_URL=https://admin:fake@llm.local/v1", "https://admin:fake@llm.local/v1", id="model-url"),
-        pytest.param("MODEL_SERVER=postgres://admin:hunter2@db/app", "postgres://admin:hunter2@db/app", id="model-server-url-with-login"),
-        pytest.param("LLM_ENDPOINT=https://admin:pw@llm.internal/v1", "https://admin:pw@llm.internal/v1", id="llm-endpoint-url-with-login"),
-        pytest.param("DB_ENGINE_URL=postgresql://admin:fake@db/app", "postgresql://admin:fake@db/app", id="database-engine-url"),
+        pytest.param(
+            "MODEL_URL=https://admin:fake@llm.local/v1",
+            "https://admin:fake@llm.local/v1",
+            id="model-url",
+        ),
+        pytest.param(
+            "MODEL_SERVER=postgres://admin:hunter2@db/app",
+            "postgres://admin:hunter2@db/app",
+            id="model-server-url-with-login",
+        ),
+        pytest.param(
+            "LLM_ENDPOINT=https://admin:pw@llm.internal/v1",
+            "https://admin:pw@llm.internal/v1",
+            id="llm-endpoint-url-with-login",
+        ),
+        pytest.param(
+            "DB_ENGINE_URL=postgresql://admin:fake@db/app",
+            "postgresql://admin:fake@db/app",
+            id="database-engine-url",
+        ),
     ],
 )
 def test_a_env_value_the_credential_scan_masks_is_refused_unshown(root, written, name):
@@ -4097,14 +4113,42 @@ def test_a_env_value_the_credential_scan_masks_is_refused_unshown(root, written,
 @pytest.mark.parametrize(
     "file, written, setting, name",
     [
-        pytest.param("named.py", 'os.getenv("OPENAI_MODEL", "gpt-4o")', "OPENAI_MODEL", "gpt-4o", id="getenv-default"),
-        pytest.param("run.sh", 'python run.py --model "${MODEL:-gpt-4o}"', "MODEL", "gpt-4o", id="shell-default"),
-        pytest.param(".env", "MODEL=${MODEL:-gpt-4o}", "MODEL", "gpt-4o", id="env-default"),
-        pytest.param(".env", 'OPENAI_MODEL="${OPENAI_MODEL:-gpt-4o}"', "OPENAI_MODEL", "gpt-4o", id="quoted-compose-default"),
-        pytest.param(".env", "CHAT_MODEL=${DEFAULT_MODEL:-gpt-4o-mini}", "DEFAULT_MODEL", "gpt-4o-mini", id="another-model-setting-default"),
+        pytest.param(
+            "named.py",
+            'os.getenv("OPENAI_MODEL", "gpt-4o")',
+            "OPENAI_MODEL",
+            "gpt-4o",
+            id="getenv-default",
+        ),
+        pytest.param(
+            "run.sh",
+            'python run.py --model "${MODEL:-gpt-4o}"',
+            "MODEL",
+            "gpt-4o",
+            id="shell-default",
+        ),
+        pytest.param(
+            ".env", "MODEL=${MODEL:-gpt-4o}", "MODEL", "gpt-4o", id="env-default"
+        ),
+        pytest.param(
+            ".env",
+            'OPENAI_MODEL="${OPENAI_MODEL:-gpt-4o}"',
+            "OPENAI_MODEL",
+            "gpt-4o",
+            id="quoted-compose-default",
+        ),
+        pytest.param(
+            ".env",
+            "CHAT_MODEL=${DEFAULT_MODEL:-gpt-4o-mini}",
+            "DEFAULT_MODEL",
+            "gpt-4o-mini",
+            id="another-model-setting-default",
+        ),
     ],
 )
-def test_a_models_setting_default_alone_asks_for_the_setting(root, file, written, setting, name):
+def test_a_models_setting_default_alone_asks_for_the_setting(
+    root, file, written, setting, name
+):
     (root / file).write_text(f"# settings\n{written}\n", encoding="utf-8")
 
     alone, _, _ = checked(root, {"name": name, "path": file, "line": 2})
@@ -4179,11 +4223,15 @@ def test_a_first_save_whose_command_runs_inline_code_is_refused(tmp_path, root):
 
 # The reference agents' own line: the customer sets ANTHROPIC_MODEL, and the value written is
 # only what the agent falls back to.
-_READ_FROM_A_SETTING = 'MODEL = os.getenv("ANTHROPIC_MODEL", "vertex_ai/gemini-3.7-flash")'
+_READ_FROM_A_SETTING = (
+    'MODEL = os.getenv("ANTHROPIC_MODEL", "vertex_ai/gemini-3.7-flash")'
+)
 
 
 def test_a_setting_with_a_default_is_kept_with_its_default_as_the_name(root):
-    (root / "agent.py").write_text(f"import os\n{_READ_FROM_A_SETTING}\n", encoding="utf-8")
+    (root / "agent.py").write_text(
+        f"import os\n{_READ_FROM_A_SETTING}\n", encoding="utf-8"
+    )
 
     problems, contract, _ = checked(
         root,
@@ -4207,7 +4255,9 @@ def test_a_setting_with_a_default_is_kept_with_its_default_as_the_name(root):
 
 
 def test_a_setting_with_a_default_is_saved(tmp_path, root):
-    (root / "agent.py").write_text(f"import os\n{_READ_FROM_A_SETTING}\n", encoding="utf-8")
+    (root / "agent.py").write_text(
+        f"import os\n{_READ_FROM_A_SETTING}\n", encoding="utf-8"
+    )
     destination = tmp_path / "out"
     model = {
         "name": "vertex_ai/gemini-3.7-flash",
@@ -4225,41 +4275,165 @@ def test_a_setting_with_a_default_is_saved(tmp_path, root):
 @pytest.mark.parametrize(
     "file, written, setting, name",
     [
-        pytest.param("llm.py", 'MODEL = os.getenv("OPENAI_MODEL")', "OPENAI_MODEL", "", id="getenv-no-default"),
-        pytest.param("llm.py", 'MODEL = os.environ["OPENAI_MODEL"]', "OPENAI_MODEL", "", id="environ-subscript"),
         pytest.param(
-            "llm.py", "MODEL = os.environ.get('LLM_MODEL', 'gpt-4o')", "LLM_MODEL", "gpt-4o", id="environ-get"
+            "llm.py",
+            'MODEL = os.getenv("OPENAI_MODEL")',
+            "OPENAI_MODEL",
+            "",
+            id="getenv-no-default",
         ),
         pytest.param(
-            "llm.py", 'MODEL = os.getenv("OPENAI_MODEL") or "gpt-4o-mini"', "OPENAI_MODEL", "gpt-4o-mini", id="or-default"
+            "llm.py",
+            'MODEL = os.environ["OPENAI_MODEL"]',
+            "OPENAI_MODEL",
+            "",
+            id="environ-subscript",
         ),
         pytest.param(
-            "llm.ts", 'const model = process.env["OPENAI_MODEL"] ?? "gpt-4o";', "OPENAI_MODEL", "gpt-4o", id="process-env-subscript"
+            "llm.py",
+            "MODEL = os.environ.get('LLM_MODEL', 'gpt-4o')",
+            "LLM_MODEL",
+            "gpt-4o",
+            id="environ-get",
         ),
-        pytest.param("llm.yaml", "model: ${OPENAI_MODEL:-gpt-4o}", "OPENAI_MODEL", "gpt-4o", id="compose-default"),
-        pytest.param("llm.yaml", "model: ${OPENAI_MODEL}", "OPENAI_MODEL", "", id="compose-no-default"),
+        pytest.param(
+            "llm.py",
+            'MODEL = os.getenv("OPENAI_MODEL") or "gpt-4o-mini"',
+            "OPENAI_MODEL",
+            "gpt-4o-mini",
+            id="or-default",
+        ),
+        pytest.param(
+            "llm.ts",
+            'const model = process.env["OPENAI_MODEL"] ?? "gpt-4o";',
+            "OPENAI_MODEL",
+            "gpt-4o",
+            id="process-env-subscript",
+        ),
+        pytest.param(
+            "llm.yaml",
+            "model: ${OPENAI_MODEL:-gpt-4o}",
+            "OPENAI_MODEL",
+            "gpt-4o",
+            id="compose-default",
+        ),
+        pytest.param(
+            "llm.yaml",
+            "model: ${OPENAI_MODEL}",
+            "OPENAI_MODEL",
+            "",
+            id="compose-no-default",
+        ),
         # Read in any language, through any helper: the setting is written on the line, outside a
         # comment, and not as a name being set.
-        pytest.param("llm.ts", 'const model = process.env.OPENAI_MODEL ?? "gpt-4o";', "OPENAI_MODEL", "gpt-4o", id="ts-nullish"),
-        pytest.param("llm.ts", 'const model = process.env.OPENAI_MODEL || "gpt-4o";', "OPENAI_MODEL", "gpt-4o", id="ts-or"),
-        pytest.param("llm.go", 'model := os.Getenv("OPENAI_MODEL")', "OPENAI_MODEL", "", id="go"),
-        pytest.param("llm.rb", 'MODEL = ENV.fetch("OPENAI_MODEL", "gpt-4o")', "OPENAI_MODEL", "gpt-4o", id="ruby-fetch"),
-        pytest.param("llm.rb", 'MODEL = ENV["OPENAI_MODEL"] || "gpt-4o"', "OPENAI_MODEL", "gpt-4o", id="ruby-or"),
         pytest.param(
-            "llm.cs", 'var model = Environment.GetEnvironmentVariable("OPENAI_MODEL") ?? "gpt-4o";', "OPENAI_MODEL", "gpt-4o", id="csharp"
+            "llm.ts",
+            'const model = process.env.OPENAI_MODEL ?? "gpt-4o";',
+            "OPENAI_MODEL",
+            "gpt-4o",
+            id="ts-nullish",
         ),
-        pytest.param("llm.rs", 'let model = env::var("OPENAI_MODEL").unwrap_or_default();', "OPENAI_MODEL", "", id="rust"),
         pytest.param(
-            "llm.java", 'String model = System.getenv().getOrDefault("OPENAI_MODEL", "gpt-4o");', "OPENAI_MODEL", "gpt-4o", id="java"
+            "llm.ts",
+            'const model = process.env.OPENAI_MODEL || "gpt-4o";',
+            "OPENAI_MODEL",
+            "gpt-4o",
+            id="ts-or",
         ),
-        pytest.param("llm.py", 'model: str = Field("gpt-4o", alias="OPENAI_MODEL")', "OPENAI_MODEL", "gpt-4o", id="pydantic-alias"),
-        pytest.param("llm.py", 'model: str = Field(default="gpt-4o", env="OPENAI_MODEL")', "OPENAI_MODEL", "gpt-4o", id="pydantic-env"),
-        pytest.param("llm.py", 'MODEL = require_env("OPENAI_MODEL")', "OPENAI_MODEL", "", id="a-helper"),
-        pytest.param("llm.py", 'os.environ.setdefault("OPENAI_MODEL", "gpt-4o")', "OPENAI_MODEL", "gpt-4o", id="setdefault"),
-        pytest.param("llm.sh", 'MODEL="${OPENAI_MODEL:-gpt-4o}"', "OPENAI_MODEL", "gpt-4o", id="shell-default"),
-        pytest.param("llm.sh", 'python run.py --model "$OPENAI_MODEL"', "OPENAI_MODEL", "", id="shell-variable"),
-        pytest.param("llm.py", "MODEL = settings.OPENAI_MODEL", "OPENAI_MODEL", "", id="a-settings-attribute"),
-        pytest.param("llm.py", 'OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-4o")', "OPENAI_MODEL", "gpt-4o", id="set-from-itself"),
+        pytest.param(
+            "llm.go", 'model := os.Getenv("OPENAI_MODEL")', "OPENAI_MODEL", "", id="go"
+        ),
+        pytest.param(
+            "llm.rb",
+            'MODEL = ENV.fetch("OPENAI_MODEL", "gpt-4o")',
+            "OPENAI_MODEL",
+            "gpt-4o",
+            id="ruby-fetch",
+        ),
+        pytest.param(
+            "llm.rb",
+            'MODEL = ENV["OPENAI_MODEL"] || "gpt-4o"',
+            "OPENAI_MODEL",
+            "gpt-4o",
+            id="ruby-or",
+        ),
+        pytest.param(
+            "llm.cs",
+            'var model = Environment.GetEnvironmentVariable("OPENAI_MODEL") ?? "gpt-4o";',
+            "OPENAI_MODEL",
+            "gpt-4o",
+            id="csharp",
+        ),
+        pytest.param(
+            "llm.rs",
+            'let model = env::var("OPENAI_MODEL").unwrap_or_default();',
+            "OPENAI_MODEL",
+            "",
+            id="rust",
+        ),
+        pytest.param(
+            "llm.java",
+            'String model = System.getenv().getOrDefault("OPENAI_MODEL", "gpt-4o");',
+            "OPENAI_MODEL",
+            "gpt-4o",
+            id="java",
+        ),
+        pytest.param(
+            "llm.py",
+            'model: str = Field("gpt-4o", alias="OPENAI_MODEL")',
+            "OPENAI_MODEL",
+            "gpt-4o",
+            id="pydantic-alias",
+        ),
+        pytest.param(
+            "llm.py",
+            'model: str = Field(default="gpt-4o", env="OPENAI_MODEL")',
+            "OPENAI_MODEL",
+            "gpt-4o",
+            id="pydantic-env",
+        ),
+        pytest.param(
+            "llm.py",
+            'MODEL = require_env("OPENAI_MODEL")',
+            "OPENAI_MODEL",
+            "",
+            id="a-helper",
+        ),
+        pytest.param(
+            "llm.py",
+            'os.environ.setdefault("OPENAI_MODEL", "gpt-4o")',
+            "OPENAI_MODEL",
+            "gpt-4o",
+            id="setdefault",
+        ),
+        pytest.param(
+            "llm.sh",
+            'MODEL="${OPENAI_MODEL:-gpt-4o}"',
+            "OPENAI_MODEL",
+            "gpt-4o",
+            id="shell-default",
+        ),
+        pytest.param(
+            "llm.sh",
+            'python run.py --model "$OPENAI_MODEL"',
+            "OPENAI_MODEL",
+            "",
+            id="shell-variable",
+        ),
+        pytest.param(
+            "llm.py",
+            "MODEL = settings.OPENAI_MODEL",
+            "OPENAI_MODEL",
+            "",
+            id="a-settings-attribute",
+        ),
+        pytest.param(
+            "llm.py",
+            'OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-4o")',
+            "OPENAI_MODEL",
+            "gpt-4o",
+            id="set-from-itself",
+        ),
     ],
 )
 def test_a_setting_the_line_looks_up_is_kept(root, file, written, setting, name):
@@ -4274,7 +4448,9 @@ def test_a_setting_the_line_looks_up_is_kept(root, file, written, setting, name)
 
 
 def test_a_setting_with_no_default_is_saved_with_no_name(tmp_path, root):
-    (root / "agent.py").write_text('import os\nMODEL = os.getenv("OPENAI_MODEL")\n', encoding="utf-8")
+    (root / "agent.py").write_text(
+        'import os\nMODEL = os.getenv("OPENAI_MODEL")\n', encoding="utf-8"
+    )
     destination = tmp_path / "out"
 
     result = accept_contract(
@@ -4297,9 +4473,16 @@ def test_a_setting_with_no_default_is_saved_with_no_name(tmp_path, root):
     "written",
     [
         pytest.param('MODEL = "gpt-4o"', id="not-on-the-line"),
-        pytest.param('MODEL = "gpt-4o"  # os.getenv("OPENAI_MODEL")', id="in-a-comment"),
-        pytest.param('MODEL = os.getenv("OPENAI_MODEL_V2", "gpt-4o")', id="a-longer-name"),
-        pytest.param('MODEL = os.getenv("AZURE_OPENAI_MODEL", "gpt-4o")', id="a-name-ending-in-it"),
+        pytest.param(
+            'MODEL = "gpt-4o"  # os.getenv("OPENAI_MODEL")', id="in-a-comment"
+        ),
+        pytest.param(
+            'MODEL = os.getenv("OPENAI_MODEL_V2", "gpt-4o")', id="a-longer-name"
+        ),
+        pytest.param(
+            'MODEL = os.getenv("AZURE_OPENAI_MODEL", "gpt-4o")',
+            id="a-name-ending-in-it",
+        ),
         # Written only as a name being set: a constant, a key, a keyword argument.
         pytest.param('OPENAI_MODEL = "gpt-4o"', id="a-constant"),
         pytest.param('CONFIG = {"OPENAI_MODEL": "gpt-4o"}', id="a-key"),
@@ -4307,9 +4490,14 @@ def test_a_setting_with_no_default_is_saved_with_no_name(tmp_path, root):
         # A constant of the code passed by name: only a name read off something (process.env.X,
         # settings.X), a quoted name, or a shell variable ($X) is read from the environment; a
         # name passed to a call (os.environ.get(X, ...)) is a constant too.
-        pytest.param('llm = ChatOpenAI(model=OPENAI_MODEL, temperature=0)', id="a-constant-passed"),
+        pytest.param(
+            "llm = ChatOpenAI(model=OPENAI_MODEL, temperature=0)",
+            id="a-constant-passed",
+        ),
         pytest.param('MODEL = OPENAI_MODEL or "gpt-4o"', id="a-constant-used"),
-        pytest.param('MODEL = """os.getenv("OPENAI_MODEL", "gpt-4o")"""', id="in-a-text-stretch"),
+        pytest.param(
+            'MODEL = """os.getenv("OPENAI_MODEL", "gpt-4o")"""', id="in-a-text-stretch"
+        ),
     ],
 )
 def test_a_setting_the_line_does_not_look_up_is_refused(root, written):
@@ -4323,10 +4511,13 @@ def test_a_setting_the_line_does_not_look_up_is_refused(root, written):
 
 
 def test_a_name_with_a_setting_must_be_its_default(root):
-    (root / "agent.py").write_text(f"import os\n{_READ_FROM_A_SETTING}\n", encoding="utf-8")
+    (root / "agent.py").write_text(
+        f"import os\n{_READ_FROM_A_SETTING}\n", encoding="utf-8"
+    )
 
     problems, _, _ = checked(
-        root, {"name": "gpt-5", "setting": "ANTHROPIC_MODEL", "path": "agent.py", "line": 2}
+        root,
+        {"name": "gpt-5", "setting": "ANTHROPIC_MODEL", "path": "agent.py", "line": 2},
     )
 
     assert problems == [not_the_default("gpt-5", "ANTHROPIC_MODEL", 2, "agent.py")]
@@ -4337,12 +4528,26 @@ def test_a_name_with_a_setting_must_be_its_default(root):
     [
         # A setting read beside a model named in the code: the name is not the setting's default.
         pytest.param(
-            'llm = ChatOpenAI(model="gpt-4o", timeout=int(os.getenv("LLM_TIMEOUT", "30")))', "LLM_TIMEOUT", id="another-settings-default"
+            'llm = ChatOpenAI(model="gpt-4o", timeout=int(os.getenv("LLM_TIMEOUT", "30")))',
+            "LLM_TIMEOUT",
+            id="another-settings-default",
         ),
-        pytest.param('llm = ChatOpenAI(model="gpt-4o", base=os.environ["LLM_HOST"])', "LLM_HOST", id="no-default"),
+        pytest.param(
+            'llm = ChatOpenAI(model="gpt-4o", base=os.environ["LLM_HOST"])',
+            "LLM_HOST",
+            id="no-default",
+        ),
         pytest.param('MODEL = "OPENAI_MODEL"', "OPENAI_MODEL", id="a-value"),
-        pytest.param('MODEL = GenerativeModel("OPENAI_MODEL")', "OPENAI_MODEL", id="passed-to-another-call"),
-        pytest.param('MODEL = os.getenv("OPENAI_MODEL") + "gpt-4o"', "OPENAI_MODEL", id="joined-not-a-default"),
+        pytest.param(
+            'MODEL = GenerativeModel("OPENAI_MODEL")',
+            "OPENAI_MODEL",
+            id="passed-to-another-call",
+        ),
+        pytest.param(
+            'MODEL = os.getenv("OPENAI_MODEL") + "gpt-4o"',
+            "OPENAI_MODEL",
+            id="joined-not-a-default",
+        ),
     ],
 )
 def test_a_name_that_is_not_the_settings_default_is_refused(root, written, setting):
@@ -4364,8 +4569,18 @@ def test_a_name_that_is_not_the_settings_default_is_refused(root, written, setti
             "anthropic.claude-3",
             id="a-region",
         ),
-        pytest.param('temperature = float(os.getenv("TEMPERATURE", "0.2"))', "TEMPERATURE", "0.2", id="a-temperature"),
-        pytest.param('PROVIDER = os.getenv("PROVIDER_ENGINE", "openai")', "PROVIDER_ENGINE", "openai", id="engine-alone"),
+        pytest.param(
+            'temperature = float(os.getenv("TEMPERATURE", "0.2"))',
+            "TEMPERATURE",
+            "0.2",
+            id="a-temperature",
+        ),
+        pytest.param(
+            'PROVIDER = os.getenv("PROVIDER_ENGINE", "openai")',
+            "PROVIDER_ENGINE",
+            "openai",
+            id="engine-alone",
+        ),
     ],
 )
 def test_a_setting_whose_name_is_not_a_models_is_refused(root, written, setting, name):
@@ -4381,10 +4596,16 @@ def test_a_setting_whose_name_is_not_a_models_is_refused(root, written, setting,
 @pytest.mark.parametrize(
     "written, setting",
     [
-        pytest.param('model = kwargs.get("model", "gpt-4o")', "model", id="a-keyword-argument"),
-        pytest.param('model = MODELS.get("default", "gpt-4o")', "default", id="a-dict-key"),
+        pytest.param(
+            'model = kwargs.get("model", "gpt-4o")', "model", id="a-keyword-argument"
+        ),
+        pytest.param(
+            'model = MODELS.get("default", "gpt-4o")', "default", id="a-dict-key"
+        ),
         pytest.param('model = request.json["model"]', "model", id="a-request-field"),
-        pytest.param('MODEL = os.getenv("model_name", "gpt-4o")', "model_name", id="lowercase"),
+        pytest.param(
+            'MODEL = os.getenv("model_name", "gpt-4o")', "model_name", id="lowercase"
+        ),
     ],
 )
 def test_a_setting_not_written_in_capitals_is_refused(root, written, setting):
@@ -4427,7 +4648,9 @@ def test_a_lookup_wrapped_over_lines_is_read(root, written, line):
     (root / "agent.py").write_text(written, encoding="utf-8")
     model = {"setting": "ANTHROPIC_MODEL", "path": "agent.py", "line": line}
 
-    with_name, contract, _ = checked(root, {**model, "name": "vertex_ai/gemini-3.7-flash"})
+    with_name, contract, _ = checked(
+        root, {**model, "name": "vertex_ai/gemini-3.7-flash"}
+    )
     without_name, _, _ = checked(root, model)
 
     assert with_name == []
@@ -4435,7 +4658,9 @@ def test_a_lookup_wrapped_over_lines_is_read(root, written, line):
     assert without_name == []
 
 
-def test_a_wrapped_lookup_cited_on_its_defaults_line_is_refused_with_where_to_cite(root):
+def test_a_wrapped_lookup_cited_on_its_defaults_line_is_refused_with_where_to_cite(
+    root,
+):
     (root / "agent.py").write_text(_ONE_PER_LINE, encoding="utf-8")
 
     problems, _, _ = checked(
@@ -4468,10 +4693,34 @@ def test_a_statement_is_read_no_further_than_its_brackets(root):
 @pytest.mark.parametrize(
     "file, written, setting, name",
     [
-        pytest.param("agent.py", _READ_FROM_A_SETTING, "ANTHROPIC_MODEL", "vertex_ai/gemini-3.7-flash", id="getenv"),
-        pytest.param("agent.ts", 'const model = process.env.OPENAI_MODEL ?? "gpt-4o";', "OPENAI_MODEL", "gpt-4o", id="ts-nullish"),
-        pytest.param("agent.py", 'MODEL = os.environ.get("LLM_MODEL") or "gpt-4o"', "LLM_MODEL", "gpt-4o", id="or-fallback"),
-        pytest.param("agent.yaml", "model: ${OPENAI_MODEL:-gpt-4o}", "OPENAI_MODEL", "gpt-4o", id="compose-default"),
+        pytest.param(
+            "agent.py",
+            _READ_FROM_A_SETTING,
+            "ANTHROPIC_MODEL",
+            "vertex_ai/gemini-3.7-flash",
+            id="getenv",
+        ),
+        pytest.param(
+            "agent.ts",
+            'const model = process.env.OPENAI_MODEL ?? "gpt-4o";',
+            "OPENAI_MODEL",
+            "gpt-4o",
+            id="ts-nullish",
+        ),
+        pytest.param(
+            "agent.py",
+            'MODEL = os.environ.get("LLM_MODEL") or "gpt-4o"',
+            "LLM_MODEL",
+            "gpt-4o",
+            id="or-fallback",
+        ),
+        pytest.param(
+            "agent.yaml",
+            "model: ${OPENAI_MODEL:-gpt-4o}",
+            "OPENAI_MODEL",
+            "gpt-4o",
+            id="compose-default",
+        ),
     ],
 )
 def test_a_name_alone_that_is_a_settings_default_is_refused_asking_for_the_setting(
@@ -4490,16 +4739,27 @@ def test_a_name_alone_that_is_a_settings_default_is_refused_asking_for_the_setti
     "written",
     [
         pytest.param('model = kwargs.get("model", "gpt-4o")', id="a-keyword-argument"),
-        pytest.param('TEMPERATURE = os.getenv("TEMPERATURE", "gpt-4o")', id="not-a-models-setting"),
+        pytest.param(
+            'TEMPERATURE = os.getenv("TEMPERATURE", "gpt-4o")',
+            id="not-a-models-setting",
+        ),
         # A credential passed beside the model as another argument: not its default.
-        pytest.param('llm = make_llm(settings.OPENAI_API_KEY, "gpt-4o")', id="a-credential-attribute-then-the-model"),
-        pytest.param('llm = make_llm(config.OPENAI_MODEL, "gpt-4o")', id="a-setting-attribute-then-the-model"),
+        pytest.param(
+            'llm = make_llm(settings.OPENAI_API_KEY, "gpt-4o")',
+            id="a-credential-attribute-then-the-model",
+        ),
+        pytest.param(
+            'llm = make_llm(config.OPENAI_MODEL, "gpt-4o")',
+            id="a-setting-attribute-then-the-model",
+        ),
     ],
 )
 def test_a_name_alone_that_is_the_default_of_no_models_setting_is_kept(root, written):
     (root / "llm.py").write_text(f"import os\n{written}\n", encoding="utf-8")
 
-    problems, contract, _ = checked(root, {"name": "gpt-4o", "path": "llm.py", "line": 2})
+    problems, contract, _ = checked(
+        root, {"name": "gpt-4o", "path": "llm.py", "line": 2}
+    )
 
     assert problems == []
     assert contract.model.name == "gpt-4o"
@@ -4514,10 +4774,17 @@ def test_a_name_alone_that_is_the_default_of_no_models_setting_is_kept(root, wri
             "sk-ant-api03-" + "A" * 90,
             id="a-key-under-a-model-setting",
         ),
-        pytest.param('MODEL = "ghp_' + "a1B2" * 9 + '"', "", "ghp_" + "a1B2" * 9, id="a-token-alone"),
+        pytest.param(
+            'MODEL = "ghp_' + "a1B2" * 9 + '"',
+            "",
+            "ghp_" + "a1B2" * 9,
+            id="a-token-alone",
+        ),
     ],
 )
-def test_a_name_the_credential_scan_masks_is_never_recorded(root, written, setting, name):
+def test_a_name_the_credential_scan_masks_is_never_recorded(
+    root, written, setting, name
+):
     (root / "llm.py").write_text(f"import os\n{written}\n", encoding="utf-8")
 
     problems, _, _ = checked(
@@ -4563,7 +4830,10 @@ def test_a_bad_setting_is_refused_once_then_leaves_the_model_out(tmp_path, root)
 
     first = submit(bad)
 
-    assert text_of(first) == REFUSED + SETTING_SHAPE + "\n  - " + SETTING_LEFT_OUT_NEXT_TIME
+    assert (
+        text_of(first)
+        == REFUSED + SETTING_SHAPE + "\n  - " + SETTING_LEFT_OUT_NEXT_TIME
+    )
     assert not (destination / "contract.json").exists()
 
     second = submit(bad)
@@ -4591,18 +4861,27 @@ def test_a_setting_refused_twice_with_no_name_leaves_the_model_out(tmp_path, roo
     assert "model" not in saved(destination)
 
 
-def test_a_setting_the_line_does_not_read_leaves_the_model_out_the_second_time(tmp_path, root):
+def test_a_setting_the_line_does_not_read_leaves_the_model_out_the_second_time(
+    tmp_path, root
+):
     destination = tmp_path / "out"
     submit = submitter(destination, root)
     unread = payload(
         hard_constraints=["Be polite."],
-        model={"name": "gpt-4o", "setting": "OPENAI_MODEL", "path": "agent.py", "line": 2}
+        model={
+            "name": "gpt-4o",
+            "setting": "OPENAI_MODEL",
+            "path": "agent.py",
+            "line": 2,
+        },
     )
 
     first = submit(unread)
 
     assert text_of(first) == (
-        REFUSED + not_looked_up("OPENAI_MODEL", 2, "agent.py") + "\n  - "
+        REFUSED
+        + not_looked_up("OPENAI_MODEL", 2, "agent.py")
+        + "\n  - "
         + SETTING_LEFT_OUT_NEXT_TIME
     )
 
@@ -4615,18 +4894,27 @@ def test_a_setting_the_line_does_not_read_leaves_the_model_out_the_second_time(t
 def test_a_name_that_is_not_the_default_is_left_out_the_second_time_keeping_the_setting(
     tmp_path, root
 ):
-    (root / "agent.py").write_text(f"import os\n{_READ_FROM_A_SETTING}\n", encoding="utf-8")
+    (root / "agent.py").write_text(
+        f"import os\n{_READ_FROM_A_SETTING}\n", encoding="utf-8"
+    )
     destination = tmp_path / "out"
     submit = submitter(destination, root)
     wrong = payload(
         hard_constraints=["Be polite."],
-        model={"name": "gpt-5", "setting": "ANTHROPIC_MODEL", "path": "agent.py", "line": 2},
+        model={
+            "name": "gpt-5",
+            "setting": "ANTHROPIC_MODEL",
+            "path": "agent.py",
+            "line": 2,
+        },
     )
 
     first = submit(wrong)
 
     assert text_of(first) == (
-        REFUSED + not_the_default("gpt-5", "ANTHROPIC_MODEL", 2, "agent.py") + "\n  - "
+        REFUSED
+        + not_the_default("gpt-5", "ANTHROPIC_MODEL", 2, "agent.py")
+        + "\n  - "
         + SETTING_LEFT_OUT_NEXT_TIME
     )
 
@@ -4650,8 +4938,14 @@ def test_a_name_that_is_not_the_default_is_left_out_the_second_time_keeping_the_
             "meta/llama-2-70b-chat:02e509c789964a7ea8736978a43525956ef40397be9033abf9fd2badfe68c9e3",
             id="a-64-hex-version",
         ),
-        pytest.param("arn:aws:bedrock:us-east-1:123456789012:provisioned-model/abc123def456", id="bedrock-arn"),
-        pytest.param("projects/my-proj/locations/us-central1/endpoints/1234567890123456789", id="vertex-endpoint"),
+        pytest.param(
+            "arn:aws:bedrock:us-east-1:123456789012:provisioned-model/abc123def456",
+            id="bedrock-arn",
+        ),
+        pytest.param(
+            "projects/my-proj/locations/us-central1/endpoints/1234567890123456789",
+            id="vertex-endpoint",
+        ),
     ],
 )
 def test_real_model_ids_are_not_taken_for_credentials(root, name):
@@ -4674,7 +4968,12 @@ def test_a_setting_read_beside_a_model_named_on_the_line_is_never_kept(tmp_path,
     submit = submitter(destination, root)
     beside = payload(
         hard_constraints=["Be polite."],
-        model={"name": "gpt-4o", "setting": "LLM_TIMEOUT", "path": "agent.py", "line": 2},
+        model={
+            "name": "gpt-4o",
+            "setting": "LLM_TIMEOUT",
+            "path": "agent.py",
+            "line": 2,
+        },
     )
 
     first = submit(beside)
@@ -4700,14 +4999,18 @@ def test_a_typescript_setting_is_saved_through_the_tool(tmp_path, root):
         "line": 2,
     }
 
-    result = submitter(destination, root)(payload(hard_constraints=["Be polite."], model=model))
+    result = submitter(destination, root)(
+        payload(hard_constraints=["Be polite."], model=model)
+    )
 
     assert not result.get("is_error"), result
     assert saved(destination)["model"] == model
 
 
 def test_a_settings_default_given_alone_twice_leaves_the_model_out(tmp_path, root):
-    (root / "agent.py").write_text(f"import os\n{_READ_FROM_A_SETTING}\n", encoding="utf-8")
+    (root / "agent.py").write_text(
+        f"import os\n{_READ_FROM_A_SETTING}\n", encoding="utf-8"
+    )
     destination = tmp_path / "out"
     submit = submitter(destination, root)
     alone = payload(
@@ -4719,7 +5022,9 @@ def test_a_settings_default_given_alone_twice_leaves_the_model_out(tmp_path, roo
 
     assert text_of(first) == (
         REFUSED
-        + a_settings_default("vertex_ai/gemini-3.7-flash", "ANTHROPIC_MODEL", 2, "agent.py")
+        + a_settings_default(
+            "vertex_ai/gemini-3.7-flash", "ANTHROPIC_MODEL", 2, "agent.py"
+        )
         + "\n  - "
         + _LEFT_OUT_NEXT_TIME
     )
@@ -4731,7 +5036,14 @@ def test_a_settings_default_given_alone_twice_leaves_the_model_out(tmp_path, roo
 
 
 def test_accept_contract_refuses_a_bad_setting_every_time(tmp_path, root):
-    bad = payload(model={"name": "gpt-4o", "setting": "OPENAI-MODEL", "path": "agent.py", "line": 2})
+    bad = payload(
+        model={
+            "name": "gpt-4o",
+            "setting": "OPENAI-MODEL",
+            "path": "agent.py",
+            "line": 2,
+        }
+    )
 
     for _ in range(2):
         result = accept_contract(bad, tmp_path / "out", source_root=root)
@@ -4763,12 +5075,18 @@ def test_accept_contract_refuses_a_bad_setting_every_time(tmp_path, root):
 )
 def test_a_credential_setting_refuses_the_model_whole(root, setting):
     (root / "agent.py").write_text(
-        f'import os\nVALUE = os.getenv("{setting}", "placeholder-value")\n', encoding="utf-8"
+        f'import os\nVALUE = os.getenv("{setting}", "placeholder-value")\n',
+        encoding="utf-8",
     )
 
     problems, _, _ = checked(
         root,
-        {"name": "placeholder-value", "setting": setting, "path": "agent.py", "line": 2},
+        {
+            "name": "placeholder-value",
+            "setting": setting,
+            "path": "agent.py",
+            "line": 2,
+        },
     )
 
     assert problems == [a_credential_setting(setting)]
@@ -4776,7 +5094,8 @@ def test_a_credential_setting_refuses_the_model_whole(root, setting):
 
 def test_a_credential_setting_refused_twice_leaves_the_model_out(tmp_path, root):
     (root / "agent.py").write_text(
-        'import os\nKEY = os.getenv("OPENAI_API_KEY", "sk-placeholder")\n', encoding="utf-8"
+        'import os\nKEY = os.getenv("OPENAI_API_KEY", "sk-placeholder")\n',
+        encoding="utf-8",
     )
     destination = tmp_path / "out"
     submit = submitter(destination, root)
@@ -4787,13 +5106,16 @@ def test_a_credential_setting_refused_twice_leaves_the_model_out(tmp_path, root)
             "setting": "OPENAI_API_KEY",
             "path": "agent.py",
             "line": 2,
-        }
+        },
     )
 
     first = submit(credential)
 
     assert text_of(first) == (
-        REFUSED + a_credential_setting("OPENAI_API_KEY") + "\n  - " + _LEFT_OUT_NEXT_TIME
+        REFUSED
+        + a_credential_setting("OPENAI_API_KEY")
+        + "\n  - "
+        + _LEFT_OUT_NEXT_TIME
     )
 
     second = submit(credential)
@@ -4807,19 +5129,81 @@ def test_a_credential_setting_refused_twice_leaves_the_model_out(tmp_path, root)
 @pytest.mark.parametrize(
     "file, written, looked_up, name",
     [
-        pytest.param("llm.py", 'KEY = os.getenv("OPENAI_API_KEY", "sk-placeholder")', "OPENAI_API_KEY", "sk-placeholder", id="getenv"),
-        pytest.param("llm.py", "KEY = os.environ.get('HF_TOKEN', 'hf-placeholder')", "HF_TOKEN", "hf-placeholder", id="environ-get"),
-        pytest.param("llm.py", 'KEY = os.getenv("HF_TOKEN") or "hf-placeholder"', "HF_TOKEN", "hf-placeholder", id="or-fallback"),
-        pytest.param("llm.ts", 'const key = process.env["API_SECRET"] ?? "placeholder";', "API_SECRET", "placeholder", id="nullish-fallback"),
-        pytest.param("llm.yaml", "token: ${API_SECRET:-placeholder}", "API_SECRET", "placeholder", id="compose-default"),
-        pytest.param("llm.py", 'PW = os.getenv("DB_PASS", "hunter2")', "DB_PASS", "hunter2", id="pass"),
-        pytest.param("llm.py", 'PW = os.getenv("DB_PWD", "hunter2")', "DB_PWD", "hunter2", id="pwd"),
-        pytest.param("llm.ts", 'const auth = process.env.OPENAI_AUTH ?? "hunter2";', "OPENAI_AUTH", "hunter2", id="auth-bare"),
-        pytest.param("llm.py", 'DSN = os.getenv("SENTRY_DSN", "hunter2")', "SENTRY_DSN", "hunter2", id="dsn"),
-        pytest.param("llm.py", 'P = os.getenv("LLM_PASSPHRASE", "hunter2hunter2")', "LLM_PASSPHRASE", "hunter2hunter2", id="passphrase"),
+        pytest.param(
+            "llm.py",
+            'KEY = os.getenv("OPENAI_API_KEY", "sk-placeholder")',
+            "OPENAI_API_KEY",
+            "sk-placeholder",
+            id="getenv",
+        ),
+        pytest.param(
+            "llm.py",
+            "KEY = os.environ.get('HF_TOKEN', 'hf-placeholder')",
+            "HF_TOKEN",
+            "hf-placeholder",
+            id="environ-get",
+        ),
+        pytest.param(
+            "llm.py",
+            'KEY = os.getenv("HF_TOKEN") or "hf-placeholder"',
+            "HF_TOKEN",
+            "hf-placeholder",
+            id="or-fallback",
+        ),
+        pytest.param(
+            "llm.ts",
+            'const key = process.env["API_SECRET"] ?? "placeholder";',
+            "API_SECRET",
+            "placeholder",
+            id="nullish-fallback",
+        ),
+        pytest.param(
+            "llm.yaml",
+            "token: ${API_SECRET:-placeholder}",
+            "API_SECRET",
+            "placeholder",
+            id="compose-default",
+        ),
+        pytest.param(
+            "llm.py",
+            'PW = os.getenv("DB_PASS", "hunter2")',
+            "DB_PASS",
+            "hunter2",
+            id="pass",
+        ),
+        pytest.param(
+            "llm.py",
+            'PW = os.getenv("DB_PWD", "hunter2")',
+            "DB_PWD",
+            "hunter2",
+            id="pwd",
+        ),
+        pytest.param(
+            "llm.ts",
+            'const auth = process.env.OPENAI_AUTH ?? "hunter2";',
+            "OPENAI_AUTH",
+            "hunter2",
+            id="auth-bare",
+        ),
+        pytest.param(
+            "llm.py",
+            'DSN = os.getenv("SENTRY_DSN", "hunter2")',
+            "SENTRY_DSN",
+            "hunter2",
+            id="dsn",
+        ),
+        pytest.param(
+            "llm.py",
+            'P = os.getenv("LLM_PASSPHRASE", "hunter2hunter2")',
+            "LLM_PASSPHRASE",
+            "hunter2hunter2",
+            id="passphrase",
+        ),
     ],
 )
-def test_the_default_of_a_credential_lookup_is_never_the_model(root, file, written, looked_up, name):
+def test_the_default_of_a_credential_lookup_is_never_the_model(
+    root, file, written, looked_up, name
+):
     (root / file).write_text(f"# settings\n{written}\n", encoding="utf-8")
 
     problems, _, _ = checked(root, {"name": name, "path": file, "line": 2})
@@ -4863,12 +5247,24 @@ def test_a_name_with_no_setting_saves_the_same_bytes_as_before(tmp_path, root):
     # the document and its hash as dev builds them.
     from fi.alk.providers.agent import build_authored_agent
 
-    contract = json.loads((FIXTURES / "chat_source.json").read_text(encoding="utf-8"))["contract"]
-    contract["model"] = {"provider": "openai", "name": "gpt-4o", "path": "agent.py", "line": 9}
+    contract = json.loads((FIXTURES / "chat_source.json").read_text(encoding="utf-8"))[
+        "contract"
+    ]
+    contract["model"] = {
+        "provider": "openai",
+        "name": "gpt-4o",
+        "path": "agent.py",
+        "line": 9,
+    }
 
     dumped = AgentContract.model_validate(contract).model_dump(mode="json")
 
-    assert dumped["model"] == {"provider": "openai", "name": "gpt-4o", "path": "agent.py", "line": 9}
+    assert dumped["model"] == {
+        "provider": "openai",
+        "name": "gpt-4o",
+        "path": "agent.py",
+        "line": 9,
+    }
     document = build_authored_agent(dumped)
     assert "model_source" not in document["extension"]
     assert document["setup_hash"] == (
@@ -4879,7 +5275,9 @@ def test_a_name_with_no_setting_saves_the_same_bytes_as_before(tmp_path, root):
 def test_a_setting_reaches_the_document_beside_the_contract(tmp_path, root):
     from fi.alk.providers.agent import build_authored_agent
 
-    (root / "agent.py").write_text(f"import os\n{_READ_FROM_A_SETTING}\n", encoding="utf-8")
+    (root / "agent.py").write_text(
+        f"import os\n{_READ_FROM_A_SETTING}\n", encoding="utf-8"
+    )
     destination = tmp_path / "out"
     model = {
         "provider": "anthropic",
@@ -4920,7 +5318,9 @@ def test_a_crafted_line_of_lookups_does_not_hold_up_the_check(root):
     problems, _, took = checked(
         root, {"name": "gpt-4o", "setting": "C_MODEL", "path": "crafted.py", "line": 1}
     )
-    alone, _, took_alone = checked(root, {"name": "gpt-4o", "path": "crafted.py", "line": 1})
+    alone, _, took_alone = checked(
+        root, {"name": "gpt-4o", "path": "crafted.py", "line": 1}
+    )
 
     assert problems == []
     assert alone == [a_settings_default("gpt-4o", "C_MODEL", 1, "crafted.py")]
@@ -4990,7 +5390,10 @@ def test_lines_set_aside_are_not_recorded_as_copied(tmp_path, root):
     second = submit(wrong)
 
     assert not second.get("is_error"), second
-    assert saved(destination)["system_prompt_excerpt"] == "You are pair, a helpful assistant."
+    assert (
+        saved(destination)["system_prompt_excerpt"]
+        == "You are pair, a helpful assistant."
+    )
     assert "system_prompt_copied" not in saved(destination)
 
 
@@ -5092,13 +5495,22 @@ _VAPI_SYSTEM = [
                 "model": {
                     "messages": [
                         {"role": "system", "content": "You are Ava."},
-                        {"role": "system", "content": [{"type": "text", "text": "More."}]},
+                        {
+                            "role": "system",
+                            "content": [{"type": "text", "text": "More."}],
+                        },
                     ]
                 },
             },
             None,
         ),
-        ({"provider": "vapi", "model": {"messages": [{"role": "user", "content": "Hi"}]}}, None),
+        (
+            {
+                "provider": "vapi",
+                "model": {"messages": [{"role": "user", "content": "Hi"}]},
+            },
+            None,
+        ),
         ({"provider": "vapi", "model": None}, None),
         ({"provider": "phone", "system_prompt": "  \n"}, None),
         ({"provider": "bland", "system_prompt": "Take bookings."}, None),
@@ -5278,16 +5690,26 @@ def test_a_prompt_the_copy_would_cut_is_not_taken():
     assert whole_prompt({"provider": "phone", "system_prompt": at_limit + "a"}) is None
 
 
-def provider_submitter(destination: Path, profile: dict, source_root: Path | None = None):
-    server = contract_tools(destination, source_root=source_root, provider_profile=profile)
+def provider_submitter(
+    destination: Path, profile: dict, source_root: Path | None = None
+):
+    server = contract_tools(
+        destination, source_root=source_root, provider_profile=profile
+    )
     tool = next(one for one in server.tools if one.name == "submit_contract")
     return lambda arguments: asyncio.run(tool.handler(dict(arguments)))
 
 
-_PHONE = {"provider": "phone", "modality": "voice", "system_prompt": "Take bookings. Be brief."}
+_PHONE = {
+    "provider": "phone",
+    "modality": "voice",
+    "system_prompt": "Take bookings. Be brief.",
+}
 
 
-def test_the_save_copies_a_providers_whole_prompt_and_names_no_repository_lines(tmp_path, root):
+def test_the_save_copies_a_providers_whole_prompt_and_names_no_repository_lines(
+    tmp_path, root
+):
     destination = tmp_path / "out"
     result = provider_submitter(destination, _PHONE, root)(
         payload(
@@ -5369,7 +5791,9 @@ def _stage_submitter(source, destination: Path):
     return lambda arguments: asyncio.run(tool.handler(dict(arguments)))
 
 
-def test_a_reading_of_a_source_free_provider_saves_its_whole_prompt(tmp_path, monkeypatch):
+def test_a_reading_of_a_source_free_provider_saves_its_whole_prompt(
+    tmp_path, monkeypatch
+):
     from fi.alk.harness.sources import resolve
     from fi.alk.harness.understand import PROVIDER_IMPORT_PROFILE_PATH_ENV
 
@@ -5377,7 +5801,9 @@ def test_a_reading_of_a_source_free_provider_saves_its_whole_prompt(tmp_path, mo
     destination = tmp_path / "out"
     source = resolve("provider", name="pair", profile=_PHONE, scratch=str(tmp_path))
     result = _stage_submitter(source, destination)(
-        payload(hard_constraints=["Be brief."], system_prompt_excerpt="Take bookings ...")
+        payload(
+            hard_constraints=["Be brief."], system_prompt_excerpt="Take bookings ..."
+        )
     )
 
     assert not result.get("is_error"), result
@@ -5395,7 +5821,9 @@ def test_a_reading_beside_a_named_profile_saves_its_whole_prompt_not_the_lines(
     named.write_text(json.dumps(_PHONE), encoding="utf-8")
     monkeypatch.setenv(PROVIDER_IMPORT_PROFILE_PATH_ENV, str(named))
     destination = tmp_path / "out"
-    result = _stage_submitter(resolve("repo", name="pair", root=str(root)), destination)(
+    result = _stage_submitter(
+        resolve("repo", name="pair", root=str(root)), destination
+    )(
         payload(
             hard_constraints=["Be brief."],
             system_prompt_excerpt="Take bookings ...",
@@ -5575,7 +6003,10 @@ def test_the_profile_in_force_is_the_sources_own_or_the_one_the_build_named(
     tmp_path, monkeypatch
 ):
     from fi.alk.harness.sources import ProviderSource, RepoSource
-    from fi.alk.harness.understand import PROVIDER_IMPORT_PROFILE_PATH_ENV, profile_in_force
+    from fi.alk.harness.understand import (
+        PROVIDER_IMPORT_PROFILE_PATH_ENV,
+        profile_in_force,
+    )
 
     monkeypatch.delenv(PROVIDER_IMPORT_PROFILE_PATH_ENV, raising=False)
     repo = RepoSource(name="pair", root=tmp_path)
@@ -5601,9 +6032,12 @@ def test_the_profile_in_force_is_the_sources_own_or_the_one_the_build_named(
 
 def test_a_contract_not_copied_dumps_without_the_record():
     assert "system_prompt_copied" not in AgentContract(agent="pair").model_dump()
-    assert AgentContract(agent="pair", system_prompt_copied=True).model_dump()[
-        "system_prompt_copied"
-    ] is True
+    assert (
+        AgentContract(agent="pair", system_prompt_copied=True).model_dump()[
+            "system_prompt_copied"
+        ]
+        is True
+    )
 
 
 # A value passed beside the model, a constant and a write are not lookups
@@ -5612,19 +6046,33 @@ def test_a_contract_not_copied_dumps_without_the_record():
 @pytest.mark.parametrize(
     "file, written",
     [
-        pytest.param("llm.py", 'client = make_client(api_key, "gpt-4o")', id="key-then-model"),
         pytest.param(
-            "llm.ts", 'const client = new Client(apiKey, "gpt-4o");', id="ts-key-then-model"
+            "llm.py", 'client = make_client(api_key, "gpt-4o")', id="key-then-model"
         ),
-        pytest.param("llm.py", 'llm = OpenAILike(base_url, "gpt-4o")', id="url-then-model"),
-        pytest.param("llm.py", 'answer = call_llm(token, "gpt-4o", prompt)', id="token-then-model"),
+        pytest.param(
+            "llm.ts",
+            'const client = new Client(apiKey, "gpt-4o");',
+            id="ts-key-then-model",
+        ),
+        pytest.param(
+            "llm.py", 'llm = OpenAILike(base_url, "gpt-4o")', id="url-then-model"
+        ),
+        pytest.param(
+            "llm.py",
+            'answer = call_llm(token, "gpt-4o", prompt)',
+            id="token-then-model",
+        ),
         pytest.param("llm.py", 'n = count(tokens, "gpt-4o")', id="tokens-then-model"),
         pytest.param("llm.go", 'os.Setenv("LLM_MODEL", "gpt-4o")', id="go-setenv"),
         pytest.param("llm.c", 'setenv("LLM_MODEL", "gpt-4o", 1);', id="c-setenv"),
         pytest.param("llm.py", 'os.putenv("LLM_MODEL", "gpt-4o")', id="putenv"),
-        pytest.param("llm.py", 'set_key(".env", "LLM_MODEL", "gpt-4o")', id="dotenv-set-key"),
         pytest.param(
-            "llm.py", 'dotenv.set_key(env_path, "LLM_MODEL", "gpt-4o")', id="dotenv-set-key-path"
+            "llm.py", 'set_key(".env", "LLM_MODEL", "gpt-4o")', id="dotenv-set-key"
+        ),
+        pytest.param(
+            "llm.py",
+            'dotenv.set_key(env_path, "LLM_MODEL", "gpt-4o")',
+            id="dotenv-set-key-path",
         ),
     ],
 )
@@ -5638,7 +6086,9 @@ def test_a_model_passed_after_another_value_is_kept_as_the_model(root, file, wri
 
 
 def test_a_model_passed_after_a_credential_is_saved_on_the_first_submit(tmp_path, root):
-    (root / "agent.py").write_text('client = make_client(api_key, "gpt-4o")\n', encoding="utf-8")
+    (root / "agent.py").write_text(
+        'client = make_client(api_key, "gpt-4o")\n', encoding="utf-8"
+    )
     destination = tmp_path / "out"
 
     result = submitter(destination, root)(
@@ -5655,7 +6105,9 @@ def test_a_model_passed_after_a_credential_is_saved_on_the_first_submit(tmp_path
 def test_a_model_given_to_an_alias_is_asked_about_as_a_setting(root):
     # Accepted: a quoted model-worded name followed by the model reads like a lookup and
     # its default, so the reader is asked once whether it is a setting.
-    (root / "llm.py").write_text('register_alias("FAST_MODEL", "gpt-4o-mini")\n', encoding="utf-8")
+    (root / "llm.py").write_text(
+        'register_alias("FAST_MODEL", "gpt-4o-mini")\n', encoding="utf-8"
+    )
 
     problems, _, _ = checked(root, {"name": "gpt-4o-mini", "path": "llm.py", "line": 1})
 
@@ -5668,7 +6120,9 @@ def test_a_constant_passed_to_a_call_is_not_the_setting(root):
         encoding="utf-8",
     )
 
-    problems, _, _ = checked(root, {"setting": "GEMINI_MODEL", "path": "llm.py", "line": 2})
+    problems, _, _ = checked(
+        root, {"setting": "GEMINI_MODEL", "path": "llm.py", "line": 2}
+    )
 
     assert problems == [not_looked_up("GEMINI_MODEL", 2, "llm.py")]
 
@@ -5679,7 +6133,9 @@ def test_a_setting_held_in_a_constant_is_cited_where_its_name_is_written(root):
         encoding="utf-8",
     )
 
-    constant, _, _ = checked(root, {"setting": "MODEL_VAR", "path": "llm.py", "line": 2})
+    constant, _, _ = checked(
+        root, {"setting": "MODEL_VAR", "path": "llm.py", "line": 2}
+    )
     variable_at_the_call, _, _ = checked(
         root, {"setting": "OPENAI_MODEL", "path": "llm.py", "line": 2}
     )
@@ -5790,21 +6246,27 @@ def test_a_name_refused_twice_from_another_statement_on_the_line_keeps_the_setti
     "written",
     [
         pytest.param(
-            'llm = ChatOpenAI(model="gpt-4o", timeout=os.getenv("LLM_TIMEOUT"))\n', id="one-line"
+            'llm = ChatOpenAI(model="gpt-4o", timeout=os.getenv("LLM_TIMEOUT"))\n',
+            id="one-line",
         ),
         pytest.param(WRAPPED, id="wrapped"),
         pytest.param(
-            'CONFIG = {"model": "gpt-4o", "timeout": os.getenv("LLM_TIMEOUT")}\n', id="a-dict-key"
+            'CONFIG = {"model": "gpt-4o", "timeout": os.getenv("LLM_TIMEOUT")}\n',
+            id="a-dict-key",
         ),
     ],
 )
 def test_a_setting_given_alone_beside_a_written_model_is_refused(root, written):
     (root / "agent.py").write_text(written, encoding="utf-8")
 
-    problems, _, _ = checked(root, {"setting": "LLM_TIMEOUT", "path": "agent.py", "line": 1})
+    problems, _, _ = checked(
+        root, {"setting": "LLM_TIMEOUT", "path": "agent.py", "line": 1}
+    )
 
     assert problems == [
-        read_beside_the_model("LLM_TIMEOUT", 1, "agent.py", line_of('"gpt-4o"', written))
+        read_beside_the_model(
+            "LLM_TIMEOUT", 1, "agent.py", line_of('"gpt-4o"', written)
+        )
     ]
 
 
@@ -5820,7 +6282,7 @@ def test_a_setting_refused_once_is_saved_on_a_long_link_chain(tmp_path, root):
     submit = submitter(destination, root)
     not_the_default = payload(
         hard_constraints=["Be polite."],
-        model={"setting": "OPENAI_MODEL", "name": "gpt-4.1", "path": "L0", "line": 2}
+        model={"setting": "OPENAI_MODEL", "name": "gpt-4.1", "path": "L0", "line": 2},
     )
 
     assert submit(not_the_default).get("is_error")
@@ -5845,8 +6307,12 @@ def test_a_setting_refused_once_is_saved_on_a_long_link_chain(tmp_path, root):
         "SECOND_PASS_LLM",
     ],
 )
-def test_a_model_setting_with_a_credential_word_inside_another_word_is_kept(root, setting):
-    (root / "llm.py").write_text(f'MODEL = os.getenv("{setting}", "gpt-4o")\n', encoding="utf-8")
+def test_a_model_setting_with_a_credential_word_inside_another_word_is_kept(
+    root, setting
+):
+    (root / "llm.py").write_text(
+        f'MODEL = os.getenv("{setting}", "gpt-4o")\n', encoding="utf-8"
+    )
 
     problems, contract, _ = checked(
         root, {"setting": setting, "name": "gpt-4o", "path": "llm.py", "line": 1}
@@ -5876,7 +6342,9 @@ def test_a_model_setting_with_a_credential_word_inside_another_word_is_kept(root
     ],
 )
 def test_a_credentials_setting_is_still_refused(root, setting):
-    (root / "llm.py").write_text(f'MODEL = os.getenv("{setting}", "gpt-4o")\n', encoding="utf-8")
+    (root / "llm.py").write_text(
+        f'MODEL = os.getenv("{setting}", "gpt-4o")\n', encoding="utf-8"
+    )
 
     problems, _, _ = checked(
         root, {"setting": setting, "name": "gpt-4o", "path": "llm.py", "line": 1}
@@ -5889,7 +6357,9 @@ def test_a_credentials_setting_is_still_refused(root, setting):
 
 
 def test_the_credential_default_refusal_does_not_repeat_the_value(root):
-    (root / "llm.py").write_text('PASSWORD = os.getenv("DB_PASS", "hunter2")\n', encoding="utf-8")
+    (root / "llm.py").write_text(
+        'PASSWORD = os.getenv("DB_PASS", "hunter2")\n', encoding="utf-8"
+    )
 
     problems, _, _ = checked(root, {"name": "hunter2", "path": "llm.py", "line": 1})
 
@@ -5904,9 +6374,13 @@ def test_the_credential_default_refusal_does_not_repeat_the_value(root):
     "file, written",
     [
         pytest.param(
-            "llm.kt", 'val model = System.getenv("LLM_MODEL") ?: "gpt-4o"', id="kotlin-elvis"
+            "llm.kt",
+            'val model = System.getenv("LLM_MODEL") ?: "gpt-4o"',
+            id="kotlin-elvis",
         ),
-        pytest.param("llm.sh", 'MODEL="${LLM_MODEL:=gpt-4o}"', id="shell-assign-default"),
+        pytest.param(
+            "llm.sh", 'MODEL="${LLM_MODEL:=gpt-4o}"', id="shell-assign-default"
+        ),
         pytest.param("llm.sh", 'MODEL="${LLM_MODEL=gpt-4o}"', id="shell-assign-unset"),
     ],
 )
@@ -5923,7 +6397,9 @@ def test_more_default_forms_are_read(root, file, written):
 
 def test_a_setting_shaped_like_a_key_is_refused_without_being_repeated(root):
     shaped = "AKIA" + "QWERTYUIOPASDFGH"
-    (root / "llm.py").write_text(f'MODEL = os.getenv("{shaped}", "gpt-4o")\n', encoding="utf-8")
+    (root / "llm.py").write_text(
+        f'MODEL = os.getenv("{shaped}", "gpt-4o")\n', encoding="utf-8"
+    )
 
     problems, _, _ = checked(root, {"setting": shaped, "path": "llm.py", "line": 1})
 
@@ -5951,15 +6427,21 @@ VOICE = (
             {"setting": "AGENT_MODEL", "name": "gpt-4o"},
             id="beside-an-embedder",
         ),
-        pytest.param(VOICE, {"setting": "LLM_MODEL", "name": "gpt-4o"}, id="voice-wrapped"),
         pytest.param(
-            VOICE.replace('os.getenv("LLM_MODEL", "gpt-4o")', 'os.environ["LLM_MODEL"]'),
+            VOICE, {"setting": "LLM_MODEL", "name": "gpt-4o"}, id="voice-wrapped"
+        ),
+        pytest.param(
+            VOICE.replace(
+                'os.getenv("LLM_MODEL", "gpt-4o")', 'os.environ["LLM_MODEL"]'
+            ),
             {"setting": "LLM_MODEL"},
             id="voice-wrapped-no-default",
         ),
     ],
 )
-def test_a_setting_that_is_the_models_value_is_kept_beside_other_models(root, written, model):
+def test_a_setting_that_is_the_models_value_is_kept_beside_other_models(
+    root, written, model
+):
     (root / "agent.py").write_text(written, encoding="utf-8")
 
     problems, contract, _ = checked(root, {**model, "path": "agent.py", "line": 1})
@@ -5968,7 +6450,9 @@ def test_a_setting_that_is_the_models_value_is_kept_beside_other_models(root, wr
     assert contract.model.setting == model["setting"]
 
 
-def test_a_wrong_name_given_with_the_models_own_setting_keeps_the_setting(tmp_path, root):
+def test_a_wrong_name_given_with_the_models_own_setting_keeps_the_setting(
+    tmp_path, root
+):
     (root / "agent.py").write_text(VOICE, encoding="utf-8")
     destination = tmp_path / "out"
     submit = submitter(destination, root)
@@ -5994,7 +6478,9 @@ TIMEOUT = 'os.getenv("LLM_TIMEOUT")'
     "file, written",
     [
         pytest.param(
-            "agent.py", f'model = ChatOpenAI(model="gpt-4o", timeout={TIMEOUT})', id="model-target"
+            "agent.py",
+            f'model = ChatOpenAI(model="gpt-4o", timeout={TIMEOUT})',
+            id="model-target",
         ),
         pytest.param(
             "agent.py",
@@ -6046,9 +6532,17 @@ TIMEOUT = 'os.getenv("LLM_TIMEOUT")'
         ),
         *(
             pytest.param(
-                "agent.py", f'llm = ChatOpenAI({key}="gpt-4o", timeout={TIMEOUT})', id=key
+                "agent.py",
+                f'llm = ChatOpenAI({key}="gpt-4o", timeout={TIMEOUT})',
+                id=key,
             )
-            for key in ("model_name", "deployment_name", "model_id", "azure_deployment", "engine")
+            for key in (
+                "model_name",
+                "deployment_name",
+                "model_id",
+                "azure_deployment",
+                "engine",
+            )
         ),
         *(
             pytest.param(
@@ -6060,7 +6554,9 @@ TIMEOUT = 'os.getenv("LLM_TIMEOUT")'
         ),
     ],
 )
-def test_a_setting_read_beside_a_written_model_is_refused_whatever_holds_it(root, file, written):
+def test_a_setting_read_beside_a_written_model_is_refused_whatever_holds_it(
+    root, file, written
+):
     (root / file).write_text(f"{written}\n", encoding="utf-8")
 
     problems, _, _ = checked(root, {"setting": "LLM_TIMEOUT", "path": file, "line": 1})
@@ -6079,23 +6575,36 @@ MODEL_WRAPPED = WRAPPED.replace("llm = ", "model = ")
         pytest.param(MODEL_WRAPPED, 3, id="model-target-cited-on-the-settings-line"),
     ],
 )
-def test_a_setting_read_beside_a_model_in_a_wrapped_call_is_refused(root, written, line):
+def test_a_setting_read_beside_a_model_in_a_wrapped_call_is_refused(
+    root, written, line
+):
     (root / "agent.py").write_text(written, encoding="utf-8")
 
-    problems, _, _ = checked(root, {"setting": "LLM_TIMEOUT", "path": "agent.py", "line": line})
+    problems, _, _ = checked(
+        root, {"setting": "LLM_TIMEOUT", "path": "agent.py", "line": line}
+    )
 
     assert problems == [
-        read_beside_the_model("LLM_TIMEOUT", line, "agent.py", line_of('"gpt-4o"', written))
+        read_beside_the_model(
+            "LLM_TIMEOUT", line, "agent.py", line_of('"gpt-4o"', written)
+        )
     ]
 
 
-def test_the_wrapped_model_with_its_name_is_dropped_on_the_second_submit(tmp_path, root):
+def test_the_wrapped_model_with_its_name_is_dropped_on_the_second_submit(
+    tmp_path, root
+):
     (root / "agent.py").write_text(MODEL_WRAPPED, encoding="utf-8")
     destination = tmp_path / "out"
     submit = submitter(destination, root)
     beside = payload(
         hard_constraints=["Be polite."],
-        model={"setting": "LLM_TIMEOUT", "name": "gpt-4o", "path": "agent.py", "line": 1},
+        model={
+            "setting": "LLM_TIMEOUT",
+            "name": "gpt-4o",
+            "path": "agent.py",
+            "line": 1,
+        },
     )
 
     assert submit(beside).get("is_error")
@@ -6109,7 +6618,10 @@ def test_the_wrapped_model_with_its_name_is_dropped_on_the_second_submit(tmp_pat
     "written, model, line",
     [
         pytest.param(
-            VOICE, {"setting": "LLM_MODEL", "name": "gpt-4o"}, 3, id="voice-cited-on-its-llm-line"
+            VOICE,
+            {"setting": "LLM_MODEL", "name": "gpt-4o"},
+            3,
+            id="voice-cited-on-its-llm-line",
         ),
         pytest.param(
             VOICE.replace("model=os.getenv", "model_name=os.getenv"),
@@ -6138,11 +6650,15 @@ def test_the_models_own_setting_is_kept_beside_other_models_on_any_line(
     problems, contract, _ = checked(root, {**model, "path": "agent.py", "line": line})
 
     assert problems == []
-    assert (contract.model.setting, contract.model.name) == (model["setting"], model["name"])
+    assert (contract.model.setting, contract.model.name) == (
+        model["setting"],
+        model["name"],
+    )
 
 
 # Another component's model a few lines above the setting: in a function or class body, or in
 # another call beside the one the setting is given to
+
 
 @pytest.mark.parametrize(
     "file, written, line",
@@ -6757,7 +7273,9 @@ def test_a_setting_beside_the_model_its_own_call_is_given_is_still_refused(
 KEYS_LINE = 256 * 1024
 
 
-@pytest.mark.parametrize("key", ['model=', '"model": ', "model=\"x' "], ids=["kwarg", "dict", "odd-quotes"])
+@pytest.mark.parametrize(
+    "key", ["model=", '"model": ', "model=\"x' "], ids=["kwarg", "dict", "odd-quotes"]
+)
 def test_a_long_line_of_model_keys_is_checked_quickly(root, key):
     head = 'x = f(os.getenv("LLM_MODEL", "gpt-4o"), '
     (root / "agent.py").write_text(
@@ -6816,7 +7334,9 @@ def test_many_reads_inside_deep_brackets_are_checked_quickly(root, opener, befor
 
 def test_the_default_of_a_key_shaped_credential_is_refused_without_naming_it(root):
     owner = "AKIA" + "QWERTYUIOPASDFGH" + "_KEY"
-    (root / "llm.py").write_text(f'KEY = os.getenv("{owner}", "gpt-4o")\n', encoding="utf-8")
+    (root / "llm.py").write_text(
+        f'KEY = os.getenv("{owner}", "gpt-4o")\n', encoding="utf-8"
+    )
 
     problems, _, _ = checked(root, {"name": "gpt-4o", "path": "llm.py", "line": 1})
 

@@ -595,8 +595,22 @@ _ENGINE_PROVIDERS = frozenset({"OPENAI", "AZURE"})
 # MODEL_CLIENTSECRET, OPENAI_KEY2_MODEL). A word that only ends like one (WHISKEY) counts too:
 # refusing a model's label costs less than showing a credential's default.
 _SECRET_ENDINGS = (
-    "KEY", "KEYS", "TOKEN", "TOKENS", "SECRET", "SECRETS", "PASSWORD", "PASSWORDS", "PASSWD",
-    "PASSPHRASE", "PASSCODE", "PWD", "CREDENTIAL", "CREDENTIALS", "CREDS", "AUTHORIZATION",
+    "KEY",
+    "KEYS",
+    "TOKEN",
+    "TOKENS",
+    "SECRET",
+    "SECRETS",
+    "PASSWORD",
+    "PASSWORDS",
+    "PASSWD",
+    "PASSPHRASE",
+    "PASSCODE",
+    "PWD",
+    "CREDENTIAL",
+    "CREDENTIALS",
+    "CREDS",
+    "AUTHORIZATION",
 )
 # These mark a secret too (a URL can carry a password), except in a name whose last word names a
 # model: FIRST_PASS_MODEL and AUTH_LLM are model settings, DB_PASS, SENTRY_DSN and LLM_BASEURL
@@ -746,7 +760,9 @@ def _masked(name: str) -> bool:
     return _redact_text(name, refused, hits) != name or bool(refused or hits)
 
 
-def _strings(line: str, comment: int, inside: list[tuple[int, int]]) -> list[tuple[int, int]]:
+def _strings(
+    line: str, comment: int, inside: list[tuple[int, int]]
+) -> list[tuple[int, int]]:
     """The quoted strings on ``line`` before its comment and outside its text stretches, as
     (where the opening quote is, just after the closing one). An apostrophe or quote that nothing
     closes is a character: once one fails, no later one of its kind is tried, so a line costs
@@ -763,7 +779,11 @@ def _strings(line: str, comment: int, inside: list[tuple[int, int]]) -> list[tup
             at = stretch[1]
             continue
         char = line[at]
-        if stretch is not None and line.startswith(char * 3, at) and stretch[0] == at + 3:
+        if (
+            stretch is not None
+            and line.startswith(char * 3, at)
+            and stretch[0] == at + 3
+        ):
             # A triple quote opening a text stretch: passed over with its closing quotes.
             at = stretch[1] + 3
             continue
@@ -788,15 +808,19 @@ def _strings(line: str, comment: int, inside: list[tuple[int, int]]) -> list[tup
     return strings
 
 
-def _open_brackets(line: str, comment: int, strings: list[tuple[int, int]], inside) -> int:
+def _open_brackets(
+    line: str, comment: int, strings: list[tuple[int, int]], inside
+) -> int:
     """How many more brackets ``line`` opens than it closes, outside its strings, its comment and
     its text stretches."""
     depth = 0
     skipped = sorted([*strings, *inside])
     at = 0
     for start, end in [*skipped, (comment, comment)]:
-        piece = line[at:max(at, min(start, comment))]
-        depth += sum(piece.count(one) for one in "([{") - sum(piece.count(one) for one in ")]}")
+        piece = line[at : max(at, min(start, comment))]
+        depth += sum(piece.count(one) for one in "([{") - sum(
+            piece.count(one) for one in ")]}"
+        )
         at = max(at, end)
         if at >= comment:
             break
@@ -804,7 +828,10 @@ def _open_brackets(line: str, comment: int, strings: list[tuple[int, int]], insi
 
 
 def _statement(
-    lines: list[str], index: int, scanned: tuple[int, list[tuple[int, int]], str | None], scan
+    lines: list[str],
+    index: int,
+    scanned: tuple[int, list[tuple[int, int]], str | None],
+    scan,
 ) -> tuple[str, list[tuple[int, int, list[tuple[int, int]], list[tuple[int, int]]]]]:
     """The statement the cited line (``lines[index]``, already scanned) starts: that line, and
     the ones after it while the brackets it opens stay open, at most _STATEMENT_LINES more. Given
@@ -959,7 +986,10 @@ def _opens_a_body(text: str, at: int, char: str, holds: bool) -> bool:
 
 def _enclosing_statement(
     lines: list[str], index: int, block: str | None, scan
-) -> tuple[str, list[tuple[int, int, list[tuple[int, int]], list[tuple[int, int]]]], int] | None:
+) -> (
+    tuple[str, list[tuple[int, int, list[tuple[int, int]], list[tuple[int, int]]]], int]
+    | None
+):
     """The statement the cited line (``lines[index]``) sits inside, when a call or a literal
     opened on one of the _STATEMENT_LINES lines before it is still open there (a call wrapped
     over lines, cited on one of its arguments): as _statement gives it from the line that bracket
@@ -1139,7 +1169,9 @@ def _reads_on_line(
             stretch = next(stretches, None)
         while string is not None and string[1] <= at:
             string = next(quoted, None)
-        if (at and line[at - 1] in _NAME_CHAR) or (end < len(line) and line[end] in _NAME_CHAR):
+        if (at and line[at - 1] in _NAME_CHAR) or (
+            end < len(line) and line[end] in _NAME_CHAR
+        ):
             continue
         if stretch is not None and stretch[0] <= at:
             continue
@@ -1208,13 +1240,19 @@ def _is_the_default(
             text.startswith(f"{form}{name}}}", end) for form in (":-", "-", ":=", "=")
         )
     after = _DEFAULT_AFTER.match(text, end)
-    if after is None or (not next_argument and text[end:after.start(1)].strip() == ","):
+    if after is None or (
+        not next_argument and text[end : after.start(1)].strip() == ","
+    ):
         return False
     start = after.end()
-    return text.startswith(name, start) and text.startswith(after.group(1), start + len(name))
+    return text.startswith(name, start) and text.startswith(
+        after.group(1), start + len(name)
+    )
 
 
-def _is_the_field_default(text: str, reads: list[tuple[int, int, bool]], name: str) -> bool:
+def _is_the_field_default(
+    text: str, reads: list[tuple[int, int, bool]], name: str
+) -> bool:
     """Whether a pydantic field gives ``name`` as the default of a setting read at ``reads``:
     Field("gpt-4o", alias="OPENAI_MODEL")."""
     starts = {start for start, _, _ in reads}
@@ -1224,20 +1262,28 @@ def _is_the_field_default(text: str, reads: list[tuple[int, int, bool]], name: s
     )
 
 
-def _whose_default(line: str, comment: int, inside: list[tuple[int, int]], name: str) -> list[str]:
+def _whose_default(
+    line: str, comment: int, inside: list[tuple[int, int]], name: str
+) -> list[str]:
     """The names on ``line`` that ``name`` is written as the default of, in the order of the
     line: each name read there (as _reads_on_line has it) followed by a default form and then
     ``name``. Each step looks at a few characters beside a name, so a line costs about one
     pass."""
     strings = _strings(line, comment, inside)
-    names = ((found.start(), found.end()) for found in _ANY_CASE_NAME.finditer(line, 0, comment))
+    names = (
+        (found.start(), found.end())
+        for found in _ANY_CASE_NAME.finditer(line, 0, comment)
+    )
     return [
         line[start : end - 1 if line[end - 1] in _QUOTES else end]
         for start, end, shell in _reads_on_line(line, comment, inside, strings, names)
         # A name read off something and then another argument is a value passed beside the
         # model (make_llm(settings.OPENAI_API_KEY, "gpt-4o")), not a lookup's default.
         if _is_the_default(
-            line, (start, end, shell), name, next_argument=not _read_off_something(line, start)
+            line,
+            (start, end, shell),
+            name,
+            next_argument=not _read_off_something(line, start),
         )
     ]
 
@@ -1616,7 +1662,9 @@ def model_problems(
     setting = model.setting.strip()
     shown_path = path[:200]
     problems: list[str] = []
-    if setting and (len(setting) > LONGEST_SETTING or not _ANY_CASE_NAME.fullmatch(setting)):
+    if setting and (
+        len(setting) > LONGEST_SETTING or not _ANY_CASE_NAME.fullmatch(setting)
+    ):
         problems.append(SETTING_SHAPE)
     elif setting and _masked(setting):
         # Never echoed: the credential scan would mask it.
@@ -1711,7 +1759,10 @@ def model_problems(
         not _names_a_model(lines[model.line - 1])
         or (
             bool(name)
-            and (_env_value(lines[model.line - 1]) != name or _env_value_is_a_locator(name))
+            and (
+                _env_value(lines[model.line - 1]) != name
+                or _env_value_is_a_locator(name)
+            )
         )
     ):
         return [
@@ -1812,7 +1863,9 @@ def model_problems(
             ),
         )
         if written is not None:
-            return [read_beside_the_model(setting, model.line, path, model.line + written)]
+            return [
+                read_beside_the_model(setting, model.line, path, model.line + written)
+            ]
     elif name and not named_on(
         cited_line,
         name,
@@ -1823,7 +1876,11 @@ def model_problems(
         **scan,
     ):
         return [not_named(name, model.line, path)]
-    owners = _whose_default(cited_line, comment, inside, name) if name and not setting else []
+    owners = (
+        _whose_default(cited_line, comment, inside, name)
+        if name and not setting
+        else []
+    )
     if credential := next((one for one in owners if names_a_credential(one)), None):
         # The credential's own name is not repeated either when the scan would mask it.
         named = "a setting" if _masked(credential) else credential
