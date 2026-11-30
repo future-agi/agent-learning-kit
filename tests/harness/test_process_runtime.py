@@ -804,6 +804,7 @@ def _spawned_environment(
         configuration_addresses={
             "WORLD_DATABASE_URL": "postgresql://localhost:15432/w0",
             "CACHE_URL": "redis://localhost:16379",
+            "TOOLS_API_URL": "http://localhost:15101",
         },
         secret_values=saved,
         secret_purposes=dict.fromkeys(saved, "target_provider"),

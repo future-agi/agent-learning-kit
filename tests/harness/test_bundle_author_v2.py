@@ -10441,3 +10441,31 @@ def test_the_database_address_an_agent_gets_by_how_its_compose_file_sets_it(
 
     assert reaches({}) == unsaved
     assert reaches({"DATABASE_URL": "saved"}) == saved
+
+
+@pytest.mark.parametrize("values", [{}, {"LEDGER_URL": "https://ledger.example.com"}], ids=["unsaved", "saved"])
+def test_a_native_agent_reaches_its_tools_server_through_the_proxy_whatever_is_saved(
+    tmp_path: Path, values: dict[str, str]
+) -> None:
+    import test_process_runtime as spawning
+
+    runtime = {
+        **_NATIVE_HTTP_RUNTIME,
+        "tool_service": {
+            "command": ["python", "tools_server.py", "--port", "8090"],
+            "port": 8090,
+            "url_environment": "LEDGER_URL",
+        },
+    }
+    plan = resolve_environment_plan(
+        _tools_server_source(tmp_path / "source"),
+        _job(connector="auto", with_secrets=bool(values), secret_aliases=tuple(values)),
+        contract_modality="chat",
+        contract_interface_kind="http",
+        contract_runtime=runtime,
+    )
+    agent = next(process for process in plan.processes if process.name == "agent")
+
+    got = spawning._spawned_environment(agent, tmp_path, values)
+
+    assert got["LEDGER_URL"] == "http://localhost:15101"
