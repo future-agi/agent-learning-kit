@@ -38,7 +38,8 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Callable, Collection, Mapping, Sequence
 
-from .actors import load_actors
+from .actors import load_actors, without_actors
+from .job import actors_on, current_actors_switch
 from .catalogue import Catalogue
 from .checks import OUTCOME_HELPERS, Outcome, reference_of, run_check
 from .contract import AgentContract
@@ -189,6 +190,12 @@ class Proof:
     too_strict: list[str] = field(default_factory=list)
     # Values the scenario marks fixed that no code check notices when they are wrong.
     unchecked: list[str] = field(default_factory=list)
+    # The reference solution calls an attached MCP server, which only the PostgreSQL proof runs,
+    # so this pass checked setup and readiness and left the other gates to it.
+    postgres_only: bool = False
+    # Checks that still hold when every successful state-changing call keeps its `ok` but loses
+    # its effect and its result: they credit the call rather than the world.
+    no_effect: list[str] = field(default_factory=list)
     # Checks that fail an agent whose attempt the world refused and who then made the call as the reference does. Named
     # rather than refused: the case still proves, and the writer is told to judge the successful calls.
     retried: list[str] = field(default_factory=list)
@@ -254,12 +261,6 @@ class Proof:
     # The reference solution's trial, for comparing tools' declared tables with what changed: the calls the world took
     # in order, the tables that ended different from the start, and why it cannot say which tool changed them.
     trial: dict[str, Any] = field(default_factory=dict)
-    # The reference solution calls an attached MCP server, which only the PostgreSQL proof runs,
-    # so this pass checked setup and readiness and left the other gates to it.
-    postgres_only: bool = False
-    # Checks that still hold when every successful state-changing call keeps its `ok` but loses
-    # its effect and its result: they credit the call rather than the world.
-    no_effect: list[str] = field(default_factory=list)
     # Checks the reference failed only because a step it took was assumed: each reads the world alone, which an
     # assumed step never changes (`excused_by_assumed_steps`).
     excused: list[str] = field(default_factory=list)
@@ -333,7 +334,7 @@ class Proof:
             return BlockedReason.TOOL_NOT_ON_AGENT
         if self.broken:
             return BlockedReason.BROKEN_CHECK
-        if not self.deferred:
+        if not self.deferred and not self.postgres_only:
             # A deferred proof returns before any gate runs, so its gates read unset, not failed.
             if not self.ready:
                 return BlockedReason.NOT_READY
@@ -344,6 +345,8 @@ class Proof:
             if self.weak and self.outcome == "change":
                 return BlockedReason.WEAK_CHECK
             if self.failed_attempts:
+                return BlockedReason.CREDITS_FAILED_ATTEMPT
+            if self.no_effect:
                 return BlockedReason.CREDITS_FAILED_ATTEMPT
             if self.too_strict:
                 return BlockedReason.TOO_STRICT
@@ -364,7 +367,7 @@ class Proof:
             return BlockedReason.ANSWER_LEAKED
         if self.unresolved_sources:
             return BlockedReason.SOURCE_UNRESOLVED
-        if self.deferred:
+        if self.deferred or self.postgres_only:
             return BlockedReason.PROOF_DEFERRED
         if self.assumed:
             return BlockedReason.SOLUTION_ASSUMED
@@ -435,6 +438,11 @@ class Proof:
         if self.broken:
             return "these checks are broken, not failing:\n  - " + "\n  - ".join(
                 self.broken
+            )
+        if self.postgres_only:
+            # Only readiness ran here: the other gates read unset, never failed (`blocked_reason`).
+            return self._source_faults() or (
+                "DEFERRED: its reference solution calls attached tools, which only the PostgreSQL proof runs."
             )
         if not self.solvable:
             failed = [one for one in self.with_solution if not one.held]
@@ -1765,15 +1773,24 @@ def prove(
     as_written: bool = False,
     source_root: Path | None = None,
 ) -> Proof:
-    """Run all three gates and say whether this scenario is worth keeping.
+    """Run the gates and say whether this scenario is worth keeping.
+
+    A scenario whose solution calls a tool in `postgres_only` is checked for readiness here and
+    proved in full by the PostgreSQL proof, which runs those tools. With `state_changing`, a
+    fourth gate grades the untouched world against the solution's calls, those tools' calls
+    still successful: each check that held with the solution must then fail. With the actors switch off, the scenario is proved as a run
+    plays it: no actor, pre-run, first speaker or fault (`without_actors`).
 
     `judge(goal, world, calls, messages, scenario) -> (held, explanation)` decides a judged-only
     case's controls; None uses the harness judge. `conflict_judge(expected, rule) -> (conflict, why)`
     decides whether a cited rule contradicts the expected outcome; None uses the harness judge.
     `agent_tools` are the tools the agent version under test has, when known; None skips that check."""
     case = (getattr(scenario, "fixture", None) or {}).get(SOURCE_FIXTURE)
-    proof = Proof(case_goals=list(case_goals), as_written=as_written,
-                  reviewed_source_digest=semantic_source_digest(case, scenario) if isinstance(case, dict) else "")
+    # The digest binds the scenario as written, before a run with actors off strips them.
+    source_digest = semantic_source_digest(case, scenario) if isinstance(case, dict) else ""
+    if not actors_on(current_actors_switch()):
+        scenario = without_actors(scenario)
+    proof = Proof(case_goals=list(case_goals), as_written=as_written, reviewed_source_digest=source_digest)
     if agent_tools is not None:
         proof.missing_tools = sorted({str(step.tool) for step in scenario.solution} - set(agent_tools))
     if contract is None:

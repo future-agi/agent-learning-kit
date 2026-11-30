@@ -3,9 +3,11 @@
 The release tool server (Vapi, Retell, canonical calls), the PostgreSQL proofs and the MCP
 endpoint all call `WorldTools.call`, so a proof exercises exactly what a run executes and every
 call, whoever made it, leaves the same `_alk_tool_trace` rows. A native call runs the release's
-handler in one transaction, committed only when the binding reports `ok`. A call to an attached
-MCP server (`servers.json`, tools named `<id>__<tool>`) goes to that server, started fresh for
-this world on first use and stopped by `close()`.
+handler in one transaction, one call at a time per world, its writes kept only when the binding
+reports `ok` or the refusal is a fault the world simulates on purpose (`keep_writes`). Its trace
+rows commit in that same transaction, so no write the world keeps is missing from the trace. A call
+to an attached MCP server (`servers.json`, tools named `<id>__<tool>`) goes to that server, started
+fresh for this world on first use and stopped by `close()`.
 
 The tool server is copied into bundles and run as a script on the ALK interpreter, so this module
 only imports what that interpreter has.
@@ -32,16 +34,27 @@ from psycopg import conninfo, sql
 
 from fi.alk.harness.bindings import BoundResult, run_bound_call
 from fi.alk.harness.world.handler_host import isolation_mode, run_handler
-from fi.alk.harness.world.runtime import ToolError
+from fi.alk.harness.world.runtime import WORLD_RULE, ToolError
 
 # A handler is a few statements against one world; anything slower is a broken handler, and
 # without a bound one stuck call would hold the world for the rest of the run.
 STATEMENT_TIMEOUT_MS = 30_000
 ATTACHED_CALL_SECONDS = 30.0
 ATTACHED_START_SECONDS = 60.0
+# A call whose trace rows could not be written is marked here, so its trial is read as unmeasured
+# rather than as one whose trace is complete without it (`call_runner.collect_tool_trace_calls`).
+TRACE_FAILURES_TABLE = "_alk_trace_failures"
+TRACE_FAILURES_SQL = (
+    f"CREATE TABLE IF NOT EXISTS {TRACE_FAILURES_TABLE} (id bigserial PRIMARY KEY, "
+    "agent_tool text, provider_call_id text, tool_call_id text, error text, "
+    "at double precision NOT NULL)"
+)
 # Passed through to attached servers besides what the MCP client already inherits, so a server
 # that is an ALK module runs from the same source as this process.
 _SERVER_ENV = ("PYTHONPATH", "LANG", "TZ", "SSL_CERT_FILE", "SSL_CERT_DIR")
+# What the action log (`_alk_tool_trace.outcome`) says of a call's status: only a handler's own
+# `ToolError` is a refusal, as in the proofs; a call that could not run at all is a fault.
+_OUTCOMES = {"ok": "committed", "refused": "refused"}
 
 
 def _postgres(statement: str) -> str:
@@ -133,6 +146,7 @@ class AttachedServers:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._thread: threading.Thread | None = None
         self._stop: asyncio.Event | None = None
+        self._starting = threading.Lock()
         self._sessions: dict[str, tuple[Any, str]] = {}
         self.definitions: list[Any] = []
 
@@ -158,21 +172,23 @@ class AttachedServers:
         )
 
     def start(self) -> None:
-        if self._loop is not None:
-            return
-        loop = asyncio.new_event_loop()
-        ready: asyncio.Future[None] = loop.create_future()
-        self._thread = threading.Thread(target=loop.run_forever, daemon=True)
-        self._thread.start()
-        self._loop = loop
-        asyncio.run_coroutine_threadsafe(self._serve(ready), loop)
-        try:
-            asyncio.run_coroutine_threadsafe(_wait(ready), loop).result(
-                ATTACHED_START_SECONDS
-            )
-        except BaseException:
-            self.close()
-            raise
+        # Two first calls at once: the second waits until the servers the first starts are ready.
+        with self._starting:
+            if self._loop is not None:
+                return
+            loop = asyncio.new_event_loop()
+            ready: asyncio.Future[None] = loop.create_future()
+            self._thread = threading.Thread(target=loop.run_forever, daemon=True)
+            self._thread.start()
+            self._loop = loop
+            asyncio.run_coroutine_threadsafe(self._serve(ready), loop)
+            try:
+                asyncio.run_coroutine_threadsafe(_wait(ready), loop).result(
+                    ATTACHED_START_SECONDS
+                )
+            except BaseException:
+                self.close()
+                raise
 
     async def _serve(self, ready: asyncio.Future[None]) -> None:
         from mcp import ClientSession
@@ -264,17 +280,18 @@ async def _wait(future: asyncio.Future[None]) -> None:
     await future
 
 
+def reads_database(servers: Sequence[Any]) -> bool:
+    return any(server.attach.database_reader is not None for server in servers)
+
+
 def attach_servers(
-    servers: Sequence[Any], database_url: str, *, cwd: Path | None = None
+    servers: Sequence[Any], reader_url: str | None, *, cwd: Path | None = None
 ) -> AttachedServers | None:
-    """The world's attached servers, with a reader login of its own when one reads the
-    database. `database_url` is the world's owner; the servers never see it."""
+    """The world's attached servers. `reader_url` is its reader login, which whoever holds the
+    database's admin makes (the harness for a run, a proof for itself): no login that runs the
+    world's own calls can make one. A world whose servers read no database has none."""
     if not servers:
         return None
-    reader_url = None
-    if any(server.attach.database_reader is not None for server in servers):
-        database = conninfo.conninfo_to_dict(database_url).get("dbname") or "world"
-        reader_url = ensure_reader_login(database_url, f"{database}_reader")
     return AttachedServers(servers, reader_url=reader_url, cwd=cwd)
 
 
@@ -298,7 +315,17 @@ class WorldTools:
         self.attached = attached
 
     def tools(self) -> list[Any]:
-        """What a canonical agent can call: the release's tools and the attached servers'."""
+        """What the agent can call: under a `tool_routed` binding its own tools, as the binding
+        records them (each call is routed to the environment's); otherwise the release's tools
+        and the attached servers'."""
+        if self.binding is not None and (
+            str(getattr(self.binding.mode, "value", self.binding.mode)) == "tool_routed"
+        ):
+            return list(self.binding.agent_tools)
+        return self._served()
+
+    def _served(self) -> list[Any]:
+        """The environment's own tools and the attached servers', in the world's vocabulary."""
         if self.attached is None or not self.attached.names:
             return list(self.environment_tools)
         self.attached.start()
@@ -315,28 +342,83 @@ class WorldTools:
         *,
         provider_call_id: str | None = None,
         tool_call_id: str | None = None,
+        remember: bool = False,
     ) -> BoundResult:
-        """Run one agent call and record its trace rows; never raises for the world's sake."""
+        """Run one agent call and record its trace rows; never raises for the world's sake.
+
+        The call's writes and its trace rows commit in one transaction, so a write the world keeps
+        always has its record. A call whose writes are undone still leaves its rows: its effect
+        runs in a savepoint rolled back on its own. With ``remember`` (a provider's operation id
+        in ``tool_call_id``) the outcome is stored in that transaction too, and a repeat delivery
+        of the operation gets the stored outcome without running or tracing it again."""
         try:
             with (
                 psycopg.connect(
                     self.database_url,
                     options=f"-c statement_timeout={STATEMENT_TIMEOUT_MS}",
                 ) as connection,
-                connection.transaction() as transaction,
+                connection.transaction(),
             ):
-                outcome = run_bound_call(
-                    self.binding,
+                # Calls to one world take turns. Two at once would each check a slot free and
+                # both book it; the lock lasts until this call commits or rolls back. Holding
+                # it also makes a remembered operation's lookup and its first run one step.
+                connection.execute(
+                    "SELECT pg_advisory_xact_lock(hashtext(current_database()))"
+                )
+                remembered = remember and provider_call_id and tool_call_id
+                if remembered:
+                    stored = connection.execute(
+                        "SELECT response FROM _alk_tool_responses "
+                        "WHERE provider_call_id = %s AND tool_call_id = %s",
+                        (provider_call_id, tool_call_id),
+                    ).fetchone()
+                    if stored is not None:
+                        return BoundResult(**_stored(stored[0]))
+                with connection.transaction() as effect:
+                    outcome = run_bound_call(
+                        self.binding,
+                        agent_tool,
+                        arguments,
+                        run_operation=lambda tool, values: self._run(
+                            connection, tool, values
+                        ),
+                        environment_tools=self._tools_for(agent_tool),
+                    )
+                    if outcome.status != "ok" and not any(
+                        operation.keep_writes for operation in outcome.operations
+                    ):
+                        raise psycopg.Rollback(effect)
+                self._trace(
+                    connection,
+                    outcome,
                     agent_tool,
                     arguments,
-                    run_operation=lambda tool, values: self._run(
-                        connection, tool, values
-                    ),
-                    environment_tools=self._tools_for(agent_tool),
+                    provider_call_id,
+                    tool_call_id,
                 )
-                if outcome.status != "ok":
-                    raise psycopg.Rollback(transaction)
+                if remembered:
+                    connection.execute(
+                        "INSERT INTO _alk_tool_responses "
+                        "(provider_call_id, tool_call_id, response, at) "
+                        "VALUES (%s, %s, %s, %s)",
+                        (
+                            provider_call_id,
+                            tool_call_id,
+                            json.dumps(
+                                {
+                                    "status": outcome.status,
+                                    "content": outcome.content,
+                                    "result": outcome.result,
+                                    "error": outcome.error,
+                                },
+                                default=str,
+                            ),
+                            time.time(),
+                        ),
+                    )
         except Exception as exc:  # noqa: BLE001 - the world database itself failed
+            # Nothing the call wrote stands, its record included; the failure is recorded on
+            # its own, and when even that cannot be written the trial is marked unmeasured.
             outcome = BoundResult(
                 status="fault",
                 content="",
@@ -344,15 +426,27 @@ class WorldTools:
                 error=f"{type(exc).__name__}: {exc}",
                 operations=[],
             )
-        self._trace(outcome, agent_tool, arguments, provider_call_id, tool_call_id)
+            self._trace_apart(
+                outcome, agent_tool, arguments, provider_call_id, tool_call_id
+            )
         return outcome
 
     def _tools_for(self, agent_tool: str) -> list[Any]:
         # Attached servers start only when a call needs them, so a proof attempt or a provider
-        # call that never touches them never spawns them.
-        if self.attached is not None and agent_tool in self.attached.names:
-            return self.tools()
+        # call that never touches them never spawns them. Under a `tool_routed` binding the call
+        # needs them when its entry's steps do, whatever the agent calls its tool.
+        if self.attached is not None and self.attached.names & self._targets(
+            agent_tool
+        ):
+            return self._served()
         return self.environment_tools
+
+    def _targets(self, agent_tool: str) -> set[str]:
+        """The environment tools one agent call runs: the binding entry's steps, or the tool."""
+        for entry in getattr(self.binding, "tools", None) or []:
+            if entry.agent_tool == agent_tool:
+                return {step.tool for step in getattr(entry, "steps", None) or []}
+        return {agent_tool}
 
     def _run(
         self, connection: psycopg.Connection, tool: str, arguments: dict[str, Any]
@@ -368,6 +462,7 @@ class WorldTools:
 
     def _trace(
         self,
+        connection: psycopg.Connection,
         outcome: BoundResult,
         agent_tool: str,
         arguments: Any,
@@ -379,25 +474,79 @@ class WorldTools:
             (operation.tool, operation.arguments, operation.result, operation.error)
             for operation in outcome.operations
         ] or [(agent_tool, arguments, outcome.result, outcome.error)]
+        cursor = connection.execute("SELECT * FROM _alk_tool_trace LIMIT 0")
+        # A world seeded before outcomes were logged has no column for one.
+        logged = {one.name for one in cursor.description}
+        for name, step_arguments, result, error in steps:
+            row = {
+                "name": name,
+                "arguments": json.dumps(step_arguments, default=str),
+                "result": json.dumps(result if ok else None, default=str),
+                "ok": ok,
+                "error": "" if ok else (outcome.error or error or ""),
+                "at": time.time(),
+                "agent_tool": agent_tool,
+                "provider_call_id": provider_call_id,
+                "tool_call_id": tool_call_id,
+                "status": outcome.status,
+            }
+            if "outcome" in logged:
+                row["outcome"] = _OUTCOMES.get(outcome.status, "faulted")
+            if "refusal_code" in logged and outcome.status == "refused":
+                # The handler's own refusal, which `checks.answered` counts as an answer.
+                row["refusal_code"] = WORLD_RULE
+            connection.execute(
+                f"INSERT INTO _alk_tool_trace ({', '.join(row)}) "  # noqa: S608 - fixed columns
+                f"VALUES ({', '.join(['%s'] * len(row))})",
+                list(row.values()),
+            )
+
+    def _trace_apart(
+        self,
+        outcome: BoundResult,
+        agent_tool: str,
+        arguments: Any,
+        provider_call_id: str | None,
+        tool_call_id: str | None,
+    ) -> None:
+        """Record a call whose transaction failed. Its rows failing too would leave a trace that
+        reads as complete without it, so a durable mark (`TRACE_FAILURES_TABLE`) says the trace
+        is not the whole record; the agent's answer never changes for it."""
         try:
             with psycopg.connect(self.database_url, autocommit=True) as connection:
-                for name, step_arguments, result, error in steps:
-                    connection.execute(
-                        "INSERT INTO _alk_tool_trace (name, arguments, result, ok, error, at, "
-                        "agent_tool, provider_call_id, tool_call_id, status) "
-                        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
-                        (
-                            name,
-                            json.dumps(step_arguments, default=str),
-                            json.dumps(result if ok else None, default=str),
-                            ok,
-                            "" if ok else (outcome.error or error or ""),
-                            time.time(),
-                            agent_tool,
-                            provider_call_id,
-                            tool_call_id,
-                            outcome.status,
-                        ),
-                    )
-        except Exception:  # noqa: BLE001, S110 - evidence must never change the tool's answer
+                self._trace(
+                    connection,
+                    outcome,
+                    agent_tool,
+                    arguments,
+                    provider_call_id,
+                    tool_call_id,
+                )
+            return
+        except Exception as exc:  # noqa: BLE001 - marked below instead
+            failure = type(exc).__name__
+        try:
+            with psycopg.connect(self.database_url, autocommit=True) as connection:
+                if connection.execute(
+                    "SELECT to_regclass(%s) IS NULL", (TRACE_FAILURES_TABLE,)
+                ).fetchone()[0]:
+                    connection.execute(TRACE_FAILURES_SQL)
+                connection.execute(
+                    f"INSERT INTO {TRACE_FAILURES_TABLE} "
+                    "(agent_tool, provider_call_id, tool_call_id, error, at) "
+                    "VALUES (%s, %s, %s, %s, %s)",
+                    (agent_tool, provider_call_id, tool_call_id, failure, time.time()),
+                )
+        except Exception:  # noqa: BLE001, S110 - the database is out of reach: nothing durable is left
             pass
+
+
+def _stored(response: Any) -> dict[str, Any]:
+    """A remembered outcome as `BoundResult` fields."""
+    stored = json.loads(response) if isinstance(response, str) else dict(response)
+    return {
+        "status": str(stored.get("status") or "fault"),
+        "content": str(stored.get("content") or ""),
+        "result": stored.get("result"),
+        "error": str(stored.get("error") or ""),
+    }

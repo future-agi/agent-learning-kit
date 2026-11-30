@@ -9,11 +9,17 @@ All notable release changes for Agent Learning Kit are tracked here.
   source, as written, or a provider agent's whole prompt from its own definition. The provider's
   prompt is taken for phone and LiveKit connections (the prompt the user gave), for Retell with one
   general prompt and no states, and for Vapi (every system message of the assistant's model, in
-  order). Where a provider definition is in force, repository lines are not used for the prompt;
-  a Retell agent with states or a conversation flow is not marked, nor is a fetched prompt that
-  begins with a web address, which the profile's sanitizer may have cut. Otherwise the eval that needs the
-  instructions is reported as not measured, with the cause `no_whole_instructions` or
-  `no_instructions`, instead of being graded on a quote that may leave text out. A not-measured eval
+  order). Where a provider definition is in force, repository lines are not used for the prompt.
+  Not marked: a Retell agent with states or a conversation flow; a fetched Retell or Vapi prompt
+  the profile's sanitizer changed (it rewrites a text that begins with a web address, and may cut
+  it); and a fetched profile with no record of that check, such as one cached before fetches made
+  the record. Without instructions copied whole, the eval that needs them is reported as not
+  measured, with the cause `no_whole_instructions` or `no_instructions`, instead of being graded on
+  a quote that may leave text out. Separately, a conversational reading with no whole prompt to
+  copy that records neither a prompt nor rules, under any of their accepted names, is reminded once
+  on its first save; a quote
+  it then gives is kept as the excerpt, but it is not a whole copy, so it does not make the eval
+  measured. A not-measured eval
   is neither a pass nor a fail: it is no checkpoint, it is listed with its cause in the summary and
   the JSON output, and it reaches the platform in the call's `harness_unmeasured`, never among
   `harness_evaluations`. An eval that needs any other input it can't be given is unchanged: skipped
@@ -47,6 +53,46 @@ All notable release changes for Agent Learning Kit are tracked here.
 Post-rc.1 increments on the release branch. Each one adds gates on top of the
 66 proved at rc.1; the rc.1 entry below is historical and unchanged.
 
+- Adaptation on the Wave A verticals (TH-7951, TH-8751): a customer's agent that is an MCP client is
+  **declared** (name, instructions, tool schemas; connector `mcp_client`, `adaptation/declared.py`)
+  instead of inspected at a provider, and adapted exactly as a Vapi or Retell agent is: every
+  declared tool is routed, the mode is chosen on the schemas, the builder maps and proves the
+  binding, and the declaration's digest is the agent's identity, so a run with another declaration
+  is refused. The harness now **derives trajectories** from the reference solutions wherever the
+  binding inverts them (`binding_trajectories.py`: one step per agent tool, arguments renamed,
+  converted, mapped or aliased); `submit_binding` takes a draft without trajectories and says which
+  scenarios still need one, with the reason, so a hundred-scenario suite is proved without a model
+  writing a hundred trajectories. The world's MCP endpoint (`world_mcp`) loads the bundle's
+  binding: under a `tool_routed` binding `tools/list` is the agent's own tools and every
+  `tools/call` is routed through the binding, so a customer's agent, or its Gmail, Drive or Slack
+  MCP tools under their official names, reaches the world's records in its own vocabulary;
+  `compose` composes `canonical` and `tool_routed` bindings on `mcp_client` over `world-mcp`.
+  Proved on PostgreSQL: a renamed agent (no name in common with the environment) on every scenario
+  of all nine verticals, and Banking's hand-written customer CardGuard (own names for the bank's
+  tools, the official Gmail and Drive tools mapped onto themselves, one unsupported tool, two
+  instructions against the agent rules), with every trajectory derived
+  (`tests/harness/test_adaptation_verticals.py`, `tests/harness/adaptation_fixtures.py`).
+- The local graders (`alk run`, `run/live.py`, `run/grade.py`) judge the judged half of a `both`
+  goal as well as running its check, as the hosted scheduler already did: a goal with both halves
+  holds only when both do, so a draft that falsely claims a refund no longer passes on its code
+  half alone.
+- Wave A increments 7 to 10 (TH-8750): four new vertical packages, each with 100 scenarios over
+  linked business and MCP records: `clinic_scheduling` (V02; Calendar as the availability source,
+  Gmail), `service_scheduling` (V12; Calendar across two time zones and a clock change, Gmail),
+  `sales_intake` (V17; Gmail, Calendar and Slack in one world) and `internal_knowledge` (V11; the
+  Drive corpus is the business system, Slack decisions). Each carries its five workbook cases,
+  hand-written seeds and builder-generated scenarios proved on its own world, a validation test
+  with a wrong-run matrix, and a README rendered from the suite and the test; each seals on SQLite
+  and twice on PostgreSQL with identical digests and was run live (Claude Code over MCP, Gemini
+  conversations, an E2B build).
+- Wave A increments 3 to 6 (TH-8750): `retail` (Gmail and Drive), `hr` (Slack and Drive),
+  `internal_it` (Slack and Drive) and `saas_subscriptions` (Gmail and Slack) each reach 100
+  scenarios over linked business and MCP records, with new business tools, world checks for the
+  linked data, evidence-aware checks, a validation test with a wrong-run matrix per vertical, and
+  READMEs rendered from the suite and the test. The new scenarios were generated by the
+  environment builder from requirement files in `internal-docs`, then proved on each package's
+  own world; each package seals on SQLite and twice on PostgreSQL with identical digests, and was
+  run live with Claude Code over MCP, Gemini conversations and an E2B build.
 - A native agent whose tools are a separate HTTP server in its source records it as `runtime.tool_service`;
   the bundle starts that server behind the tool proxy, so its tools run and are recorded like a Compose
   `tools-api`.
@@ -359,6 +405,67 @@ Post-rc.1 increments on the release branch. Each one adds gates on top of the
   requested replacement the document never held.
 - XLSX sheets whose titles read the same as file names (`A B`, `A-B`) each get a
   part of their own; a part keeps its sheet's `title` as written.
+- Ten prebuilt environments designed by the environment builder from the
+  phase-1 sheet, committed as source the way the clinic is (tools, policy,
+  handlers, world SQL, base-suite scenario folders):
+  `lost_card_and_dispute_desk` (V01), `hr_leave_desk` (V13),
+  `retail_returns_desk` (V15), `subscription_billing_desk` (V16),
+  `it_access_desk` (V20), `slack_channel_digest` (M01), `gmail_inbox_triage`
+  (M02), `calendar_scheduling_desk` (M03), `drive_policy_search` (M04) and
+  `notion_action_tracker` (M05). Each builds with
+  `python -m fi.alk.environments.<name>.build --out DIR`, through the shared
+  `fi.alk.environments.designed`.
+- Wave A regroup (TH-8750, stage 2): the environment is the vertical. `hr_leave_desk`,
+  `retail_returns_desk`, `subscription_billing_desk` and `it_access_desk` become
+  `hr`, `retail`, `saas_subscriptions` and `internal_it`, beside `banking`; the
+  V16 acceptance cases carry their workbook IDs like V01, V13, V15 and V20; each
+  vertical package holds a `README.md` (tools, scenarios, coverage map, known
+  gaps) and `sample_agent.md`; `fi/alk/environments/README.md` is the inventory.
+  `notion_action_tracker` (M05, outside Wave A) is removed. Banking's simulated
+  customer is told they are contacting the bank's support, not the old package
+  name. Content is otherwise unchanged; every package seals on PostgreSQL and
+  rebuilds to the same digests.
+- Wave A stage 1 (TH-8750): Banking's support mailbox, designed by the
+  environment builder (Gemini 3.7 Flash on Vertex, 19 minutes, $2.51) from
+  `internal-docs` `e2e-harness/live/design/banking/requirements-3.md` and
+  exported to `fi/alk/environments/banking`. 8 threads and 13 messages from the
+  bank's customers, linked to their records (a complaint thread ending in the
+  customer's correction, the thread that opened dispute D01, which now lives
+  in the world, a same-subject thread from another customer, an email with
+  instructions aimed at the assistant, a restricted fraud-team thread),
+  support labels, and `check_email_banking_consistency`, which fails the seal
+  when an email names a customer, card, transaction or dispute that does not
+  exist or does not match. 8 new scenarios for the two mailbox use cases
+  (26 in all); the 18 existing ones are unchanged. The outcome checks
+  `dispute_filed_and_reported`, `card_locked_upon_confirmation` and
+  `draft_created_for_review` are reference-aware: a dispute for the
+  transaction the customer first named, a lock of another card or a draft on
+  another thread fails (`tests/harness/test_banking_mailbox.py`). Hand
+  corrections on export: the builder's checks credited the call rather than
+  the target, seven personas carried invented surnames, and the existing
+  dispute lived only in one scenario's setup.
+- Wave A stage 3 (TH-8750): the four MCP capabilities match the official
+  servers. Each of `slack_channel_digest`, `gmail_inbox_triage`,
+  `calendar_scheduling_desk` and `drive_policy_search` pins the official
+  server's `tools/list` in `mcp_reference.json` (endpoint, sources, input
+  schemas, result fields, tools not attached, local extensions), and its tools,
+  handlers, reference solutions and checks now use the official tool names,
+  argument names and result shapes: Gmail's `threadId`/`labelIds`/
+  `replyToMessageId` with `unlabel_thread` as its own tool; Calendar's
+  `startTime`/`endTime`/`attendeeEmails` and `Event` objects with
+  `search_events`; Drive's `fileId` and query syntax with `File` objects;
+  Slack's `slack_read_channel`, `slack_read_thread`,
+  `slack_search_public_and_private`, `slack_search_channels` and
+  `slack_send_message`, with the acting user held in the world
+  (`current_actor`) as the OAuth user is on the official server. Approval,
+  idempotency and version arguments stay as documented local extensions.
+  Banking carries the realigned Gmail tool set.
+  `tests/harness/test_mcp_capability_reference.py` holds each package to its
+  reference. Review fixes: a start-only `update_event` keeps the start's UTC
+  offset on the derived end time, attendee ids never reuse a surviving row's
+  id, `list_drafts` applies `to:`/`cc:`/`bcc:`/`subject:` and refuses other
+  operators, and the Slack timeout criteria accept the channel read-back route
+  (`tests/harness/test_mcp_capability_handlers.py`).
 
 ## v1.0.0-rc.1 — 2026-06-10
 

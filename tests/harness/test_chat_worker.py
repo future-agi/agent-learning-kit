@@ -3,12 +3,12 @@ from __future__ import annotations
 import asyncio
 import base64
 import dataclasses
-from datetime import datetime
-from unittest import mock
 import io
 import json
 import os
+from datetime import datetime
 from types import SimpleNamespace
+from unittest import mock
 
 import pytest
 
@@ -20,18 +20,18 @@ from test_chat_call_runner import (
 )
 
 from fi.alk.harness import chat_call_runner, chat_worker
+from fi.alk.harness.run.conversation import FINISHED, Exchange, Transcript
 from fi.alk.harness.hosted_scheduler import CallAborted
 from fi.alk.harness.process_runtime import (
     EnvironmentRuntime,
     RuntimeEndpoint,
     RuntimeState,
 )
-from fi.simulate.agent.wrapper import AgentResponse
 from fi.alk.harness.usage import UsageDenied, failure_domain_for_code
-from fi.alk.harness.run.conversation import FINISHED, Exchange, Transcript
+from fi.simulate.agent.wrapper import AgentResponse
 
 
-class _MeteringReporter:
+class _EventReporter:
     """Records the order of usage checks, worker starts and usage records."""
 
     def __init__(self, *, deny: bool = False) -> None:
@@ -50,7 +50,7 @@ class _MeteringReporter:
 def _in_process_worker(tmp_path, events):
     """Run the real worker entry point with only the environment the parent hands it."""
 
-    async def worker(module, payload, *, environ, work_directory, stop_requested=None, pass_fds=()):
+    async def worker(module, payload, *, environ, work_directory, pass_fds=(), stop_requested=None):
         assert module == "fi.alk.harness.chat_worker"
         events.append(("worker", payload["scenario_key"]))
         result_path = tmp_path / f"worker-result-{len(events)}.json"
@@ -76,7 +76,7 @@ def _metered_run(tmp_path, monkeypatch, reporter, conversation):
 
     context = dataclasses.replace(_context(tmp_path), usage_reporter=reporter)
     monkeypatch.setattr(chat_call_runner, "HTTPAgentWrapper", Wrapper)
-    monkeypatch.setattr(chat_call_runner, "tool_world", lambda *_args, **_kwargs: _ToolWorld())
+    monkeypatch.setattr(chat_call_runner, "tool_world", lambda *_args: _ToolWorld())
     monkeypatch.setattr(chat_call_runner, "_drive_conversation", conversation)
     monkeypatch.setattr(
         chat_worker, "run_json_worker", _in_process_worker(tmp_path, reporter.events)
@@ -106,7 +106,7 @@ def _metered_run(tmp_path, monkeypatch, reporter, conversation):
     )
 
 
-async def _conversation_with_tokens(_target, scenario, _contract, _bundle_dir, **_kwargs):
+async def _conversation_with_tokens(_target, scenario, _contract, _bundle_dir):
     return Transcript(
         exchanges=[
             Exchange("customer", scenario.instruction),
@@ -129,7 +129,7 @@ def test_isolated_chat_call_is_checked_before_the_worker_and_billed_after_it(
     tmp_path, monkeypatch, funding, events
 ):
     monkeypatch.setenv("ALK_SIMULATOR_FUNDING", funding)
-    reporter = _MeteringReporter()
+    reporter = _EventReporter()
 
     _metered_run(tmp_path, monkeypatch, reporter, _conversation_with_tokens)
 
@@ -149,9 +149,9 @@ def test_isolated_chat_call_is_checked_before_the_worker_and_billed_after_it(
 def test_failed_isolated_chat_call_bills_the_tokens_spent_before_it_failed(
     tmp_path, monkeypatch
 ):
-    reporter = _MeteringReporter()
+    reporter = _EventReporter()
 
-    async def fail_midway(_target, scenario, _contract, _bundle_dir, **_kwargs):
+    async def fail_midway(_target, scenario, _contract, _bundle_dir):
         error = ConnectionError("agent hung up")
         error.partial_transcript = Transcript(
             exchanges=[Exchange("customer", scenario.instruction)],
@@ -173,7 +173,7 @@ def test_failed_isolated_chat_call_bills_the_tokens_spent_before_it_failed(
 def test_denied_usage_stops_an_isolated_chat_call_before_the_worker_starts(
     tmp_path, monkeypatch
 ):
-    reporter = _MeteringReporter(deny=True)
+    reporter = _EventReporter(deny=True)
 
     with pytest.raises(CallAborted) as aborted:
         _metered_run(tmp_path, monkeypatch, reporter, _conversation_with_tokens)
@@ -541,6 +541,7 @@ def test_chat_worker_returns_call_aborted_details_only(
         "error": "chat target did not start",
         "error_code": "target_agent_failed",
         "error_marker": "target_unavailable",
+        "usage": [],
     }
 
 

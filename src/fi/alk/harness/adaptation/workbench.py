@@ -16,6 +16,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from ..binding_trajectories import derive_trajectories
+from ..bindings import UnsupportedToolBinding, agent_call_problems
 from ..catalogue import load_catalogue
 from ..folder import read_folder
 from ..releases import (
@@ -24,6 +26,7 @@ from ..releases import (
     ScenarioOrigin,
     load_environment_release,
     load_policy,
+    load_servers,
     load_suite_release,
     load_tools,
     seal_suite_release,
@@ -33,6 +36,7 @@ from .profile import (
     AgentProfile,
     argument_mismatches,
     build_profile,
+    identity_mapping,
     seal_binding,
     select_mode,
 )
@@ -63,6 +67,76 @@ def write_json(path: Path, value: Any) -> None:
     )
 
 
+def frozen_pairing(
+    pairing: Any, environment_tools: Sequence[Any], agent_tools: Sequence[str]
+) -> dict[str, str | None]:
+    """The pairing the person reviewed (environment tool -> agent tool, or null), complete: every
+    environment tool is in it, one it does not name paired with nothing. A name that is not an
+    environment tool, or a value that is not one of the agent's admitted tools, is refused, so
+    what is bound is the design the person saw and nothing else."""
+    if not isinstance(pairing, Mapping):
+        raise AdaptationFailure(
+            "adaptation_pairing_invalid",
+            "the pairing must be an object of environment tool -> agent tool or null",
+        )
+    environment = [tool.name for tool in environment_tools]
+    admitted = set(agent_tools)
+    problems = [
+        f"{name!r} is not an environment tool"
+        for name in pairing
+        if name not in environment
+    ]
+    problems += [
+        f"{name}: {value!r} is not one of the agent's admitted tools"
+        for name, value in pairing.items()
+        if value is not None and not (isinstance(value, str) and value in admitted)
+    ]
+    if problems:
+        raise AdaptationFailure("adaptation_pairing_invalid", "; ".join(problems))
+    return {name: pairing.get(name) for name in environment}
+
+
+def pairing_problems(
+    binding: Any, pairing: Mapping[str, str | None], environment_tools: Sequence[Any]
+) -> list[str]:
+    """Why `binding` is not the reviewed `pairing`; empty when it is. An agent tool paired with
+    an environment tool reaches it, changes state through no environment tool it was not paired
+    with (a step that only reads may look a value up), and an agent tool paired with none is
+    unsupported."""
+    wanted: dict[str, set[str]] = {}
+    for environment_tool, agent_tool in pairing.items():
+        if agent_tool:
+            wanted.setdefault(agent_tool, set()).add(environment_tool)
+    changing = {tool.name for tool in environment_tools if tool.mutates_state}
+    problems: list[str] = []
+    for entry in binding.tools:
+        targets = wanted.get(entry.agent_tool, set())
+        if isinstance(entry, UnsupportedToolBinding):
+            if targets:
+                problems.append(
+                    f"{entry.agent_tool}: the reviewed pairing maps it onto "
+                    f"{', '.join(sorted(targets))}, the binding marks it unsupported"
+                )
+            continue
+        if not targets:
+            problems.append(
+                f"{entry.agent_tool}: the reviewed pairing gives it no environment tool, so "
+                "it must be unsupported"
+            )
+            continue
+        reached = {step.tool for step in entry.steps}
+        if missing := sorted(targets - reached):
+            problems.append(
+                f"{entry.agent_tool}: paired with {', '.join(missing)}, which no step calls"
+            )
+        if extra := sorted((reached & changing) - targets):
+            problems.append(
+                f"{entry.agent_tool}: a step changes state through {', '.join(extra)}, which "
+                "the reviewed pairing does not give it"
+            )
+    return problems
+
+
 def failed_result(code: str, message: str) -> dict[str, Any]:
     return {
         "schema_version": RESULT_SCHEMA,
@@ -71,6 +145,7 @@ def failed_result(code: str, message: str) -> dict[str, Any]:
         "environment": [],
         "suite": None,
         "binding": None,
+        "binding_proof": None,
         "alignment": None,
     }
 
@@ -92,11 +167,17 @@ class BindingDraft:
 
 
 def parse_binding_draft(body: Mapping[str, Any]) -> BindingDraft:
+    """`trajectories` may be left out or partial: code derives one for every scenario whose
+    reference solution the binding inverts (`binding_trajectories`), and the builder writes the rest."""
     mapping = body.get("binding")
     trajectories = body.get("trajectories")
+    if trajectories is None:
+        trajectories = {}
     candidates = body.get("extension_candidates") or []
     if not isinstance(mapping, Mapping) or not isinstance(trajectories, Mapping):
-        raise TypeError("a draft needs a `binding` object and a `trajectories` object")
+        raise TypeError(
+            "a draft needs a `binding` object and, if given, a `trajectories` object"
+        )
     if not isinstance(candidates, list) or not all(
         isinstance(one, Mapping) and {"agent_tool", "reason"} <= set(one)
         for one in candidates
@@ -126,6 +207,7 @@ class Workbench:
         postgres_dsn: str,
         profile: AgentProfile,
         finished_marker: Path | None = None,
+        pairing: Mapping[str, str | None] | None = None,
     ) -> None:
         self.environments = [Path(one) for one in environments]
         self.suite_root = Path(suite_root)
@@ -137,6 +219,17 @@ class Workbench:
         self._load_releases()
         write_json(self.output / PROFILE, profile.document())
         self.mode = select_mode(profile, self.environment_tools)
+        # The pairing the person reviewed, when the platform sent one: every binding submitted
+        # is held to it in code (`submit_binding`), whoever wrote it.
+        self.pairing: dict[str, str | None] | None = None
+        if pairing is not None:
+            self.freeze_pairing(pairing)
+            # A canonical binding serves every environment tool, so one the person left unpaired
+            # is served only by a routed binding, which holds to the pairing.
+            if self.mode is BindingMode.CANONICAL and any(
+                name != paired for name, paired in pairing.items()
+            ):
+                self.mode = BindingMode.TOOL_ROUTED
         self.binding: Any = None
         self.draft: BindingDraft | None = None
         self.proof: dict[str, Any] | None = None
@@ -156,7 +249,11 @@ class Workbench:
         }
         if self.mode is not BindingMode.TOOL_ROUTED:
             self.binding = seal_binding(
-                profile, self.mode, None, environment_root=self.target_root
+                profile,
+                self.mode,
+                None,
+                environment_root=self.target_root,
+                environment_tools=self.environment_tools,
             )
             if self.mode is BindingMode.CANONICAL:
                 admitted = {one.name for one in profile.admitted}
@@ -186,6 +283,15 @@ class Workbench:
                     for entry in self.base_suite.scenarios
                 ]
         self._restore()
+        # An agent with some of the environment's tools, each called as-is, needs no mapping
+        # written: its own tools onto themselves, so only those are served.
+        self.identity = (
+            self._identity() if self.mode is BindingMode.TOOL_ROUTED else None
+        )
+        if self.identity is not None and self.draft is None:
+            accepted, _said = self.submit_binding({"binding": self.identity})
+            if not accepted:
+                self.identity = None
 
     # --- releases -------------------------------------------------------------------------
 
@@ -206,9 +312,32 @@ class Workbench:
         self.releases = [{"digest": one.digest, "name": one.name} for one in releases]
         self.target_root = self.environments[-1]
         self.target_digest = releases[-1].digest
-        self.environment_tools = load_tools(self.target_root)
+        self.environment_tools = [
+            *load_tools(self.target_root),
+            *self._attached_tools(),
+        ]
         self.policy = load_policy(self.target_root)
         self.catalogue = load_catalogue(self.suite_root)
+
+    def _attached_tools(self) -> list[Any]:
+        """The attached servers' tools as a world offers them, `<id>__<tool>` with the schema the
+        server itself lists: the agent may be mapped onto them as onto the release's own."""
+        if not load_servers(self.target_root):
+            return []
+        from ..releases import PostgresProof
+
+        try:
+            with PostgresProof(
+                self.suite_root,
+                self.target_root,
+                self.base_suite.policy_profile,
+                self.postgres_dsn,
+            ) as proof:
+                return proof.attached_definitions()
+        except Exception as exc:  # a server that will not start fails the job
+            raise AdaptationFailure(
+                "release_invalid", f"attached servers: {type(exc).__name__}: {exc}"
+            ) from exc
 
     def _suite_for_target(self) -> tuple[Path, Any, bool]:
         """The base suite on the target environment: as it is, or (on an extension) the same
@@ -308,7 +437,13 @@ class Workbench:
                 )
             )
         }
-        if mismatched:
+        if self.identity is not None:
+            lines.append(
+                "\nThe agent's tools are some of the environment's, each called as-is: the "
+                "harness submitted the binding that maps each onto itself, so the agent is served "
+                "its own tools and no others. Resubmit only to change it; run_proof next."
+            )
+        if mismatched and self.identity is None:
             lines.append(
                 "\nSAME NAME, DIFFERENT ARGUMENTS (these need a mapping like any other tool):\n"
                 + json.dumps(mismatched, indent=1)
@@ -323,6 +458,35 @@ class Workbench:
 
     # --- binding, proof, conflicts --------------------------------------------------------
 
+    def freeze_pairing(self, pairing: Any) -> None:
+        """Raises `AdaptationFailure` (`adaptation_pairing_invalid`) for a pairing that names a
+        tool neither side has."""
+        self.pairing = frozen_pairing(
+            pairing,
+            self.environment_tools,
+            [str(one["name"]) for one in self.profile.agent_tools],
+        )
+
+    def _identity(self) -> dict[str, Any] | None:
+        """`identity_mapping`, held to the reviewed pairing: a tool paired with nothing is
+        unsupported, and one paired with another tool needs a mapping written."""
+        mapping = identity_mapping(self.profile, self.environment_tools)
+        if mapping is None or self.pairing is None:
+            return mapping
+        if any(paired not in (None, name) for name, paired in self.pairing.items()):
+            return None
+        return {
+            "tools": [
+                entry
+                if self.pairing.get(entry["agent_tool"])
+                else {
+                    "agent_tool": entry["agent_tool"],
+                    "unsupported": "the reviewed pairing gives it no environment tool",
+                }
+                for entry in mapping["tools"]
+            ]
+        }
+
     def submit_binding(self, body: Mapping[str, Any]) -> tuple[bool, str]:
         if self.mode is not BindingMode.TOOL_ROUTED:
             return False, f"mode is {self.mode.value}: there is no binding to write"
@@ -336,13 +500,37 @@ class Workbench:
                 BindingMode.TOOL_ROUTED,
                 draft.mapping,
                 environment_root=self.target_root,
+                environment_tools=self.environment_tools,
             )
         except ReleaseError as exc:
             return False, "\n".join(exc.detail.splitlines() or [exc.code])
+        if self.pairing is not None and (
+            unlike := pairing_problems(binding, self.pairing, self.environment_tools)
+        ):
+            return False, "not the reviewed pairing:\n" + "\n".join(unlike)
+        # The harness writes every trajectory the binding determines, and those stand: a
+        # written one is taken only for a scenario code could not derive.
+        derived = derive_trajectories(
+            binding,
+            (
+                (entry.key, scenario.solution, scenario.alternatives)
+                for entry in self.base_suite.scenarios
+                if (scenario := read_folder(self.suite_root, Path(entry.path).name))
+                is not None
+            ),
+            self.environment_tools,
+        )
+        written = {
+            key: calls
+            for key, calls in draft.trajectories.items()
+            if key not in derived.trajectories
+        }
+        replaced = sorted(set(draft.trajectories) & set(derived.trajectories))
+        draft.trajectories = {**derived.trajectories, **written}
         problems: list[str] = []
         keys = {entry.key for entry in self.base_suite.scenarios}
         agent_tools = sorted(one["name"] for one in self.profile.agent_tools)
-        for key, calls in draft.trajectories.items():
+        for key, calls in written.items():
             if key not in keys:
                 problems.append(f"trajectory {key}: the suite has no such scenario")
                 continue
@@ -356,6 +544,15 @@ class Workbench:
                         f"trajectory {key} call {index} must be "
                         f"{{tool: one of {agent_tools}, arguments: object}}"
                     )
+                # A call the agent's own schema refuses is not one it can make, so it proves
+                # nothing about the agent.
+                elif refused := agent_call_problems(
+                    binding.agent_tools, call["tool"], call["arguments"]
+                ):
+                    problems.append(
+                        f"trajectory {key} call {index}: the agent's {call['tool']} schema "
+                        f"refuses it: {'; '.join(refused)}"
+                    )
         problems.extend(
             f"extension candidate {one['agent_tool']}: not an admitted agent tool"
             for one in draft.extension_candidates
@@ -365,7 +562,38 @@ class Workbench:
             return False, "\n".join(problems)
         self.draft, self.binding, self.proof, self.verdicts = draft, binding, None, {}
         self._save_state(raw=dict(body))
-        return True, f"accepted as {binding.digest}; run_proof next"
+        still = {
+            key: reason
+            for key, reason in derived.undecided.items()
+            if key not in written
+        }
+        # A scenario none of whose routes the binding reaches is unscorable unless a trajectory
+        # written in the agent's own tools solves it; run_proof proves that one like any other.
+        closed = sorted(key for key in derived.unreached if key not in written)
+        lines = [
+            f"accepted as {binding.digest}: {len(derived.trajectories)} trajectories derived "
+            f"from the reference solutions, {len(written)} written by you"
+            + (
+                f" ({len(replaced)} you wrote were set aside for the derived ones: "
+                f"{', '.join(replaced)})"
+                if replaced
+                else ""
+            )
+            + (
+                f", {len(closed)} scenarios use a tool no entry reaches (unscorable unless "
+                f"you write a trajectory that solves them another way: {', '.join(closed)})"
+                if closed
+                else ""
+            )
+            + "."
+        ]
+        if still:
+            lines.append(
+                f"{len(still)} scenarios still need a trajectory from you (resubmit with them):"
+            )
+            lines.extend(f"- {key}: {reason}" for key, reason in sorted(still.items()))
+        lines.append("run_proof next")
+        return True, "\n".join(lines)
 
     def run_proof(self) -> tuple[bool, str]:
         if self.mode is not BindingMode.TOOL_ROUTED:
@@ -458,38 +686,56 @@ class Workbench:
     def approval_question(self) -> str:
         agent = self.profile.target.get("name") or "the agent"
         environment = self.releases[-1]["name"]
+        # One fact per line: the chat shows this as plain text, and a reviewer reads the
+        # mapping first. Unscorable scenarios are counted, not listed; the environment's
+        # composition lists each one.
         lines = [f"Use this binding for {agent} on {environment}?"]
         mapped, unsupported, _candidates, unscorable = self._outcome()
         if mapped:
-            lines.append(
-                "Mapped: "
-                + "; ".join(
-                    f"{one['agent_tool']} -> {' + '.join(one['steps'])}"
-                    for one in mapped
-                )
-            )
+            lines += ["", f"Mapped tools ({len(mapped)}):"]
+            lines += [
+                f"• {one['agent_tool']} → {' + '.join(one['steps'])}" for one in mapped
+            ]
         if unsupported:
-            lines.append(
-                "Unsupported: "
-                + "; ".join(
-                    f"{one['agent_tool']} ({one['reason']})" for one in unsupported
-                )
-            )
+            lines += ["", f"Unsupported tools ({len(unsupported)}):"]
+            lines += [f"• {one['agent_tool']}: {one['reason']}" for one in unsupported]
+        if self.conflicts:
+            lines += ["", f"Policy conflicts ({len(self.conflicts)}):"]
+            lines += [
+                f"• {one['rule']}: policy says '{one['policy']}', the agent says '{one['agent']}'"
+                for one in self.conflicts
+            ]
+        total = len(self.base_suite.scenarios)
+        lines += ["", f"Scenarios: {total - len(unscorable)} of {total} can be scored."]
         if unscorable:
             lines.append(
-                f"{len(unscorable)} scenario(s) cannot be scored: "
-                + ", ".join(one["scenario_key"] for one in unscorable)
-            )
-        if self.conflicts:
-            lines.append(
-                "Policy conflicts: "
-                + "; ".join(
-                    f"{one['rule']}: policy says '{one['policy']}', the agent says '{one['agent']}'"
-                    for one in self.conflicts
-                )
+                f"{len(unscorable)} need a tool this agent doesn't have, so they are left "
+                "out of its score (listed on the environment's Composition)."
             )
         lines.append("The test suite is unchanged.")
         return "\n".join(lines)
+
+    def approval_data(self) -> dict[str, Any]:
+        """What the approval question says, as data, for a page that shows it as a review."""
+        mapped, unsupported, _candidates, unscorable = self._outcome()
+        total = len(self.base_suite.scenarios)
+        return {
+            "mapped": [
+                {"agent_tool": one["agent_tool"], "steps": list(one["steps"])}
+                for one in mapped
+            ],
+            "unsupported": [
+                {"agent_tool": one["agent_tool"], "reason": one["reason"]}
+                for one in unsupported
+            ],
+            "unscorable": [
+                {"scenario_key": one["scenario_key"], "reason": one["reason"]}
+                for one in unscorable
+            ],
+            "conflicts": [dict(one) for one in self.conflicts or []],
+            "total": total,
+            "scorable": total - len(unscorable),
+        }
 
     def _outcome(
         self,
@@ -579,9 +825,18 @@ class Workbench:
                     "derived": derived,
                 },
                 "binding": {"digest": self.binding.digest, "mode": self.mode.value},
+                # What a run's manifest freezes, so compose reads only this proof's statuses.
+                "binding_proof": self.proof_ref(),
                 "alignment": self.alignment,
             }
         )
+
+    def proof_ref(self) -> dict[str, str] | None:
+        if self.mode is not BindingMode.TOOL_ROUTED:
+            return None
+        from ..binding_proof import BindingProofV1, proof_digest
+
+        return {"digest": proof_digest(BindingProofV1.model_validate(self.proof))}
 
     def fail(self, code: str, message: str) -> None:
         result = failed_result(code, message)
@@ -660,8 +915,9 @@ def binding_server(workbench: Workbench, approve: Approve) -> Any:
 
     @tool(
         "submit_binding",
-        "Submit the complete binding and a trajectory for every reachable scenario. Each "
-        "argument is JSON text.",
+        "Submit the complete binding. Trajectories are optional: the harness derives one for "
+        "every scenario the binding inverts and says which still need yours. Each argument is "
+        "JSON text.",
         {
             "type": "object",
             "properties": {
@@ -671,7 +927,8 @@ def binding_server(workbench: Workbench, approve: Approve) -> Any:
                 },
                 "trajectories": {
                     "type": "string",
-                    "description": "JSON object {scenario_key: [{tool, arguments}]}",
+                    "description": "JSON object {scenario_key: [{tool, arguments}]}, only for "
+                    "scenarios the harness could not derive (the harness's win where both exist)",
                 },
                 "extension_candidates": {
                     "type": "string",
@@ -679,7 +936,7 @@ def binding_server(workbench: Workbench, approve: Approve) -> Any:
                     "that act on business state this environment lacks",
                 },
             },
-            "required": ["binding", "trajectories"],
+            "required": ["binding"],
         },
     )
     async def submit_binding(args: dict[str, Any]) -> dict[str, Any]:
@@ -831,6 +1088,7 @@ def _agent_summary(agent: Mapping[str, Any], limit: int = 8000) -> str:
             "name",
             "begin_message",
             "general_prompt",
+            "instructions",
             "first_message",
             "model",
             "states",

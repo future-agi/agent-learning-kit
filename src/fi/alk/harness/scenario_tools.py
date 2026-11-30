@@ -45,21 +45,18 @@ from .call_actor import (
 )
 from .catalogue import (
     worker_subjects_note,
-    CONTRACT_FIELDS,
     CONTRACT_SCHEMA,
     NO_OVERLAY,
     CHECK_RULES,
     CRITERIA_RULES,
     SUB_GOAL_RULES,
     already_claimed,
+    authored_sub_goal,
     unused_sub_goals,
     Catalogue,
-    SubGoal,
     load_catalogue,
     save_catalogue,
-    settled_by,
     judged_wording_advisory,
-    validate_sub_goal,
     without_delivery_overlay,
 )
 from .contract import CALL_DIRECTIONS, AgentContract
@@ -69,6 +66,7 @@ from .folder import (
     SCENARIOS,
     apply_setup,
     document_for,
+    plain_name,
     check_problems,
     unasserted_behaviour,
     read_all,
@@ -236,7 +234,12 @@ def _no_longer_hold(
             continue
         try:
             proof = prove(
-                scenario, catalogue, world_root, case_goals=distinctive_goals(scenario, suite), as_written=True, postgres_only=attached_tools(world_root)
+                scenario,
+                catalogue,
+                world_root,
+                postgres_only=attached_tools(world_root),
+                case_goals=distinctive_goals(scenario, suite),
+                as_written=True,
             )
         except Exception as exc:  # noqa: BLE001 - a scenario that cannot be proved is the finding
             record_unprovable(destination, proof_key(scenario), type(exc).__name__)
@@ -2084,9 +2087,14 @@ def _budgets_for_unknown_workers(scenario: Scenario, world_root: Path) -> str:
 
 
 def _steps_the_contract_refuses(
-    scenario: Scenario, world_root: Path, attached: frozenset[str] = frozenset(), *, steps: Sequence[Step] | None = None
+    scenario: Scenario,
+    world_root: Path,
+    attached: frozenset[str] = frozenset(),
+    *,
+    steps: Sequence[Step] | None = None,
 ) -> list[str]:
-    """Solution steps (or `steps`) that call a tool, argument or declared value the agent's contract lacks."""
+    """Solution steps (or `steps`) that call a tool, argument or declared value the agent's contract lacks. An
+    attached server's tool is the world's, not the contract's."""
     try:
         contract = json.loads((Path(world_root) / "contract.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -2119,7 +2127,9 @@ def _steps_the_contract_refuses(
     ]
 
 
-def _controls_the_contract_refuses(scenario: Scenario, world_root: Path, attached: frozenset[str] = frozenset()) -> list[str]:
+def _controls_the_contract_refuses(
+    scenario: Scenario, world_root: Path, attached: frozenset[str] = frozenset()
+) -> list[str]:
     """The same contract check over each negative control's steps, each problem naming its control."""
     return [
         f"negative control {control.name}: {problem}"
@@ -2370,9 +2380,9 @@ def accept_scenario(
     tools: set[str] | None = None,
     used: set[str] | None = None,
     renaming: bool = False,
+    attached: frozenset[str] = frozenset(),
     service_tools: set[str] | None = None,
     read_tools: set[str] | None = None,
-    attached: frozenset[str] = frozenset(),
     case_key: bool = False,
 ) -> dict[str, Any]:
     """Validate one scenario, then prove it. A plain function so both halves are testable.
@@ -2395,6 +2405,8 @@ def accept_scenario(
         scenario = Scenario.model_validate(payload)
     except Exception as invalid:
         return _err(f"Not kept. {invalid}"[:600])
+    if unplain := [one for one in (scenario.name, *scenario.sub_goals) if not plain_name(one)]:
+        return _err(f"Not kept. These names cannot be file names: {', '.join(map(repr, unplain))}")
     try:
         contract = load_contract(world_root)
     except (OSError, ValueError):
@@ -2448,6 +2460,8 @@ def accept_scenario(
                 allow_empty_solution=allow_empty_solution or workspace,
                 spoken=spoken,
             )
+            # A native or workspace agent has no world to prepare here, so the checks that read
+            # one (credentials, invented identifiers, fixed sources) run only in the branch below.
             problems.extend(contract_sequence_problems(scenario, hard_constraints or []))
             if contract and contract.data_store and contract.data_store.kind == "in_process":
                 problems.extend(_reviewed_order_item_problems(scenario, {}, contract))
@@ -2506,7 +2520,13 @@ def accept_scenario(
         suite = [
             one for one in kept if not (named_key and one.scenario_key == named_key) and one.name != scenario.name
         ] + [scenario]
-        proof = prove(scenario, catalogue, world_root, case_goals=distinctive_goals(scenario, suite), postgres_only=attached)
+        proof = prove(
+            scenario,
+            catalogue,
+            world_root,
+            postgres_only=attached,
+            case_goals=distinctive_goals(scenario, suite),
+        )
         if single_call and not _a_read_that_declines(scenario, proof, world_root):
             return _err("Not kept. Fix these and submit again:\n  - " + "\n  - ".join(single_call))
         if refuses_keeping(proof):
@@ -2700,6 +2720,11 @@ def accept_scenario(
             "service when the environment's live proof runs."
             if live
             else "Local checks passed with assumed tool results; the reference solution remains unverified."
+        )
+    elif proof.postgres_only:
+        proof_summary = (
+            "The world is ready for it, and on PostgreSQL, where its attached tools run, the "
+            "reference solution passes its checks and they fail when nothing is done."
         )
     elif proof.judged_only:
         proof_summary = (
@@ -2944,12 +2969,16 @@ def scenario_tools(
     protect_catalogue: bool = False,
     can_grow: bool = False,
     scenario_problem: Callable[[dict[str, Any]], str] | None = None,
-    catalogue: Catalogue | None = None,
     postgres_proof: Callable[[Scenario, Catalogue], str] | None = None,
+    catalogue: Catalogue | None = None,
     reviewed: ReviewedBuild | None = None,
     removed_lookup: Callable[[str], Awaitable[list[dict[str, Any]]]] | None = None,
 ) -> tuple[Any, list[Scenario]]:
     """A server for writing scenarios against one built environment.
+
+    ``postgres_proof`` says why a scenario does not hold on PostgreSQL ("" when it does). A
+    scenario whose solution calls an attached server's tool is kept only when it holds there,
+    since SQLite cannot run those tools; without it such a scenario is refused.
 
     ``removed_lookup`` reads the cases this environment had and removed with the given key, as
     `find_scenarios(removed: true)` lists them, where the platform can be asked; a submission whose key the
@@ -3325,27 +3354,17 @@ def scenario_tools(
     async def add_sub_goal(args: dict[str, Any]) -> dict[str, Any]:
         if args.get("name") in protected_goals:
             return _err("The existing suite uses this sub-goal. Reuse it or define a distinct new sub-goal.")
+        # A repair keeps whose result the sub-goal checks and its actor unless it says otherwise, as at every stage.
+        previous = catalogue.named(str(args.get("name") or ""))
         try:
-            sub_goal = SubGoal(
-                name=str(args.get("name") or ""),
-                what=str(args.get("what") or ""),
-                check=str(args.get("check") or ""),
-                judged=str(args.get("judged") or ""),
-                output=str(args.get("output") or "pass_fail"),
-                overlay=str(args.get("overlay") or ""),
-                actor=str(args.get("actor") or ""),
-                subject=str(args.get("subject") or "task"),
-                **{field: str(args.get(field) or "") for field in CONTRACT_FIELDS},
+            sub_goal, problems = authored_sub_goal(
+                args,
+                previous=previous,
+                worker_ids={one.id for one in contract.workers},
+                actor_ids=set(load_actors(world_root).by_id()),
             )
         except ValueError as invalid:
             return _err(f"Not added: {invalid}")
-        # Labelled by what runs: a check makes it code, criteria a judge, both makes it both.
-        sub_goal.verifier = settled_by(sub_goal)
-        problems = validate_sub_goal(sub_goal)
-        if sub_goal.actor and sub_goal.actor not in load_actors(world_root).by_id():
-            problems.append(f"actor: {sub_goal.actor!r} is not an actor of this environment; add it with add_actor first")
-        if sub_goal.worker and sub_goal.worker not in {one.id for one in contract.workers}:
-            problems.append(f"subject_unknown_worker: {sub_goal.worker} is not one of the contract's workers")
         if native_runtime(world_root) and sub_goal.deterministic():
             if problem := native_source_problem(sub_goal.check, "check"):
                 problems.append(problem)
@@ -3516,7 +3535,8 @@ def scenario_tools(
                         "initial_message": {
                             "type": "string",
                             "description": "The caller's natural opening request, specific to "
-                            "this scenario. Do not use a generic greeting.",
+                            "this scenario, in the first language in their languages, the one the call "
+                            "starts in. Do not use a generic greeting.",
                         },
                         "multilingual": {"type": "boolean"},
                         "metadata": {"type": "object"},
@@ -4008,9 +4028,9 @@ def scenario_tools(
             call_actor_list=load_call_actors(destination),
             tools=set(contract.tool_names()),
             used=used,
+            attached=attached,
             service_tools=_service_tools(contract),
             read_tools=_read_tools(contract),
-            attached=attached,
             case_key=reviewed is not None,
         )
         if not result.get("is_error"):
@@ -4247,7 +4267,13 @@ def scenario_tools(
                     "description": "Only when the person's request says how many scenarios should include an "
                     "actor: that share of the suite as fractions, min and max both 1 for every scenario, both 0 "
                     "for none, or the range they gave. It replaces the environment's default share. Leave it out "
-                    "otherwise.",
+                    "otherwise. A share this environment already has is kept unless `change_actor_share` is set.",
+                },
+                "change_actor_share": {
+                    "type": "boolean",
+                    "description": "True only when the person asked in this conversation to change how many "
+                    "scenarios include an actor. Without it, `actor_share` never replaces the share this "
+                    "environment already has.",
                 },
                 "cannot_widen": {
                     "type": "string",
@@ -4309,8 +4335,20 @@ def scenario_tools(
                 else ". No accent, language or location may dominate the suite"
             )
         if args.get("actor_share") is not None and not with_actors:
-            return _err("actor_share is not taken: actors are off for this environment, so no scenario includes one.")
-        if args.get("actor_share") is not None:
+            return _err(
+                "actor_share is not taken: actors are off for this environment, so no scenario includes one."
+            )
+        if (
+            args.get("actor_share") is not None
+            and target.get("actor_share")
+            and not args.get("change_actor_share")
+        ):
+            kept_share = target["actor_share"]
+            said += (
+                f". The environment's actor share stays {kept_share['min']:g}-{kept_share['max']:g}: it changes only "
+                "when the person asks to change how many scenarios include an actor"
+            )
+        elif args.get("actor_share") is not None:
             given = args["actor_share"]
             try:
                 low, high = sorted(min(max(float(given[end]), 0.0), 1.0) for end in ("min", "max"))
@@ -5235,6 +5273,7 @@ def world_summary(world_root: Path) -> str:
                 "\nSUB-GOALS already defined (reuse these, do not restate them):"
             )
             lines += [f"  {one.name}: {one.what}" for one in catalogue.sub_goals]
+        lines += _attached_summary(world_root)
         # The caller is in every scenario as the person, through its persona; it is never listed in `actors`.
         acting = [one for one in load_actors(world_root).actors if one.id != CALLER]
         if acting:
@@ -5252,7 +5291,6 @@ def world_summary(world_root: Path) -> str:
                 )
                 for one in acting
             ]
-        lines += _attached_summary(world_root)
         external = _is_external_runtime(world_root)
         prefix = "THE BUILT WORLD (restored fresh for every scenario):\n"
         if external:

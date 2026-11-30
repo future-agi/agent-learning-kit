@@ -7,7 +7,8 @@ control process waits. The builder's `finish_design`, `stop_design` or a parked 
 `design-output/result.json` and the finished marker; this process turns that into the exit code.
 
 A resumed design (`resume_from`) starts from the checkpointed workspace the platform uploaded, so
-the design is already there and is kept.
+the design is already there and is kept. How the earlier attempt ended is not: a checkpoint holds
+its parked or failed result, which would end this attempt as soon as it starts.
 """
 
 from __future__ import annotations
@@ -16,6 +17,7 @@ import argparse
 import asyncio
 import json
 import os
+import shutil
 import time
 from pathlib import Path
 from typing import Literal
@@ -133,9 +135,22 @@ def clear_source_failure(output: Path, workspace: Path) -> None:
         (workspace / FINISHED_MARKER).unlink(missing_ok=True)
 
 
+def _forget_unfinished(output: Path, workspace: Path) -> None:
+    """Drop the output of an earlier attempt that did not complete."""
+    try:
+        result = json.loads((output / RESULT).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        result = {}
+    if result.get("status") != "completed":
+        (workspace / FINISHED_MARKER).unlink(missing_ok=True)
+        shutil.rmtree(output, ignore_errors=True)
+
+
 def run_hosted(args: argparse.Namespace) -> int:
     workspace = Path(args.workspace)
     output = workspace / OUTPUT
+    # First, before the conversation's builder has had time to finish this attempt.
+    _forget_unfinished(output, workspace)
     try:
         payload = json.loads(Path(args.job).read_text(encoding="utf-8"))
         job = design_job(payload)

@@ -29,7 +29,6 @@ from .actors import SEED_RECORDS_CONTEXT_ONLY, knowledge_roles, seed_records_loa
 from .catalogue import Catalogue
 from .config import SKILLS_ROOT, chosen_model, discovered_skills, load_skill
 from .contract import AgentContract
-from .source_folder import contract_folder
 from .scenario import Scenario, voicemail_enabled
 from .scenario_tools import (
     SCENARIO_SERVER,
@@ -38,6 +37,7 @@ from .scenario_tools import (
     scenario_tools,
     world_summary,
 )
+from .source_folder import contract_folder
 from .scenarios import writer_worker
 from .session import Stage
 from .tools import schema
@@ -205,7 +205,8 @@ def suite_server(
 ) -> ToolServer:
     """Whole-suite operations the single-scenario tools would take one call per scenario to do. ``tab_status`` reads
     the Scenarios tab's own states where the platform can be asked: its counts, and the rows of the scenarios
-    named (all of the first page when none are), each with its `lifecycle`."""
+    named (all of the first page when none are), each with its `lifecycle`. ``postgres_proof`` proves the scenarios
+    that call attached servers' tools, as submitting does."""
     # Proofs made from here on are this chat's own; older ones may not be what the Scenarios tab shows.
     opened_at = utc_stamp()
     from .catalogue import load_catalogue
@@ -255,7 +256,7 @@ def suite_server(
             if scenario is None:
                 lines.append(f"{name}: not in the suite")
                 continue
-            proof = prove(scenario, catalogue, out, as_written=True, postgres_only=attached_tools(out))
+            proof = prove(scenario, catalogue, out, postgres_only=attached_tools(out), as_written=True)
             record_proof(out, proof_key(scenario), proof, solution_steps=len(scenario.solution))
             if proof.postgres_only and proof.holds:
                 said = (
@@ -868,6 +869,7 @@ def open_for_composition(
     platform: ToolServer | None = None,
     ask: Callable[..., Any] | None = None,
     hosted_prompt: str = "",
+    postgres_proof: Callable[[Any, Any], str] | None = None,
 ) -> Stage:
     """The same harness on a composition: a prebuilt environment it does not own, bound to the
     person's agent. Only the suite changes, so the tools that change the world or the contract
@@ -888,6 +890,7 @@ def open_for_composition(
         ),
         files_note=composition.files_note(),
         without=FIXED_ENVIRONMENT_TOOLS,
+        postgres_proof=postgres_proof,
     )
 
 
@@ -898,16 +901,16 @@ def open_builder(
     source_root: Path | None,
     platform: ToolServer | None = None,
     ask: Callable[..., Any] | None = None,
-    scenario_problem: Callable[[dict[str, Any]], str] | None = None,
     hosted_prompt: str = "",
     brief: str = "",
     sealed: bool = True,
     more_servers: dict[str, ToolServer] | None = None,
-    catalogue: Catalogue | None = None,
     files_note: str = "",
     without: frozenset[str] = frozenset(),
     skill: str = BUILDER,
     postgres_proof: Callable[[Any, Any], str] | None = None,
+    scenario_problem: Callable[[dict[str, Any]], str] | None = None,
+    catalogue: Catalogue | None = None,
     reviewed: ReviewedBuild | None = None,
     removed_lookup: Callable[[str], Awaitable[list[dict[str, Any]]]] | None = None,
     tab_status: Callable[[list[str]], Awaitable[dict[str, Any]]] | None = None,
@@ -916,7 +919,8 @@ def open_builder(
     ``sealed`` is False while the environment is still being built and has no sealed bundle yet.
     ``without`` names tools this session must not have; ``files_note`` replaces the file listing;
     ``skill`` is the session's own method (a design's, in place of the builder's);
-    ``postgres_proof`` proves scenarios that call attached servers' tools."""
+    ``postgres_proof`` proves scenarios that call attached servers' tools; ``catalogue`` is shared
+    with the caller's servers; the stage's ``kept`` is the suite list."""
     existing = load_scenarios(out)
     server, kept = scenario_tools(
         contract,
@@ -933,7 +937,15 @@ def open_builder(
     servers: dict[str, ToolServer] = {
         SCENARIO_SERVER: server,
         KNOWLEDGE_SERVER: knowledge_server(contract, out),
-        "suite": suite_server(out, kept, contract, source_root, sealed=sealed, tab_status=tab_status, postgres_proof=postgres_proof),
+        "suite": suite_server(
+            out,
+            kept,
+            contract,
+            source_root,
+            sealed=sealed,
+            postgres_proof=postgres_proof,
+            tab_status=tab_status,
+        ),
     }
     if platform is not None:
         servers[platform.name] = platform

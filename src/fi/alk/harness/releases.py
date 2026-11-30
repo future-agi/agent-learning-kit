@@ -37,8 +37,10 @@ from pydantic import (
     ConfigDict,
     Field,
     JsonValue,
+    SerializerFunctionWrapHandler,
     ValidationError,
     field_validator,
+    model_serializer,
     model_validator,
 )
 
@@ -285,7 +287,9 @@ def reader_grants_sql(environment_root: Path) -> str:
     if not tables:
         return ""
     return (
-        f"DO $$ BEGIN CREATE ROLE {READER_ROLE} NOLOGIN; "
+        # A hosted seed's login makes no role: the harness has made this one by then.
+        "DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = "
+        f"'{READER_ROLE}') THEN CREATE ROLE {READER_ROLE} NOLOGIN; END IF; "
         "EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL; END $$;\n"
         + "".join(f'GRANT SELECT ON "{table}" TO {READER_ROLE};\n' for table in tables)
     )
@@ -478,7 +482,9 @@ class SuiteReleaseV1(_Strict):
 # --- bindings and run manifests --------------------------------------------------------------------
 
 
-Connector = Literal["livekit", "vapi", "retell", "retell_chat", "phone", "hosted_agent"]
+Connector = Literal[
+    "livekit", "vapi", "retell", "retell_chat", "phone", "hosted_agent", "mcp_client"
+]
 
 
 class AgentRef(_Strict):
@@ -535,6 +541,14 @@ class SimulatorLlm(_Strict):
     thinking: str | None = None
     # Tried in turn when `model` fails; frozen so a later deployment cannot change a run.
     fallback_models: list[str] = Field(default_factory=list)
+
+    @model_serializer(mode="wrap")
+    def _as_written(self, dump: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        """A manifest written before the field existed stays without it, so it keeps its digest."""
+        core = dump(self)
+        if "fallback_models" not in self.model_fields_set:
+            core.pop("fallback_models", None)
+        return core
 
 
 class SimulatorVoice(_Strict):
@@ -593,6 +607,10 @@ class RunManifestV1(_Strict):
     environment: list[ReleaseRef] = Field(min_length=1, max_length=2)
     suite: DigestRef
     binding: DigestRef
+    # The digest of the binding's proof against the suite (`binding_proof.proof_digest`), frozen
+    # by whoever sealed this manifest from its own record of the adaptation. Compose reads
+    # scenario statuses only from a proof with this digest; a tool_routed run has no other.
+    binding_proof: DigestRef | None = None
     agent: AgentRef
     selection: Selection
     simulator: SimulatorSettings
@@ -608,6 +626,9 @@ def object_digest(model: BaseModel) -> str:
     core = model.model_dump(mode="json", by_alias=True)
     core.pop("digest", None)
     core.pop("files", None)
+    if core.get("binding_proof", ...) is None:
+        # A manifest that anchors no proof has the digest it had before the field existed.
+        del core["binding_proof"]
     digest = hashlib.sha256(_canonical_json(core))
     for record in getattr(model, "files", None) or []:
         encoded = _canonical_json(record.model_dump(mode="json"))
@@ -1266,6 +1287,8 @@ def _prove_all(
                 world_root,
                 postgres_only=attached,
                 state_changing=state_changing,
+                # Sealing rests on what code proves, so no judge is asked about a cited rule.
+                conflict_judge=lambda _expected, _rule: (None, ""),
             )
             results[entry.key] = {
                 "holds": proof.holds,
@@ -1327,6 +1350,10 @@ class PostgresProof:
     world is; every attempt gets a fresh clone of it with the scenario's setup applied, plays its
     calls through `WorldTools` (with a binding, or canonically when it is None) and is graded
     through the hosted world handle. Suite sealing and binding proofs share it.
+
+    Authored code (setup, checks, handlers) reaches the world as a login that can read and change
+    its rows and nothing else, as a run's does; `admin_dsn` only makes and drops what that login
+    may use.
     """
 
     def __init__(
@@ -1352,12 +1379,37 @@ class PostgresProof:
         self._servers = load_servers(environment_root)
         self._base = f"alk_proof_{secrets.token_hex(6)}"
         self._target = f"{self._base}_w"
+        self._login = f"{self._base}_login"
+        self._password = secrets.token_urlsafe(24)
         self.server_version = ""
 
     def _dsn(self, database: str) -> str:
         from psycopg import conninfo
 
         return conninfo.make_conninfo(self._admin_dsn, dbname=database)
+
+    def _world_dsn(self) -> str:
+        from psycopg import conninfo
+
+        return conninfo.make_conninfo(
+            self._dsn(self._target), user=self._login, password=self._password
+        )
+
+    def _attach(self) -> Any:
+        from .world_tools import attach_servers, ensure_reader_login, reads_database
+
+        reader_url = None
+        if reads_database(self._servers):
+            reader_url = ensure_reader_login(
+                self._dsn(self._target), f"{self._target}_reader"
+            )
+        return attach_servers(self._servers, reader_url, cwd=self._environment_root)
+
+    def _fresh_world(self) -> None:
+        self._admin(
+            f'DROP DATABASE IF EXISTS "{self._target}" WITH (FORCE)',
+            f'CREATE DATABASE "{self._target}" TEMPLATE "{self._base}"',
+        )
 
     def _admin(self, *statements: str) -> None:
         import psycopg
@@ -1379,6 +1431,19 @@ class PostgresProof:
                 connection.execute(
                     world_seed_sql(self._environment_root, self._profile)
                 )
+                # Clones of this database keep the grants. The harness's `_alk_*` tables are
+                # among them: the tool server logs a call with the login that runs it.
+                for statement in (
+                    f'CREATE ROLE "{self._login}" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE '
+                    f"PASSWORD '{self._password}'",
+                    "REVOKE CREATE ON SCHEMA public FROM PUBLIC",
+                    f'GRANT USAGE ON SCHEMA public TO "{self._login}"',
+                    "GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public "
+                    f'TO "{self._login}"',
+                    "GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA public "
+                    f'TO "{self._login}"',
+                ):
+                    connection.execute(statement)
         except BaseException:
             self.__exit__()
             raise
@@ -1389,6 +1454,7 @@ class PostgresProof:
             f'DROP DATABASE IF EXISTS "{self._target}" WITH (FORCE)',
             f'DROP DATABASE IF EXISTS "{self._base}" WITH (FORCE)',
             f'DROP ROLE IF EXISTS "{self._target}_reader"',
+            f'DROP ROLE IF EXISTS "{self._login}"',
         )
 
     def checks(self, scenario: Any, catalogue: Any = None) -> list[tuple[str, str]]:
@@ -1407,15 +1473,8 @@ class PostgresProof:
     def attached_definitions(self) -> list[ToolDefinition]:
         """The attached servers' tools as a fresh world offers them, read from each server's own
         `tools/list`; raises `ToolError` when a server does not offer a tool it lists."""
-        from .world_tools import attach_servers
-
-        self._admin(
-            f'DROP DATABASE IF EXISTS "{self._target}" WITH (FORCE)',
-            f'CREATE DATABASE "{self._target}" TEMPLATE "{self._base}"',
-        )
-        attached = attach_servers(
-            self._servers, self._dsn(self._target), cwd=self._environment_root
-        )
+        self._fresh_world()
+        attached = self._attach()
         if attached is None:
             return []
         try:
@@ -1443,23 +1502,20 @@ class PostgresProof:
         from .world.handle import HostedWorld
         from .world.runtime import Call
         from .world.stores.postgres import AttachedPostgresStore
-        from .world_tools import WorldTools, attach_servers
+        from .world_tools import WorldTools
 
-        self._admin(
-            f'DROP DATABASE IF EXISTS "{self._target}" WITH (FORCE)',
-            f'CREATE DATABASE "{self._target}" TEMPLATE "{self._base}"',
-        )
-        dsn = self._dsn(self._target)
+        self._fresh_world()
+        dsn = self._world_dsn()
         store = AttachedPostgresStore(dsn)
         tools = WorldTools(
             self._handlers,
             self.environment_tools,
             dsn,
             binding=binding,
-            attached=attach_servers(self._servers, dsn, cwd=self._environment_root),
+            attached=self._attach(),
         )
         counts = {table: len(rows) for table, rows in store.state().items()}
-        world = HostedWorld(store, 0, random.Random(0), counts)
+        world = HostedWorld(store, 0, random.Random(0), counts, isolated=True)
         ready = apply_setup(scenario, world)
         if ready.ok:
             ready = check_ready(scenario, world)
@@ -1500,7 +1556,10 @@ class PostgresProof:
             tools.close()
         if ready.ok and observed is not None:
             played = list(observed)
-        reference = reference_of(scenario.solution)
+        # The checks see the scenario's reference (the values its solution marks fixed), as they do
+        # on SQLite and in runs: without it a reference-aware check cannot tell the right target
+        # from a wrong one, and the PostgreSQL proof would pass a dispute filed on another charge.
+        reference = reference_of(getattr(scenario, "solution", None) or [])
         return Attempt(
             ready,
             faults,
@@ -1635,7 +1694,8 @@ def seal_suite_release(
     with `origin`. A derived suite passes its entries explicitly. With `postgres_dsn` (a role that
     may create databases) every scenario is also proved on PostgreSQL, which hosted runs require.
     """
-    from .folder import read_folder
+    from .catalogue import load_catalogue
+    from .folder import check_file_drift, read_folder
 
     root = Path(root)
     environment_root = Path(environment_root)
@@ -1686,6 +1746,8 @@ def seal_suite_release(
         },
     )
     loaded = _check_suite_contents(root, entries, parent=parent)
+    if drift := check_file_drift(root, load_catalogue(root)):
+        raise ReleaseError("suite_check_files_invalid", "; ".join(drift))
     _check_rule_coverage(root, profile, loaded)
     _check_simulator_prompt(root)
     (root / PROOFS).unlink(missing_ok=True)
@@ -1798,12 +1860,16 @@ def seal_agent_binding(
     *,
     environment_root: str | Path,
     agent_tools: Sequence[str] = (),
+    environment_tools: Sequence[ToolDefinition] | None = None,
 ) -> AgentBindingV1:
     """Seal a binding after checking it against the release it targets.
 
     `agent_tools` are the tool names the agent version declares. A canonical agent calls the
-    environment's tools by their own names, so every one of them must exist there. A
-    `tool_routed` binding is checked statically (§2.4.2); every reason is listed.
+    environment's tools by their own names and is served all of them, so its tools must be
+    exactly the environment's, attached servers' included. A `tool_routed` binding is checked
+    statically (§2.4.2); every reason is listed. `environment_tools` are what it is checked
+    against when the caller has read the attached servers' tools from the servers themselves; by
+    default the release's own tools.
     """
     environment = load_environment_release(environment_root)
     binding = _validated(
@@ -1817,11 +1883,25 @@ def seal_agent_binding(
         "binding_invalid",
     )
     if binding.mode is BindingMode.CANONICAL:
-        known = {tool.name for tool in load_tools(Path(environment_root))}
+        known = {
+            tool.name for tool in load_tools(Path(environment_root))
+        } | attached_tool_names(Path(environment_root))
         if unknown := sorted(set(agent_tools) - known):
             raise ReleaseError("binding_tool_unknown", ", ".join(unknown))
+        # A canonical binding serves every environment tool: an agent declaring fewer would be
+        # granted the rest. It is bound tool_routed, onto its own tools only.
+        if missing := sorted(known - set(agent_tools)):
+            raise ReleaseError(
+                "binding_tools_differ",
+                f"a canonical agent has every environment tool; this one lacks {', '.join(missing)}",
+            )
     if binding.mode is BindingMode.TOOL_ROUTED:
-        check_tool_routed(binding, load_tools(Path(environment_root)))
+        check_tool_routed(
+            binding,
+            load_tools(Path(environment_root))
+            if environment_tools is None
+            else environment_tools,
+        )
     return _sealed(binding)  # type: ignore[return-value]
 
 
@@ -1931,11 +2011,14 @@ TOOL_SERVER_DIRECTORY = "generated/tool-server"
 TOOLS_CAPABILITY = "tools"
 PROVIDER_TOOL_PATH = "/provider/tools"
 PROVIDER_EVENT_PATH = "/provider/events"
-# Our own agent (`hosted_agent.py`) reaches the world through its MCP endpoint (`world_mcp.py`).
+# Our own agent (`hosted_agent.py`) reaches the world through its MCP endpoint (`world_mcp.py`),
+# and so does a customer's declared agent (`adaptation/declared.py`), under its own tool names.
 HOSTED_AGENT = "hosted_agent"
+MCP_CLIENT = "mcp_client"
 WORLD_MCP = "world-mcp"
 WORLD_MCP_CAPABILITY = "world_mcp"
-_COMPOSABLE_CONNECTORS = {"retell_chat", "retell", "vapi", HOSTED_AGENT}
+_COMPOSABLE_CONNECTORS = {"retell_chat", "retell", "vapi", HOSTED_AGENT, MCP_CLIENT}
+CHAT_CONNECTORS = frozenset({"retell_chat", HOSTED_AGENT, MCP_CLIENT})
 _COMPOSABLE_MODES = {BindingMode.CANONICAL, BindingMode.TOOL_ROUTED}
 _ARG_TYPES = {"string": "str", "integer": "int", "number": "float", "boolean": "bool"}
 
@@ -1954,11 +2037,14 @@ def world_seed_sql(environment_root: str | Path, profile: PolicyProfile) -> str:
     """
     from .bundle_author_v2 import WORLD_SEED_PREFIX, _sql_literal, _sqlite_sql
     from .request_binding import REQUEST_BINDING_SQL
+    from .world_tools import TRACE_FAILURES_SQL
 
     environment_root = Path(environment_root)
     return (
         WORLD_SEED_PREFIX
         + REQUEST_BINDING_SQL
+        # Made here, since a world's own role can make no table.
+        + f"{TRACE_FAILURES_SQL};\n"
         + _sqlite_sql(environment_root / WORLD / "world.sqlite")
         + "".join(
             f"UPDATE {POLICY_TABLE} SET value = {_sql_literal(json.dumps(value))} "
@@ -2042,15 +2128,21 @@ def compose_bundle(
     job_path: str | Path,
     output: str | Path,
     interpreter: str = sys.executable,
+    binding_proof_path: str | Path | None = None,
 ) -> Any:
     """Verify a run's delivered releases and write the sealed v2 bundle the guest runs.
+
+    A `tool_routed` binding is scored only on the scenarios its binding proof against this suite
+    proved: compose needs that proof, refuses a selection naming any other scenario
+    (`scenario_unscorable`), and the bundle carries only the proved scenarios, listed in its
+    `metadata.release.scenarios`.
 
     The world becomes the managed PostgreSQL `world_db` (seeded from the release's world with the
     suite's policy profile applied), the release's handlers run in a per-world tool server that
     records `_alk_tool_trace`, and the provider target is imported against that server.
     """
     from .bundle import CapabilityProtocol
-    from .bundle_author_v2 import WORLD_SEED_SENTINEL_QUERY, _managed_world_db
+    from .bundle_author_v2 import _managed_world_db
     from .bundle_v2 import (
         BUNDLE_V2_MANIFEST,
         BUNDLE_V2_SCHEMA_VERSION,
@@ -2077,6 +2169,8 @@ def compose_bundle(
     from .provider_import import ProviderImportSpec
     from .provider_lifecycle import ProviderType
     from .release_tool_server import BINDING_FILE
+    from .world_door import SEED_SENTINEL_QUERY
+    from .world_tools import reads_database
 
     releases_root, output = Path(releases_root), Path(output)
     manifest = load_run_manifest(manifest_path)
@@ -2093,6 +2187,24 @@ def compose_bundle(
     suite = load_suite_release(suite_root)
     check_run_inputs(manifest, environments=environments, suite=suite, binding=binding)
     _require_runtime_proof(suite_root, suite)
+    from .binding_proof import load_binding_proof, unscored
+
+    excluded = unscored(
+        binding,
+        suite,
+        environments[-1].digest,
+        load_binding_proof(binding_proof_path) if binding_proof_path else None,
+        anchored=manifest.binding_proof.digest if manifest.binding_proof else None,
+    )
+    if refused := [key for key in manifest.selection.scenario_keys if key in excluded]:
+        raise ReleaseError(
+            "scenario_unscorable",
+            "not scored under this binding: "
+            + "; ".join(f"{key} ({excluded[key]})" for key in refused),
+        )
+    left_out = {
+        Path(entry.path).name for entry in suite.scenarios if entry.key in excluded
+    }
     try:
         job = HarnessJob.model_validate_json(Path(job_path).read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
@@ -2104,6 +2216,8 @@ def compose_bundle(
             f"job connector {connector} differs from the binding's {binding.agent.connector}",
         )
     hosted = connector == HOSTED_AGENT
+    declared = connector == MCP_CLIENT
+    over_mcp = hosted or declared
     if (
         binding.mode not in _COMPOSABLE_MODES
         or connector not in _COMPOSABLE_CONNECTORS
@@ -2112,7 +2226,8 @@ def compose_bundle(
         raise ReleaseError(
             "compose_unsupported",
             f"{binding.mode.value} bindings on {connector} are not composed; canonical on "
-            f"{', '.join(sorted(_COMPOSABLE_CONNECTORS))} and tool_routed on provider agents are",
+            f"{', '.join(sorted(_COMPOSABLE_CONNECTORS))}, tool_routed on provider agents and "
+            f"on {MCP_CLIENT} are",
         )
     target_id = ""
     if hosted:
@@ -2125,6 +2240,17 @@ def compose_bundle(
         if spec.digest() != binding.agent.provider_digest:
             raise ReleaseError(
                 "run_inputs_mismatch", "the run's agent spec is not the one bound"
+            )
+    elif declared:
+        from .adaptation.declared import declared_digest
+
+        try:
+            digest = declared_digest(job.agent.config)
+        except ValueError as exc:
+            raise ReleaseError("compose_job_invalid", str(exc)) from exc
+        if digest != binding.agent.provider_digest:
+            raise ReleaseError(
+                "run_inputs_mismatch", "the run's declared agent is not the one bound"
             )
     else:
         target_key = "assistant_id" if connector == "vapi" else "agent_id"
@@ -2148,10 +2274,11 @@ def compose_bundle(
         list(binding.agent_tools) if binding.mode is BindingMode.TOOL_ROUTED else tools
     )
     agent_tool_names = sorted(tool.name for tool in agent_tools)
-    modality = "chat" if connector in ("retell_chat", HOSTED_AGENT) else "voice"
-    # Provider agents reach the world's tools through the webhook tool server; our agent reaches
-    # the same tools over MCP. Both run from the same directory through WorldTools.
-    if hosted:
+    modality = "chat" if connector in CHAT_CONNECTORS else "voice"
+    # Provider agents reach the world's tools through the webhook tool server; our agent and a
+    # declared agent reach the same tools over MCP (a declared agent under its own tool names,
+    # through the binding). All run from the same directory through WorldTools.
+    if over_mcp:
         server_name, capability, health = WORLD_MCP, WORLD_MCP_CAPABILITY, "/healthz"
         run_command = [interpreter, "-m", "fi.alk.harness.world_mcp"]
         server_environment: dict[str, str] = {}
@@ -2163,9 +2290,21 @@ def compose_bundle(
             "EVENT_PATH": PROVIDER_EVENT_PATH,
             "REQUEST_BINDING": "1",
         }
+    if reads_database(load_servers(world_root)):
+        server_environment["WORLD_READER_DATABASE_URL"] = (
+            "{{WORLD_READER_DATABASE_URL}}"
+        )
     staging = Path(tempfile.mkdtemp(prefix=f".{output.name}.", dir=output.parent))
     try:
-        shutil.copytree(suite_root / SCENARIOS, staging / SCENARIOS)
+        shutil.copytree(
+            suite_root / SCENARIOS,
+            staging / SCENARIOS,
+            ignore=lambda directory, names: [
+                name
+                for name in names
+                if name in left_out and Path(directory) == suite_root / SCENARIOS
+            ],
+        )
         for name in (SUB_GOALS, "simulator_prompt.md"):
             if (suite_root / name).is_file():
                 shutil.copyfile(suite_root / name, staging / name)
@@ -2234,7 +2373,7 @@ def compose_bundle(
                             ),
                         ),
                         sentinel=Sentinel(
-                            query=WORLD_SEED_SENTINEL_QUERY, expected="ready"
+                            query=SEED_SENTINEL_QUERY, expected="ready"
                         ),
                     )
                 ]
@@ -2275,7 +2414,7 @@ def compose_bundle(
             metadata={
                 **(
                     {}
-                    if hosted
+                    if over_mcp
                     else {
                         "provider_import": ProviderImportSpec(
                             type=ProviderType.VAPI
@@ -2299,6 +2438,12 @@ def compose_bundle(
                     "suite": suite.digest,
                     "binding": binding.digest,
                     "binding_mode": binding.mode.value,
+                    # The scenarios this binding is scored on; a run selects only these.
+                    "scenarios": sorted(
+                        entry.key
+                        for entry in suite.scenarios
+                        if entry.key not in excluded
+                    ),
                 },
             },
         )
@@ -2351,6 +2496,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     composition = commands.add_parser("compose")
     composition.add_argument("--releases", required=True)
     composition.add_argument("--binding", required=True)
+    composition.add_argument(
+        "--binding-proof",
+        help="the binding's proof against the suite; required for a tool_routed binding",
+    )
     composition.add_argument("--manifest", required=True)
     composition.add_argument("--job", required=True)
     composition.add_argument("--output", required=True)
@@ -2401,6 +2550,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 manifest_path=args.manifest,
                 job_path=args.job,
                 output=args.output,
+                binding_proof_path=args.binding_proof,
             )
             print(json.dumps({"bundle": bundle.digest}))
         else:

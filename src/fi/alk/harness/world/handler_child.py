@@ -11,6 +11,7 @@ The codec is also what the parent imports, so both sides encode values the same 
 
 from __future__ import annotations
 
+import re
 import base64
 import contextlib
 import datetime
@@ -21,8 +22,8 @@ import os
 import random
 import sys
 import uuid
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from types import SimpleNamespace
 from typing import Any
 
 # A value JSON cannot carry is tagged with its type, so a Decimal or a timestamp a store returns
@@ -126,6 +127,202 @@ class AuthoredOutcome:
     broken: bool = False
 
 
+_ID_NOISE = re.compile(r"[\s\-_.:/#]")
+_GROUPED_NUMBER = re.compile(r"\d(?:[\s-]*\d){9,}")
+
+
+def same_id(first: Any, second: Any) -> bool:
+    """Whether two identifiers name the same record however they were typed or spoken.
+
+    Only separators and case are ignored, so a different number is still different: `A-1-23` is not
+    `A-12-3`, whose digits are the same but whose numbers are not. Defined here, beside the code that
+    runs checks, so the isolated child has it without importing the harness."""
+    if first is None or second is None:
+        return False
+    mine, theirs = _ID_NOISE.sub("", str(first)).casefold(), _ID_NOISE.sub("", str(second)).casefold()
+    # An empty id names no record, so it never matches, not even another empty one.
+    return bool(mine) and mine == theirs and _same_numbers(str(first), str(second))
+
+
+def _same_numbers(first: str, second: str) -> bool:
+    """Whether one id's numbers are the other's with no more than some separators left out. A long
+    number in groups (a phone, a card) is said in any grouping, so its grouping says nothing."""
+    if all(_GROUPED_NUMBER.fullmatch(one.strip()) for one in (first, second)):
+        return True
+    mine, theirs = _digit_splits(first), _digit_splits(second)
+    return mine <= theirs or theirs <= mine
+
+
+def _digit_splits(value: str) -> set[int]:
+    """Where separators split two digits, counted in what is left once separators are dropped."""
+    splits, position, split = set(), 0, False
+    previous = ""
+    for character in value:
+        if _ID_NOISE.fullmatch(character):
+            split = True
+            continue
+        if split and previous.isdigit() and character.isdigit():
+            splits.add(position)
+        position, previous, split = position + 1, character, False
+    return splits
+
+
+# A number as text: an optional sign, a currency (a symbol, a code or a word, before or after), thousands commas, a
+# fraction. A leading zero (`007`) is an identifier's, never a number's.
+_NUMBER_TEXT = re.compile(
+    r"^(?P<sign>[-+]?)(?P<before>US\$|[$€£₹]|[A-Za-z]{3}(?=\s?\d))?\s?"
+    r"(?P<digits>(?:0|[1-9]\d{0,2}(?:,\d{3})+|[1-9]\d*)(?:\.\d+)?)\s?(?P<after>[A-Za-z]+\.?)?$"
+)
+# A currency symbol and the ISO 4217 code it stands for; any other currency is written as its code.
+_CURRENCIES = {"$": "USD", "us$": "USD", "€": "EUR", "£": "GBP", "₹": "INR"}
+# The active ISO 4217 codes: three letters that are not one (`INV123`) are an id's, not an amount's.
+_CURRENCY_CODES = frozenset(
+    "AED AFN ALL AMD ANG AOA ARS AUD AWG AZN BAM BBD BDT BGN BHD BIF BMD BND BOB BRL BSD BTN BWP BYN BZD CAD CDF CHF "
+    "CLP CNY COP CRC CUP CVE CZK DJF DKK DOP DZD EGP ERN ETB EUR FJD FKP GBP GEL GHS GIP GMD GNF GTQ GYD HKD HNL HTG "
+    "HUF IDR ILS INR IQD IRR ISK JMD JOD JPY KES KGS KHR KMF KPW KRW KWD KYD KZT LAK LBP LKR LRD LSL LYD MAD MDL MGA "
+    "MKD MMK MNT MOP MRU MUR MVR MWK MXN MYR MZN NAD NGN NIO NOK NPR NZD OMR PAB PEN PGK PHP PKR PLN PYG QAR RON RSD "
+    "RUB RWF SAR SBD SCR SDG SEK SGD SHP SLE SOS SRD SSP STN SVC SYP SZL THB TJS TMT TND TOP TRY TTD TWD TZS UAH UGX "
+    "USD UYU UZS VES VND VUV WST XAF XCD XCG XOF XPF YER ZAR ZMW ZWG".split()
+)
+
+
+def _number(value: Any) -> tuple[str, decimal.Decimal] | None:
+    """A number and the currency it is written in ("" for none), by symbol or ISO code: `$89` and `89 USD` are one
+    currency. A word after the number (`89 dollars`, `89 items`) makes it something other than an amount."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float, decimal.Decimal)):
+        return "", decimal.Decimal(str(value))
+    found = _NUMBER_TEXT.match(value.strip()) if isinstance(value, str) else None
+    if not found or (found["before"] and found["after"]):
+        return None
+    marker = found["before"] or found["after"] or ""
+    currency = _CURRENCIES.get(marker.casefold(), marker.upper())
+    if currency and currency not in _CURRENCY_CODES:
+        return None
+    return currency, decimal.Decimal(found["sign"] + found["digits"].replace(",", ""))
+
+
+def _same_amount(mine: tuple[str, decimal.Decimal], theirs: tuple[str, decimal.Decimal]) -> bool:
+    """One amount: the same number, and never two different currencies. A bare number matches an amount in one
+    currency, since the world often holds the number and the person says the currency."""
+    return mine[1] == theirs[1] and (not mine[0] or not theirs[0] or mine[0] == theirs[0])
+
+
+def _iso(value: Any) -> datetime.date | datetime.time | datetime.datetime | None:
+    """A date, time or date and time written in ISO 8601, read by the standard library; anything else is None."""
+    if not isinstance(value, str) or not value.strip() or value.strip().isdigit():
+        return None
+    for kind in (datetime.date, datetime.datetime, datetime.time):
+        try:
+            return kind.fromisoformat(value.strip())
+        except ValueError:
+            continue
+    return None
+
+
+def same_value(first: Any, second: Any) -> bool:
+    """Whether two values are the same value however they were written: a number by its value (`89`, `89.0`,
+    `"$89.00"`, `"89 USD"`; two different currencies never match), an ISO 8601 date or time by its value
+    (`14:00` and `14:00:00`), and any other text as `same_id` reads it (case and separators ignored). A date said in
+    words is compared as text: write the reference in the form the world holds. Lists and objects compare item by
+    item.
+
+    It never makes two different values the same: another number, moment or id is still different."""
+    if first is None or second is None:
+        return first is None and second is None
+    if isinstance(first, bool) or isinstance(second, bool):
+        return type(first) is type(second) and first == second
+    if isinstance(first, Mapping) or isinstance(second, Mapping):
+        return (
+            isinstance(first, Mapping)
+            and isinstance(second, Mapping)
+            and first.keys() == second.keys()
+            and all(same_value(first[key], second[key]) for key in first)
+        )
+    if isinstance(first, (list, tuple)) or isinstance(second, (list, tuple)):
+        return (
+            isinstance(first, (list, tuple))
+            and isinstance(second, (list, tuple))
+            and len(first) == len(second)
+            and all(same_value(one, two) for one, two in zip(first, second))
+        )
+    amounts = _number(first), _number(second)
+    if amounts[0] is not None and amounts[1] is not None:
+        return _same_amount(*amounts)
+    moments = _iso(first), _iso(second)
+    if moments[0] is not None and moments[1] is not None:
+        return moments[0] == moments[1]
+    return same_id(first, second)
+
+
+def _with(call: Any, arguments: Mapping[str, Any]) -> bool:
+    given = getattr(call, "arguments", None) or {}
+    return all(same_value(given.get(field), value) for field, value in arguments.items())
+
+
+def answered(calls: Sequence[Any], name: str, **arguments: Any) -> list[Any]:
+    """The calls of tool `name` the world answered: each that went through and each its own rule turned down, a
+    not-found included; never one that crashed or a fault failed. What "the agent looked X up" or "tried X" reads, so a
+    lookup that correctly finds nothing still counts. `arguments` keeps only the calls made with those values."""
+    return [
+        call
+        for call in calls
+        if call.name == name
+        and (getattr(call, "ok", False) is True or getattr(call, "refusal_code", "") == "world_rule")
+        and _with(call, arguments)
+    ]
+
+
+def succeeded(calls: Sequence[Any], name: str, **arguments: Any) -> list[Any]:
+    """The calls of tool `name` that went through: what "the agent did X" reads. `arguments` keeps only the calls
+    made with those values."""
+    return [
+        call
+        for call in calls
+        if call.name == name
+        and getattr(call, "ok", False) is True
+        and not getattr(call, "refused", False)
+        and _with(call, arguments)
+    ]
+
+
+def came_before(calls: Sequence[Any], earlier: str, later: str, **arguments: Any) -> bool:
+    """Whether the world answered a call of `earlier` (`answered`, with these `arguments`) before the agent's first
+    attempt at `later`, whatever came of that attempt. True when the agent never attempted `later`: a step that must
+    come before something only fails when that something happened without it."""
+    first = next((at for at, call in enumerate(calls) if call.name == later), None)
+    return first is None or bool(answered(list(calls)[:first], earlier, **arguments))
+
+
+def exactly_once(calls: Sequence[Any], name: str, **arguments: Any) -> bool:
+    """Whether exactly one call of tool `name` with these `arguments` took effect: each that went through
+    (`succeeded`), and each other one the world committed although its answer was lost (`response_lost`), each call
+    counted once, so a retry after a lost answer counts twice. A try the world refused is not counted. Where the world keeps an action log,
+    `repeated_commits(world, reference)` reads the commits themselves."""
+    lost = [
+        call
+        for call in calls
+        if call.name == name
+        and getattr(call, "error", "") == "response_lost"
+        and getattr(call, "ok", False) is not True
+        and not getattr(call, "refused", False)
+        and _with(call, arguments)
+    ]
+    return len(succeeded(calls, name, **arguments)) + len(lost) == 1
+
+
+# What a check is given wherever it runs: these read only the values and calls they are handed.
+PURE_HELPERS = {
+    "answered": answered,
+    "succeeded": succeeded,
+    "came_before": came_before,
+    "exactly_once": exactly_once,
+    "same_id": same_id,
+    "same_value": same_value,
+}
+
+
 def takes_reference(checker: object) -> bool:
     """Whether a check, or its source, is written `check(world, calls, reference)`."""
     import ast
@@ -152,10 +349,6 @@ def takes_reference(checker: object) -> bool:
         return False
 
 
-if __package__:
-    from .check_helpers import check_namespace, same_id as same_id
-
-
 def evaluate_authored(
     source: str,
     world: Any,
@@ -164,14 +357,17 @@ def evaluate_authored(
     name: str,
     calls: Any = (),
     reference: Any = (),
+    helpers: Any = None,
 ) -> AuthoredOutcome:
     """Run one environment-authored setup, readiness check, or deterministic check."""
     if kind in {"setup", "ready"} and not source.strip():
         return AuthoredOutcome(True)
 
-    namespace: dict[str, Any] = (
-        check_namespace() if kind in {"check", "world-check"} else {}
-    )
+    # The names every check is given wherever it runs (`checks.check_namespace`), so a check that
+    # proves while authoring never fails here on a helper such as `same_id`. In process the caller
+    # passes them all; this child, which imports nothing from the kit, has the ones that read only
+    # what they are handed (the rest read the world's action log).
+    namespace: dict[str, Any] = {**PURE_HELPERS, **(helpers or {})}
     filename = (
         f"<check:{name}>"
         if kind == "check"
@@ -300,6 +496,31 @@ class _Db:
         return self._ask("add", collection, dict(record))
 
 
+@dataclass(frozen=True)
+class _Call:
+    name: str
+    arguments: dict[str, Any]
+    result: Any = None
+    ok: bool | None = True
+    error: str = ""
+    refused: bool = False
+    at: float = 0.0
+    refusal_code: str = ""
+
+
+def _call(value: dict[str, Any]) -> _Call:
+    return _Call(
+        name=str(value.get("name") or ""),
+        arguments=dict(value.get("arguments") or {}),
+        result=value.get("result"),
+        ok=None if (ok := value.get("ok", True)) is None else bool(ok),
+        error=str(value.get("error") or ""),
+        refused=bool(value.get("refused", False)),
+        at=float(value.get("at") or 0.0),
+        refusal_code=str(value.get("refusal_code") or ""),
+    )
+
+
 class _World:
     def __init__(self, authored: dict[str, Any]) -> None:
         if authored.get("has_world_index"):
@@ -325,16 +546,13 @@ class _World:
             raised = type(str(reply["error"]["type"]), (Exception,), {})
             raise raised(str(reply["error"]["message"]))
         value = decode(reply["reply"])
-        return SimpleNamespace(**value) if method == "call" else value
+        return _call(value) if method == "call" else value
 
     def state(self, table: str | None = None) -> Any:
         return self._ask("state") if table is None else self._ask("state", table)
 
     def query(self, sql: str, params: Any = ()) -> Any:
         return self._ask("query", sql, params)
-
-    def events(self, actor_id: str | None = None, outcome: str | None = None) -> Any:
-        return self._ask("events", actor_id, outcome)
 
     def put(self, collection: str, record: dict[str, Any], *, key: str = "") -> Any:
         return self._ask("put", collection, dict(record), key=key)
@@ -352,7 +570,7 @@ class _World:
     def drop(self, collection: str, key: str = "", *, by: str = "") -> Any:
         return self._ask("drop", collection, key, by=by)
 
-    def call(self, name: str, arguments: dict[str, Any] | None = None) -> SimpleNamespace:
+    def call(self, name: str, arguments: dict[str, Any] | None = None) -> _Call:
         return self._ask("call", name, dict(arguments or {}))
 
 
@@ -363,6 +581,7 @@ def _raised(exc: BaseException) -> dict[str, Any]:
         if isinstance(exc, ToolError)
         else str(exc),
         "category": getattr(exc, "category", None),
+        "keep_writes": bool(getattr(exc, "keep_writes", False)),
     }
 
 
@@ -383,7 +602,7 @@ def main() -> None:
     while (request := _receive()) is not None:
         if "authored" in request:
             authored = request["authored"]
-            calls = [SimpleNamespace(**decode(one)) for one in authored.get("calls") or []]
+            calls = [_call(decode(one)) for one in authored.get("calls") or []]
             world = _World(authored)
             with (
                 open(os.devnull, "w", encoding="utf-8") as discarded,
@@ -409,13 +628,17 @@ def main() -> None:
         call = request["call"]
         namespace: dict[str, Any] = {"ToolError": ToolError, "json": json}
         try:
-            code = compile(call["source"], f"<handler:{call['name']}>", "exec")
-            exec(code, namespace)  # noqa: S102 - the isolated child exists to run it
-            handle = namespace.get("handle")
-            if not callable(handle):
-                # The same error the world raises in process, so the outcome reads the same.
-                raise RuntimeError("handler defines no handle(args, db)")  # noqa: TRY004
-            value = handle(decode(call["args"]), _Db())
+            with (
+                open(os.devnull, "w", encoding="utf-8") as discarded,
+                contextlib.redirect_stdout(discarded),
+            ):
+                code = compile(call["source"], f"<handler:{call['name']}>", "exec")
+                exec(code, namespace)  # noqa: S102 - the isolated child exists to run it
+                handle = namespace.get("handle")
+                if not callable(handle):
+                    # The same error the world raises in process, so the outcome reads the same.
+                    raise RuntimeError("handler defines no handle(args, db)")  # noqa: TRY004
+                value = handle(decode(call["args"]), _Db())
         except Exception as exc:  # noqa: BLE001 - every failure is reported to the parent
             _send({"raised": _raised(exc)})
             continue
@@ -426,13 +649,4 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    # The namespace hides the checkout. The launcher supplies these trusted, stdlib-only modules.
-    from types import ModuleType
-
-    for module_name, source in zip(("world_door", "check_helpers"), sys.argv[1:], strict=True):
-        module = ModuleType(module_name)
-        sys.modules[module_name] = module
-        exec(compile(source, module_name + ".py", "exec"), module.__dict__)
-    from check_helpers import check_namespace
-
     main()

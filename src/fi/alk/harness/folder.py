@@ -62,7 +62,8 @@ if __name__ == "__main__":
         _calls = [_Call(**_one) for _one in _json.loads(_Path(_sys.argv[2]).read_text())]
     _said = check(_world, _calls)
     _held = _said is None or _said is True or (isinstance(_said, str) and not _said.strip())
-    print("held" if _held else f"FAILED: {_said}")
+    # Only the verdict: a failure names the records it read, so it is not written to the console.
+    print("held" if _held else "FAILED")
     raise SystemExit(0 if _held else 1)
 """
 
@@ -103,6 +104,12 @@ def apply_setup(scenario: Scenario, world: GeneratedWorld) -> Outcome:
 def check_ready(scenario: Scenario, world: GeneratedWorld) -> Outcome:
     """Whether the world now holds what this scenario presumes."""
     return _run(scenario.ready_code, f"{scenario.name}/ready.py", "ready", world)
+
+
+def plain_name(name: str) -> bool:
+    """Whether a name is one path part. Scenario and sub-goal names become file names, and a name
+    such as `../composition-change/x` would write outside the suite."""
+    return name not in ("", ".", "..") and not set(name) & set("/\\\0")
 
 
 def folder_for(destination: Path, name: str) -> Path:
@@ -148,6 +155,10 @@ def check_file(sub_goal: SubGoal) -> str:
 
 def write_folder(scenario: Scenario, catalogue: Catalogue, destination: Path) -> Path:
     """Write one scenario out as its own folder of files."""
+    if unplain := [
+        one for one in (scenario.name, *scenario.sub_goals) if not plain_name(one)
+    ]:
+        raise ValueError(f"not a plain file name: {', '.join(map(repr, unplain))}")
     root = folder_for(destination, scenario.name)
     (root / "checks").mkdir(parents=True, exist_ok=True)
 

@@ -56,6 +56,7 @@ from .proof import ViewProof
 from ..source_grounding import INDEPENDENT_SCENARIO_GUIDANCE, SOURCE_OUTCOME_GUIDANCE, action_code_guidance, record_role_problem, reveals_source_answer
 from .reviewed_sources import REVIEW_REQUIRED, load_evidence
 from .workspace import (
+    RESULT,
     Design,
     Proposal,
     load_design,
@@ -73,7 +74,6 @@ PARKED = (
     "The person has not answered yet, so the design is parked until they do. End your turn now: "
     "say nothing more and call nothing else."
 )
-RESULT = "result.json"
 # Writers and the judge read only the first 14 hard constraints.
 MOST_AGENT_RULES = 14
 # A file the design writes under attached/: text an attached server reads, kept small.

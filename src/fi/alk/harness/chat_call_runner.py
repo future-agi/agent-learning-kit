@@ -92,7 +92,10 @@ async def _record_text_usage(
         if isinstance(partial, Transcript)
         else 0
     )
-    completed = transcript is not None and failure is None
+    # A call that failed midway still carries the transcript it got, for the record; it is billed as
+    # failed, under the failure's domain, all the same.
+    # A cancelled call has neither: it ended without a transcript, so it did not complete.
+    completed = failure is None and transcript is not None
     try:
         await asyncio.to_thread(
             reporter.record,

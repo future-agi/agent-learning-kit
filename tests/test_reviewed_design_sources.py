@@ -199,6 +199,8 @@ def test_hosted_control_starts_from_approved_snapshot_without_raw_mount(
         assert marker_matches(ready_marker(workspace), "current")
         assert load_design(workspace).reviewed_source.digest == reviewed.snapshot_digest
         assert load_design(workspace).scenario_count == 3
+        # The earlier attempt's unfinished output was dropped before this one opened.
+        (workspace / OUTPUT).mkdir(exist_ok=True)
         (workspace / OUTPUT / hosted.RESULT).write_text(
             '{"status":"completed","attempt_id":"current"}'
         )

@@ -248,7 +248,7 @@ def test_foreground_uses_approved_case_and_native_proof(tmp_path, monkeypatch):
             job_path=job_path,
         )
         _load_world(workspace)
-        stage = runtime._open_built(_contract(), None, None)
+        stage = runtime._open_built(_contract(), None)
         case = _read_case(stage.spec.servers)
         assert "ORDER_GRADER_SECRET_9X" not in json.dumps(runtime.reviewed.evidence)
         assert "private-review-id" not in repr(runtime.job)

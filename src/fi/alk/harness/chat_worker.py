@@ -260,6 +260,8 @@ class _UsageCollector:
         self.records.append({**facts, "occurred_at": facts["occurred_at"].isoformat()})
 
 
+
+
 class _ArtifactCollector:
     def __init__(self) -> None:
         self.artifacts: list[dict[str, Any]] = []
@@ -361,8 +363,7 @@ async def main() -> None:
         result = {"error": USER_CANCELED, "error_code": USER_CANCELED}
     except Exception as exc:  # noqa: BLE001 - return a secret-safe worker failure
         result = {"error": type(exc).__name__}
-    if usage.records:
-        result["usage"] = usage.records
+    result["usage"] = usage.records
     fd = os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "w") as stream:
         json.dump(result, stream, default=str)

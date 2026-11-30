@@ -726,6 +726,8 @@ observable artifact proves that the requested change has taken effect.
 # into the message box. Recorded by the client on the reply; a client that records nothing is taken at its word.
 ANSWERED_BY = "answered_by"
 TYPED = "typed"
+# The questions code asks and reads the answer of itself, not the model.
+_CODE_ASKED = frozenset({"finish_adaptation", "propose_design"})
 
 
 def _framed_answer(answer: str, reply: dict[str, Any], payload: dict[str, Any], asked: list[dict[str, Any]]) -> str:
@@ -957,7 +959,6 @@ class HostedChatRuntime:
 
     async def _open_builder(self, *, resume: bool = True) -> Stage:
         from .builder import BUILDER
-        from .poc_guest_booking import guest_booking_policy_job
 
         if self._designing():
             stage = await self._open_for_designing()
@@ -966,7 +967,6 @@ class HostedChatRuntime:
         elif self._composing():
             stage = await self._open_for_composition()
         else:
-            policy_job = guest_booking_policy_job(self.job)
             # A reading the platform handed this build is used before anything opens.
             await asyncio.to_thread(self._take_seed)
             contract = load_contract(self.workspace)
@@ -991,7 +991,8 @@ class HostedChatRuntime:
                     overview = await self.client.overview()
                 except ConversationTransportError:
                     overview = None
-                stage = self._open_built(contract, overview, policy_job)
+                stage = self._open_built(contract, overview)
+        # A design's approval is its gate: per-call confirmations do not apply to it.
         if not self._control_only() and not self._designing() and self._nudge is None:
             self._guard(stage.spec)
         capabilities = self.client.capabilities
@@ -1120,17 +1121,21 @@ class HostedChatRuntime:
 
     async def _open_for_composition(self) -> Stage:
         from .builder import open_for_composition
-        from .composition_edit import open_composition
+        from .composition_edit import SuiteProof, open_composition
 
         self.composition, laid_out = await asyncio.to_thread(open_composition, self.workspace)
         if laid_out:
             # The working copy is the composition's suite as published: nothing is unsaved yet.
             self._write_dotfile(_PUBLISHED, {"fingerprint": self._environment_fingerprint()})
+        if self._view_proof is not None:
+            await asyncio.to_thread(self._view_proof.close)
+        self._view_proof = SuiteProof(self.composition, self._design_postgres)
         return open_for_composition(
             self.composition,
             platform=self._builder_platform_server(),
             ask=self._ask,
             hosted_prompt=self._hosted_prompt(),
+            postgres_proof=self._view_proof.scenario if self._view_proof.needed() else None,
         )
 
     async def _seal_composition(self) -> dict[str, Any] | None:
@@ -1171,14 +1176,22 @@ class HostedChatRuntime:
 
     async def _approve(self, question: str, options: list[str]) -> str:
         """The person's answer to a question code asks, not the model."""
-        answer = await self._ask("finish_adaptation", {"question": question, "options": options}, None)
+        answer = await self._ask(
+            "finish_adaptation",
+            {
+                "question": question,
+                "options": options,
+                # The same review as data, for the platform's review page.
+                "data": self.workbench.approval_data(),
+            },
+            None,
+        )
         content = answer.get("content") if isinstance(answer, dict) else None
         return "\n".join(str(part.get("text") or "") for part in content or [])
 
-    def _open_built(self, contract: Any, overview: Any, policy_job: Any) -> Stage:
+    def _open_built(self, contract: Any, overview: Any) -> Stage:
         from .builder import environment_brief, open_builder
         from .nudge import ENVIRONMENT
-        from .poc_guest_booking import guest_booking_pin_scenario_problem
 
         # A rebuild's servers share one catalogue, so a retired sub-goal stays retired.
         catalogue = load_catalogue(self.workspace) if self._nudge is not None else None
@@ -1190,11 +1203,6 @@ class HostedChatRuntime:
             source_root=self.source if self.source.is_dir() else None,
             platform=self._builder_platform_server(),
             ask=self._ask,
-            scenario_problem=(
-                (lambda args: guest_booking_pin_scenario_problem(policy_job, args))
-                if policy_job is not None
-                else None
-            ),
             hosted_prompt=self._hosted_prompt(),
             sealed=not self._control_only(),
             # While building, the world itself (tools, data, caller prompt) can still change; once built, only the cast.
@@ -2045,7 +2053,7 @@ class HostedChatRuntime:
         fingerprint = self._environment_fingerprint()
         if fingerprint == self._published_fingerprint() and not force:
             return {"applied": True, "unchanged": True, "message": "nothing changed here since the last save_changes"}
-        failed = []
+        failed: list[dict[str, str]] = []
         if self._composing():
             refused = await self._seal_composition()
             if refused is not None:
@@ -2349,7 +2357,7 @@ class HostedChatRuntime:
             with suppress(asyncio.CancelledError):
                 await activity_task
             await self.conversation.close()
-            # Its databases live on the design's cluster, so it closes first.
+            # Its databases live on the scratch cluster, so it closes first.
             if self._view_proof is not None:
                 self._view_proof.close()
             self._design_cluster.close()
@@ -2382,8 +2390,6 @@ class HostedChatRuntime:
         elif self._idle_turns >= 3:
             return False
         self._idle_turns += 1
-        if not self._adapting() and exists[0] and not exists[1] and self._environment_refused():
-            return False
         if self._adapting():
             missing = self.workbench.unfinished() if self.workbench is not None else []
             said = (
@@ -2392,6 +2398,9 @@ class HostedChatRuntime:
                 + "\nCarry on, and call finish_adaptation, or stop_adaptation with the reason.]"
             )
         else:
+            if exists[0] and not exists[1] and self._environment_refused():
+                # Written for the build, which stops on it; nothing more is built here.
+                return False
             await asyncio.to_thread(self._after_saved)
             if self._opened_with is not None and exists != self._opened_with:
                 await self.conversation.close()
@@ -3339,9 +3348,10 @@ class HostedChatRuntime:
         return reply
 
     async def _ask(
-        self, _tool_name: str, payload: dict[str, Any], _context: Any
+        self, tool_name: str, payload: dict[str, Any], _context: Any
     ) -> Any:
         asked = [one for one in payload.get("questions") or [] if isinstance(one, dict)]
+        # A design asks the person even when the platform started its turn: its approval blocks.
         if self._from_platform and not self._designing():
             return self._ask_reply(
                 "Nobody answers during the build or its check. Decide it yourself from "
@@ -3403,19 +3413,29 @@ class HostedChatRuntime:
                 "options": shown_options,
                 **(
                     {"design_proposal": _redact(payload["design_proposal"])}
-                    if _tool_name == "propose_design" and "design_proposal" in payload
+                    if tool_name == "propose_design" and "design_proposal" in payload
                     else {}
                 ),
                 **({"options_only": True} if payload.get("options_only") else {}),
+                # Only code's own approval question carries data; a model's question never does.
+                **(
+                    {"data": payload["data"]}
+                    if tool_name == "finish_adaptation" and isinstance(payload.get("data"), dict)
+                    else {}
+                ),
             },
         )
         self._asking = True
         try:
-            return await self._await_reply(message_id, asked, payload)
+            # Code reads the answer to its own question: only the model's is told how it was given.
+            framed_by = {} if tool_name in _CODE_ASKED else payload
+            return await self._await_reply(message_id, asked, framed_by)
         finally:
             self._asking = False
 
-    async def _await_reply(self, message_id: str, asked: list[dict[str, Any]], payload: dict[str, Any]) -> Any:
+    async def _await_reply(
+        self, message_id: str, asked: list[dict[str, Any]], payload: dict[str, Any]
+    ) -> Any:
         pending_path = self.workspace / _PENDING_QUESTION
         # A design waits a set window for the person, then parks rather than idle the sandbox.
         deadline = (
@@ -3452,12 +3472,18 @@ class HostedChatRuntime:
                         )
                     # The turn carries on after the answer (a design builds for an hour), so the
                     # platform settles the question now rather than at turn_completed.
-                    await self.client.emit(
-                        "question_answered",
-                        message_id=message_id,
-                        stage=self.conversation.stage_name,
-                        payload={"reply_message_id": str(command["message_id"])},
-                    )
+                    try:
+                        await self.client.emit(
+                            "question_answered",
+                            message_id=message_id,
+                            stage=self.conversation.stage_name,
+                            payload={"reply_message_id": str(command["message_id"])},
+                        )
+                    except ConversationTransportError as exc:
+                        # A platform without this event refuses it; turn_completed settles the
+                        # question there.
+                        if exc.status != 400:
+                            raise
                     if asked and self.backend_name == "claude":
                         # The CLI's own question tool takes its answers as an allowed, rewritten input.
                         from claude_agent_sdk.types import PermissionResultAllow

@@ -9,16 +9,18 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any, Literal
-from urllib.parse import urlsplit, urlunsplit
 from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
 from pydantic import BaseModel, ConfigDict, Field
 from pydantic import model_validator
 
+from ..providers.agent import _redact_text
 from .request_binding import SECRET_HEADER
 from .provider_lifecycle import (
     ProviderCleanupReceipt,
@@ -85,6 +87,49 @@ class ProviderImportSpec(BaseModel):
 JsonRequest = Callable[[str, str, str, Mapping[str, Any] | None], dict[str, Any]]
 
 
+# Compared with the key's separators and case removed, so `x-api-key` is `apikey`.
+_SECRET_MARKERS = (
+    "secret",
+    "token",
+    "apikey",
+    "accesskey",
+    "privatekey",
+    "credential",
+    "authorization",
+    "authentication",
+    "password",
+    "passwd",
+    "passphrase",
+    "cookie",
+)
+# Too short to look for anywhere in a key, so only where a word ends: `auth` is not `author`.
+_SECRET_ENDINGS = ("auth", "pass", "pwd")
+# Query parameters a signed or keyed address carries, and the longest value of another that is kept.
+_SIGNED_ENDINGS = ("sig", "signature", "key", "code", "jwt", "session", "sid")
+_LONGEST_PLAIN_QUERY_VALUE = 15
+# Maps whose names say nothing about whether a value is a credential (`X-Client-Auth`,
+# `X-Tenant`): every value is withheld, and only the names are kept.
+_WITHHELD_MAPS = ("header", "headers", "queryparams", "queryparameters")
+# JSON Schema: the maps that name sub-schemas, what makes a value a schema, and what fixes one.
+_SCHEMA_MAPS = frozenset({"properties", "patternProperties", "$defs", "definitions"})
+_SCHEMA_KEYWORDS = frozenset(
+    {"type", "properties", "items", "enum", "const", "anyOf", "oneOf", "allOf", "$ref"}
+)
+_SCHEMA_VALUES = frozenset({"const", "default", "example", "examples", "value"})
+
+
+def _compact_key(key: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", key.lower())
+
+
+def _secret_key(key: str) -> bool:
+    compact = _compact_key(key)
+    words = re.split(r"[^A-Za-z]+|(?<=[a-z])(?=[A-Z])", key)
+    return any(marker in compact for marker in _SECRET_MARKERS) or any(
+        word.lower().endswith(_SECRET_ENDINGS) for word in words
+    )
+
+
 def _safe_profile_value(value: Any, key: str = "") -> Any:
     """Return provider configuration that is safe to give the authoring model.
 
@@ -92,37 +137,65 @@ def _safe_profile_value(value: Any, key: str = "") -> Any:
     authoring, but provider responses may also contain credentials or signed callback URLs. Keep
     behavioral configuration while removing secrets and URL userinfo/query fragments.
     """
-    lowered = key.lower()
-    if any(
-        marker in lowered
-        for marker in (
-            "secret",
-            "token",
-            "api_key",
-            "apikey",
-            "credential",
-            "authorization",
-        )
-    ):
+    if _secret_key(key):
+        return "[redacted]"
+    compact = _compact_key(key)
+    if compact.endswith(_WITHHELD_MAPS) or compact == "query":
+        if isinstance(value, Mapping):
+            return {str(name): "[redacted]" for name in value}
         return "[redacted]"
     if isinstance(value, Mapping):
         return {
-            str(item_key): _safe_profile_value(item, str(item_key))
+            str(item_key): _safe_schemas(item)
+            if item_key in _SCHEMA_MAPS and isinstance(item, Mapping)
+            else _safe_profile_value(item, str(item_key))
             for item_key, item in value.items()
         }
     if isinstance(value, list):
         return [_safe_profile_value(item, key) for item in value]
-    if isinstance(value, str) and _rewritten_as_url(value):
-        parsed = urlsplit(value)
-        hostname = parsed.hostname or ""
-        port = f":{parsed.port}" if parsed.port else ""
-        return urlunsplit((parsed.scheme, hostname + port, parsed.path, "", ""))
+    if isinstance(value, str) and (_rewritten_as_url(value) or _holds_credential_url(value)):
+        return _redact_text(value, [])
     return value
 
 
+def _safe_schemas(schemas: Mapping[str, Any]) -> dict[str, Any]:
+    """Schemas by the argument each one describes: such a name is never the key of a stored value,
+    so its schema is kept whatever the name, without any value it fixes for a secret."""
+    safe: dict[str, Any] = {}
+    for name, schema in schemas.items():
+        if not isinstance(schema, Mapping) or not _SCHEMA_KEYWORDS & schema.keys():
+            safe[str(name)] = _safe_profile_value(schema, str(name))
+            continue
+        safe[str(name)] = _safe_profile_value(schema)
+        if _secret_key(str(name)):
+            safe[str(name)].update(
+                dict.fromkeys(_SCHEMA_VALUES & schema.keys(), "[redacted]")
+            )
+    return safe
+
+
+def _holds_credential_url(value: str) -> bool:
+    """Whether an address inside longer text may carry a credential: userinfo, or a query or
+    fragment that names one or holds a value long enough to be one. Any other is left as written,
+    so the prompt it stands in stays whole."""
+    for token in value.split():
+        _scheme, separator, rest = token.partition("://")
+        if not separator:
+            continue
+        if "@" in rest:
+            return True
+        for part in re.split(r"[?#&;]", rest)[1:]:
+            name, given, item = part.partition("=")
+            if _secret_key(name) or _compact_key(name).endswith(_SIGNED_ENDINGS):
+                return True
+            if len(item if given else name) > _LONGEST_PLAIN_QUERY_VALUE:
+                return True
+    return False
+
+
 def _rewritten_as_url(value: str) -> bool:
-    """Whether the profile's sanitizer rewrites this text as an address: its query, fragment
-    and any newlines are dropped, so a prompt that begins with one comes back cut."""
+    """Whether the profile's sanitizer reads this text as an address: its query and fragment
+    are dropped, so a prompt that begins with one may come back cut."""
     if "://" not in value:
         return False
     parsed = urlsplit(value)
@@ -133,45 +206,70 @@ def _rewritten_as_url(value: str) -> bool:
 _LARGEST_WHOLE_PROMPT = 1024 * 1024
 
 
-def whole_prompt(profile: Mapping[str, Any]) -> str | None:
-    """The agent's whole instructions from a provider profile, or None where code can't take
-    every text of them, or where taking them would cut them.
+# What a fetch found when it compared the prompt's texts before and after the profile's
+# sanitizer: "unchanged", or "changed", where what is left may be cut. A fetched profile with
+# no such record, such as one cached before fetches made it, is not taken as whole.
+PROMPT_CHECK = "prompt_check"
+_FETCHED = frozenset({"retell", "vapi"})
 
-    Phone and LiveKit carry the prompt the user gave. Retell's one general prompt is whole when
-    there are no states; with states or a conversation flow it is only a part. Vapi's are the
-    system messages of the assistant's model, in order.
+
+def without_prompt_check(profile: Mapping[str, Any]) -> dict[str, Any]:
+    """The profile as the assistant is, without this kit's record of its prompt check: what a
+    reading is shown, and what a binding's digest is taken over."""
+    return {key: value for key, value in profile.items() if key != PROMPT_CHECK}
+
+
+def _prompt_texts(profile: Mapping[str, Any]) -> list[Any] | None:
+    """The texts that together are the agent's prompt in a provider profile, or None where they
+    are not one prompt.
+
+    Phone and LiveKit carry the prompt the user gave. Retell's one general prompt is the whole
+    when there are no states; with states or a conversation flow it is only a part. Vapi's are
+    the system messages of the assistant's model, in order.
     """
     provider = str(profile.get("provider") or "")
-    texts: list[Any]
     if provider in {"phone", "livekit"}:
-        texts = [profile.get("system_prompt")]
-    elif provider == "retell":
+        return [profile.get("system_prompt")]
+    if provider == "retell":
         if profile.get("response_engine_type") != "retell-llm" or profile.get("states"):
             return None
-        texts = [profile.get("general_prompt")]
-    elif provider == "vapi":
+        return [profile.get("general_prompt")]
+    if provider == "vapi":
         model = profile.get("model")
         messages = model.get("messages") if isinstance(model, Mapping) else None
         if not isinstance(messages, list):
             return None
-        texts = [
+        return [
             message.get("content")
             for message in messages
             if isinstance(message, Mapping) and message.get("role") == "system"
         ]
-    else:
+    return None
+
+
+def whole_prompt(profile: Mapping[str, Any]) -> str | None:
+    """The agent's whole instructions from a provider profile, or None where code can't take
+    every text of them, or where taking them would cut them."""
+    texts = _prompt_texts(profile)
+    if not texts or not all(isinstance(text, str) for text in texts):
         return None
-    if not texts or not all(isinstance(text, str) and text.strip() for text in texts):
+    if profile.get("provider") in _FETCHED and profile.get(PROMPT_CHECK) != "unchanged":
         return None
-    if provider in {"retell", "vapi"} and any(
-        _rewritten_as_url(text) for text in texts
-    ):
-        # Fetched profiles were sanitized, and one rewritten as an address may have been cut.
+    # Measured before anything is built from the texts: a character is at least one byte, so
+    # texts with more characters than the limit are over it in bytes too.
+    joins = len("\n\n") * (len(texts) - 1)
+    if sum(len(text) for text in texts) + joins > _LARGEST_WHOLE_PROMPT:
         return None
-    whole = "\n\n".join(texts)
-    if len(whole.encode("utf-8")) > _LARGEST_WHOLE_PROMPT:
+    if not all(text.strip() for text in texts):
         return None
-    return whole
+    try:
+        encoded = sum(len(text.encode("utf-8")) for text in texts)
+    except UnicodeEncodeError:
+        # A lone surrogate, which JSON can carry and UTF-8 can't: no whole text to send.
+        return None
+    if encoded + joins > _LARGEST_WHOLE_PROMPT:
+        return None
+    return "\n\n".join(texts)
 
 
 def inspect_provider_target(
@@ -271,7 +369,11 @@ def inspect_provider_target(
                 "retell_response_engine_unsupported: provider_import supports "
                 "retell-llm and conversation-flow"
             )
-    return _safe_profile_value(profile)
+    safe = _safe_profile_value(profile)
+    safe[PROMPT_CHECK] = (
+        "unchanged" if _prompt_texts(safe) == _prompt_texts(profile) else "changed"
+    )
+    return safe
 
 
 def _request_json(
@@ -389,6 +491,8 @@ def _rewire_retell_tools(value: Any, tool_base_url: str) -> Any:
     }
     if str(copied.get("type") or "") == "custom" and copied.get("url"):
         copied["url"] = _join(tool_base_url, copied["url"])
+        # Never retried by Retell: see the routed tools below (`_retell_admitted_tool`).
+        copied["max_retry"] = 0
     return copied
 
 
@@ -823,6 +927,9 @@ def _retell_admitted_tool(
         "method": "POST",
         "headers": dict(headers),
         "args_at_root": False,
+        # A retry repeats the request, and a request without the invocation's id in its
+        # transcript cannot be told from a new call: the tool server would run it twice.
+        "max_retry": 0,
     }
     if admission.action == "routed":
         return {**dict(tool), **routed}
@@ -1153,9 +1260,15 @@ def _clone_retell(
 
 
 def provider_profile_digest(profile: Mapping[str, Any]) -> str:
-    """The identity of an inspected (redacted) provider profile: prompt, model, voice and tools."""
+    """The identity of an inspected (redacted) provider profile: prompt, model, voice and tools.
+
+    The fetch's record of its prompt check is left out: it says what this kit did with the
+    prompt, not what the assistant is, and a binding sealed by a kit that kept no such record
+    must still match the same assistant.
+    """
+    identity = without_prompt_check(profile)
     encoded = json.dumps(
-        profile, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+        identity, sort_keys=True, separators=(",", ":"), ensure_ascii=False
     ).encode("utf-8")
     return "sha256:" + hashlib.sha256(encoded).hexdigest()
 
