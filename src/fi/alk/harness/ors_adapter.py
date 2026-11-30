@@ -187,7 +187,8 @@ def task_range(handles: list[str], start: int | None, stop: int | None) -> list[
 
 def prompt_blocks(observation: PublicObservation) -> list[dict[str, Any]]:
     """The prompt as ORS Blocks. Text only here; the spec also allows base64 images."""
-    blocks: list[dict[str, Any]] = [{"type": "text", "text": observation.prompt}]
+    # An episode with a customer has no prompt of its own: the customer's opening is the first block.
+    blocks: list[dict[str, Any]] = [{"type": "text", "text": observation.prompt}] if observation.prompt else []
     blocks.extend({"type": "text", "text": message} for message in observation.messages)
     return blocks
 
