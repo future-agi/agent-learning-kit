@@ -1,13 +1,12 @@
 """The SDK talking to the adapter, with no HTTP in between.
 
-Each side has its own tests, which proves each against the specification as I read it. This
-proves them against *each other*: the client's transport is wired straight to the adapter's
-handlers, so a mismatch in a field name, an event order or the reward contract fails here
-rather than on a customer's first call.
+Each side has its own tests. This proves them against *each other*: the client's transport is
+wired straight to the adapter's handlers, so a mismatch in a field name, an event order or the
+reward contract fails here rather than on a customer's first call.
 
-What is still missing is the transport itself -- Platform's HTTP, auth and tenancy. That is
-exactly the seam this test fakes, and the reason it cannot stand in for the pinned reference
-client the plan requires before the API is frozen.
+What is still missing is the transport itself -- Platform's HTTP, auth and tenancy. That is the
+seam this test fakes. `test_ors_reference_conformance.py` is what checks the wire itself
+against models copied from the reference implementation.
 """
 
 from __future__ import annotations
@@ -113,14 +112,11 @@ class _LoopbackTransport:
     ) -> tuple[int, Any]:
         sid = headers.get("X-Session-ID")
         try:
-            if url.endswith("/create_session"):
-                return 200, ors_adapter.create_session(self.store)
             if url.endswith("/create"):
                 session = self.store.require(sid)
                 return 200, ors_adapter.create_episode(session, self._episode_for())
             if url.endswith("/delete"):
-                session = self.store.require(sid)
-                return 200, ors_adapter.delete_episode(session, decision=self._decision())
+                return 200, ors_adapter.delete_episode(self.store, sid)
             if url.endswith("/prompt"):
                 session = self.store.require(sid)
                 return 200, ors_adapter.prompt_blocks(
@@ -129,7 +125,7 @@ class _LoopbackTransport:
             if url.endswith("/task_tools"):
                 session = self.store.require(sid)
                 return 200, ors_adapter.tools_response(
-                    ors_adapter.require_episode(session).observe()
+                    ors_adapter.require_episode(session).observe().tools
                 )
             if url.endswith("/tasks"):
                 return 200, ors_adapter.tasks_response(self.env, list(self.world.rows))
@@ -139,25 +135,27 @@ class _LoopbackTransport:
 
     def stream(
         self, method: str, url: str, *, headers: Mapping[str, str], json_body: Any = None
-    ) -> Iterator[tuple[str, Any]]:
-        """The adapter's SSE text, parsed back the way the real client would parse it."""
-        session = self.store.require(headers.get("X-Session-ID"))
-        body = json_body or {}
-        raw = "".join(
-            ors_adapter.call_events(
-                session,
-                name=str(body.get("name") or ""),
-                arguments=body.get("input") or {},
-                task_id=body.get("task_id"),
+    ) -> Iterator[tuple[str, str]]:
+        """The adapter's SSE text, parsed back the way a client parses it: raw data per event."""
+        if url.endswith("/create_session"):
+            raw = "".join(ors_adapter.create_session(self.store))
+        else:
+            session = self.store.require(headers.get("X-Session-ID"))
+            body = json_body or {}
+            raw = "".join(
+                ors_adapter.call_events(
+                    session,
+                    name=str(body.get("name") or ""),
+                    arguments=body.get("input") or {},
+                    task_id=body.get("task_id"),
+                    grade=lambda episode: self._decision(),
+                )
             )
-        )
-        import json as _json
-
         for block in raw.split("\n\n"):
-            if not block.strip():
+            if not block.strip("\n"):
                 continue
-            fields = dict(line.split(": ", 1) for line in block.strip().split("\n"))
-            yield fields["event"], _json.loads(fields["data"])
+            fields = dict(line.partition(": ")[::2] for line in block.split("\n"))
+            yield fields["event"], fields["data"]
 
 
 def _run(task: str):
