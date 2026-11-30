@@ -430,7 +430,10 @@ def test_public_cases_match_connected_authoring_on_genuine_order_agent(tmp_path)
                 + "Reviewed context: approved source public-policy.",
             }
         )
-        assert not validate_bound_scenario(unrelated, case)
+        # Whether the scenario tests its case is the judge's call; a decided "unrelated" holds it.
+        assert not validate_bound_scenario(
+            unrelated, case, judge=lambda *_: (False, True, "The scenario books a flight.")
+        )
     assert "Tuesday" in public
 
     changed = _reviewed_order_knowledge("Thursday", infer_schema=True)

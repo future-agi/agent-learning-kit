@@ -458,7 +458,11 @@ def test_changed_approved_value_changes_native_bound_fixture(tmp_path, monkeypat
     assert {"source_id": "orders", "page": None, "row": 1} in bound[1]["citations"]
 
 
-def test_design_rejects_unrelated_scenario_with_approved_fixture():
+def test_design_rejects_unrelated_scenario_with_approved_fixture(monkeypatch):
+    from fi.alk.harness import source_grounding
+
+    # Relation to the case is the judge's call.
+    monkeypatch.setattr(source_grounding, "_harness_source_judge", lambda *_: (False, True, "It books a flight."))
     evidence = {
         "cases": [
             {

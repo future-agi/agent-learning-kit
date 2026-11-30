@@ -91,7 +91,7 @@ def open_for_designing(
             out=workspace,
             source_root=None,
             ask=ask,
-            scenario_problem=(lambda args: bind_scenario(evidence, args))
+            scenario_problem=(lambda args: bind_scenario(evidence, args, workspace))
             if evidence
             else None,
             hosted_prompt=hosted_prompt,

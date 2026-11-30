@@ -27,7 +27,7 @@ from ..backends import ToolServer, tool, tool_server
 from ..folder import read_all
 from ..releases import ReleaseError
 from ..scenario import SOURCE_FIXTURE
-from ..source_grounding import INDEPENDENT_SCENARIO_GUIDANCE, unassigned_source_fact, SOURCE_OUTCOME_GUIDANCE, action_code_guidance, bind_source_case, validate_bound_scenario
+from ..source_grounding import INDEPENDENT_SCENARIO_GUIDANCE, unassigned_source_fact, bind_source_case, source_case_refusal, validate_bound_scenario
 from ..tools import schema
 from .workspace import Design, DocumentRecord, ReviewedSourcePin
 
@@ -368,7 +368,7 @@ def source_server(evidence: dict[str, Any]) -> ToolServer:
     return tool_server(name="reviewed_sources", tools=[read_source])
 
 
-def bind_scenario(evidence: dict[str, Any], args: dict[str, Any]) -> str:
+def bind_scenario(evidence: dict[str, Any], args: dict[str, Any], world_root: Path | None = None) -> str:
     fixture = args.get("fixture")
     source = fixture.get(SOURCE_FIXTURE) if isinstance(fixture, dict) else None
     if source is None:
@@ -378,12 +378,9 @@ def bind_scenario(evidence: dict[str, Any], args: dict[str, Any]) -> str:
     if case is None:
         return "Select a reviewed case ID from the cases section of read_source."
     try:
-        args.update(bind_source_case(args, case))
+        args.update(bind_source_case(args, case, world_root=world_root))
     except ValueError as exc:
-        if str(exc) == "source_case_answer_in_situation":
-            return "Keep the expected code in the test and solution. Remove it from the name, heading and caller situation."
-        hint = SOURCE_OUTCOME_GUIDANCE + action_code_guidance([case])
-        return "The scenario is unrelated to its approved source case. Choose an input that triggers the cited rule and assert the required outcome. Keep record codes in their supplied roles. Only name queues, priorities and deadlines supported by the evidence." + (" " + hint if hint else "")
+        return source_case_refusal(exc, case)[1]
     return ""
 
 
@@ -406,7 +403,7 @@ def check_grounded_suite(
                 "design_source_invalid",
                 f"{scenario.name} cites an unapproved source case.",
             )
-        if not validate_bound_scenario(scenario, source):
+        if not validate_bound_scenario(scenario, source, workspace):
             raise ReleaseError(
                 "design_source_invalid",
                 f"{scenario.name} changed its source-grounded semantics.",

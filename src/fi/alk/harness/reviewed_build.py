@@ -21,9 +21,9 @@ from .source_grounding import (
     SOURCE_OUTCOME_GUIDANCE,
     INDEPENDENT_SCENARIO_GUIDANCE,
     unassigned_source_fact,
-    action_code_guidance,
     bind_source_case,
     semantic_source_digest,
+    source_case_refusal,
     validate_bound_scenario,
 )
 
@@ -106,7 +106,9 @@ class ReviewedBuild:
         }
         return [case for case in self.cases if case["id"] not in saved]
 
-    def bind(self, args: dict[str, Any], kept: list[Scenario]) -> dict[str, Any]:
+    def bind(
+        self, args: dict[str, Any], kept: list[Scenario], world_root: Path | None = None
+    ) -> dict[str, Any]:
         fixture = args.get("fixture") or {}
         if not isinstance(fixture, dict):
             raise ReleaseError(
@@ -139,14 +141,9 @@ class ReviewedBuild:
             )
         approved = _sealed_source_case(case)
         try:
-            return bind_source_case(args, approved)
+            return bind_source_case(args, approved, world_root=world_root)
         except ValueError as exc:
-            if str(exc) == "source_case_answer_in_situation":
-                raise ReleaseError(str(exc), "Keep the expected code in the test and solution. Remove it from the name, heading and caller situation.") from None
-            raise ReleaseError(
-                "source_case_unrelated",
-                "The scenario is unrelated to its approved source case. Choose an input that triggers the cited rule and assert the required outcome. Keep record codes in their supplied roles. Only name queues, priorities and deadlines supported by the evidence. " + SOURCE_OUTCOME_GUIDANCE + action_code_guidance([approved]),
-            ) from None
+            raise ReleaseError(*source_case_refusal(exc, approved)) from None
 
     def check_complete(self, scenarios: list[Scenario], workspace: Path) -> None:
         from .proofs import load_proofs
@@ -167,7 +164,7 @@ class ReviewedBuild:
                     "source_suite_invalid",
                     "Each source-backed scenario needs a distinct approved source case.",
                 )
-            if not validate_bound_scenario(scenario, case):
+            if not validate_bound_scenario(scenario, case, workspace):
                 raise ReleaseError(
                     "source_suite_invalid",
                     "The scenario's source-grounded semantics changed.",

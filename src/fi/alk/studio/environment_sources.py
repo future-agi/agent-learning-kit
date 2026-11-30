@@ -536,7 +536,7 @@ def _reseal_scenarios(request: ResealScenariosRequest) -> dict[str, Any]:
                     if (
                         case is None
                         or case != attached
-                        or not validate_bound_scenario(scenario, case)
+                        or not validate_bound_scenario(scenario, case, authoring)
                         or not all(
                             proof.get(k) is True
                             for k in ("holds", "ready", "solvable", "not_vacuous")

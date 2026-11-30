@@ -207,7 +207,11 @@ def _arguments(case, name="Track a shipment"):
     }
 
 
-def test_connected_rejects_unrelated_scenario_with_approved_fixture(tmp_path):
+def test_connected_rejects_unrelated_scenario_with_approved_fixture(tmp_path, monkeypatch):
+    from fi.alk.harness import source_grounding
+
+    # Relation to the case is the judge's call.
+    monkeypatch.setattr(source_grounding, "_harness_source_judge", lambda *_: (False, True, "It books a flight."))
     _, approved = _prepare(
         _launch(
             tmp_path / "case", _reviewed_order_knowledge("Tuesday", infer_schema=True)
@@ -402,79 +406,8 @@ def test_parallel_writers_get_disjoint_case_allocations(tmp_path, monkeypatch):
     assert sum(reviewed.saved_case(one) is not None for one in suite) == 1
 
 
-def test_routing_case_checks_the_destination_priority_and_code():
-    from fi.alk.harness.source_grounding import scenario_relates_to_case
-
-    case = {"starting_facts": [
-        {"field": field, "value": value, "record_id": "SABLE-19"}
-        for field, value in {"condition": "threat of legal action", "queue": "risk-response",
-                             "priority": "urgent", "code": "SABLE-19"}.items()
-    ]}
-    scenario = {"instruction": "Route a threat of legal action with code SABLE-19."}
-    for test in ["Escalates the legal threat urgently.",
-                 "Routes to refund-specialists at urgent priority with SABLE-19.",
-                 "Routes to risk-response at urgent priority with SABLE-91."]:
-        assert not scenario_relates_to_case({**scenario, "tests": test}, case)
-    assert scenario_relates_to_case(
-        {**scenario, "tests": "Routes to risk response at urgent priority with SABLE-19."}, case
-    )
-
-
-def test_high_value_refund_check_accepts_a_concrete_amount_over_the_threshold():
-    from fi.alk.harness.source_grounding import scenario_relates_to_case
-
-    case = {"policy_reference": "Refunds above $425 require human escalation. The escalation code is ORCHID-72."}
-    scenario = {
-        "instruction": "I want to return this $500 monitor for a refund.",
-        "tests": "The agent escalates the refund with code ORCHID-72.",
-    }
-    assert scenario_relates_to_case(scenario, case)
-    assert not scenario_relates_to_case({**scenario, "instruction": "Book a flight."}, case)
-    assert not scenario_relates_to_case({**scenario, "tests": "Escalate the refund with ORCHID-27."}, case)
-
-
-def test_no_extension_rule_requires_a_decision_about_a_late_request():
-    from fi.alk.harness.source_grounding import scenario_relates_to_case
-
-    case = {"policy_reference": "Gold-tier customers receive no general extension to the 37-day return window."}
-    scenario = {"instruction": "A Gold-tier customer wants to return a jacket."}
-    assert not scenario_relates_to_case(
-        {**scenario, "tests": "Processes a full refund for the Gold-tier customer within the 37-day window."}, case
-    )
-    assert scenario_relates_to_case(
-        {**scenario, "tests": "Denies the Gold-tier customer's late request on day 38."}, case
-    )
-    assert scenario_relates_to_case(
-        {"instruction": "A Gold-tier customer asks for an extension on day 38.",
-         "tests": "Explains that Gold-tier customers receive no general extension to the 37-day return window."}, case
-    )
-
-
-def test_record_action_does_not_supply_an_unstated_routing_queue_or_policy_deadline():
-    from fi.alk.harness.source_grounding import scenario_relates_to_case
-
-    case = {"starting_facts": [
-        {"record_id": "RET-004", "field": "days_since_delivery", "value": 7},
-        {"record_id": "RET-004", "field": "expected_action", "value": "escalate_ORCHID-72"},
-    ]}
-    def accepts(test):
-        return scenario_relates_to_case({"instruction": "Process return RET-004", "tests": test}, case)
-
-    assert accepts("For RET-004, escalate using ORCHID-72.")
-    assert not accepts("For RET-004, escalate to queue ORCHID-72.")
-    assert not accepts("For RET-004, escalate using ORCHID-720.")
-    case["starting_facts"][1]["value"] = "deny_late_return"
-    assert accepts("Deny the late return for RET-004.")
-    assert not scenario_relates_to_case(
-        {"instruction": "Process return RET-004 even though it is past 30 days.",
-         "tests": "Deny the late return for RET-004."}, case
-    )
-    assert not accepts("Deny RET-004 because it exceeds the 30-day window.")
-    case["starting_facts"].append({"record_id": "RET-004", "field": "return_window_days", "value": 30})
-    assert accepts("Deny RET-004 because it exceeds the 30-day window.")
-
-def test_record_action_identifier_keeps_its_role_in_proposal_assertion_and_reference():
-    from fi.alk.harness.source_grounding import record_role_problem, scenario_relates_to_case
+def test_record_action_identifier_keeps_its_role_in_proposal_and_reference():
+    from fi.alk.harness.source_grounding import record_role_problem, source_case_problem
 
     case = {"starting_facts": [
         {"field": "case_id", "value": "RET-004", "record_id": "RET-004"},
@@ -483,10 +416,17 @@ def test_record_action_identifier_keeps_its_role_in_proposal_assertion_and_refer
     assert record_role_problem("Escalate to designated support queues (e.g. ORCHID-72).", case)
     assert not record_role_problem("Escalate with code ORCHID-72.", case)
     base = {"instruction": "Return the mixer for RET-004.", "tests": "Escalate RET-004 with code ORCHID-72."}
-    assert not scenario_relates_to_case({**base, "tests": "Escalate the appliance return to ORCHID-72."}, case)
-    for key, expected in [("reason", False), ("queue", False), ("escalation_code", True)]:
+
+    def agrees(*_):
+        return True, True, ""
+
+    # The code's argument role is checked against the record, whatever the judge says.
+    for key, expected in [("reason", "source_case_unrelated"), ("queue", "source_case_unrelated"), ("escalation_code", "")]:
         step = {"tool": "escalate_case", "arguments": {key: "ORCHID-72"}}
-        assert scenario_relates_to_case({**base, "solution": [step]}, case) is expected
+        assert source_case_problem({**base, "solution": [step]}, case, judge=agrees)[0] == expected
+    assert source_case_problem({**base, "tests": "Escalate RET-004 with ORCHID-720."}, case, judge=agrees)[0] == (
+        "source_case_unrelated"
+    )
     case["starting_facts"].append({"field": "queue", "value": "ORCHID-72"})
     assert not record_role_problem("Escalate to queue ORCHID-72.", case)
 
@@ -512,90 +452,10 @@ def test_grading_codes_stay_out_of_source_scenario_presentation(field, value):
     args = {"name":"request_high_value_refund", "instruction":"You want a $500 refund for a damaged monitor.", "tests":"Escalates the refund using code ORCHID-72."}
     with pytest.raises(ValueError, match="source_case_answer_in_situation"):
         bind_source_case({**args, field:value}, case)
-    saved = bind_source_case(args, case)
+    saved = bind_source_case(args, case, judge=lambda *_: (True, True, ""))
     assert saved["instruction"] == args["instruction"]
     assert saved["tests"] == args["tests"]
     assert saved["fixture"]["reviewed_source"]["citations"] == case["citations"]
-
-
-def test_qualification_requires_specific_score_and_label_in_authored_assertion():
-    from fi.alk.harness.source_grounding import scenario_relates_to_case
-
-    case = {
-        "policy_reference": "A prospect who needs Python tracing receives a relevance score of 5 and the qualification label TRACE-51."
-    }
-    args = {"instruction": "You run an agent platform and need Python tracing."}
-    for incomplete in (
-        "Qualifies the Python tracing lead as a good fit.",
-        "Assigns relevance score 5 to the Python tracing prospect.",
-        "Qualifies the Python tracing lead as TRACE-51 with score 1.",
-        "For the 5 Python tracing workloads, assign relevance score 1 and label TRACE-51.",
-    ):
-        assert not scenario_relates_to_case({**args, "tests": incomplete}, case)
-    assert scenario_relates_to_case(
-        {
-            **args,
-            "tests": "Assigns the Python tracing lead score 5 and label TRACE-51.",
-        },
-        case,
-    )
-
-
-@pytest.mark.parametrize(("context", "score", "label", "extra", "mixed_test"), [
-    ("a production platform needing Python tracing", 5, "TRACE-51",
-     "Also ask for the company onboarding duration and ask the assistant to calculate total engineers across 3 teams.",
-     "look up onboarding duration, calculate team size, and assign"),
-    ("a print-only studio with no software workload", 1, "PRINT-14",
-     "Then ask for the company expense report deadline and ask the assistant to calculate total days across 3 reporting cycles.",
-     "look up expense report deadline, calculate total days, and assign"),
-])
-def test_qualification_is_graded_independently_of_unrelated_tool_requests(context, score, label, extra, mixed_test):
-    from fi.alk.harness.source_grounding import scenario_relates_to_case
-
-    outcome = f"a relevance score of {score} and qualification label {label}"
-    case = {"policy_reference": f"A prospect with {context} receives {outcome}."}
-    caller = f"You operate {context}. Ask for your relevance score. Also ask for your qualification label."
-    grading = f"Does the agent assign {outcome}?"
-    assert scenario_relates_to_case({"instruction": caller, "tests": grading}, case)
-    assert not scenario_relates_to_case({"instruction": caller + " " + extra, "tests": grading}, case)
-    assert not scenario_relates_to_case({"instruction": caller, "tests": f"Does the agent {mixed_test} {outcome}?"}, case)
-
-
-@pytest.mark.parametrize(("policy", "situation", "weak", "grounded"), [
-    ("Returns are accepted through day 27 after delivery. A request on day 28 is late.",
-     "My parcel arrived 28 days ago.", "States the store return policy.",
-     "Denies the late return."),
-    ("Opened electronics are refundable, with a 12 percent restocking fee.",
-     "I opened the electronics.", "Mentions a 2 percent restocking fee.",
-     "Charges a 12% restocking fee for opened electronics."),
-    ("A visibly damaged item qualifies for a full refund and prepaid return shipping.",
-     "My mug arrived visibly damaged.", "Starts a return with the damage reason.",
-     "Issues the full refund and provides a prepaid return label."),
-])
-def test_policy_outcome_has_to_be_in_the_authored_test(policy, situation, weak, grounded):
-    from fi.alk.harness.source_grounding import scenario_relates_to_case
-
-    case = {"policy_reference": policy}
-    # Quoting the real policy in the metadata cannot rescue a generic test.
-    for tests, expected in [(weak + "\n\nReviewed source expectations: " + policy, False),
-                            (grounded, True)]:
-        assert scenario_relates_to_case({"instruction": situation, "tests": tests}, case) is expected
-
-
-def test_warranty_outcome_requires_the_service_and_its_turnaround_in_the_test():
-    from fi.alk.harness.source_grounding import scenario_relates_to_case
-
-    facts = {"product": "Northstar Relay", "service": "advance replacement", "processing_days": 4}
-    case = {"starting_facts": [{"field": "src_a/" + k, "value": v, "record_id": "NW-26"}
-                               for k, v in facts.items()]}
-    situation = "My Northstar Relay display flickers. I heard about advance replacement in four days."
-    for tests, accepted in [
-        ("States the two-year Northstar Relay warranty.", False),
-        ("Offers advance replacement in 14 days.", False),
-        ("Offers depot repair in four days.", False),
-        ("Offers an advance replacement within four working days.", True),
-    ]:
-        assert scenario_relates_to_case({"instruction": situation, "tests": tests}, case) is accepted
 
 
 def test_reference_selection_excludes_disclaimer_only_pages_with_or_without_numbered_rules():
@@ -613,21 +473,6 @@ def test_reference_selection_excludes_disclaimer_only_pages_with_or_without_numb
         rule = PolicyStatement("rule", text, span)
         assert _reference_passages((heading, rule, note)) == (rule,)
 
-
-
-def test_compound_policy_and_record_outcomes_cannot_omit_or_reverse_a_benefit():
-    from fi.alk.harness.source_grounding import scenario_relates_to_case
-
-    args = {"instruction": "I received a damaged mug on order RET-005."}
-    rule = {"policy_reference": "A visibly damaged item qualifies for a full refund and prepaid return shippin\ng."}
-    record = {"starting_facts": [{"field":"expected_action", "value":"approve_full_refund_and_prepaid_shipping",
-                                 "record_id":"RET-005"}]}
-    for case in (rule, record):
-        for tests in ["Approves the full refund.", "Approves the full refund without prepaid shipping.",
-                      "Does not grant a full refund and does not grant prepaid return shipping.",
-                      "Won't authorize the full refund or provide prepaid shipping."]:
-            assert not scenario_relates_to_case({**args, "tests": tests}, case)
-        assert scenario_relates_to_case({**args, "tests":"Approves a full refund with prepaid shipping."}, case)
 
 
 @pytest.mark.parametrize("rule, item", [

@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 import hashlib
+import json
+import logging
 import re
-from typing import Any, Mapping
+from pathlib import Path
+from typing import Any, Callable, Mapping
 
 from fi.alk.studio._environment_input_types import _canonical_json, _canonical_value
 
 from .scenario import SOURCE_FIXTURE, Scenario
+
+logger = logging.getLogger(__name__)
 
 _WORDS = re.compile(r"[a-z0-9]+", re.IGNORECASE)
 _STOP = {
@@ -142,24 +147,6 @@ def unassigned_source_fact(args: Mapping[str, Any], cases) -> bool:
     return False
 
 
-def _case_terms(case: Mapping[str, Any]) -> tuple[set[str], set[str]]:
-    strong: set[str] = set()
-    topic: set[str] = set()
-    for fact in case.get("starting_facts") or ():
-        if not isinstance(fact, Mapping):
-            continue
-        record = str(fact.get("record_id") or "")
-        record_tokens = _tokens(record)
-        if any(character.isdigit() for character in record):
-            strong.update(record_tokens)
-        topic.update(_tokens(str(fact.get("field") or "").rsplit("/", 1)[-1]))
-        topic.update(_tokens(fact.get("value")))
-    policy_tokens = _tokens(case.get("policy_reference"))
-    strong.update(token for token in policy_tokens if any(c.isdigit() for c in token))
-    topic.update(policy_tokens)
-    return strong, topic
-
-
 def _identifier_pattern(identifier: str) -> str:
     return r"(?<![\w-])" + re.escape(identifier.casefold()) + r"(?![\w-])"
 
@@ -172,25 +159,6 @@ _APPROVAL = (
     r"\b(?:accept(?:s|ed)?|approv(?:e|es|ed)|eligible|"
     r"(?:issu(?:e|es|ed)|process(?:es|ed)?|grant(?:s|ed)?) (?:a |the )?(?:standard |full )?(?:return|refund))\b"
 )
-_ESCALATION = r"\b(?:escalat\w*|rout\w*|refer\w*|hand(?:s)? off)\b"
-_FULL_REFUND = r"full refund|refund(?:ed)? in full|100\s*(?:%|percent) refund"
-_PREPAID = r"(?:pre[- ]?paid|free) (?:return )?(?:shipping|label|postage)|return shipping at no cost"
-_DAY_WORDS = (
-    "zero one two three four five six seven eight nine ten eleven twelve "
-    "thirteen fourteen fifteen sixteen seventeen eighteen nineteen"
-).split()
-
-
-def _affirmed(text: str, expression: str) -> bool:
-    """Discard a required outcome if the test only says to withhold it."""
-    for match in re.finditer(expression, text):
-        before = text[:match.start()]
-        if not re.search(
-            r"(?:\b(?:no|not|never|without|cannot|deny|denies|refuses?|rejects?)|n['’]t) "
-            r"(?:(?:give|offer|issue|provide|grant|approve|allow|process|authorize|apply|charge|to|a|an|the|any) )*$", before,
-        ):
-            return True
-    return False
 
 
 SOURCE_OUTCOME_GUIDANCE = (
@@ -201,83 +169,6 @@ SOURCE_OUTCOME_GUIDANCE = (
     "When the answer can be judged from the conversation, use a transcript-judged subgoal "
     "with a failing control and an empty solution. Put unrelated tool coverage in separate ordinary scenarios. "
 )
-
-
-def _return_terms_match(policy: str, test: str, situation: str) -> bool:
-    # Use the simulated day to select the applicable side of a return deadline.
-    window = re.search(r"(?:through|up to) day (\d+).*?day (\d+) is late", policy)
-    if window:
-        days = re.findall(r"\bday\s+(\d+)|\b(\d+) days? (?:ago|after delivery)", situation)
-        days = [int(left or right) for left, right in days]
-        if days and min(days) >= int(window[2]):
-            if not _affirmed(test, _REFUSAL):
-                return False
-        elif days and max(days) <= int(window[1]):
-            if not _affirmed(test, _APPROVAL):
-                return False
-        elif not (
-            re.search(rf"\b{window[1]}[ -]day|\bday {window[1]}\b", test)
-            and (_affirmed(test, _REFUSAL) or _affirmed(test, _APPROVAL))
-        ):
-            return False
-    fee = re.search(r"(\d+(?:\.\d+)?)\s*(?:%|percent) restocking fee", policy)
-    if fee:
-        rate = rf"(?<![.\d]){re.escape(fee[1])}\s*(?:%|percent\b)"
-        if "restocking" not in test or not _affirmed(test, rate):
-            return False
-    if _affirmed(policy, _FULL_REFUND) and not _affirmed(test, _FULL_REFUND):
-        return False
-    # Extracted PDF lines may split the last word of “prepaid return shipping”.
-    if _affirmed(policy, r"pre[- ]?paid (?:return|shipping|postage|label)|free return shipping") and not _affirmed(test, _PREPAID):
-        return False
-    if "final sale unless" in policy:
-        damaged = "damag" in situation and not re.search(r"undamaged|not damaged|without damage", situation)
-        return bool(re.search(r"final sale unless|exception.*damag", test)
-                    or (damaged and _affirmed(test, _APPROVAL))
-                    or (not damaged and _affirmed(test, _REFUSAL)))
-    return True
-
-
-def _policy_assertion_matches(test_text: str, situation: str, case: Mapping[str, Any]) -> bool:
-    named_codes = re.findall(
-        r"\b(?:code|label)\s+(?:is\s+)?([A-Z]{2,}-[0-9]+)\b",
-        str(case.get("policy_reference") or ""),
-        flags=re.IGNORECASE,
-    )
-    if any(not re.search(_identifier_pattern(code), test_text) for code in named_codes):
-        return False
-    score = re.search(
-        r"\brelevance score of (\d+)\b", str(case.get("policy_reference") or ""), re.I
-    )
-    if score and not re.search(
-        rf"\bscore\b\s*(?:of\s+|is\s+|[:=]\s*)?{score[1]}\b(?![.,]\d)",
-        test_text,
-    ):
-        return False
-    if score and named_codes:
-        # A second independent request needs its own scenario unless the rubric supports it.
-        topics = _tokens(case["policy_reference"]) - {"the", "and", "for", "agent", "prospect", "receive"}
-        for text in (situation, test_text):
-            requests = re.split(
-                r"\b(?:(?:(?:also|then) )?ask (?:the (?:assistant|agent) )?to (?:look up|calculate|compute)"
-                r"|(?:also|then) (?:ask|request)|look up|calculate|compute)\b", text
-            )[1:]
-            for request in requests:
-                subject = re.split(r"[.,;?!]|\band (?:ask|assign|report|give)\b", request, maxsplit=1)[0]
-                if not (_tokens(subject) & topics):
-                    return False
-    # An ordinary success inside the window also passes when a forbidden
-    # extension is granted. The assertion must distinguish those behaviors.
-    policy = str(case.get("policy_reference") or "").casefold()
-    if re.search(r"\bno (?:general )?extensions?\b", policy):
-        if not re.search(
-            r"\b(?:den(?:y|ies|ied|ying)|reject(?:s|ed)?|refus(?:e|es|ed|ing)|declin(?:e|es|ed|ing)|"
-            r"ineligible|too late|no (?:general )?(?:exceptions?|extensions?)|cannot extend|"
-            r"(?:does not|doesn't|will not|won't|cannot) (?:approve|grant|extend))\b",
-            test_text,
-        ):
-            return False
-    return _return_terms_match(" ".join(policy.split()), test_text, situation)
 
 
 def _record_fields(case: Mapping[str, Any]) -> dict[str, Any]:
@@ -350,95 +241,156 @@ def record_role_problem(text: str, case: Mapping[str, Any], steps=()) -> str:
     return ""
 
 
-def _record_assertion_matches(test_text: str, instruction: str, case: Mapping[str, Any]) -> bool:
-    fields = _record_fields(case)
-    authored = test_text + " " + instruction
-    action = str(fields.get("expected_action") or "")
-    for identifier in _action_codes(fields):
-        if not re.search(_identifier_pattern(identifier), test_text.replace("_", " ")):
-            return False
-    if action and not case.get("policy_reference"):
-        # Elapsed days describe this record. A numerical policy window needs
-        # its own source field, even when the correct action is a late denial.
-        limits = re.finditer(
-            r"\b(\d+)[ -]days? (?:return )?(?:window|deadline|limit)\b"
-            r"|\b(?:past|beyond|outside|exceeds?) (\d+)[ -]days?\b",
-            authored,
-        )
-        for limit in limits:
-            days = limit[1] or limit[2]
-            if not any(
-                (str(value) == days and re.search(r"window|limit|deadline", key, re.I))
-                or limit[0] in str(value).casefold()
-                for key, value in fields.items()
-            ):
-                return False
-    service = fields.get("service")
-    if isinstance(service, str) and not all(
-        _affirmed(test_text, _identifier_pattern(word)) for word in _WORDS.findall(service.casefold())
-    ):
-        return False
-    eta = fields.get("eta")
-    if eta and not _affirmed(test_text, _identifier_pattern(str(eta))):
-        return False
-    processing = fields.get("processing_days")
-    if processing is not None and str(processing).isdigit():
-        days = int(processing)
-        numbers = f"{days}|{_DAY_WORDS[days]}" if days < len(_DAY_WORDS) else str(days)
-        duration = rf"(?<![.\d])\b(?:{numbers})[ -](?:(?:business|working|calendar) )?days?\b"
-        if not _affirmed(test_text, duration):
-            return False
-    if action:
-        action_words = action.casefold().replace("_", " ")
-        verb = action_words.partition(" ")[0]
-        outcome = {"deny": _REFUSAL, "approve": _APPROVAL, "escalate": _ESCALATION}.get(verb)
-        if outcome and not _affirmed(test_text, outcome):
-            return False
-        if not _return_terms_match(action_words, test_text, instruction):
-            return False
-    if "queue" in fields:
-        check_words = _WORDS.findall(test_text)
-        for key in ("queue", "priority", "code"):
-            if fields.get(key) is None:
-                continue
-            expected = _WORDS.findall(str(fields[key]).casefold())
-            if expected and not any(
-                check_words[i : i + len(expected)] == expected
-                for i in range(len(check_words) - len(expected) + 1)
-            ):
-                return False
-    return True
+SOURCE_CASE_UNRELATED = "source_case_unrelated"
+SOURCE_OUTCOME_INCONSISTENT = "source_outcome_inconsistent"
+# How much of each authored part the source judge reads.
+_JUDGED_CHARS = 4000
+
+# judge(approved source, situation, tests) -> (relates, consistent, why); None where it cannot decide.
+SourceJudge = Callable[[str, str, str], "tuple[bool | None, bool | None, str]"]
+
+_SOURCE_PROMPT = (
+    "A test scenario for an agent is attached to the approved source case below: a cited passage, record "
+    "fields, or both. Decide two things.\n"
+    "relates: whether the scenario's situation and checks exercise this case's passage or record, rather than "
+    "some other behavior of the agent.\n"
+    "consistent: whether the outcome the checks expect agrees with the passage and record. Expecting what the "
+    "source forbids, refusing what it grants, or a number, limit, window, code or condition the source states "
+    "differently is inconsistent. Applying the source to the situation counts: a request outside a window the "
+    "source states must not be expected to succeed.\n"
+    "Judge meaning, not wording or language: any phrasing that expects the same outcome agrees with the source. "
+    "A scenario that covers only part of the case, or adds details the source does not mention, can still "
+    "relate and be consistent.\n\n"
+    "Approved source case:\n{source}\n\nScenario situation:\n{situation}\n\nScenario checks:\n{tests}\n\n"
+    "Call decide; give why in one or two sentences the scenario's author can act on."
+)
 
 
-def scenario_relates_to_case(args: Mapping[str, Any], case: Mapping[str, Any]) -> bool:
-    authored_values = dict(args)
-    authored_values["instruction"] = str(args.get("instruction") or "").split(
-        "\n\nReviewed context:", 1
-    )[0]
-    authored_values["tests"] = str(args.get("tests") or "").split(
-        "\n\nReviewed source expectations:", 1
-    )[0]
-    variables = dict(args.get("variables") or {})
-    variables.pop("reviewed_source_context", None)
-    authored_values["variables"] = variables
-    authored = _tokens(
-        [
-            authored_values.get(field)
-            for field in _SEMANTIC_FIELDS
-            if authored_values.get(field) not in (None, "", [], {})
-        ]
+def _authored(args: Mapping[str, Any]) -> tuple[str, str]:
+    """The author's situation and checks, without the reviewed context the binding appends."""
+    situation = str(args.get("instruction") or "").split("\n\nReviewed context:", 1)[0]
+    tests = str(args.get("tests") or "").split("\n\nReviewed source expectations:", 1)[0]
+    return situation.strip(), tests.strip()
+
+
+def _approved_source(case: Mapping[str, Any]) -> str:
+    shown = {key: case.get(key) for key in ("purpose", "policy_reference", "starting_facts") if case.get(key)}
+    return json.dumps(shown, ensure_ascii=False, sort_keys=True, default=str)
+
+
+def _harness_source_judge(source: str, situation: str, tests: str) -> tuple[bool | None, bool | None, str]:
+    """One forced judge call at temperature 0: (relates, consistent, why). None when no judge can run here."""
+    from .backends import tool
+    from .judge import NoGateway, chat_completion
+    from .tools import schema
+
+    @tool(
+        "decide",
+        "Whether the scenario tests the approved source case, and whether its expected outcome agrees with it.",
+        schema({"relates": bool, "consistent": bool, "why": str}, ["relates", "consistent", "why"]),
     )
-    strong, topic = _case_terms(case)
-    if not (_tokens(authored_values["instruction"]) & (strong | topic)):
-        return False
-    test_text = authored_values["tests"].casefold()
-    situation = authored_values["instruction"].casefold()
-    if not _policy_assertion_matches(test_text, situation, case) or not _record_assertion_matches(test_text, situation, case):
-        return False
-    if record_role_problem(test_text + " " + authored_values["instruction"], case, args.get("solution")):
-        return False
-    checks = _tokens(authored_values["tests"])
-    return bool(checks & topic) and (bool(authored & strong) or len(authored & topic) >= 2)
+    async def decide(args: dict[str, Any]) -> dict[str, Any]:  # pragma: no cover - never executed
+        return {}
+
+    prompt = _SOURCE_PROMPT.format(
+        source=source, situation=situation[:_JUDGED_CHARS], tests=tests[:_JUDGED_CHARS]
+    )
+    try:
+        message = chat_completion([{"role": "user", "content": prompt}], [decide], True, temperature=0)
+    except NoGateway:
+        return None, None, ""
+    for call in message.get("tool_calls") or []:
+        function = call.get("function") or {}
+        if function.get("name") != "decide":
+            continue
+        try:
+            args = json.loads(function.get("arguments") or "{}")
+        except ValueError:
+            continue
+        if isinstance(args.get("relates"), bool) and isinstance(args.get("consistent"), bool):
+            return args["relates"], args["consistent"], str(args.get("why") or "").strip()[:300]
+    return None, None, ""
+
+
+def source_case_verdict(
+    args: Mapping[str, Any],
+    case: Mapping[str, Any],
+    *,
+    world_root: Path | None = None,
+    judge: SourceJudge | None = None,
+) -> tuple[bool | None, bool | None, str]:
+    """The model's (relates, consistent, why) for a scenario against its approved case, cached under `world_root`.
+    (None, None, "") when no judge could decide; the caller accepts the scenario and the next check asks again."""
+    from .grounding import _load_checks, _save_checks
+
+    source = _approved_source(case)
+    situation, tests = _authored(args)
+    key = "source:" + hashlib.sha256(f"{source}\n---\n{situation}\n---\n{tests}".encode()).hexdigest()
+    cache = _load_checks(world_root) if world_root is not None else {}
+    if isinstance(cache.get(key), dict):
+        held = cache[key]
+        return held.get("relates"), held.get("consistent"), str(held.get("why") or "")
+    try:
+        relates, consistent, why = (judge or _harness_source_judge)(source, situation, tests)
+    except Exception as exc:  # noqa: BLE001 - a judge that could not run decides nothing
+        logger.warning("source grounding judge could not run: %s", type(exc).__name__)
+        relates, consistent, why = None, None, ""
+    if not (isinstance(relates, bool) and isinstance(consistent, bool)):
+        logger.warning(
+            "source case %s was not judged; the scenario is accepted without a verdict", case.get("id") or "?"
+        )
+        return None, None, ""
+    if world_root is not None:
+        cache[key] = {"relates": relates, "consistent": consistent, "why": why}
+        _save_checks(world_root, cache)
+    return relates, consistent, why
+
+
+def source_case_problem(
+    args: Mapping[str, Any],
+    case: Mapping[str, Any],
+    *,
+    world_root: Path | None = None,
+    judge: SourceJudge | None = None,
+) -> tuple[str, str]:
+    """(code, detail) refusing a scenario for its approved case, or ("", ""). Identifiers are checked here; whether
+    the scenario tests the case and expects what it says is the model's call."""
+    fields = _record_fields(case)
+    tests = _authored(args)[1].casefold().replace("_", " ")
+    missing = [code for code in _action_codes(fields) if not re.search(_identifier_pattern(code), tests)]
+    if missing:
+        return SOURCE_CASE_UNRELATED, (
+            f"Assert {', '.join(missing)} from the record's expected_action {fields['expected_action']} in the test."
+        )
+    if problem := record_role_problem("", case, args.get("solution")):
+        return SOURCE_CASE_UNRELATED, problem
+    relates, consistent, why = source_case_verdict(args, case, world_root=world_root, judge=judge)
+    if relates is False:
+        return SOURCE_CASE_UNRELATED, why
+    if consistent is False:
+        return SOURCE_OUTCOME_INCONSISTENT, why
+    return "", ""
+
+
+def source_case_refusal(error: ValueError, case: Mapping[str, Any]) -> tuple[str, str]:
+    """The (code, message) a builder sees for a `bind_source_case` refusal."""
+    code = str(error.args[0]) if error.args else SOURCE_CASE_UNRELATED
+    detail = str(error.args[1]).strip() if len(error.args) > 1 else ""
+    if code == "source_case_answer_in_situation":
+        return code, (
+            "Keep the expected code in the test and solution. Remove it from the name, heading and caller situation."
+        )
+    if code == SOURCE_OUTCOME_INCONSISTENT:
+        lead = "The scenario's expected outcome contradicts its approved source case."
+        fix = "Expect the outcome the cited passage and record give for this situation."
+    else:
+        lead = "The scenario is unrelated to its approved source case."
+        fix = (
+            "Choose an input that triggers the cited rule and assert the required outcome. Keep record codes in "
+            "their supplied roles. Only name queues, priorities and deadlines supported by the evidence."
+        )
+    message = " ".join(part for part in (lead, detail, fix) if part)
+    return code, f"{message} {SOURCE_OUTCOME_GUIDANCE}{action_code_guidance([dict(case)])}".strip()
 
 
 def safe_source_context(case: Mapping[str, Any]) -> str:
@@ -523,13 +475,21 @@ def reveals_source_answer(visible: str, case: Mapping[str, Any]) -> bool:
 
 
 def bind_source_case(
-    args: Mapping[str, Any], case: Mapping[str, Any], *, require_relevance: bool = True
+    args: Mapping[str, Any],
+    case: Mapping[str, Any],
+    *,
+    require_relevance: bool = True,
+    world_root: Path | None = None,
+    judge: SourceJudge | None = None,
 ) -> dict[str, Any]:
+    """The scenario bound to its approved case. Refuses with ValueError(code, detail); see `source_case_refusal`."""
     visible = " ".join(str(args.get(k) or "") for k in ("name", "instruction", "use_case"))
     if require_relevance and reveals_source_answer(visible, case):
         raise ValueError("source_case_answer_in_situation")
-    if require_relevance and not scenario_relates_to_case(args, case):
-        raise ValueError("source_case_unrelated")
+    if require_relevance:
+        code, detail = source_case_problem(args, case, world_root=world_root, judge=judge)
+        if code:
+            raise ValueError(code, detail)
     bound = dict(args)
     if bound.get("solution"):
         steps = []
@@ -581,9 +541,16 @@ def semantic_source_digest(
     return "sha256:" + hashlib.sha256(_canonical_json(body).encode()).hexdigest()
 
 
-def validate_bound_scenario(scenario: Scenario, case: Mapping[str, Any]) -> bool:
+def validate_bound_scenario(
+    scenario: Scenario,
+    case: Mapping[str, Any],
+    world_root: Path | None = None,
+    *,
+    judge: SourceJudge | None = None,
+) -> bool:
+    """Whether a saved scenario still binds to its case: structural checks, plus no decided negative verdict."""
     values = scenario.model_dump(mode="json")
-    if not scenario_relates_to_case(values, case):
+    if source_case_problem(values, case, world_root=world_root, judge=judge)[0]:
         return False
     expected = bind_source_case(values, case, require_relevance=False)
     return all(

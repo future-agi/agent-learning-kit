@@ -3741,7 +3741,8 @@ def scenario_tools(
             args = {**args, "solution": []}
 
         if scenario_problem:
-            problem = scenario_problem(args)
+            # The source binding may ask the judge's model; other writers keep running meanwhile.
+            problem = await asyncio.to_thread(scenario_problem, args)
             if problem:
                 return _refuse(problem)
         # A taken name is refused before anything costly runs (a pre-run conversation, the proof).
@@ -3763,7 +3764,7 @@ def scenario_tools(
         async with admitting:
             if reviewed is not None:
                 try:
-                    args = reviewed.bind(args, kept)
+                    args = await asyncio.to_thread(reviewed.bind, args, kept, world_root)
                 except ReleaseError as exc:
                     return _refuse(str(exc))
             return await admit(args, _refuse)
