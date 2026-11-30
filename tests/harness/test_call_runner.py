@@ -2056,6 +2056,8 @@ class _FakeConnection:
 
     def execute(self, statement: str, params: Any = None) -> _FakeCursor:
         self.executed.append(statement)
+        if "_alk_trace_failures" in statement:  # no call ran untraced
+            return _FakeCursor([(False,)], ["present"])
         if "to_regclass" in statement:
             # A world without the trial tables yet: the catalog read finds none of their columns.
             return _FakeCursor([], ["relname", "attname"])
@@ -3363,7 +3365,7 @@ def test_a_hand_off_record_among_the_agent_s_calls_takes_no_action_id_and_moves_
         Call(name="Approvals worker", arguments={}, delegated_to="Approvals worker", handoff=True),
         Call(name="request_approval", arguments={}, ok=True, at=1.0),
     )
-    monkeypatch.setattr(runner, "_collect_calls", lambda _runtime: calls)
+    monkeypatch.setattr(runner, "_collect_calls", lambda _runtime, **_: calls)
     _run(
         runner,
         _FakeScenario("k1"),
@@ -4192,6 +4194,7 @@ def test_a_shared_worker_never_bypasses() -> None:
 def test_a_door_row_from_before_channels_is_not_a_bypass(monkeypatch) -> None:
     rows = [{"name": "issue_refund", "arguments": {}, "ok": True, "at": 1.0}]
     monkeypatch.setattr(cr, "read_tool_trace", lambda _address: rows)
+    monkeypatch.setattr(cr, "_trace_failures", lambda _address: 0)  # no call ran untraced
     monkeypatch.setattr(cr, "_find_postgres_endpoint", lambda _runtime: type("E", (), {"address": "x"})())
     (call,) = cr.collect_tool_trace_calls(object())
     assert call.channel is None
@@ -5011,6 +5014,95 @@ def test_a_langchain_span_whose_input_is_the_arguments_text_pairs_with_the_agent
     assert evidence_notices(log, calls, {"get_order_status", "cancel_order"}) == []
 
 
+def test_a_langchain_span_that_wraps_a_plain_answer_is_the_agent_s_own_call_once():
+    import tempfile
+
+    from fi.alk.harness.call_runner import _with_span_calls, evidence_notices
+
+    arguments = {"booking_id": "HB-5002"}
+    answer = {"found": True, "booking_id": "HB-5002"}
+    span = {"name": "lookup_booking", "arguments": {"input": repr(arguments)},
+            "output": json.dumps({"output": repr(answer)}), "is_error": False, "source": "otel",
+            "at": 10.0, "ended_at": 10.1, "event_id": "e1"}
+    reported = [Call(name="lookup_booking", arguments=dict(arguments), ok=True, at=11.0, result=dict(answer))]
+    with tempfile.TemporaryDirectory() as folder:
+        trace = Path(folder) / "agent-tool-calls.jsonl"
+        trace.write_text(json.dumps(span) + "\n")
+        calls = _with_span_calls(reported, _runtime(metadata={"tool_trace_path": str(trace)}))
+
+    assert [call.name for call in calls] == ["lookup_booking"]
+    assert calls[0].arguments == arguments and calls[0].result == answer
+    log = [{"name": "lookup_booking", "actor_id": "agent", "outcome": "committed"}]
+    assert evidence_notices(log, calls, {"lookup_booking"}) == []
+
+
+def test_traceai_langchain_spans_of_tools_that_return_a_list_and_a_dict_are_the_agent_s_own_calls_once(tmp_path):
+    from fi.alk.harness import tool_evidence as evidence
+    from fi.alk.harness.call_runner import collect_seam_calls, evidence_notices
+
+    rooms = [{"city": "Porto", "hotel_id": "H-POR-1", "name": "Harbor Porto Ribeira", "nightly_rate": 180,
+              "rooms_left": 2}]
+    booking = {"booking_id": "HB-7001", "check_in": "2026-11-02", "found": True, "guest": "Guest One",
+               "hotel_id": "H-POR-1", "nights": 3, "status": "confirmed"}
+    spans = [
+        {"name": "find_hotels", "is_error": False, "at": 100.0, "ended_at": 100.2, "source": "otel",
+         "event_id": "a0cd1c5ce45f3697", "parent_span_id": "", "relationship": "unknown",
+         "arguments": json.dumps({"input": "{'city': 'Porto'}"}), "output": json.dumps({"output": rooms})},
+        {"name": "get_booking", "is_error": False, "at": 104.0, "ended_at": 104.2, "source": "otel",
+         "event_id": "b71c4fd2e858c94f", "parent_span_id": "", "relationship": "unknown",
+         "arguments": json.dumps({"input": "{'booking_id': 'HB-7001'}"}), "output": json.dumps({"output": booking})},
+    ]
+    trace = tmp_path / "agent-tool-calls.jsonl"
+    trace.write_text("".join(json.dumps(span) + "\n" for span in spans))
+    reported = [
+        Call(name="find_hotels", arguments={"city": "Porto"}, ok=True, at=101.3, result=[dict(rooms[0])],
+             runtime_ids={"call_id": "toolu_01"}, source=evidence.AGENT),
+        Call(name="get_booking", arguments={"booking_id": "HB-7001"}, ok=True, at=105.8, result=dict(booking),
+             runtime_ids={"call_id": "toolu_02"}, source=evidence.AGENT),
+    ]
+
+    calls = collect_seam_calls(
+        _runtime(metadata={"tool_trace_path": str(trace)}), EvidenceSeam.TOOL_TRACE, reported, strict=True
+    )
+
+    assert [(call.name, call.source, call.seen_by) for call in calls] == [
+        ("find_hotels", evidence.AGENT, [evidence.SPAN]),
+        ("get_booking", evidence.AGENT, [evidence.SPAN]),
+    ]
+    assert calls[0].result == rooms and calls[1].result == booking
+    log = [
+        {"name": "find_hotels", "actor_id": "agent", "outcome": "committed"},
+        {"name": "get_booking", "actor_id": "agent", "outcome": "committed"},
+    ]
+    assert evidence_notices(log, calls, {"find_hotels", "get_booking"}) == []
+
+
+def test_a_span_from_another_framework_whose_real_result_is_an_output_dict_is_the_agent_s_own_call_once(tmp_path):
+    from fi.alk.harness import tool_evidence as evidence
+    from fi.alk.harness.call_runner import collect_seam_calls, evidence_notices
+
+    span = {"name": "run_code", "is_error": False, "at": 100.0, "ended_at": 100.2, "source": "otel",
+            "event_id": "c3d9e1f0a2b4c6d8", "parent_span_id": "", "relationship": "unknown",
+            "arguments": json.dumps({"code": "print(1)"}), "output": json.dumps({"output": "1\n"})}
+    trace = tmp_path / "agent-tool-calls.jsonl"
+    trace.write_text(json.dumps(span) + "\n")
+    reported = [
+        Call(name="run_code", arguments={"code": "print(1)"}, ok=True, at=101.3, result={"output": "1\n"},
+             runtime_ids={"call_id": "toolu_01"}, source=evidence.AGENT),
+    ]
+
+    calls = collect_seam_calls(
+        _runtime(metadata={"tool_trace_path": str(trace)}), EvidenceSeam.TOOL_TRACE, reported, strict=True
+    )
+
+    assert [(call.name, call.source, call.seen_by) for call in calls] == [
+        ("run_code", evidence.AGENT, [evidence.SPAN]),
+    ]
+    assert calls[0].result == {"output": "1\n"}
+    log = [{"name": "run_code", "actor_id": "agent", "outcome": "committed"}]
+    assert evidence_notices(log, calls, {"run_code"}) == []
+
+
 def _ride_contract():
     """The ride voice agent's tools as its contract binds them: each a method of the agent, most calling the world over
     a route (one under another name), some agent-only steps that never reach the world."""
@@ -5710,3 +5802,105 @@ def test_a_call_the_world_failed_on_with_no_test_condition_makes_the_trial_ours_
 
     assert reasons == ("The world failed on the agent's file_request call, so this trial cannot be graded.",) * 3
     assert cr.world_failure_notices(None) == []
+
+
+def _bound_voice_run(tmp_path, monkeypatch, read_trace, reported=("find_orders",), *, bound=True):
+    """One imported Retell voice trial whose provider reports `reported`. The world is
+    request-bound and its agent's `find_orders` is mapped onto the environment's
+    `search_orders`, unless `bound` is False."""
+    _job, context = _context(
+        tmp_path=tmp_path,
+        connector="retell",
+        mode=ProviderExecutionMode.PROVIDER_IMPORT,
+        config={"agent_id": "a"},
+        secrets={RETELL_API_KEY: "k"},
+        evidence_seam=EvidenceSeam.TOOL_TRACE,
+    )
+    contract = context.bundle_dir / "contract.json"
+    body = json.loads(contract.read_text()) if contract.is_file() else {}
+    contract.write_text(
+        json.dumps({**body, "tools": [{"name": "find_orders", "args": ["zip"]}]})
+    )
+    server = context.bundle_dir / "generated" / "tool-server"
+    server.mkdir(parents=True)
+    (server / "tools.json").write_text(
+        json.dumps(
+            [
+                {
+                    "name": "search_orders",
+                    "description": "Find orders.",
+                    "parameters": {"type": "object", "properties": {}},
+                    "mutates_state": False,
+                }
+            ]
+        )
+    )
+    if bound:
+        monkeypatch.setattr(
+            cr, "_bind_call", lambda *_args: cr._RequestBinding(dsn="x", token="t")
+        )
+        monkeypatch.setattr(cr, "_stray_calls", lambda *_args: {"count": 0})
+    monkeypatch.setattr(cr, "_clear_tool_trace_calls", lambda *_args: None)
+    monkeypatch.setattr(cr, "collect_tool_trace_calls", read_trace)
+    report = _report(
+        result_metadata={
+            "evidence": [
+                {
+                    "adapter": "retell",
+                    "metadata": {
+                        "tool_calls": [
+                            {"name": name, "arguments": {"zip": "30301"}, "result": "ok", "ok": True}
+                            for name in reported
+                        ]
+                    },
+                }
+            ]
+        }
+    )
+
+    async def place_call(_spec):
+        return report
+
+    _write_scenario_doc(context.bundle_dir, scenario_key="k1")
+    return _run(
+        cr.CallRunnerImpl(FakeAdapter(), context, place_call=place_call),
+        _FakeScenario("k1"),
+        _runtime(metadata={"provider_target_id": "c"}),
+    )
+
+
+def test_a_bound_voice_call_whose_trace_cannot_be_read_is_unmeasured(tmp_path, monkeypatch) -> None:
+    def unreadable(_runtime, **_kwargs):
+        raise cr.ToolCaptureFailed("tool_trace incomplete: 1 call(s) ran untraced")
+
+    outcome = _bound_voice_run(tmp_path, monkeypatch, unreadable, reported=("find_orders", "end_call"))
+
+    assert outcome.calls == ()
+    assert outcome.tool_capture_failed is True
+    assert outcome.evidence_collected is False
+
+
+@pytest.mark.parametrize("reported", ["find_orders", "search_orders"])
+def test_a_served_tool_a_bound_voice_world_never_ran_is_no_evidence(tmp_path, monkeypatch, reported) -> None:
+    outcome = _bound_voice_run(tmp_path, monkeypatch, lambda _r, **_k: (), reported=(reported, "end_call"))
+
+    assert [call.name for call in outcome.calls] == ["end_call"]
+    assert outcome.tool_capture_failed is True
+    assert outcome.evidence_collected is False
+    assert outcome.unmeasured == (cr.WORLD_RAN_NONE,)
+
+
+def test_a_bound_voice_call_with_no_world_call_keeps_the_platforms_own_actions(tmp_path, monkeypatch) -> None:
+    outcome = _bound_voice_run(tmp_path, monkeypatch, lambda _r, **_k: (), reported=("end_call",))
+
+    assert [call.name for call in outcome.calls] == ["end_call"]
+    assert outcome.tool_capture_failed is False
+    assert outcome.evidence_collected is True
+    assert outcome.unmeasured == ()
+
+
+def test_a_voice_call_with_no_binding_still_falls_back_to_the_providers_calls(tmp_path, monkeypatch) -> None:
+    outcome = _bound_voice_run(tmp_path, monkeypatch, lambda _r, **_k: (), bound=False)
+
+    assert [call.name for call in outcome.calls] == ["find_orders"]
+    assert outcome.tool_capture_failed is False
