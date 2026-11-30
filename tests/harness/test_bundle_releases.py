@@ -241,3 +241,24 @@ def test_a_supplied_roster_overrides_the_computed_split(built):
     for bad in ({**roster, "no-such-scenario": "train"}, {**roster, left_out: "validation"}):
         with pytest.raises(ReleaseError):
             BundleReleases([(built / "environment", built / "suite")], rosters={ENV: bad})
+
+
+def test_a_failed_setup_reads_as_not_ready_with_its_reason(monkeypatch):
+    """`prepared` used to build a check's `Outcome(name, held)` for a failed setup, so its error
+    text landed in `held` and read as truthy. Callers short-circuit on `applied.ok` today, but
+    the function's own answer must still say not ready."""
+    from fi.alk.harness import folder
+
+    class _World:
+        calls: list = []
+
+        def reset(self):
+            pass
+
+    monkeypatch.setattr(prove, "native_runtime", lambda root: False)
+    monkeypatch.setattr(prove, "workspace_fixture", lambda scenario, catalogue: False)
+    monkeypatch.setattr(prove, "restore", lambda root: _World())
+    monkeypatch.setattr(prove, "apply_setup", lambda scenario, world: folder.Outcome(False, "setup raised"))
+    _, applied, ready = prove.prepared(object(), Path("."))
+    assert applied.ok is False
+    assert ready.ok is False and ready.said == "setup raised"
