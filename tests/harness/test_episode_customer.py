@@ -343,3 +343,16 @@ def test_the_transcript_never_holds_the_worlds_answers() -> None:
 
     assert [turn.speaker for turn in episode.transcript.exchanges] == ["customer", "agent", "customer"]
     assert "delivered" not in episode.transcript.spoken()
+
+
+@pytest.mark.parametrize("marker", ["[DONE]", "[STUCK]"])
+def test_a_closed_episode_does_not_tell_the_trainer_how_the_customer_left(marker: str) -> None:
+    """The refusal text reaches the trainer over the wire; whether the person left satisfied or
+    gave up is grader-side evidence the hosted agent never sees."""
+    episode = _episode(_Customer("Hi.", f"Bye. {marker}"))
+    _say(episode, "a1", "Done.")
+    with pytest.raises(EpisodeClosed) as closed:
+        _say(episode, "a2", "Anything else?")
+    text = str(closed.value)
+    assert "customer_left" in text
+    assert "customer_done" not in text and "gave_up" not in text

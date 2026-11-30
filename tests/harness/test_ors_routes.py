@@ -475,3 +475,103 @@ def test_the_trainer_surface_appears_when_releases_are_held(tmp_path) -> None:
     assert app.url_path_for("delete") == "/delete"
     assert app.url_path_for("call", environment="retail-returns") == "/retail-returns/call"
     assert app.url_path_for("health") == "/health"
+
+
+# --- the customer ending the conversation ------------------------------------------------
+
+
+class _LeavingCustomer:
+    """Opens, then leaves on its first reply with the end marker it was given."""
+
+    def __init__(self, marker: str) -> None:
+        self.marker = marker
+        self.closed = 0
+
+    def opening(self) -> str:
+        return "Hi, I want to return ORD-1041."
+
+    def reply(self, agent_text: str) -> str:
+        return f"Thanks, that's all I needed. {self.marker}"
+
+    def close(self) -> None:
+        self.closed += 1
+
+
+class _SpeakingCatalogue(_Catalogue):
+    def published(self):
+        return [*super().published(), PublicTool("say", "Speak to the customer", ("message",))]
+
+    def effect(self, tool: str) -> str:
+        return "read" if tool == "say" else super().effect(tool)
+
+
+class _ReleasesWithCustomer(_Releases):
+    def __init__(self, marker: str, decision: Decision | None = None) -> None:
+        super().__init__(decision)
+        self.customer = _LeavingCustomer(marker)
+
+    def tools(self, environment: str):
+        return _SpeakingCatalogue().published()
+
+    def open_episode(self, environment, *, split, index, task):
+        return Episode(
+            episode_id="ep-customer",
+            prompt="Help the customer with their return.",
+            door=self.door,  # type: ignore[arg-type]
+            catalogue=_SpeakingCatalogue(),
+            customer=self.customer,
+        )
+
+
+def _say(client: TestClient, sid: str, message: str) -> dict:
+    response = client.post(
+        "/retail-returns/call",
+        json={"name": "say", "input": {"message": message}},
+        headers={"X-Session-ID": sid},
+    )
+    return _result(response.text)
+
+
+@pytest.mark.parametrize("marker", ["[DONE]", "[STUCK]"])
+def test_the_customer_leaving_finishes_the_episode_with_its_reward(marker: str) -> None:
+    """The line that ends the conversation carries the reward, as a stock client expects."""
+    releases = _ReleasesWithCustomer(marker)
+    client = _client(releases)
+    sid = _open(client)
+    body = _say(client, sid, "I have refunded ORD-1041.")
+    assert body["ok"] is True
+    output = body["output"]
+    assert output["finished"] is True
+    assert output["reward"] == 1.0
+    assert output["metadata"]["futureagi_grading"]["graded"] is True
+    said = json.loads(output["blocks"][0]["text"])
+    assert said["customer"] == "Thanks, that's all I needed."
+    assert marker not in output["blocks"][0]["text"]
+    assert releases.customer.closed == 1
+
+
+@pytest.mark.parametrize("marker", ["[DONE]", "[STUCK]"])
+def test_after_the_customer_leaves_a_call_is_finished_without_saying_how_they_left(
+    marker: str,
+) -> None:
+    """Satisfied or given up is grader-side evidence; the trainer gets the reward, not the mood."""
+    client = _client(_ReleasesWithCustomer(marker))
+    sid = _open(client)
+    _say(client, sid, "I have refunded ORD-1041.")
+    later = _say(client, sid, "Anything else?")
+    assert later == {"ok": False, "error": later["error"], "reason": "episode_finished"}
+    for leak in ("customer_done", "customer_gave_up", "gave_up", "done"):
+        assert leak not in later["error"].lower()
+
+
+def test_the_customer_leaving_an_ungraded_trial_still_yields_null() -> None:
+    releases = _ReleasesWithCustomer(
+        "[DONE]",
+        Decision(status=Status.ERRORED, failure_code="judge_undecided", failure_detail="x"),
+    )
+    client = _client(releases)
+    sid = _open(client)
+    output = _say(client, sid, "Done.")["output"]
+    assert output["finished"] is True
+    assert output["reward"] is None
+    assert output["metadata"]["futureagi_grading"]["graded"] is False

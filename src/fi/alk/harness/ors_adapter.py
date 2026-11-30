@@ -41,6 +41,7 @@ from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 
 from .episode_driver import (
     Episode,
+    EndReason,
     EpisodeClosed,
     PublicObservation,
     PublicTool,
@@ -65,6 +66,9 @@ _TERMINAL_DESCRIPTION = (
     "End the episode. Freezes it, grades the trial and returns the reward with finished=true. "
     "The message is not used: grading reads what happened in the world."
 )
+# The customer ending the conversation ends the episode, either way it ended.
+_CUSTOMER_LEFT = frozenset({EndReason.CUSTOMER_DONE, EndReason.CUSTOMER_GAVE_UP})
+
 # A release that cannot grade an episode yet yields no decision; that is an ungraded trial.
 _UNGRADED = Decision(
     status=Status.ERRORED,
@@ -350,7 +354,7 @@ def run_tool_error(error: str, reason: str | None = None) -> dict[str, Any]:
     return {"ok": False, "error": error, "reason": reason}
 
 
-def terminal_output(decision: Decision) -> dict[str, Any]:
+def terminal_output(decision: Decision, blocks: Sequence[Mapping[str, Any]] = ()) -> dict[str, Any]:
     """The terminal tool's result: the reward, `finished`, and what the reward means.
 
     `reward` is null for an ungraded trial. A client reading only the standard's fields sees
@@ -358,7 +362,7 @@ def terminal_output(decision: Decision) -> dict[str, Any]:
     keep the sample.
     """
     return run_tool_success(
-        [],
+        [dict(block) for block in blocks],
         metadata={GRADING_FIELD: grading_status(decision)},
         reward=reward_for(decision),
         finished=True,
@@ -421,12 +425,7 @@ def _run_tool(
     published = {tool.name for tool in episode.observe().tools}
 
     if name == terminal_tool_name(published):
-        # Freeze before grading so nothing lands between the two, and mark finished only once
-        # grading returned: a grader that raised leaves the call retryable, not half-finished.
-        episode.freeze()
-        decision = grade(episode) or _UNGRADED
-        session.finished = True
-        return terminal_output(decision)
+        return _finish(session, episode, grade)
 
     try:
         receipt = episode.step(action_id=action_id, tool=name, arguments=arguments)
@@ -438,7 +437,29 @@ def _run_tool(
     public = receipt.public
     if not public.ok:
         return run_tool_error(public.error or "refused")
-    return run_tool_success([{"type": "text", "text": json.dumps(public.output)}])
+    blocks = [{"type": "text", "text": json.dumps(public.output)}]
+    if episode.observe().end_reason in _CUSTOMER_LEFT:
+        # The customer ended the conversation, so this line is the episode's last: grade now and
+        # put the reward on it, as a stock client expects, rather than refusing its next call.
+        return _finish(session, episode, grade, blocks)
+    return run_tool_success(blocks)
+
+
+def _finish(
+    session: Session,
+    episode: Episode,
+    grade: Callable[[Episode], Decision | None],
+    blocks: Sequence[Mapping[str, Any]] = (),
+) -> dict[str, Any]:
+    """Freeze, grade and mark the session finished; the result carries the reward.
+
+    Freeze before grading so nothing lands between the two, and mark finished only once grading
+    returned: a grader that raised leaves the episode gradable through the terminal tool.
+    """
+    episode.freeze()
+    decision = grade(episode) or _UNGRADED
+    session.finished = True
+    return terminal_output(decision, blocks)
 
 
 def _emit(encoded: str) -> Iterator[str]:

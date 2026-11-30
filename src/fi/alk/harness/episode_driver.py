@@ -62,6 +62,14 @@ class EndReason(str, Enum):
     CUSTOMER_GAVE_UP = "customer_gave_up"
 
 
+def _public_end(reason: "EndReason | None") -> str:
+    """The end reason a participant may read. Whether the customer left satisfied or gave up is
+    grader-side evidence the hosted agent never sees, so both read as the customer leaving."""
+    if reason in (EndReason.CUSTOMER_DONE, EndReason.CUSTOMER_GAVE_UP):
+        return "customer_left"
+    return reason.value if reason is not None else "closed"
+
+
 # How the hosted path names the same endings, so a transcript reads the same from either.
 _TRANSCRIPT_ENDED = {
     EndReason.CUSTOMER_DONE: FINISHED,
@@ -249,7 +257,8 @@ class Episode:
         with self._lock:
             if self._closed:
                 raise EpisodeClosed(
-                    f"episode {self.episode_id} stopped accepting actions ({self._end_reason})"
+                    f"episode {self.episode_id} stopped accepting actions"
+                    f" ({_public_end(self._end_reason)})"
                 )
             self._reject_unpublished(tool, arguments or {})
             if self.step_limit is not None and self._sequence >= self.step_limit:
