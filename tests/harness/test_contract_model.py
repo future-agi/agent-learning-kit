@@ -4121,6 +4121,27 @@ def test_a_env_value_the_credential_scan_masks_is_refused_unshown(root, written,
             id="getenv-default",
         ),
         pytest.param(
+            "named.py",
+            'config("OPENAI_MODEL", default="gpt-4o")',
+            "OPENAI_MODEL",
+            "gpt-4o",
+            id="decouple-default-keyword",
+        ),
+        pytest.param(
+            "named.py",
+            'os.getenv("OPENAI_MODEL", default="gpt-4o")',
+            "OPENAI_MODEL",
+            "gpt-4o",
+            id="getenv-default-keyword",
+        ),
+        pytest.param(
+            "named.py",
+            'os.environ.get("OPENAI_MODEL", default="gpt-4o")',
+            "OPENAI_MODEL",
+            "gpt-4o",
+            id="environ-get-default-keyword",
+        ),
+        pytest.param(
             "run.sh",
             'python run.py --model "${MODEL:-gpt-4o}"',
             "MODEL",
@@ -4752,6 +4773,14 @@ def test_a_name_alone_that_is_a_settings_default_is_refused_asking_for_the_setti
             'llm = make_llm(config.OPENAI_MODEL, "gpt-4o")',
             id="a-setting-attribute-then-the-model",
         ),
+        pytest.param(
+            'llm = make_llm(settings.OPENAI_API_KEY, default="gpt-4o")',
+            id="a-credential-attribute-then-a-default-keyword",
+        ),
+        pytest.param(
+            'llm = make_llm(config.OPENAI_MODEL, default="gpt-4o")',
+            id="a-setting-attribute-then-a-default-keyword",
+        ),
     ],
 )
 def test_a_name_alone_that_is_the_default_of_no_models_setting_is_kept(root, written):
@@ -5173,6 +5202,13 @@ def test_a_credential_setting_refused_twice_leaves_the_model_out(tmp_path, root)
         ),
         pytest.param(
             "llm.py",
+            'PW = os.getenv("DB_PASS", default="hunter2")',
+            "DB_PASS",
+            "hunter2",
+            id="pass-default-keyword",
+        ),
+        pytest.param(
+            "llm.py",
             'PW = os.getenv("DB_PWD", "hunter2")',
             "DB_PWD",
             "hunter2",
@@ -5210,6 +5246,20 @@ def test_the_default_of_a_credential_lookup_is_never_the_model(
 
     assert problems == [a_credentials_default(looked_up, 2, file)]
     assert name not in problems[0]
+
+
+@pytest.mark.parametrize("default", ['"hunter2"', 'default="hunter2"'])
+def test_a_credential_given_as_the_setting_never_records_its_default(root, default):
+    (root / "llm.py").write_text(
+        f'import os\nPW = os.getenv("DB_PASS", {default})\n', encoding="utf-8"
+    )
+
+    problems, _, _ = checked(
+        root, {"name": "hunter2", "setting": "DB_PASS", "path": "llm.py", "line": 2}
+    )
+
+    assert problems == [a_credential_setting("DB_PASS")]
+    assert "hunter2" not in problems[0]
 
 
 @pytest.mark.parametrize(

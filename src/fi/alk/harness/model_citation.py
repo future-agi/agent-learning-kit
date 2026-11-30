@@ -718,7 +718,7 @@ _STATEMENT_LINES = 20
 # System.getenv("X") ?: "gpt-4o"), up to the default's opening quote. Line breaks count as
 # spaces, for a call wrapped over lines.
 _DEFAULT_AFTER = re.compile(
-    r"\s*(?:,|[)\]]\s*(?:or\b|\|\||\?\?|\?:)|(?:or\b|\|\||\?\?|\?:))\s*([\"'`])"
+    r"\s*(?:,(?:\s*default\s*=)?|[)\]]\s*(?:or\b|\|\||\?\?|\?:)|(?:or\b|\|\||\?\?|\?:))\s*([\"'`])"
 )
 # A call that sets the environment, just before the quoted name it is given first:
 # os.Setenv("LLM_MODEL", "gpt-4o") writes the setting, so "gpt-4o" is the value the code
@@ -1241,7 +1241,7 @@ def _is_the_default(
         )
     after = _DEFAULT_AFTER.match(text, end)
     if after is None or (
-        not next_argument and text[end : after.start(1)].strip() == ","
+        not next_argument and text[end : after.start(1)].lstrip().startswith(",")
     ):
         return False
     start = after.end()
