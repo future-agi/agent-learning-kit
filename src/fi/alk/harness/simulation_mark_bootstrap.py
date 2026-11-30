@@ -577,7 +577,17 @@ def _instrument(module, target) -> None:
     if getattr(instrumentor, "is_instrumented_by_opentelemetry", False):
         _observing(module.__name__, "on")
         return
-    instrumentor.instrument()
+    try:
+        instrumentor.instrument()
+        # OpenTelemetry's base class declines without raising when the distribution it names is not installed. One
+        # that keeps no such flag is taken at its word.
+        on = getattr(instrumentor, "is_instrumented_by_opentelemetry", True)
+    except Exception:
+        on = False
+    if not on:
+        _write("unobserved " + module.__name__ + ", its instrumentor did not turn on")
+        _observing(module.__name__, "not_on")
+        return
     _observing(module.__name__, "on")
     _yield_to_process(type(instrumentor))
     serialiser = _SERIALISERS.get(name)

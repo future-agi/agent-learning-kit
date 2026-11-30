@@ -2907,3 +2907,89 @@ def test_the_hook_notes_each_frameworks_span_source_beside_the_trace(tmp_path: P
     ]
     # The note is never a line of the trace the calls are read from.
     assert not trace.exists()
+
+
+# As OpenTelemetry's BaseInstrumentor, which logs and returns when the distribution it names is not installed.
+_DECLINES = """
+class {name}:
+    is_instrumented_by_opentelemetry = False
+
+    def instrument(self, **kwargs):
+        {does}
+"""
+
+
+@pytest.mark.parametrize(
+    ("does", "state", "said"),
+    [
+        ("pass", "not_on", "unobserved pydantic_ai, its instrumentor did not turn on"),
+        ("raise RuntimeError('its own failure')", "not_on", "unobserved pydantic_ai, its instrumentor did not turn on"),
+        ("self.is_instrumented_by_opentelemetry = True", "on", ""),
+        # One that keeps no such flag (Strands') cannot be asked, so it is taken at its word.
+        ("del type(self).is_instrumented_by_opentelemetry", "on", ""),
+    ],
+)
+def test_the_hook_says_a_span_source_is_on_only_when_its_instrumentor_turned_on(
+    tmp_path: Path, does: str, state: str, said: str
+) -> None:
+    hook = tmp_path / "hook"
+    hook.mkdir()
+    _place_hook(hook)
+    (hook / "sitecustomize.py").write_text(
+        "import simulation_mark_bootstrap\nsimulation_mark_bootstrap.install()\n"
+    )
+    (hook / "pydantic_ai.py").write_text("")
+    (hook / "traceai_pydantic_ai.py").write_text(_DECLINES.format(name="PydanticAIInstrumentor", does=does))
+    result = subprocess.run(
+        [sys.executable, "-c", "import pydantic_ai; print('the app runs')"],
+        env={
+            **os.environ,
+            "PYTHONPATH": str(hook),
+            "HARNESS_TOOL_TRACE": str(tmp_path / "calls.jsonl"),
+            "ALK_OBSERVE_FRAMEWORKS": "1",
+        },
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+
+    assert result.returncode == 0 and result.stdout == "the app runs\n", result.stderr
+    noted = [json.loads(line) for line in (tmp_path / "calls.jsonl.observing").read_text().splitlines()]
+    assert noted == [{"framework": "pydantic_ai", "state": state}]
+    assert (said in result.stderr) if said else ("did not turn on" not in result.stderr)
+
+
+def test_the_process_may_still_turn_on_an_instrumentor_that_declined_for_the_hook(tmp_path: Path) -> None:
+    hook = tmp_path / "hook"
+    hook.mkdir()
+    _place_hook(hook)
+    (hook / "sitecustomize.py").write_text(
+        "import simulation_mark_bootstrap\nsimulation_mark_bootstrap.install()\n"
+    )
+    (hook / "pydantic_ai.py").write_text("")
+    (hook / "traceai_pydantic_ai.py").write_text(
+        "class PydanticAIInstrumentor:\n"
+        "    is_instrumented_by_opentelemetry = False\n"
+        "    def instrument(self, **kwargs):\n"
+        "        self.is_instrumented_by_opentelemetry = kwargs.get('skip_dep_check', False)\n"
+    )
+    script = (
+        "import pydantic_ai\nfrom traceai_pydantic_ai import PydanticAIInstrumentor\n"
+        "ours = PydanticAIInstrumentor()\nours.instrument(skip_dep_check=True)\n"
+        "print(ours.is_instrumented_by_opentelemetry, PydanticAIInstrumentor.instrument.__name__,"
+        " hasattr(PydanticAIInstrumentor.instrument, '__wrapped__'))\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        env={
+            **os.environ,
+            "PYTHONPATH": str(hook),
+            "HARNESS_TOOL_TRACE": str(tmp_path / "calls.jsonl"),
+            "ALK_OBSERVE_FRAMEWORKS": "1",
+        },
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.split() == ["True", "instrument", "False"]

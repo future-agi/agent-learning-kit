@@ -3393,13 +3393,14 @@ def _call_id(call: Call) -> str:
 # Said when the agent's trace holds identical untimed lines with no call id: one call written twice or two calls.
 CALLS_MAYBE_REPEATED = "calls_maybe_repeated"
 # Said when the agent's process turned framework span sources on, when it could not because an instrumentor was not
-# installed, and when a source that was on wrote no tool span for a call the agent's own process ran. None is a call,
-# and none is missing evidence: the calls are what the other sources recorded.
+# installed or did not turn on, and when a source that was on wrote no tool span for a call the agent's own process
+# ran. None is a call, and none is missing evidence: the calls are what the other sources recorded.
 TOOL_SPANS_ON = "tool_spans_on"
 TOOL_SPANS_NOT_INSTALLED = "tool_spans_not_installed"
+TOOL_SPANS_NOT_ON = "tool_spans_not_on"
 TOOL_SPANS_SILENT = "tool_spans_silent"
 # What the mark hook can note: the frameworks it instruments (`simulation_mark_bootstrap._INSTRUMENTORS`, which can't
-# be imported here, as importing it installs the hook) and its three states. The note is written by the agent's own
+# be imported here, as importing it installs the hook) and its four states. The note is written by the agent's own
 # process, so a pair outside these is dropped rather than repeated in a notice, and only its first lines are read.
 # A test holds these equal to the hook's.
 _OBSERVED_FRAMEWORKS = frozenset(
@@ -3416,7 +3417,7 @@ _OBSERVED_FRAMEWORKS = frozenset(
         "strands",
     }
 )
-_OBSERVED_STATES = frozenset({"on", "process_own", "not_installed"})
+_OBSERVED_STATES = frozenset({"on", "process_own", "not_installed", "not_on"})
 _LARGEST_OBSERVING_NOTE = 65_536
 
 
@@ -3457,8 +3458,8 @@ def _observing(runtime: EnvironmentRuntime) -> set[tuple[str, str]] | None:
 def tool_span_notices(
     runtime: EnvironmentRuntime, calls: Sequence[Call], *, silent: bool = True
 ) -> list[dict[str, Any]]:
-    """What the trial's framework span sources were: on, not installed, and silent (on, no tool span in the trace,
-    while the agent's own process ran a call: a tracer line or a completed call in the agent's account).
+    """What the trial's framework span sources were: on, not installed, not turned on, and silent (on, no tool span in
+    the trace, while the agent's own process ran a call: a tracer line or a completed call in the agent's account).
 
     A voice trial says nothing of silence (``silent=False``): its LiveKit worker writes a tracer line for every tool it
     runs, while its framework's spans are read for hand-offs, so a framework with no tool span is no sign of a fault."""
@@ -3468,6 +3469,7 @@ def tool_span_notices(
     on = sorted({framework for framework, state in noted if state in ("on", "process_own")})
     live = sorted({framework for framework, state in noted if state == "on"})
     missing = sorted({framework for framework, state in noted if state == "not_installed"})
+    declined = sorted({framework for framework, state in noted if state == "not_on"})
     notices = []
     if on:
         notices.append({"code": TOOL_SPANS_ON, "message": f"Framework span sources were on for {', '.join(on)}."})
@@ -3476,6 +3478,13 @@ def tool_span_notices(
             {
                 "code": TOOL_SPANS_NOT_INSTALLED,
                 "message": f"No span source for {', '.join(missing)}: its instrumentor was not installed.",
+            }
+        )
+    if declined:
+        notices.append(
+            {
+                "code": TOOL_SPANS_NOT_ON,
+                "message": f"No span source for {', '.join(declined)}: its instrumentor did not turn on.",
             }
         )
     ran = [call for call in graded_calls(calls) if call.source in (evidence.TRACER, evidence.AGENT)]

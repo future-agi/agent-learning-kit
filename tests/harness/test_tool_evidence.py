@@ -701,6 +701,33 @@ def test_an_instrumentor_that_was_not_installed_has_its_own_notice_and_is_never_
     assert "smolagents" not in notices[2]["message"]
 
 
+def test_an_instrumentor_that_did_not_turn_on_has_its_own_notice_and_is_never_on_or_silent(tmp_path) -> None:
+    runtime = _runtime(tmp_path, [_RAN])
+    _observing(tmp_path, pydantic_ai="not_on")
+
+    notices = call_runner.tool_span_notices(runtime, call_runner.collect_seam_calls(runtime, None, ()))
+
+    assert _codes(notices) == [call_runner.TOOL_SPANS_NOT_ON]
+    assert notices[0]["message"] == "No span source for pydantic_ai: its instrumentor did not turn on."
+    assert call_runner.missing_evidence(notices, None) == call_runner.missing_evidence([], None)
+    assert not set(_codes(notices)) & set(call_runner.UNMEASURED_NOTICES)
+
+
+def test_each_state_of_a_span_source_has_its_own_notice(tmp_path) -> None:
+    runtime = _runtime(tmp_path, [_RAN])
+    _observing(tmp_path, agents="on", crewai="not_installed", pydantic_ai="not_on")
+
+    notices = call_runner.tool_span_notices(runtime, call_runner.collect_seam_calls(runtime, None, ()))
+
+    assert _codes(notices) == [
+        call_runner.TOOL_SPANS_ON, call_runner.TOOL_SPANS_NOT_INSTALLED, call_runner.TOOL_SPANS_NOT_ON,
+        call_runner.TOOL_SPANS_SILENT,
+    ]
+    assert len(set(_codes(notices))) == 4
+    assert ["pydantic_ai" in notice["message"] for notice in notices] == [False, False, True, False]
+    assert "crewai" not in notices[2]["message"]
+
+
 def test_the_note_is_read_as_a_set(tmp_path) -> None:
     runtime = _runtime(tmp_path, [_RAN])
     _observing(tmp_path, agents="on")
