@@ -1487,7 +1487,7 @@ def test_scenario_attempt_counter_increments_per_scenario_key_across_retries(
 # =================================================================================================
 
 
-def test_a_failed_calls_log_line_keeps_what_closed_the_simulators_session(
+def test_a_failed_calls_log_line_keeps_why_the_simulators_session_closed(
     tmp_path: Path, caplog
 ) -> None:
     _job_obj, context = _context(tmp_path=tmp_path)
@@ -1495,9 +1495,12 @@ def test_a_failed_calls_log_line_keeps_what_closed_the_simulators_session(
     kept = {
         "close_reason": "error",
         "error_type": "stt_error",
-        "cause": "APIStatusError",
         "status_code": "401",
     }
+    message = (
+        "The simulator's voice session closed before the conversation began: its "
+        "speech-to-text failed"
+    )
 
     async def place_call(spec):
         return _report(
@@ -1505,13 +1508,13 @@ def test_a_failed_calls_log_line_keeps_what_closed_the_simulators_session(
             failure=SimulationFailure(
                 stage=FailureStage.RUNNING,
                 code="livekit_simulator_session_closed",
-                message="The simulator's voice session closed",
-                details={**kept, "error_label": "livekit.plugins.deepgram.stt.STT"},
+                message=message,
+                details={**kept, "other": "left out"},
             ),
         )
 
     caplog.set_level("WARNING")
-    _run_expect_abort(
+    aborted = _run_expect_abort(
         cr.CallRunnerImpl(FakeAdapter(), context, place_call=place_call),
         _FakeScenario("k1"),
         _runtime(metadata={"livekit_agent_name": "agent-w0"}),
@@ -1522,6 +1525,8 @@ def test_a_failed_calls_log_line_keeps_what_closed_the_simulators_session(
         if record.msg.startswith("voice_call_failed")
     ]
     assert json.loads(line.partition("details=")[2]) == kept
+    # The receipt's text is the message alone: none of the details.
+    assert str(aborted) == f"voice_call_not_completed: failed: {message}"
 
 
 def test_agent_unavailable_status_raises_world_unavailable(tmp_path: Path) -> None:

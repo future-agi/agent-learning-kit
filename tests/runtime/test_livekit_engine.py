@@ -4721,20 +4721,29 @@ def test_a_simulator_session_that_closed_reports_what_closed_it(
     assert failure["retryable"] is False
     assert failure["message"] == (
         "The simulator's voice session closed before the conversation began: its "
-        "speech-to-text (livekit.plugins.deepgram.stt.STT) failed with APIStatusError, "
-        "status 401"
+        "speech-to-text failed"
     )
     assert failure["details"] == {
         "close_reason": "error",
         "error_type": "stt_error",
-        "error_label": "livekit.plugins.deepgram.stt.STT",
-        "cause": "APIStatusError",
         "status_code": "401",
     }
-    assert "sk-should-never-show" not in json.dumps(metadata)
-    logged = [r for r in caplog.records if r.msg == "simulator voice session closed"]
-    assert [(r.status_code, r.cause) for r in logged] == [("401", "APIStatusError")]
-    # The message, what is logged beside it, and a traceback's text.
+    # Neither the plugin nor the cause's class is in anything the customer is given.
+    given = report.model_dump_json()
+    for kept_out in ("deepgram", "STT", "APIStatusError", "sk-should-never-show"):
+        assert kept_out not in given
+    # The log has both, in the message: the hosted log prints nothing else of a record.
+    [line] = [
+        record.getMessage()
+        for record in caplog.records
+        if record.msg.startswith("simulator voice session closed")
+    ]
+    assert json.loads(line.partition("details=")[2]) == {
+        **failure["details"],
+        "error_label": "livekit.plugins.deepgram.stt.STT",
+        "cause": "APIStatusError",
+    }
+    # The provider's text is in no record's message, fields or traceback.
     everything_logged = "".join(
         f"{record.__dict__}{logging.Formatter().format(record)}"
         for record in caplog.records
@@ -4746,43 +4755,83 @@ def test_a_simulator_session_that_closed_reports_what_closed_it(
 
 
 @pytest.mark.parametrize(
-    ("kind", "named"),
+    ("kind", "part", "plugin"),
     [
-        ("stt", "speech-to-text (livekit.plugins.deepgram.stt.STT)"),
-        ("tts", "text-to-speech (livekit.plugins.deepgram.tts.TTS)"),
-        ("llm", "language model (livekit.plugins.google.llm.LLM)"),
+        ("stt", "speech-to-text", "deepgram.stt.STT"),
+        ("tts", "text-to-speech", "deepgram.tts.TTS"),
+        ("llm", "language model", "google.llm.LLM"),
     ],
 )
-def test_a_closed_session_names_the_part_that_failed(kind, named) -> None:
+def test_a_closed_session_names_only_the_part_that_failed(kind, part, plugin) -> None:
     closed = livekit._SimulatorSessionClosed(_closed_session(kind))
 
-    assert closed.message == (
+    assert closed.message == str(closed) == (
         "The simulator's voice session closed before the conversation began: its "
-        f"{named} failed with APIStatusError, status 401"
+        f"{part} failed"
     )
-    assert closed.details["error_type"] == f"{kind}_error"
+    assert closed.details == {
+        "close_reason": "error",
+        "error_type": f"{kind}_error",
+        "status_code": "401",
+    }
+    assert closed.log_details == {
+        **closed.details,
+        "error_label": f"livekit.plugins.{plugin}",
+        "cause": "APIStatusError",
+    }
+
+
+@pytest.mark.parametrize("error_type", ["acme_turn_error", ""])
+def test_a_closed_session_does_not_show_an_error_type_it_does_not_know(
+    error_type,
+) -> None:
+    class AcmeTurnError:
+        type = error_type
+        label = "livekit.plugins.acme.Turn"
+        error = None
+
+    closed = livekit._SimulatorSessionClosed(
+        SimpleNamespace(reason="error", error=AcmeTurnError())
+    )
+
+    assert closed.message == (
+        "The simulator's voice session closed before the conversation began on an error"
+    )
+    assert closed.details == {"close_reason": "error"}
+    assert closed.log_details == {
+        "close_reason": "error",
+        "error_type": error_type or "AcmeTurnError",
+        "error_label": "livekit.plugins.acme.Turn",
+    }
 
 
 @pytest.mark.parametrize(
-    ("status", "shown"),
+    ("status", "kept"),
     [
-        (503, ", status 503"),
+        (503, {"status_code": "503"}),
         # A websocket's close code, which plugins put where the HTTP status goes.
-        (1006, ", status 1006"),
+        (1006, {"status_code": "1006"}),
         # No response at all: livekit-agents says -1, and 0 is no status either.
-        (-1, ""),
-        (0, ""),
+        (-1, {}),
+        (0, {}),
     ],
 )
-def test_a_closed_session_shows_only_a_status_there_was(status, shown) -> None:
+def test_a_closed_session_keeps_only_a_status_there_was(status, kept) -> None:
     from livekit.agents import APIStatusError
 
     closed = livekit._SimulatorSessionClosed(
         _closed_session(cause=APIStatusError("gone", status_code=status))
     )
 
-    assert closed.message.endswith(f"failed with APIStatusError{shown}")
-    assert ("status_code" in closed.details) is bool(shown)
+    assert str(status) not in closed.message
+    assert closed.details == {
+        "close_reason": "error",
+        "error_type": "stt_error",
+        **kept,
+    }
+    assert {"status_code": closed.log_details.get("status_code")} == (
+        kept or {"status_code": None}
+    )
 
 
 def test_a_session_closed_without_an_error_says_why() -> None:
@@ -4901,7 +4950,7 @@ def test_a_real_session_that_closes_is_reported_by_what_closed_it(monkeypatch) -
         return closed.value
 
     closed = asyncio.run(run())
-    assert closed.details == {
+    assert closed.log_details == {
         "close_reason": "error",
         "error_type": "stt_error",
         "error_label": "livekit.plugins.deepgram.stt.STT",

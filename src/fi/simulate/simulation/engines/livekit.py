@@ -3072,13 +3072,12 @@ class LiveKitEngine(BaseEngine):
                 retryable=True,
             )
         except _SimulatorSessionClosed as closed:
+            # In the message itself: the hosted log prints nothing else of a record.
             logger.error(
-                "simulator voice session closed",
-                extra={
-                    "run_id": run_id,
-                    "test_case_id": test_case_id,
-                    **closed.details,
-                },
+                "simulator voice session closed run=%s case=%s details=%s",
+                run_id,
+                test_case_id,
+                json.dumps(closed.log_details, sort_keys=True),
             )
             outcome = _failure_outcome(
                 TestCaseStatus.FAILED,
@@ -5606,40 +5605,44 @@ class _SimulatorSessionClosed(Exception):
     """The simulator's own voice session closed before the conversation began.
 
     livekit-agents closes a session on an unrecoverable STT, TTS or LLM error and records
-    that error on its close event. Its message is never kept: like every error here, it may
-    carry a provider's response. Kept are the close reason, which model failed, the
-    plugin's label, the cause's type and its status: an HTTP status, or the code a
-    plugin's websocket closed with.
+    that error on its close event. The error's message is never kept: like every error
+    here, it may carry a provider's response.
+
+    ``message`` and ``details`` reach the customer, in a receipt or in the report a run
+    returns, so they name only the part that failed. Which plugin it was and the cause's
+    class are in ``log_details``, for the log alone. A status is an HTTP status, or the
+    code a plugin's websocket closed with.
     """
 
     def __init__(self, close_event: Any) -> None:
         reason = getattr(close_event, "reason", None)
         details = {"close_reason": str(getattr(reason, "value", reason) or "unknown")}
+        log_details = dict(details)
         error = getattr(close_event, "error", None)
-        prefix = "The simulator's voice session closed before the conversation began"
+        message = "The simulator's voice session closed before the conversation began"
         if error is None:
-            message = f"{prefix} (reason: {details['close_reason']})"
+            message += f" (reason: {details['close_reason']})"
         else:
             error_type = str(getattr(error, "type", "") or type(error).__name__)
+            log_details["error_type"] = error_type
+            # A type not listed is the library's own name for it: for the log only.
+            source = _SESSION_ERROR_SOURCES.get(error_type, "")
+            if source:
+                details["error_type"] = error_type
+            message += f": its {source} failed" if source else " on an error"
             label = str(getattr(error, "label", "") or "")
-            cause = getattr(error, "error", None)
-            details["error_type"] = error_type
             if label:
-                details["error_label"] = label
-            source = _SESSION_ERROR_SOURCES.get(error_type, error_type)
-            message = (
-                f"{prefix}: its {source}" + (f" ({label})" if label else "") + " failed"
-            )
+                log_details["error_label"] = label
+            cause = getattr(error, "error", None)
             if cause is not None:
-                details["cause"] = type(cause).__name__
-                message += f" with {details['cause']}"
+                log_details["cause"] = type(cause).__name__
                 status = getattr(cause, "status_code", None)
                 if isinstance(status, int) and status > 0:
-                    details["status_code"] = str(status)
-                    message += f", status {status}"
+                    details["status_code"] = log_details["status_code"] = str(status)
         super().__init__(message)
         self.message = message
         self.details = details
+        self.log_details = log_details
 
 
 def _session_room_io(session: Any, close_event: Any | None) -> Any | None:
