@@ -1,12 +1,11 @@
 import asyncio
-from types import SimpleNamespace
-
-import pytest
-
 import json
 import time
 from dataclasses import replace
+from types import SimpleNamespace
 from typing import Any
+
+import pytest
 
 from test_chat_call_runner import (
     _Adapter,
@@ -17,10 +16,11 @@ from test_chat_call_runner import (
     _single_exchange,
     _stop_runtime,
 )
+from test_world_call_transactions import pg_world  # noqa: F401 - a fixture
 
 from fi.alk.harness import retell_chat_call_runner as retell
 from fi.alk.harness import chat_call_runner as chat
-from fi.alk.harness.chat_call_runner import _HostedChatTarget
+from fi.alk.harness.chat_call_runner import HostedChatTarget
 from fi.alk.harness.hosted_scheduler import CallCancelled
 from fi.alk.harness.process_runtime import EnvironmentRuntime, RuntimeState
 from fi.alk.harness.retell_chat_call_runner import (
@@ -28,7 +28,8 @@ from fi.alk.harness.retell_chat_call_runner import (
     RetellChatWrapper,
     _completion_messages,
 )
-from fi.alk.harness.run.conversation import TargetConversationEnded
+from fi.alk.harness import judge
+from fi.alk.harness.run.conversation import TargetConversationEnded, Transcript
 from fi.simulate.agent.wrapper import AgentInput, AgentResponse
 
 
@@ -56,6 +57,96 @@ def test_completion_messages_preserve_agent_and_completed_tool_evidence() -> Non
     ]
     assert responses[0]["tool_call_id"] == "tool-1"
     assert responses[0]["success"] is True
+
+
+_RETELL_405 = (
+    "HTTP 405: Axios Error: error code: ERR_BAD_REQUEST, error message: Request failed with status code 405\n"
+    "response status: 405\n"
+    'response data: ["<!doctype html><html><head><title>Example Domain</title></head></html>"]'
+)
+
+
+def _tool_turn(content: str, **extra: Any) -> list[dict[str, Any]]:
+    return [
+        {
+            "role": "tool_call_invocation",
+            "tool_call_id": "tool-1",
+            "name": "track_parcel",
+            "arguments": '{"tracking_number":"TRK123456"}',
+        },
+        {"role": "tool_call_result", "tool_call_id": "tool-1", "content": content, **extra},
+        {"role": "agent", "content": "Sorry, I hit a technical issue."},
+    ]
+
+
+def test_completion_messages_mark_an_http_error_result_as_failed() -> None:
+    _answer, _calls, responses = _completion_messages(_tool_turn(_RETELL_405))
+
+    assert responses[0]["success"] is False
+    assert responses[0]["status"] == 405
+    assert responses[0]["error"].startswith("HTTP 405: Axios Error")
+    assert len(responses[0]["error"]) <= 200
+    assert responses[0]["content"] == _RETELL_405
+
+
+@pytest.mark.parametrize(
+    "content",
+    ["HTTP 500: Internal Server Error", "Axios Error\nresponse status: 503\nresponse data: []"],
+)
+def test_completion_messages_mark_server_errors_as_failed(content: str) -> None:
+    _answer, _calls, responses = _completion_messages(_tool_turn(content))
+
+    assert responses[0]["success"] is False
+    assert responses[0]["error"].startswith("HTTP 5")
+
+
+def test_completion_messages_honor_a_provider_reported_tool_failure() -> None:
+    _answer, _calls, responses = _completion_messages(
+        _tool_turn("could not reach the function", successful=False)
+    )
+
+    assert responses[0]["success"] is False
+    assert responses[0]["error"] == "tool call failed"
+    assert "status" not in responses[0]
+
+
+def test_completion_messages_keep_a_result_mentioning_http_as_a_success() -> None:
+    _answer, _calls, responses = _completion_messages(
+        _tool_turn('{"note": "HTTP 404 pages are handled", "status": "delivered"}')
+    )
+
+    assert responses[0]["success"] is True
+    assert responses[0]["error"] is None
+
+
+def test_a_retell_tool_that_returned_http_405_is_recorded_as_failed_for_grading(monkeypatch) -> None:
+    wrapper = RetellChatWrapper(api_key="secret", agent_id="agent-1")
+
+    def request(method, path, payload=None):
+        del method, payload
+        if path == "/create-chat":
+            return {"chat_id": "chat-1"}
+        return {"messages": _tool_turn(_RETELL_405)}
+
+    monkeypatch.setattr(wrapper, "_request", request)
+    world = SimpleNamespace(calls=[])
+    target = HostedChatTarget(
+        wrapper=wrapper,
+        contract=SimpleNamespace(runtime=None, tool_entrypoints=[]),
+        world=world,
+        scenario_key="damaged-parcel",
+        scenario_id="scenario-1",
+    )
+
+    asyncio.run(target.say("Where is TRK123456?"))
+
+    (call,) = world.calls
+    assert call.name == "track_parcel"
+    assert call.ok is False
+    assert call.refused is False
+    assert call.error.startswith("HTTP 405")
+    assert judge._call(call)["ok"] is False
+    assert "-> crashed: HTTP 405" in Transcript(calls=[call]).actions()
 
 
 def test_retell_chat_wrapper_creates_one_chat_and_completes_multiple_turns(
@@ -186,7 +277,7 @@ def test_retell_chat_uses_authored_scenario_document_for_selected_trial(
 
     monkeypatch.setattr(retell, "RetellChatWrapper", Wrapper)
     monkeypatch.setattr(retell, "_scenario_document", load_document)
-    monkeypatch.setattr(retell, "_tool_world", lambda *_args: _ToolWorld())
+    monkeypatch.setattr(retell, "tool_world", lambda *_args: _ToolWorld())
     monkeypatch.setattr(retell, "_drive_conversation", _single_exchange)
     adapter = _Adapter()
     runner = retell.RetellChatCallRunner(adapter, context)
@@ -212,6 +303,222 @@ def test_retell_chat_uses_authored_scenario_document_for_selected_trial(
     assert outcome.messages[-1]["content"] == "Your account is active."
 
 
+def _bound_run(tmp_path, monkeypatch, read_trace, reported=("find_orders",)):
+    """One Retell chat trial on a request-bound world whose agent calls its own `find_orders`,
+    which the binding maps onto the environment's `search_orders`."""
+    from fi.alk.harness.call_runner import _RequestBinding
+    from fi.alk.harness.world.runtime import Call
+
+    # As in the chat worker, which builds its context without the bundle's evidence seam.
+    context = _context(tmp_path)
+    assert context.evidence_seam is None
+    contract = context.bundle_dir / "contract.json"
+    body = json.loads(contract.read_text())
+    body["tools"] = [{"name": "find_orders", "args": ["zip"]}]
+    contract.write_text(json.dumps(body))
+    server = context.bundle_dir / "generated" / "tool-server"
+    server.mkdir(parents=True)
+    (server / "tools.json").write_text(
+        json.dumps(
+            [
+                {
+                    "name": "search_orders",
+                    "description": "Find orders.",
+                    "parameters": {"type": "object", "properties": {}},
+                    "mutates_state": False,
+                }
+            ]
+        )
+    )
+
+    class Wrapper:
+        def __init__(self, **_kwargs):
+            pass
+
+        async def call(self, _input):
+            return AgentResponse(content="Order O423 is in transit.")
+
+        async def aclose(self):
+            return
+
+    world = _ToolWorld()
+    # What Retell reports: the agent's own names for its tools.
+    world.calls.extend(
+        Call(name=name, arguments={"zip": "30301"}, result={"count": 1})
+        for name in reported
+    )
+    cleared = []
+    monkeypatch.setattr(retell, "RetellChatWrapper", Wrapper)
+    monkeypatch.setattr(retell, "tool_world", lambda *_args: world)
+    monkeypatch.setattr(retell, "_drive_conversation", _single_exchange)
+    monkeypatch.setattr(
+        retell, "_bind_call", lambda *_args: _RequestBinding(dsn="dsn", token="t")
+    )
+    monkeypatch.setattr(
+        retell, "_find_postgres_endpoint", lambda _r: SimpleNamespace(address="dsn")
+    )
+    monkeypatch.setattr(retell, "_clear_tool_trace_calls", cleared.append)
+    monkeypatch.setattr(retell, "collect_tool_trace_calls", read_trace)
+
+    async def upload_trace(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(retell, "_upload_tool_trace", upload_trace)
+    runtime = EnvironmentRuntime(
+        runtime_id="runtime-1",
+        world_index=0,
+        bundle_digest="sha256:" + "a" * 64,
+        state=RuntimeState.READY,
+    )
+    outcome = asyncio.run(
+        retell.RetellChatCallRunner(_Adapter(), context).run(
+            SimpleNamespace(
+                scenario_key="one", source_scenario_key="one", scenario_id="scenario-1"
+            ),
+            runtime,
+        )
+    )
+    return outcome, cleared
+
+
+def test_a_bound_retell_chat_is_graded_on_the_worlds_trace_not_retells_names(
+    tmp_path, monkeypatch
+) -> None:
+    from fi.alk.harness.world.runtime import Call
+
+    # The world's tool server ran the routed call and traced it as the environment's tool.
+    traced = (
+        Call(
+            name="search_orders",
+            arguments={"postal_code": "30301"},
+            result={"count": 1},
+        ),
+    )
+    outcome, cleared = _bound_run(tmp_path, monkeypatch, lambda _r, **_k: traced)
+
+    assert [call.name for call in outcome.calls] == ["search_orders"]
+    assert outcome.evidence_collected is True
+    assert outcome.tool_capture_failed is False
+    # The trace is emptied before the chat, so only this trial's calls are read.
+    assert cleared == ["dsn"]
+
+
+def test_a_bound_retell_chat_whose_trace_cannot_be_read_is_unmeasured(
+    tmp_path, monkeypatch
+) -> None:
+    from fi.alk.harness.call_runner import ToolCaptureFailed
+
+    def unreadable(_runtime, **_kwargs):
+        raise ToolCaptureFailed("tool_trace read failed: OperationalError")
+
+    outcome, _cleared = _bound_run(tmp_path, monkeypatch, unreadable)
+
+    # Never graded on the names Retell reported.
+    assert outcome.calls == ()
+    assert outcome.tool_capture_failed is True
+    assert outcome.evidence_collected is False
+
+
+def test_a_bound_retell_chat_with_no_world_call_keeps_the_platforms_own_actions(
+    tmp_path, monkeypatch
+) -> None:
+    outcome, _cleared = _bound_run(
+        tmp_path, monkeypatch, lambda _r, **_k: (), reported=("end_call",)
+    )
+
+    assert [call.name for call in outcome.calls] == ["end_call"]
+    assert outcome.evidence_collected is True
+    assert outcome.tool_capture_failed is False
+    assert outcome.unmeasured == ()
+
+
+@pytest.mark.parametrize("reported", ["find_orders", "search_orders"])
+def test_a_served_tool_the_world_never_ran_is_no_evidence_it_was_called(
+    tmp_path, monkeypatch, reported
+) -> None:
+    """Retell reports the call, under the agent's name for it or the environment's, and the world
+    traced none: grading Retell's word would pass a trial on a call nothing made."""
+    outcome, _cleared = _bound_run(
+        tmp_path, monkeypatch, lambda _r, **_k: (), reported=(reported, "end_call")
+    )
+
+    assert [call.name for call in outcome.calls] == ["end_call"]
+    assert outcome.tool_capture_failed is True
+    assert outcome.evidence_collected is False
+    # The platform's own action is left to see, and does not make the trial one to grade.
+    assert outcome.unmeasured
+
+
+def test_postgres_a_bound_retell_chat_reads_the_call_the_world_traced(
+    pg_world,  # noqa: F811 - the imported fixture
+    tmp_path,
+    monkeypatch,
+) -> None:
+    """The world's own trace, written by its tool server's call path, is what the trial holds."""
+    from fi.alk.harness.call_runner import _RequestBinding
+    from fi.alk.harness.process_runtime import RuntimeEndpoint
+    from fi.alk.harness.run.conversation import FINISHED, Exchange, Transcript
+    from fi.alk.harness.world.runtime import Call
+
+    tools, url = pg_world
+
+    class Wrapper:
+        def __init__(self, **_kwargs):
+            pass
+
+        async def aclose(self):
+            return
+
+    async def conversation(target, scenario, _contract, _bundle_dir):
+        # Retell's webhook reaches the tool server, which runs the call on the world.
+        assert tools.call("book", {"slot": "S1", "request_key": "K1"}).status == "ok"
+        return Transcript(
+            exchanges=[
+                Exchange("customer", scenario.instruction),
+                Exchange("agent", "Booked."),
+            ],
+            # What Retell reports: the agent's own name for the tool.
+            calls=[Call(name="reserve_slot", arguments={"when": "S1"})],
+            ended=FINISHED,
+        )
+
+    monkeypatch.setattr(retell, "RetellChatWrapper", Wrapper)
+    monkeypatch.setattr(retell, "tool_world", lambda *_args: _ToolWorld())
+    monkeypatch.setattr(retell, "_drive_conversation", conversation)
+    monkeypatch.setattr(
+        retell, "_bind_call", lambda *_args: _RequestBinding(dsn=url, token="t")
+    )
+    runtime = EnvironmentRuntime(
+        runtime_id="runtime-1",
+        world_index=0,
+        bundle_digest="sha256:" + "a" * 64,
+        state=RuntimeState.READY,
+        endpoints={
+            "world_db": RuntimeEndpoint(
+                capability="world_db",
+                protocol="postgres",
+                address=url,
+                configuration_name="WORLD_DATABASE_URL",
+            )
+        },
+    )
+    # A row left by setup is not this trial's call: the trace is emptied before the chat.
+    assert tools.call("book", {"slot": "S0", "request_key": "K0"}).status == "ok"
+
+    outcome = asyncio.run(
+        retell.RetellChatCallRunner(_Adapter(), _context(tmp_path)).run(
+            SimpleNamespace(
+                scenario_key="one", source_scenario_key="one", scenario_id="scenario-1"
+            ),
+            runtime,
+        )
+    )
+
+    # One call, under the environment's name: setup's row is gone and Retell's name is not used.
+    assert [call.name for call in outcome.calls] == ["book"]
+    assert outcome.evidence_collected is True
+
+
 def test_hosted_chat_target_stops_normally_on_provider_terminal_response() -> None:
     class Wrapper:
         async def call(self, input):
@@ -224,7 +531,7 @@ def test_hosted_chat_target_stops_normally_on_provider_terminal_response() -> No
                 },
             )
 
-    target = _HostedChatTarget(
+    target = HostedChatTarget(
         wrapper=Wrapper(),
         contract=SimpleNamespace(runtime=None),
         world=SimpleNamespace(calls=[]),
@@ -253,7 +560,7 @@ class _ClosingWrapper:
 def _stoppable_runner(tmp_path, monkeypatch, *, drive, close=None):
     stopped = {"value": False}
     monkeypatch.setattr(retell, "RetellChatWrapper", lambda **_kwargs: _ClosingWrapper(close))
-    monkeypatch.setattr(retell, "_tool_world", lambda *_args: _ToolWorld())
+    monkeypatch.setattr(retell, "tool_world", lambda *_args: _ToolWorld())
     monkeypatch.setattr(retell, "_drive_conversation", drive)
     adapter = _Adapter()
     runner = retell.RetellChatCallRunner(adapter, replace(_context(tmp_path), stop_requested=lambda: stopped["value"]))

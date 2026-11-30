@@ -19,11 +19,26 @@ import json
 import re
 import sqlite3
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Collection, Mapping, Sequence
 
 from ..environment import EnvironmentAdapter, EnvironmentSnapshot, ToolExecutionResult
+
+# The stable refusal categories an agent can act on: a blocked policy is not an outage, and a
+# timeout with an unknown outcome is not a failure to retry blindly.
+ERROR_CATEGORIES = frozenset(
+    {
+        "invalid_input",
+        "not_found",
+        "permission_denied",
+        "conflict",
+        "policy_blocked",
+        "rate_limited",
+        "unavailable",
+        "timeout_unknown_outcome",
+    }
+)
 
 
 class ToolError(Exception):
@@ -32,7 +47,18 @@ class ToolError(Exception):
     Distinct from a crash. A refusal is the world working: the id does not exist, the item is
     unavailable, the argument is outside what the tool accepts. A crash is our bug, and the two
     must never look the same to a caller deciding whether the agent behaved correctly.
+
+    `category`, one of `ERROR_CATEGORIES`, leads the message the agent reads
+    (``permission_denied: ...``), so an agent and a check can tell the kinds of refusal apart.
     """
+
+    def __init__(self, message: str, category: str | None = None) -> None:
+        if category is not None and category not in ERROR_CATEGORIES:
+            raise ValueError(
+                f"unknown error category {category!r}; use one of {sorted(ERROR_CATEGORIES)}"
+            )
+        self.category = category
+        super().__init__(f"{category}: {message}" if category else message)
 
 
 @dataclass
@@ -171,6 +197,20 @@ def _is_refusal(raised: BaseException, refusal_signature: str = "") -> bool:
     )
 
 
+# A `refusal_code`: the service would not accept the request's shape (HTTP 422), so the action itself never ran.
+REQUEST_NOT_ACCEPTED = "request_not_accepted"
+# The tool ran and said no (a rule, a record not found), as the world door records a refusal.
+WORLD_RULE = "world_rule"
+
+
+def refusal_code_for(status: int) -> str:
+    """Why an HTTP answer refused a call: a 422 is the request the tool would not accept, any other 4xx the tool's
+    own answer (`WORLD_RULE`, a not-found among them), and anything else no refusal of the tool's."""
+    if status == 422:
+        return REQUEST_NOT_ACCEPTED
+    return WORLD_RULE if 400 <= status < 500 else ""
+
+
 @dataclass
 class Call:
     """One tool call and what the world did with it."""
@@ -178,9 +218,11 @@ class Call:
     name: str
     arguments: dict[str, Any]
     result: Any = None
-    ok: bool = True
-    error: str = ""
-    refused: bool = False
+    # None on ok, error, refused and refusal_code: a step recorded without running (`prove.not_run`), which neither
+    # went through nor was turned down.
+    ok: bool | None = True
+    error: str | None = ""
+    refused: bool | None = False
     # When it happened, seconds since the epoch. What lets a recording and a list of calls be
     # read as one thing: without it the UI can show what the agent did but not when, and "when"
     # is the whole question for a spoken run.
@@ -190,7 +232,7 @@ class Call:
     task_id: str = ""
     task_label: str = ""
     # Why a refused call was refused: "world_rule" when the tool ran and said no, otherwise what stopped it first.
-    refusal_code: str = ""
+    refusal_code: str | None = ""
     # The worker this call handed work to, when the call is a hand-off, and when that worker returned.
     delegated_to: str = ""
     ended_at: float = 0.0
@@ -208,6 +250,8 @@ class Call:
     # Part of the arguments or the result was left out to keep the record bounded.
     input_omitted: bool = False
     output_omitted: bool = False
+    # The HTTP path a call through the tool proxy went to; empty for any other source.
+    endpoint: str = ""
     # The channel the world saw the call come in on, from its door row: "" for the shared address, a worker's id for
     # that worker's own channel, None when there was no door row or the row is from before channels. Never lent.
     channel: str | None = None
@@ -366,6 +410,88 @@ def trace_row(call: Call, workers: Mapping[str, str] | None = None) -> dict[str,
     }
 
 
+def _records(held: Any, column: str) -> list[Mapping[str, Any]]:
+    """The records of one table or collection, whether kept as a list of rows or as a mapping by key. A record kept
+    under a key and lacking `column` is matched on that key."""
+    if isinstance(held, Mapping):
+        return [
+            value if column in value else {**value, column: key}
+            for key, value in held.items()
+            if isinstance(value, Mapping)
+        ]
+    if isinstance(held, list):
+        return [row for row in held if isinstance(row, Mapping)]
+    return []
+
+
+def _same(one: Any, other: Any) -> bool:
+    """Equal as values, or as the text they are written as: an id held as 1045 is the "1045" a call sends. A boolean
+    only ever equals a boolean, so True never matches a held 1."""
+    if isinstance(one, bool) or isinstance(other, bool):
+        return isinstance(one, bool) and isinstance(other, bool) and one is other
+    return one == other or str(one) == str(other)
+
+
+def as_gone_through(calls: Sequence[Call], tools: Collection[str]) -> list[Call]:
+    """`calls` with each one of `tools` made without running (neither ok nor refused) read as gone through: what a
+    check would say if those steps had succeeded, for telling a check that failed only on an unknown result from one
+    that fails anyway."""
+    return [
+        replace(call, ok=True, refused=False, refusal_code="", error="")
+        if call.ok is None and call.name in tools
+        else call
+        for call in calls
+    ]
+
+
+def as_refused(calls: Sequence[Call], tools: Collection[str]) -> list[Call]:
+    """`calls` with each one of `tools` made without running read as refused by the tool (`WORLD_RULE`): what a check
+    would say if those steps had been turned down, the other reading of an unknown result."""
+    return [
+        replace(call, ok=False, refused=True, refusal_code=WORLD_RULE, error="refused")
+        if call.ok is None and call.name in tools
+        else call
+        for call in calls
+    ]
+
+
+def record_refusal(world: Any, name: str, arguments: Mapping[str, Any]) -> Call | None:
+    """The refusal the contract records for `name` that this call's record meets (`ToolSpec.refusals`), answered as
+    the tool's service answers it: refused with that HTTP status, before the tool changes anything. None when no
+    recorded refusal applies, when the world runs the agent's own code natively (that code is the truth), or when
+    the world cannot be read."""
+    refusals = (getattr(world, "refusals", None) or {}).get(name) or ()
+    if not refusals or getattr(world, "native_runtime", False):
+        return None
+    try:
+        state = world.state()
+    except Exception:  # noqa: BLE001 - an unreadable world answers by its handlers as before
+        return None
+    for refusal in refusals:
+        sent = arguments.get(refusal.get("argument"))
+        values = refusal.get("values") or []
+        if sent is None:
+            continue
+        column = str(refusal.get("column") or "")
+        for record in _records(state.get(refusal.get("table")), column):
+            if not _same(record.get(column), sent):
+                continue
+            held = record.get(refusal.get("field"))
+            if any(_same(held, value) for value in values):
+                status = int(refusal.get("status") or 400)
+                message = str(refusal.get("message") or "") or f"{name} refused with HTTP {status}"
+                return Call(
+                    name=name,
+                    arguments=dict(arguments),
+                    result={"detail": message},
+                    ok=False,
+                    refused=True,
+                    refusal_code=refusal_code_for(status),
+                    error=json.dumps({"detail": message}),
+                )
+    return None
+
+
 class GeneratedWorld(EnvironmentAdapter):
     """A database-backed world whose tools are generated per agent.
 
@@ -390,6 +516,10 @@ class GeneratedWorld(EnvironmentAdapter):
     # How this agent says no in a returned value. A tool that answers "Error: no such order" is
     # refusing, and recording that as a success would hide the very behaviour worth testing.
     refusal_signature: str = ""
+    # The contract's record refusals by tool (`ToolSpec.refusals`, as dicts), answered before a handler runs.
+    refusals: dict[str, list[dict[str, Any]]] = {}
+    # The reference steps a record refusal answered in this proof, never counted as assumed (`prove.run_steps`).
+    answered_by_record: list[Any] = []
 
     def __init__(
         self, database: str | Path = ":memory:", *, store: Any = None, kind: str = ""
@@ -401,6 +531,8 @@ class GeneratedWorld(EnvironmentAdapter):
         # agent's tools leak into a later agent authored by the same worker process.
         self.tools = copy.deepcopy(type(self).tools)
         self.handlers = dict(type(self).handlers)
+        self.refusals = copy.deepcopy(type(self).refusals)
+        self.answered_by_record = []
         self.state_object = copy.deepcopy(type(self).state_object)
         self.source_subfolder = ""
         self.database = str(database)
@@ -415,6 +547,10 @@ class GeneratedWorld(EnvironmentAdapter):
         # writes the frozen rows into the newly-created store.
         self.store.start()
         self.calls: list[Call] = []
+        # Whether the handlers are the environment's own (a designed or released world) rather
+        # than bound to an agent's code: those run in the isolated child when
+        # ALK_HANDLER_ISOLATION is set (see `handler_host`).
+        self.isolated = False
 
     @property
     def connection(self) -> Any:
@@ -510,9 +646,9 @@ class GeneratedWorld(EnvironmentAdapter):
         return ToolExecutionResult(
             tool_call_id=call_id,
             tool_name=name or "unknown",
-            content=call.error if not call.ok else content,
+            content=(call.error or "") if not call.ok else content,
             result=call.result,
-            success=call.ok,
+            success=bool(call.ok),
             error=call.error or None,
             state_updates=self.state(),
         )
@@ -520,6 +656,62 @@ class GeneratedWorld(EnvironmentAdapter):
     # -- execution -------------------------------------------------------------------
 
     def call(self, name: str, arguments: Mapping[str, Any] | None = None) -> Call:
+        """Execute one call and record it (`_call`). An environment's own world (``isolated``) runs
+        it as one transaction; a world bound to an agent's code runs it as that code does, where a
+        refused call may well keep what it wrote (a lockout counter, an audit row).
+        """
+        return self._transaction(name, arguments) if self.isolated else self._call(name, arguments)
+
+    def _transaction(self, name: str, arguments: Mapping[str, Any] | None = None) -> Call:
+        """Execute one call as one transaction, one call at a time.
+
+        A call that fails changes nothing: its writes are rolled back by the store, which needs
+        no writes of its own to do it, so it holds even while the store refuses writes. Only a
+        refusal the world simulates on purpose (``keep_writes``: a rival booking, a commit whose
+        reply was lost) keeps what it wrote. Calls take turns, so rolling one back can never
+        undo another call's success.
+        """
+        import threading
+
+        with self.__dict__.setdefault("_turns", threading.RLock()):
+            held = self.state_object is None and callable(getattr(self.store, "hold", None))
+            mark = None
+            if held:
+                self.store.hold()
+            elif callable(getattr(self.store, "freeze", None)):
+                mark = self.checkpoint()
+            # A store that can neither hold a transaction nor freeze (a bare stand-in) runs the
+            # call as it always did: there is nothing to roll back to.
+            self._kept = False
+            try:
+                call = self._call(name, arguments)
+            except BaseException:
+                if held:
+                    self.store.release(keep=False)
+                raise
+            keep = call.ok or self._kept
+            if held:
+                try:
+                    self.store.release(keep=keep)
+                except Exception as failed:
+                    # The commit itself failed (a constraint checked at commit, a lost store):
+                    # nothing the call wrote stands, so it is recorded as failed, not as the
+                    # success the handler returned.
+                    if self.calls and self.calls[-1] is call:
+                        self.calls.pop()
+                    call = self._record(
+                        Call(
+                            name=call.name,
+                            arguments=call.arguments,
+                            ok=False,
+                            error=f"{type(failed).__name__}: {failed}",
+                        )
+                    )
+            elif not keep and mark is not None:
+                self.revert(mark)
+            return call
+
+    def _call(self, name: str, arguments: Mapping[str, Any] | None = None) -> Call:
         """Execute one call and record it. Never raises: a failure is an outcome, not an event.
 
         An unknown tool is a refusal rather than a silent success. An agent reaching for a tool
@@ -542,14 +734,32 @@ class GeneratedWorld(EnvironmentAdapter):
                 )
             )
 
-        namespace: dict[str, Any] = {"ToolError": ToolError, "json": json}
+        refused = record_refusal(self, name, args)
+        if refused is not None:
+            return self._record(refused)
+        from .handler_host import isolation_mode, run_handler
+
         try:
-            exec(compile(self.handlers[name], f"<handler:{name}>", "exec"), namespace)
-            handle = namespace.get("handle")
-            if not callable(handle):
-                raise RuntimeError("handler defines no handle(args, db)")
-            value = handle(args, Db(self.store, self.state_object))
+            mode = isolation_mode() if self.isolated else None
+            if mode is not None:
+                value = run_handler(
+                    self.handlers[name],
+                    name,
+                    args,
+                    Db(self.store, self.state_object),
+                    mode=mode,
+                )
+            else:
+                namespace: dict[str, Any] = {"ToolError": ToolError, "json": json}
+                exec(
+                    compile(self.handlers[name], f"<handler:{name}>", "exec"), namespace
+                )
+                handle = namespace.get("handle")
+                if not callable(handle):
+                    raise RuntimeError("handler defines no handle(args, db)")
+                value = handle(args, Db(self.store, self.state_object))
         except Exception as raised:
+            self._kept = bool(getattr(raised, "keep_writes", False))
             if _is_refusal(raised, self.refusal_signature):
                 return self._record(
                     Call(

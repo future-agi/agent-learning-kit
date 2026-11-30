@@ -2719,6 +2719,88 @@ def test_zero_turns_and_zero_calls_is_still_evidence_missing() -> None:
     asyncio.run(scenario())
 
 
+def test_a_collected_trace_with_no_calls_is_graded_not_retried() -> None:
+    # When the harness wrote the trace and read it back, no calls means the agent made none: a
+    # booking scenario fails because nothing was booked, and a scenario that needs no tools is
+    # graded on its own terms. Neither is retried as missing evidence.
+    async def scenario() -> None:
+        outbound = FakeOutbound()
+        pool, _ = _pool(2, outbound=outbound)
+        await pool.start()
+
+        class Runner:
+            async def run(
+                self, scenario: FakeScenario, runtime: EnvironmentRuntime
+            ) -> hs.CallOutcome:
+                return replace(_call_outcome(turns=2, calls=()), evidence_collected=True)
+
+        scheduler = hs.HostedScheduler(
+            pool=pool,
+            world_factory=FakeWorldFactory(),
+            call_runner=Runner(),
+            outbound=outbound,
+            job_seed=1,
+        )
+        booked = FakeSubGoal("booked", lambda w, c: None if c else "nothing was booked")
+        answered = FakeSubGoal("answered", lambda w, c: None)
+        result = await scheduler.run(
+            [
+                FakeScenario("book", "id-1", sub_goals=[booked]),
+                FakeScenario("answer", "id-2", sub_goals=[answered]),
+            ]
+        )
+        receipts = {receipt.scenario_key: receipt for receipt in result.receipts}
+        assert receipts["book"].status == "failed"
+        assert receipts["answer"].status == "passed"
+        assert {receipt.scenario_attempt for receipt in receipts.values()} == {1}
+        assert [event for event, _ in outbound.events].count("scenario_retried") == 0
+        await pool.close()
+
+    asyncio.run(scenario())
+
+
+def test_a_trace_marked_incomplete_is_never_graded_as_a_call_free_run() -> None:
+    # The tool server ran a call whose trace rows could not be written (`_alk_trace_failures`):
+    # the empty trace read back is a failed capture, so even a scenario that needs no tool call is
+    # retried as missing evidence, never passed as one where the agent did nothing.
+    async def scenario() -> None:
+        outbound = FakeOutbound()
+        pool, _ = _pool(2, outbound=outbound)
+        await pool.start()
+
+        class Runner:
+            async def run(
+                self, scenario: FakeScenario, runtime: EnvironmentRuntime
+            ) -> hs.CallOutcome:
+                return replace(
+                    _call_outcome(turns=2, calls=()),
+                    evidence_collected=False,
+                    tool_capture_failed=True,
+                )
+
+        scheduler = hs.HostedScheduler(
+            pool=pool,
+            world_factory=FakeWorldFactory(),
+            call_runner=Runner(),
+            outbound=outbound,
+            job_seed=1,
+        )
+        answered = FakeSubGoal("answered", lambda w, c: None)
+        result = await scheduler.run(
+            [
+                FakeScenario(
+                    "answer", "id-1", sub_goals=[answered], requires_tool_evidence=False
+                )
+            ]
+        )
+        receipt = result.receipts[0]
+        assert receipt.status != "passed"
+        assert receipt.failure.code == "evidence_missing"
+        await pool.close()
+
+    asyncio.run(scenario())
+
+
 def test_call_aborted_with_partial_evidence_is_reported_not_null() -> None:
     async def scenario() -> None:
         outbound = FakeOutbound()
@@ -5397,8 +5479,11 @@ def test_a_duplicate_commit_fails_the_scenario(monkeypatch) -> None:
     assert receipt.reason == (
         "The agent repeated issue_refund after its answer was lost, and the world committed it twice."
     )
+    # On the receipt as a field too, so the platform never reads it from the words.
+    assert receipt.call.duplicate_commits == 1
     clean, _ = _two_judged(monkeypatch, _all, goals=passing, outcome=_call_outcome(turns=2))
     assert clean.status == "passed" and clean.failure is None
+    assert clean.call.duplicate_commits == 0
 
 
 def test_a_check_reading_an_unreadable_log_is_unmeasured_not_passed(monkeypatch) -> None:
@@ -5619,3 +5704,22 @@ def test_an_actor_who_waited_and_never_spoke_says_why_it_waited_in_the_verdict()
     missing = hs._call_actors_missing(scenario, replace(_call_outcome(), call_actors=(waited,)))
 
     assert missing == "Jordan (not_delivered: waited (already handled))"
+
+
+def test_a_door_failure_leaves_the_trial_unmeasured_unless_the_world_committed_a_write_twice(monkeypatch) -> None:
+    async def _all(goals, world, calls, *, messages=()):
+        return {}
+
+    ours = replace(_call_outcome(turns=2), world_failures=("The world failed on the agent's refund call.",))
+    passing = [FakeSubGoal("refunded", lambda w, c: None)]
+    receipt, _ = _two_judged(monkeypatch, _all, goals=passing, outcome=ours)
+    assert receipt.status == "errored" and receipt.failure.code == "evidence_unmeasured"
+
+    # A check can fail because of the call the door failed on: never the agent's failure.
+    failing = [FakeSubGoal("refunded", lambda w, c: "not refunded")]
+    receipt, _ = _two_judged(monkeypatch, _all, goals=failing, outcome=ours)
+    assert receipt.status == "errored" and receipt.failure.code == "evidence_unmeasured"
+
+    twice = replace(ours, duplicates=({"action": "orders.issue_refund", "name": "issue_refund"},))
+    receipt, _ = _two_judged(monkeypatch, _all, goals=passing, outcome=twice)
+    assert receipt.status == "failed"

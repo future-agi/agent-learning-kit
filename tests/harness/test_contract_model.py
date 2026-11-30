@@ -22,7 +22,13 @@ import pytest
 from fi.alk.harness.contract import AgentContract
 from fi.alk.harness.runtime_selection import PathLookupsSpent, path_lookup_budget
 from fi.alk.harness.model_citation import model_problems, named_on
-from fi.alk.harness.tools import accept_contract, contract_tools
+from fi.alk.harness.tools import (
+    PROMPT_ASK_FROM_DEFINITION,
+    PROMPT_ASK_FROM_SOURCE,
+    PROMPT_ASK_UNREADABLE_DEFINITION,
+    accept_contract,
+    contract_tools,
+)
 
 MIB = 1024 * 1024
 # How long a check this file holds to "quick" may take: it takes well under a tenth of a second
@@ -183,7 +189,7 @@ def test_a_contract_without_a_model_saves_and_builds_as_before(tmp_path):
     # The bytes and hash dev writes for this contract, `workers` included since #226. Dev's later
     # defaulted fields are in the dump too: each tool's `arg_units`, `returns`, `tables_read` and
     # `tables_changed` (01d752bc, 0f11648c, e1287f3c) and `runtime.sse` (6b6f65be), all empty or
-    # null here. The merged bytes are identical to dev's own at 57b4d14a.
+    # null here. `runtime.tool_service` is left out when null, so the bytes are dev's at 57b4d14a.
     assert hashlib.sha256(raw).hexdigest() == (
         "11c46ed8f4bddb11f2df20b73c2f22d06bdd247a186c0676dead93fd40b86a97"
     )
@@ -191,8 +197,7 @@ def test_a_contract_without_a_model_saves_and_builds_as_before(tmp_path):
     document = build_authored_agent(
         AgentContract.model_validate(json.loads(raw)).model_dump(mode="json")
     )
-    # The agent document hashed over that contract: the same dev fields, and dev's code gives the
-    # same value at 57b4d14a.
+    # The agent document hashed over that contract: dev's value at 57b4d14a.
     assert document["setup_hash"] == (
         "sh1:7b702f078fbe5bfb91677c29b38f6f63428c6f92acb21ba65a895b2764a20023"
     )
@@ -986,7 +991,7 @@ def test_one_prompt_nudge_at_a_time(tmp_path, root):
 
     first = submit(payload())
     assert first.get("is_error")
-    assert "no hard_constraints and no system_prompt_excerpt" in text_of(first)
+    assert PROMPT_ASK_FROM_SOURCE in text_of(first)
     assert "name its lines in system_prompt_from" in text_of(first)
 
     second = submit(payload(system_prompt_excerpt="You take orders for the cafe."))
@@ -3105,6 +3110,8 @@ def test_a_short_quote_is_held_and_its_lines_asked_about(tmp_path, root):
     assert saved(destination)["system_prompt_excerpt"] == ""
     assert saved(destination)["system_prompt_from"] == []
     assert saved(destination)["unconfirmed_prompt_from"] == imports
+    # The lines were copied before they were set aside, so the record of it goes with them.
+    assert "system_prompt_copied" not in saved(destination)
 
 
 @pytest.mark.parametrize(
@@ -4135,3 +4142,694 @@ def test_a_first_save_whose_command_runs_inline_code_is_refused(tmp_path, root):
     assert result.get("is_error"), result
     assert "program as an argument" in text_of(result)
     assert not (destination / "contract.json").exists()
+
+
+# Whether the prompt was copied whole is recorded by the save, and only by the save
+
+
+def test_prompt_copied_is_recorded_only_when_the_save_copied_the_lines(tmp_path, root):
+    lines = [{"path": "agent.py", "start_line": 1, "end_line": 2}]
+
+    copied = tmp_path / "copied"
+    first = submitter(copied, root)(
+        payload(
+            hard_constraints=["Never share a card number."],
+            system_prompt_excerpt='AGENT = "pair"',
+            system_prompt_from=lines,
+        )
+    )
+    assert not first.get("is_error"), first
+    assert saved(copied)["system_prompt_excerpt"] == 'AGENT = "pair"\nMODEL = "gpt-4o"'
+    assert saved(copied)["system_prompt_copied"] is True
+
+    # With no source the lines are kept as named and the quote stands, so nothing was copied,
+    # whatever the reading claims.
+    quoted = tmp_path / "quoted"
+    second = accept_contract(
+        payload(
+            system_prompt_excerpt="You take orders ... for the cafe.",
+            system_prompt_from=lines,
+            system_prompt_copied=True,
+        ),
+        quoted,
+    )
+    assert not second.get("is_error"), second
+    assert saved(quoted)["system_prompt_from"] == lines
+    assert saved(quoted)["system_prompt_excerpt"] == "You take orders ... for the cafe."
+    assert "system_prompt_copied" not in saved(quoted)
+
+
+def test_lines_set_aside_are_not_recorded_as_copied(tmp_path, root):
+    (root / "prompt.py").write_text('import os\nDB = "x"\n', encoding="utf-8")
+    destination = tmp_path / "out"
+    submit = submitter(destination, root)
+    wrong = payload(
+        hard_constraints=["Be polite."],
+        system_prompt_excerpt="You are pair, a helpful assistant.",
+        system_prompt_from=[{"path": "prompt.py", "start_line": 1, "end_line": 2}],
+    )
+
+    assert submit(wrong).get("is_error")
+    second = submit(wrong)
+
+    assert not second.get("is_error"), second
+    assert saved(destination)["system_prompt_excerpt"] == "You are pair, a helpful assistant."
+    assert "system_prompt_copied" not in saved(destination)
+
+
+# A provider's own definition is the agent's whole prompt where code can take every text of it
+
+
+_VAPI_SYSTEM = [
+    {"role": "system", "content": "You are Ava, the clinic's receptionist."},
+    {"role": "assistant", "content": "Hello, this is Ava."},
+    {"role": "system", "content": "Never give medical advice."},
+]
+
+
+@pytest.mark.parametrize(
+    ("profile", "whole"),
+    [
+        ({"provider": "phone", "system_prompt": "Take bookings."}, "Take bookings."),
+        ({"provider": "livekit", "system_prompt": "Take bookings."}, "Take bookings."),
+        (
+            {
+                "provider": "retell",
+                "response_engine_type": "retell-llm",
+                "general_prompt": "Take bookings.",
+                "states": None,
+                "prompt_check": "unchanged",
+            },
+            "Take bookings.",
+        ),
+        (
+            {
+                "provider": "retell",
+                "response_engine_type": "retell-llm",
+                "general_prompt": "Take bookings.",
+                "states": [],
+                "prompt_check": "unchanged",
+            },
+            "Take bookings.",
+        ),
+        # Every system message, in order; a seeded assistant line is not an instruction.
+        (
+            {
+                "provider": "vapi",
+                "model": {"messages": _VAPI_SYSTEM},
+                "prompt_check": "unchanged",
+            },
+            "You are Ava, the clinic's receptionist.\n\nNever give medical advice.",
+        ),
+        # A fetched profile its sanitizer changed, or one with no record of the check.
+        (
+            {
+                "provider": "retell",
+                "response_engine_type": "retell-llm",
+                "general_prompt": "Take bookings.",
+                "prompt_check": "changed",
+            },
+            None,
+        ),
+        (
+            {
+                "provider": "retell",
+                "response_engine_type": "retell-llm",
+                "general_prompt": "Take bookings.",
+            },
+            None,
+        ),
+        ({"provider": "vapi", "model": {"messages": _VAPI_SYSTEM}}, None),
+        # A general prompt beside states is only a part of what the agent is told.
+        (
+            {
+                "provider": "retell",
+                "response_engine_type": "retell-llm",
+                "general_prompt": "Take bookings.",
+                "states": [{"name": "greet", "state_prompt": "Say hello."}],
+            },
+            None,
+        ),
+        (
+            {
+                "provider": "retell",
+                "response_engine_type": "conversation-flow",
+                "conversation_flow": {"nodes": []},
+            },
+            None,
+        ),
+        # A flow is not one prompt, whatever else the definition carries.
+        (
+            {
+                "provider": "retell",
+                "response_engine_type": "conversation-flow",
+                "general_prompt": "Take bookings.",
+                "conversation_flow": {"nodes": []},
+            },
+            None,
+        ),
+        # A system message whose text can't be taken whole.
+        (
+            {
+                "provider": "vapi",
+                "model": {
+                    "messages": [
+                        {"role": "system", "content": "You are Ava."},
+                        {"role": "system", "content": [{"type": "text", "text": "More."}]},
+                    ]
+                },
+            },
+            None,
+        ),
+        ({"provider": "vapi", "model": {"messages": [{"role": "user", "content": "Hi"}]}}, None),
+        ({"provider": "vapi", "model": None}, None),
+        ({"provider": "phone", "system_prompt": "  \n"}, None),
+        ({"provider": "bland", "system_prompt": "Take bookings."}, None),
+        ({}, None),
+    ],
+)
+def test_the_whole_prompt_is_taken_only_where_code_takes_every_text(profile, whole):
+    from fi.alk.harness.provider_import import whole_prompt
+
+    assert whole_prompt(profile) == whole
+
+
+@pytest.mark.parametrize("provider", ["retell", "vapi"])
+def test_a_fetched_profile_with_no_record_of_its_check_is_not_taken(provider):
+    from fi.alk.harness.provider_import import whole_prompt
+
+    def profile(**record):
+        text = "You are Ava. Always confirm the date."
+        if provider == "retell":
+            return {
+                "provider": "retell",
+                "response_engine_type": "retell-llm",
+                "general_prompt": text,
+                **record,
+            }
+        return {
+            "provider": "vapi",
+            "model": {"messages": [{"role": "system", "content": text}]},
+            **record,
+        }
+
+    # A profile cached before the fetch recorded its check can't be told from one the
+    # sanitizer cut, so its prompt is not taken as whole.
+    assert whole_prompt(profile()) is None
+    assert whole_prompt(profile(prompt_check="unchanged")) == (
+        "You are Ava. Always confirm the date."
+    )
+
+
+@pytest.mark.parametrize(
+    "prompt",
+    [
+        # An address with no host is rewritten to one that no longer reads as an address.
+        "https://@/kb?x=1\nYou are Ava. Always confirm.",
+        "http://user@/kb#top\nYou are Ava.",
+        "https://acme.example/kb?x=1\nYou are Ava.",
+    ],
+)
+def test_a_fetched_prompt_the_sanitizer_changed_is_not_taken(prompt):
+    from fi.alk.harness.provider_import import inspect_provider_target, whole_prompt
+
+    profile = inspect_provider_target(
+        "retell",
+        source_target_id="agent-1",
+        api_key="retell-secret",
+        request=_retell_answering(prompt),
+    )
+
+    assert profile["general_prompt"] != prompt
+    assert profile["prompt_check"] == "changed"
+    assert whole_prompt(profile) is None
+
+
+def test_a_fetched_prompt_the_sanitizer_left_alone_is_taken():
+    from fi.alk.harness.provider_import import inspect_provider_target, whole_prompt
+
+    prompt = "You are Ava. See https://acme.example/kb?x=1 for more."
+    profile = inspect_provider_target(
+        "retell",
+        source_target_id="agent-1",
+        api_key="retell-secret",
+        request=_retell_answering(prompt),
+    )
+
+    assert profile["prompt_check"] == "unchanged"
+    assert whole_prompt(profile) == prompt
+
+
+def _retell_answering(prompt: str):
+    def request(method, url, api_key, body):
+        if "get-agent" in url:
+            return {
+                "agent_name": "Ava",
+                "response_engine": {"type": "retell-llm", "llm_id": "llm-1"},
+            }
+        return {"general_prompt": prompt, "general_tools": []}
+
+    return request
+
+
+def test_the_copy_limit_is_counted_in_bytes():
+    from fi.alk.harness.provider_import import whole_prompt
+
+    # Fewer characters than the limit, more bytes.
+    text = "é" * (512 * 1024 + 1)
+    assert len(text) < 1024 * 1024 < len(text.encode("utf-8"))
+    assert whole_prompt({"provider": "phone", "system_prompt": text}) is None
+
+
+def test_every_vapi_system_message_is_checked_when_fetched():
+    from fi.alk.harness.provider_import import inspect_provider_target, whole_prompt
+
+    def fetched(later):
+        return inspect_provider_target(
+            "vapi",
+            source_target_id="assistant-1",
+            api_key="vapi-secret",
+            request=_vapi_answering(["You are Ava.", later]),
+        )
+
+    # Only the later message is one the sanitizer rewrites.
+    changed = fetched("https://acme.example/kb?x=1\nRead this first.")
+    assert changed["model"]["messages"][0]["content"] == "You are Ava."
+    assert changed["prompt_check"] == "changed"
+    assert whole_prompt(changed) is None
+
+    intact = fetched("Read this first.")
+    assert intact["prompt_check"] == "unchanged"
+    assert whole_prompt(intact) == "You are Ava.\n\nRead this first."
+
+
+def _vapi_answering(system: list[str]):
+    def request(method, url, api_key, body):
+        return {
+            "name": "Ava",
+            "model": {
+                "provider": "openai",
+                "model": "gpt-4.1-mini",
+                "messages": [{"role": "system", "content": text} for text in system],
+            },
+        }
+
+    return request
+
+
+def test_the_copy_limit_is_checked_before_the_prompt_is_built():
+    import tracemalloc
+
+    from fi.alk.harness.provider_import import whole_prompt
+
+    # Two system messages, each within the limit, together four times over it.
+    half = "a" * (2 * 1024 * 1024)
+    profile = {
+        "provider": "vapi",
+        "model": {
+            "messages": [
+                {"role": "system", "content": half},
+                {"role": "system", "content": half[:-1] + "b"},
+            ]
+        },
+        "prompt_check": "unchanged",
+    }
+    tracemalloc.start()
+    try:
+        assert whole_prompt(profile) is None
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    # Neither joined nor encoded: far less than one message's size is ever held.
+    assert peak < 256 * 1024
+
+
+@pytest.mark.parametrize("provider", ["phone", "livekit"])
+def test_a_prompt_the_user_gave_is_taken_even_when_it_begins_with_an_address(provider):
+    from fi.alk.harness.provider_import import whole_prompt
+
+    # Never sanitized, so never cut.
+    text = "https://acme.example/kb?x=1\nYou are Ava."
+    assert whole_prompt({"provider": provider, "system_prompt": text}) == text
+
+
+def test_a_prompt_the_copy_would_cut_is_not_taken():
+    from fi.alk.harness.provider_import import whole_prompt
+
+    at_limit = "a" * (1024 * 1024)
+    assert whole_prompt({"provider": "phone", "system_prompt": at_limit}) == at_limit
+    assert whole_prompt({"provider": "phone", "system_prompt": at_limit + "a"}) is None
+
+
+def provider_submitter(destination: Path, profile: dict, source_root: Path | None = None):
+    server = contract_tools(destination, source_root=source_root, provider_profile=profile)
+    tool = next(one for one in server.tools if one.name == "submit_contract")
+    return lambda arguments: asyncio.run(tool.handler(dict(arguments)))
+
+
+_PHONE = {"provider": "phone", "modality": "voice", "system_prompt": "Take bookings. Be brief."}
+
+
+def test_the_save_copies_a_providers_whole_prompt_and_names_no_repository_lines(tmp_path, root):
+    destination = tmp_path / "out"
+    result = provider_submitter(destination, _PHONE, root)(
+        payload(
+            hard_constraints=["Be brief."],
+            system_prompt_excerpt="Take bookings ...",
+            # Repository lines can't be what ran: the profile is the source.
+            system_prompt_from=[{"path": "agent.py", "start_line": 1, "end_line": 2}],
+        )
+    )
+
+    assert not result.get("is_error"), result
+    assert saved(destination)["system_prompt_excerpt"] == "Take bookings. Be brief."
+    assert saved(destination)["system_prompt_copied"] is True
+    assert saved(destination)["system_prompt_from"] == []
+
+
+def test_the_save_copies_a_source_free_providers_whole_prompt(tmp_path):
+    destination = tmp_path / "out"
+    result = provider_submitter(destination, _PHONE)(
+        payload(system_prompt_excerpt="Take bookings ...")
+    )
+
+    assert not result.get("is_error"), result
+    assert saved(destination)["system_prompt_excerpt"] == "Take bookings. Be brief."
+    assert saved(destination)["system_prompt_copied"] is True
+
+
+def test_a_profile_with_no_whole_prompt_marks_nothing_and_uses_no_repository_lines(
+    tmp_path, root
+):
+    staged = {
+        "provider": "retell",
+        "response_engine_type": "retell-llm",
+        "general_prompt": "Take bookings.",
+        "states": [{"name": "greet", "state_prompt": "Say hello."}],
+    }
+    destination = tmp_path / "out"
+    result = provider_submitter(destination, staged, root)(
+        payload(
+            hard_constraints=["Be brief."],
+            system_prompt_excerpt="Take bookings ...",
+            system_prompt_from=[{"path": "agent.py", "start_line": 1, "end_line": 2}],
+            system_prompt_copied=True,
+        )
+    )
+
+    assert not result.get("is_error"), result
+    # No fallback: the reading's quote stands, and nothing is marked whole.
+    assert saved(destination)["system_prompt_excerpt"] == "Take bookings ..."
+    assert "system_prompt_copied" not in saved(destination)
+    assert saved(destination)["system_prompt_from"] == []
+
+
+def test_a_copied_profile_prompt_names_no_repository_lines_whatever_the_contract_held():
+    from fi.alk.harness.tools import _provider_prompt_copied
+
+    lines = [{"path": "agent.py", "start_line": 1, "end_line": 2}]
+    contract = AgentContract(
+        agent="pair",
+        system_prompt_excerpt="Take bookings ...",
+        system_prompt_from=lines,
+        unconfirmed_prompt_from=lines,
+    )
+
+    copied = _provider_prompt_copied(contract, "Take bookings. Be brief.")
+    assert copied.system_prompt_excerpt == "Take bookings. Be brief."
+    assert copied.system_prompt_copied is True
+    assert copied.system_prompt_from == [] and copied.unconfirmed_prompt_from == []
+    # No whole prompt: the contract is left as it was checked.
+    assert _provider_prompt_copied(contract, None) is contract
+
+
+def _stage_submitter(source, destination: Path):
+    from fi.alk.harness.understand import CONTRACT_SERVER, open_stage
+
+    stage, _ = open_stage(source, out=destination)
+    server = stage.spec.servers[CONTRACT_SERVER]
+    tool = next(one for one in server.tools if one.name == "submit_contract")
+    return lambda arguments: asyncio.run(tool.handler(dict(arguments)))
+
+
+def test_a_reading_of_a_source_free_provider_saves_its_whole_prompt(tmp_path, monkeypatch):
+    from fi.alk.harness.sources import resolve
+    from fi.alk.harness.understand import PROVIDER_IMPORT_PROFILE_PATH_ENV
+
+    monkeypatch.delenv(PROVIDER_IMPORT_PROFILE_PATH_ENV, raising=False)
+    destination = tmp_path / "out"
+    source = resolve("provider", name="pair", profile=_PHONE, scratch=str(tmp_path))
+    result = _stage_submitter(source, destination)(
+        payload(hard_constraints=["Be brief."], system_prompt_excerpt="Take bookings ...")
+    )
+
+    assert not result.get("is_error"), result
+    assert saved(destination)["system_prompt_excerpt"] == "Take bookings. Be brief."
+    assert saved(destination)["system_prompt_copied"] is True
+
+
+def test_a_reading_beside_a_named_profile_saves_its_whole_prompt_not_the_lines(
+    tmp_path, root, monkeypatch
+):
+    from fi.alk.harness.sources import resolve
+    from fi.alk.harness.understand import PROVIDER_IMPORT_PROFILE_PATH_ENV
+
+    named = tmp_path / "provider-import-profile.json"
+    named.write_text(json.dumps(_PHONE), encoding="utf-8")
+    monkeypatch.setenv(PROVIDER_IMPORT_PROFILE_PATH_ENV, str(named))
+    destination = tmp_path / "out"
+    result = _stage_submitter(resolve("repo", name="pair", root=str(root)), destination)(
+        payload(
+            hard_constraints=["Be brief."],
+            system_prompt_excerpt="Take bookings ...",
+            system_prompt_from=[{"path": "agent.py", "start_line": 1, "end_line": 2}],
+        )
+    )
+
+    assert not result.get("is_error"), result
+    assert saved(destination)["system_prompt_excerpt"] == "Take bookings. Be brief."
+    assert saved(destination)["system_prompt_copied"] is True
+    assert saved(destination)["system_prompt_from"] == []
+
+
+_STAGED = {
+    "provider": "retell",
+    "response_engine_type": "retell-llm",
+    "general_prompt": "Take bookings.",
+    "states": [{"name": "greet", "state_prompt": "Say hello."}],
+}
+
+
+def test_a_reading_under_a_profile_with_no_whole_prompt_is_asked_once_from_the_definition(
+    tmp_path, root
+):
+    destination = tmp_path / "out"
+    submit = provider_submitter(destination, _STAGED, root)
+    # Lines alone, which can't be the prompt here, and no rules.
+    bare = payload(
+        system_prompt_from=[{"path": "agent.py", "start_line": 1, "end_line": 2}]
+    )
+
+    first = submit(bare)
+    assert first.get("is_error")
+    said = text_of(first)
+    assert PROMPT_ASK_FROM_DEFINITION in said
+    # Not the repository's wording: its lines are not the prompt here.
+    assert PROMPT_ASK_FROM_SOURCE not in said and "system_prompt_from" not in said
+
+    second = submit(bare)
+    assert not second.get("is_error"), second
+    assert saved(destination)["system_prompt_from"] == []
+
+
+def test_a_prompt_that_cannot_be_encoded_is_not_whole_and_the_reading_is_asked_for_one(
+    tmp_path, root
+):
+    from fi.alk.harness.provider_import import whole_prompt
+
+    # A lone surrogate is valid JSON (\ud800) that a fetched prompt can carry; it has no UTF-8 form.
+    broken = {**_PHONE, "system_prompt": "Take bookings.\ud800 Be brief."}
+    assert whole_prompt(broken) is None
+
+    destination = tmp_path / "out"
+    submit = provider_submitter(destination, broken, root)
+    bare = payload(
+        system_prompt_from=[{"path": "agent.py", "start_line": 1, "end_line": 2}]
+    )
+    first = submit(bare)
+    assert first.get("is_error")
+    assert PROMPT_ASK_FROM_DEFINITION in text_of(first)
+    assert not submit(bare).get("is_error")
+    assert "system_prompt_copied" not in saved(destination)
+
+
+def test_a_reading_under_a_profile_with_a_whole_prompt_is_not_asked_for_one(
+    tmp_path, root
+):
+    destination = tmp_path / "out"
+    result = provider_submitter(destination, _PHONE, root)(payload())
+
+    assert not result.get("is_error"), result
+    assert saved(destination)["system_prompt_excerpt"] == "Take bookings. Be brief."
+
+
+@pytest.mark.parametrize(
+    "alias", ["rules", "constraints", "policies", "policy", "guardrails"]
+)
+def test_rules_under_any_name_save_on_the_first_call(tmp_path, root, alias):
+    destination = tmp_path / "out"
+    result = provider_submitter(destination, _STAGED, root)(
+        payload(**{alias: ["Never book past 9pm."]})
+    )
+
+    assert not result.get("is_error"), result
+    assert saved(destination)["hard_constraints"] == ["Never book past 9pm."]
+
+
+@pytest.mark.parametrize("alias", ["hard_constraints", "rules", "policy"])
+@pytest.mark.parametrize(
+    "blank", [[""], ["  ", ""], "  "], ids=["empty", "spaces", "string"]
+)
+def test_blank_rules_under_any_name_are_asked_for(tmp_path, root, alias, blank):
+    destination = tmp_path / "out"
+    first = provider_submitter(destination, _STAGED, root)(payload(**{alias: blank}))
+
+    assert first.get("is_error"), first
+    assert PROMPT_ASK_FROM_DEFINITION in text_of(first)
+
+
+@pytest.mark.parametrize("profile", [None, _STAGED])
+def test_a_null_conversational_flag_is_asked_like_an_omitted_one(
+    tmp_path, root, profile
+):
+    destination = tmp_path / "out"
+    submit = (
+        submitter(destination, root)
+        if profile is None
+        else provider_submitter(destination, profile, root)
+    )
+
+    first = submit(payload(conversational=None))
+    assert first.get("is_error"), first
+    assert (
+        PROMPT_ASK_FROM_SOURCE if profile is None else PROMPT_ASK_FROM_DEFINITION
+    ) in text_of(first)
+
+    second = submit(payload(conversational=None))
+    assert not second.get("is_error"), second
+    # The contract's own default, which the ask now follows.
+    assert saved(destination)["conversational"] is True
+
+
+@pytest.mark.parametrize("flag", [False, "false", "no", "0", "off"])
+def test_an_explicitly_not_conversational_agent_is_not_asked(tmp_path, root, flag):
+    destination = tmp_path / "out"
+    result = provider_submitter(destination, _STAGED, root)(
+        payload(conversational=flag)
+    )
+
+    assert not result.get("is_error"), result
+    # As the contract reads the flag.
+    assert saved(destination)["conversational"] is False
+
+
+def test_a_named_profile_that_could_not_be_read_is_not_said_to_have_been_shown(
+    tmp_path, root
+):
+    destination = tmp_path / "out"
+    # The build named a profile, but it couldn't be read: in force, empty, never shown.
+    first = provider_submitter(destination, {}, root)(payload())
+
+    assert first.get("is_error"), first
+    said = text_of(first)
+    assert PROMPT_ASK_UNREADABLE_DEFINITION in said
+    assert PROMPT_ASK_FROM_DEFINITION not in said
+    # Its repository lines are not the prompt either.
+    assert PROMPT_ASK_FROM_SOURCE not in said and "system_prompt_from" not in said
+
+
+def test_the_providers_whole_prompt_is_taken_once_for_a_stage(
+    tmp_path, root, monkeypatch
+):
+    from fi.alk.harness import provider_import
+
+    calls = []
+    real = provider_import.whole_prompt
+
+    def counted(profile):
+        calls.append(profile)
+        return real(profile)
+
+    monkeypatch.setattr(provider_import, "whole_prompt", counted)
+    destination = tmp_path / "out"
+    submit = provider_submitter(destination, _PHONE, root)
+    # Two saves in one stage: the prompt is taken when the stage opens, not at each save.
+    assert not submit(payload(hard_constraints=["Be brief."])).get("is_error")
+    assert not submit(payload(hard_constraints=["Be brief.", "Confirm the time."])).get(
+        "is_error"
+    )
+
+    assert saved(destination)["system_prompt_copied"] is True
+    assert saved(destination)["hard_constraints"] == ["Be brief.", "Confirm the time."]
+    assert len(calls) == 1
+
+
+def test_the_profile_in_force_is_the_sources_own_or_the_one_the_build_named(
+    tmp_path, monkeypatch
+):
+    from fi.alk.harness.sources import ProviderSource, RepoSource
+    from fi.alk.harness.understand import PROVIDER_IMPORT_PROFILE_PATH_ENV, profile_in_force
+
+    monkeypatch.delenv(PROVIDER_IMPORT_PROFILE_PATH_ENV, raising=False)
+    repo = RepoSource(name="pair", root=tmp_path)
+    assert profile_in_force(repo) is None
+    assert profile_in_force(ProviderSource(name="pair", profile=_PHONE)) == _PHONE
+
+    named = tmp_path / "provider-import-profile.json"
+    named.write_text(json.dumps(_PHONE), encoding="utf-8")
+    monkeypatch.setenv(PROVIDER_IMPORT_PROFILE_PATH_ENV, str(named))
+    assert profile_in_force(repo) == _PHONE
+    # A source-free provider's own definition is the one the reading is shown.
+    other = {"provider": "livekit", "system_prompt": "Other."}
+    assert profile_in_force(ProviderSource(name="pair", profile=other)) == other
+
+    # A profile the build named but that can't be read is still in force: no fallback to
+    # repository lines, and nothing to take whole.
+    for broken in ("not json", "[1, 2]"):
+        named.write_text(broken, encoding="utf-8")
+        assert profile_in_force(repo) == {}
+    named.unlink()
+    assert profile_in_force(repo) == {}
+
+
+def test_a_contract_not_copied_dumps_without_the_record():
+    assert "system_prompt_copied" not in AgentContract(agent="pair").model_dump()
+    assert AgentContract(agent="pair", system_prompt_copied=True).model_dump()[
+        "system_prompt_copied"
+    ] is True
+
+
+def test_the_definition_the_reading_is_shown_leaves_out_the_prompt_check(
+    tmp_path, monkeypatch
+):
+    # The record is this kit's own bookkeeping, not part of the assistant, as in the digest.
+    from fi.alk.harness.provider_import import PROMPT_CHECK
+    from fi.alk.harness.sources import ProviderSource
+    from fi.alk.harness.understand import (
+        PROVIDER_IMPORT_PROFILE_PATH_ENV,
+        _provider_import_briefing,
+    )
+
+    profile = {
+        "provider": "vapi",
+        "model": {"messages": [{"role": "system", "content": "Take bookings."}]},
+        PROMPT_CHECK: "unchanged",
+    }
+    shown = ProviderSource(name="pair", profile=profile).briefing()
+    assert "Take bookings." in shown and PROMPT_CHECK not in shown
+
+    named = tmp_path / "provider-import-profile.json"
+    named.write_text(json.dumps(profile), encoding="utf-8")
+    monkeypatch.setenv(PROVIDER_IMPORT_PROFILE_PATH_ENV, str(named))
+    briefed = _provider_import_briefing()
+    assert "Take bookings." in briefed and PROMPT_CHECK not in briefed

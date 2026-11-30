@@ -147,3 +147,26 @@ def test_an_ungraded_trial_carries_no_reward_rather_than_zero() -> None:
 def test_a_graded_decision_says_so() -> None:
     assert Decision(status=Status.PASSED).graded
     assert Decision(status=Status.FAILED).graded
+
+
+def test_our_own_door_failing_leaves_the_trial_ungraded() -> None:
+    """A sub-goal can be False because *we* failed the call, so that is no label for the agent."""
+    decision = decide(
+        [_Result("refund matches policy", held=False)],
+        world_failures=("refund: the door refused its own write",),
+    )
+    assert decision.status is Status.ERRORED
+    assert decision.failure_code == "evidence_unmeasured"
+    assert "the door refused" in (decision.failure_detail or "")
+    assert reward_for(decision) is None
+
+
+def test_a_duplicate_write_still_fails_the_agent_when_our_door_also_failed() -> None:
+    """The world committed a write twice: the agent's failure, whoever else also broke."""
+    decision = decide(
+        [_Result("refund matches policy", held=True)],
+        world_failures=("refund: the door refused its own write",),
+        duplicates=["refund"],
+    )
+    assert decision.status is Status.FAILED
+    assert reward_for(decision) == 0.0

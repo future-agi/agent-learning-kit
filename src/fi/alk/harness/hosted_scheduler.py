@@ -258,6 +258,10 @@ class CallOutcome:
     target_metrics: dict[str, Any] | None = None
     # A local path the judge can play; the artifacts above are ids the sandbox cannot read back.
     recording: str | None = None
+    # The calls came from a trace this harness wrote (the world's `_alk_tool_trace`) and reading
+    # it succeeded, so an empty `calls` means the agent made none: the scenario is graded rather
+    # than retried as missing evidence.
+    evidence_collected: bool = False
     # Per actor in the call: whether it was triggered, how much it delivered, and why any was dropped.
     call_actors: tuple[dict[str, Any], ...] = ()
     # Every action an actor took in the world this trial, with when and its outcome.
@@ -272,6 +276,9 @@ class CallOutcome:
     # Why this trial cannot be graded (a fault the scenario set never applied, evidence that could not be read or was
     # never written), one reason each, as its notices say: the trial reads unmeasured, never passed or failed.
     unmeasured: tuple[str, ...] = ()
+    # Calls of the agent's the world's door failed on by its own fault, one reason each: the trial is unmeasured
+    # unless the world committed one of its writes twice.
+    world_failures: tuple[str, ...] = ()
     # Each kind of evidence this trial is missing or could not read (`world_state`, `tool_calls`, `transcript`,
     # `recording`), with why: a sub-goal that reads one is unmeasured, never passed or failed.
     missing_evidence: dict[str, str] = field(default_factory=dict)
@@ -425,6 +432,8 @@ class CallSummary:
     recording_artifacts: tuple[str, ...] = ()
     stop_reason: str | None = None
     target_metrics: dict[str, Any] | None = None
+    # Writes the world applied twice after the agent's answer was lost: the agent's failure, whatever the checks say.
+    duplicate_commits: int = 0
 
 
 @dataclass(frozen=True)
@@ -2629,15 +2638,21 @@ class HostedScheduler:
             call_outcome.calls
         )  # m12: `folder.py::_RUNNABLE` expects a list, not a tuple.
         if not calls and (
-            self._require_tool_workflow
-            or getattr(scenario, "requires_tool_evidence", True)
-            or call_outcome.tool_capture_failed
+            call_outcome.tool_capture_failed
+            or (
+                not call_outcome.evidence_collected
+                and (
+                    self._require_tool_workflow
+                    or getattr(scenario, "requires_tool_evidence", True)
+                )
+            )
         ):
             # M10: unconditioned on `turns` — an empty list must never reach checks regardless of
             # whether the simulator observed a turn (world-handle-interface.md "Coverage
-            # guarantee": "An empty list is never handed to checks"). A scenario that needs no
-            # tool call still stops here when capture failed: a call nothing recorded can hold
-            # what its claim forbids.
+            # guarantee": "An empty list is never handed to checks"), unless the trace this
+            # harness itself wrote was read in full (`evidence_collected`): then no call is a
+            # result, and the scenario is graded. A scenario that needs no tool call still stops
+            # here when capture failed: a call nothing recorded can hold what its claim forbids.
             failure = _failure(
                 "evidence_missing",
                 "tool capture failed for this scenario's call"
@@ -2961,6 +2976,7 @@ class HostedScheduler:
         decision = decide_terminal(
             sub_goal_results,
             unmeasured=call_outcome.unmeasured,
+            world_failures=call_outcome.world_failures,
             duplicates=call_outcome.duplicates,
             off_script=None,  # already returned above, before per-actor evidence was attached
             lacking_evidence=frozenset(
@@ -3010,6 +3026,7 @@ class HostedScheduler:
             recording_artifacts=outcome.recording_artifacts,
             stop_reason=outcome.stop_reason,
             target_metrics=outcome.target_metrics,
+            duplicate_commits=len(outcome.duplicates),
         )
 
     def _fault(

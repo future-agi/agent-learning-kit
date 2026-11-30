@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import urllib.error
 import urllib.request
 from dataclasses import replace
@@ -18,9 +19,22 @@ from fi.simulate.agent.wrapper import (
     SimulationEvent,
 )
 
-from .call_runner import ArtifactUploader, CallRunnerContext, RETELL_API_KEY_ALIAS
+from .call_runner import (
+    ArtifactUploader,
+    CallRunnerContext,
+    RETELL_API_KEY_ALIAS,
+    ToolCaptureFailed,
+    WORLD_RAN_NONE,
+    _bind_call,
+    _clear_tool_trace_calls,
+    collect_tool_trace_calls,
+    _find_postgres_endpoint,
+    _served_tools,
+    _upload_tool_trace,
+    graded_calls,
+)
 from .chat_call_runner import (
-    _HostedChatTarget,
+    HostedChatTarget,
     _check_text_usage,
     _conversation_scenario,
     _drive_conversation,
@@ -29,7 +43,7 @@ from .chat_call_runner import (
     _scenario_document,
     _sealed_through_stop,
     _stopped_call,
-    _tool_world,
+    tool_world,
     _within_stop_bound,
 )
 from .contract import AgentContract
@@ -85,15 +99,46 @@ def _completion_messages(
                 }
             )
         elif role == "tool_call_result":
-            responses.append(
-                {
-                    "tool_call_id": str(item.get("tool_call_id") or ""),
-                    "content": item.get("content"),
-                    "success": not bool(item.get("error")),
-                    "error": item.get("error"),
-                }
-            )
+            responses.append(_tool_result(item))
     return answer, calls, responses
+
+
+_HTTP_STATUS = re.compile(
+    r"^\s*(?:HTTP|response status:)\s*(\d{3})\b", re.IGNORECASE | re.MULTILINE
+)
+_ERROR_LIMIT = 200
+
+
+def _failed_status(content: Any) -> int | None:
+    if not isinstance(content, str):
+        return None
+    for match in _HTTP_STATUS.finditer(content):
+        status = int(match.group(1))
+        if status >= 400:
+            return status
+    return None
+
+
+def _tool_result(item: Mapping[str, Any]) -> dict[str, Any]:
+    content = item.get("content")
+    reported = item.get("error")
+    status = _failed_status(content)
+    failed = bool(reported) or item.get("successful") is False or status is not None
+    error = ""
+    if reported:
+        error = str(reported)
+    elif status is not None:
+        first = str(content).strip().splitlines()[0]
+        error = first if first.upper().startswith("HTTP") else f"HTTP {status}"
+    elif failed:
+        error = "tool call failed"
+    return {
+        "tool_call_id": str(item.get("tool_call_id") or ""),
+        "content": content,
+        "success": not failed,
+        "error": " ".join(error.split())[:_ERROR_LIMIT] if failed else None,
+        **({"status": status} if status is not None else {}),
+    }
 
 
 class RetellChatWrapper(AgentWrapper):
@@ -104,6 +149,7 @@ class RetellChatWrapper(AgentWrapper):
         agent_id: str,
         agent_version: int | None = None,
         dynamic_variables: Mapping[str, Any] | None = None,
+        metadata: Mapping[str, str] | None = None,
         api_base_url: str = "https://api.retellai.com",
     ) -> None:
         if not api_key:
@@ -116,6 +162,7 @@ class RetellChatWrapper(AgentWrapper):
         self._dynamic_variables = {
             str(key): str(value) for key, value in dict(dynamic_variables or {}).items()
         }
+        self._metadata = dict(metadata or {})
         self._base = api_base_url.rstrip("/")
         self._chat_id: str | None = None
 
@@ -194,7 +241,7 @@ class RetellChatWrapper(AgentWrapper):
         if self._chat_id is None:
             create: dict[str, Any] = {
                 "agent_id": self._agent_id,
-                "metadata": {"source": "futureagi-rl-environment"},
+                "metadata": {"source": "futureagi-rl-environment", **self._metadata},
             }
             if self._agent_version is not None:
                 create["agent_version"] = self._agent_version
@@ -303,14 +350,29 @@ class RetellChatCallRunner:
         )
         config = self._context.job.agent.config
         raw_dynamic = config.get("dynamic_variables")
-        dynamic_variables = raw_dynamic if isinstance(raw_dynamic, Mapping) else {}
+        dynamic_variables = (
+            dict(raw_dynamic) if isinstance(raw_dynamic, Mapping) else {}
+        )
         version_value = config.get("agent_version")
         agent_version = int(version_value) if version_value not in (None, "") else None
+        binding = _bind_call(self._context, runtime, scenario.scenario_key)
+        bound = binding.call_values() if binding else {}
+        # A request-bound world's tool server runs the agent's calls and traces them as the
+        # environment's own tools; that trace, not the names Retell reports, is what checks read.
+        # Only a release bundle binds requests, and its seam is the tool trace, so the binding
+        # decides.
+        traced = binding is not None
+        if traced:
+            endpoint = _find_postgres_endpoint(runtime)
+            if endpoint is not None:
+                _clear_tool_trace_calls(endpoint.address)
+        dynamic_variables.update(bound)
         wrapper = RetellChatWrapper(
             api_key=api_key,
             agent_id=agent_id,
             agent_version=agent_version,
             dynamic_variables=dynamic_variables,
+            metadata=bound,
             api_base_url=str(
                 config.get("provider_api_base_url") or "https://api.retellai.com"
             ),
@@ -320,14 +382,14 @@ class RetellChatCallRunner:
             getattr(scenario, "source_scenario_key", None) or scenario.scenario_key,
         )
         conversation_scenario = _conversation_scenario(document)
-        target_world = _tool_world(
+        target_world = tool_world(
             self._context.bundle_dir,
             self._contract,
             runtime,
             self._context.source_directory,
             self._context.handler_channel,
         )
-        target = _HostedChatTarget(
+        target = HostedChatTarget(
             wrapper=wrapper,
             contract=self._contract,
             world=target_world,
@@ -380,28 +442,41 @@ class RetellChatCallRunner:
             scenario_key=scenario.scenario_key,
         )
         calls = tuple(transcript.calls)
-        if calls:
-            trace = "\n".join(
-                json.dumps(
-                    {
-                        "name": call.name,
-                        "arguments": call.arguments,
-                        "result": call.result,
-                        "ok": call.ok,
-                        "error": call.error,
-                        "refused": call.refused,
-                        "at": call.at,
-                    },
-                    sort_keys=True,
-                    default=str,
+        capture_failed = False
+        unmeasured: tuple[str, ...] = ()
+        if traced:
+            # Retell names the agent's own tools, which a `tool_routed` binding maps onto the
+            # environment's: graded as they are, a correct call reads as one never made. A trace
+            # that could not be read leaves the trial unmeasured, never graded on those names.
+            try:
+                world_calls = collect_tool_trace_calls(runtime, strict=True)
+            except ToolCaptureFailed as exc:
+                logger.warning(
+                    "tool capture failed for %s: %s", scenario.scenario_key, exc
                 )
-                for call in calls
-            ).encode()
-            await self._adapter.upload_artifact(
-                trace, kind=ArtifactKind.TOOL_TRACE, scenario_key=scenario.scenario_key
-            )
+                calls, capture_failed = tuple(exc.calls), True
+            else:
+                if graded_calls(world_calls):
+                    calls = world_calls
+                else:
+                    # The platform's own actions (ending the chat, a transfer) never reach the
+                    # tool server.
+                    served = _served_tools(
+                        self._context.bundle_dir, self._contract.model_dump()
+                    )
+                    own = tuple(call for call in calls if call.name not in served)
+                    if own != calls:
+                        capture_failed = True
+                        unmeasured = (WORLD_RAN_NONE,)
+                    calls = own
+        await _upload_tool_trace(
+            self._adapter, calls, scenario_key=scenario.scenario_key, binding=binding
+        )
         outcome = CallOutcome(
             calls=calls,
+            tool_capture_failed=capture_failed,
+            unmeasured=unmeasured,
+            evidence_collected=traced and not capture_failed,
             turns=len(transcript.exchanges),
             started_at=format_rfc3339_millis(started),
             ended_at=format_rfc3339_millis(ended),

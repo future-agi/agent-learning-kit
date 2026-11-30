@@ -19,6 +19,9 @@ The rules are the hosted path's, preserved deliberately:
   ``judge_undecided``. They are different operational faults and a trainer must be able to
   tell them from a real zero.
 * A write the world applied twice fails the trial whatever its sub-goals say.
+* A call our own door failed on leaves the trial ungraded, *unless* the world committed a
+  write twice: a check may fail because of our own fault, so only the agent's duplicate
+  still counts against it.
 * Off-script callers and unmeasured trials never produce a grade: the trial was not the one
   the scenario describes.
 
@@ -112,6 +115,7 @@ def decide(
     results: Sequence[SubGoalLike],
     *,
     unmeasured: Sequence[str] = (),
+    world_failures: Sequence[str] = (),
     duplicates: Any = None,
     off_script: str | None = None,
     lacking_evidence: frozenset[str] = frozenset(),
@@ -119,7 +123,8 @@ def decide(
     """The trial's terminal decision from its evidence.
 
     ``unmeasured`` are the trial's own unmeasured notes (the scenario's condition never
-    applied, or evidence is missing); ``duplicates`` is truthy when the world applied a write
+    applied, or evidence is missing); ``world_failures`` are the agent's calls our own door
+    failed on; ``duplicates`` is truthy when the world applied a write
     more than once; ``off_script`` is set when the caller left the scenario;
     ``lacking_evidence`` names sub-goals whose evidence was absent.
 
@@ -136,6 +141,14 @@ def decide(
             status=Status.ERRORED,
             failure_code="evidence_unmeasured",
             failure_detail="unmeasured: " + "; ".join(unmeasured),
+        )
+    if world_failures and not duplicates:
+        # Our door failed on one of the agent's calls, so a sub-goal may be False because of us.
+        # A write the world committed twice is still the agent's failure and is decided below.
+        return Decision(
+            status=Status.ERRORED,
+            failure_code="evidence_unmeasured",
+            failure_detail="unmeasured: " + "; ".join(world_failures),
         )
 
     scoped = task_results(results)
