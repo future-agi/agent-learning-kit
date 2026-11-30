@@ -651,6 +651,18 @@ _SIMULATION_MARK_SITECUSTOMIZE = (
 )
 
 
+# The Node counterpart of `simulation_mark_bootstrap.py`, loaded with `--require` so that it runs
+# before CommonJS and ES module code alike, on every Node version the image carries.
+_NODE_MARK_HOOK = "simulation_mark_node.cjs"
+
+
+def _node_require_option(path: Path) -> str:
+    """The NODE_OPTIONS entry that preloads ``path``. Node splits the variable on spaces outside
+    double quotes and reads a backslash inside them as an escape."""
+    quoted = str(path).replace("\\", "\\\\").replace('"', '\\"')
+    return f'--require="{quoted}"'
+
+
 # --- C1 §4 bind-error attribution -------------------------------------------------------------
 
 # `[Errno 48]` (macOS/BSD) / `[Errno 98]` (Linux) address-in-use, and the textual form both
@@ -1372,6 +1384,25 @@ def _looks_like_missing_interpreter(argv0: str) -> bool:
     return bool(_INTERPRETER_PATTERN.match(Path(argv0).name))
 
 
+# Toolchain probes run isolated (-I): they start in the source tree, whose modules must not shadow the stdlib.
+# The build reads this exact step's ``runtime_unsupported:`` exit as the image's failure, not the agent's.
+NODE_TOOLCHAIN_PROBE = (
+    "import shutil,subprocess,sys; "
+    "node=shutil.which('node'); corepack=shutil.which('corepack'); "
+    "node and corepack or sys.exit('runtime_unsupported: runtime_node_toolchain_missing: provision Node and Corepack in the certified image'); "
+    "print('Node toolchain '+subprocess.check_output([node,'--version'],text=True).strip(),flush=True)"
+)
+
+
+def _toolchain_probe_unsupported(step: Sequence[str], stderr: str | None) -> str:
+    """The reason the harness's Node toolchain probe gave for the image lacking a toolchain, else
+    empty. Only that exact step can blame the image this way, not a step shaped like it."""
+    lines = (stderr or "").strip().splitlines()
+    if list(step) == ["python3", "-I", "-c", NODE_TOOLCHAIN_PROBE] and lines and lines[-1].startswith("runtime_unsupported:"):
+        return lines[-1]
+    return ""
+
+
 # --- process identity: user resolution and path containment (F1/F3, p5-round1-review) ---------
 
 
@@ -1845,6 +1876,17 @@ def build_process_tree(
                 continue
             break
         assert result is not None
+        unsupported = (
+            _toolchain_probe_unsupported(step, result.stderr) if result.returncode != 0 else ""
+        )
+        if unsupported:
+            raise ProcessRuntimeError(
+                "build",
+                "runtime_unsupported",
+                unsupported,
+                process=process.name,
+                domain=FailureDomain.ENVIRONMENT,
+            )
         if result.returncode != 0:
             raise ProcessRuntimeError(
                 "build",
@@ -2629,6 +2671,12 @@ def spawn_source_process(
                         Path(__file__).with_name(module_name).read_bytes()
                     )
                     mark_module.chmod(0o444)
+        if mark_hook_due:
+            # The Node counterpart of the mark hook, which NODE_OPTIONS names below.
+            node_hook = world_dir / _NODE_MARK_HOOK
+            if not node_hook.exists():
+                node_hook.write_bytes(Path(__file__).with_name(_NODE_MARK_HOOK).read_bytes())
+                node_hook.chmod(0o444)
         if "ALK_WORLD_DOOR_URL" in process.environment:
             # The world's door for tools the agent runs in its own process, imported by the hook above.
             door_hook = world_dir / "in_process_door_bootstrap.py"
@@ -2827,6 +2875,20 @@ def spawn_source_process(
         env[process.local_auth.server_environment] = token
     env = target_provider_environment(env)
     env.update(egress_environment or {})
+    if mark_hook_due:
+        # Node loads the hook before the process's own code, in this process and in every Node
+        # process it starts; another runtime ignores the name. The process's own options follow.
+        # The process lane admits a Node agent only through the native Node runtime; until that
+        # lands, the hook reaches only Node processes that an admitted agent starts.
+        # NODE_DEBUG=http or net writes each request's headers, the ingest pair's included, to
+        # the process's stderr; the Python hook exposes no such output.
+        env.pop("NODE_DEBUG", None)
+        existing_node_options = env.get("NODE_OPTIONS", "").strip()
+        env["NODE_OPTIONS"] = " ".join(
+            part
+            for part in (_node_require_option(world_dir / _NODE_MARK_HOOK), existing_node_options)
+            if part
+        )
     if resolved_user is not None:
         env["HOME"] = _declared_home(resolved_user, process)
     command = list(process.run_command)
@@ -4077,7 +4139,7 @@ def apply_postgres_world_ir(
                 HarnessDiagnostic.create(
                     stage=HarnessStage.VALIDATING_ENVIRONMENT,
                     component="world_ir",
-                    code="value_shape_mismatch",
+                    code="world_ir_artifact_invalid",
                     message="canonical World IR artifact is invalid",
                     evidence_refs=("artifact://world-ir",),
                 ),
