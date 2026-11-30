@@ -4643,18 +4643,41 @@ def _stt_closed_session():
     )
 
 
+def _session_without_room_io():
+    # A real session takes the running loop when it is built.
+    async def build():
+        return livekit.AgentSession()
+
+    return asyncio.run(build())
+
+
 def test_a_closed_sessions_room_io_raises_past_getattrs_default() -> None:
     # Why the case can't read room_io with getattr's default: livekit raises RuntimeError.
-    session = livekit.AgentSession()
+    session = _session_without_room_io()
     with pytest.raises(RuntimeError, match="not started with a room"):
         getattr(session, "room_io", None)
 
 
-def test_a_simulator_session_that_closed_reports_what_closed_it(monkeypatch) -> None:
+@pytest.mark.parametrize("interrupts", [False, True])
+def test_a_simulator_session_that_closed_reports_what_closed_it(
+    monkeypatch, interrupts
+) -> None:
     # The simulator's own session closed on an STT error before the target spoke. The
-    # case used to report its room_io RuntimeError as "LiveKit test case failed".
+    # case used to report its room_io RuntimeError as "LiveKit test case failed". A
+    # caller chosen to interrupt reads room_io earlier, before the target is dispatched.
     calls: list = []
-    engine = _order_probe_engine(monkeypatch, calls, session_close=_stt_closed_session())
+    engine = _order_probe_engine(
+        monkeypatch, calls, session_close=_stt_closed_session()
+    )
+    if interrupts:
+        monkeypatch.setenv("HARNESS_CALLER_BARGE_IN_RATE", "1")
+        create = engine._create_customer_agent
+
+        async def create_with_models(*args, **kwargs):
+            agent, _ = await create(*args, **kwargs)
+            return agent, SimpleNamespace(llm=None, tts=None)
+
+        monkeypatch.setattr(engine, "_create_customer_agent", create_with_models)
 
     report = asyncio.run(
         engine.run(
@@ -4685,6 +4708,7 @@ def test_a_simulator_session_that_closed_reports_what_closed_it(monkeypatch) -> 
         "status_code": "401",
     }
     assert "sk-should-never-show" not in json.dumps(metadata)
+    assert ("dispatch" in calls) is not interrupts
     assert "delete_room" in calls
 
 
@@ -4708,6 +4732,13 @@ def test_room_io_is_read_only_from_an_open_session() -> None:
 
     with pytest.raises(livekit._SimulatorSessionClosed):
         livekit._session_room_io(open_session, _stt_closed_session())
+
+
+def test_a_session_with_no_room_io_and_no_close_still_fails() -> None:
+    # Nothing closed it, so there is no error to report instead: the case must not go
+    # on with a simulator that can't be pointed at the target.
+    with pytest.raises(RuntimeError, match="not started with a room"):
+        livekit._session_room_io(_session_without_room_io(), None)
 
 
 def test_the_simulator_agent_keeps_the_event_that_closed_its_session(

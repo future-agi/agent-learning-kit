@@ -5628,7 +5628,9 @@ class _SimulatorSessionClosed(Exception):
             if label:
                 details["error_label"] = label
             source = _SESSION_ERROR_SOURCES.get(error_type, error_type)
-            message = f"{prefix}: its {source}" + (f" ({label})" if label else "") + " failed"
+            message = (
+                f"{prefix}: its {source}" + (f" ({label})" if label else "") + " failed"
+            )
             if cause is not None:
                 details["cause"] = type(cause).__name__
                 message += f" with {details['cause']}"
@@ -5650,10 +5652,7 @@ def _session_room_io(session: Any, close_event: Any | None) -> Any | None:
     """
     if close_event is not None:
         raise _SimulatorSessionClosed(close_event)
-    try:
-        return getattr(session, "room_io", None)
-    except RuntimeError:
-        return None
+    return getattr(session, "room_io", None)
 
 
 def _failure_outcome(
