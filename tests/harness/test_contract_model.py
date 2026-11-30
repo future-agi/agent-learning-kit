@@ -4843,6 +4843,21 @@ def test_a_setting_not_shaped_like_an_environment_name_is_refused(root, setting)
     assert problems == [SETTING_SHAPE]
 
 
+def test_a_setting_the_credential_scan_masks_is_refused_unshown(root):
+    # In capitals like a real name, so only the scan tells it apart. AWS's documented example key.
+    setting = "AKIA" + "IOSFODNN7EXAMPLE"
+
+    problems, _, _ = checked(
+        root, {"name": "gpt-4o", "setting": setting, "path": "agent.py", "line": 2}
+    )
+
+    assert problems == [
+        "model: the setting is shaped like a credential, which is never recorded; leave "
+        "model out"
+    ]
+    assert setting not in "".join(problems)
+
+
 def test_a_bad_setting_is_refused_once_then_leaves_the_model_out(tmp_path, root):
     destination = tmp_path / "out"
     submit = submitter(destination, root)
