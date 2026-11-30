@@ -9,6 +9,10 @@ hosted verdict means:
 * **Door.** `chat_call_runner.chat_door`, the hosted chat lane's real `WorldDoor` over the world's
   own handlers, with the scenario's faults and an in-memory action log. Permission, idempotency
   and faults are that door's, unchanged.
+* **Customer.** With a customer factory, each episode has a simulated person built as the hosted chat lane
+  builds one (`conversation.customer_stage`: the suite's sealed simulator prompt, the scenario's persona). The
+  person speaks first, and the trainer talks to them through the episode's speech tool, which the door delivers
+  without touching the world. What was said is the episode's transcript, which grading hands the judge.
 * **Grade.** Each sub-goal's check through `checks.run_check`, judged ones through an injected
   judge, then `terminal_verdict.decide` fed what the chat lane feeds it from the action log:
   `world_failure_notices`, `duplicate_commits` and the faults that never took effect.
@@ -39,7 +43,8 @@ from .call_runner import (
 from .catalogue import Catalogue, load_catalogue
 from .chat_call_runner import chat_door
 from .checks import reference_of, run_check
-from .episode_driver import Episode, PublicTool
+from .contract import AgentContract
+from .episode_driver import Customer, EndReason, Episode, PublicTool
 from .folder import read_folder
 from .hosted_scheduler import SubGoalResult
 from .job import actors_on, current_actors_switch
@@ -57,6 +62,7 @@ from .releases import (
     load_tools,
 )
 from .scenario import Scenario
+from .simulator import SIMULATOR
 from .suite_splits import split_suite
 from .terminal_verdict import Decision, Status, decide
 from .world.runtime import Call, GeneratedWorld
@@ -66,7 +72,13 @@ from .world_door import Outcome, ToolCall, routed_faults
 # `judge(goal, world, calls, *, messages, scenario) -> (held, why)`, sync or async: `judge_sub_goal`'s shape.
 Judge = Callable[..., Any]
 
+# Builds one episode's simulated person: `StageCustomer.for_scenario` in production, a script in a test.
+# `world_root` is the folder holding the suite's sealed `simulator_prompt.md`.
+CustomerFactory = Callable[..., Customer]
+
 _SPLIT_TYPES = {"train": SplitType.TRAIN, "test": SplitType.TEST}
+SPEECH_TOOL = "say"
+_SPEECH_DESCRIPTION = "Say something to the customer you are helping. Their answer comes back as the result."
 _NO_WORDS = "this episode has no conversation, so what the agent said cannot be judged"
 
 
@@ -83,21 +95,33 @@ class _Release:
     # The tools every world restored from `world_root` executes: its handlers and bindings are the snapshot's.
     tools: _Catalogue
     catalogue: Catalogue
+    # The agent contract and the folder with the simulator prompt, as a hosted bundle carries them (see `_load`).
+    contract: AgentContract
+    simulator_root: Path
     scenarios: Mapping[str, Scenario]
     # Scenario key -> split name: every task that is served, and no other.
     splits: Mapping[str, str]
 
 
 class _Catalogue:
-    """The tools an episode publishes: only those its own world executes."""
+    """The tools an episode publishes: only those its own world executes, plus the speech tool when it serves customers."""
 
-    def __init__(self, tools: Sequence[ToolDefinition], world: GeneratedWorld) -> None:
+    def __init__(self, tools: Sequence[ToolDefinition], world: GeneratedWorld, *, speaks: bool = False) -> None:
         runs = [one for one in tools if one.name in world.handlers and executes(world, one.name)]
         self._effects = {one.name: "write" if one.mutates_state else "read" for one in runs}
-        self._published = tuple(
+        published = [
             PublicTool(one.name, one.description, tuple((one.parameters.get("properties") or {}).keys()))
             for one in runs
-        )
+        ]
+        # Not a world action, so its name moves rather than shadow one: a tool of the release, run or not.
+        taken = {one.name for one in tools} | set(world.handlers)
+        self.speech_tool: str | None = None
+        if speaks:
+            self.speech_tool = SPEECH_TOOL
+            while self.speech_tool in taken:
+                self.speech_tool += "_"
+            published.append(PublicTool(self.speech_tool, _SPEECH_DESCRIPTION, ("message",)))
+        self._published = tuple(published)
 
     def published(self) -> Sequence[PublicTool]:
         return self._published
@@ -116,8 +140,11 @@ class _Trial:
     It is the episode's `door`, so the trial lives and dies with the episode: no registry to leak.
     """
 
-    def __init__(self, scenario: Scenario, world: GeneratedWorld, catalogue: Catalogue) -> None:
+    def __init__(
+        self, scenario: Scenario, world: GeneratedWorld, catalogue: Catalogue, speech_tool: str | None = None
+    ) -> None:
         self.scenario = scenario
+        self.speech_tool = speech_tool
         self.world = world
         self.catalogue = catalogue
         self.faults = routed_faults([one.model_dump(mode="json") for one in scenario.faults], None)
@@ -126,6 +153,10 @@ class _Trial:
         world.events = lambda actor_id=None, outcome=None: self.door.events(actor_id, outcome)
 
     def enter(self, call: ToolCall) -> Outcome:
+        if call.tool == self.speech_tool:
+            # Words to the customer, not a world action: delivered here, so no world call, action-log row or fault
+            # is made of them. The episode keeps them in its transcript, which is what grading reads as the conversation.
+            return Outcome("committed", 200)
         outcome = self.door.enter(call)
         # What `HostedChatTarget._world_call` records when a fault held the call, so checks read the same calls.
         if outcome.fault is not None:
@@ -173,13 +204,10 @@ class BundleReleases:
         *,
         rosters: Mapping[str, Mapping[str, str]] | None = None,
         judge: Judge = judge_sub_goal,
-        customer: Callable[..., Any] | None = None,
+        customer: CustomerFactory | None = None,
     ) -> None:
-        if customer is not None:
-            # The seam for the simulated customer: built per episode in `open_episode`, beside the door, its turns
-            # become the `Episode` messages the judge reads. `Episode` has no customer yet.
-            raise NotImplementedError("Episode has no simulated customer yet")
         self._judge = judge
+        self._customer = customer
         self._scratch = tempfile.TemporaryDirectory(prefix="bundle-releases-")
         self._releases: dict[str, _Release] = {}
         rosters = dict(rosters or {})
@@ -216,14 +244,22 @@ class BundleReleases:
         apply_policy_profile(world_root, load_policy(environment_root), suite.policy_profile)
         probe = restore(world_root)
         try:
-            tools = _Catalogue(load_tools(environment_root), probe)
+            tools = _Catalogue(load_tools(environment_root), probe, speaks=self._customer is not None)
         finally:
             probe.close()
+        # A hosted bundle's `contract.json` is `releases._contract`: the suite's name and the agent's tools, nothing the
+        # simulator prompt reads. The prompt itself is the suite's sealed `simulator_prompt.md`, copied beside the world.
+        simulator_root = Path(self._scratch.name) / environment.name / "simulator"
+        simulator_root.mkdir()
+        if (suite_root / SIMULATOR).is_file():
+            shutil.copyfile(suite_root / SIMULATOR, simulator_root / SIMULATOR)
         return _Release(
             name=environment.name,
             world_root=world_root,
             tools=tools,
             catalogue=load_catalogue(suite_root),
+            contract=AgentContract(agent=suite.name, modality="chat"),
+            simulator_root=simulator_root,
             scenarios=scenarios,
             splits=splits,
         )
@@ -277,9 +313,14 @@ class BundleReleases:
             scenario = without_actors(scenario)
         if has_actors(scenario):
             raise TaskUnavailable(f"{task}: its actors cannot act in a trainer episode yet")
-        prompt = (scenario.persona.initial_message if scenario.persona is not None else "").strip()
-        if not prompt:
-            raise TaskUnavailable(f"{task}: no opening message, and no simulated customer to open the conversation")
+        # A customer opens the conversation, and its opening is the first thing the trainer reads, as it is the first
+        # thing the hosted chat agent is given: the episode adds no prompt of its own, so nothing is said twice.
+        # Without one, the persona's opening message stands in for it.
+        prompt = ""
+        if self._customer is None:
+            prompt = (scenario.persona.initial_message if scenario.persona is not None else "").strip()
+            if not prompt:
+                raise TaskUnavailable(f"{task}: no opening message, and no simulated customer to open the conversation")
         unrunnable = {step.tool for step in scenario.solution} - {one.name for one in release.tools.published()}
         if unrunnable:
             raise TaskUnavailable(f"{task}: this world cannot run {', '.join(sorted(unrunnable))}")
@@ -290,12 +331,25 @@ class BundleReleases:
         if not (applied.ok and ready.ok):
             world.close()
             raise TaskUnavailable(f"{task}: the world is not ready: {applied.said or ready.said}")
-        return Episode(
-            episode_id=uuid.uuid4().hex,
-            prompt=prompt,
-            door=_Trial(scenario, world, release.catalogue),  # type: ignore[arg-type]  # door-shaped, plus the trial
-            catalogue=release.tools,
-        )
+        speech = release.tools.speech_tool
+        try:
+            customer = None
+            if self._customer is not None:
+                try:
+                    customer = self._customer(scenario, release.contract, world_root=release.simulator_root)
+                except RuntimeError as exc:  # e.g. the simulator prompt asks for a slot the scenario does not supply
+                    raise TaskUnavailable(f"{task}: {exc}") from exc
+            return Episode(
+                episode_id=uuid.uuid4().hex,
+                prompt=prompt,
+                door=_Trial(scenario, world, release.catalogue, speech),  # type: ignore[arg-type]  # door-shaped, plus the trial
+                catalogue=release.tools,
+                customer=customer,
+                speech_tool=speech or "say",
+            )
+        except BaseException:
+            world.close()  # the episode never opened, so nothing else will release this world
+            raise
 
     def grade(self, episode: Episode) -> Decision | None:
         trial = episode.door
@@ -303,8 +357,17 @@ class BundleReleases:
             raise ValueError(f"episode {episode.episode_id} was not opened by these releases")
         episode.freeze()  # no action may land while the checks read the world
         scenario, world = trial.scenario, trial.world
+        if episode.observe().end_reason is EndReason.FAILED:
+            # The customer could not answer, so the conversation is half of one: a fault, never the agent's score.
+            return Decision(Status.ERRORED, "customer_failed", "the simulated customer could not answer")
         calls = list(world.calls)
-        messages = [{"role": "assistant", "content": one} for one in episode.observe().messages]
+        # With a customer, the conversation as the hosted chat path hands its judge: the customer's turns and the
+        # agent's, in order. Without one, only what the agent said.
+        messages = (
+            episode.transcript.canonical_messages()
+            if episode.transcript is not None
+            else [{"role": "assistant", "content": one} for one in episode.observe().messages]
+        )
         reference = reference_of(scenario.solution)
         results: list[SubGoalResult] = []
         lacking: set[str] = set()

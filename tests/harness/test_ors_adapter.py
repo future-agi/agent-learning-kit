@@ -139,6 +139,13 @@ def test_the_prompt_is_blocks_and_includes_dialogue_so_far() -> None:
     assert blocks[1] == {"type": "text", "text": "Let me check that order."}
 
 
+def test_an_episode_with_no_prompt_opens_with_the_dialogue() -> None:
+    episode = _episode()
+    episode.prompt = ""
+    episode.say(action_id="s1", tool="say", message="Let me check that order.")
+    assert prompt_blocks(episode.observe()) == [{"type": "text", "text": "Let me check that order."}]
+
+
 def test_published_tools_expose_names_only_no_routes() -> None:
     listing = tools_response(_episode().observe().tools)
     body = listing["tools"]
