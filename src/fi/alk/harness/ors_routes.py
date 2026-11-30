@@ -51,7 +51,14 @@ class Releases(Protocol):
         ...
 
     def grade(self, episode: Episode) -> Decision | None:
-        """The terminal decision for a finished episode, or None if it cannot be graded yet."""
+        """The terminal decision for a finished episode, or None if it cannot be graded yet.
+
+        Must decide through `terminal_verdict.decide`, and must pass it `world_failures` read
+        from the episode's action log (`call_runner.world_failure_notices` ->
+        `world_failure_reasons`). The hosted driver refuses to grade a trial whose calls our
+        own door failed on; a grader that leaves `world_failures` out would hand a trainer a
+        reward for exactly those trials.
+        """
         ...
 
 
