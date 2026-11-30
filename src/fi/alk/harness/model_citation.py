@@ -1489,6 +1489,104 @@ def _written_beside(
     return None
 
 
+# What a refused reading is told. Built here so the tests compare against the same text. Each
+# builder cuts what it shows to a length; whether a value may be shown is decided by the caller.
+SETTING_SHAPE = (
+    "model: setting is the name of an environment variable as the code reads it: capital "
+    "letters, digits and _, not starting with a digit, at most 255 characters; or leave "
+    "setting out"
+)
+EMPTY_NAME = (
+    "model: name is empty; give the model's name as written in the source, or the "
+    "setting it is read from as setting, or leave model out"
+)
+A_CREDENTIAL_NAME = (
+    "model: the name is shaped like a credential, which is never recorded as the model; "
+    "leave model out"
+)
+SETTING_LEFT_OUT_NEXT_TIME = (
+    "model: if the model is refused again, its name is left out and its "
+    "setting kept if that passes alone; otherwise the model is left out"
+)
+
+
+def a_credential_setting(setting: str) -> str:
+    return f"model: {setting[:100]} names a credential, not the model; leave model out"
+
+
+def not_a_model_setting(setting: str) -> str:
+    return (
+        f"model: {setting[:100]} is not a model's setting: its name has none of MODEL, "
+        "DEPLOYMENT or LLM; give the setting the model is read from, or leave setting out"
+    )
+
+
+def a_settings_name(name: str) -> str:
+    return (
+        f"model: {name[:100]} reads as the name of a setting, not a model; give it as "
+        "setting, with the default the line gives it as name if there is one, or leave model "
+        "out"
+    )
+
+
+def not_looked_up(setting: str, line: int, path: str) -> str:
+    return (
+        f"model: line {line} of {path[:200]} doesn't read the setting "
+        f"{setting[:100]}; cite the line where the code reads it, or the line that "
+        "statement starts on (a setting whose name is held in a constant is read where "
+        "the constant is written, with the name in quotes), or leave setting out"
+    )
+
+
+def not_the_default(name: str, setting: str, line: int, path: str) -> str:
+    return (
+        f"model: the name {name[:100]} is not the default written on line {line} "
+        f"of {path[:200]}; give as name the default the line gives {setting[:100]}, or "
+        "leave name out if it gives none"
+    )
+
+
+def read_beside_the_model(setting: str, line: int, path: str, on: int) -> str:
+    """``on`` is the line the model is written on, the one to cite instead of ``line``."""
+    where = (
+        "give the name written there"
+        if on == line
+        else f"the model is written on line {on} of {path[:200]}: give the name written "
+        f"there, citing line {on}"
+    )
+    return (
+        f"model: the statement on line {line} of {path[:200]} writes the model as a "
+        f"value beside {setting[:100]}, so {setting[:100]} is not where the model comes "
+        f"from; {where}, with no setting, or leave model out"
+    )
+
+
+def not_named(name: str, line: int, path: str) -> str:
+    return (
+        f"model: the name {name[:100]} is not the value written on line {line} of "
+        f"{path[:200]}; cite the line where it is written in quotes, or after : or = in a "
+        "configuration file; if it is only set at run time, give the setting it is read from "
+        "as setting, or leave model out"
+    )
+
+
+def a_credentials_default(looked_up: str, line: int, path: str) -> str:
+    """The value is not repeated: a credential's default may be the credential."""
+    return (
+        f"model: the name given is the default of {looked_up[:100]} on line {line} of "
+        f"{path[:200]}, which names a credential; a credential's default is never recorded "
+        "as the model, so leave model out"
+    )
+
+
+def a_settings_default(name: str, setting: str, line: int, path: str) -> str:
+    return (
+        f"model: {name[:100]} is the default of the setting {setting[:100]} on line "
+        f"{line} of {path[:200]}; give {setting[:100]} as setting and {name[:100]} as "
+        "name"
+    )
+
+
 def model_problems(
     contract: AgentContract,
     source_root: Path,
@@ -1516,15 +1614,10 @@ def model_problems(
         return []
     name, provider, path = model.name.strip(), model.provider.strip(), model.path.strip()
     setting = model.setting.strip()
-    shown_name, shown_path, shown_setting = name[:100], path[:200], setting[:100]
+    shown_path = path[:200]
     problems: list[str] = []
-    setting_shape = (
-        "model: setting is the name of an environment variable as the code reads it: capital "
-        "letters, digits and _, not starting with a digit, at most 255 characters; or leave "
-        "setting out"
-    )
     if setting and (len(setting) > LONGEST_SETTING or not _ANY_CASE_NAME.fullmatch(setting)):
-        problems.append(setting_shape)
+        problems.append(SETTING_SHAPE)
     elif setting and _masked(setting):
         # Never echoed: the credential scan would mask it.
         problems.append(
@@ -1534,25 +1627,17 @@ def model_problems(
     elif setting and names_a_credential(setting):
         # Neither the setting nor a default for it is recorded: a credential's default is a
         # placeholder or a leak, and the page would show it.
-        problems.append(
-            f"model: {shown_setting} names a credential, not the model; leave model out"
-        )
+        problems.append(a_credential_setting(setting))
     elif setting and not is_a_setting_name(setting):
         # In lowercase it is a key or an argument's name (kwargs.get("model")), and the page would
         # say "Set by model".
-        problems.append(setting_shape)
+        problems.append(SETTING_SHAPE)
     elif setting and not _names_a_models_setting(setting):
         # A setting read beside the model (AWS_REGION, TEMPERATURE) is not where it comes from.
-        problems.append(
-            f"model: {shown_setting} is not a model's setting: its name has none of MODEL, "
-            "DEPLOYMENT or LLM; give the setting the model is read from, or leave setting out"
-        )
+        problems.append(not_a_model_setting(setting))
     if not name:
         if not setting:
-            problems.append(
-                "model: name is empty; give the model's name as written in the source, or the "
-                "setting it is read from as setting, or leave model out"
-            )
+            problems.append(EMPTY_NAME)
     elif not MODEL_NAME_CHARS.issuperset(name):
         problems.append(
             "model: a model name is letters, digits and . _ : / @ -; write it as it appears in "
@@ -1560,17 +1645,10 @@ def model_problems(
         )
     elif _masked(name):
         # Never echoed: it is shaped like a key or a token.
-        problems.append(
-            "model: the name is shaped like a credential, which is never recorded as the model; "
-            "leave model out"
-        )
+        problems.append(A_CREDENTIAL_NAME)
     elif _reads_as_a_setting(name):
         # OPENAI_MODEL in os.getenv("OPENAI_MODEL") is where the model is read from, not which.
-        problems.append(
-            f"model: {shown_name} reads as the name of a setting, not a model; give it as "
-            "setting, with the default the line gives it as name if there is one, or leave model "
-            "out"
-        )
+        problems.append(a_settings_name(name))
     if not MODEL_NAME_CHARS.issuperset(provider):
         problems.append(
             "model: a provider is letters, digits and . _ : / @ -; write it as the source names "
@@ -1693,21 +1771,12 @@ def model_problems(
         text, spans = _statement(lines, model.line - 1, scanned, scan)
         reads = _reads(text, spans, setting)
         if not reads:
-            return [
-                f"model: line {model.line} of {shown_path} doesn't read the setting "
-                f"{shown_setting}; cite the line where the code reads it, or the line that "
-                "statement starts on (a setting whose name is held in a constant is read where "
-                "the constant is written, with the name in quotes), or leave setting out"
-            ]
+            return [not_looked_up(setting, model.line, path)]
         if name and not (
             any(_is_the_default(text, read, name) for read in reads)
             or _is_the_field_default(text, reads, name)
         ):
-            return [
-                f"model: the name {shown_name} is not the default written on line {model.line} "
-                f"of {shown_path}; give as name the default the line gives {shown_setting}, or "
-                "leave name out if it gives none"
-            ]
+            return [not_the_default(name, setting, model.line, path)]
         # Cited inside a call wrapped over lines, what is beside the setting is read in the
         # whole call: the model may be written on a line before the cited one.
         outer, outer_spans, outer_reads, shift = text, spans, reads, 0
@@ -1743,18 +1812,7 @@ def model_problems(
             ),
         )
         if written is not None:
-            on = model.line + written
-            where = (
-                "give the name written there"
-                if on == model.line
-                else f"the model is written on line {on} of {shown_path}: give the name written "
-                f"there, citing line {on}"
-            )
-            return [
-                f"model: the statement on line {model.line} of {shown_path} writes the model as a "
-                f"value beside {shown_setting}, so {shown_setting} is not where the model comes "
-                f"from; {where}, with no setting, or leave model out"
-            ]
+            return [read_beside_the_model(setting, model.line, path, model.line + written)]
     elif name and not named_on(
         cited_line,
         name,
@@ -1764,28 +1822,15 @@ def model_problems(
         scanned=(comment, inside),
         **scan,
     ):
-        return [
-            f"model: the name {shown_name} is not the value written on line {model.line} of "
-            f"{shown_path}; cite the line where it is written in quotes, or after : or = in a "
-            "configuration file; if it is only set at run time, give the setting it is read from "
-            "as setting, or leave model out"
-        ]
+        return [not_named(name, model.line, path)]
     owners = _whose_default(cited_line, comment, inside, name) if name and not setting else []
     if credential := next((one for one in owners if names_a_credential(one)), None):
-        # The value is not repeated: a credential's default may be the credential.
-        named = "a setting" if _masked(credential) else credential[:100]
-        return [
-            f"model: the name given is the default of {named} on line {model.line} of "
-            f"{shown_path}, which names a credential; a credential's default is never recorded "
-            "as the model, so leave model out"
-        ]
+        # The credential's own name is not repeated either when the scan would mask it.
+        named = "a setting" if _masked(credential) else credential
+        return [a_credentials_default(named, model.line, path)]
     if found := next((one for one in owners if _names_a_models_setting(one)), None):
         # The original report: a setting's default shown as the model in use.
-        return [
-            f"model: {shown_name} is the default of the setting {found[:100]} on line "
-            f"{model.line} of {shown_path}; give {found[:100]} as setting and {shown_name} as "
-            "name"
-        ]
+        return [a_settings_default(name, found, model.line, path)]
     model.name, model.provider, model.setting = name, provider, setting
     # The file the path leads to, so a link inside the source is stored as its target.
     model.path = resolved.relative_to(root).as_posix()

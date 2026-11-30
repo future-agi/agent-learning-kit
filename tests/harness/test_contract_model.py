@@ -21,7 +21,23 @@ import pytest
 
 from fi.alk.harness.contract import AgentContract
 from fi.alk.harness.runtime_selection import PathLookupsSpent, path_lookup_budget
-from fi.alk.harness.model_citation import model_problems, named_on
+from fi.alk.harness.model_citation import (
+    A_CREDENTIAL_NAME,
+    EMPTY_NAME,
+    SETTING_LEFT_OUT_NEXT_TIME,
+    SETTING_SHAPE,
+    a_credential_setting,
+    a_credentials_default,
+    a_settings_default,
+    a_settings_name,
+    model_problems,
+    named_on,
+    not_a_model_setting,
+    not_looked_up,
+    not_named,
+    not_the_default,
+    read_beside_the_model,
+)
 from fi.alk.harness.tools import (
     PROMPT_ASK_FROM_DEFINITION,
     PROMPT_ASK_FROM_SOURCE,
@@ -54,10 +70,6 @@ def _earlier_heap_frozen():
     finally:
         gc.unfreeze()
 
-EMPTY_NAME = (
-    "model: name is empty; give the model's name as written in the source, or the setting it "
-    "is read from as setting, or leave model out"
-)
 NAME_CHARACTERS = (
     "model: a model name is letters, digits and . _ : / @ -; write it as it appears in the "
     "source, or leave model out"
@@ -94,15 +106,6 @@ def unreadable(path: str) -> str:
 
 def outside(line: int, path: str, count: int) -> str:
     return f"model: line {line} is outside {path[:200]}, which has {count} lines"
-
-
-def not_named(name: str, line: int, path: str) -> str:
-    return (
-        f"model: the name {name[:100]} is not the value written on line {line} of {path[:200]}; "
-        "cite the line where it is written in quotes, or after : or = in a configuration file; "
-        "if it is only set at run time, give the setting it is read from as setting, or leave "
-        "model out"
-    )
 
 
 def not_a_model_line(path: str, line: int) -> str:
@@ -164,6 +167,11 @@ def chain(root: Path, prefix: str, count: int) -> None:
     for index in range(count):
         following = f"{prefix}{index + 1}" if index < count - 1 else "agent.py"
         link("." + "/" * 999 + following, root / f"{prefix}{index}")
+
+
+def line_of(value: str, text: str) -> int:
+    """The line of ``text`` that ``value`` is first written on."""
+    return text.count("\n", 0, text.index(value)) + 1
 
 
 def text_of(result: dict) -> str:
@@ -846,17 +854,13 @@ def test_a_quote_under_an_alias_is_not_called_missing(tmp_path, root):
         pytest.param(
             'MODEL = os.getenv("OPENAI_MODEL")',
             "OPENAI_MODEL",
-            "model: OPENAI_MODEL reads as the name of a setting, not a model; give it as "
-            "setting, with the default the line gives it as name if there is one, or leave model "
-            "out",
+            a_settings_name("OPENAI_MODEL"),
             id="getenv-setting-name",
         ),
         pytest.param(
             "llm = ChatOpenAI(model=settings.llm_model)",
             "settings.llm_model",
-            "model: settings.llm_model reads as the name of a setting, not a model; give it as "
-            "setting, with the default the line gives it as name if there is one, or leave model "
-            "out",
+            a_settings_name("settings.llm_model"),
             id="attribute",
         ),
         pytest.param('model = "gpt-4o"  # was gpt-4o-mini', "gpt-4o-mini", None, id="in-a-comment"),
@@ -1084,10 +1088,7 @@ def test_a_setting_name_is_not_a_model(root, file, written, name):
 
     problems, _, _ = checked(root, {"name": name, "path": file, "line": 2})
 
-    assert problems == [
-        f"model: {name} reads as the name of a setting, not a model; give it as setting, with the "
-        "default the line gives it as name if there is one, or leave model out"
-    ]
+    assert problems == [a_settings_name(name)]
 
 
 def test_a_quoted_key_is_not_a_value(root):
@@ -1203,10 +1204,7 @@ def test_settings_in_any_spelling_are_not_models(root, written, name):
 
     problems, _, _ = checked(root, {"name": name, "path": "llm.py", "line": 2})
 
-    assert problems == [
-        f"model: {name} reads as the name of a setting, not a model; give it as setting, with the "
-        "default the line gives it as name if there is one, or leave model out"
-    ]
+    assert problems == [a_settings_name(name)]
 
 
 # Comments are found outside strings only, with or without spaces
@@ -4179,63 +4177,6 @@ def test_a_first_save_whose_command_runs_inline_code_is_refused(tmp_path, root):
 # The setting a model is read from: the line looks it up, and its default, if any, is the name
 
 
-SETTING_SHAPE = (
-    "model: setting is the name of an environment variable as the code reads it: capital "
-    "letters, digits and _, not starting with a digit, at most 255 characters; or leave setting "
-    "out"
-)
-_SETTING_LEFT_OUT_NEXT_TIME = (
-    "model: if the model is refused again, its name is left out and its setting kept if that "
-    "passes alone; otherwise the model is left out"
-)
-A_CREDENTIAL_NAME = (
-    "model: the name is shaped like a credential, which is never recorded as the model; leave "
-    "model out"
-)
-
-
-def not_looked_up(setting: str, line: int, path: str) -> str:
-    return (
-        f"model: line {line} of {path} doesn't read the setting {setting}; cite the line where "
-        "the code reads it, or the line that statement starts on (a setting whose name is held "
-        "in a constant is read where the constant is written, with the name in quotes), or leave "
-        "setting out"
-    )
-
-
-def not_a_model_setting(setting: str) -> str:
-    return (
-        f"model: {setting} is not a model's setting: its name has none of MODEL, DEPLOYMENT or "
-        "LLM; give the setting the model is read from, or leave setting out"
-    )
-
-
-def a_settings_default(name: str, setting: str, line: int, path: str) -> str:
-    return (
-        f"model: {name} is the default of the setting {setting} on line {line} of {path}; give "
-        f"{setting} as setting and {name} as name"
-    )
-
-
-def not_the_default(name: str, setting: str, line: int, path: str) -> str:
-    return (
-        f"model: the name {name} is not the default written on line {line} of {path}; give as "
-        f"name the default the line gives {setting}, or leave name out if it gives none"
-    )
-
-
-def a_credential_setting(setting: str) -> str:
-    return f"model: {setting} names a credential, not the model; leave model out"
-
-
-def a_credentials_default(looked_up: str, line: int, path: str) -> str:
-    return (
-        f"model: the name given is the default of {looked_up} on line {line} of {path}, which "
-        "names a "
-        "credential; a credential's default is never recorded as the model, so leave model out"
-    )
-
-
 # The reference agents' own line: the customer sets ANTHROPIC_MODEL, and the value written is
 # only what the agent falls back to.
 _READ_FROM_A_SETTING = 'MODEL = os.getenv("ANTHROPIC_MODEL", "vertex_ai/gemini-3.7-flash")'
@@ -4622,7 +4563,7 @@ def test_a_bad_setting_is_refused_once_then_leaves_the_model_out(tmp_path, root)
 
     first = submit(bad)
 
-    assert text_of(first) == REFUSED + SETTING_SHAPE + "\n  - " + _SETTING_LEFT_OUT_NEXT_TIME
+    assert text_of(first) == REFUSED + SETTING_SHAPE + "\n  - " + SETTING_LEFT_OUT_NEXT_TIME
     assert not (destination / "contract.json").exists()
 
     second = submit(bad)
@@ -4662,7 +4603,7 @@ def test_a_setting_the_line_does_not_read_leaves_the_model_out_the_second_time(t
 
     assert text_of(first) == (
         REFUSED + not_looked_up("OPENAI_MODEL", 2, "agent.py") + "\n  - "
-        + _SETTING_LEFT_OUT_NEXT_TIME
+        + SETTING_LEFT_OUT_NEXT_TIME
     )
 
     second = submit(unread)
@@ -4686,7 +4627,7 @@ def test_a_name_that_is_not_the_default_is_left_out_the_second_time_keeping_the_
 
     assert text_of(first) == (
         REFUSED + not_the_default("gpt-5", "ANTHROPIC_MODEL", 2, "agent.py") + "\n  - "
-        + _SETTING_LEFT_OUT_NEXT_TIME
+        + SETTING_LEFT_OUT_NEXT_TIME
     )
 
     second = submit(wrong)
@@ -5718,8 +5659,7 @@ def test_a_model_given_to_an_alias_is_asked_about_as_a_setting(root):
 
     problems, _, _ = checked(root, {"name": "gpt-4o-mini", "path": "llm.py", "line": 1})
 
-    assert len(problems) == 1
-    assert "FAST_MODEL" in problems[0]
+    assert problems == [a_settings_default("gpt-4o-mini", "FAST_MODEL", 1, "llm.py")]
 
 
 def test_a_constant_passed_to_a_call_is_not_the_setting(root):
@@ -5730,7 +5670,7 @@ def test_a_constant_passed_to_a_call_is_not_the_setting(root):
 
     problems, _, _ = checked(root, {"setting": "GEMINI_MODEL", "path": "llm.py", "line": 2})
 
-    assert problems and "doesn't read the setting" in problems[0]
+    assert problems == [not_looked_up("GEMINI_MODEL", 2, "llm.py")]
 
 
 def test_a_setting_held_in_a_constant_is_cited_where_its_name_is_written(root):
@@ -5747,7 +5687,7 @@ def test_a_setting_held_in_a_constant_is_cited_where_its_name_is_written(root):
         root, {"setting": "OPENAI_MODEL", "path": "llm.py", "line": 1}
     )
 
-    assert constant and "doesn't read the setting" in constant[0]
+    assert constant == [not_looked_up("MODEL_VAR", 2, "llm.py")]
     assert variable_at_the_call
     assert variable_where_named == []
     assert contract.model.setting == "OPENAI_MODEL"
@@ -5819,13 +5759,7 @@ def test_a_refusal_beside_the_model_names_the_line_it_is_written_on(
         root, {"setting": "LLM_MODEL", "path": "agent.py", "line": cited}
     )
 
-    assert problems and "writes the model as a value beside LLM_MODEL" in problems[0]
-    if where == cited:
-        assert "give the name written there" in problems[0]
-        assert "citing line" not in problems[0]
-    else:
-        assert f"the model is written on line {where} of agent.py" in problems[0]
-        assert f"citing line {where}" in problems[0]
+    assert problems == [read_beside_the_model("LLM_MODEL", cited, "agent.py", where)]
 
 
 def test_a_name_refused_twice_from_another_statement_on_the_line_keeps_the_setting(
@@ -5869,7 +5803,9 @@ def test_a_setting_given_alone_beside_a_written_model_is_refused(root, written):
 
     problems, _, _ = checked(root, {"setting": "LLM_TIMEOUT", "path": "agent.py", "line": 1})
 
-    assert problems and "LLM_TIMEOUT" in problems[0]
+    assert problems == [
+        read_beside_the_model("LLM_TIMEOUT", 1, "agent.py", line_of('"gpt-4o"', written))
+    ]
 
 
 # The second refusal does not spend the path budget twice
@@ -6129,7 +6065,7 @@ def test_a_setting_read_beside_a_written_model_is_refused_whatever_holds_it(root
 
     problems, _, _ = checked(root, {"setting": "LLM_TIMEOUT", "path": file, "line": 1})
 
-    assert problems and "writes the model as a value beside LLM_TIMEOUT" in problems[0]
+    assert problems == [read_beside_the_model("LLM_TIMEOUT", 1, file, 1)]
 
 
 MODEL_WRAPPED = WRAPPED.replace("llm = ", "model = ")
@@ -6148,7 +6084,9 @@ def test_a_setting_read_beside_a_model_in_a_wrapped_call_is_refused(root, writte
 
     problems, _, _ = checked(root, {"setting": "LLM_TIMEOUT", "path": "agent.py", "line": line})
 
-    assert problems and "writes the model as a value beside LLM_TIMEOUT" in problems[0]
+    assert problems == [
+        read_beside_the_model("LLM_TIMEOUT", line, "agent.py", line_of('"gpt-4o"', written))
+    ]
 
 
 def test_the_wrapped_model_with_its_name_is_dropped_on_the_second_submit(tmp_path, root):
@@ -6809,7 +6747,9 @@ def test_a_setting_beside_the_model_its_own_call_is_given_is_still_refused(
         root, {"setting": "LLM_TIMEOUT", "path": file, "line": line}
     )
 
-    assert problems and "writes the model as a value beside LLM_TIMEOUT" in problems[0]
+    assert problems == [
+        read_beside_the_model("LLM_TIMEOUT", line, file, line_of('"gpt-4o"', written))
+    ]
 
 
 # A long line of model keys is read in one pass
@@ -6880,7 +6820,7 @@ def test_the_default_of_a_key_shaped_credential_is_refused_without_naming_it(roo
 
     problems, _, _ = checked(root, {"name": "gpt-4o", "path": "llm.py", "line": 1})
 
-    assert problems and "names a credential" in problems[0]
+    assert problems == [a_credentials_default("a setting", 1, "llm.py")]
     assert all(owner not in problem for problem in problems)
 
 

@@ -82,6 +82,7 @@ from .runtime_selection import (
     select_runtime,
 )
 from .model_citation import (
+    SETTING_LEFT_OUT_NEXT_TIME,
     model_problems,
     names_a_credential,
     quote_pieces,
@@ -504,8 +505,7 @@ def _checked_against_source(
                     if asked is not None:
                         asked.add("model")
                         problems.append(
-                            "model: if the model is refused again, its name is left out and its "
-                            "setting kept if that passes alone; otherwise the model is left out"
+                            SETTING_LEFT_OUT_NEXT_TIME
                             if droppable
                             else "model: if the model is refused again, it is left out"
                         )
