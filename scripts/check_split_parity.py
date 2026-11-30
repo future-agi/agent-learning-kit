@@ -77,7 +77,18 @@ def ours_run(case: dict) -> dict:
 
 def random_cases(n: int):
     rng = random.Random(20260130)
-    for _ in range(n):
+    for i in range(n):
+        if i % 3 == 2:
+            # Dense categories: more groups than held seats, so `_seats`' uncovered
+            # ordering decides which groups get one. The spread below almost never
+            # reaches that branch, because `ceil(share * size)` seats cover every
+            # group once the suite is large relative to its category count. A
+            # mutation of the ordering key showed up in 1 case in 300 without this.
+            size = rng.choice([8, 10, 13, 16, 20, 28, 40])
+            yield make_case(rng, size, rng.choice([5, 8, 12, 16]),
+                            rng.choice([0, 1, 2]), rng.choice([0, 0.3, 0.6]),
+                            rng.choice([0.3, 0.6]))
+            continue
         size = rng.choice([0, 1, 2, 3, 5, 8, 13, 20, 40, 59, 60, 61, 100, 199, 200, 201,
                            299, 300, 301, 400, 700, 1500])
         yield make_case(rng, size, rng.choice([0, 1, 2, 3, 5, 12, 40]),
