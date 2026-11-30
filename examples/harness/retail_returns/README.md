@@ -89,3 +89,11 @@ Keep the project name: it stops this fixture colliding with the platform stack.
 or explain. It is here so the same environment can be exercised the ordinary way and so an
 authored suite has a known-good baseline to check against before a trainer touches it. It is
 not meant to be clever, and it is not the thing under test.
+
+## The customer
+
+A trainer's episode has a simulated customer who opens the conversation and answers the agent,
+the same person a hosted chat run plays. `suite/simulator_prompt.md` is the environment's prompt
+for them and `suite/scenarios/` holds the two tasks (`refund_inside_window`,
+`refund_outside_window`). A scenario carries only who they are and which order they mean: the
+policy is never in what they are told, because finding it in the world is the agent's job.
