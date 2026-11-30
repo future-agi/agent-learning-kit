@@ -77,6 +77,65 @@ def test_a_symlink_is_never_packed(tmp_path):
     assert refused.value.code == "ready_environment_invalid"
 
 
+@pytest.mark.parametrize(
+    ("limit", "value"), [("MAX_FILES", 3), ("MAX_UNPACKED_BYTES", 5)]
+)
+def test_an_archive_past_the_platform_unpacked_limits_is_refused(
+    tmp_path, monkeypatch, limit, value
+):
+    monkeypatch.setattr(ready, limit, value)
+
+    with pytest.raises(ReleaseError) as refused:
+        ready.pack(_sealed(tmp_path))
+
+    assert refused.value.code == "ready_environment_too_large"
+
+
+def test_an_archive_at_the_platform_unpacked_limits_is_packed(tmp_path, monkeypatch):
+    # _sealed holds 4 files, 23 bytes in all.
+    monkeypatch.setattr(ready, "MAX_FILES", 4)
+    monkeypatch.setattr(ready, "MAX_UNPACKED_BYTES", 23)
+
+    assert ready.pack(_sealed(tmp_path))
+
+
+def _fake_build(monkeypatch):
+    def environment(here, target):
+        _sealed(target.parent)
+        return "sha256:" + "e" * 64
+
+    monkeypatch.setattr(ready, "build_environment", environment)
+    monkeypatch.setattr(
+        ready, "build_suite", lambda *args, **kwargs: "sha256:" + "5" * 64
+    )
+
+
+def test_an_archive_past_the_platform_size_limit_is_refused(tmp_path, monkeypatch):
+    _fake_build(monkeypatch)
+    monkeypatch.setattr(ready, "MAX_ARCHIVE_BYTES", 10)
+
+    with pytest.raises(ReleaseError) as refused:
+        ready.seal("retail", tmp_path, postgres_dsn="postgresql://x")
+
+    assert refused.value.code == "ready_environment_too_large"
+    assert not list(tmp_path.iterdir())
+
+
+def test_an_archive_within_the_platform_size_limit_is_sealed(tmp_path, monkeypatch):
+    _fake_build(monkeypatch)
+
+    entry = ready.seal("retail", tmp_path, postgres_dsn="postgresql://x")
+
+    assert entry["size"] == (tmp_path / entry["archive"]).stat().st_size
+    assert entry["size"] <= ready.MAX_ARCHIVE_BYTES
+
+
+def test_the_limits_are_the_platform_limits():
+    assert ready.MAX_ARCHIVE_BYTES == 64 * 1024 * 1024
+    assert ready.MAX_UNPACKED_BYTES == 512 * 1024 * 1024
+    assert ready.MAX_FILES == 20_000
+
+
 def test_publishing_needs_postgres(tmp_path):
     with pytest.raises(ReleaseError) as refused:
         ready.publish(tmp_path, postgres_dsn="", version="1.0.0", revision="abc")

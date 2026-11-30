@@ -44,6 +44,11 @@ READY_ENVIRONMENTS = (
     "sales_intake",
     "service_scheduling",
 )
+# The platform refuses the whole list when one archive is past these, so a release fails here
+# first. They mirror future-agi's simulate/services/ready_environments.py: keep them equal.
+MAX_ARCHIVE_BYTES = 64 * 1024 * 1024
+MAX_UNPACKED_BYTES = 512 * 1024 * 1024
+MAX_FILES = 20_000
 
 
 def archive_name(world: str) -> str:
@@ -52,8 +57,9 @@ def archive_name(world: str) -> str:
 
 def pack(sealed: Path) -> bytes:
     """`sealed/environment` and `sealed/suite` as a reproducible tar.gz: sorted regular files,
-    no owners, times or modes beyond 0644."""
+    no owners, times or modes beyond 0644. Refused past the platform's unpacked limits."""
     raw = io.BytesIO()
+    count = total = 0
     with tarfile.open(fileobj=raw, mode="w", format=tarfile.PAX_FORMAT) as tar:
         for part in ("environment", "suite"):
             for path in sorted((sealed / part).rglob("*")):
@@ -64,6 +70,14 @@ def pack(sealed: Path) -> bytes:
                 if not path.is_file():
                     continue
                 content = path.read_bytes()
+                count += 1
+                total += len(content)
+                if count > MAX_FILES or total > MAX_UNPACKED_BYTES:
+                    raise ReleaseError(
+                        "ready_environment_too_large",
+                        f"the archive unpacks to more than {MAX_FILES} files"
+                        f" or {MAX_UNPACKED_BYTES} bytes",
+                    )
                 info = tarfile.TarInfo(path.relative_to(sealed).as_posix())
                 info.size, info.mtime, info.mode = len(content), 0, 0o644
                 tar.addfile(info, io.BytesIO(content))
@@ -84,6 +98,11 @@ def seal(world: str, out: Path, *, postgres_dsn: str) -> dict[str, Any]:
             here, sealed / "suite", sealed / "environment", postgres_dsn=postgres_dsn
         )
         body = pack(sealed)
+    if len(body) > MAX_ARCHIVE_BYTES:
+        raise ReleaseError(
+            "ready_environment_too_large",
+            f"{world} packs to {len(body)} bytes, over {MAX_ARCHIVE_BYTES}",
+        )
     name = archive_name(world)
     (out / name).write_bytes(body)
     return {
