@@ -12,7 +12,7 @@ import json
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-from fi.alk.splits import RULE, TEST, TRAIN, SplitPlan, Task, category, plan, target_test_size
+from fi.alk.splits import RULE, TEST, TRAIN, Task, category, plan
 
 from .catalogue import load_catalogue
 from .folder import read_folder
@@ -95,7 +95,7 @@ def sealed_splits(
         carried = (
             (parent_root / SPLITS).read_bytes()
             if (parent_root / SPLITS).is_file()
-            else dump_splits(split_suite(parent_root).splits)
+            else dump_splits(split_suite(parent_root))
         )
         if (root / SPLITS).is_file() and (root / SPLITS).read_bytes() != carried:
             raise ReleaseError(
@@ -106,13 +106,12 @@ def sealed_splits(
     return dump_splits(plan(_tasks(root, loaded), read_splits(root) or {}, seed=name).splits)
 
 
-def split_suite(suite_root: str | Path) -> SplitPlan:
+def split_suite(suite_root: str | Path) -> dict[str, str]:
     """The train/test split of a sealed suite, as its `splits.json` declares it.
 
     The release is verified first, so a tampered suite or split is refused. Only scenarios of
     this suite are returned: a derived suite's inherited file may name scenarios it removed, and
-    its custom scenarios have no split (Platform seats those). `assign` is empty: nothing is
-    seated by reading.
+    its custom scenarios have no split (Platform seats those).
 
     A release sealed before splits has no file. Its split is then computed with the same rule,
     scorable scenarios and seed (the suite name) the sealer uses, which is exactly what sealing
@@ -124,13 +123,6 @@ def split_suite(suite_root: str | Path) -> SplitPlan:
     declared = read_splits(root)
     if declared is None:
         loaded = [(entry, read_folder(root, Path(entry.path).name)) for entry in release.scenarios]
-        return plan(_tasks(root, loaded), {}, seed=release.name)
+        return dict(plan(_tasks(root, loaded), {}, seed=release.name).splits)
     keys = {entry.key for entry in release.scenarios}
-    splits = {key: value for key, value in declared.items() if key in keys}
-    values = list(splits.values())
-    return SplitPlan(
-        splits=splits,
-        assign={},
-        counts={name: values.count(name) for name in (TRAIN, TEST)},
-        test_target=target_test_size(len(splits)),
-    )
+    return {key: value for key, value in declared.items() if key in keys}

@@ -117,10 +117,9 @@ def test_the_seal_writes_the_rules_split_into_the_digest(built):
 
 
 def test_split_suite_reads_the_sealed_split(built):
-    plan = split_suite(built / "suite")
-    assert dict(plan.splits) == _declared(built / "suite")
-    assert dict(plan.assign) == {}
-    assert plan.counts["test"] == splits.target_test_size(len(plan.splits))
+    declared = split_suite(built / "suite")
+    assert declared == _declared(built / "suite")
+    assert list(declared.values()).count("test") == splits.target_test_size(len(declared))
 
 
 def test_the_same_split_seals_byte_for_byte(built, tmp_path):
@@ -194,8 +193,7 @@ def test_a_release_sealed_before_splits_loads_and_the_sdk_computes_its_split(bui
     (suite / SPLITS).unlink()
     _remanifest(suite)
     load_suite_release(suite)
-    plan = split_suite(suite)
-    assert dict(plan.splits) == _declared(built / "suite")  # what sealing it again would write
+    assert split_suite(suite) == _declared(built / "suite")  # what sealing it again would write
 
 
 def test_scenario_without_sub_goals_gets_no_split(built, tmp_path):
@@ -208,7 +206,7 @@ def test_scenario_without_sub_goals_gets_no_split(built, tmp_path):
 
     suite = _edited(built, tmp_path, ungraded)
     assert key not in _declared(suite)
-    assert key not in split_suite(suite).splits
+    assert key not in split_suite(suite)
 
 
 def test_tampered_suite_is_refused(built, tmp_path):
@@ -276,10 +274,10 @@ def test_a_child_carries_its_parents_split_byte_for_byte(built, tmp_path):
     _reseal(built, child, scenarios=entries, parent_root=parent)
     assert (child / SPLITS).read_bytes() == (parent / SPLITS).read_bytes()
     load_suite_release(child)  # the inherited file may name the scenario the child removed
-    plan = split_suite(child)
-    assert "custom_one" not in plan.splits  # Platform seats custom scenarios, not the sealer
-    assert gone not in plan.splits
-    assert dict(plan.splits) == {k: v for k, v in _declared(parent).items() if k != gone}
+    declared = split_suite(child)
+    assert "custom_one" not in declared  # Platform seats custom scenarios, not the sealer
+    assert gone not in declared
+    assert declared == {k: v for k, v in _declared(parent).items() if k != gone}
 
 
 def test_a_child_that_changes_its_parents_split_is_refused(built, tmp_path):
@@ -300,4 +298,4 @@ def test_a_child_of_a_release_sealed_before_splits_pins_its_computed_split(built
     _remanifest(parent)
     child, entries = _child(built, tmp_path, parent)
     _reseal(built, child, scenarios=entries, parent_root=parent)
-    assert _declared(child) == dict(split_suite(parent).splits) == _declared(built / "suite")
+    assert _declared(child) == split_suite(parent) == _declared(built / "suite")
