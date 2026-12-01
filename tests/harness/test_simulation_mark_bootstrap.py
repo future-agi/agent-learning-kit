@@ -824,6 +824,7 @@ INGEST = {
     "FI_SIMULATION_INGEST_API_KEY": "ingest-key",
     "FI_SIMULATION_INGEST_SECRET_KEY": "ingest-secret",
     "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT": f"{COLLECTOR}/v1/traces",
+    "FI_ALLOW_INSECURE_HTTP": "1",
 }
 CUSTOMER_KEYS = {"FI_API_KEY": "customer-key", "FI_SECRET_KEY": "customer-secret"}
 OUR_AUTH = {"x-api-key": "ingest-key", "x-secret-key": "ingest-secret"}
