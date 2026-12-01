@@ -5895,6 +5895,13 @@ _CONTINUED = 'help="text :) \\\nmore",'
             id="starts-in-a-continued-string",
         ),
         pytest.param(
+            'p.a("--m", envvar="OPENAI_MODEL", help="usage) \\\n  f( see",\n'
+            + "".join(f"  a{n}=1,\n" for n in range(19))
+            + f"  {_BODY})\n",
+            22,
+            id="starts-in-a-continued-string-21-lines-above",
+        ),
+        pytest.param(
             'p.a("--m", envvar="OPENAI_MODEL", help="one) \\\ntwo",\n'
             f"    **o({_BODY}))\n",
             3,
