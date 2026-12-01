@@ -9440,6 +9440,8 @@ class ProcessRuntimeProvider:
             or context is None
             or build_output is None
             or not _stores_reset_in_place(manifest)
+            # Per-user worlds run only as their own roles, which a lane lacks.
+            or context.require_declared_user
         ):
             return None
         stores = _store_by_process_name(manifest)
