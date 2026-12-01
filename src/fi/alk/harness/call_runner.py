@@ -40,6 +40,7 @@ import random
 import time
 import logging
 import os
+import re
 import stat
 import tempfile
 import threading
@@ -3150,6 +3151,10 @@ def _clear_file_tool_calls(runtime: EnvironmentRuntime) -> None:
 _LIVEKIT_HOOK_SOURCE = "livekit"
 _SPAN_SOURCE = "otel"
 _MISSING = object()
+# A span line's tracer, as the agent's own process wrote it: a name a notice can repeat, else the line names none.
+_TRACER_NAME = re.compile(r"[A-Za-z0-9_.:/@-]{1,256}")
+# The tracers the kit turns on (`simulation_mark_bootstrap._INSTRUMENTORS`).
+_OWN_TRACERS = "traceai_"
 
 
 def collect_file_tool_calls(
@@ -3176,10 +3181,79 @@ def _with_span_calls(
 def _join_spans(calls: list[Call], from_spans: list[Call], runtime: EnvironmentRuntime) -> tuple[Call, ...]:
     """The one place span lines join the calls, for every runner (`collect_seam_calls`). Where the build switched
     spans on with ``SPANS_INTO_AN_EMPTY_LIST``, a span is a call only when no other source recorded a graded call."""
-    join = (getattr(runtime, "metadata", None) or {}).get("tool_spans_join")
-    if join == SPANS_INTO_AN_EMPTY_LIST and from_spans and graded_calls(calls):
+    if not _spans_into_an_empty_list(runtime):
+        return _merge_span_calls(calls, from_spans)
+    from_spans, _folds = _fold_spans(from_spans)
+    if from_spans and graded_calls(calls):
         return _lend_only(calls, from_spans)
     return _merge_span_calls(calls, from_spans)
+
+
+def _spans_into_an_empty_list(runtime: EnvironmentRuntime) -> bool:
+    return (getattr(runtime, "metadata", None) or {}).get("tool_spans_join") == SPANS_INTO_AN_EMPTY_LIST
+
+
+def _fold_spans(from_spans: list[Call]) -> tuple[list[Call], dict[tuple[str, str], int]]:
+    """The spans with each call two tracers recorded kept once, and how many calls each two tracers both recorded. A
+    line that names no tracer is never folded, nor two lines of one tracer."""
+    from_spans = _without_started_jobs(from_spans)
+    named = {span.runtime_ids.get("event_id"): span.name for span in from_spans}
+    jobs = {id(span) for span in from_spans if _is_job(span, named)}
+    # The spans of one call, by tracer.
+    groups: list[dict[str, Call]] = []
+    tracers = {span.trace_mark for span in from_spans} - {""}
+    for tracer in sorted(tracers):
+        spans = [span for span in from_spans if span.trace_mark == tracer]
+        near = sorted(
+            (abs(span.at - next(iter(group.values())).at), at, into)
+            for at, span in enumerate(spans)
+            for into, group in enumerate(groups)
+            if all((id(span) in jobs) == (id(one) in jobs) and _one_call(span, one) for one in group.values())
+        )
+        taken: dict[int, int] = {}
+        for _apart, at, into in near:
+            if at not in taken and into not in taken.values():
+                taken[at] = into
+        for at, span in enumerate(spans):
+            groups[taken[at]].update({tracer: span}) if at in taken else groups.append({tracer: span})
+    folds: dict[tuple[str, str], int] = {}
+    kept_as: dict[str, str] = {}
+    dropped: set[int] = set()
+    for group in groups:
+        # The kit's own tracer's record of the call, else one that kept its arguments.
+        kept = min(
+            group.values(),
+            key=lambda span: (not span.trace_mark.startswith(_OWN_TRACERS), _argument_values(span) is None),
+        )
+        for span in group.values():
+            if span is kept:
+                continue
+            _lend_shared([span], [kept])
+            dropped.add(id(span))
+            kept_as[span.runtime_ids.get("event_id", "")] = kept.runtime_ids.get("event_id", "")
+            pair = (kept.trace_mark, span.trace_mark)
+            folds[pair] = folds.get(pair, 0) + 1
+    left = [span for span in from_spans if id(span) not in dropped]
+    for span in left:
+        span.parent_span_id = kept_as.get(span.parent_span_id, span.parent_span_id)
+        parent = span.runtime_ids.get("parent_event_id")
+        if parent in kept_as:
+            span.runtime_ids["parent_event_id"] = kept_as[parent]
+    return left, folds
+
+
+def _one_call(span: Call, other: Call) -> bool:
+    """Whether two tracers' spans can be one call: the same tool, at one time (one process, one clock), and nothing
+    both recorded differs. Arguments count only where both kept them whole in one shape: each tracer may wrap them."""
+    if not (
+        _tool_key(span.name) == _tool_key(other.name)
+        and 0 < span.at < (other.ended_at or other.at)
+        and 0 < other.at < (span.ended_at or span.at)
+        and not _recorded_differently(span, other)
+    ):
+        return False
+    mine, theirs = _argument_values(span), _argument_values(other)
+    return not (mine and theirs and mine.keys() == theirs.keys() and mine != theirs)
 
 
 def _lend_only(calls: list[Call], from_spans: list[Call]) -> tuple[Call, ...]:
@@ -3308,6 +3382,10 @@ def _read_file_tool_calls(
         call.source = evidence.SPAN if mark == _SPAN_SOURCE else evidence.TRACER
         if call.source == evidence.TRACER and isinstance(mark, str):
             call.trace_mark = mark
+        scope = record.get("scope")
+        if call.source == evidence.SPAN and isinstance(scope, str) and _TRACER_NAME.fullmatch(scope):
+            # Until the spans are joined (`_merge_span_calls`).
+            call.trace_mark = scope
         if record.get("source") == _SPAN_SOURCE:
             if _framework_message(call.result):
                 # Only the framework's message object around the answer: nothing to hold against the call's own.
@@ -3399,6 +3477,8 @@ TOOL_SPANS_ON = "tool_spans_on"
 TOOL_SPANS_NOT_INSTALLED = "tool_spans_not_installed"
 TOOL_SPANS_NOT_ON = "tool_spans_not_on"
 TOOL_SPANS_SILENT = "tool_spans_silent"
+# Where the build switched the spans on, two tracers recorded the same calls and each was counted once.
+TOOL_SPANS_FOLDED = "tool_spans_folded"
 # What the mark hook can note: the frameworks it instruments (`simulation_mark_bootstrap._INSTRUMENTORS`, which can't
 # be imported here, as importing it installs the hook) and its four states. The note is written by the agent's own
 # process, so a pair outside these is dropped rather than repeated in a notice, and only its first lines are read.
@@ -3463,14 +3543,23 @@ def tool_span_notices(
 
     A voice trial says nothing of silence (``silent=False``): its LiveKit worker writes a tracer line for every tool it
     runs, while its framework's spans are read for hand-offs, so a framework with no tool span is no sign of a fault."""
+    notices = []
+    if _spans_into_an_empty_list(runtime):
+        for (kept, also), count in sorted(_fold_spans(_read_file_tool_calls(runtime)[1])[1].items()):
+            notices.append(
+                {
+                    "code": TOOL_SPANS_FOLDED,
+                    "message": f"{count} tool {'call was' if count == 1 else 'calls were'} recorded by two tracers, "
+                    f"{kept} and {also}; each is counted once.",
+                }
+            )
     noted = _observing(runtime)
     if noted is None:
-        return []
+        return notices
     on = sorted({framework for framework, state in noted if state in ("on", "process_own")})
     live = sorted({framework for framework, state in noted if state == "on"})
     missing = sorted({framework for framework, state in noted if state == "not_installed"})
     declined = sorted({framework for framework, state in noted if state == "not_on"})
-    notices = []
     if on:
         notices.append({"code": TOOL_SPANS_ON, "message": f"Framework span sources were on for {', '.join(on)}."})
     if missing:
@@ -3591,15 +3680,15 @@ def _keep_recorded_parents(from_spans: list[Call]) -> None:
             span.parent_span_id, span.relationship = "", ""
 
 
-def _merge_span_calls(calls: list[Call], from_spans: list[Call]) -> tuple[Call, ...]:
-    """Count a call a framework span and another tracer both report once, with the span's agent, hand-off and times."""
-    # A background job is written when it starts and again when it ends; the later line carries its return.
+def _without_started_jobs(from_spans: list[Call]) -> list[Call]:
+    """The spans without a background job's first line where it has its second: it is written when it starts and again
+    when it ends, and the later line carries its return."""
     ended = {
         span.runtime_ids.get("event_id")
         for span in from_spans
         if span.delegated_to and span.ended_at
     } - {None}
-    from_spans = [
+    return [
         span
         for span in from_spans
         if not (
@@ -3608,6 +3697,19 @@ def _merge_span_calls(calls: list[Call], from_spans: list[Call]) -> tuple[Call, 
             and span.runtime_ids.get("event_id") in ended
         )
     ]
+
+
+def _is_job(span: Call, named: Mapping[str | None, str]) -> bool:
+    """Whether a span is a job's hand-off, which sits under the call that launched it and is not that call again."""
+    return bool(span.delegated_to) and named.get(span.runtime_ids.get("parent_event_id")) == span.name
+
+
+def _merge_span_calls(calls: list[Call], from_spans: list[Call]) -> tuple[Call, ...]:
+    """Count a call a framework span and another tracer both report once, with the span's agent, hand-off and times."""
+    from_spans = _without_started_jobs(from_spans)
+    for span in from_spans:
+        # A span's tracer says which spans are one call, and is no part of the call.
+        span.trace_mark = ""
     _keep_recorded_parents(from_spans)
     if not calls:
         # A span is written when it ends, so a hand-off lands after the calls it led to.
@@ -3616,11 +3718,7 @@ def _merge_span_calls(calls: list[Call], from_spans: list[Call]) -> tuple[Call, 
     merged = list(calls)
     waiting: list[Call] = []
     for span in from_spans:
-        if (
-            span.delegated_to
-            and launched.get(span.runtime_ids.get("parent_event_id")) == span.name
-        ):
-            # A job's hand-off sits under the call that launched it and is not that call again.
+        if _is_job(span, launched):
             merged.append(span)
         else:
             waiting.append(span)

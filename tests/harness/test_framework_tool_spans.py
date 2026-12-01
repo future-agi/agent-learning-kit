@@ -73,7 +73,10 @@ def _run(
     assert "hook: failed" not in result.stderr
     if not trace.exists():
         return []
-    return [json.loads(line) for line in trace.read_text().splitlines()]
+    lines = [json.loads(line) for line in trace.read_text().splitlines()]
+    # Every span line, of any kind, names the tracer that made it.
+    assert all(line.get("scope") for line in lines if line.get("source") == "otel")
+    return lines
 
 
 def _sealed(tmp_path: Path) -> list[dict]:
@@ -3113,6 +3116,37 @@ def test_a_crewai_hand_off_written_at_its_start_has_its_own_arguments_too(tmp_pa
 _CREWAI_OBSERVER = {
     "source": "crewai", "agent_id": "b1", "agent_key": "0a1b2c", "agent_role": "Support agent", "event_id": "e-1",
 }
+
+
+def test_each_line_names_the_tracer_of_its_own_span_and_a_hand_off_the_tracer_of_the_tool_that_made_it(
+    tmp_path: Path,
+) -> None:
+    records = _run(
+        tmp_path,
+        """
+        other = trace.get_tracer("other." + "x" * 300)
+        with tracer.start_as_current_span("refund", attributes={"gen_ai.span.kind": "TOOL", "gen_ai.tool.name": "refund"}):
+            with other.start_as_current_span("Refund worker", attributes={"gen_ai.span.kind": "AGENT", "graph.node.id": "Refund worker"}):
+                with other.start_as_current_span("look_up", attributes={"gen_ai.span.kind": "TOOL", "gen_ai.tool.name": "look_up"}):
+                    pass
+    """,
+    )
+    assert [(r["name"], r.get("opened", False), r["scope"]) for r in records] == [
+        ("refund", True, "probe"),
+        ("look_up", False, ("other." + "x" * 300)[:256]),
+        ("refund", False, "probe"),
+    ]
+
+
+def test_a_span_whose_tracer_has_no_name_is_still_written(tmp_path: Path) -> None:
+    class _Span:
+        attributes: dict = {}
+
+    assert simulation_worker_events._scope(_Span()) == {}
+    _Span.instrumentation_scope = type("Scope", (), {"name": ""})()
+    assert simulation_worker_events._scope(_Span()) == {}
+    _Span.instrumentation_scope = type("Scope", (), {"name": 7})()
+    assert simulation_worker_events._scope(_Span()) == {}
 
 
 @pytest.mark.parametrize("own", [{}, _CREWAI_OBSERVER], ids=["tracer", "observer"])

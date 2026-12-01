@@ -595,6 +595,189 @@ def test_on_the_callback_route_with_no_other_record_the_spans_are_the_calls(tmp_
     assert _unnamed(now) == _unnamed(command)
 
 
+# -- two tracers of one call: one call where the build switched the spans on ---------------------------------------
+
+_TWO_TRACERS = json.loads((Path(__file__).parent / "fixtures" / "two_tracers_one_graph.json").read_text())["cases"]
+_OURS = {"name": "look_up_order", "source": "otel", "scope": "traceai_langchain", "agent_key": "Support",
+         "arguments": _A1001, "output": "", "event_id": "ours", "at": 1.0, "ended_at": 2.0}
+_THEIRS = {"name": "look_up_order", "source": "otel", "scope": "langsmith", "arguments": "", "output": "",
+           "event_id": "theirs", "at": 0.9, "ended_at": 1.9}
+
+
+def _orders(calls) -> list[str]:
+    return sorted(str(call.arguments.get("order_id")) for call in calls)
+
+
+@pytest.mark.parametrize("case, orders", [
+    ("one_call", ["A-1"]),
+    ("two_at_once", ["A-1", "A-2"]),
+    ("same_call_twice_at_once", ["A-1", "A-1"]),
+    ("a_call_that_failed", ["missing"]),
+    ("a_call_inside_a_hand_off", ["A-1", "A-1"]),
+])
+def test_two_real_tracers_of_one_run_count_each_call_once(tmp_path, case, orders) -> None:
+    # Lines the recorder wrote with traceai-langchain and a second real tracer on at once.
+    calls = _callback(tmp_path, [], _TWO_TRACERS[case])
+
+    assert _orders(calls) == orders
+    assert {call.source for call in calls} == {SPAN}
+    # The kit's own tracer's record is the one kept: the second tracer saw the failed call as a success.
+    ours = {line["event_id"] for line in _TWO_TRACERS[case] if line["scope"] == "traceai_langchain"}
+    assert {call.runtime_ids["event_id"] for call in calls} == ours
+    assert all(call.ok is (case != "a_call_that_failed") for call in calls)
+
+
+@pytest.mark.parametrize("case", list(_TWO_TRACERS))
+def test_without_the_builds_marker_the_second_tracers_lines_read_as_they_did(tmp_path, case) -> None:
+    lines = _TWO_TRACERS[case]
+    before = [{key: value for key, value in line.items() if key != "scope"} for line in lines]
+    now = call_runner.collect_seam_calls(_runtime(tmp_path / "now", lines), None, ())
+
+    assert len(now) == len(lines)
+    assert [trace_row(call) for call in now] == [
+        trace_row(call) for call in call_runner.collect_seam_calls(_runtime(tmp_path / "before", before), None, ())
+    ]
+
+
+@pytest.mark.parametrize("case", list(_TWO_TRACERS))
+def test_a_trace_whose_lines_name_no_tracer_reads_as_it_did(tmp_path, case) -> None:
+    lines = [{key: value for key, value in line.items() if key != "scope"} for line in _TWO_TRACERS[case]]
+
+    assert len(_callback(tmp_path, [], lines)) == len(lines)
+
+
+@pytest.mark.parametrize("why, theirs", [
+    ("one tracer", {"scope": "traceai_langchain"}),
+    ("another tool", {"name": "start_return"}),
+    ("no overlap: before", {"at": 0.5, "ended_at": 1.0}),
+    ("no overlap: after", {"at": 2.0, "ended_at": 2.5}),
+    ("no time", {"at": 0.0, "ended_at": 9.0}),
+    ("other arguments in the same shape", {"arguments": "{\"order_id\": \"A9\"}"}),
+    ("another worker", {"agent_key": "Billing"}),
+    ("handed to another worker", {"delegated_to": "Billing"}),
+    ("a worker's run", {"kind": "handoff"}),
+    ("a name no tracer has", {"scope": "lang\nsmith"}),
+])
+def test_two_lines_that_could_be_two_calls_stay_two(tmp_path, why, theirs) -> None:
+    ours = {**_OURS, "delegated_to": "Returns"} if "delegated_to" in theirs else _OURS
+
+    assert len(_callback(tmp_path, [], [ours, {**_THEIRS, **theirs}])) == 2
+    assert len(_callback(tmp_path / "plain", [], [ours, _THEIRS])) == 1
+
+
+@pytest.mark.parametrize("arguments, calls", [
+    ("{\"order_id\": \"A1001\"}", 1),
+    # Another shape of the same call, and arguments cut short: time decides.
+    ("{\"kwargs\": {\"order_id\": \"A1001\"}}", 1),
+    ("A1001", 1),
+    ("{\"order_id\": \"A9\"}", 2),
+])
+def test_arguments_tell_two_lines_apart_only_where_both_kept_them_whole_in_one_shape(tmp_path, arguments, calls) -> None:
+    assert len(_callback(tmp_path, [], [_OURS, {**_THEIRS, "arguments": arguments}])) == calls
+    cut = {**_THEIRS, "arguments": arguments, "input_omitted": True}
+    assert len(_callback(tmp_path / "cut", [], [_OURS, cut])) == 1
+
+
+def test_one_line_is_the_call_of_one_line_of_each_other_tracer_the_nearest_in_time(tmp_path) -> None:
+    third = {**_THEIRS, "scope": "openinference.instrumentation.langchain", "event_id": "third", "at": 1.1}
+    far = {**_THEIRS, "event_id": "far", "at": 0.2}
+
+    once = _callback(tmp_path, [], [far, _THEIRS, _OURS, third])
+
+    assert sorted(call.runtime_ids["event_id"] for call in once) == ["far", "ours"]
+
+
+def test_a_line_with_no_time_is_folded_into_no_other_whichever_tracer_wrote_it(tmp_path) -> None:
+    ours, theirs = {**_OURS, "scope": "langsmith"}, {**_THEIRS, "scope": "traceai_langchain"}
+
+    assert len(_callback(tmp_path, [], [ours, theirs])) == 1
+    assert len(_callback(tmp_path / "untimed", [], [ours, {**theirs, "at": 0.0, "ended_at": 9.0}])) == 2
+
+
+def test_a_third_tracers_line_joins_only_lines_it_contradicts_none_of(tmp_path) -> None:
+    third = {**_OURS, "scope": "openinference.instrumentation.langchain", "event_id": "third",
+             "arguments": "{\"order_id\": \"A9\"}"}
+
+    # The second tracer's line kept no arguments, so it could be either call; the other two differ.
+    calls = _callback(tmp_path, [], [_OURS, _THEIRS, third])
+
+    assert _orders(calls) == ["A1001", "A9"]
+
+
+def test_a_jobs_hand_off_that_two_tracers_recorded_is_one(tmp_path) -> None:
+    launches = [_OURS, _THEIRS]
+    job = {**_OURS, "parent_event_id": "ours", "event_id": "our-job", "delegated_to": "Worker", "at": 2.1,
+           "ended_at": 4.0}
+    theirs = {**_THEIRS, "parent_event_id": "theirs", "event_id": "their-job", "delegated_to": "Worker", "at": 2.1,
+              "ended_at": 4.1}
+    started = {key: value for key, value in theirs.items() if key != "ended_at"}
+
+    calls = _callback(tmp_path, [], [*launches, started, job, theirs])
+
+    assert sorted(call.runtime_ids["event_id"] for call in calls) == ["our-job", "ours"]
+
+
+def test_without_the_kits_own_tracer_the_line_that_kept_the_arguments_is_the_call(tmp_path) -> None:
+    other = {**_OURS, "scope": "openinference.instrumentation.langchain", "event_id": "other"}
+
+    for order in ([other, _THEIRS], [_THEIRS, other]):
+        (call,) = _callback(tmp_path / order[0]["event_id"], [], order)
+        assert (call.runtime_ids["event_id"], call.arguments) == ("other", {"order_id": "A1001"})
+
+
+def test_a_call_in_a_hand_off_that_folded_keeps_its_parent(tmp_path) -> None:
+    hand_off = {**_OURS, "name": "ask_shipping", "event_id": "ours-handed", "ended_at": 3.0}
+    again = {**_THEIRS, "name": "ask_shipping", "event_id": "theirs-handed", "ended_at": 2.9,
+             "delegated_to": "Shipping"}
+    inside = {**_THEIRS, "agent_key": "Shipping", "event_id": "inside", "parent_span_id": "theirs-handed",
+              "parent_event_id": "theirs-handed", "relationship": "observed", "at": 1.2, "ended_at": 1.4}
+
+    calls = {call.runtime_ids["event_id"]: call for call in _callback(tmp_path, [], [inside, again, hand_off])}
+
+    assert set(calls) == {"ours-handed", "inside"}
+    assert calls["ours-handed"].delegated_to == "Shipping"
+    assert (calls["inside"].parent_span_id, calls["inside"].relationship) == ("ours-handed", "observed")
+    assert calls["inside"].runtime_ids["parent_event_id"] == "ours-handed"
+
+
+def test_a_jobs_hand_off_is_never_the_other_tracers_line_of_the_call_that_launched_it(tmp_path) -> None:
+    launch = {**_OURS, "event_id": "launch"}
+    job = {**_OURS, "event_id": "job", "parent_event_id": "launch", "delegated_to": "Worker", "at": 1.5}
+    started = {key: value for key, value in job.items() if key != "ended_at"}
+
+    calls = _callback(tmp_path, [], [started, {**_THEIRS, "at": 1.49}, {**launch, "ended_at": 1.45}, job])
+
+    assert sorted(call.runtime_ids["event_id"] for call in calls) == ["job", "launch", "theirs"]
+
+
+def test_a_tracers_call_and_two_span_sources_of_it_are_one_call(tmp_path) -> None:
+    (call,) = _callback(tmp_path, [], [_RAN, _OURS, {**_THEIRS, "arguments": _A1001}])
+
+    assert (call.source, call.seen_by, call.worker_id) == (TRACER, [SPAN], "Support")
+    # Two spans that claim the call equally lend it no place; folded, the one left does.
+    assert call.runtime_ids.get("event_id") == "ours"
+
+
+def _folded(tmp_path, lines, route=call_runner.SPANS_INTO_AN_EMPTY_LIST) -> list[str]:
+    runtime = _runtime(tmp_path, lines, route)
+    notices = call_runner.tool_span_notices(runtime, call_runner.collect_seam_calls(runtime, None, ()))
+    return [notice["message"] for notice in notices if notice["code"] == call_runner.TOOL_SPANS_FOLDED]
+
+
+def test_a_fold_is_said_with_the_two_tracers_and_the_count(tmp_path) -> None:
+    (said,) = _folded(tmp_path, _TWO_TRACERS["two_at_once"])
+
+    assert "traceai_langchain" in said and "langsmith" in said and "2 " in said
+    assert _folded(tmp_path / "with-a-tracer", [_RAN, _OURS, _THEIRS]) != []
+    assert _folded(tmp_path / "one", [_OURS]) == []
+    assert _folded(tmp_path / "no-marker", _TWO_TRACERS["two_at_once"], "") == []
+
+
+def test_the_tracers_name_stays_out_of_the_calls(tmp_path) -> None:
+    for call in _callback(tmp_path, [], [_OURS, {**_THEIRS, "at": 5.0, "ended_at": 6.0}]):
+        assert call.trace_mark == ""
+
+
 # -- a span source that was on, and silent -------------------------------------------------------------------------
 
 

@@ -203,6 +203,12 @@ def _hex(span_id) -> str:
     return format(span_id, "016x")
 
 
+def _scope(span) -> dict:
+    """The name of the tracer that made the span, for a line to carry."""
+    name = getattr(getattr(span, "instrumentation_scope", None), "name", None)
+    return {"scope": name[:256]} if isinstance(name, str) and name else {}
+
+
 def _bounded(record, key, value, flag) -> None:
     """Keep at most the payload limit of ``value``, and say when some of it was left out."""
     record[key] = value[:_PAYLOAD_MAX]
@@ -213,7 +219,7 @@ def _bounded(record, key, value, flag) -> None:
 def _payload(record, key, span, keys, flag) -> None:
     """Put a tool span's arguments or result in the record, as the tool itself was given or gave them."""
     value = _first(span.attributes or {}, keys) or ""
-    if getattr(getattr(span, "instrumentation_scope", None), "name", None) == _CREWAI_SCOPE:
+    if _scope(span).get("scope") == _CREWAI_SCOPE:
         if any(marker in value for marker in _CREWAI_WITHHELD):
             # Not whole: nothing to hold against what another tracer recorded of this call.
             record[flag] = True
@@ -418,6 +424,7 @@ class _ToolSpans:
             "is_error": False,
             "at": (handing.start_time or 0) / 1e9,
             "source": "otel",
+            **_scope(handing),
             "event_id": _hex(tool_id),
             "parent_span_id": parent_span_id,
             "relationship": relationship,
@@ -492,6 +499,7 @@ class _ToolSpans:
             ),
             "at": (span.start_time or 0) / 1e9,
             "source": "otel",
+            **_scope(span),
             "event_id": _hex(span_id),
             "parent_span_id": parent_span_id,
             "relationship": relationship,
@@ -854,6 +862,7 @@ class _ToolSpans:
             "at": (span.start_time or 0) / 1e9,
             **({"ended_at": (span.end_time or 0) / 1e9} if ended else {}),
             "source": "otel",
+            **_scope(span),
             "event_id": _hex(span_id),
             "parent_event_id": launch["event_id"],
             # The job's hand-off sits where the call that launched it did.
@@ -883,6 +892,7 @@ class _ToolSpans:
             "is_error": False,
             "at": (span.start_time or 0) / 1e9,
             "source": "otel",
+            **_scope(span),
             "event_id": _hex(span_id),
             "parent_span_id": "",
             "relationship": "unknown",
@@ -911,6 +921,7 @@ class _ToolSpans:
             "at": (span.start_time or 0) / 1e9,
             "ended_at": (span.end_time or 0) / 1e9,
             "source": "otel",
+            **_scope(span),
             "event_id": _hex(span_id),
             "parent_span_id": parent_span_id,
             "relationship": relationship,
