@@ -11,13 +11,14 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Mapping, Sequence
 
 from fi.alk.splits import RULE, TEST, TRAIN, Task, category, plan
 
 from .catalogue import load_catalogue
 from .folder import read_folder
-from .releases import SPLITS, ReleaseError, SuiteReleaseV1, load_suite_release
+from .releases import SPLITS, ReleaseError, SuiteReleaseV1, SuiteScenario, load_suite_release
+from .scenario import Scenario
 
 
 def dump_splits(splits: Mapping[str, str]) -> bytes:
@@ -58,7 +59,7 @@ def read_splits(root: Path) -> tuple[str, dict[str, str]] | None:
     return raw["rule"], splits
 
 
-def _tasks(root: Path, loaded: Sequence[tuple[Any, Any]]) -> list[Task]:
+def _tasks(root: Path, loaded: Sequence[tuple[SuiteScenario, Scenario]]) -> list[Task]:
     """One task per scorable scenario, categorised by its `use_case` as Platform does. A
     scenario none of whose sub-goals is in the catalogue grades nothing and gets no split (an
     empty catalogue grades anything)."""
@@ -76,7 +77,7 @@ def _tasks(root: Path, loaded: Sequence[tuple[Any, Any]]) -> list[Task]:
 def sealed_splits(
     root: Path,
     name: str,
-    loaded: Sequence[tuple[Any, Any]],
+    loaded: Sequence[tuple[SuiteScenario, Scenario]],
     parent: tuple[Path, SuiteReleaseV1] | None,
 ) -> bytes | None:
     """The `splits.json` a seal of `root` writes, or None when it writes none.
