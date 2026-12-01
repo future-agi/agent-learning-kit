@@ -3213,8 +3213,6 @@ class LiveKitEngine(BaseEngine):
                         run_id,
                         test_case_id,
                     )
-            if announce_task is not None:
-                await _settle_announcement(announce_task, _cleanup_budget())
             if audio_bridge is not None:
                 try:
                     await asyncio.wait_for(
@@ -3273,6 +3271,8 @@ class LiveKitEngine(BaseEngine):
                         run_id,
                         test_case_id,
                     )
+            if announce_task is not None:
+                await _settle_announcement(announce_task, _cleanup_budget())
             if (
                 api_client is not None
                 and sip_dispatch_rule_id

@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
+import time
 import wave
 from pathlib import Path
 from types import SimpleNamespace
@@ -3150,6 +3152,138 @@ def test_web_bridge_joins_as_target_without_sip(
     assert ("bridge_connect",) in calls
     assert ("bridge_close",) in calls
     assert not [call for call in calls if call[0] in {"dispatch", "sip_dial"}]
+
+
+def _placed_call(monkeypatch, path: str, moments: dict[str, float]):
+    engine = _install_engine_fakes(monkeypatch, [])
+    going_on = asyncio.Event()
+
+    def went_on() -> None:
+        going_on.set()
+
+    def hung_up() -> None:
+        moments.setdefault("hung_up", time.monotonic())
+
+    async def _wait_for_target(_room, *, excluded_identities, target_identity, timeout):
+        went_on()
+        return livekit._TargetParticipant(
+            identity=target_identity or "target", sid="target-participant", audio_track_sid="target-track"
+        )
+
+    monkeypatch.setattr(livekit, "_wait_for_target_audio", _wait_for_target)
+    if path == "web":
+
+        class _Bridge:
+            def __init__(self, **_kwargs):
+                self.call_id = "call_web_123"
+                self._closed = asyncio.Event()
+
+            async def connect(self):
+                pass
+
+            async def run(self):
+                went_on()
+                await self._closed.wait()
+
+            async def aclose(self):
+                hung_up()
+                self._closed.set()
+
+        monkeypatch.setattr(_bridge.VapiWebSocketConnector, "from_target", classmethod(lambda *_a, **_k: object()))
+        monkeypatch.setattr(livekit, "LiveKitAudioBridge", _Bridge)
+        agent = _agent(
+            room_mode="managed",
+            room_name="sdk-web-{test_case_id}",
+            transport={"kind": "vapi_websocket"},
+            target={"provider": "vapi", "assistant_id": "assistant_123", "api_key_env": "TARGET_PROVIDER_KEY"},
+        )
+        return engine, agent, going_on, "call_web_123"
+
+    class _Originator:
+        async def start(self):
+            return SimpleNamespace(call_id="call_phone_123")
+
+        async def stop(self, _call_id):
+            hung_up()
+
+        async def reconcile_and_stop(self, **_kwargs):
+            return []
+
+        async def close(self):
+            pass
+
+    async def _dispatch(*_args, **_kwargs):
+        return "SD_reused", False
+
+    monkeypatch.setattr(livekit, "_ensure_sip_inbound_dispatch", _dispatch)
+    monkeypatch.setattr(livekit, "build_call_originator", lambda _transport: _Originator())
+    agent = _agent(
+        room_mode="managed",
+        room_name="sdk-phone-{test_case_id}",
+        transport={"kind": "sip_inbound", "dispatch_rule_name": "inbound-rule", "inbound_call_originator": "vapi"},
+        provider_evidence={"provider": "vapi", "call_id_source": "originator_response"},
+    )
+    return engine, agent, going_on, "call_phone_123"
+
+
+@pytest.mark.parametrize("path", ["web", "phone"])
+def test_a_placed_call_is_named_to_the_harness_without_waiting_for_it(monkeypatch, tmp_path, path) -> None:
+    moments: dict[str, float] = {}
+    engine, agent, going_on, call_id = _placed_call(monkeypatch, path, moments)
+    heard: list[tuple[str, bool]] = []
+
+    async def listen(provider_call_id: str) -> None:
+        with contextlib.suppress(asyncio.TimeoutError):
+            await asyncio.wait_for(going_on.wait(), 0.5)
+        heard.append((provider_call_id, going_on.is_set()))
+
+    async def drive():
+        livekit.CALL_CONNECTED.set(listen)
+        return await engine.run(
+            agent_definition=agent,
+            scenario=_scenario(),
+            run_id="run_placed",
+            min_turn_messages=2,
+            recording_root=tmp_path,
+        )
+
+    report = asyncio.run(drive())
+    assert report.results[0].metadata["status"] == CaseStatus.COMPLETED.value
+    assert heard == [(call_id, True)]
+
+
+@pytest.mark.parametrize("path", ["web", "phone"])
+def test_a_platform_that_never_answers_never_delays_the_hang_up(monkeypatch, tmp_path, path) -> None:
+    monkeypatch.setattr(livekit, "_CLEANUP_STEP_TIMEOUT_SECONDS", 1.0)
+    moments: dict[str, float] = {}
+    engine, agent, _going_on, call_id = _placed_call(monkeypatch, path, moments)
+    cancelled: list[str] = []
+
+    async def never(provider_call_id: str) -> None:
+        moments["announced"] = time.monotonic()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.append(provider_call_id)
+            raise
+
+    async def drive() -> list[str]:
+        livekit.CALL_CONNECTED.set(never)
+        await asyncio.wait_for(
+            engine.run(
+                agent_definition=agent,
+                scenario=_scenario(),
+                run_id="run_unanswered",
+                min_turn_messages=2,
+                recording_root=tmp_path,
+            ),
+            10,
+        )
+        await asyncio.sleep(0)
+        return list(cancelled)
+
+    assert asyncio.run(drive()) == [call_id]
+    assert moments["hung_up"] - moments["announced"] < 0.5
 
 
 # ---------------------------------------------------------------------------
