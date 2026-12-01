@@ -3171,10 +3171,13 @@ def test_a_crewai_call_is_written_with_its_own_arguments_and_result(
 
 
 def test_a_deeply_nested_crewai_call_is_kept(tmp_path: Path) -> None:
-    sent = '{"tool_name": "look_up", "tool_args": {"a": ' + "[" * 1500 + "]" * 1500 + "}}"
+    own = '{"a": ' + "[" * 1500 + "]" * 1500 + "}"
+    sent = '{"tool_name": "look_up", "tool_args": ' + own + "}"
     (line,) = _crewai_call(tmp_path, sent, "[" * 2000 + "]" * 2000)
 
-    assert (line["name"], line["arguments"], line["output"]) == ("look_up", sent, "[" * 2000 + "]" * 2000)
+    assert (line["name"], line["output"]) == ("look_up", "[" * 2000 + "]" * 2000)
+    # Python 3.11 cannot read JSON this deep, so the text stays as sent; 3.12 can.
+    assert line["arguments"] in (sent, own)
     (row,) = _sealed(tmp_path)
     assert row["name"] == "look_up"
 
