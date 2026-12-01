@@ -2637,7 +2637,8 @@ def spawn_source_process(
 
         mark_hook_due = (
             "FI_SIMULATION_EXPORT" in customer_code_environment
-            and not _mode.reporting_blocked()
+            # Only an explicit off/offline drops it: hosted sandboxes carry no FI_* keys by design.
+            and _mode.current().telemetry not in (_mode.Telemetry.OFF, _mode.Telemetry.OFFLINE)
         )
         if livekit_hook_due or mark_hook_due:
             sitecustomize_hook = world_dir / "sitecustomize.py"

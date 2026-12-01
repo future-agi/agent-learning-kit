@@ -31,3 +31,14 @@ def test_mark_hook_injected_in_auto_with_endpoint(tmp_path, monkeypatch):
     assert (world / "sitecustomize.py").exists()
     assert (world / "simulation_mark_bootstrap.py").exists()
     assert (world / "simulation_mark_node.cjs").exists()
+
+
+def test_mark_hook_injected_without_fi_keys_as_hosted_sandboxes_run(tmp_path, monkeypatch):
+    # Hosted sandboxes get a collector-only key, never FI_*; missing keys must not drop the hook.
+    monkeypatch.delenv("FI_API_KEY")
+    monkeypatch.delenv("FI_SECRET_KEY")
+    monkeypatch.setenv("ALK_TELEMETRY", "auto")  # the suite conftest forces the legacy switch off
+    captured = _spawn(tmp_path, _source_process(), {
+        **_EXPORT, "OTEL_EXPORTER_OTLP_ENDPOINT": "http://localhost:9",
+    })
+    assert (captured["world_dir"] / "sitecustomize.py").exists()
