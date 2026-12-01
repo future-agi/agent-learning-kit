@@ -13,9 +13,11 @@ from types import SimpleNamespace
 
 import pytest
 
+from fi.alk.harness import privilege
 from fi.alk.harness import process_runtime as pr
 from fi.alk.harness.bundle_v2 import ProcessUser, SourceProcess
 from fi.alk.harness.policy_relay import EPISODE_HEADER, PolicyRelay
+from fi.alk.harness.privilege import IsolationMode
 
 TRAINER_KEY = "sk-trainer-secret-91c2"
 
@@ -232,7 +234,13 @@ def _job(tmp_path: Path, metadata: dict) -> Path:
     return tmp_path
 
 
-def test_the_endpoint_is_read_from_the_job_and_its_key_from_the_policy_secret(tmp_path: Path) -> None:
+@pytest.fixture
+def isolated(monkeypatch) -> None:
+    """A sandbox that runs each customer process as its own OS user, as hosted path-B runs must."""
+    monkeypatch.setattr(privilege, "_mode", IsolationMode.PER_USER)
+
+
+def test_the_endpoint_is_read_from_the_job_and_its_key_from_the_policy_secret(tmp_path: Path, isolated) -> None:
     keys = {"OPENAI_API_KEY": "customer", "FI_POLICY_API_KEY": TRAINER_KEY}
     purposes = {"OPENAI_API_KEY": "target_provider", "FI_POLICY_API_KEY": "policy_endpoint"}
 
@@ -256,7 +264,7 @@ def test_the_endpoint_is_read_from_the_job_and_its_key_from_the_policy_secret(tm
     ],
 )
 def test_an_endpoint_the_spawn_cannot_use_fails_it_rather_than_leaving_the_agent_on_its_own_model(
-    tmp_path: Path, endpoint, purposes
+    tmp_path: Path, endpoint, purposes, isolated
 ) -> None:
     with pytest.raises(pr.ProcessRuntimeError) as raised:
         pr._read_policy_endpoint(
@@ -273,6 +281,15 @@ def test_only_model_calls_are_forwarded(relay, trainer) -> None:
     assert connection.getresponse().status == 501
     connection.close()
     assert relay.calls("call-execution-1") == 0
+
+
+def test_a_sandbox_that_runs_every_process_as_one_user_does_not_run_path_b(tmp_path: Path, monkeypatch) -> None:
+    # The agent would share an OS user with the harness, and so could read the suite's hidden checks.
+    monkeypatch.setattr(privilege, "_mode", IsolationMode.FIXED_USER)
+    named = _job(tmp_path, {"policy_endpoint": {"base_url": "https://trainer.example/v1"}})
+    with pytest.raises(pr.ProcessRuntimeError) as raised:
+        pr._read_policy_endpoint(named, {"FI_POLICY_API_KEY": TRAINER_KEY}, {"FI_POLICY_API_KEY": "policy_endpoint"})
+    assert raised.value.code == "spawn_failed" and "per-user process isolation" in str(raised.value)
 
 
 def test_each_world_gets_its_own_relay_reading_its_own_call_file(tmp_path: Path, trainer) -> None:
