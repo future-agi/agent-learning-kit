@@ -493,3 +493,36 @@ def test_upload_message_lists_only_selected_secrets(source, tmp_path, capsys):
     assert len(messages) == 1
     assert messages[0].split(';')[0] == 'uploading secrets: NEW_KEY'
     assert set(fake.credentials) == {'NEW_KEY'}
+
+
+def test_rerun_waits_for_the_pair_check_then_runs(source, tmp_path, monkeypatch):
+    # A new agent version is checked with the environment first; the run answers 409
+    # pair_validating (retryable) naming the check job until that check ends.
+    fake = Fake(existing=True)
+    run_environment, get = fake.run_environment, fake.get
+    keys, checked = [], []
+
+    class Validating(Exception):
+        status_code = 409
+        code = 'pair_validating'
+        body = {'error': 'pair_validating', 'retryable': True, 'retry_after': 7195,
+                'check': {'job_id': 'check-1', 'deadline_at': '2026-12-01T21:04:28+00:00'}}
+
+    def run_once_validating(id, *, agent_version_id, idempotency_key):
+        keys.append(idempotency_key)
+        if len(keys) == 1:
+            raise Validating('private-provider-key')
+        return run_environment(id, agent_version_id=agent_version_id, idempotency_key=idempotency_key)
+
+    def get_with_check(id):
+        if id == 'check-1':
+            checked.append(id)
+            return {'job': {'job_id': id}, 'status': {'state': 'running' if len(checked) < 2 else 'completed'}}
+        return get(id)
+
+    fake.run_environment, fake.get = run_once_validating, get_with_check
+    fake.simulation.environments.run = run_once_validating
+    monkeypatch.setattr(module, 'POLL_INTERVAL', 0)
+    assert run(source, tmp_path, fake) == 0
+    assert checked == ['check-1', 'check-1']
+    assert len(keys) == 2 and keys[0] != keys[1]

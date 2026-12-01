@@ -130,6 +130,30 @@ def _report_version_mismatch(exc: Exception) -> None:
     print(f'Bundle version mismatch: expected {version("expected")}, got {version("got")}; using a fresh build on the platform.')
 
 
+def _pair_check(exc: Exception) -> str | None:
+    """The check job a run waits on (409 pair_validating), else None."""
+    body = getattr(exc, 'body', None)
+    check = body.get('check') if isinstance(body, dict) else None
+    job_id = check.get('job_id') if isinstance(check, dict) else None
+    if (getattr(exc, 'status_code', None) == 409 and getattr(exc, 'code', None) == 'pair_validating'
+            and isinstance(job_id, str) and re.fullmatch(r'[0-9A-Za-z-]{1,64}', job_id)):
+        return job_id
+    return None
+
+
+async def _until_terminal(jobs: Any, job_id: str) -> dict | None:
+    """Poll a job until it ends; None when WAIT_TIMEOUT passes first."""
+    deadline = time.monotonic() + WAIT_TIMEOUT
+    while True:
+        document = jobs.get(job_id)
+        if document['status']['state'] in {'completed', 'failed', 'canceled', 'cancelled'}:
+            return document
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        await asyncio.sleep(min(POLL_INTERVAL, remaining))
+
+
 def _component(value: Any) -> str:
     if not isinstance(value, str) or not re.fullmatch(r'[A-Za-z0-9_-][A-Za-z0-9_.-]*', value):
         raise SubmitError('download')
@@ -292,8 +316,20 @@ async def submit(*, source: Path, out: Path, name: str, count: int,
                 raise SubmitError(step)
         step = 'create_job'
         if existing:
-            created = environments.run(env_id, agent_version_id=version_id,
-                                       idempotency_key=uuid.uuid4().hex)
+            def run_environment():
+                return environments.run(env_id, agent_version_id=version_id,
+                                        idempotency_key=uuid.uuid4().hex)
+            try:
+                created = run_environment()
+            except Exception as exc:
+                check = _pair_check(exc)
+                if not check:
+                    raise
+                # A new agent version is checked with the environment before it can run.
+                print(f'Waiting for the platform to check this agent version with the environment (job {check}).')
+                if await _until_terminal(jobs, check) is None:
+                    raise SubmitError(step)
+                created = run_environment()
             job_id = _component(_get(created, 'job_id'))
         else:
             payload = dict(agent={'connector': 'auto', 'secret_refs': file_refs},
@@ -321,15 +357,9 @@ async def submit(*, source: Path, out: Path, name: str, count: int,
                 created = create_job()
             job_id = _component(created['job']['job_id'])
         step = 'wait'
-        deadline = time.monotonic() + WAIT_TIMEOUT
-        while True:
-            document = jobs.get(job_id)
-            if document['status']['state'] in {'completed', 'failed', 'canceled', 'cancelled'}:
-                break
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise SubmitError(step)
-            await asyncio.sleep(min(POLL_INTERVAL, remaining))
+        document = await _until_terminal(jobs, job_id)
+        if document is None:
+            raise SubmitError(step)
         if document['status']['state'] != 'completed':
             raise SubmitError(step)
         if any(r.get('status') == 'errored' for r in document.get('receipts', [])):
