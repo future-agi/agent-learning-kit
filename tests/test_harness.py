@@ -11346,6 +11346,87 @@ def test_the_build_adds_an_actor_only_where_the_agent_s_material_names_them(tmp_
     assert "named_in" not in saved["supervisor"].model_dump()
 
 
+def _build_add_actor(tmp_path, contract=None):
+    from fi.alk.harness.world.tools import world_tools
+
+    server = world_tools(contract or AgentContract(agent="a"), tmp_path)[0]
+    return next(one.handler for one in server.tools if one.name == "add_actor")
+
+
+def _added(add, named_in, actor="supervisor"):
+    """Whether a new actor citing `named_in` was added: each call names a new actor, so the gate applies."""
+    import asyncio
+
+    return not asyncio.run(
+        add({"id": actor, "name": f"{actor.title()} Lee", "role": "Supervisor", "named_in": named_in})
+    ).get("is_error")
+
+
+def test_the_build_takes_an_actor_from_a_file_the_platform_holds(tmp_path):
+    """An uploaded file or knowledge document the platform keeps is not in the sandbox: the platform resolves it, as
+    for a scenario's source, so it is not refused here."""
+    add = _build_add_actor(tmp_path)
+    assert _added(add, [{"kind": "file", "ref": "file:refund-policy.pdf", "quote": "the supervisor approves"}])
+
+
+def test_the_build_reads_an_actor_s_citation_in_a_pdf_or_word_file_of_the_agent_s_source(tmp_path, monkeypatch):
+    """A PDF or Word file holds its words compressed: the citation is checked against the document's text."""
+    import zipfile
+    import zlib
+
+    source = tmp_path / "source"
+    source.mkdir()
+    words = "Refunds over 150 dollars need the store supervisor approval"
+    stream = zlib.compress(f"BT /F1 12 Tf 72 720 Td ({words}) Tj ET".encode())
+    objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R "
+        b"/Resources << /Font << /F1 5 0 R >> >> >>",
+        b"<< /Length %d /Filter /FlateDecode >>\nstream\n" % len(stream) + stream + b"\nendstream",
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    ]
+    pdf, offsets = b"%PDF-1.4\n", []
+    for number, body in enumerate(objects, start=1):
+        offsets.append(len(pdf))
+        pdf += b"%d 0 obj\n" % number + body + b"\nendobj\n"
+    xref = len(pdf)
+    pdf += b"xref\n0 %d\n0000000000 65535 f \n" % (len(objects) + 1)
+    pdf += b"".join(b"%010d 00000 n \n" % at for at in offsets)
+    pdf += b"trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (len(objects) + 1, xref)
+    (source / "policy.pdf").write_bytes(pdf)
+    with zipfile.ZipFile(source / "policy.docx", "w", compression=zipfile.ZIP_DEFLATED) as docx:
+        docx.writestr(
+            "word/document.xml",
+            '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>'
+            f"<w:p><w:r><w:t>{words}</w:t></w:r></w:p></w:body></w:document>",
+        )
+    monkeypatch.setenv("ALK_HARNESS_SOURCE_ROOT", str(source))
+    add = _build_add_actor(tmp_path)
+    quote = "need the store supervisor approval"
+    assert not _added(add, [{"kind": "file", "ref": "file:policy.pdf", "quote": "a spouse helps"}])
+    assert _added(add, [{"kind": "file", "ref": "file:policy.pdf", "quote": quote}])
+    assert _added(add, [{"kind": "file", "ref": "file:policy.docx", "quote": quote}], actor="deputy")
+    assert not _added(add, [{"kind": "file", "ref": "file:policy.docx", "quote": "a spouse helps"}], actor="partner")
+
+
+def test_the_build_takes_an_actor_the_person_asked_for_in_their_own_words(tmp_path):
+    add = _build_add_actor(tmp_path)
+    assert not _added(add, [{"kind": "requirement", "quote": ""}])
+    assert _added(add, [{"kind": "requirement", "quote": "add a supervisor who approves large refunds"}])
+
+
+def test_the_build_takes_an_actor_a_connected_agent_s_prompt_names(tmp_path, monkeypatch):
+    """A Vapi, Retell, LiveKit or phone agent has no source tree and its prompt is not a rule: the prompt the build
+    imported is cited as `prompt`."""
+    profile = tmp_path / "profile.json"
+    profile.write_text(json.dumps({"system_prompt": "Ask the shift supervisor before any refund over $150."}))
+    monkeypatch.setenv("ALK_PROVIDER_IMPORT_PROFILE_PATH", str(profile))
+    add = _build_add_actor(tmp_path)
+    assert not _added(add, [{"kind": "prompt", "quote": "ask the store manager"}])
+    assert _added(add, [{"kind": "prompt", "quote": "ask the shift supervisor"}])
+
+
 def test_world_actors_are_offered_only_when_switched_on_and_kept_in_the_environment_s_list(
     tmp_path, monkeypatch
 ):

@@ -636,30 +636,48 @@ def _tables_the_source_lacks(
 
 
 def _unnamed_in_material(cited: Any, contract: AgentContract | None, destination: Path) -> str | None:
-    """Why a new actor is refused during the build: none of its `named_in` sources is a rule of the agent or a file
-    of its material that holds the quoted words. None when one resolves (`grounding.resolve_sources`)."""
+    """Why a new actor is refused during the build: none of its `named_in` sources holds. A `prompt` source holds
+    when the connected agent's prompt (or the contract's quote of it) has the words; any other resolves as a
+    scenario's source does (`grounding.resolve_sources`), where a source the platform decides (an uploaded file,
+    a chat message, an evidence case) holds here and a `requirement` holds with the person's words. An assumption
+    never holds. None when one holds."""
     from types import SimpleNamespace
 
     from ..grounding import agent_source_root, resolve_sources
+    from ..leaks import normalise
     from ..scenario import ScenarioSource
+    from ..understand import provider_prompt
 
+    cited = [one for one in cited or [] if isinstance(one, dict)]
+    prompt = normalise(provider_prompt() + "\n" + (contract.system_prompt_excerpt if contract is not None else ""))
+    if any(
+        one.get("kind") == "prompt" and normalise(str(one.get("quote") or "")) in prompt
+        for one in cited
+        if normalise(str(one.get("quote") or ""))
+    ):
+        return None
     try:
-        sources = [ScenarioSource.model_validate(one) for one in cited or []]
+        sources = [ScenarioSource.model_validate(one) for one in cited if one.get("kind") != "prompt"]
     except (TypeError, ValueError) as exc:
         return f"Not added: `named_in` is a list of {{kind, ref, quote}}: {exc}"
-    sources = [one for one in sources if one.kind in ("rule", "file")]
-    why = "no rule or file was cited"
+    sources = [one for one in sources if one.kind != "assumption"]
+    why = (
+        "the words are not in the agent's prompt"
+        if any(one.get("kind") == "prompt" for one in cited)
+        else "nothing was cited but an assumption" if cited else "nothing was cited"
+    )
     if sources:
         results = resolve_sources(
             SimpleNamespace(sources=sources), contract, destination, agent_source_root(destination)
         )
-        if any(one["resolved"] is True for one in results):
+        if any(one["resolved"] is not False for one in results):
             return None
         why = "; ".join(f"{one['ref'] or one['kind']}: {one['problem']}" for one in results)
     return (
-        "Not added: an actor is added only where the agent's material names that person or their part. Send "
-        "`named_in` with a rule of the agent or a file of its material and the exact words that name them "
-        f"({why}). If the material names no one else, add no actor: an agent whose users are alone gets no cast."
+        "Not added: an actor is added only where the agent's material or the person names that person or their "
+        "part. Send `named_in` with the exact words: from the agent's prompt, a rule, a file of its material, or "
+        f"the person's request ({why}). If none names anyone else, add no actor: an agent whose users are alone "
+        "gets no cast."
     )
 
 
@@ -702,15 +720,18 @@ def world_actor_tools(
             "items": {
                 "type": "object",
                 "properties": {
-                    "kind": {"type": "string", "enum": ["rule", "file"]},
+                    "kind": {
+                        "type": "string",
+                        "enum": ["prompt", "rule", "file", "requirement", "chat_message", "evidence_case"],
+                    },
                     "ref": {"type": "string"},
                     "quote": {"type": "string"},
                 },
                 "required": ["kind", "quote"],
             },
-            "description": "Where the agent's material names this person or their part, needed to add a new actor: "
-            "a `rule` of the agent (`quote` its exact words) or a `file` of its source or attached files (`ref` "
-            "file:<path>, `quote` the exact words that name them). Never saved on the actor",
+            "description": "Where this person or their part is named, needed to add a new actor, each with `quote` "
+            "the exact words: the agent's `prompt`, a `rule` of the agent, a `file` of its source or attached files "
+            "(`ref` file:<path>), or the person's own `requirement` in their words. Never saved on the actor",
         }
 
     @tool(

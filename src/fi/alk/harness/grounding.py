@@ -184,7 +184,13 @@ def resolve_sources(
                     entry["origin"] = origin
                 text = path.read_bytes()
                 entry["matched_digest"] = "sha256:" + hashlib.sha256(text).hexdigest()
-                if normalise(quote) not in normalise(text.decode("utf-8", errors="replace")):
+                written = text.decode("utf-8", errors="replace")
+                if text.startswith((b"%PDF-", b"PK\x03\x04")):
+                    # A PDF or Word file holds its words compressed: read them as a document is read.
+                    from .design.documents import document_text
+
+                    written = document_text(path) or ""
+                if normalise(quote) not in normalise(written):
                     entry.update(resolved=False, problem=f"{path.name} does not contain the quoted words")
                 elif origin == "agent_source" and _holds_a_secret(quote):
                     entry.update(
