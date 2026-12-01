@@ -26,9 +26,10 @@ POLL_INTERVAL = 5.0
 
 
 class SubmitError(RuntimeError):
-    def __init__(self, step: Literal['upload_bundle', 'upload_source', 'secrets', 'create_job', 'wait', 'download']):
+    def __init__(self, step: Literal['upload_bundle', 'upload_source', 'secrets', 'create_job', 'wait', 'download'],
+                 message: str | None = None):
         self.step = step
-        super().__init__(f'platform submission failed at {step}')
+        super().__init__(message or f'platform submission failed at {step}')
 
 
 def _get(obj: Any, key: str, default: Any = None) -> Any:
@@ -318,8 +319,16 @@ async def submit(*, source: Path, out: Path, name: str, count: int,
         step = 'create_job'
         if existing:
             def run_environment():
-                return environments.run(env_id, agent_version_id=version_id,
-                                        idempotency_key=uuid.uuid4().hex)
+                try:
+                    return environments.run(env_id, agent_version_id=version_id,
+                                            idempotency_key=uuid.uuid4().hex)
+                except Exception as exc:
+                    if (getattr(exc, 'status_code', None) == 422
+                            and getattr(exc, 'code', None) == 'version_not_pickable'):
+                        raise SubmitError(
+                            'create_job', f'environment {name} is still being built on the platform; '
+                            'wait for the build to finish, then rerun') from None
+                    raise
             try:
                 created = run_environment()
             except Exception as exc:

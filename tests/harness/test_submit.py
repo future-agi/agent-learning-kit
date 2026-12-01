@@ -526,3 +526,31 @@ def test_rerun_waits_for_the_pair_check_then_runs(source, tmp_path, monkeypatch)
     assert run(source, tmp_path, fake) == 0
     assert checked == ['check-1', 'check-1']
     assert len(keys) == 2 and keys[0] != keys[1]
+
+
+@pytest.mark.parametrize('status, code, building', [
+    (422, 'version_not_pickable', True),
+    (409, 'version_not_pickable', False),
+    (422, 'other_error', False),
+])
+def test_rerun_explains_environment_still_building(source, tmp_path, capsys, status, code, building):
+    fake = Fake(existing=True)
+
+    class RunError(Exception):
+        status_code = status
+    RunError.code = code
+
+    def reject_run(*args, **kwargs):
+        raise RunError('private-provider-key')
+
+    fake.simulation.environments.run = reject_run
+    assert run(source, tmp_path, fake) == 1
+    output = capsys.readouterr()
+    if building:
+        assert output.err == ('environment agent is still being built on the platform; '
+                              'wait for the build to finish, then rerun\n')
+    else:
+        assert output.err == 'platform submission failed at create_job\n'
+    assert 'private-provider-key' not in output.out + output.err
+    assert 'create' not in fake.calls and 'get' not in fake.calls
+    assert not (tmp_path / 'out').exists()
