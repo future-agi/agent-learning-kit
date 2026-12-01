@@ -306,6 +306,9 @@ def grading_status(decision: Decision) -> dict[str, Any]:
     }
     if decision.provenance is not None:
         status["provenance"] = dict(decision.provenance)
+    if decision.sub_goals is not None:
+        # Labelled as observations: what each sub-goal came to, never a second reward to add up.
+        status["observations"] = {"sub_goals": dict(decision.sub_goals)}
     return status
 
 

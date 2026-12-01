@@ -417,6 +417,14 @@ def test_grading_status_is_what_a_trainer_branches_on() -> None:
     assert grading_status(Decision(status=Status.ERRORED))["graded"] is False
 
 
+def test_sub_goal_outcomes_travel_as_observations_not_as_reward() -> None:
+    decided = Decision(status=Status.FAILED, sub_goals={"looked_up": True, "refunded": False, "explained": None})
+    assert grading_status(decided)["observations"] == {
+        "sub_goals": {"looked_up": True, "refunded": False, "explained": None}
+    }
+    assert "observations" not in grading_status(Decision(status=Status.ERRORED, failure_code="customer_failed"))
+
+
 def test_delete_is_idempotent_and_carries_no_grade() -> None:
     store = SessionStore()
     session = _new(store)

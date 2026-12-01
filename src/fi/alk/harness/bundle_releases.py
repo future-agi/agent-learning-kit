@@ -64,7 +64,7 @@ from .releases import (
 from .scenario import Scenario
 from .simulator import SIMULATOR
 from .suite_splits import split_suite
-from .terminal_verdict import Decision, Status, decide
+from .terminal_verdict import Decision, Status, decide, task_results
 from .world.runtime import Call, GeneratedWorld, settled
 from .world.snapshot import restore
 from .world_door import Outcome, ToolCall, routed_faults
@@ -112,6 +112,8 @@ class _Catalogue:
 
     def __init__(self, tools: Sequence[ToolDefinition], world: GeneratedWorld, *, speaks: bool = False) -> None:
         runs = [one for one in tools if one.name in world.handlers and executes(world, one.name)]
+        # Writes the world would only acknowledge: a trainer calling one is told it worked while nothing changes.
+        self.hollow_writes = sorted({one.name for one in tools if one.mutates_state} - {one.name for one in runs})
         self._effects = {one.name: "write" if one.mutates_state else "read" for one in runs}
         published = [
             PublicTool(one.name, one.description, tuple((one.parameters.get("properties") or {}).keys()))
@@ -250,6 +252,12 @@ class BundleReleases:
             tools = _Catalogue(load_tools(environment_root), probe, speaks=self._customer is not None)
         finally:
             probe.close()
+        if tools.hollow_writes:
+            # A read the world cannot run is only left unpublished; a write would reward changes that never happen.
+            raise ReleaseError(
+                "tools_hollow",
+                f"{environment.name} cannot run these writing tools itself: {', '.join(tools.hollow_writes)}",
+            )
         # A hosted bundle's `contract.json` is `releases._contract`: the suite's name and the agent's tools, nothing the
         # simulator prompt reads. The prompt itself is the suite's sealed `simulator_prompt.md`, copied beside the world.
         simulator_root = Path(self._scratch.name) / environment.name / "simulator"
@@ -433,7 +441,7 @@ class BundleReleases:
                 held, why = together.get(goal.name) or self._judged(goal, world, calls, messages, scenario)
                 results[place] = replace(results[place], held=held, reason=why)
         log = trial.door.log.rows()
-        return decide(
+        decision = decide(
             results,
             unmeasured=unmeasured_reasons(fault_notices(trial.faults, log, calls)) if trial.faults else (),
             world_failures=world_failure_reasons(world_failure_notices(log)),
@@ -441,6 +449,7 @@ class BundleReleases:
             lacking_evidence=frozenset(lacking),
             off_script=off_script or None,
         )
+        return replace(decision, sub_goals={result.name: result.held for result in task_results(results)})
 
     def _judged_together(
         self, goals: list[Any], world: GeneratedWorld, calls: list[Call], messages: list[dict[str, str]], scenario: Scenario
