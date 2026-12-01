@@ -134,3 +134,11 @@ def test_existing_environment_uses_archive_version_even_with_local_bundle(source
     assert run(source, tmp_path, fake, use_bundle=True) == 0
     assert 'upload_bundle' not in fake.calls and 'create' not in fake.calls
     assert fake.run_version == 'credential-version'
+
+
+def test_secret_edits_do_not_mark_bundle_stale(source, bundle):
+    (source / '.env').write_text('OPENAI_API_KEY=changed')
+    (source / '.env.local').write_text('OPENAI_MODEL=changed')
+    assert not module.find_local_bundle(bundle, source).stale
+    (source / 'agent.py').write_text('changed code')
+    assert module.find_local_bundle(bundle, source).stale

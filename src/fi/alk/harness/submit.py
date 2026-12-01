@@ -18,6 +18,7 @@ from typing import Any, Literal
 
 from fi.alk import _mode
 from .submit_secrets import describe, plan_secrets
+from .source_files import source_files as _source_files
 
 
 WAIT_TIMEOUT = 3600.0
@@ -36,22 +37,6 @@ def _get(obj: Any, key: str, default: Any = None) -> Any:
 
 def _json(obj: Any) -> Any:
     return obj.model_dump(mode='json') if hasattr(obj, 'model_dump') else obj
-
-
-def _source_files(source: Path, excluded: set[Path]):
-    from .backends.files import secret_text
-
-    ignored = {'.git', '.venv', 'node_modules', '__pycache__', '.pytest_cache',
-               'environment-bundle', 'runs', 'generic-harness'}
-    for root, dirs, files in os.walk(source, followlinks=False):
-        dirs[:] = sorted(d for d in dirs if d not in ignored and not (Path(root) / d).is_symlink())
-        for name in sorted(files):
-            path = Path(root) / name
-            relative = path.relative_to(source).as_posix()
-            if (path.is_symlink() or path.resolve() in excluded or secret_text(relative)
-                    or name == 'runtime-validation.json'):
-                continue
-            yield path, relative
 
 
 @dataclass(frozen=True)
