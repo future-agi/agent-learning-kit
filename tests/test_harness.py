@@ -11308,7 +11308,9 @@ def _named_in_material(root):
     """An attached file that names the people these tests add, and the `named_in` that cites it."""
     (root / "knowledge").mkdir(exist_ok=True)
     (root / "knowledge" / "team.md").write_text("A reviewer or a manager approves records; a deputy acts for them.")
-    return [{"kind": "file", "ref": "file:team.md", "quote": "a reviewer or a manager approves records"}]
+    return [
+        {"kind": "file", "ref": "file:team.md", "quote": "a reviewer or a manager approves records; a deputy acts"}
+    ]
 
 
 def test_the_build_adds_an_actor_only_where_the_agent_s_material_names_them(tmp_path):
@@ -11385,6 +11387,34 @@ def test_the_build_takes_an_actor_from_a_file_the_platform_attached(tmp_path):
     assert not _added(add, [{"kind": "file", "ref": "file:handbook.docx", "quote": "a spouse"}], "partner")
 
 
+def test_the_build_takes_an_actor_only_from_words_that_name_its_role_or_name(tmp_path, monkeypatch):
+    """A citation holds only when its words name the actor: its role or its name, as whole words, whatever their
+    case or spacing. Real words of the material that name someone else are refused, in any language."""
+    import asyncio
+
+    profile = tmp_path / "profile.json"
+    profile.write_text(json.dumps({"system_prompt": "Help callers with their refunds. 退款需要店长批准。"}))
+    monkeypatch.setenv("ALK_PROVIDER_IMPORT_PROFILE_PATH", str(profile))
+    rules = [
+        "A refund over $150 needs the approval of the STORE   supervisor on duty",
+        "Un reembolso de más de 150 dólares necesita la aprobación de la supervisora de tienda",
+    ]
+    add = _build_add_actor(tmp_path, AgentContract(agent="a", hard_constraints=rules))
+
+    def added(actor, role, named_in):
+        return not asyncio.run(
+            add({"id": actor, "name": f"{actor.title()} Lee", "role": role, "named_in": named_in})
+        ).get("is_error")
+
+    assert not added("partner", "Spouse", [{"kind": "rule", "quote": "refund"}])
+    assert not added("partner", "Spouse", [{"kind": "prompt", "quote": "their"}])
+    # A word inside a longer one is not the role.
+    assert not added("visor", "Visor", [{"kind": "rule", "quote": "store   supervisor on duty"}])
+    assert added("supervisor", "Store supervisor", [{"kind": "rule", "quote": "the STORE   supervisor on duty"}])
+    assert added("supervisora", "Supervisora de tienda", [{"kind": "rule", "quote": "la supervisora de tienda"}])
+    assert added("dianzhang", "店长", [{"kind": "prompt", "quote": "退款需要店长批准"}])
+
+
 def test_the_build_refuses_an_actor_citing_a_file_nobody_attached(tmp_path):
     add = _build_add_actor(tmp_path)
     assert not _added(add, [{"kind": "file", "ref": "file:refund-policy.pdf", "quote": "the supervisor approves"}])
@@ -11441,7 +11471,7 @@ def test_the_build_reads_an_actor_s_citation_in_a_pdf_or_word_file_of_the_agent_
     import asyncio
 
     broken = asyncio.run(
-        add({"id": "clerk", "name": "Clerk Lee", "role": "Clerk",
+        add({"id": "clerk", "name": "Clerk Lee", "role": "Store supervisor",
              "named_in": [{"kind": "file", "ref": "file:broken.pdf", "quote": quote}]})
     )
     assert "broken.pdf could not be read" in str(broken)

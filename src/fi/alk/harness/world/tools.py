@@ -662,10 +662,29 @@ def _attached_text(ref: str, destination: Path) -> tuple[bool, str | None]:
     return (name in listed or f"knowledge/{name}" in listed), ""
 
 
-def _citation_problem(one: dict[str, Any], contract: AgentContract | None, destination: Path) -> str | None:
-    """Why one `named_in` citation does not hold, or None when it does. Each is checked against what this build
-    holds: the connected agent's prompt or the contract's quote of it, the agent's rules, its files (a PDF or Word file
-    by its text, `grounding.resolve_sources`), a file attached to the build, or the request the person wrote."""
+def _comparable_words(text: str) -> str:
+    """Text as two names in it are compared: case set aside, every run of other characters one space."""
+    return " ".join(re.sub(r"[\W_]+", " ", text.casefold()).split())
+
+
+def _names_them(quote: str, who: list[str]) -> bool:
+    """Whether the quoted words name the actor: its role or its name, whole words, whatever their case or spacing
+    (the rule `add_actor` writes a role by). In a script written without spaces, contained is enough."""
+    said = f" {_comparable_words(quote)} "
+    for label in who:
+        wanted = _comparable_words(label)
+        if wanted and (f" {wanted} " in said or (not wanted.isascii() and wanted in said)):
+            return True
+    return False
+
+
+def _citation_problem(
+    one: dict[str, Any], contract: AgentContract | None, destination: Path, who: list[str]
+) -> str | None:
+    """Why one `named_in` citation does not hold, or None when it does. The quoted words name the actor (`who`, its
+    role and name), and they are checked against what this build holds: the connected agent's prompt or the
+    contract's quote of it, the agent's rules, its files (a PDF or Word file by its text, `grounding.resolve_sources`),
+    a file attached to the build, or the request the person wrote."""
     from types import SimpleNamespace
 
     from ..design.workspace import DESIGN, load_design
@@ -679,6 +698,8 @@ def _citation_problem(one: dict[str, Any], contract: AgentContract | None, desti
         return f"{kind!r} is not a citation the build can check; cite one of {', '.join(NAMED_IN_KINDS)}"
     if not quote:
         return "no words were quoted"
+    if not _names_them(str(one.get("quote") or ""), who):
+        return f"the quoted words do not name the actor's role or name ({' / '.join(one for one in who if one)})"
     if kind == "prompt":
         held = normalise(provider_prompt() + "\n" + (contract.system_prompt_excerpt if contract is not None else ""))
         return None if quote in held else "the words are not in the agent's prompt"
@@ -707,11 +728,13 @@ def _citation_problem(one: dict[str, Any], contract: AgentContract | None, desti
     return None if not text or quote in normalise(text) else "the attached file does not contain the quoted words"
 
 
-def _unnamed_in_material(cited: Any, contract: AgentContract | None, destination: Path) -> str | None:
+def _unnamed_in_material(
+    cited: Any, contract: AgentContract | None, destination: Path, who: list[str]
+) -> str | None:
     """Why a new actor is refused during the build: none of its `named_in` citations holds
     (`_citation_problem`). None when one holds."""
     cited = [one for one in cited or [] if isinstance(one, dict)]
-    problems = [(one, _citation_problem(one, contract, destination)) for one in cited]
+    problems = [(one, _citation_problem(one, contract, destination, who)) for one in cited]
     if any(problem is None for _, problem in problems):
         return None
     why = (
@@ -720,9 +743,9 @@ def _unnamed_in_material(cited: Any, contract: AgentContract | None, destination
     )
     return (
         "Not added: an actor is added only where the agent's material or the person names that person or their "
-        "part. Send `named_in` with the exact words: from the agent's prompt, a rule, a file of its material, or "
-        f"the person's request ({why}). If none names anyone else, add no actor: an agent whose users are alone "
-        "gets no cast."
+        "part. Send `named_in` with the exact words that name them, their `role` as written there: from the agent's "
+        f"prompt, a rule, a file of its material, or the person's request ({why}). If none names anyone else, add no "
+        "actor: an agent whose users are alone gets no cast."
     )
 
 
@@ -812,7 +835,10 @@ def world_actor_tools(
     async def add_actor(args: dict[str, Any]) -> dict[str, Any]:
         listing = load_actors(destination)
         current = listing.by_id().get(str(args.get("id") or ""))
-        if sourced and current is None and (unnamed := _unnamed_in_material(args.get("named_in"), contract, destination)):
+        who = [str(args.get("role") or ""), str(args.get("name") or "")]
+        if sourced and current is None and (
+            unnamed := _unnamed_in_material(args.get("named_in"), contract, destination, who)
+        ):
             return _err(unnamed)
         given = {
             name: value for name, value in args.items() if name not in ("provenance", "share_actions", "named_in")
