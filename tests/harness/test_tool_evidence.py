@@ -1271,6 +1271,10 @@ def _message(content: str, rest: str = " name='look_up_order' tool_call_id='call
     ("f'Order A-1: shipped.'", _TEXT, 2),
     ("'Order A-1: ' 'shipped.'", _TEXT, 2),
     ("''", "x", 2),
+    # A text the reading cuts is held against nothing: what follows the cut could differ.
+    pytest.param(repr("x" * 1999), "x" * 1999, 1, id="whole"),
+    pytest.param(repr("x" * 2001), "x" * 2001, 2, id="both cut"),
+    pytest.param(repr("x" * 2000), "x" * 2001, 2, id="the other one cut"),
     # Cut before its quote closes.
     ("'Order A-1: ship", "Order A-1: ship", 2),
 ])
@@ -1304,10 +1308,10 @@ def test_a_message_whose_text_is_json_is_the_call_that_gave_that_json(tmp_path) 
 
 def test_a_message_s_text_is_read_once_however_many_calls_ran_at_once(tmp_path) -> None:
     call_runner._message_text.cache_clear()
-    text = repr("x" * 3000)
-    lines = _at_once([{"output": _message(text)}] * 60, [{"output": "x" * 3000}] * 60)
-    _callback(tmp_path, [], lines)
+    text = repr("x" * 1500)
+    lines = _at_once([{"output": _message(text)}] * 60, [{"output": "x" * 1500}] * 60)
 
+    assert len(_callback(tmp_path, [], lines)) == 60
     assert call_runner._message_text.cache_info().misses == 1
 
 

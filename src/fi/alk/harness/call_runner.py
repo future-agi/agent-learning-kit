@@ -4563,8 +4563,10 @@ def _message_text(written: str) -> tuple[bool, Any]:
         rest = content[len(first.string):]
         if first.type != tokenize.STRING or (rest and not re.match(r" [A-Za-z_]+=", rest)):
             return False, None
-        text = ast.literal_eval(first.string)
-        return isinstance(text, str), _structured(text)
+        text = _structured(ast.literal_eval(first.string))
+        # A text as long as the cut may be one cut off, on either side.
+        whole = isinstance(text, (dict, list)) or (isinstance(text, str) and len(text) < _RESULT_TRUNCATE_CHARS)
+        return whole, text
     except (SyntaxError, ValueError, RecursionError, tokenize.TokenError):
         return False, None
 
