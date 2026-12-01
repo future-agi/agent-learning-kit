@@ -4,6 +4,9 @@ All notable release changes for Agent Learning Kit are tracked here.
 
 ## Unreleased
 
+- E2B template certification now checks that the built image carries `/opt/alk/process-isolation`
+  (a regular, root-owned, read-only file), the marker that lets the platform run each customer
+  process as its own OS user. A template without it fails certification.
 - The contract's `model` takes a `setting`: the environment variable the code reads the model from
   (`OPENAI_MODEL` in `os.getenv("OPENAI_MODEL", "gpt-4o")` or `process.env.OPENAI_MODEL ?? "gpt-4o"`),
   with `name` then only the default written for it. The save checks that the cited statement reads
