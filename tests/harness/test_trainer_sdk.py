@@ -11,8 +11,11 @@ from typing import Any, Iterator, Mapping
 
 import pytest
 
+from fi.alk import trainer as trainer_module
 from fi.alk.trainer import (
     ActionAmbiguous,
+    BackendStarting,
+    RequestsTransport,
     Episode,
     EpisodeResult,
     TrainerError,
@@ -49,11 +52,22 @@ class _Transport:
         # Scripted event sequences, consumed in order; falls back to a committed action.
         self.scripted: list[list[tuple[str, str]]] = []
         self.results: dict[str, dict[str, Any]] = {}
+        self.urls: list[str] = []
+        self.headers: list[Mapping[str, str]] = []
+        # How many times the next /create, and the next call stream, answer "starting".
+        self.starting_create = 0
+        self.starting_call = 0
+        self.call_attempts: list[str] = []
 
     def request(
         self, method: str, url: str, *, headers: Mapping[str, str], json_body: Any = None
     ) -> tuple[int, Any]:
         self.requests.append((method, url, json_body))
+        self.urls.append(url)
+        self.headers.append(headers)
+        if url.endswith("/create") and self.starting_create:
+            self.starting_create -= 1
+            raise BackendStarting(retry_after=3)
         if url.endswith("/create"):
             return 200, {"sid": "sid-1"}
         if url.endswith("/delete"):
@@ -84,10 +98,16 @@ class _Transport:
     def stream(
         self, method: str, url: str, *, headers: Mapping[str, str], json_body: Any = None
     ) -> Iterator[tuple[str, str]]:
+        self.urls.append(url)
+        self.headers.append(headers)
         if url.endswith("/create_session"):
             yield "task_id", "sid-1"
             yield "end", ""
             return
+        self.call_attempts.append(str((json_body or {}).get("task_id")))
+        if self.starting_call:
+            self.starting_call -= 1
+            raise BackendStarting(retry_after=3)
         self.streams.append(dict(json_body or {}))
         action_id = str((json_body or {}).get("task_id"))
         if self.scripted:
@@ -108,7 +128,7 @@ def _open(transport: _Transport) -> Any:
         split="train",
         index=0,
         base_url="https://example.invalid",
-        api_key="k",
+        api_key="k", secret_key="s",
         transport=transport,
     )
 
@@ -278,7 +298,7 @@ def test_opening_needs_exactly_one_of_index_or_task() -> None:
     transport = _Transport()
     for kwargs in [{}, {"index": 0, "task": "h1"}]:
         with pytest.raises(TrainerError, match="exactly one"):
-            with episode("e", base_url="https://x.invalid", api_key="k",
+            with episode("e", base_url="https://x.invalid", api_key="k", secret_key="s",
                          transport=transport, **kwargs):
                 pass
 
@@ -337,7 +357,7 @@ def test_tasks_returns_opaque_handles() -> None:
     transport = _Transport()
     handles = tasks(
         "retail-returns", split="train", base_url="https://x.invalid",
-        api_key="k", transport=transport,
+        api_key="k", secret_key="s", transport=transport,
     )
     assert handles == ["h1", "h2"]
 
@@ -358,3 +378,165 @@ def test_result_usable_is_the_field_to_branch_on() -> None:
     assert EpisodeResult(reward=1.0, graded=True, status="passed").usable is True
     assert EpisodeResult(reward=0.0, graded=True, status="failed").usable is True
     assert EpisodeResult(reward=None, graded=False, status="errored").usable is False
+
+
+# --- the address, the key and the patience a hosted front door needs ----------------------
+
+RL_ROOT = "https://api.futureagi.com/simulate/api/rl/v1"
+
+
+class _Clock:
+    """A clock the retry loop reads and sleeps on, so no test waits for real."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+        self.slept: list[float] = []
+
+    def sleep(self, seconds: float) -> None:
+        self.slept.append(seconds)
+        self.now += seconds
+
+
+@pytest.fixture
+def clock(monkeypatch: pytest.MonkeyPatch) -> _Clock:
+    fake = _Clock()
+    monkeypatch.setattr(trainer_module, "_now", lambda: fake.now)
+    monkeypatch.setattr(trainer_module, "_sleep", fake.sleep)
+    return fake
+
+
+def test_the_default_address_is_the_front_door() -> None:
+    """With no base_url the SDK needs no configuration beyond the key pair."""
+    transport = _Transport()
+    handles = tasks("retail-returns", api_key="k", secret_key="s", transport=transport)
+    assert handles == ["h1", "h2"]
+    assert transport.urls == [f"{RL_ROOT}/retail-returns/tasks"]
+    with episode("retail-returns", index=0, api_key="k", secret_key="s", transport=transport):
+        pass
+    assert all(url.startswith(RL_ROOT + "/") for url in transport.urls)
+
+
+def test_the_configured_api_url_gets_the_prefix_too(monkeypatch: pytest.MonkeyPatch) -> None:
+    class _Config:
+        api_url = "https://platform.example/"
+
+    monkeypatch.setattr(trainer_module, "current_config", lambda: _Config)
+    transport = _Transport()
+    tasks("e", api_key="k", secret_key="s", transport=transport)
+    assert transport.urls == ["https://platform.example/simulate/api/rl/v1/e/tasks"]
+
+
+def test_an_explicit_base_url_is_used_as_given() -> None:
+    """A local sandbox serves its routes at its own root, so nothing is added."""
+    transport = _Transport()
+    with episode("e", index=0, base_url="http://localhost:9000/", api_key="k",
+                 secret_key="s", transport=transport) as open_episode:
+        open_episode.prompt()
+    assert all(url.startswith("http://localhost:9000/") for url in transport.urls)
+    assert "/simulate/api/rl" not in "".join(transport.urls)
+
+
+def test_both_halves_of_the_key_are_sent_and_never_in_a_url() -> None:
+    transport = _Transport()
+    with _open(transport) as open_episode:
+        open_episode.call("refund", order_id="ORD-1041")
+    assert transport.headers and all(
+        h["X-Api-Key"] == "k" and h["X-Secret-Key"] == "s" for h in transport.headers
+    )
+    assert not any("secret" in url or url.endswith("/s") or "=s" in url for url in transport.urls)
+
+
+def test_a_missing_secret_fails_before_any_request(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(trainer_module, "get_secret_key", lambda required=False: None)
+    transport = _Transport()
+    with pytest.raises(TrainerError, match="FI_SECRET_KEY"):
+        tasks("e", api_key="k", transport=transport)
+    with pytest.raises(TrainerError, match="FI_SECRET_KEY"):
+        with episode("e", index=0, api_key="k", transport=transport):
+            pass
+    assert transport.urls == []
+
+
+def test_a_secret_that_is_only_the_api_key_counts_as_missing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The config fills an unset secret with the API key; the front door would 401 on it."""
+    monkeypatch.setattr(trainer_module, "get_secret_key", lambda required=False: "k")
+    with pytest.raises(TrainerError, match="FI_SECRET_KEY"):
+        tasks("e", api_key="k", transport=_Transport())
+
+
+def test_a_starting_sandbox_is_waited_out_honouring_retry_after(clock: _Clock) -> None:
+    transport = _Transport()
+    transport.starting_create = 2
+    with _open(transport) as open_episode:
+        assert open_episode.prompt()
+    assert clock.slept == [3, 3]
+
+
+def test_starting_past_the_bound_is_a_clear_error(clock: _Clock) -> None:
+    transport = _Transport()
+    transport.starting_create = 10_000
+    with pytest.raises(TrainerError, match="still starting after 600s"):
+        with _open(transport):
+            pass
+    assert 590 <= sum(clock.slept) <= 600
+
+
+def test_an_ordinary_503_is_not_retried(clock: _Clock) -> None:
+    class _Down(_Transport):
+        def request(self, method, url, *, headers, json_body=None):
+            if url.endswith("/create"):
+                self.requests.append((method, url, json_body))
+                return 503, {"detail": "sandbox_stage_failed"}
+            return super().request(method, url, headers=headers, json_body=json_body)
+
+    transport = _Down()
+    with pytest.raises(TrainerError, match="503"):
+        with _open(transport):
+            pass
+    assert len([u for _, u, _ in transport.requests if u.endswith("/create")]) == 1
+    assert clock.slept == []
+
+
+def test_a_retried_call_carries_its_own_id_and_reaches_the_world_once(clock: _Clock) -> None:
+    transport = _Transport()
+    with _open(transport) as open_episode:
+        transport.starting_call = 2
+        result = open_episode.call("refund", order_id="ORD-1041")
+    assert result.ok is True
+    assert len(transport.call_attempts) == 3 and len(set(transport.call_attempts)) == 1
+    assert len(transport.results) == 1, "the action ran once, whatever it took to get through"
+    assert clock.slept == [3, 3]
+
+
+class _Response:
+    def __init__(self, status: int, headers: Mapping[str, str]) -> None:
+        self.status_code, self.headers, self.text = status, headers, "body"
+
+    def json(self) -> Any:
+        return {"detail": "x"}
+
+    def __enter__(self) -> "_Response":
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        return None
+
+
+def _requests_transport(response: _Response) -> RequestsTransport:
+    http = RequestsTransport()
+    http._session = type("S", (), {"request": lambda self, *a, **k: response})()  # type: ignore[assignment]
+    return http
+
+
+def test_only_a_503_marked_starting_is_a_wait() -> None:
+    starting = _Response(503, {"X-Backend-State": "starting", "Retry-After": "7"})
+    with pytest.raises(BackendStarting) as caught:
+        _requests_transport(starting).request("GET", "u", headers={})
+    assert caught.value.retry_after == 7
+    with pytest.raises(BackendStarting):
+        list(_requests_transport(starting).stream("POST", "u", headers={}))
+
+    plain = _Response(503, {})
+    assert _requests_transport(plain).request("GET", "u", headers={})[0] == 503
+    with pytest.raises(ActionAmbiguous):
+        list(_requests_transport(plain).stream("POST", "u", headers={}))

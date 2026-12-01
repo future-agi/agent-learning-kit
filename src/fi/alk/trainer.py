@@ -44,6 +44,7 @@ refund is a real second refund.
 from __future__ import annotations
 
 import json
+import time
 import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -51,11 +52,22 @@ from typing import Any, Iterator, Mapping, Protocol
 
 import requests
 
-from .config import current_config, get_api_key
+from .config import current_config, get_api_key, get_secret_key
 
 # Our own field on a terminal result, carrying what the standard cannot express.
 GRADING_FIELD = "futureagi_grading"
 _DEFAULT_TIMEOUT = 60.0
+
+# Platform's RL front door. The default address is the configured API URL plus this prefix; a
+# `base_url` you pass yourself is the whole root and is used exactly as given.
+RL_PATH = "/simulate/api/rl/v1"
+# While a session's sandbox boots, the front door answers 503 + `X-Backend-State: starting` and
+# a `Retry-After`. We wait that out for up to this long per call, as the reference client does.
+_STARTING_PATIENCE = 600.0
+_DEFAULT_RETRY_AFTER = 2.0
+# Swapped out in tests so they never sleep for real.
+_now = time.monotonic
+_sleep = time.sleep
 
 
 class TrainerError(RuntimeError):
@@ -69,6 +81,26 @@ class ActionAmbiguous(TrainerError):
     treating it as a failure would train against an action that may have succeeded, so the
     honest move is to surface it and let the caller drop the episode.
     """
+
+
+class BackendStarting(TrainerError):
+    """The front door said 503 `starting`: the sandbox is booting and the call did not run.
+
+    A transport raises this so the wait-and-retry sits in one place. Any other 503 is not this.
+    """
+
+    def __init__(self, retry_after: float = _DEFAULT_RETRY_AFTER) -> None:
+        super().__init__("the session's sandbox is still starting")
+        self.retry_after = retry_after
+
+
+def _starting(status: int, headers: Mapping[str, str]) -> BackendStarting | None:
+    if status != 503 or headers.get("X-Backend-State", "").lower() != "starting":
+        return None
+    try:
+        return BackendStarting(float(headers.get("Retry-After", "")))
+    except ValueError:  # absent, or an HTTP-date we do not parse
+        return BackendStarting()
 
 
 @dataclass(frozen=True)
@@ -124,6 +156,8 @@ class RequestsTransport:
         response = self._session.request(
             method, url, headers=dict(headers), json=json_body, timeout=self.timeout
         )
+        if (starting := _starting(response.status_code, response.headers)) is not None:
+            raise starting
         try:
             return response.status_code, response.json()
         except ValueError:
@@ -141,6 +175,8 @@ class RequestsTransport:
             timeout=self.timeout,
             stream=True,
         ) as response:
+            if (starting := _starting(response.status_code, response.headers)) is not None:
+                raise starting
             if response.status_code >= 400:
                 # A 5xx may have come after the action landed, so it is ambiguous; a 4xx is not.
                 refused = f"the service refused with {response.status_code}: {response.text}"
@@ -161,6 +197,53 @@ class RequestsTransport:
                     name = value
                 elif field == "data":
                     data.append(value)
+
+
+class _Patient:
+    """Wraps a transport so a `BackendStarting` is waited out instead of surfaced.
+
+    Safe for every call it wraps: the front door answers "starting" before it forwards anything,
+    so the action has not run, and ``/call`` carries its own action id besides. The wait is
+    bounded per call; past it the caller gets a plain `TrainerError`.
+    """
+
+    def __init__(self, inner: Transport) -> None:
+        self._inner = inner
+
+    @staticmethod
+    def _wait(starting: BackendStarting, deadline: float) -> None:
+        remaining = deadline - _now()
+        if remaining <= 0:
+            raise TrainerError(
+                f"the session's sandbox was still starting after {_STARTING_PATIENCE:.0f}s"
+            ) from starting
+        _sleep(min(max(starting.retry_after, 1.0), remaining))
+
+    def request(
+        self, method: str, url: str, *, headers: Mapping[str, str], json_body: Any = None
+    ) -> tuple[int, Any]:
+        deadline = _now() + _STARTING_PATIENCE
+        while True:
+            try:
+                return self._inner.request(method, url, headers=headers, json_body=json_body)
+            except BackendStarting as starting:
+                self._wait(starting, deadline)
+
+    def stream(
+        self, method: str, url: str, *, headers: Mapping[str, str], json_body: Any = None
+    ) -> Iterator[tuple[str, str]]:
+        deadline = _now() + _STARTING_PATIENCE
+        while True:
+            yielded = False
+            try:
+                for event in self._inner.stream(method, url, headers=headers, json_body=json_body):
+                    yielded = True
+                    yield event
+                return
+            except BackendStarting as starting:
+                if yielded:  # "starting" only ever answers a call's first byte
+                    raise
+                self._wait(starting, deadline)
 
 
 class Episode:
@@ -355,9 +438,24 @@ class Episode:
 # --- opening an episode ----------------------------------------------------------------
 
 
-def _headers(api_key: str | None) -> dict[str, str]:
+def _headers(api_key: str | None, secret_key: str | None) -> dict[str, str]:
     key = api_key or get_api_key(required=True)
-    return {"Content-Type": "application/json", "X-Api-Key": str(key)}
+    secret = secret_key or get_secret_key()
+    # The config fills a missing secret with the API key, which the front door would refuse.
+    if not secret or secret == key:
+        raise TrainerError(
+            "the RL front door needs your secret key as well as your API key: set FI_SECRET_KEY "
+            "or pass secret_key="
+        )
+    return {"Content-Type": "application/json", "X-Api-Key": str(key), "X-Secret-Key": secret}
+
+
+def _root(base_url: str | None) -> str:
+    """Where the front door is. A `base_url` you pass is used as given, so a local sandbox works;
+    otherwise it is the configured platform address plus the RL prefix."""
+    if base_url:
+        return base_url.rstrip("/")
+    return (current_config().api_url or "").rstrip("/") + RL_PATH
 
 
 def tasks(
@@ -366,15 +464,17 @@ def tasks(
     split: str = "train",
     base_url: str | None = None,
     api_key: str | None = None,
+    secret_key: str | None = None,
     transport: Transport | None = None,
 ) -> list[str]:
     """The task handles in one split. Handles are opaque: the task resolves on our side."""
-    base = (base_url or current_config().api_url or "").rstrip("/")
-    client = transport or RequestsTransport()
+    base = _root(base_url)
+    headers = _headers(api_key, secret_key)
+    client = _Patient(transport or RequestsTransport())
     status, body = client.request(
         "POST",
         f"{base}/{environment}/tasks",
-        headers=_headers(api_key),
+        headers=headers,
         json_body={"split": split},
     )
     Episode._raise_for(status, body)
@@ -390,6 +490,7 @@ def episode(
     task: str | None = None,
     base_url: str | None = None,
     api_key: str | None = None,
+    secret_key: str | None = None,
     transport: Transport | None = None,
 ) -> Iterator[Episode]:
     """Open one episode on a task, and close it however the block ends.
@@ -397,13 +498,17 @@ def episode(
     Give either ``index`` within ``split``, or an opaque ``task`` handle from ``tasks()``.
     Closing is not optional: an open episode holds a world on our side, so the exit path runs
     even when the block raises.
+
+    Needs ``FI_API_KEY`` and ``FI_SECRET_KEY`` (or ``api_key=`` and ``secret_key=``). With no
+    ``base_url`` it talks to the configured Future AGI address; pass one only to point at your
+    own sandbox. A sandbox that is still booting is waited for, up to ten minutes.
     """
     if (index is None) == (task is None):
         raise TrainerError("give exactly one of index= or task=")
 
-    base = (base_url or current_config().api_url or "").rstrip("/")
-    client = transport or RequestsTransport()
-    headers = _headers(api_key)
+    base = _root(base_url)
+    headers = _headers(api_key, secret_key)
+    client = _Patient(transport or RequestsTransport())
 
     # /create_session is SSE; the session id is the `task_id` event's data.
     session_id = next(

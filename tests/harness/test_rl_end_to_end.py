@@ -165,7 +165,7 @@ def _run(task: str):
         "retail-returns",
         task=task,
         base_url="https://loopback.invalid",
-        api_key="k",
+        api_key="k", secret_key="s",
         transport=transport,
     ) as episode:
         prompt = episode.prompt()
@@ -209,7 +209,7 @@ def test_refunding_the_stale_order_earns_zero() -> None:
     transport = _LoopbackTransport(world, task="ORD-2298")
     with open_episode(
         "retail-returns", task="ORD-2298", base_url="https://loopback.invalid",
-        api_key="k", transport=transport,
+        api_key="k", secret_key="s", transport=transport,
     ) as episode:
         episode.call("refund", order_id="ORD-2298")
         result = episode.finish()
@@ -224,7 +224,7 @@ def test_an_unpublished_tool_comes_back_as_a_refusal_through_the_whole_stack() -
     transport = _LoopbackTransport(world, task="ORD-1041")
     with open_episode(
         "retail-returns", task="ORD-1041", base_url="https://loopback.invalid",
-        api_key="k", transport=transport,
+        api_key="k", secret_key="s", transport=transport,
     ) as episode:
         result = episode.call("query", sql="select 1")
         assert result.ok is False
@@ -237,7 +237,7 @@ def test_the_published_tools_survive_the_round_trip() -> None:
     transport = _LoopbackTransport(world, task="ORD-1041")
     with open_episode(
         "retail-returns", task="ORD-1041", base_url="https://loopback.invalid",
-        api_key="k", transport=transport,
+        api_key="k", secret_key="s", transport=transport,
     ) as episode:
         names = {tool["name"] for tool in episode.tools()}
         assert names == {"look_up_order", "return_policy", "refund", "say"}
@@ -255,7 +255,7 @@ def test_an_ungraded_trial_crosses_the_stack_as_no_label() -> None:
     transport._decision = _ungraded  # type: ignore[method-assign]
     with open_episode(
         "retail-returns", task="ORD-1041", base_url="https://loopback.invalid",
-        api_key="k", transport=transport,
+        api_key="k", secret_key="s", transport=transport,
     ) as episode:
         result = episode.finish()
     assert result.reward is None
