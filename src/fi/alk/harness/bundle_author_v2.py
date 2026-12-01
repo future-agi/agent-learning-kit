@@ -68,7 +68,7 @@ from .bundle_v2 import (
     load_bundle_v2,
     seal_bundle_v2,
 )
-from .contract import _CHANNEL_WORKER_ID, AgentContract, DataStore, Runtime, RuntimeToolService, ToolEntry, runtime_public_environment
+from .contract import _CHANNEL_WORKER_ID, AgentContract, DataStore, Runtime, RuntimeConfigFile, RuntimeToolService, ToolEntry, runtime_public_environment
 from .framework_servers import (
     server_app,
     server_command,
@@ -92,8 +92,8 @@ from .generated_runtime import (
     supplemental_requirements_command,
     validate_local_install_extras,
 )
-from .credentials import assess_configuration, discover_credentials
-from .secrets import process_secret_environment_names
+from .credentials import assess_configuration, discover_credentials, KNOWN_PROVIDER_NAMES
+from .secrets import controller_name_reserved, process_secret_environment_names
 from .runtime_selection import (
     COMPOSE_FILE_NAMES,
     ComposeSelection,
@@ -3158,6 +3158,47 @@ def _agent_scope(
         raise BundleAuthorError(str(exc)) from exc
 
 
+_WORLD_DATABASE = "{{WORLD_DATABASE_URL}}"
+
+
+def _reading_database_variable(data_store: Any, kept: set[str]) -> str:
+    """The variable the reading names for the agent's own Postgres, "" where there is none or it is not ours to set."""
+    store = data_store if isinstance(data_store, dict) else {}
+    kind, name = str(store.get("kind")).strip().lower(), store.get("configured_by")
+    if re.split("[^a-z]", kind)[0] not in {"postgres", "postgresql"}:
+        return ""
+    if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
+        return ""
+    if controller_name_reserved(name) or name in KNOWN_PROVIDER_NAMES | kept:
+        logger.warning("plan: %s is not set to the environment's database: the name is kept for another use", name)
+        return ""
+    return name
+
+
+def _config_file_on_the_world(resource: RuntimeConfigFile, name: str) -> RuntimeConfigFile:
+    """The config file with the world's database under the key of that name, and under each key its value fills."""
+    keys = {name} & {*resource.values} | {k for k, alias in resource.secret_aliases.items() if name in (k, alias)}
+    return RuntimeConfigFile(
+        values={**resource.values, **dict.fromkeys(keys, _WORLD_DATABASE)},
+        secret_aliases={k: alias for k, alias in resource.secret_aliases.items() if k not in keys},
+    )
+
+
+def _on_the_world(process: SourceProcess, name: str) -> SourceProcess:
+    """The process with the name, and each key its config files fill from it, set to the world's database. A value the
+    plan already filled stays."""
+    files = (pair for file in process.config_files.values() for pair in file.values.items())
+    names = {name, *(key for key, value in files if value == _WORLD_DATABASE)}
+    if "{{" in process.environment.get(name, ""):
+        return process
+    return process.model_copy(
+        update={
+            "environment": {**process.environment, **dict.fromkeys(names, _WORLD_DATABASE)},
+            "depends_on": [*process.depends_on, *({"world-db"} - {*process.depends_on})],
+        }
+    )
+
+
 def resolve_environment_plan(
     source: str | Path,
     job: HarnessJob,
@@ -3169,6 +3210,7 @@ def resolve_environment_plan(
     runtime_dependencies: list[dict[str, Any]] | None = None,
     tool_entrypoints: list[dict[str, Any]] | None = None,
     dependencies: list[dict[str, Any]] | None = None,
+    data_store: Any = None,
 ) -> EnvironmentPlanV2:
     """Resolve packaging once.  Authoring and provisioning consume this same immutable plan. ``dependencies`` are the
     contract's own, read beside ``runtime_dependencies`` for a service the agent's tools call."""
@@ -3308,6 +3350,9 @@ def resolve_environment_plan(
             )
         except ValueError as exc:
             raise BundleAuthorError(str(exc)) from exc
+    database = _reading_database_variable(
+        data_store, {local_auth.server_environment, local_auth.template_variable} if local_auth else set()
+    )
     if not compose and runtime_model.dockerfile:
         raise BundleAuthorError(
             "runtime_dockerfile_unsupported: process lane cannot execute a selected Dockerfile"
@@ -3950,6 +3995,7 @@ def resolve_environment_plan(
                 raise BundleAuthorError(
                     "runtime_config_outside_process_source"
                 ) from exc
+            resource = _config_file_on_the_world(resource, database)
             for alias in resource.secret_aliases.values():
                 if alias not in target_names:
                     raise BundleAuthorError("runtime_config_target_reference_required")
@@ -4058,6 +4104,25 @@ def resolve_environment_plan(
             )
         )
 
+    if database:
+        services = selected.services if isinstance(selected, ComposeSelection) else {}
+        listed = {
+            process.name
+            for process in processes
+            if isinstance(process, SourceProcess)
+            and (
+                database in runtime_model.required_environment.get(process.name, ())
+                or database in {str(item).partition("=")[0] for item in services.get(process.name, {}).get("environment") or ()}
+                or "{{" not in process.environment.get(database, "{{")
+                or any(_WORLD_DATABASE in file.values.values() for file in process.config_files.values())
+            )
+        } or {control_name}
+        processes = [
+            _on_the_world(process, database) if isinstance(process, SourceProcess) and process.name in listed else process
+            for process in processes
+        ]
+        if database in job.agent.secret_refs:
+            logger.warning("plan: the saved value of %s is not used: the environment sets it to its own database", database)
     bindings: dict[str, set[str]] = {}
     normalized_processes: list[ManagedProcess | SourceProcess] = []
     for process in processes:
@@ -4872,6 +4937,7 @@ def author_bundle_v2(
         runtime_dependencies=contract_body.get("runtime_dependencies"),
         tool_entrypoints=contract_body.get("tool_entrypoints"),
         dependencies=contract_body.get("dependencies"),
+        data_store=contract_body.get("data_store"),
     )
     node_control = _node_control(plan.processes, plan.control_service or "")
     trace_bindings = (

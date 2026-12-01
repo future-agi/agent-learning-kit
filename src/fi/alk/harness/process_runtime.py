@@ -2831,7 +2831,22 @@ def spawn_source_process(
 
     try:
         config_environment = materialize_config_resources(
-            runtime_dir, process.config_files, process.directories, injected
+            runtime_dir,
+            {
+                path: file.model_copy(
+                    update={
+                        "values": {
+                            key: authoritative_endpoints.get(key, value)
+                            if value == "{{WORLD_DATABASE_URL}}"
+                            else value
+                            for key, value in file.values.items()
+                        }
+                    }
+                )
+                for path, file in process.config_files.items()
+            },
+            process.directories,
+            injected,
         )
         if resolved_user is not None and (process.config_files or process.directories):
             user_files.own_tree(

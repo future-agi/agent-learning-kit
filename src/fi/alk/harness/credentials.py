@@ -34,7 +34,7 @@ from .import_lines import (
     script_kept,
 )
 from .python_source import EscapeBudget, ParseBudget, decoded_first, parsed, utf8_size
-from .secrets import process_secret_environment_names
+from .secrets import CONTROLLER_CONNECTION_NAMES, process_secret_environment_names
 from .source_folder import SubfolderNotFound, agent_folder, agent_scope, in_agent_scope, is_within
 
 _LOG = logging.getLogger(__name__)
@@ -336,6 +336,12 @@ _LIVEKIT_PROVIDER_CREDENTIALS = {
 
 # When a constructor's ``api_key=`` can't be read, the code behind it may read either name.
 _LIVEKIT_UNREADABLE_KEY_EXTRA = {"elevenlabs": ("ELEVENLABS_API_KEY",)}
+# The names discovery knows as a provider's without searching the source.
+KNOWN_PROVIDER_NAMES = CONTROLLER_CONNECTION_NAMES.union(
+    *_CONNECTOR_REQUIREMENTS.values(),
+    *_LIVEKIT_PROVIDER_CREDENTIALS.values(),
+    *_LIVEKIT_UNREADABLE_KEY_EXTRA.values(),
+)
 # The origin suffix of a plugin key that any one of its names satisfies.
 _EITHER_NAME = ":either"
 _CODE_ENV_NAME = re.compile(r"[A-Z][A-Z0-9_]{2,}")
