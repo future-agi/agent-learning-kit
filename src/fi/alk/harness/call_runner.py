@@ -137,6 +137,7 @@ from .usage import (
 )
 from .scenario import DEFAULT_VOICEMAIL_STYLE, voicemail_enabled
 from .voicemail_audio import clip_for
+from .simulation_worker_events import CREWAI_SCOPE, crewai_withheld
 from .simulator_voice import (
     CLEANUP_TIMEOUT_SECONDS,
     CONNECT_TIMEOUT_SECONDS,
@@ -1590,7 +1591,7 @@ def collect_seam_calls(
         # span and the door row of one call are read as one worker's call, not two calls.
         if call.worker_id and not call.worker_label and (worker_names or {}).get(call.worker_id):
             call.worker_label = (worker_names or {})[call.worker_id]
-    merged = _join_spans(calls, from_spans, runtime)
+    merged = _join_spans(calls, from_spans, runtime, written)
     if unread is not None and not graded_calls(merged):
         raise ToolCaptureFailed(str(unread), calls=merged) from None
     return merged
@@ -3179,6 +3180,8 @@ def _clear_file_tool_calls(runtime: EnvironmentRuntime) -> None:
 _LIVEKIT_HOOK_SOURCE = "livekit"
 _SPAN_SOURCE = "otel"
 _MISSING = object()
+# The mark of the lines the kit's own CrewAI observer writes (`crewai_runtime_observer_bootstrap`).
+_CREWAI_OBSERVER = "crewai"
 
 
 def collect_file_tool_calls(
@@ -3199,47 +3202,67 @@ def _with_span_calls(
     its source (tool_evidence.py): the agent's own account is tagged where it is recorded, and the rest of ``observed``
     is the world's."""
     written, from_spans = _read_file_tool_calls(runtime, strict=strict)
-    return _merge_span_calls(evidence.tagged(observed, evidence.WORLD) or written, from_spans)
+    return _merge_beside_observer(evidence.tagged(observed, evidence.WORLD) or written, from_spans, written)
 
 
-def _join_spans(calls: list[Call], from_spans: list[Call], runtime: EnvironmentRuntime) -> tuple[Call, ...]:
+def _join_spans(
+    calls: list[Call], from_spans: list[Call], runtime: EnvironmentRuntime, written: list[Call]
+) -> tuple[Call, ...]:
     """The one place span lines join the calls, for every runner (`collect_seam_calls`). Where the build switched
     spans on with ``SPANS_INTO_AN_EMPTY_LIST``, a span is a call only when no other source recorded a graded call."""
-    join = (getattr(runtime, "metadata", None) or {}).get("tool_spans_join")
-    if join == SPANS_INTO_AN_EMPTY_LIST and from_spans and graded_calls(calls):
-        return _lend_only(calls, from_spans)
+    if _spans_into_an_empty_list(runtime) and from_spans and graded_calls(calls):
+        return _lend_only(calls, from_spans, lambda _span: True)
+    return _merge_beside_observer(calls, from_spans, written)
+
+
+def _spans_into_an_empty_list(runtime: EnvironmentRuntime) -> bool:
+    return (getattr(runtime, "metadata", None) or {}).get("tool_spans_join") == SPANS_INTO_AN_EMPTY_LIST
+
+
+def _merge_beside_observer(calls: list[Call], from_spans: list[Call], written: list[Call]) -> tuple[Call, ...]:
+    """The calls joined with the spans. Where the kit's own CrewAI observer recorded a graded call it says what the
+    model called, and CrewAI's spans describe those calls: they lend, and add none."""
+    if _observed_by_crewai(written):
+        return _lend_only(calls, from_spans, _lends_beside_observer)
     return _merge_span_calls(calls, from_spans)
 
 
-def _lend_only(calls: list[Call], from_spans: list[Call]) -> tuple[Call, ...]:
-    """The calls with what their spans lend, and no call that only a span saw. A lend never takes a call out of the
-    graded list."""
+def _observed_by_crewai(written: list[Call]) -> bool:
+    return any(call.trace_mark == _CREWAI_OBSERVER for call in graded_calls(written))
+
+
+def _lends_beside_observer(span: Call) -> bool:
+    return span.trace_mark == CREWAI_SCOPE and not span.handoff
+
+
+def _lend_only(calls: list[Call], from_spans: list[Call], lends_only: Callable[[Call], bool]) -> tuple[Call, ...]:
+    """The calls with what their spans lend, and no call that only a span of those that ``lends_only`` saw. A lend
+    never takes a call out of the graded list."""
     graded = {id(call) for call in graded_calls(calls)}
     before = {
         id(call): (call.delegated_to, call.runtime_ids.get("parent_event_id"), call.parent_span_id, call.relationship)
         for call in calls
     }
-    merged = _merge_span_calls(calls, from_spans)
-    kept = [call for call in merged if id(call) in before]
-    left_out = {call.runtime_ids.get("event_id") for call in merged if id(call) not in before} - {None}
+    merged = _merged(calls, from_spans)
+    kept = [call for call in merged if id(call) in before or not lends_only(call)]
+    stays = {id(call) for call in kept}
+    left_out = {call.runtime_ids.get("event_id") for call in merged if id(call) not in stays} - {None}
     for call in kept:
-        _delegated, _parent, parent_span_id, relationship = before[id(call)]
+        _delegated, _parent, parent_span_id, relationship = before.get(id(call), ("", None, "", ""))
         if call.parent_span_id != parent_span_id and call.parent_span_id in left_out:
             # The place a span lent points at a span that is no call here.
             call.parent_span_id, call.relationship = parent_span_id, relationship
-    while True:
-        still = {id(call) for call in graded_calls(kept)}
-        lost = [call for call in kept if id(call) in graded and id(call) not in still]
-        if not lost:
-            break
-        # A lent hand-off mark and parent would read the call as a job repeating the call that launched it.
-        for call in lost:
+    # A lent hand-off mark and parent would read the call as a job repeating the call that launched it. Once is enough:
+    # what is put back makes no other call a job.
+    still = {id(call) for call in graded_calls(kept)}
+    for call in kept:
+        if id(call) in graded and id(call) not in still:
             delegated, parent, _place, _relationship = before[id(call)]
             call.delegated_to = delegated
             call.runtime_ids = {key: value for key, value in call.runtime_ids.items() if key != "parent_event_id"}
             if parent:
                 call.runtime_ids["parent_event_id"] = parent
-    return tuple(kept)
+    return _without_tracers(kept)
 
 
 def tool_routes(contract: Mapping[str, Any]) -> dict[str, str]:
@@ -3285,8 +3308,8 @@ def _read_file_tool_calls(
         if not line.strip():
             continue
         try:
-            record = json.loads(line)
-        except ValueError:
+            record = _storable(json.loads(line))
+        except (ValueError, RecursionError):
             unreadable += 1
             continue
         if not isinstance(record, dict):
@@ -3305,8 +3328,8 @@ def _read_file_tool_calls(
             arguments = {}
         elif isinstance(arguments, str):
             try:
-                arguments = json.loads(arguments)
-            except ValueError:
+                arguments = _storable(json.loads(arguments))
+            except (ValueError, RecursionError):
                 arguments = {"raw": arguments}
         if not isinstance(arguments, dict):
             arguments = {}
@@ -3320,12 +3343,17 @@ def _read_file_tool_calls(
             if _langchain_arguments(arguments):
                 result = _unwrapped_result(result)
             arguments = _unwrapped_arguments(arguments)
+        try:
+            # Text read as JSON just now may hold what its own text did not.
+            arguments, result = _storable(arguments), _storable(result)
+        except RecursionError:
+            arguments, result = {"raw": _truncate(str(record.get("arguments")))}, _truncate(str(output))
         call = Call(
             name=name,
             arguments=arguments,
             result=result,
             ok=not is_error,
-            error=failed or (str(output) if is_error and output is not None else None),
+            error=_storable(failed) or (str(output) if is_error and output is not None else None),
             **tool_call_attribution(record),
             runtime_ids=runtime_ids(record),
             handoff=record.get("kind") == "handoff",
@@ -3337,6 +3365,10 @@ def _read_file_tool_calls(
         call.source = evidence.SPAN if mark == _SPAN_SOURCE else evidence.TRACER
         if call.source == evidence.TRACER and isinstance(mark, str):
             call.trace_mark = mark
+        scope = record.get("scope")
+        if call.source == evidence.SPAN and isinstance(scope, str):
+            # Until the spans are joined (`_merged`).
+            call.trace_mark = scope
         if record.get("source") == _SPAN_SOURCE:
             if _framework_message(call.result):
                 # Only the framework's message object around the answer: nothing to hold against the call's own.
@@ -3407,6 +3439,22 @@ def _read_file_tool_calls(
     return calls, from_spans
 
 
+def _storable(value: Any) -> Any:
+    """A value with nothing in it that cannot be stored: no NUL, and no half of a surrogate pair, in its keys too."""
+    if isinstance(value, str):
+        value = value.replace("\x00", "")
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError:
+            value = value.encode("utf-8", "replace").decode("utf-8")
+        return value
+    if isinstance(value, dict):
+        return {_storable(key): _storable(one) for key, one in value.items()}
+    if isinstance(value, list):
+        return [_storable(one) for one in value]
+    return value
+
+
 def declared_worker_ids(bundle_dir: Path | str | None) -> dict[str, str]:
     """Each worker the bundle's contract declares, by the name its framework gives it: `{name: worker id}`. A name that
     is not the worker's alone (`_unique_worker_names`) is left out: an event under it stays as it was, never guessed
@@ -3422,30 +3470,30 @@ def _call_id(call: Call) -> str:
 # Said when the agent's trace holds identical untimed lines with no call id: one call written twice or two calls.
 CALLS_MAYBE_REPEATED = "calls_maybe_repeated"
 # Said when the agent's process turned framework span sources on, when it could not because an instrumentor was not
-# installed, and when a source that was on wrote no tool span for a call the agent's own process ran. None is a call,
-# and none is missing evidence: the calls are what the other sources recorded.
+# installed or did not turn on, and when a source that was on wrote no tool span for a call the agent's own process
+# ran. None is a call, and none is missing evidence: the calls are what the other sources recorded.
 TOOL_SPANS_ON = "tool_spans_on"
 TOOL_SPANS_NOT_INSTALLED = "tool_spans_not_installed"
+TOOL_SPANS_NOT_ON = "tool_spans_not_on"
 TOOL_SPANS_SILENT = "tool_spans_silent"
-# What the mark hook can note: the frameworks it instruments (`simulation_mark_bootstrap._INSTRUMENTORS`, which can't
-# be imported here, as importing it installs the hook) and its three states. The note is written by the agent's own
-# process, so a pair outside these is dropped rather than repeated in a notice, and only its first lines are read.
-# A test holds these equal to the hook's.
-_OBSERVED_FRAMEWORKS = frozenset(
-    {
-        "agents",
-        "langchain_core",
-        "crewai",
-        "google.adk",
-        "autogen_agentchat",
-        "smolagents",
-        "claude_agent_sdk",
-        "llama_index.core",
-        "pydantic_ai",
-        "strands",
-    }
-)
-_OBSERVED_STATES = frozenset({"on", "process_own", "not_installed"})
+TOOL_SPANS_LEFT_OUT = "tool_spans_left_out"
+# What the mark hook can note: the frameworks it instruments, each with the package that does
+# (`simulation_mark_bootstrap._INSTRUMENTORS`, which can't be imported here, as importing it installs the hook), and its
+# four states. The note is written by the agent's own process, so a pair outside these is dropped rather than repeated
+# in a notice, and only its first lines are read. A test holds these equal to the hook's.
+_OBSERVED_FRAMEWORKS = {
+    "agents": "traceai_openai_agents",
+    "langchain_core": "traceai_langchain",
+    "crewai": "traceai_crewai",
+    "google.adk": "traceai_google_adk",
+    "autogen_agentchat": "traceai_autogen",
+    "smolagents": "traceai_smolagents",
+    "claude_agent_sdk": "traceai_claude_agent_sdk",
+    "llama_index.core": "traceai_llamaindex",
+    "pydantic_ai": "traceai_pydantic_ai",
+    "strands": "traceai_strands",
+}
+_OBSERVED_STATES = frozenset({"on", "process_own", "not_installed", "not_on"})
 _LARGEST_OBSERVING_NOTE = 65_536
 
 
@@ -3486,8 +3534,8 @@ def _observing(runtime: EnvironmentRuntime) -> set[tuple[str, str]] | None:
 def tool_span_notices(
     runtime: EnvironmentRuntime, calls: Sequence[Call], *, silent: bool = True
 ) -> list[dict[str, Any]]:
-    """What the trial's framework span sources were: on, not installed, and silent (on, no tool span in the trace,
-    while the agent's own process ran a call: a tracer line or a completed call in the agent's account).
+    """What the trial's framework span sources were: on, not installed, not turned on, and silent (on, no tool span in
+    the trace, while the agent's own process ran a call: a tracer line or a completed call in the agent's account).
 
     A voice trial says nothing of silence (``silent=False``): its LiveKit worker writes a tracer line for every tool it
     runs, while its framework's spans are read for hand-offs, so a framework with no tool span is no sign of a fault."""
@@ -3497,6 +3545,17 @@ def tool_span_notices(
     on = sorted({framework for framework, state in noted if state in ("on", "process_own")})
     live = sorted({framework for framework, state in noted if state == "on"})
     missing = sorted({framework for framework, state in noted if state == "not_installed"})
+    # Tool spans only: a hand-off span says nothing of whether the source recorded the tools.
+    written, from_spans = _read_file_tool_calls(runtime)
+    tool_spans = [span for span in from_spans if not span.handoff]
+    wrote = {span.trace_mark for span in tool_spans}
+    # One that turned on after all, in another process or at the process's own asking, is not said to have stayed off.
+    declined = sorted(
+        {framework for framework, state in noted if state == "not_on"}
+        - set(on)
+        # A package may name its tracer after a module of its own.
+        - {one for one, name in _OBSERVED_FRAMEWORKS.items() if any((w + ".").startswith(name + ".") for w in wrote)}
+    )
     notices = []
     if on:
         notices.append({"code": TOOL_SPANS_ON, "message": f"Framework span sources were on for {', '.join(on)}."})
@@ -3507,9 +3566,14 @@ def tool_span_notices(
                 "message": f"No span source for {', '.join(missing)}: its instrumentor was not installed.",
             }
         )
+    if declined:
+        notices.append(
+            {
+                "code": TOOL_SPANS_NOT_ON,
+                "message": f"No span source for {', '.join(declined)}: its instrumentor did not turn on.",
+            }
+        )
     ran = [call for call in graded_calls(calls) if call.source in (evidence.TRACER, evidence.AGENT)]
-    # Tool spans only: a hand-off span says nothing of whether the source recorded the tools.
-    tool_spans = [span for span in _read_file_tool_calls(runtime)[1] if not span.handoff]
     if silent and live and ran and not tool_spans:
         notices.append(
             {
@@ -3518,6 +3582,11 @@ def tool_span_notices(
                 "agent ran; the calls are the other sources' records.",
             }
         )
+    if not _spans_into_an_empty_list(runtime) and _observed_by_crewai(written):
+        if left_out := sum(map(_lends_beside_observer, _merged(written, from_spans))):
+            said = f"{left_out} CrewAI tool run(s) match no call CrewAI reported and are not counted: tools the app or "
+            said += "another tool ran, or calls whose report was lost."
+            notices.append({"code": TOOL_SPANS_LEFT_OUT, "message": said})
     return notices
 
 
@@ -3545,7 +3614,7 @@ def hand_off_notices(runtime: Any) -> list[dict[str, Any]]:
     for line in lines:
         try:
             record = json.loads(line)
-        except ValueError:
+        except (ValueError, RecursionError):
             continue
         if isinstance(record, dict) and record.get("kind") == HAND_OFF_UNRECORDED:
             return [
@@ -3611,7 +3680,20 @@ def _keep_recorded_parents(from_spans: list[Call]) -> None:
             span.parent_span_id, span.relationship = "", ""
 
 
+def _without_tracers(calls: Iterable[Call]) -> tuple[Call, ...]:
+    """The joined calls: a span's tracer says how it joins, and is no part of the call."""
+    joined = tuple(calls)
+    for call in joined:
+        if call.source == evidence.SPAN:
+            call.trace_mark = ""
+    return joined
+
+
 def _merge_span_calls(calls: list[Call], from_spans: list[Call]) -> tuple[Call, ...]:
+    return _without_tracers(_merged(calls, from_spans))
+
+
+def _merged(calls: list[Call], from_spans: list[Call]) -> tuple[Call, ...]:
     """Count a call a framework span and another tracer both report once, with the span's agent, hand-off and times."""
     # A background job is written when it starts and again when it ends; the later line carries its return.
     ended = {
@@ -3803,6 +3885,8 @@ def _compatible(span: Call, call: Call, fit: Callable[[Call, Call], Any]) -> boo
     return strength is not None and (
         strength[1]
         or (_kept_result(span) and _kept_result(call) and _same_result(span, call))
+        # CrewAI's observer says a tool reported its own failure; the span says the tool ran.
+        or (_both_crewai(span, call) and span.ok)
         or _span_kept_the_refusal(span, call)
     )
 
@@ -3822,8 +3906,14 @@ def _kept_result(call: Call) -> bool:
     return call.result not in (None, "") and not call.output_omitted
 
 
+def _both_crewai(span: Call, call: Call) -> bool:
+    """A CrewAI span holds what the tool returned, and the kit's CrewAI observer the text CrewAI gave the model in its
+    place (its own format, the app's hooks): neither is held against the other."""
+    return span.trace_mark == CREWAI_SCOPE and call.trace_mark == _CREWAI_OBSERVER
+
+
 def _same_result(span: Call, call: Call) -> bool:
-    return _loose(span.result) == _loose(call.result)
+    return _both_crewai(span, call) or _loose(span.result) == _loose(call.result)
 
 
 def _recorded_differently(span: Call, call: Call) -> bool:
@@ -3899,7 +3989,12 @@ def _pair_interchangeable(
 
 
 def _argument_values(call: Call) -> dict[str, Any] | None:
-    """A call's arguments as both tracers would agree on them ("5" and 5 alike), or None when it kept none whole."""
+    """A call's arguments as both tracers would agree on them ("5" and 5 alike), or None when it kept none whole. A
+    CrewAI span may have withheld some: the rest are whole."""
+    if call.trace_mark == CREWAI_SCOPE and call.input_omitted and set(call.arguments) != {"raw"}:
+        return {
+            key: _loose(value) for key, value in call.arguments.items() if not crewai_withheld(value)
+        } or None
     if call.input_omitted or not call.arguments or set(call.arguments) == {"raw"}:
         return None
     return {key: _loose(value) for key, value in call.arguments.items()}
@@ -3907,16 +4002,23 @@ def _argument_values(call: Call) -> dict[str, Any] | None:
 
 def _loose(value: Any) -> Any:
     """A value as two traces of one call may each give it: JSON text read as its value, and any number as a float,
-    nested values too; `true` stays `true`, never the number 1."""
+    nested values too; `true` stays `true`, never the number 1. One nested too deeply to walk is left as it came."""
+    try:
+        return _loosened(value)
+    except RecursionError:
+        return value
+
+
+def _loosened(value: Any) -> Any:
     if isinstance(value, str):
         try:
             value = json.loads(value)
         except ValueError:
             return value
     if isinstance(value, dict):
-        return {key: _loose(one) for key, one in value.items()}
+        return {key: _loosened(one) for key, one in value.items()}
     if isinstance(value, list):
-        return [_loose(one) for one in value]
+        return [_loosened(one) for one in value]
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         return float(value)
     return value

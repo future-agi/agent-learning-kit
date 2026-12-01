@@ -7,6 +7,7 @@ import copy
 import dataclasses
 import json
 import os
+import signal
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -566,6 +567,59 @@ def test_on_the_callback_route_a_lend_never_takes_a_call_out_of_the_graded_list(
     assert len(graded_calls(on)) == 2
 
 
+def test_on_the_callback_route_a_lent_parent_never_takes_a_call_out_of_the_graded_list(tmp_path) -> None:
+    # The second call names whom it handed to on its own line; the span lends it a parent, which would read it as a
+    # job repeating the first. It keeps its own mark, and the parent comes off.
+    written = [_RAN, {**_RAN, "arguments": {"order_id": "A1002"}, "at": 6.0, "delegated_to": "Worker"}]
+    spans = [{**_SPAN_LINE, "name": "look_up_order", "arguments": "{\"order_id\": \"A1002\"}", "output": "shipped",
+              "event_id": "e2", "parent_event_id": "e0", "at": 6.0, "ended_at": 6.5}]
+
+    on = _callback(tmp_path, [], [*written, *spans])
+
+    assert len(graded_calls(on)) == 2
+    assert [call.delegated_to for call in on] == ["", "Worker"]
+    assert [call.runtime_ids.get("parent_event_id") for call in on] == [None, None]
+
+
+def test_on_the_callback_route_a_lent_hand_off_mark_stays_on_a_call_it_does_not_take_out(tmp_path) -> None:
+    spans = [{**_SPAN_LINE, "name": "look_up_order", "arguments": _A1001, "output": "shipped", "event_id": "e1",
+              "parent_event_id": "e0", "delegated_to": "Worker"}]
+
+    on = _callback(tmp_path, [], [_RAN, *spans])
+
+    assert len(graded_calls(on)) == 1
+    assert [(call.delegated_to, call.runtime_ids.get("parent_event_id")) for call in on] == [("Worker", "e0")]
+
+
+@pytest.mark.skipif(not hasattr(signal, "setitimer"), reason="needs a timer signal")
+def test_the_reading_ends_and_crewai_s_spans_change_no_graded_call_of_it(tmp_path) -> None:
+    observer = {"name": "refund", "arguments": {}, "output": "ok", "at": 1.0, "source": "crewai", "event_id": "o1",
+                "agent_role": "Support", "started_event_id": "o0"}
+    worker = {**_RAN, "delegated_to": "Worker", "event_id": "w1", "parent_event_id": "w0"}
+    plain = {**_SPAN_LINE, "name": "look_up_order", "arguments": "{\"order_id\": \"A9\"}", "output": "delayed",
+             "event_id": "x1", "scope": "another.tracer"}
+    crewai = {"source": "otel", "scope": "traceai_crewai", "name": "refund", "arguments": "{}", "output": "ok",
+              "event_id": "c1", "at": 1.0, "ended_at": 1.5}
+
+    def read(name, lines):
+        return call_runner.collect_seam_calls(_runtime(tmp_path / name, lines), None, ())
+
+    def too_long(*_signal):
+        raise AssertionError("the reading did not end")
+
+    before = signal.signal(signal.SIGALRM, too_long)
+    signal.setitimer(signal.ITIMER_REAL, 20)
+    try:
+        with_crewai = read("with", [observer, worker, plain, crewai])
+        without = read("without", [observer, worker, plain])
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, before)
+
+    assert _graded(with_crewai) == _graded(without)
+    assert len(graded_calls(without)) == 2
+
+
 def test_on_the_callback_route_a_kept_call_never_points_at_a_span_left_out(tmp_path) -> None:
     # The tool span pairs with the tracer's call and lends it its parent, a hand-off span. The hand-off is no call on
     # this route, so the call keeps the parent it had.
@@ -701,6 +755,65 @@ def test_an_instrumentor_that_was_not_installed_has_its_own_notice_and_is_never_
     assert "smolagents" not in notices[2]["message"]
 
 
+def test_an_instrumentor_that_did_not_turn_on_has_its_own_notice_and_is_never_on_or_silent(tmp_path) -> None:
+    runtime = _runtime(tmp_path, [_RAN])
+    _observing(tmp_path, pydantic_ai="not_on")
+
+    notices = call_runner.tool_span_notices(runtime, call_runner.collect_seam_calls(runtime, None, ()))
+
+    assert _codes(notices) == [call_runner.TOOL_SPANS_NOT_ON]
+    assert notices[0]["message"] == "No span source for pydantic_ai: its instrumentor did not turn on."
+    assert call_runner.missing_evidence(notices, None) == call_runner.missing_evidence([], None)
+    assert not set(_codes(notices)) & set(call_runner.UNMEASURED_NOTICES)
+
+
+@pytest.mark.parametrize("also", ["on", "process_own"])
+@pytest.mark.parametrize("order", [1, -1])
+def test_a_source_that_turned_on_after_all_is_not_also_said_to_have_stayed_off(tmp_path, also, order) -> None:
+    # A second process, or the process's own doing: each writes its own line.
+    runtime = _runtime(tmp_path, [])
+    (tmp_path / "calls.jsonl.observing").write_text(
+        "".join(json.dumps({"framework": "pydantic_ai", "state": state}) + "\n" for state in ["not_on", also][::order])
+    )
+
+    assert _codes(call_runner.tool_span_notices(runtime, ())) == [call_runner.TOOL_SPANS_ON]
+
+
+@pytest.mark.parametrize(
+    ("scope", "kind", "said"),
+    [
+        ("traceai_pydantic_ai", "", False),
+        # Not its span, or no sign that it recorded the tools.
+        ("traceai_crewai", "", True),
+        ("traceai_pydantic_ai", "handoff", True),
+        ("", "", True),
+    ],
+)
+def test_a_source_whose_tool_spans_are_in_the_trace_is_not_said_to_have_stayed_off(tmp_path, scope, kind, said) -> None:
+    # A package that failed part of the way through turning on leaves its first hooks in.
+    line = {**_SPAN_LINE, "name": "look_up_order", "arguments": _A1001, "output": "shipped", "event_id": "e1",
+            **({"scope": scope} if scope else {}), **({"kind": kind, "delegated_to": "Worker"} if kind else {})}
+    runtime = _runtime(tmp_path, [line])
+    _observing(tmp_path, pydantic_ai="not_on")
+
+    assert _codes(call_runner.tool_span_notices(runtime, ())) == ([call_runner.TOOL_SPANS_NOT_ON] if said else [])
+
+
+def test_each_state_of_a_span_source_has_its_own_notice(tmp_path) -> None:
+    runtime = _runtime(tmp_path, [_RAN])
+    _observing(tmp_path, agents="on", crewai="not_installed", pydantic_ai="not_on")
+
+    notices = call_runner.tool_span_notices(runtime, call_runner.collect_seam_calls(runtime, None, ()))
+
+    assert _codes(notices) == [
+        call_runner.TOOL_SPANS_ON, call_runner.TOOL_SPANS_NOT_INSTALLED, call_runner.TOOL_SPANS_NOT_ON,
+        call_runner.TOOL_SPANS_SILENT,
+    ]
+    assert len(set(_codes(notices))) == 4
+    assert ["pydantic_ai" in notice["message"] for notice in notices] == [False, False, True, False]
+    assert "crewai" not in notices[2]["message"]
+
+
 def test_the_note_is_read_as_a_set(tmp_path) -> None:
     runtime = _runtime(tmp_path, [_RAN])
     _observing(tmp_path, agents="on")
@@ -780,7 +893,9 @@ def test_the_note_reader_knows_each_framework_and_state_the_hook_writes() -> Non
         node.value for node in tree.body
         if isinstance(node, ast.Assign) and any(getattr(t, "id", "") == "_INSTRUMENTORS" for t in node.targets)
     ]
-    assert {key.value for key in table.keys} == call_runner._OBSERVED_FRAMEWORKS
+    assert {
+        key.value: value.elts[0].value for key, value in zip(table.keys, table.values)
+    } == call_runner._OBSERVED_FRAMEWORKS
     calls = [
         node for node in ast.walk(tree)
         if isinstance(node, ast.Call) and getattr(node.func, "id", "") == "_observing"

@@ -12,6 +12,7 @@ import json
 import logging
 import threading
 import time
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import TypedDict
@@ -343,7 +344,7 @@ async def request_uncovered_tools(
         started = time.monotonic()
         handlers = None
         try:
-            traced = len(call_runner.collect_file_tool_calls(runtime))
+            before = call_runner.collect_file_tool_calls(runtime)
             if work_directory is not None:
                 handlers = await asyncio.to_thread(
                     chat_call_runner.handler_child_at, bundle, source, work_directory, runtime
@@ -380,7 +381,7 @@ async def request_uncovered_tools(
                 raise TimeoutError(f"{tool.name} outlasted the readiness request deadline")
             reported = [
                 *target.world.calls,
-                *call_runner.collect_file_tool_calls(runtime)[traced:],
+                *_new_calls(before, call_runner.collect_file_tool_calls(runtime)),
             ]
         except Exception as exc:  # noqa: BLE001 - an unanswered request leaves the tool unobserved
             logger.info("readiness request for %s failed: %s", tool.name, type(exc).__name__)
@@ -422,6 +423,12 @@ async def request_uncovered_tools(
         )
     _write_routing(authoring, body)
     _save_ledger(authoring, ledger)
+
+
+def _new_calls(before: Sequence[Call], after: Sequence[Call]) -> list[Call]:
+    """The calls that were not there before, never told by position: a call only a span saw may be gone again."""
+    old = Counter((call.name, call.at) for call in before)
+    return [call for call in after if old.subtract([(call.name, call.at)]) or old[call.name, call.at] < 0]
 
 
 class _OnlyAsked:
