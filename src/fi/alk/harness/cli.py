@@ -933,7 +933,7 @@ def _load_connection_env(source: Path) -> list[str]:
     return loaded
 
 
-def _declared_connection_env_names(source: Path) -> list[str]:
+def _declared_connection_env_names(source: Path, *, include_reserved: bool = False) -> list[str]:
     """Preserve local source configuration *names* across a sealed-bundle rerun.
 
     The bundle intentionally excludes dotenv values.  Without their names, the local
@@ -953,7 +953,7 @@ def _declared_connection_env_names(source: Path) -> list[str]:
                 name
                 and name[0].isalpha()
                 and name.replace("_", "").isalnum()
-                and not name.startswith("ALK_")
+                and (include_reserved or not name.startswith("ALK_"))
             ):
                 names.add(name)
     return sorted(names)
