@@ -2,7 +2,12 @@
 
 The oracle is Platform's pure functions, copied verbatim into a standalone file. It lives
 outside this repo, so this is a script (not a test that skips): pass ``--oracle PATH``
-or set ``SPLIT_ORACLE``. ``--write-fixtures`` regenerates tests/fixtures/split_cases.json
+or set ``SPLIT_ORACLE``. To rebuild it, copy from
+``futureagi/simulate/services/harness_versioning/locked_versions.py`` in
+``future-agi/future-agi`` at commit ``b8d6ffeba375faab94ee2de62d0f46da97a6a8fb``
+(2026-11-27): ``MIN_TEST_TASKS``, ``Task``, ``SplitPlan``, ``MAX_TEST_SHARE``,
+``target_test_size``, ``_order``, ``_category``, ``_seats`` and ``plan_splits``, with
+``TaskSplit`` stubbed as a class whose ``TRAIN`` and ``TEST`` are ``"train"`` and ``"test"``. ``--write-fixtures`` regenerates tests/fixtures/split_cases.json
 from the oracle's output (deterministic: fixed seeds, no unseeded randomness).
 """
 
