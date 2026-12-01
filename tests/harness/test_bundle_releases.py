@@ -19,6 +19,7 @@ from fi.alk.harness import prove
 from fi.alk.harness.bundle_releases import BundleReleases, TaskUnavailable, _Catalogue
 from fi.alk.harness.episode_customer import StageCustomer
 from fi.alk.harness.folder import Outcome as SetupOutcome
+from fi.alk.harness.joint_judge import OFF_SCRIPT
 from fi.alk.harness.ors_routes import ors_router
 from fi.alk.harness.releases import ReleaseError, load_tools, seal_suite_release
 from fi.alk.harness.suite_splits import split_suite
@@ -481,6 +482,40 @@ def test_a_judge_only_task_earns_a_reward_only_with_a_conversation(built, judge)
         assert [m["role"] for m in judge.heard[0]] == ["user", "assistant", "user", "assistant", "user"]
     finally:
         talking.close()
+
+
+def test_the_joint_judge_decides_together_and_its_off_script_report_leaves_no_label(built, judge):
+    def person():
+        return _Customer("Hi, I'd like to return two polo shirts.", "Please go ahead.", "Thanks, that is clear. [DONE]")
+
+    def play(joint):
+        releases = BundleReleases(
+            [(built / "environment", built / "suite")], judge=judge, joint_judge=joint, customer=_scripted(person)
+        )
+        try:
+            release = releases._releases[ENV]
+            release.scenarios[POLICY_TASK] = release.scenarios[POLICY_TASK].model_copy(update={"sub_goals": [CITED]})
+            episode = releases.open_episode(ENV, split=None, index=None, task=POLICY_TASK)
+            episode.step(action_id="a", tool="say", arguments={"message": "Let me check."})
+            _play(episode, release.scenarios[POLICY_TASK].solution)
+            episode.step(action_id="b", tool="say", arguments={"message": "Only one is left to return."})
+            return releases.grade(episode)
+        finally:
+            releases.close()
+
+    async def failing(goals, world, calls, *, messages=(), scenario=None):
+        return {goal.name: (False, "the refund status was wrong") for goal in goals}
+
+    decision = play(failing)
+    assert (decision.status, reward_for(decision)) == (Status.FAILED, 0.0)
+    assert judge.asked == []  # the joint verdict stood, so nothing was judged alone
+
+    async def off_script(goals, world, calls, *, messages=(), scenario=None):
+        return {OFF_SCRIPT: (None, "the customer denied owning the order")}
+
+    decision = play(off_script)
+    # The customer left the scenario, so the conversation measured nothing about the agent: no label.
+    assert decision.failure_code == "caller_off_script" and reward_for(decision) is None
 
 
 def test_a_customer_who_cannot_answer_leaves_the_episode_ungraded(built, judge):

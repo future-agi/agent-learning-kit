@@ -334,7 +334,7 @@ class Episode:
         Returns ``None`` when nothing has been sent yet. If the first request landed, the
         service replays its result and does not act again; if it never arrived, the service
         runs it now, once. Either way the action happens exactly once. The service keeps a
-        completed result only briefly, so this is for an immediate retry, not for history.
+        completed result until the episode is finished, so this is for a retry, not for history.
         """
         if self._last_action is None:
             return None

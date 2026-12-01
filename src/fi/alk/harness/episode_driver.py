@@ -37,7 +37,7 @@ import threading
 import time
 from dataclasses import dataclass, field, replace
 from enum import Enum
-from typing import Any, Mapping, Protocol, Sequence
+from typing import Any, Callable, Mapping, Protocol, Sequence
 
 from .run.conversation import DONE, FINISHED, GAVE_UP, RAN_OUT, STUCK, Exchange, Transcript
 from .world_door import AGENT, Outcome, ToolCall, WorldDoor
@@ -206,6 +206,8 @@ class Episode:
     # they answer comes back in that action's result. Without one, nothing below changes.
     customer: Customer | None = None
     speech_tool: str = "say"
+    # Frees what the world holds once the episode is done with it; whoever opened the world supplies it.
+    release: Callable[[], None] | None = None
 
     _sequence: int = field(default=0, init=False)
     _closed: bool = field(default=False, init=False)
@@ -307,6 +309,17 @@ class Episode:
         with self._lock:
             self._stop(reason)
         return self.observe()
+
+    def close(self) -> None:
+        """Freeze, then free the world. Idempotent; after this the episode can only be observed."""
+        self.freeze()
+        release, self.release = self.release, None
+        if release is None:
+            return
+        try:
+            release()
+        except Exception:  # noqa: BLE001 - a failed teardown must not undo a recorded grade
+            _log.warning("episode %s: releasing the world failed", self.episode_id, exc_info=True)
 
     # --- internals ---------------------------------------------------------------------
 
