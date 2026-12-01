@@ -233,21 +233,41 @@ async def submit(*, source: Path, out: Path, name: str, count: int,
         if len(matches) > 1:
             raise SubmitError('secrets')
         existing = matches[0] if matches else None
-        stored = set()
+        comparison = {}
         if existing:
             env_id = _get(existing, 'id')
-            versions = environments.versions.list(env_id)
-            current = next(v for v in _get(versions, 'agent') if _get(v, 'is_default'))
-            stored = set(_get(current, 'credential_names') or [])
+            candidates = dict(plan.values)
+            # Text credentials compare against their file contents, never their local path.
+            # Binary files cannot be represented by this JSON string endpoint.
+            binary_files = set()
+            for alias, path in plan.files.items():
+                try:
+                    candidates[alias] = path.read_bytes().decode('utf-8')
+                except UnicodeDecodeError:
+                    binary_files.add(alias)
+            if candidates:
+                comparison = _json(environments.secrets.compare(env_id, values=candidates))
+                if not isinstance(comparison, dict) or any(
+                    comparison.get(alias) not in {'new', 'unchanged', 'different'} for alias in candidates
+                ):
+                    raise SubmitError(step)
+            if binary_files:
+                versions = environments.versions.list(env_id)
+                current = next(v for v in _get(versions, 'agent') if _get(v, 'is_default'))
+                stored = set(_get(current, 'credential_names') or [])
+                comparison.update({alias: 'different' if alias in stored else 'new' for alias in binary_files})
         values, file_refs = {}, {}
+        replaced = []
         for alias in sorted(set(plan.values) | set(plan.files)):
-            if alias in stored:
+            status = comparison.get(alias, 'new')
+            if status == 'unchanged':
+                continue
+            if status == 'different':
                 if keep_platform_secrets:
                     continue
-                print(f'{alias} already exists on environment "{name}"; it will be replaced '
-                      '(creates a new agent version). Use --keep-platform-secrets to keep the stored value.')
-                if interactive and input('Replace? [y/N] ').strip().lower() != 'y':
+                if interactive and input(f'Replace {alias} on environment "{name}" with a different value? [y/N] ').strip().lower() != 'y':
                     continue
+                replaced.append(alias)
             if alias in plan.files:
                 with plan.files[alias].open('rb') as stream:
                     result = jobs.upload_secret_file(file=stream, environment_name=alias)
@@ -265,6 +285,14 @@ async def submit(*, source: Path, out: Path, name: str, count: int,
                 version = jobs.set_secret_values(environment_id=env_id, environment_values=values,
                                                  files=list(file_refs.values()))
                 version_id = _get(_get(version, 'agent_version'), 'id')
+                label = _get(_get(version, 'agent_version'), 'label', '')
+                number = re.fullmatch(r'v([0-9]+)', label or '')
+                if replaced and not number:
+                    raise SubmitError(step)
+                for alias in replaced:
+                    print(f'{alias} already exists on environment "{name}" with a different value. '
+                          f'It will be replaced (creates agent version {number[1]}). '
+                          'Use --keep-platform-secrets to keep the stored value.')
             checked = client.simulation.wait_for_agent_version(env_id, version_id)
             if _get(checked, 'preflight_status') != 'passed':
                 raise SubmitError(step)

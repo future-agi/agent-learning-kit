@@ -16,9 +16,10 @@ class Fake:
         self.existing = existing
         self.credentials = None
         self.payload = None
+        self.comparison = {}
         self.uploaded = {}
         self.simulation = NS(jobs=self, environments=NS(
-            list=self.environments, get=self.environment,
+            list=self.environments, get=self.environment, secrets=NS(compare=self.compare),
             versions=NS(list=self.versions, create_agent=self.create_agent)),
             executions=NS(list_calls=self.list_calls), calls=NS(get=self.call),
             wait_for_agent_version=self.wait_for_agent_version)
@@ -27,6 +28,17 @@ class Fake:
         self.calls.append('upload_sources')
         self.uploaded = {path: file.read() for path, file in zip(paths, files)}
         return NS(source_id='source-1')
+
+    def compare(self, id, *, values, extra_query=None, extra_body=None, options=None):
+        assert id == 'env-1'
+        self.calls.append('compare')
+        self.compared_names = set(values)
+        # The generated SDK response is an open model, preserving dynamic name keys.
+        class Response:
+            def model_dump(inner, *, mode):
+                return {name: self.comparison.get(name, 'different' if name == 'OPENAI_API_KEY' else 'new')
+                        for name in values}
+        return Response()
 
     def environments(self):
         return [NS(id='env-1', name='agent')] if self.existing else []
@@ -50,7 +62,7 @@ class Fake:
     def set_secret_values(self, *, environment_values, environment_id, files=None):
         self.calls.append('set_secret_values')
         self.credentials = environment_values
-        return NS(agent_version=NS(id='credential-version'))
+        return NS(agent_version=NS(id='credential-version', label='v17'))
 
     def upload_secret_file(self, *, file, environment_name):
         self.calls.append('upload_secret_file')
@@ -141,7 +153,7 @@ def test_rerun_with_existing_name_asks_before_replacing(source, tmp_path, capsys
     assert fake.payload['credential_values'] == {}
     assert fake.payload['metadata']['agent_definition_id'] == 'definition-1'
     assert fake.payload['metadata']['agent_version_id'] == ('source-version' if keep else 'credential-version')
-    message = 'OPENAI_API_KEY already exists on environment "agent"; it will be replaced (creates a new agent version). Use --keep-platform-secrets to keep the stored value.'
+    message = 'OPENAI_API_KEY already exists on environment "agent" with a different value. It will be replaced (creates agent version 17). Use --keep-platform-secrets to keep the stored value.'
     assert capsys.readouterr().out.count(message) == (0 if keep else 1)
 
 
@@ -347,3 +359,41 @@ def test_publish_failure_leaves_no_completed_output(source, tmp_path, monkeypatc
     assert run(source, tmp_path, Fake()) == 1
     assert not (tmp_path / 'out').exists()
     assert not list(tmp_path.glob('.alk-submit-*'))
+
+
+def test_unchanged_secret_not_reuploaded(source, tmp_path, capsys):
+    fake = Fake(existing=True)
+    fake.comparison = {'OPENAI_API_KEY': 'unchanged'}
+    assert run(source, tmp_path, fake) == 0
+    assert fake.compared_names == {'OPENAI_API_KEY'}
+    assert 'set_secret_values' not in fake.calls
+    assert 'already exists' not in capsys.readouterr().out
+
+
+def test_different_secret_prints_exact_replace_message(source, tmp_path, capsys):
+    fake = Fake(existing=True)
+    assert run(source, tmp_path, fake) == 0
+    output = str(capsys.readouterr())
+    assert 'OPENAI_API_KEY already exists on environment "agent" with a different value. It will be replaced (creates agent version 17). Use --keep-platform-secrets to keep the stored value.' in output
+    assert not any(value in output for value in ['private-provider-key', 'private-fi-key', 'private-repo-fi'])
+
+
+def test_new_secret_uploaded_without_prompt(source, tmp_path, monkeypatch, capsys):
+    fake = Fake(existing=True)
+    fake.comparison = {'OPENAI_API_KEY': 'new'}
+    monkeypatch.setattr(builtins, 'input', lambda _: pytest.fail('new secrets must not prompt'))
+    assert asyncio.run(module.submit(source=source, out=tmp_path / 'out', name='agent',
+                                    count=1, interactive=True, client=fake, keep_platform_secrets=True)) == 0
+    assert set(fake.credentials) == {'OPENAI_API_KEY'}
+    output = str(capsys.readouterr())
+    assert 'already exists' not in output and 'private-provider-key' not in output
+
+
+def test_unchanged_file_secret_not_reuploaded(source, tmp_path):
+    (source / '.env').write_text('GOOGLE_APPLICATION_CREDENTIALS=key.json')
+    (source / 'key.json').write_text('private-file-content')
+    fake = Fake(existing=True)
+    fake.comparison = {'GOOGLE_APPLICATION_CREDENTIALS': 'unchanged'}
+    assert run(source, tmp_path, fake) == 0
+    assert 'upload_secret_file' not in fake.calls
+    assert 'set_secret_values' not in fake.calls
