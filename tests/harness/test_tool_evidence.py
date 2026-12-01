@@ -648,7 +648,9 @@ def test_the_recordings_hold_what_the_tests_above_are_about() -> None:
     ("both whole", {}, {"arguments": "{\"kwargs\": 1}"}, {"order_id": "A1001"}, False),
     ("ours is plain text, whole", {"arguments": "A1001"}, {"arguments": _A1001}, {"raw": "A1001"}, False),
     ("both cut short, to text", {"arguments": "{\"order", "input_omitted": True},
-     {"arguments": "{\"input\": ", "input_omitted": True}, {"raw": "{\"order"}, True),
+     {"arguments": "{\"ord", "input_omitted": True}, {"raw": "{\"order"}, True),
+    ("both cut short, to one text", {"arguments": "{\"order", "input_omitted": True},
+     {"arguments": "{\"order", "input_omitted": True}, {"raw": "{\"order"}, True),
     ("ours cut short, theirs none", {"arguments": "{\"a\": 1}", "input_omitted": True}, {}, {"a": 1}, True),
 ])
 def test_the_kits_line_takes_the_arguments_only_the_other_tracer_kept_whole(
@@ -664,6 +666,20 @@ def test_the_kits_line_takes_the_arguments_only_the_other_tracer_kept_whole(
     assert (call.runtime_ids["event_id"], call.ok, call.result) == ("ours", False, None)
 
 
+@pytest.mark.parametrize("ours, theirs", [
+    ("{\"order", "{\"input\": "),
+    ("{\"ord", "{\"order"),
+    # A tool that takes an argument of this name: not text, so it has no start to read.
+    ("{\"raw\": 10}", "{\"raw\": 1}"),
+    ("{\"raw\": [1, 2]}", "{\"raw\": [1]}"),
+])
+def test_arguments_both_cut_short_are_folded_only_where_the_kept_begin_with_the_others(tmp_path, ours, theirs) -> None:
+    kept, other, same = ({"arguments": text, "input_omitted": True} for text in (ours, theirs, ours))
+
+    assert len(_callback(tmp_path, [], [{**_OURS, **kept}, {**_THEIRS, **other}])) == 2
+    assert len(_callback(tmp_path / "same", [], [{**_OURS, **kept}, {**_THEIRS, **same}])) == 1
+
+
 def _at_once(ours: list[dict], theirs: list[dict]) -> list[dict]:
     """Each line of both tracers, all running at once and in the order given."""
     return [
@@ -675,6 +691,7 @@ def _at_once(ours: list[dict], theirs: list[dict]) -> list[dict]:
 
 _NONE, _A1, _A2 = ({"arguments": text} for text in ("", "{\"order_id\": \"A1\"}", "{\"order_id\": \"A2\"}"))
 _PART = {"arguments": "{\"order_id\": \"A\"}", "input_omitted": True}
+_WRAPPED, _CUT = "{\"kwargs\": {\"order_id\": \"A1\"}}", {"output": "content='s", "output_omitted": True}
 _GIVEN, _EMPTY = ({"order_id": "A1"}, False), ({}, False)
 _AS_ON_DEV = "every line, with what its own tracer recorded"
 _UNFOLDED = [
@@ -740,7 +757,15 @@ def test_a_check_on_arguments_answers_as_it_did(tmp_path) -> None:
     ("ours kept none", {}, {"output": "shipped"}, 2),
     ("ours kept none, theirs a part", {}, {"output": "ship", "output_omitted": True}, 2),
     ("ours kept a part", {"output": "ship", "output_omitted": True}, {"output": "shipped"}, 2),
+    # Two cut short: only where ours begins with theirs.
     ("both kept a part", {"output": "ship", "output_omitted": True}, {"output": "shi", "output_omitted": True}, 1),
+    ("both kept one part", {"output": "ship", "output_omitted": True}, {"output": "ship", "output_omitted": True}, 1),
+    ("theirs is the longer", {"output": "shi", "output_omitted": True}, {"output": "ship", "output_omitted": True}, 2),
+    ("two parts that differ", {"output": "sen", "output_omitted": True}, {"output": "ship", "output_omitted": True}, 2),
+    ("a part that is no text", {"output": [10], "output_omitted": True}, {"output": "[10", "output_omitted": True}, 2),
+    ("ours whole, theirs a part", {"output": "shipped"}, {"output": "content='s", "output_omitted": True}, 1),
+    ("only they say why it failed, a part of it", {"is_error": True},
+     {"output": "no such", "is_error": True, "output_omitted": True}, 2),
     ("theirs kept none", {"output": "shipped"}, {}, 1),
     ("neither kept one", {}, {}, 1),
     ("a result that is false", {}, {"output": "false"}, 2),
@@ -748,9 +773,12 @@ def test_a_check_on_arguments_answers_as_it_did(tmp_path) -> None:
     ("only they say why it failed", {"is_error": True}, {"output": "no such order", "is_error": True}, 2),
     ("both say why it failed", {"output": "no order", "is_error": True}, {"output": "failed", "is_error": True}, 1),
     ("only they say it failed, and ours kept no result", {}, {"output": "no such order", "is_error": True}, 2),
-    # Where both recorded an outcome and they differ, ours stands.
+    # Where they differ on whether it failed, only a failure the kit's own tracer recorded stands.
     ("ours failed, they say it did not", {"is_error": True}, {"output": "shipped"}, 1),
-    ("ours did not fail, they say it did", {"output": "shipped"}, {"output": "failed", "is_error": True}, 1),
+    ("ours failed, and they kept no result", {"is_error": True}, {}, 1),
+    ("ours did not fail, they say it did", {"output": "shipped"}, {"output": "failed", "is_error": True}, 2),
+    ("ours did not fail, they say it did and not why", {"output": "shipped"}, {"is_error": True}, 2),
+    ("ours kept no result, they say it failed and not why", {}, {"is_error": True}, 2),
 ])
 def test_a_line_is_folded_only_where_its_answer_stays(tmp_path, why, ours, theirs, count) -> None:
     calls = _callback(tmp_path, [], [{**_OURS, **ours}, {**_THEIRS, **theirs}])
@@ -758,6 +786,76 @@ def test_a_line_is_folded_only_where_its_answer_stays(tmp_path, why, ours, their
     assert len(calls) == count
     if count == 2:
         assert {call.runtime_ids["event_id"] for call in calls} == {"ours", "theirs"}
+
+
+@pytest.mark.parametrize("why, ours, theirs, count", [
+    ("another shape, and one each", [_A1], [{"arguments": _WRAPPED}], 1),
+    ("another shape, and two each", [_A1, _A2], [{"arguments": _WRAPPED}] * 2, 2),
+    ("another shape, and they recorded fewer", [_A1, _A2], [{"arguments": _WRAPPED}], 2),
+    # The call we did not record could be the one whose arguments only they kept.
+    ("another shape, and they recorded more", [_A1], [{"arguments": _WRAPPED}] * 2, 3),
+    ("another shape, ours is text, and they recorded more", [{"arguments": "A1"}], [_A1, _A2], 3),
+    ("cut short, and they recorded more", [_A1], [{**_A1, "input_omitted": True}, _A2], 2),
+    ("cut short and differs, and they recorded more", [_A1], [{**_A2, "input_omitted": True}, {"arguments": _WRAPPED}], 3),
+    # What they kept stays, whichever of theirs it was.
+    ("the same arguments, and they recorded more", [_A1], [_A1, _A1], 2),
+    ("a number as text, and they recorded more", [{"arguments": "{\"n\": \"1\"}"}],
+     [{"arguments": "{\"n\": 1}"}] * 2, 2),
+    ("no arguments, and they recorded more", [_A1], [_NONE, _NONE], 2),
+    # Their result, cut short, could be the other call's.
+    ("a part of a result, and they recorded more", [{"output": "shipped"}], [_CUT, _CUT], 3),
+    ("a part of a result, and one each", [{"output": "shipped"}] * 2, [_CUT, _CUT], 2),
+    ("the start of ours, and they recorded more", [{"output": "shipped"}],
+     [{"output": "ship", "output_omitted": True}] * 2, 2),
+])
+def test_where_they_recorded_more_calls_at_once_only_what_is_certain_is_folded(
+    tmp_path, why, ours, theirs, count
+) -> None:
+    assert len(_callback(tmp_path, [], _at_once(ours, theirs))) == count
+
+
+def test_the_equal_counts_fold_though_each_tracer_may_have_missed_a_different_call(tmp_path) -> None:
+    # A known limit: two calls at once, each recorded by one tracer alone, in two shapes. The kit's is read.
+    (call,) = _callback(tmp_path, [], _at_once([_A1], [{"arguments": "{\"kwargs\": {\"order_id\": \"A2\"}}"}]))
+
+    assert call.arguments == {"order_id": "A1"}
+
+
+@pytest.mark.parametrize("kept, other, count", [
+    ({"output": "shipped"}, {"output": "shipped"}, 1),
+    ({"output": "shipped"}, {"is_error": True}, 2),
+    ({"is_error": True}, {"output": "shipped"}, 2),
+    ({"is_error": True}, {}, 2),
+    ({"output": "no order", "is_error": True}, {"output": "failed", "is_error": True}, 1),
+])
+def test_where_neither_line_is_the_kits_and_they_differ_on_whether_it_failed_both_stay(
+    tmp_path, kept, other, count
+) -> None:
+    lines = [{**_OURS, "scope": "openinference.instrumentation.langchain", **kept}, {**_THEIRS, **other}]
+
+    calls = _callback(tmp_path, [], lines)
+
+    assert len(calls) == count
+    if count == 2:
+        assert sorted(call.ok for call in calls) == [False, True]
+
+
+def test_how_calls_at_once_are_linked_is_worked_out_once_for_all_of_them(tmp_path, monkeypatch) -> None:
+    worked_out = []
+    linked = call_runner._linked
+    monkeypatch.setattr(call_runner, "_linked", lambda *given: worked_out.append(1) or linked(*given))
+    in_turn = [
+        {**base, **args, "event_id": f"{base['event_id']}-{n}", "at": base["at"] + 10 * n, "ended_at": 2.0 + 10 * n}
+        for base, args in ((_OURS, _NONE), (_THEIRS, _A1)) for n in range(5)
+    ]
+
+    for lines, sets, count in ((_at_once([_NONE] * 30, [_A1] * 30), 1, 30), (in_turn, 5, 5)):
+        worked_out.clear()
+        calls = _callback(tmp_path / str(sets), [], lines)
+
+        assert len(calls) == count and all(call.arguments == {"order_id": "A1"} for call in calls)
+        # Each set once for the arguments, and the lines that cannot be folded once.
+        assert len(worked_out) == sets + 1
 
 
 def test_nothing_linked_to_a_line_that_cannot_be_folded_is_folded_and_a_clear_pair_still_is(tmp_path) -> None:

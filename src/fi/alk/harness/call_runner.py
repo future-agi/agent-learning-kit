@@ -3232,18 +3232,16 @@ def _fold_spans(from_spans: list[Call]) -> tuple[list[Call], dict[tuple[str, str
         )
         for group in groups
     ]
-    # Chosen before anything is lent below: whose a line could be is read from what its own tracer recorded.
-    told = {
-        id(kept): _arguments_told(kept, group, tracers, from_spans, jobs)
-        for kept, group in zip(survivors, groups)
-        if not kept.arguments or kept.input_omitted
-    }
+    # Worked out before anything is lent below: what a line could be is read from what its own tracer recorded.
+    known: dict[tuple[str, int], tuple[dict[str, Any] | None, bool]] = {}
+    told = {id(kept): _told(kept, group, from_spans, jobs, known) for kept, group in zip(survivors, groups)}
     apart = _linked(
         [
             span
             for kept, group in zip(survivors, groups)
             for span in group.values()
-            if span is not kept and not _stays_on(kept, told.get(id(kept)), span)
+            if span is not kept
+            and not _stays_on(kept, told[id(kept)], span, _beside(kept, span.trace_mark, from_spans, jobs, known)[1])
         ],
         from_spans,
         jobs,
@@ -3292,39 +3290,72 @@ def _linked(spans: list[Call], from_spans: list[Call], jobs: set[int]) -> list[C
     return linked
 
 
-def _arguments_told(
-    kept: Call, group: dict[str, Call], tracers: set[str], from_spans: list[Call], jobs: set[int]
-) -> dict[str, Any] | None:
-    """The arguments another tracer kept whole that are certainly ``kept``'s: of all the two tracers' lines linked to
-    it, the other's all kept the same arguments, and has a line for each of ``kept``'s tracer."""
-    for tracer in sorted(tracers & group.keys() - {kept.trace_mark}):
+def _beside(
+    kept: Call,
+    tracer: str,
+    from_spans: list[Call],
+    jobs: set[int],
+    known: dict[tuple[str, int], tuple[dict[str, Any] | None, bool]],
+) -> tuple[dict[str, Any] | None, bool]:
+    """Of all the lines of ``kept``'s tracer and the other that are linked to it: the arguments the other kept whole in
+    every line of its own, if they are the same and it has a line for each of ``kept``'s tracer; and whether it has no
+    line more. ``known`` holds both for every line of a set already worked out."""
+    if (tracer, id(kept)) not in known:
         linked = _linked([kept], [one for one in from_spans if one.trace_mark in (tracer, kept.trace_mark)], jobs)
         theirs = [one for one in linked if one.trace_mark == tracer]
-        if len(linked) <= 2 * len(theirs) and all(
+        same = len(linked) <= 2 * len(theirs) and all(
             not one.input_omitted and same_json(one.arguments, theirs[0].arguments) for one in theirs
-        ):
-            return theirs[0].arguments
-    return None
+        )
+        answer = (theirs[0].arguments if same else None, len(linked) >= 2 * len(theirs))
+        known.update({(tracer, id(one)): answer for one in linked})
+    return known[tracer, id(kept)]
 
 
-def _stays_on(kept: Call, told: dict[str, Any] | None, other: Call) -> bool:
-    """Whether what a check reads on ``other`` is still read once only ``kept`` stays: its arguments, and the answer.
-    Where both cut one short, or both recorded an outcome and they differ, ``kept``'s stands."""
-    cut = other.input_omitted and set(other.arguments) == set(kept.arguments) == {"raw"}
+def _told(
+    kept: Call,
+    group: dict[str, Call],
+    from_spans: list[Call],
+    jobs: set[int],
+    known: dict[tuple[str, int], tuple[dict[str, Any] | None, bool]],
+) -> dict[str, Any] | None:
+    """The arguments another tracer kept whole that are certainly ``kept``'s, where ``kept`` has none or a part."""
+    if kept.arguments and not kept.input_omitted:
+        return None
+    others = (_beside(kept, tracer, from_spans, jobs, known)[0] for tracer in sorted(group.keys() - {kept.trace_mark}))
+    return next((arguments for arguments in others if arguments), None)
+
+
+def _stays_on(kept: Call, told: dict[str, Any] | None, other: Call, no_more: bool) -> bool:
+    """Whether what a check reads on ``other`` is still read once only ``kept`` stays: its arguments, and the answer. In
+    another shape, or where ``other`` cut its answer short, they count only where ``other``'s tracer has ``no_more``
+    lines that could be the call. Two cut short count only where ``kept``'s begins with the other. Where both failed and
+    their words differ, ``kept``'s stand. Where they differ on whether it failed, only a failure of the kit's does."""
+    mine, theirs = _argument_values(kept), _argument_values(other)
     arguments = (
         not other.arguments
-        or (kept.arguments and not kept.input_omitted)
         or told
         or same_json(other.arguments, kept.arguments)
-        or cut
+        or (mine and same_json(mine, theirs))
+        or (kept.arguments and not kept.input_omitted and no_more)
+        or (
+            other.input_omitted
+            and set(other.arguments) == set(kept.arguments) == {"raw"}
+            and _begins_with(kept.arguments["raw"], other.arguments["raw"])
+        )
     )
     answer = (
         not (other.result not in (None, "") if other.ok else other.error)
-        or _kept_result(kept)
-        or (kept.result not in (None, "") and other.output_omitted)
+        or (_kept_result(kept) and (no_more or not other.output_omitted))
+        or (other.ok and other.output_omitted and _begins_with(kept.result, other.result))
         or (not kept.ok and (kept.error or other.ok))
     )
-    return bool(arguments and answer)
+    outcome = kept.ok == other.ok or (not kept.ok and kept.trace_mark.startswith(_OWN_TRACERS))
+    return bool(arguments and answer and outcome)
+
+
+def _begins_with(kept: Any, other: Any) -> bool:
+    """Whether a value cut short is the start of the one that stays, or the same."""
+    return same_json(kept, other) or (isinstance(kept, str) and isinstance(other, str) and kept.startswith(other))
 
 
 def _one_call(span: Call, other: Call) -> bool:
