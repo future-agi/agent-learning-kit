@@ -7,6 +7,7 @@ from pathlib import Path
 from .catalogue import load_catalogue
 from .contract import AgentContract
 from .folder import read_all, write_folder, write_index
+from .grounding import POLICY_CHECKS
 from .proofs import load_proofs
 from .reviewed_build import ReviewedBuild
 from .scenarios import Slice, _write_slice
@@ -86,6 +87,10 @@ async def author(workspace: Path, approved: ReviewedBuild, output: Path) -> None
     (output / "proofs.json").write_text(
         json.dumps({s.scenario_key: proofs[s.scenario_key] for s in additions})
     )
+    # The platform reseals without a model, so it reads the judge's verdicts made here.
+    verdicts = workspace / POLICY_CHECKS
+    if verdicts.is_file():
+        (output / POLICY_CHECKS).write_bytes(verdicts.read_bytes())
 
 
 if __name__ == "__main__":

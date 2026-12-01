@@ -1624,6 +1624,8 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
         1, "writes the added scenarios' index into the output"),
     ("fi.alk.harness.reviewed_append", "author", "write_text"): (
         3, "writes reviewed-source.json, added-sub-goals.json and proofs.json"),
+    ("fi.alk.harness.reviewed_append", "author", "write_bytes"): (
+        1, "copies the judge's source verdicts into the output for the platform's reseal"),
     ("fi.alk.harness.retell_chat_call_runner", "RetellChatCallRunner._run",
      "_drive_conversation"): (1, _TRACE),
     ("fi.alk.harness.sandbox_server", "LocalSandbox.rerun", "_claim_secret_files"): (
