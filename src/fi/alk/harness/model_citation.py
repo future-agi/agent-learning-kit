@@ -621,7 +621,7 @@ _WEAK_SECRET_ENDINGS = ("PASS", "AUTH", "URL", "URI", "DSN")
 def _words(setting: str) -> list[str]:
     """``setting``'s words in capitals: split at _ . - and where camel case starts a word
     (apiKey, OpenAIKey)."""
-    split = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", setting)
+    split = re.sub(r"([A-Z])([A-Z][a-z])", r"\1_\2", setting)
     split = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", split)
     return [word for word in re.split(r"[_.-]+", split.upper()) if word]
 
@@ -713,10 +713,10 @@ _NAME_CHAR = frozenset(string.ascii_letters + string.digits + "_")
 # black wraps one argument per line takes a few.
 _STATEMENT_LINES = 20
 # What comes between a setting as the code reads it and a default written for it: the next
-# argument (os.getenv("X", "gpt-4o"), ENV.fetch("X", "gpt-4o")), or a fallback after the read
-# (os.getenv("X") or "gpt-4o", process.env.X ?? "gpt-4o", ENV["X"] || "gpt-4o",
-# System.getenv("X") ?: "gpt-4o"), up to the default's opening quote. Line breaks count as
-# spaces, for a call wrapped over lines.
+# argument (os.getenv("X", "gpt-4o"), ENV.fetch("X", "gpt-4o"), env("X", default="gpt-4o")), or
+# a fallback after the read (os.getenv("X") or "gpt-4o", process.env.X ?? "gpt-4o",
+# ENV["X"] || "gpt-4o", System.getenv("X") ?: "gpt-4o"), up to the default's opening quote. Line
+# breaks count as spaces, for a call wrapped over lines.
 _DEFAULT_AFTER = re.compile(
     r"\s*(?:,(?:\s*default\s*=)?|[)\]]\s*(?:or\b|\|\||\?\?|\?:)|(?:or\b|\|\||\?\?|\?:))\s*([\"'`])"
 )
@@ -1232,8 +1232,8 @@ def _is_the_default(
     text: str, read: tuple[int, int, bool], name: str, *, next_argument: bool = True
 ) -> bool:
     """Whether ``name`` is the default written for the setting read at ``read``: the next
-    argument (unless ``next_argument`` is False) or a fallback after it, in quotes, or a shell
-    default (${X:-gpt-4o}, ${X-gpt-4o}, ${X:=gpt-4o}, ${X=gpt-4o})."""
+    argument, by position or as default= (unless ``next_argument`` is False), or a fallback after
+    it, in quotes, or a shell default (${X:-gpt-4o}, ${X-gpt-4o}, ${X:=gpt-4o}, ${X=gpt-4o})."""
     _, end, shell = read
     if shell:
         return any(
@@ -1286,6 +1286,65 @@ def _whose_default(
             next_argument=not _read_off_something(line, start),
         )
     ]
+
+
+# The argument whose word is only shown to people: nothing looks MODEL up in metavar="MODEL".
+_LOOKS_NOTHING_UP = "metavar"
+_SHOWN = re.compile(rf"(?<![\w.]){_LOOKS_NOTHING_UP}[ \t]*=[ \t]*[A-Za-z]{{0,2}}[\"']")
+# What the scan of a line can misread, or what can make a shown word a parameter's default: a
+# lambda, a backslash, a triple quote, an f-string or a t-string. A quoted text ending in a lone
+# f or t ("-f") is taken for one of the last two.
+_UNSURE = re.compile(r"lambda|\\|\"{3}|'{3}|\b[rR]?[fFtT][rR]?[\"']")
+# Just before a definition's bracket. A name too long to see past is taken for one.
+_DEFINES = re.compile(r"(?:\b(?:def|class)[\s\\]+\w+|\w{70})\Z")
+
+
+def _shown_words(text: str, spans) -> set[int]:
+    """Where a word starts in the Python statement ``text`` (with its lines' ``spans``, as
+    _statement gives them) that a call only shows to people: a plain string right after
+    metavar=, straight inside a bracket that follows a name and closes in ``text``, and that is
+    not a definition's. None where ``text`` holds something that can be misread (_UNSURE). One
+    pass over the brackets and the words, so a statement costs about its length."""
+    skipped, starts = _skipped(text, spans)
+    strings = set() if _UNSURE.search(text) else set(starts)
+    quotes = (found.end() - 1 for found in _SHOWN.finditer(text))
+    words = ((quote, "") for quote in quotes if quote in strings)
+    brackets = ((at, char) for at, char, _ in _brackets(text, skipped))
+    shown: set[int] = set()
+    # The words of the brackets still open: each is shown once its own bracket closes.
+    waiting: list[int] = []
+    opened = [0]
+    for at, char in heapq.merge(brackets, words):
+        last = opened[-1]
+        if not char:
+            if (
+                text[last] == "("
+                and text[last - 1 : last] in _NAME_CHAR
+                and not _DEFINES.search(text, max(0, last - 80), last)
+            ):
+                waiting.append(at + 1)
+        elif char in "([{":
+            opened.append(at)
+        else:
+            while waiting and waiting[-1] > last:
+                shown.add(waiting.pop())
+            del opened[max(1, len(opened) - 1) :]
+    return shown
+
+
+def _named_elsewhere(places) -> set[str]:
+    """The names in ``places`` (each a statement's text, its spans and where the cited line
+    starts in it) that don't only stand where a call shows them to people. A statement and the
+    one around it are read as one text."""
+    shown: set[int] = set()
+    for text, spans, shift in places:
+        shown.update(at - shift for at in _shown_words(text, spans))
+    return {
+        found.group()
+        for text, _, shift in places
+        for found in _ANY_CASE_NAME.finditer(text)
+        if found.start() - shift not in shown or names_a_credential(found.group())
+    }
 
 
 # The keys a model is given under: model="gpt-4o", "model": "gpt-4o", model_name=, model_id=,
@@ -1817,11 +1876,22 @@ def model_problems(
     # The cited line is scanned once, for the setting's reads and for the name.
     scanned = _line_scan(cited_line, block, **scan)
     comment, inside, _ = scanned
+    # The names the statement holds anywhere but where it only shows them to people.
+    elsewhere: set[str] | None = None
+    if setting or _LOOKS_NOTHING_UP in cited_line:
+        text, spans = _statement(lines, model.line - 1, scanned, scan)
+        first = max(0, model.line - 1 - _STATEMENT_LINES)
+        enclosing = _enclosing_statement(
+            lines, model.line - 1, block_open_before(lines, first, **opens), scan
+        )
+        if suffix in (".py", ".pyi", ".pyw"):
+            elsewhere = _named_elsewhere([(text, spans, 0), *filter(None, [enclosing])])
+            if any(map(names_a_credential, elsewhere)):
+                elsewhere = None
     if setting:
         # Any language, any helper: the setting is read where the statement writes it.
-        text, spans = _statement(lines, model.line - 1, scanned, scan)
         reads = _reads(text, spans, setting)
-        if not reads:
+        if not reads or not (elsewhere is None or setting in elsewhere):
             return [not_looked_up(setting, model.line, path)]
         if name and not (
             any(_is_the_default(text, read, name) for read in reads)
@@ -1831,10 +1901,7 @@ def model_problems(
         # Cited inside a call wrapped over lines, what is beside the setting is read in the
         # whole call: the model may be written on a line before the cited one.
         outer, outer_spans, outer_reads, shift = text, spans, reads, 0
-        first = max(0, model.line - 1 - _STATEMENT_LINES)
-        if enclosing := _enclosing_statement(
-            lines, model.line - 1, block_open_before(lines, first, **opens), scan
-        ):
+        if enclosing:
             outer, outer_spans, shift = enclosing
             outer_reads = [
                 (start + shift, end + shift, shell)
@@ -1881,6 +1948,8 @@ def model_problems(
         if name and not setting
         else []
     )
+    if elsewhere is not None:
+        owners = [one for one in owners if one in elsewhere]
     if credential := next((one for one in owners if names_a_credential(one)), None):
         # The credential's own name is not repeated either when the scan would mask it.
         named = "a setting" if _masked(credential) else credential
