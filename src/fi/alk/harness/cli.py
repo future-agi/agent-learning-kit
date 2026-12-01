@@ -1055,6 +1055,38 @@ async def _auto(args: argparse.Namespace) -> int:
                     for name in _declared_connection_env_names(source)
                 }),
             )
+        if getattr(args, "job", None) is None and os.environ.get("ALK_LEGACY_LANE") != "1":
+            from .executor import HarnessExecutor
+            from .job import HarnessStage, SecretRef
+            from .local_certified_runtime import local_runtime_requirements
+
+            job.metadata["generic_harness_v1"] = True
+            job.agent.secret_refs = {
+                name: SecretRef(manager="env", key=name, purpose="target_provider")
+                for name in _declared_connection_env_names(source)
+            }
+            job.runtime = local_runtime_requirements()
+            adjustments = getattr(args, "adjustments_path", None)
+            status = await HarnessExecutor().run(
+                job,
+                source=source,
+                output=destination,
+                model=getattr(args, "model", None),
+                run_model=getattr(args, "run_model", None),
+                adjustments_path=Path(adjustments) if adjustments else None,
+            )
+            if status.stage is HarnessStage.COMPLETED:
+                return 2 if status.detail == "agent checks failed" else 0
+            if status.failure and status.failure.code in {
+                "runtime_compose_image_requires_container_runtime",
+                "runtime_dockerfile_unsupported",
+            }:
+                print(
+                    "this agent's Compose/Docker setup is not supported by the certified lane yet; "
+                    "rerun with ALK_LEGACY_LANE=1",
+                    file=sys.stderr,
+                )
+            return 1
         return await _auto_stages(args, source, name, destination, loaded_connection, job)
     finally:
         if trace_local:
