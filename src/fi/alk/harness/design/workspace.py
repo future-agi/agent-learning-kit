@@ -79,6 +79,7 @@ class DesignTemplate(BaseModel):
 
     environment: ReleaseRef
     suite: ReleaseRef
+    scenario_keys: list[str] = Field(default_factory=list)
 
 
 class Proposal(BaseModel):
@@ -90,6 +91,11 @@ class Proposal(BaseModel):
     # What the environment is: who the agent serves, the tools and what they change, the rules,
     # the data, and what failure looks like. Shown to the person as written.
     summary: str = Field(min_length=1)
+    records: list[str] = Field(default_factory=list, max_length=100)
+    tools: list[str] = Field(default_factory=list, max_length=100)
+    rules: list[str] = Field(default_factory=list, max_length=100)
+    people: list[str] = Field(default_factory=list, max_length=100)
+    dependencies: list[str] = Field(default_factory=list, max_length=100)
     # Each scenario's `use_case` is one of these, and each has a scenario.
     use_cases: list[str] = Field(min_length=1)
 
@@ -100,6 +106,7 @@ class DocumentRecord(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
+    id: str | None = None
     name: str
     file: str
     sha256: str
@@ -128,6 +135,14 @@ class Provenance(BaseModel):
     replaced: int = 0
 
 
+class ReviewedSourcePin(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    digest: str
+    evidence_digest: str
+
+
 class Design(BaseModel):
     """`design.json`: what the design is called, what it started from, and how far it got."""
 
@@ -154,6 +169,8 @@ class Design(BaseModel):
     stage: Literal["interview", "world", "suite"] = "interview"
     documents: list[DocumentRecord] = Field(default_factory=list)
     provenance: list[Provenance] = Field(default_factory=list)
+    scenario_count: int = Field(default=10, ge=1, le=1000)
+    reviewed_source: ReviewedSourcePin | None = None
 
 
 def load_design(workspace: str | Path) -> Design:
@@ -164,6 +181,14 @@ def load_design(workspace: str | Path) -> Design:
         raise ReleaseError("design_invalid", f"{DESIGN} is missing") from exc
     except ValidationError as exc:
         raise ReleaseError("design_invalid", str(exc)) from exc
+
+
+def marker_matches(path: Path, attempt_id: str | None) -> bool:
+    try:
+        marker = json.loads(path.read_bytes())
+    except (OSError, ValueError):
+        return False
+    return isinstance(marker, dict) and marker.get("attempt_id") == attempt_id
 
 
 def save_design(workspace: Path, design: Design) -> None:
@@ -183,19 +208,38 @@ def open_design(
     modality: str = "chat",
     template: tuple[Path, Path] | None = None,
     documents: list[DocumentRecord] | None = None,
+    scenario_count: int = 10,
+    reviewed_snapshot: Path | None = None,
+    source_review_receipt: object | None = None,
 ) -> Design:
     """The workspace's design: an empty one, or a root template's environment and suite unpacked
-    into it. `template` is `(environment_root, suite_root)`; `documents` are the person's uploads
-    as parsed. A workspace that already holds a design keeps it."""
+    into it. `template` is `(environment_root, suite_root)`; `documents` identify the uploaded
+    bytes. A resumed sourced design re-projects the independently approved snapshot."""
+    from .reviewed_sources import bind_reviewed_sources, load_evidence
+
     workspace = Path(workspace)
     if (workspace / DESIGN).is_file():
-        return load_design(workspace)
+        design = load_design(workspace)
+        if documents is not None and {(doc.id, doc.sha256) for doc in documents} != {
+            (doc.id, doc.sha256) for doc in design.documents
+        }:
+            raise ReleaseError(
+                "source_snapshot_changed", "The design's uploaded documents changed."
+            )
+        updated = bind_reviewed_sources(
+            workspace, design, reviewed_snapshot, source_review_receipt
+        )
+        if updated != design:
+            save_design(workspace, updated)
+        load_evidence(workspace, updated)
+        return updated
     try:
         design = Design(
             name=name,
             requirements=requirements,
             modality=modality,
             documents=documents or [],
+            scenario_count=scenario_count,
         )
     except ValidationError as exc:
         raise ReleaseError("design_invalid", str(exc)) from exc
@@ -203,8 +247,12 @@ def open_design(
     if template is not None:
         design = _unpack(workspace, design, Path(template[0]), Path(template[1]))
         _record_gaps(workspace, design)
+    design = bind_reviewed_sources(
+        workspace, design, reviewed_snapshot, source_review_receipt
+    )
     # Written last, so a failed unpack leaves no design and opening again lays it out afresh.
     save_design(workspace, design)
+    load_evidence(workspace, design)
     return design
 
 
@@ -248,6 +296,7 @@ def _unpack(
                     digest=environment.digest, name=environment.name
                 ),
                 suite=ReleaseRef(digest=suite.digest, name=suite.name),
+                scenario_keys=[entry.key for entry in suite.scenarios],
             ),
             "policy_profile": suite.policy_profile,
             "inherited_schema": unseeded_schema(environment_root / WORLD / DATABASE),
@@ -438,10 +487,13 @@ def seal_design(
 ) -> tuple[EnvironmentReleaseV1, SuiteReleaseV1]:
     """Seal the design into `out/environment` and `out/suite`, or raise `ReleaseError` and leave
     `out` as it was. Every scenario is proved on PostgreSQL, which hosted runs require."""
+    from .reviewed_sources import check_grounded_suite, load_evidence
+
     workspace, out = Path(workspace), Path(out)
     if problem := output_problem(out):
         raise ReleaseError("design_output_exists", problem)
     design = load_design(workspace)
+    check_grounded_suite(workspace, load_evidence(workspace, design), design)
     if not saved(workspace):
         raise ReleaseError("design_world_missing", "the design has no saved world yet")
     _derive_policy_rows(workspace)
@@ -455,17 +507,29 @@ def seal_design(
             + "; ".join(added)
             + ". Enforce these rules in the handlers instead.",
         )
+    source_metadata: dict[str, JsonValue] = (
+        {"reviewed_source": design.reviewed_source.model_dump(include={"id", "digest"})}
+        if design.reviewed_source
+        else {}
+    )
+    suite_metadata = dict(source_metadata)
+    if design.template:
+        suite_metadata["template_suite"] = design.template.suite.digest
     out.parent.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(prefix=f".{out.name}.", dir=out.parent))
     try:
         environment_root, suite_root = release_view(workspace, staging)
+        environment_metadata = {
+            **(_provenance(design, environment_root) or {}),
+            **source_metadata,
+        }
         environment = seal_environment_release(
             environment_root,
             name=design.name,
             derived_from=f"release:{design.template.environment.digest}"
             if design.template
             else None,
-            metadata=_provenance(design, environment_root),
+            metadata=environment_metadata or None,
         )
         if drift := check_file_drift(suite_root, load_catalogue(suite_root)):
             raise ReleaseError("design_check_files_invalid", "; ".join(drift))
@@ -480,9 +544,7 @@ def seal_design(
             name=f"{design.name}_base",
             environment_root=environment_root,
             policy_profile=design.policy_profile,
-            metadata={"template_suite": design.template.suite.digest}
-            if design.template
-            else None,
+            metadata=suite_metadata or None,
             postgres_dsn=postgres_dsn,
         )
         out.mkdir(exist_ok=True)

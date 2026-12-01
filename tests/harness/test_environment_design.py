@@ -74,22 +74,41 @@ def _parked_checkpoint(workspace: Path) -> bytes:
         return None
 
     runtime = SimpleNamespace(
-        workspace=workspace, backend_name="", _checkpoint=nothing
+        workspace=workspace,
+        backend_name="",
+        _checkpoint=nothing,
+        job={"metadata": {"design": {"name": "desk", "attempt_id": "attempt-1"}}},
     )
     asyncio.run(HostedChatRuntime._park_design(runtime, []))
     return _workspace_archive(workspace)
 
 
+# The attempt a continued design runs as; a result counts only for the attempt that wrote it.
+ATTEMPT = "attempt-2"
+DONE = json.dumps({"status": "completed", "attempt_id": ATTEMPT})
+
+
 def _hosted_args(tmp_path: Path, workspace: Path) -> argparse.Namespace:
     job = tmp_path / "job.json"
     job.write_text(
-        json.dumps({"metadata": {"design": {"name": "desk", "resume_from": "job-1"}}})
+        json.dumps(
+            {
+                "metadata": {
+                    "design": {
+                        "name": "desk",
+                        "resume_from": "job-1",
+                        "attempt_id": ATTEMPT,
+                    }
+                }
+            }
+        )
     )
     return argparse.Namespace(
         job=str(job),
         releases=str(tmp_path / "releases"),
         workspace=str(workspace),
         documents=str(tmp_path / "documents"),
+        reviewed_snapshot=None,
     )
 
 
@@ -107,8 +126,8 @@ def test_a_continued_design_waits_for_its_answer_and_finishes(tmp_path, monkeypa
         stages.append(load_design(workspace).stage)
         (workspace / PENDING_QUESTION).unlink()
         (workspace / OUTPUT).mkdir()
-        (workspace / OUTPUT / RESULT).write_text(json.dumps({"status": "completed"}))
-        (workspace / FINISHED_MARKER).write_text(json.dumps({"status": "completed"}))
+        (workspace / OUTPUT / RESULT).write_text(DONE)
+        (workspace / FINISHED_MARKER).write_text(DONE)
 
     monkeypatch.setattr(hosted.time, "sleep", answered_while_waiting)
 
@@ -120,8 +139,8 @@ def test_a_design_this_attempt_completed_is_reported_again(tmp_path, monkeypatch
     workspace = tmp_path / "workspace"
     open_design(workspace, name="desk")
     (workspace / OUTPUT).mkdir()
-    (workspace / OUTPUT / RESULT).write_text(json.dumps({"status": "completed"}))
-    (workspace / FINISHED_MARKER).write_text(json.dumps({"status": "completed"}))
+    (workspace / OUTPUT / RESULT).write_text(DONE)
+    (workspace / FINISHED_MARKER).write_text(DONE)
     monkeypatch.setattr(
         hosted.time, "sleep", lambda _seconds: pytest.fail("it is already finished")
     )
@@ -179,7 +198,7 @@ def _template(package: str, root: Path, monkeypatch) -> tuple[Path, Path]:
         environment=ReleaseRef(digest=release.digest, name=release.name),
         policy_profile=profile,
         scenarios=[
-            SimpleNamespace(path=f"scenarios/{folder.name}")
+            SimpleNamespace(key=folder.name, path=f"scenarios/{folder.name}")
             for folder in sorted((suite / "scenarios").iterdir())
             if folder.is_dir()
         ],

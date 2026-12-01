@@ -1528,9 +1528,10 @@ def caller_scenario(
             "disclosure": "on_request",
         }
         for key, value in fixture.items()
-        # Origins and ``*_case`` values classify the fixture for the harness. They are control
+        # Origins and ``*_case`` values classify the fixture for the harness, and
+        # ``reviewed_source`` is the approved case the grader holds. They are control
         # metadata, not facts the simulated caller can know or disclose.
-        if key != "origin" and not str(key).endswith("_case")
+        if key not in ("origin", "reviewed_source") and not str(key).endswith("_case")
     ]
     return simulate.Scenario(
         name=name or "harness-voice",
