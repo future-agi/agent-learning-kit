@@ -446,7 +446,7 @@ def test_duplicate_environment_names_exit_2_and_list_ids(source, tmp_path, capsy
     error = capsys.readouterr().err
     assert 'Multiple environments' in error and 'agent' in error
     assert 'env-1' in error and 'env-2' in error
-    assert not {'create_agent', 'set_secret_values', 'create', 'run'} & set(fake.calls)
+    assert not {'upload_sources', 'upload_secret_file', 'create_agent', 'set_secret_values', 'create', 'run'} & set(fake.calls)
 
 
 def test_rerun_does_not_need_agent_definition(source, tmp_path):

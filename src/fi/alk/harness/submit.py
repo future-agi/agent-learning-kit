@@ -220,6 +220,16 @@ async def submit(*, source: Path, out: Path, name: str, count: int,
         _load_connection_env(source)
         plan = plan_secrets(source, os.environ)
         jobs = client.simulation.jobs
+        step = 'secrets'
+        environments = client.simulation.environments
+        matches = [env for env in environments.list() if _get(env, 'name') == name]
+        if len(matches) > 1:
+            ids = ', '.join(str(_get(env, 'id')) for env in matches)
+            print(f'Multiple environments named "{name}" found: {ids}. '
+                  'Use a unique environment name.', file=sys.stderr)
+            return 2
+        existing = matches[0] if matches else None
+        step = 'upload_source'
         with ExitStack() as stack:
             entries = list(_source_files(source, {p.resolve() for p in plan.files.values()}))
             if not entries:
@@ -231,15 +241,6 @@ async def submit(*, source: Path, out: Path, name: str, count: int,
         if not source_id:
             raise SubmitError(step)
         job_source = {'kind': 'archive', 'archive_artifact_id': source_id}
-        step = 'secrets'
-        environments = client.simulation.environments
-        matches = [env for env in environments.list() if _get(env, 'name') == name]
-        if len(matches) > 1:
-            ids = ', '.join(str(_get(env, 'id')) for env in matches)
-            print(f'Multiple environments named "{name}" found: {ids}. '
-                  'Use a unique environment name.', file=sys.stderr)
-            return 2
-        existing = matches[0] if matches else None
         selected = not existing and _choose_bundle(
             bundle, interactive=interactive, use_bundle=use_bundle, fresh_build=fresh_build)
         if selected:
