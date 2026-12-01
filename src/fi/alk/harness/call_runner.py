@@ -3407,7 +3407,7 @@ def _merge_beside_observer(calls: list[Call], from_spans: list[Call], written: l
     that a list from elsewhere leaves out."""
     if _observed_by_crewai(written):
         joined, spans = _others_first(calls, from_spans)
-        return _lend_only(joined, spans, _lends_beside_observer, _unlisted(calls, written))
+        return _lend_only(joined, spans, _lends_beside_observer, _unlisted(joined, written))
     return _merge_span_calls(calls, from_spans)
 
 
@@ -3499,7 +3499,8 @@ def _lend_only(
             delegated, parent, _place, _relationship = before[id(call)]
             call.delegated_to = delegated
             call.runtime_ids = {key: value for key, value in call.runtime_ids.items() if key != "parent_event_id"}
-            if parent:
+            # With a mark and a parent of its own it is lost to an added call, which changes no other's reading.
+            if parent and not delegated:
                 call.runtime_ids["parent_event_id"] = parent
     return _without_tracers(kept)
 

@@ -6,8 +6,10 @@ framework's instrumentation shapes them, so no framework has to be installed her
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
+import signal
 import subprocess
 import sys
 import textwrap
@@ -3985,6 +3987,49 @@ def test_no_more_calls_are_added_than_the_observer_has_beside_the_list(
     told = [Call(name="look", arguments=sent, result="Order" if same else "yes", at=1.0 + at) for at in range(listed)]
 
     assert len(_graded(_beside(tmp_path, spans, lines), told)) == count
+
+
+@contextlib.contextmanager
+def _ended_within(seconds: float):
+    def too_long(*_signal):
+        raise AssertionError("the reading did not end")
+
+    before = signal.signal(signal.SIGALRM, too_long)
+    signal.setitimer(signal.ITIMER_REAL, seconds)
+    try:
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, before)
+
+
+@pytest.mark.skipif(not hasattr(signal, "setitimer"), reason="needs a timer signal")
+@pytest.mark.parametrize("marks", [{}, {"delegated_to": "Billing", "parent_event_id": "b0"}], ids=["plain", "marked"])
+@pytest.mark.parametrize(("observed", "count"), [(1, 1), (2, 2), (3, 3)])
+def test_a_call_that_another_tracer_s_lone_span_could_be_is_not_added_beside_the_list(
+    tmp_path: Path, observed: int, count: int, marks: dict
+) -> None:
+    # The list leaves the observer's calls out. One of them may be the other tracer's: it stays that tracer's, as it
+    # was, and the calls it cannot be are added.
+    spans = """
+    with agent():
+        for at in range(%d):
+            with tool("look", f"Order {at}", order_id=f"A-{at}"):
+                pass
+    """ % observed
+    runtime = _beside(
+        tmp_path, spans,
+        [_observed("look", f"Order {at}", {"order_id": f"A-{at}"}, at=1.0 + at) for at in range(observed)],
+    )
+    _add(runtime, {"name": "look", "arguments": '{"id": "B-1"}', "output": "other", "source": "otel", "at": 1.0,
+                   "ended_at": 9.0, "event_id": "b1", "scope": "traceai_langchain", **marks})
+
+    with _ended_within(20):
+        listed = _graded(runtime, [Call(name="check", arguments={}, result="ok", at=1.0)])
+
+    assert sorted(call.name for call in listed) == ["check", *["look"] * count]
+    theirs = [call for call in listed if call.arguments == {"id": "B-1"}]
+    assert [call.delegated_to for call in theirs] == [marks.get("delegated_to", "")]
 
 
 def test_a_list_left_by_the_agent_s_own_file_gains_no_call_from_a_span(tmp_path: Path) -> None:
