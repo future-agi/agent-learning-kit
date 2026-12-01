@@ -148,13 +148,16 @@ def test_a_removed_scenario_is_dropped_and_moves_nothing(built, tmp_path):
     assert after == {key: split for key, split in before.items() if key != gone}
 
 
-def test_another_rules_split_is_refused_not_redecided(built, tmp_path):
-    def stale(suite: Path) -> None:
-        raw = json.loads((suite / SPLITS).read_text())
-        (suite / SPLITS).write_text(json.dumps({**raw, "rule": "futureagi.split.v0"}))
-
+def test_another_rules_split_loads_but_a_reseal_refuses_to_redecide_it(built, tmp_path):
+    suite = tmp_path / "suite"
+    shutil.copytree(built / "suite", suite)
+    raw = json.loads((suite / SPLITS).read_text())
+    (suite / SPLITS).write_text(json.dumps({**raw, "rule": "futureagi.split.v2"}))
+    _remanifest(suite)
+    load_suite_release(suite)  # loading reads the declared split and decides nothing
+    assert split_suite(suite) == raw["splits"]
     with pytest.raises(ReleaseError) as refused:
-        _edited(built, tmp_path, stale)
+        _reseal(built, suite)
     assert refused.value.code == "suite_splits_rule"
 
 
@@ -173,7 +176,7 @@ def test_an_unknown_split_value_is_refused(built, tmp_path):
     ("content", "code"),
     [
         ({"rule": splits.RULE, "splits": {"no-such-scenario": "test"}}, "suite_splits_invalid"),
-        ({"rule": "futureagi.split.v2", "splits": {}}, "suite_splits_rule"),
+        ({"rule": 2, "splits": {}}, "suite_splits_invalid"),
         ({"splits": {}}, "suite_splits_invalid"),
     ],
 )

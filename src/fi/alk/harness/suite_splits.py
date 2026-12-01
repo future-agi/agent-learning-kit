@@ -26,11 +26,15 @@ def dump_splits(splits: Mapping[str, str]) -> bytes:
     ).encode()
 
 
-def read_splits(root: Path, keys: set[str] | None = None) -> dict[str, str] | None:
-    """The split `root/splits.json` declares, or None when it has none (sealed before splits).
+def read_splits(
+    root: Path, keys: set[str] | None = None
+) -> tuple[str, dict[str, str]] | None:
+    """The rule and split `root/splits.json` declares, or None when it has none (sealed before
+    splits).
 
-    Refused: a malformed file, another rule's split (re-deciding it would move tasks), a value
-    other than train or test, and, given `keys`, a scenario outside them.
+    Refused: a malformed file, a value other than train or test, and, given `keys`, a scenario
+    outside them. Another rule's split is read as declared: only re-deciding it is refused
+    (`sealed_splits`).
     """
     path = root / SPLITS
     if not path.is_file():
@@ -42,16 +46,11 @@ def read_splits(root: Path, keys: set[str] | None = None) -> dict[str, str] | No
     if (
         not isinstance(raw, dict)
         or set(raw) != {"rule", "splits"}
+        or not isinstance(raw["rule"], str)
         or not isinstance(raw["splits"], dict)
     ):
         raise ReleaseError(
             "suite_splits_invalid", f'{SPLITS} must be {{"rule": ..., "splits": {{...}}}}'
-        )
-    if raw["rule"] != RULE:
-        raise ReleaseError(
-            "suite_splits_rule",
-            f"{SPLITS} was decided by rule {raw['rule']!r}; this kit applies {RULE!r} and "
-            "will not re-decide a split",
         )
     splits = raw["splits"]
     if bad := sorted(key for key, value in splits.items() if value not in (TRAIN, TEST)):
@@ -62,7 +61,7 @@ def read_splits(root: Path, keys: set[str] | None = None) -> dict[str, str] | No
         raise ReleaseError(
             "suite_splits_invalid", f"{SPLITS} names no scenario of this suite: {', '.join(unknown)}"
         )
-    return splits
+    return raw["rule"], splits
 
 
 def _tasks(root: Path, loaded: Sequence[tuple[Any, Any]]) -> list[Task]:
@@ -103,7 +102,14 @@ def sealed_splits(
                 f"a derived suite carries its parent's {SPLITS} unchanged",
             )
         return carried
-    return dump_splits(plan(_tasks(root, loaded), read_splits(root) or {}, seed=name).splits)
+    rule, assigned = read_splits(root) or (RULE, {})
+    if rule != RULE:
+        raise ReleaseError(
+            "suite_splits_rule",
+            f"{SPLITS} was decided by rule {rule!r}; this kit applies {RULE!r} and "
+            "will not re-decide a split",
+        )
+    return dump_splits(plan(_tasks(root, loaded), assigned, seed=name).splits)
 
 
 def split_suite(suite_root: str | Path) -> dict[str, str]:
@@ -125,4 +131,4 @@ def split_suite(suite_root: str | Path) -> dict[str, str]:
         loaded = [(entry, read_folder(root, Path(entry.path).name)) for entry in release.scenarios]
         return dict(plan(_tasks(root, loaded), {}, seed=release.name).splits)
     keys = {entry.key for entry in release.scenarios}
-    return {key: value for key, value in declared.items() if key in keys}
+    return {key: value for key, value in declared[1].items() if key in keys}
