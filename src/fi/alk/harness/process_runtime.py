@@ -2235,6 +2235,38 @@ def _dispatch_metadata(
 # never executed in this module's own test lane (§0: assumed on PATH, never required in tests).
 
 
+def preflight_host_engine_binaries(bundle: EnvironmentBundleV2) -> None:
+    """Reject missing local managed engines before building or starting any process."""
+    requirements = {
+        ManagedEngine.POSTGRES: (("postgres", "initdb"), "postgresql"),
+        ManagedEngine.REDIS: (("redis-server",), "redis"),
+        ManagedEngine.RABBITMQ: (("rabbitmq-server",), "rabbitmq"),
+    }
+    for process in bundle.processes:
+        if not isinstance(process, ManagedProcess):
+            continue
+        binaries, package = requirements[process.engine]
+        for binary in binaries:
+            if shutil.which(binary) is not None:
+                continue
+            message = (
+                f"{binary} not on PATH; install it (e.g. brew install {package}) "
+                "and add its bin directory to PATH"
+            )
+            diagnostic = HarnessDiagnostic.create(
+                stage=HarnessStage.BUILDING_ENVIRONMENT,
+                component="managed_engine",
+                code="host_engine_binary_missing",
+                message=message,
+                location=DiagnosticLocation(process=process.name),
+            )
+            raise ProcessRuntimeError(
+                "environment", "host_engine_binary_missing", message,
+                process=process.name, domain=FailureDomain.INFRASTRUCTURE,
+                diagnostics=(diagnostic,),
+            )
+
+
 def postgres_bootstrap_argv(
     *, data_dir: Path, credentials: EngineCredentials, pwfile: Path
 ) -> list[str]:
@@ -7988,7 +8020,9 @@ class ProcessRuntimeProvider:
         mem_observer: Callable[[], float | None] = _cgroup_memory_limit_gib,
         listener_probe: Callable[[int], bool] | None = None,
         generic_artifact_root: Path | None = None,
+        check_host_engine_binaries: bool = False,
     ) -> None:
+        self._check_host_engine_binaries = check_host_engine_binaries
         self._runner = runner
         self._sync_run = sync_run
         self._prober = prober
@@ -8074,6 +8108,9 @@ class ProcessRuntimeProvider:
         require_declared_user: bool | None = None,
     ) -> list[EnvironmentRuntime]:
         import asyncio
+
+        if self._check_host_engine_binaries:
+            preflight_host_engine_binaries(bundle)
 
         # None => use the construction-time default (WorldPool passes nothing; the hosted guest
         # constructs the provider with require_declared_user=False for Daytona's fixed-user sandbox).

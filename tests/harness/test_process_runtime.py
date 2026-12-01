@@ -11850,3 +11850,28 @@ def test_a_span_source_note_from_an_earlier_start_is_removed_before_the_process_
 
     assert captured["env"]["HARNESS_TOOL_TRACE"] + ".observing" == str(stale)
     assert not stale.exists()
+
+
+@pytest.mark.parametrize("engine,binary,package", [
+    ("postgres", "postgres", "postgresql"),
+    ("postgres", "initdb", "postgresql"),
+    ("redis", "redis-server", "redis"),
+    ("rabbitmq", "rabbitmq-server", "rabbitmq"),
+])
+def test_missing_managed_engine_binary_fails_before_provision(tmp_path, monkeypatch, engine, binary, package):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(pr.shutil, "which", lambda name: None if name == binary else "/usr/bin/" + name)
+    process = pr.ManagedProcess(name="store", kind="managed", user="svc-data", engine=engine, version="16" if engine == "postgres" else "7" if engine == "redis" else "3.13")
+    provider = pr.ProcessRuntimeProvider(check_host_engine_binaries=True)
+    with pytest.raises(pr.ProcessRuntimeError) as caught:
+        _provision_one(provider, SimpleNamespace(processes=[process]), tmp_path, tmp_path, tmp_path)
+    error = caught.value
+    assert error.code == "host_engine_binary_missing"
+    assert binary in str(error)
+    assert "brew install " + package in str(error)
+    assert "PATH" in str(error)
+    diagnostic, = error.diagnostics
+    assert diagnostic.code == error.code
+    assert diagnostic.domain is FailureDomain.INFRASTRUCTURE
+    assert not diagnostic.retryable

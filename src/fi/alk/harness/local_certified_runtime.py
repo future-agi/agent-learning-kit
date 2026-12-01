@@ -230,6 +230,7 @@ async def run_local_certified(
         # Validation reads a private copy, so the original handoff still exists here.  The
         # execution provider consumes and unlinks it on first provision, exactly like hosted.
         provider = ProcessRuntimeProvider(
+            check_host_engine_binaries=True,
             secrets_path=secrets,
             secret_purpose_map=purposes,
             user_resolver=(
