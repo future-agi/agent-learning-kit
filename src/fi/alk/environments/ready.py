@@ -90,6 +90,11 @@ def pack(sealed: Path) -> bytes:
 
 
 def _source(world: str) -> Path:
+    """The source folder of a ready world."""
+    if world not in READY_ENVIRONMENTS:
+        raise ReleaseError(
+            "ready_environment_unknown", f"{world} is not a ready environment"
+        )
     return Path(importlib.import_module(f"fi.alk.environments.{world}").__file__).parent
 
 
@@ -106,10 +111,6 @@ def write_splits(world: str) -> Path:
 
 def seal(world: str, out: Path, *, postgres_dsn: str) -> dict[str, Any]:
     """Build and seal one ready world, write its archive into `out` and return its list entry."""
-    if world not in READY_ENVIRONMENTS:
-        raise ReleaseError(
-            "ready_environment_unknown", f"{world} is not a ready environment"
-        )
     here = _source(world)
     with tempfile.TemporaryDirectory(prefix=f"ready-{world}-") as scratch:
         sealed = Path(scratch)
