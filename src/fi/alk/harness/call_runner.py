@@ -3523,6 +3523,10 @@ def _merge_beside_observer(calls: list[Call], from_spans: list[Call], written: l
     model called, and CrewAI's spans describe those calls: they lend, and add none but a call the observer recorded
     that a list from elsewhere leaves out."""
     if _observed_by_crewai(written):
+        if _nested_tools(from_spans):
+            # A call with CrewAI's span in another's handed work on. Each span has its own line, and the reading is as if
+            # no span were in another: of a call that handed nothing on, CrewAI's record is the line.
+            return _lend_only(calls, _crewai_s_records(from_spans), _lends_beside_observer)
         # As each ended, so that what a span is joined with does not depend on the file's order.
         from_spans = sorted(from_spans, key=_when_ended)
         joined, spans = _others_first(sorted(calls, key=_when_ended) if calls is written else calls, from_spans, written)
@@ -3552,6 +3556,10 @@ def _nested_tools(from_spans: list[Call]) -> set[str]:
     return {_tool_key(span.name) for span in from_spans if isinstance(span.trace_mark, _Nested)}
 
 
+def _crewai_s_records(from_spans: list[Call]) -> list[Call]:
+    return [span.trace_mark.inside if isinstance(span.trace_mark, _Around) else span for span in from_spans]
+
+
 def _crewai_s_own(from_spans: list[Call], written: list[Call]) -> tuple[list[Call], set[str]]:
     """The spans, with CrewAI's own in the place of another framework's that is around it, where the call is one the
     observer recorded: its words are what CrewAI's span is compared with, whatever the other recorded of the call. Never
@@ -3564,15 +3572,14 @@ def _crewai_s_own(from_spans: list[Call], written: list[Call]) -> tuple[list[Cal
     like = _of_lines([*crewai, *inside], observed)
     free = collections.Counter(_tool_key(line.name) for line in observed)
     free.subtract(_tool_key(span.name) for span in [*crewai, *inside] if id(span) in like)
-    nested = _nested_tools(from_spans)
     own: dict[int, Call] = {}
     for span, ours in zip(around, inside):
         tool = _tool_key(span.name)
         if id(ours) not in like:
             free[tool] -= 1
-        if id(ours) in like or free[tool] >= 0 or tool in nested:
+        if id(ours) in like or free[tool] >= 0:
             own[id(span)] = ours
-    return [own.get(id(span), span) for span in from_spans], nested | {_tool_key(span.name) for span in own.values()}
+    return [own.get(id(span), span) for span in from_spans], {_tool_key(span.name) for span in own.values()}
 
 
 def _when_ended(call: Call) -> tuple[float, float, str]:
@@ -3595,12 +3602,7 @@ def _others_first(
     before = {id(call): _where(call) for call in calls}
     passed = {id(call) for call in calls if call.transferred}
     of_another = [span for span in _of_another_call(calls, from_spans) if id(span) not in last]
-    # Of spans that nothing tells apart, the ones too many are then CrewAI's, which add no call.
-    nested = _nested_tools(from_spans)
-    later = sorted(
-        (span for span in from_spans if id(span) in last),
-        key=lambda span: _tool_key(span.name) in nested and _lends_beside_observer(span),
-    )
+    later = [span for span in from_spans if id(span) in last]
     joined = list(_merged([*calls, *of_another], others, later))
     # Once is enough: what is put back makes no other call a job (`_lend_only`).
     still = {id(call) for call in graded_calls(joined)}
@@ -3759,7 +3761,6 @@ def _lend_only(
     is one of ``unlisted``. A lend never takes a call out of the graded list."""
     graded = {id(call) for call in graded_calls(calls)}
     before = {id(call): _where(call) for call in calls}
-    passed = {id(call) for call in calls if call.transferred}
     ours = {id(call) for call in calls if call.source != evidence.SPAN}
     # Chosen before any span is joined: a call that could be several takes none that is another's.
     lines = _of_lines([span for span in from_spans if lends_only(span)], list(unlisted)) if unlisted else set()
@@ -3780,7 +3781,7 @@ def _lend_only(
     for call in kept:
         if id(call) in graded and id(call) not in still:
             delegated, parent, _place, _relationship = before[id(call)]
-            call.delegated_to, call.transferred = delegated, id(call) in passed
+            call.delegated_to = delegated
             call.runtime_ids = {key: value for key, value in call.runtime_ids.items() if key != "parent_event_id"}
             # With a mark and a parent of its own it is lost to an added call, which changes no other's reading.
             if parent and not delegated:
@@ -4183,7 +4184,8 @@ def _left_out(calls: Sequence[Call], written: list[Call], from_spans: list[Call]
             [dataclasses.replace(call, runtime_ids=dict(call.runtime_ids)) for call in some]
             for some in (of, sorted(from_spans, key=_when_ended))
         )
-        merged = _merged(*_others_first(ours, spans, written))
+        nested = _nested_tools(spans)
+        merged = _merged(*((ours, _crewai_s_records(spans)) if nested else _others_first(ours, spans, written)))
         # CrewAI's record of a call that the observer recorded stands for one of its calls, joined or not.
         return sum(_lends_beside_observer(call) and not isinstance(call.trace_mark, _Inside) for call in merged)
 

@@ -1246,6 +1246,12 @@ _MARK = {"delegated_to": "Shipping"}
 _ABOVE = {"parent_event_id": "run"}
 
 
+# CrewAI's line of a call that another framework's span of it is around, and that handed work on.
+_NESTED = {**_OURS, "scope": "traceai_crewai", "event_id": "nested", "at": 20.0, "ended_at": 21.0, "nested": True,
+           "delegated_to": "Billing"}
+
+
+@pytest.mark.parametrize("beside", ["", "another tool", "the tool"])
 @pytest.mark.parametrize("ours, theirs, kept", [
     # An agent run as a tool, called twice; the second call failed before its agent started.
     (_ABOVE, _MARK, {"ours-0", "ours-1"}),
@@ -1254,7 +1260,7 @@ _ABOVE = {"parent_event_id": "run"}
     (_MARK, {}, {"ours-0", "ours-1"}),
     ({}, {**_ABOVE, **_MARK}, {"ours-0", "ours-1"}),
 ])
-def test_a_fold_takes_no_call_out_of_the_graded_list(tmp_path, ours, theirs, kept) -> None:
+def test_a_fold_takes_no_call_out_of_the_graded_list(tmp_path, ours, theirs, kept, beside) -> None:
     failed = {"is_error": True, "output": "no agent"}
     above = {key: ours[key] for key in _ABOVE if key in ours}
     lines = [
@@ -1264,9 +1270,18 @@ def test_a_fold_takes_no_call_out_of_the_graded_list(tmp_path, ours, theirs, kep
         {**_THEIRS, "event_id": "theirs-1", "at": 4.9, "ended_at": 5.9, **failed},
     ]
 
+    if beside:
+        lines.append({**_NESTED, **({"name": "ask"} if beside == "another tool" else {})})
     graded = graded_calls(list(_callback(tmp_path, [], lines)))
+    read = {call.runtime_ids["event_id"] for call in graded}
+    if beside == "the tool":
+        # Nothing of the tool is folded: it reads as with no fold.
+        unfolded = graded_calls(list(call_runner.collect_seam_calls(_runtime(tmp_path, lines, ""), None, ())))
+        assert read == {call.runtime_ids["event_id"] for call in unfolded}
+        return
 
-    assert {call.runtime_ids["event_id"] for call in graded} == kept
+    assert read == kept | ({"nested"} if beside else set())
+    graded = [call for call in graded if call.runtime_ids["event_id"] != "nested"]
     assert sorted(call.ok for call in graded) == [False, True]
 
 

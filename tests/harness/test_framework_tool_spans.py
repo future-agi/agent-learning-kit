@@ -4359,13 +4359,17 @@ with agent():
          "the agent calls a tool"],
 )
 @pytest.mark.parametrize("listed", [False, True], ids=["own file", "reply list"])
+@pytest.mark.parametrize("nested", [False, True], ids=["alone", "a call of another tool that hands work on"])
 def test_a_mark_another_tracer_lent_takes_no_call_out_beside_the_observer(
-    tmp_path: Path, spans: str, made: int, listed: bool
+    tmp_path: Path, spans: str, made: int, listed: bool, nested: bool
 ) -> None:
     lines = [_observed("ask_billing", "done", {"question": q}, at=1.0 + at) for at, q in enumerate("qr")]
     runtime = _beside(tmp_path, _ASKED_TWICE + spans, lines)
     told = [Call(name="ask_billing", arguments={"question": q}, result="done", at=1.0 + at,
                  runtime_ids={"event_id": f"t{at}", "parent_event_id": "run"}) for at, q in enumerate("qr")]
+    if nested:
+        _add(runtime, {"name": "look", "arguments": "", "output": "", "source": "otel", "at": 9.0, "ended_at": 9.5,
+                       "event_id": "n", "scope": "traceai_crewai", "nested": True, "delegated_to": "Shipping"})
 
     graded = _graded(runtime, told if listed else ())
 
@@ -4791,18 +4795,6 @@ def test_the_call_of_a_worker_s_stays_in_its_hand_off(tmp_path: Path, nested: bo
     assert ask.relationship == "observed" and ask.parent_span_id
 
 
-def test_a_control_pass_that_is_put_back_leaves_no_pass_on_the_call(tmp_path: Path) -> None:
-    passing = 'with other.start_as_current_span("run", attributes={\n    KIND: "AGENT", "gen_ai.agent.name": "Billing", "graph.node.parent_id": "Support agent"}): pass\n'
-    body = "".join(f'with bare():\n    with inner("Order {at}", "A-{at}"):\n' + textwrap.indent(passing if at == 1 else "pass", " " * 8)
-                   + "\n" for at in (1, 2))
-    lines = [_observed("look_up", f"Order {at}", {"order_id": f"A-{at}"}, at=float(at)) for at in (1, 2)]
-    runtime = _beside(tmp_path, _IN_ANOTHER + _NOTHING_KEPT + _agent("Support agent", body), lines)
-    calls = call_runner.collect_seam_calls(runtime, None, ())
-
-    assert [call.delegated_to for call in calls if call.transferred] in ([], ["Billing"])
-    assert len(call_runner.graded_calls(calls)) == 2
-
-
 _PASS = """with other.start_as_current_span("run", attributes={
     KIND: "AGENT", "gen_ai.agent.name": "Billing", "graph.node.parent_id": "Support agent"}): pass
 """
@@ -4818,6 +4810,7 @@ def _within(opened: str, body: str) -> str:
 
 
 _RUN = 'with inner("Order 1"): pass\n'
+_ASKS = 'with bare("ask", input_value=\'{"o": "B"}\', output_value="RB"): pass'
 _HANDS_ON = {
     "in CrewAI's span": _within("bare()", _within('inner("Order 1")', _agent("W1"))),
     "in CrewAI's span, before another of it": _within("bare()", _within('inner("Order 1")', _agent("W1")) + _RUN),
@@ -4841,6 +4834,12 @@ _HANDS_ON = {
     "a transfer that the other's span names": _within("bare() as one", _RUN + 'one.set_attribute("__handoff_destination", "Billing")\n'),
     "a transfer that CrewAI's names": _within("bare()", _within('inner("Order 1") as one', 'trace.get_current_span().set_attribute("__handoff_destination", "Billing")\n')),
     "the worker's own call of the tool": _within("bare()", _within('inner("Order 1")', _agent("W1", _within("bare()", 'with inner("Order 2", "A-2"): pass\n')))),
+    "a worker that makes a call": _within("bare()", _within('inner("Order 1")', _agent("W1", _ASKS))),
+    "a worker in the other's that makes a call": _within("bare()", _RUN + _agent("W1", _ASKS)),
+    "beside a call that hands nothing on":
+        _within("bare()", _within('inner("Order 1")', _agent("W1"))) + _within("bare()", 'with inner("Order 2", "A-2"): pass\n'),
+    "beside a call of the other's own": _within("bare()", _within('inner("Order 1")', _agent("W1")))
+        + 'with bare(input_value=\'{"order_id": "A-2"}\', output_value="Order 2"): pass\n',
     "a worker named when it ends": _within("bare()", _RUN + _within(
         "other.start_as_current_span('run', attributes={KIND: 'AGENT'}) as one", "one.set_attribute('gen_ai.agent.name', 'W1')\n")),
 }

@@ -359,6 +359,78 @@
    "joined list": "Order 1 W1"
   }
  ],
+ "a worker that makes a call": [
+  {
+   "lines": "lB  in c1, c1 W1",
+   "alone": "Order 1 W1, RB placed",
+   "observed": "Order 1 W1, RB placed",
+   "listed": "Order 1 W1, RB placed",
+   "joined": "Order 1 W1, RB placed",
+   "joined list": "Order 1 W1"
+  },
+  {
+   "lines": "lB  in c1, c1 W1",
+   "alone": "Order 1 W1, RB placed",
+   "observed": "Order 1 W1, RB placed",
+   "listed": "Order 1 W1, RB placed",
+   "joined": "Order 1 W1, RB placed",
+   "joined list": "Order 1 W1"
+  }
+ ],
+ "a worker in the other's that makes a call": [
+  {
+   "lines": "c1 , l W1, lB  in l",
+   "alone": " W1, Order 1, RB placed",
+   "observed": " W1, Order 1, RB placed",
+   "listed": " W1, Order 1, RB placed",
+   "joined": " W1, Order 1, RB placed",
+   "joined list": "Order 1"
+  },
+  {
+   "lines": "c1 , l W1, lB  in l",
+   "alone": " W1 not graded, Order 1, RB placed",
+   "observed": " W1 not graded, Order 1, RB placed",
+   "listed": " W1 not graded, Order 1, RB placed",
+   "joined": " W1 not graded, Order 1, RB placed",
+   "joined list": "Order 1"
+  }
+ ],
+ "beside a call that hands nothing on": [
+  {
+   "lines": "c1 W1, l2 ",
+   "alone": "Order 1 W1, Order 2",
+   "observed": "Order 1 W1",
+   "listed": "Order 1 W1",
+   "joined": "Order 1 W1, Order 2",
+   "joined list": "Order 1 W1"
+  },
+  {
+   "lines": "c1 W1, l2 ",
+   "alone": "Order 1 W1 not graded, Order 2",
+   "observed": "Order 1 W1",
+   "listed": "Order 1 W1",
+   "joined": "Order 1 W1 not graded, Order 2",
+   "joined list": "Order 1 W1"
+  }
+ ],
+ "beside a call of the other's own": [
+  {
+   "lines": "c1 W1, l2 ",
+   "alone": "Order 1 W1, Order 2",
+   "observed": "Order 1, Order 2",
+   "listed": "Order 1 W1, Order 2",
+   "joined": "Order 1 W1, Order 2",
+   "joined list": "Order 1 W1"
+  },
+  {
+   "lines": "c1 W1, l2 ",
+   "alone": "Order 1 W1 not graded, Order 2",
+   "observed": "Order 1, Order 2",
+   "listed": "Order 1, Order 2",
+   "joined": "Order 1 W1 not graded, Order 2",
+   "joined list": "Order 1 W1"
+  }
+ ],
  "a worker named when it ends": [
   {
    "lines": "c1 , l run",

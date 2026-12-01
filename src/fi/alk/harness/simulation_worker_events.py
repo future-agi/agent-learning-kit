@@ -1035,6 +1035,7 @@ class _ToolSpans:
         ):
             self._launches.remove(launch)
         for inner, record in lines:
+            record["nested"] = True
             self._launched(record, record["output"], inner, record.get("agent_key"))
 
     def _forget_cleared_call(self) -> None:
@@ -1231,13 +1232,17 @@ class _ToolSpans:
         return record
 
     def _nested(self, record, span) -> None:
-        """Say of a line of CrewAI's that a tool's span of the same name is around its own: it has a line of its own only
-        where the call hands work or control on, or where another run in that span is the call's."""
-        outer = self._above(span.get_span_context().span_id, ("TOOL",))
+        """Say of a line of CrewAI's that its span is inside another framework's of a call that handed work or control
+        on: only there has each of them a line."""
+        outer = span
+        while outer is not None and _scope(outer).get("scope") == CREWAI_SCOPE:
+            outer = self._above(outer.get_span_context().span_id, ("TOOL",))
+            if outer is None or not _same_tool(outer, span):
+                return
         if (
-            record.get("scope") == CREWAI_SCOPE
-            and outer is not None
-            and _same_tool(outer, span)
+            outer is not span
+            and outer.get_span_context().span_id in self._apart
+            and "crewai" not in _scope(outer).get("scope", "").lower()
         ):
             record["nested"] = True
 
