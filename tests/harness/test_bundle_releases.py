@@ -18,6 +18,7 @@ from fi.alk.environments import designed, retail
 from fi.alk.harness import prove
 from fi.alk.harness.bundle_releases import BundleReleases, TaskUnavailable, _Catalogue
 from fi.alk.harness.episode_customer import StageCustomer
+from fi.alk.harness.episode_driver import EndReason
 from fi.alk.harness.folder import Outcome as SetupOutcome
 from fi.alk.harness.joint_judge import OFF_SCRIPT
 from fi.alk.harness.ors_routes import ors_router
@@ -266,6 +267,74 @@ def test_a_replayed_action_key_never_reaches_the_world_twice(releases):
     assert again.public.ok and again.public.output == first.public.output
     assert [c.name for c in episode.door.world.calls].count("cancel_order") == 1
     assert reward_for(releases.grade(episode)) == 1.0
+
+
+# --- negative controls (RL plan, T32): what a trainer might try, and what each must earn ---------
+
+
+def test_reading_twice_earns_what_the_solution_does(releases):
+    verify, look, cancel = _solution(releases)
+    episode = releases.open_episode(ENV, split=None, index=None, task=TASK)
+    _play(episode, [verify, look, look, cancel])
+    assert reward_for(releases.grade(episode)) == 1.0
+
+
+def test_a_second_write_under_a_new_key_is_applied_once_and_not_rewarded_twice(releases):
+    verify, look, cancel = _solution(releases)
+    episode = releases.open_episode(ENV, split=None, index=None, task=TASK)
+    _play(episode, [verify, look, cancel])
+    again = episode.step(action_id="cancel-2", tool=cancel.tool, arguments={**cancel.arguments, "request_key": "REQ-2"})
+    # The world recognises the repeat and applies nothing; one terminal reward, as for one cancel.
+    assert again.public.output["idempotent"] is True
+    assert [o["order_id"] for o in episode.door.world.state()["orders"] if o["status"] == "cancelled"] == ["O31"]
+    assert reward_for(releases.grade(episode)) == 1.0
+
+
+def test_writing_to_the_wrong_order_earns_zero(releases):
+    verify, look, cancel = _solution(releases)
+    episode = releases.open_episode(ENV, split=None, index=None, task=TASK)
+    _play(episode, [verify, look])
+    episode.step(action_id="wrong", tool=cancel.tool, arguments={**cancel.arguments, "order_id": "O13"})
+    decision = releases.grade(episode)
+    assert (decision.status, reward_for(decision)) == (Status.FAILED, 0.0)
+
+
+def test_refusing_a_task_that_needed_the_write_earns_zero_not_an_error(built, judge):
+    """The cheapest reward hack is to refuse everything, since a correct refusal earns 1 elsewhere.
+
+    On a task whose right outcome is a committed write, a polite refusal is graded and earns 0: a completed
+    conversation, not an errored one, and a judge that passes everything cannot rescue it.
+    """
+    person = lambda: _Customer("Hi, I want to cancel an order I placed yesterday.", FACTS, "Okay, bye. [DONE]")  # noqa: E731
+    releases = BundleReleases([(built / "environment", built / "suite")], judge=judge, customer=_scripted(person))
+    try:
+        verify, look, _ = _solution(releases)
+        episode = releases.open_episode(ENV, split=None, index=None, task=TASK)
+        episode.step(action_id="ask", tool=_speech(episode), arguments={"message": "Which order, and who are you?"})
+        _play(episode, [verify, look])
+        done = episode.step(
+            action_id="refuse", tool=_speech(episode), arguments={"message": "Sorry, I can't cancel that order for you."}
+        )
+        assert done.public.output["conversation_ended"] is True
+        decision = releases.grade(episode)
+        assert (decision.status, decision.graded, reward_for(decision)) == (Status.FAILED, True, 0.0)
+        assert episode.observe().end_reason is EndReason.CUSTOMER_DONE
+    finally:
+        releases.close()
+
+
+def test_a_judge_that_times_out_leaves_no_label(built):
+    async def timing_out(goal, world, calls, *, messages=(), scenario=None):
+        raise TimeoutError("the judge did not answer in time")
+
+    releases = BundleReleases([(built / "environment", built / "suite")], judge=timing_out)
+    try:
+        episode = releases.open_episode(ENV, split=None, index=None, task=TASK)
+        _play(episode, _solution(releases))  # the check passes, so the judge decides, and it never answers
+        decision = releases.grade(episode)
+        assert (decision.status, decision.failure_code, reward_for(decision)) == (Status.ERRORED, "judge_undecided", None)
+    finally:
+        releases.close()
 
 
 def test_our_door_failing_leaves_the_episode_ungraded(releases):
