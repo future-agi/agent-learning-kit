@@ -1077,10 +1077,11 @@ async def _auto(args: argparse.Namespace) -> int:
             )
             if status.stage is HarnessStage.COMPLETED:
                 return 2 if status.detail == "agent checks failed" else 0
-            if status.failure and status.failure.code in {
-                "runtime_compose_image_requires_container_runtime",
-                "runtime_dockerfile_unsupported",
-            }:
+            # Repair hides the specific code (the live gate ended generic), so key on the source shape.
+            if any((source / name).exists() for name in (
+                "compose.yml", "compose.yaml", "docker-compose.yml", "docker-compose.yaml",
+                "Dockerfile",
+            )):
                 print(
                     "this agent's Compose/Docker setup is not supported by the certified lane yet; "
                     "rerun with ALK_LEGACY_LANE=1",

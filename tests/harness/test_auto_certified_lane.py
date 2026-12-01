@@ -114,21 +114,24 @@ def test_certified_exit_status(auto_args, monkeypatch, stage, detail, expected):
     assert asyncio.run(cli._auto(auto_args)) == expected
 
 
-@pytest.mark.parametrize("code", [
-    "runtime_compose_image_requires_container_runtime", "runtime_dockerfile_unsupported",
-    "runtime_readiness_timeout",
-])
-def test_unsupported_runtime_hint(auto_args, monkeypatch, capsys, code):
+@pytest.mark.parametrize("marker", [None, "compose.yml", "docker-compose.yaml", "Dockerfile"])
+def test_unsupported_runtime_hint(auto_args, monkeypatch, capsys, marker):
+    # The live gate ended in generic_runtime_validation_failed after repair, not a compose code.
+    from pathlib import Path
+
+    if marker:
+        (Path(auto_args.path) / marker).write_text("")
+
     async def run(self, job, **kwargs):
         return status_for(job, "failed", failure={
-            "domain": "environment", "stage": "building_environment", "code": code,
-            "message": "runtime unavailable",
+            "domain": "environment", "stage": "validating_environment",
+            "code": "generic_runtime_validation_failed", "message": "readiness probe did not pass",
         })
 
     monkeypatch.setattr(HarnessExecutor, "run", run)
     assert asyncio.run(cli._auto(auto_args)) == 1
     assert capsys.readouterr().err == (
-        "" if code == "runtime_readiness_timeout" else
+        "" if marker is None else
         "this agent's Compose/Docker setup is not supported by the certified lane yet; "
         "rerun with ALK_LEGACY_LANE=1\n"
     )
