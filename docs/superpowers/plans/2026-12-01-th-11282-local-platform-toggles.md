@@ -638,3 +638,12 @@ Local session records gain `where: "local" | "platform"`, `bundle_digest` and, f
 - The eval changes (TH-11270).
 - Hosted `metadata.telemetry` not being set (found during checks). File it separately.
 - The platform calling back into a user-hosted environment.
+
+## Changes during execution
+
+- **2026-12-01, phase E:** the upload is the local **authoring tree**, not a bare bundle. Sandbox certification reads `contract.json`, `scenarios/` and `handlers/`, not only `environment-bundle/`.
+  - ALK uploads `contract.json`, `scenarios/`, `handlers/` and `schema.sql` (when present) plus `environment-bundle/`. It does not upload `runs/`, `generic-harness/` or any `runtime-validation.json`.
+  - Django checks the `environment-bundle/` subtree.
+  - After re-certification, the sandbox fails with `bundle_changed_by_certification` unless the certified bundle's digest equals the uploaded digest. This keeps "the exact local bundle runs".
+  - Affects E2, E3, E4 and F2.
+- **2026-12-01, phase A:** the simulation-mark hook is dropped only for an explicit `off`/`offline`, not for missing keys. Hosted sandboxes never carry `FI_*` keys.
