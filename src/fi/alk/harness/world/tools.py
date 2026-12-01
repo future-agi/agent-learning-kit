@@ -635,13 +635,43 @@ def _tables_the_source_lacks(
     return problems
 
 
+def _unnamed_in_material(cited: Any, contract: AgentContract | None, destination: Path) -> str | None:
+    """Why a new actor is refused during the build: none of its `named_in` sources is a rule of the agent or a file
+    of its material that holds the quoted words. None when one resolves (`grounding.resolve_sources`)."""
+    from types import SimpleNamespace
+
+    from ..grounding import agent_source_root, resolve_sources
+    from ..scenario import ScenarioSource
+
+    try:
+        sources = [ScenarioSource.model_validate(one) for one in cited or []]
+    except (TypeError, ValueError) as exc:
+        return f"Not added: `named_in` is a list of {{kind, ref, quote}}: {exc}"
+    sources = [one for one in sources if one.kind in ("rule", "file")]
+    why = "no rule or file was cited"
+    if sources:
+        results = resolve_sources(
+            SimpleNamespace(sources=sources), contract, destination, agent_source_root(destination)
+        )
+        if any(one["resolved"] is True for one in results):
+            return None
+        why = "; ".join(f"{one['ref'] or one['kind']}: {one['problem']}" for one in results)
+    return (
+        "Not added: an actor is added only where the agent's material names that person or their part. Send "
+        "`named_in` with a rule of the agent or a file of its material and the exact words that name them "
+        f"({why}). If the material names no one else, add no actor: an agent whose users are alone gets no cast."
+    )
+
+
 def world_actor_tools(
     destination: Path,
     contract: AgentContract | None = None,
     collections: Callable[[], list[str]] | None = None,
+    sourced: bool = False,
 ) -> list[Any]:
     """The tools that keep the environment's actors: for the build and the builder chat. `collections` reads the
-    world's collections while it is being built; without it they come from the saved source model."""
+    world's collections while it is being built; without it they come from the saved source model. `sourced` (the
+    build, where no person asks for anyone) adds a new actor only where the agent's material names them."""
     if not actors_on(current_actors_switch()):
         # Actors are off for this environment: none is offered, so none is kept.
         return []
@@ -665,6 +695,23 @@ def world_actor_tools(
     # Known before the call when the world is already built (the builder chat), so one request is one confirmation.
     listed = world_actions()
     records = world_records()
+    input_schema = actor_input_schema()
+    if sourced:
+        input_schema["properties"]["named_in"] = {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "kind": {"type": "string", "enum": ["rule", "file"]},
+                    "ref": {"type": "string"},
+                    "quote": {"type": "string"},
+                },
+                "required": ["kind", "quote"],
+            },
+            "description": "Where the agent's material names this person or their part, needed to add a new actor: "
+            "a `rule` of the agent (`quote` its exact words) or a `file` of its source or attached files (`ref` "
+            "file:<path>, `quote` the exact words that name them). Never saved on the actor",
+        }
 
     @tool(
         "add_actor",
@@ -697,12 +744,16 @@ def world_actor_tools(
         "scenario, so neither names one scenario's people."
         + (f" The world's actions: {', '.join(listed)}." if listed else "")
         + (f" Record changes: {', '.join(records)}." if records else ""),
-        actor_input_schema(),
+        input_schema,
     )
     async def add_actor(args: dict[str, Any]) -> dict[str, Any]:
         listing = load_actors(destination)
         current = listing.by_id().get(str(args.get("id") or ""))
-        given = {name: value for name, value in args.items() if name not in ("provenance", "share_actions")}
+        if sourced and current is None and (unnamed := _unnamed_in_material(args.get("named_in"), contract, destination)):
+            return _err(unnamed)
+        given = {
+            name: value for name, value in args.items() if name not in ("provenance", "share_actions", "named_in")
+        }
         confirmed = args.get("share_actions")
         # One action or a list of them; anything else confirms nothing.
         shared = (
@@ -2406,6 +2457,7 @@ def world_tools(
                 destination,
                 contract,
                 collections=lambda: list(getattr(getattr(world, "store", None), "collections", list)()),
+                sourced=True,
             ),
         ],
     )

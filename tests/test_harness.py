@@ -11304,6 +11304,48 @@ def test_aim_for_reports_the_default_share_and_takes_the_person_s_own(
     )
 
 
+def _named_in_material(root):
+    """An attached file that names the people these tests add, and the `named_in` that cites it."""
+    (root / "knowledge").mkdir(exist_ok=True)
+    (root / "knowledge" / "team.md").write_text("A reviewer or a manager approves records; a deputy acts for them.")
+    return [{"kind": "file", "ref": "file:team.md", "quote": "a reviewer or a manager approves records"}]
+
+
+def test_the_build_adds_an_actor_only_where_the_agent_s_material_names_them(tmp_path):
+    """During the build no person asks for anyone: a new actor needs a rule or a file of the agent's material that
+    holds the quoted words. An invented one, a quote the file lacks or an assumption is refused and nothing is saved;
+    an actor already listed can still be edited, and the builder chat keeps adding at the person's request."""
+    import asyncio
+
+    from fi.alk.harness.actors import load_actors
+    from fi.alk.harness.world.tools import world_actor_tools, world_tools
+
+    contract = AgentContract(agent="a", hard_constraints=["A refund over $500 needs a supervisor's approval"])
+    add = next(one.handler for one in world_tools(contract, tmp_path)[0].tools if one.name == "add_actor")
+    spouse = {"id": "partner", "name": "Jordan Lee", "role": "Spouse"}
+    named = _named_in_material(tmp_path)
+
+    refused = [
+        asyncio.run(add(spouse)),
+        asyncio.run(add({**spouse, "named_in": [{"kind": "file", "ref": "file:team.md", "quote": "a spouse helps"}]})),
+        asyncio.run(add({**spouse, "named_in": [{"kind": "assumption", "quote": "callers bring a spouse"}]})),
+    ]
+    assert all(one.get("is_error") and "names that person" in str(one) for one in refused)
+    assert all(one.id != "partner" for one in load_actors(tmp_path).actors)
+
+    supervisor = {"id": "supervisor", "name": "Ana Silva", "role": "Supervisor"}
+    rule = [{"kind": "rule", "quote": "needs a supervisor's approval"}]
+    assert not asyncio.run(add({**supervisor, "named_in": rule})).get("is_error")
+    assert not asyncio.run(add({"id": "deputy", "name": "Lee", "role": "Deputy", "named_in": named})).get("is_error")
+    assert not asyncio.run(add({"id": "supervisor", "goal": "Approves only with the order number"})).get("is_error")
+    chat = next(one.handler for one in world_actor_tools(tmp_path, contract) if one.name == "add_actor")
+    assert not asyncio.run(chat({**spouse, "id": "asked"})).get("is_error")
+    saved = {one.id: one for one in load_actors(tmp_path).actors}
+    assert {"supervisor", "deputy", "asked"} <= set(saved) and "partner" not in saved
+    assert saved["supervisor"].goal == "Approves only with the order number"
+    assert "named_in" not in saved["supervisor"].model_dump()
+
+
 def test_world_actors_are_offered_only_when_switched_on_and_kept_in_the_environment_s_list(
     tmp_path, monkeypatch
 ):
@@ -11332,7 +11374,8 @@ def test_world_actors_are_offered_only_when_switched_on_and_kept_in_the_environm
         "permitted_actions": ["records.approve"],
         "identities": {"records": "robin"},
     }
-    assert "records.approve" in asyncio.run(call("add_actor", reviewer))
+    named = _named_in_material(tmp_path)
+    assert "records.approve" in asyncio.run(call("add_actor", {**reviewer, "named_in": named}))
     assert "Not added" in asyncio.run(
         call("add_actor", {"id": "agent", "name": "x", "role": "y"})
     )
@@ -11344,6 +11387,7 @@ def test_world_actors_are_offered_only_when_switched_on_and_kept_in_the_environm
                 "name": "Lee",
                 "role": "Deputy",
                 "on_behalf_of": "reviewer",
+                "named_in": named,
             },
         )
     )
@@ -11748,7 +11792,9 @@ def test_the_builder_does_not_give_one_actor_s_own_action_to_a_second_until_the_
         "permitted_actions": ["records.approve"],
         "identities": {"records": "lee"},
     }
-    asyncio.run(call("add_actor", reviewer))
+    named = _named_in_material(tmp_path)
+    asyncio.run(call("add_actor", {**reviewer, "named_in": named}))
+    manager["named_in"] = named
 
     refused = asyncio.run(call("add_actor", manager))
     assert refused.startswith("Not added") and "records.approve is held only by Robin" in refused
@@ -11931,10 +11977,9 @@ def test_every_actor_gets_a_role_and_one_part_is_written_the_same_way(tmp_path):
     import asyncio
 
     from fi.alk.harness.actors import load_actors
-    from fi.alk.harness.world.tools import world_tools
+    from fi.alk.harness.world.tools import world_actor_tools
 
-    server = world_tools(AgentContract(agent="a"), tmp_path)[0]
-    add = next(one.handler for one in server.tools if one.name == "add_actor")
+    add = next(one.handler for one in world_actor_tools(tmp_path, AgentContract(agent="a")) if one.name == "add_actor")
 
     missing = asyncio.run(add({"id": "priya", "name": "Priya Sharma"}))
     asyncio.run(add({"id": "priya", "name": "Priya Sharma", "role": "Sales manager"}))
@@ -11961,13 +12006,13 @@ def test_a_role_matches_another_actor_s_whatever_its_spacing_and_never_the_actor
     import asyncio
 
     from fi.alk.harness.actors import Actor, ActorList, load_actors, save_actors
-    from fi.alk.harness.world.tools import world_tools
+    from fi.alk.harness.world.tools import world_actor_tools
 
     save_actors(
         tmp_path,
         ActorList(actors=[Actor(id="david", name="David Chen", role="Family  member")]),
     )
-    tools = world_tools(AgentContract(agent="a"), tmp_path)[0].tools
+    tools = world_actor_tools(tmp_path, AgentContract(agent="a"))
     add = next(one.handler for one in tools if one.name == "add_actor")
 
     # Alone in its part, an actor can correct its own role; then a new one in that part takes the corrected text.
@@ -12000,7 +12045,7 @@ def test_a_stored_role_with_odd_spacing_still_matches_a_new_one(tmp_path):
     import asyncio
 
     from fi.alk.harness.actors import Actor, ActorList, load_actors, save_actors
-    from fi.alk.harness.world.tools import world_tools
+    from fi.alk.harness.world.tools import world_actor_tools
 
     save_actors(
         tmp_path,
@@ -12008,7 +12053,7 @@ def test_a_stored_role_with_odd_spacing_still_matches_a_new_one(tmp_path):
             actors=[Actor(id="marcus", name="Marcus Vance", role="Store  manager")]
         ),
     )
-    tools = world_tools(AgentContract(agent="a"), tmp_path)[0].tools
+    tools = world_actor_tools(tmp_path, AgentContract(agent="a"))
     add = next(one.handler for one in tools if one.name == "add_actor")
 
     asyncio.run(add({"id": "ana", "name": "Ana Silva", "role": "store manager"}))
