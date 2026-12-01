@@ -33,7 +33,7 @@ def sandbox_root(tmp_path_factory) -> Path:
 
 @pytest.fixture(scope="module")
 def roster(sandbox_root) -> dict[str, str]:
-    return dict(split_suite(sandbox_root / "staged" / "suite").splits)
+    return dict(split_suite(sandbox_root / "staged" / "suite"))
 
 
 @pytest.fixture

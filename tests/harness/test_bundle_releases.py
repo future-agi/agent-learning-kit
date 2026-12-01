@@ -163,7 +163,7 @@ def test_discovery_follows_the_shared_split(releases, built):
     assert {(s.name, s.type.value) for s in releases.splits(ENV)} == {("train", "train"), ("test", "test")}
     train, test = releases.task_handles(ENV, "train"), releases.task_handles(ENV, "test")
     assert not set(train) & set(test)
-    assert set(train) | set(test) == set(split_suite(built / "suite").splits)
+    assert set(train) | set(test) == set(split_suite(built / "suite"))
     assert train == sorted(train)
     with pytest.raises(ValueError):
         releases.task_handles(ENV, "validation")
@@ -298,7 +298,7 @@ def test_a_task_that_cannot_be_prepared_is_refused(releases, monkeypatch, broken
 
 
 def test_a_supplied_roster_overrides_the_computed_split(built):
-    computed = split_suite(built / "suite").splits
+    computed = split_suite(built / "suite")
     left_out = sorted(computed)[0]
     # Every task on the other side of the computed split, and one left out of the lock.
     roster = {key: "test" if name == "train" else "train" for key, name in computed.items() if key != left_out}

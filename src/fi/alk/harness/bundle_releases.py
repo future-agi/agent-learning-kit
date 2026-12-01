@@ -239,7 +239,7 @@ class BundleReleases:
         scenarios = {entry.key: read_folder(suite_root, Path(entry.path).name) for entry in suite.scenarios}
         roster = rosters.get(environment.name)
         if roster is None:
-            splits = dict(split_suite(suite_root).splits)
+            splits = dict(split_suite(suite_root))
         else:
             # A roster that disagrees with the suite is a Platform/sandbox mismatch, never served around.
             if unknown := sorted(set(roster) - set(scenarios)):
