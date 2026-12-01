@@ -6,6 +6,8 @@ something it must *not* be able to do. Each test names the rule it protects.
 
 from __future__ import annotations
 
+import threading
+
 import pytest
 
 from fi.alk.harness.episode_driver import (
@@ -217,3 +219,64 @@ def test_an_episode_with_no_published_tools_can_do_nothing() -> None:
     assert episode.observe().tools == ()
     with pytest.raises(ToolNotPermitted):
         episode.step(action_id="a1", tool="refund")
+
+
+# --- crash and race boundaries (RL plan, PR 5) ------------------------------------------
+
+
+class _SlowDoor(_Door):
+    """A door whose calls take a while, and that notices if two ever run at once."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.inside = 0
+        self.overlapped = False
+        self.entered = threading.Event()
+        self.proceed = threading.Event()
+
+    def enter(self, call: ToolCall) -> Outcome:
+        self.inside += 1
+        self.overlapped |= self.inside > 1
+        self.entered.set()
+        self.proceed.wait(timeout=5)
+        self.inside -= 1
+        return super().enter(call)
+
+
+def test_two_actions_at_once_never_run_against_the_world_together() -> None:
+    door = _SlowDoor()
+    episode = _episode(door)
+    threads = [
+        threading.Thread(target=episode.step, kwargs={"action_id": f"a{i}", "tool": "refund", "arguments": {"order_id": "o1"}})
+        for i in range(2)
+    ]
+    for thread in threads:
+        thread.start()
+    door.entered.wait(timeout=5)
+    door.proceed.set()
+    for thread in threads:
+        thread.join(timeout=5)
+    assert not door.overlapped and len(door.calls) == 2
+
+
+def test_closing_during_a_write_lets_it_settle_then_freezes_once() -> None:
+    door = _SlowDoor()
+    released: list[str] = []
+    episode = _episode(door, release=lambda: released.append("world"))
+    writing = threading.Thread(
+        target=episode.step, kwargs={"action_id": "w1", "tool": "refund", "arguments": {"order_id": "o1"}}
+    )
+    writing.start()
+    door.entered.wait(timeout=5)
+    closing = threading.Thread(target=episode.close)
+    closing.start()
+    closing.join(timeout=0.2)
+    # The write is still in the world, so the world is not released under it.
+    assert closing.is_alive() and released == []
+    door.proceed.set()
+    writing.join(timeout=5)
+    closing.join(timeout=5)
+    assert len(door.calls) == 1 and released == ["world"]
+    assert episode.observe().closed
+    with pytest.raises(EpisodeClosed):
+        episode.step(action_id="w2", tool="refund", arguments={"order_id": "o1"})

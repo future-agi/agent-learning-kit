@@ -259,6 +259,21 @@ def test_a_reconnect_replays_rather_than_acting_twice() -> None:
     assert len(door.calls) == 1, "a reconnect must not reach the world a second time"
 
 
+def test_a_reused_task_id_asking_for_another_action_is_refused_before_it_runs() -> None:
+    """RL plan, PR 5: same key, changed arguments is a conflict, never a second action or a silent replay."""
+    door = _Door()
+    store = SessionStore()
+    session = _new(store)
+    create_episode(session, _episode(door))
+
+    first = _call(session, name="refund", arguments={"order_id": "o1"}, task_id="t1")
+    changed = _call(session, name="refund", arguments={"order_id": "o2"}, task_id="t1")
+
+    assert _result(changed)["ok"] is False and "different action" in _result(changed)["error"]
+    assert len(door.calls) == 1, "the conflicting request never reached the world"
+    assert _result(_call(session, name="", task_id="t1")) == _result(first), "the first action's result is kept"
+
+
 def test_a_bare_unknown_task_id_is_an_error_and_executes_nothing() -> None:
     """The reference's rule. Only an unknown id *with a tool name* is our extension."""
     door = _Door()

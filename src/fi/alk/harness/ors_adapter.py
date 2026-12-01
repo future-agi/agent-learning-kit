@@ -112,6 +112,8 @@ class Session:
     finished: bool = False
     # Completed action results (the `RunToolOutput` JSON), keyed by task_id, for replay.
     results: dict[str, str] = field(default_factory=dict)
+    # What each task_id asked for (tool and arguments), so a reused id that asks for something else is a conflict.
+    requests: dict[str, str] = field(default_factory=dict)
 
 
 class SessionStore:
@@ -286,6 +288,7 @@ def delete_episode(store: SessionStore, sid: str | None) -> dict[str, Any]:
             session.episode.close()
         session.episode = None
         session.results.clear()
+        session.requests.clear()
         session.deleted = True
     return {"sid": sid}
 
@@ -397,6 +400,11 @@ def call_events(
         return
     yield _event("task_id", action_id)
 
+    asked = json.dumps([name, dict(arguments or {})], sort_keys=True, default=str)
+    if name and session.requests.setdefault(action_id, asked) != asked:
+        # The same id for another action: refused before anything runs, and the first action's result is kept.
+        yield from _emit(json.dumps(run_tool_error(f"task_id {action_id} was already used for a different action")))
+        return
     if stored is None:
         try:
             body = _run_tool(session, action_id, name, arguments or {}, grade)
