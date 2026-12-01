@@ -3229,6 +3229,9 @@ def _fold_spans(from_spans: list[Call]) -> tuple[list[Call], dict[tuple[str, str
             if span is kept:
                 continue
             _lend_shared([span], [kept])
+            if (not kept.arguments or kept.input_omitted) and span.arguments and not span.input_omitted:
+                # Only the other tracer kept them whole: as it wrote them, and nothing else of its record.
+                kept.arguments, kept.input_omitted = span.arguments, False
             dropped.add(id(span))
             if span.runtime_ids.get("event_id"):
                 kept_as[span.runtime_ids["event_id"]] = kept.runtime_ids.get("event_id", "")

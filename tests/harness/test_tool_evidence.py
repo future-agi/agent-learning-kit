@@ -613,7 +613,11 @@ def _orders(calls) -> list[str]:
     ("two_at_once", ["A-1", "A-2"]),
     ("same_call_twice_at_once", ["A-1", "A-1"]),
     ("a_call_that_failed", ["missing"]),
+    ("a_failed_call_the_second_tracer_called_a_success", ["missing"]),
     ("a_call_inside_a_hand_off", ["A-1", "A-1"]),
+    # The transfer and the call the agent it names made: here the kit's line has no end, the other tracer's has one.
+    # (Its arguments hold the conversation as text, which is not read as values.)
+    ("a_control_pass", ["A-1", "None"]),
 ])
 def test_two_real_tracers_of_one_run_count_each_call_once(tmp_path, case, orders) -> None:
     # Lines the recorder wrote with traceai-langchain and a second real tracer on at once.
@@ -621,10 +625,44 @@ def test_two_real_tracers_of_one_run_count_each_call_once(tmp_path, case, orders
 
     assert _orders(calls) == orders
     assert {call.source for call in calls} == {SPAN}
-    # The kit's own tracer's record is the one kept: the second tracer saw the failed call as a success.
+    # The kit's own tracer's record is the one kept, its outcome too, whatever the second tracer said of it.
     ours = {line["event_id"] for line in _TWO_TRACERS[case] if line["scope"] == "traceai_langchain"}
     assert {call.runtime_ids["event_id"] for call in calls} == ours
-    assert all(call.ok is (case != "a_call_that_failed") for call in calls)
+    assert all(call.ok is ("failed" not in case) for call in calls)
+
+
+def test_the_recordings_hold_what_the_tests_above_are_about() -> None:
+    said = {line["scope"]: line["is_error"] for line in _TWO_TRACERS["a_failed_call_the_second_tracer_called_a_success"]}
+    assert said == {"traceai_langchain": True, "langsmith": False}
+    passes = {line["scope"]: line for line in _TWO_TRACERS["a_control_pass"] if line["name"] == "transfer_to_billing"}
+    assert passes["traceai_langchain"]["transfer"] is True and "ended_at" not in passes["traceai_langchain"]
+    assert "ended_at" in passes["langsmith"]
+
+
+@pytest.mark.parametrize("why, ours, theirs, arguments, cut", [
+    ("ours kept none", {"arguments": ""}, {"arguments": _A1001}, {"order_id": "A1001"}, False),
+    ("ours not whole", {"arguments": "{\"order_id\": \"A\"}", "input_omitted": True}, {"arguments": _A1001},
+     {"order_id": "A1001"}, False),
+    ("as that tracer wrote them", {"arguments": ""}, {"arguments": "{\"kwargs\": {\"id\": 1}}"}, {"kwargs": {"id": 1}}, False),
+    ("theirs is plain text", {"arguments": ""}, {"arguments": "A1001"}, {"raw": "A1001"}, False),
+    ("both whole", {}, {"arguments": "{\"kwargs\": 1}"}, {"order_id": "A1001"}, False),
+    ("ours is plain text, whole", {"arguments": "A1001"}, {"arguments": _A1001}, {"raw": "A1001"}, False),
+    ("theirs cut short", {"arguments": ""}, {"arguments": _A1001, "input_omitted": True}, {}, False),
+    ("both cut short", {"arguments": "{\"a\": 1}", "input_omitted": True}, {"arguments": _A1001, "input_omitted": True},
+     {"a": 1}, True),
+    ("ours cut short, theirs none", {"arguments": "{\"a\": 1}", "input_omitted": True}, {}, {"a": 1}, True),
+])
+def test_the_kits_line_takes_the_arguments_only_the_other_tracer_kept_whole(
+    tmp_path, why, ours, theirs, arguments, cut
+) -> None:
+    ours = {**_OURS, "output": "", "is_error": True, **ours}
+    theirs = {**_THEIRS, "output": "shipped", **theirs}
+
+    (call,) = _callback(tmp_path, [], [ours, theirs])
+
+    assert (call.arguments, call.input_omitted) == (arguments, cut)
+    # Arguments only: the line kept is the kit's, with its own outcome and result.
+    assert (call.runtime_ids["event_id"], call.ok, call.result) == ("ours", False, None)
 
 
 @pytest.mark.parametrize("case", list(_TWO_TRACERS))

@@ -89,6 +89,96 @@
     "source": "otel"
    }
   ],
+  "a_control_pass": [
+   {
+    "agent_key": "Support",
+    "agent_role": "Support",
+    "arguments": "{\"input\": \"{'order_id': 'A-1', 'runtime_state': {'messages': [HumanMessage(content='hello', additional_kwargs={}, response_metadata={}, id='20f9e7ca-c84f-4f02-8121-a010066e5478'), AIMessage(content='', additional_kwargs={}, response_metadata={}, id='88033636-48f2-4413-96a1-5937dddcb74f', tool_calls=[{'name': 'transfer_to_billing', 'args': {'order_id': 'A-1'}, 'id': 'call-0', 'type': 'tool_call'}])]}}\"}",
+    "at": 1796102991.127515,
+    "delegated_to": "billing",
+    "event_id": "8234240f67b05063",
+    "is_error": false,
+    "name": "transfer_to_billing",
+    "opened": true,
+    "output": "{\"output\": \"Command(graph='__parent__', update={'messages': [HumanMessage(content='hello', additional_kwargs={}, response_metadata={}, id='20f9e7ca-c84f-4f02-8121-a010066e5478'), AIMessage(content='', additional_kwargs={}, response_metadata={}, id='88033636-48f2-4413-96a1-5937dddcb74f', tool_calls=[{'name': 'transfer_to_billing', 'args': {'order_id': 'A-1'}, 'id': 'call-0', 'type': 'tool_call'}]), ToolMessage(content='Transferred to billing', name='transfer_to_billing', tool_call_id='call-0')]}, goto='billing')\"}",
+    "parent_span_id": "",
+    "relationship": "unknown",
+    "scope": "traceai_langchain",
+    "source": "otel",
+    "transfer": true
+   },
+   {
+    "arguments": "",
+    "at": 1796102991.127417,
+    "ended_at": 1796102991.178502,
+    "event_id": "c9a1de7896e6bec6",
+    "is_error": false,
+    "name": "transfer_to_billing",
+    "output": "",
+    "parent_span_id": "",
+    "relationship": "unknown",
+    "scope": "langsmith",
+    "source": "otel"
+   },
+   {
+    "agent_key": "Support",
+    "agent_role": "Support",
+    "arguments": "{\"input\": \"{'order_id': 'A-1'}\"}",
+    "at": 1796102991.191739,
+    "ended_at": 1796102991.242848,
+    "event_id": "cd39c98c65bb4cb5",
+    "is_error": false,
+    "name": "look_up_order",
+    "output": "{\"output\": \"content='Order A-1: shipped.' name='look_up_order' tool_call_id='call-0'\"}",
+    "parent_span_id": "",
+    "relationship": "unknown",
+    "scope": "traceai_langchain",
+    "source": "otel"
+   },
+   {
+    "arguments": "",
+    "at": 1796102991.191663,
+    "ended_at": 1796102991.242659,
+    "event_id": "9d8b8a6a40aa43fa",
+    "is_error": false,
+    "name": "look_up_order",
+    "output": "",
+    "parent_span_id": "",
+    "relationship": "unknown",
+    "scope": "langsmith",
+    "source": "otel"
+   }
+  ],
+  "a_failed_call_the_second_tracer_called_a_success": [
+   {
+    "agent_key": "Support",
+    "agent_role": "Support",
+    "arguments": "{\"input\": \"{'order_id': 'missing'}\"}",
+    "at": 1796102993.903765,
+    "ended_at": 1796102993.95695,
+    "event_id": "b4624051ca1a03d7",
+    "is_error": true,
+    "name": "look_up_order",
+    "output": "",
+    "parent_span_id": "",
+    "relationship": "unknown",
+    "scope": "traceai_langchain",
+    "source": "otel"
+   },
+   {
+    "arguments": "",
+    "at": 1796102993.903661,
+    "ended_at": 1796102993.956579,
+    "event_id": "89fcc3e98ba03b16",
+    "is_error": false,
+    "name": "look_up_order",
+    "output": "",
+    "parent_span_id": "",
+    "relationship": "unknown",
+    "scope": "langsmith",
+    "source": "otel"
+   }
+  ],
   "one_call": [
    {
     "agent_key": "Support",
