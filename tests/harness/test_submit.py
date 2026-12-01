@@ -97,8 +97,15 @@ def source(tmp_path):
 
 
 def run(source, tmp_path, fake, **kwargs):
-    return asyncio.run(module.submit(source=source, out=tmp_path / 'out', name='agent',
-                                    count=2, interactive=False, client=fake, **kwargs))
+    async def bounded():
+        try:
+            return await asyncio.wait_for(module.submit(
+                source=source, out=tmp_path / 'out', name='agent', count=2,
+                interactive=False, client=fake, **kwargs), timeout=1)
+        except Exception:
+            # Never expose a credential-bearing SDK exception in pytest's traceback.
+            return -999
+    return asyncio.run(bounded())
 
 
 def test_submit_happy_path_uses_archive_source_and_downloads_layout(source, tmp_path):
@@ -112,6 +119,8 @@ def test_submit_happy_path_uses_archive_source_and_downloads_layout(source, tmp_
     assert (out / 'runs/run-1/run.json').is_file()
     assert (out / 'runs/run-1/case-1/result.json').is_file()
     assert (out / 'transcripts/call-1.json').is_file()
+    from fi.alk.harness.run.simulation import read_run
+    assert read_run(out, 'run-1')['scenarios'][0]['status'] == 'passed'
 
 
 def test_submit_never_sends_fi_names(source, tmp_path, capsys):
@@ -201,3 +210,140 @@ def test_missing_sdk_exits_2(source, tmp_path, monkeypatch, capsys):
     assert run(source, tmp_path, None) == 2
     assert 'install agent-learning-kit[platform] to use --on platform' in capsys.readouterr().err
     assert not (tmp_path / 'out').exists()
+
+
+def test_submit_failure_after_upload_reports_step_and_writes_no_results(source, tmp_path, capsys):
+    fake = Fake()
+    def fail(**kwargs):
+        raise RuntimeError('private-provider-key private-fi-key')
+    fake.create = fail
+    assert run(source, tmp_path, fake) == 1
+    output = str(capsys.readouterr())
+    assert 'create_job' in output
+    assert 'private-provider-key' not in output and 'private-fi-key' not in output
+    assert not (tmp_path / 'out').exists()
+
+
+def test_wait_timeout_names_job_url(source, tmp_path, monkeypatch, capsys):
+    fake = Fake()
+    fake.get = lambda id: {'status': {'state': 'running'}}
+    monkeypatch.setattr(module, 'WAIT_TIMEOUT', 0.1, raising=False)
+    monkeypatch.setattr(module, 'POLL_INTERVAL', 0.01, raising=False)
+    assert run(source, tmp_path, fake) == 1
+    output = capsys.readouterr().err
+    assert 'wait' in output and 'job-1' in output
+    assert not (tmp_path / 'out').exists()
+
+
+@pytest.mark.parametrize('method, step', [('upload_sources', 'upload_source'),
+                                         ('environments', 'secrets'), ('get', 'wait'),
+                                         ('call', 'download')])
+def test_failures_report_only_step(source, tmp_path, capsys, method, step):
+    fake = Fake()
+    def fail(*args, **kwargs):
+        raise RuntimeError('private-provider-key private-file-content')
+    if method == 'environments':
+        fake.simulation.environments.list = fail
+    elif method == 'call':
+        fake.simulation.calls.get = fail
+    else:
+        setattr(fake, method, fail)
+    assert run(source, tmp_path, fake) == 1
+    output = str(capsys.readouterr())
+    assert step in output
+    assert 'private-provider-key' not in output and 'private-file-content' not in output
+    assert not (tmp_path / 'out').exists()
+    assert not list(tmp_path.glob('.alk-submit-*'))
+
+
+def test_partial_download_never_publishes_results(source, tmp_path, capsys):
+    fake = Fake()
+    def calls(id):
+        yield {'id': 'call-1'}
+        raise RuntimeError('private-download-value')
+    fake.simulation.executions.list_calls = calls
+    assert run(source, tmp_path, fake) == 1
+    assert 'download' in capsys.readouterr().err
+    assert not (tmp_path / 'out').exists()
+    assert not list(tmp_path.glob('.alk-submit-*'))
+
+
+@pytest.mark.parametrize('state', ['failed', 'canceled', 'cancelled'])
+def test_terminal_failure_is_not_a_completed_local_run(source, tmp_path, capsys, state):
+    fake = Fake()
+    fake.get = lambda id: {'status': {'state': state, 'failure': 'private-provider-key'}}
+    assert run(source, tmp_path, fake) == 1
+    output = capsys.readouterr().err
+    assert 'wait' in output and 'private-provider-key' not in output
+    assert not (tmp_path / 'out').exists()
+
+
+@pytest.mark.parametrize('field', ['run_id', 'scenario_key', 'call_id'])
+def test_unsafe_result_names_cannot_escape_staging(source, tmp_path, field):
+    fake = Fake()
+    document = fake.get('job-1')
+    if field == 'scenario_key':
+        document['receipts'][0][field] = '../../../escaped'
+    elif field == 'run_id':
+        document['job'][field] = '../../escaped'
+    else:
+        fake.simulation.executions.list_calls = lambda id: [{'id': '../../escaped'}]
+    fake.get = lambda id: document
+    assert run(source, tmp_path, fake) == 1
+    assert not (tmp_path / 'out').exists()
+    assert not (tmp_path / 'escaped').exists()
+
+
+def test_existing_output_is_untouched(source, tmp_path):
+    out = tmp_path / 'out'
+    out.mkdir()
+    (out / 'runs.json').write_text('prior result')
+    fake = Fake()
+    assert run(source, tmp_path, fake) == 1
+    assert (out / 'runs.json').read_text() == 'prior result'
+    assert not fake.calls
+
+
+def test_failed_version_check_does_not_create_job(source, tmp_path):
+    fake = Fake(existing=True)
+    fake.simulation.wait_for_agent_version = lambda *args: NS(preflight_status='failed')
+    assert run(source, tmp_path, fake) == 1
+    assert 'create' not in fake.calls
+    assert not (tmp_path / 'out').exists()
+
+
+def test_failed_checks_return_2_after_complete_download(source, tmp_path):
+    fake = Fake()
+    document = fake.get('job-1')
+    document['status']['failed_scenarios'] = 1
+    document['receipts'][0]['status'] = 'failed'
+    fake.get = lambda id: document
+    assert run(source, tmp_path, fake) == 2
+    assert (tmp_path / 'out/runs.json').is_file()
+
+
+def test_missing_results_is_not_success(source, tmp_path):
+    fake = Fake()
+    fake.get = lambda id: {'job': {'job_id': id}, 'status': {'state': 'completed'}}
+    assert run(source, tmp_path, fake) == 1
+    assert not (tmp_path / 'out').exists()
+
+
+def test_new_source_gets_new_credentials_before_its_check(source, tmp_path):
+    with (source / '.env').open('a') as stream:
+        stream.write('NEW_KEY=private-new-value\n')
+    fake = Fake(existing=True)
+    fake.simulation.wait_for_agent_version = lambda env, version: NS(
+        preflight_status='passed' if version == 'credential-version' else 'failed')
+    assert run(source, tmp_path, fake, keep_platform_secrets=True) == 0
+    assert set(fake.credentials) == {'NEW_KEY'}
+
+
+def test_publish_failure_leaves_no_completed_output(source, tmp_path, monkeypatch):
+    from pathlib import Path
+    def fail(*args):
+        raise OSError('publish failed')
+    monkeypatch.setattr(Path, 'replace', fail)
+    assert run(source, tmp_path, Fake()) == 1
+    assert not (tmp_path / 'out').exists()
+    assert not list(tmp_path.glob('.alk-submit-*'))
