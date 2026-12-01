@@ -271,7 +271,15 @@ class CallEvidence:
             state = self.world.state(table or None)
             if table:
                 return _say(_dump(state))
-            return _say(_dump({name: len(rows or []) for name, rows in state.items()}))
+            # A collection the agent's own state keeps may be a mapping or a single value, not only rows.
+            return _say(
+                _dump(
+                    {
+                        name: len(rows) if isinstance(rows, (list, tuple, dict)) else int(rows is not None)
+                        for name, rows in state.items()
+                    }
+                )
+            )
 
         @tool(
             "query_world",

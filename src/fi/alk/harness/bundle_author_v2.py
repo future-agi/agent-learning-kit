@@ -307,7 +307,8 @@ def _reuse_certified_bundle(
     world, seed = authoring / "world.sqlite", frozen / "seed"
     if (authoring / adopted_state.STATE_FILE).is_file():
         # The seed is the world with the agent's frozen state carried in, which is not the file itself. Compared
-        # by what it holds: a rebuilt SQLite file is not byte for byte the same.
+        # by what it holds (a rebuilt SQLite file is not byte for byte the same), and by the sealed record of how
+        # each carried collection reads back.
         stale = not _seed_carries_state(authoring, seed / "world.sqlite")
     else:
         stale = world.is_file() and (
@@ -1154,12 +1155,14 @@ def _clean_value(value: Any, depth: int = 0) -> None:
         raise AdoptedStateRejected("state.json holds a value JSON cannot carry")
 
 
-def _adopted_rows(authoring: Path) -> dict[str, tuple[list[dict[str, Any]], bool]]:
-    """Each collection of the agent's frozen state as the hosted world reads it back, with whether it is keyed.
+def _adopted_rows(authoring: Path) -> dict[str, tuple[list[dict[str, Any]], dict[str, str]]]:
+    """Each collection of the agent's frozen state as the hosted database holds it, with the shape it reads back in
+    (`adopted_state.shape_of`).
 
     The encoding is the store's own (`InProcessStore._rows`): a keyed group is its records with the key carried as
     ``_id``, a list its records, anything else a ``value``. Bounded, and every refusal is typed: the file comes
-    from the build and is not trusted."""
+    from the build and is not trusted. A group the encoding could not give back as written (records mixed with
+    plain values, a keyed record with its own ``_id``) is refused before it is encoded."""
     path = authoring / adopted_state.STATE_FILE
     try:
         if path.stat().st_size > adopted_state.MAX_STATE_BYTES:
@@ -1173,13 +1176,18 @@ def _adopted_rows(authoring: Path) -> dict[str, tuple[list[dict[str, Any]], bool
     groups = state if isinstance(state, dict) else ({} if state is None else {"state": state})
     if len(groups) > adopted_state.MAX_COLLECTIONS:
         raise AdoptedStateRejected(f"state.json holds more than {adopted_state.MAX_COLLECTIONS} collections")
-    held: dict[str, tuple[list[dict[str, Any]], bool]] = {}
+    held: dict[str, tuple[list[dict[str, Any]], dict[str, str]]] = {}
     total = 0
     for name, group in groups.items():
         name = str(name)
         _clean_name(name, "collection")
         if name.lower().startswith("sqlite_") or is_harness_table(name):
             raise AdoptedStateRejected(f"state.json collection {name[:40]!r} has a name the database reserves")
+        try:
+            # Before the encoding, which lets a record's own `_id` overwrite its key without a word.
+            shape = adopted_state.shape_of(group)
+        except adopted_state.AdoptedStateError as exc:
+            raise AdoptedStateRejected(f"state.json collection {name[:40]!r} {exc}") from exc
         rows = InProcessStore._rows(group)
         total += len(rows)
         if total > adopted_state.MAX_STATE_ROWS:
@@ -1193,7 +1201,7 @@ def _adopted_rows(authoring: Path) -> dict[str, tuple[list[dict[str, Any]], bool
             for column, value in row.items():
                 _clean_name(str(column), "field")
                 _clean_value(value)
-        held[name] = (rows, isinstance(group, dict))
+        held[name] = (rows, shape)
     if len({name.lower() for name in held}) != len(held):
         raise AdoptedStateRejected("state.json holds collections whose names differ only in case")
     return held
@@ -1217,10 +1225,10 @@ _ADOPTED_CELLS: dict[str, tuple[str, Any]] = {
 
 def _adopted_world(
     authoring: Path, scratch: Path
-) -> tuple[Path, list[str], dict[tuple[str, str], str]] | None:
+) -> tuple[Path, list[str], dict[tuple[str, str], str], dict[str, dict[str, str]]] | None:
     """The authoring world.sqlite plus a table for each collection of the agent's frozen state, built in ``scratch``;
-    with the names of the tables added and the declarations their text and JSON columns are read back by. None when
-    the world holds no frozen state.
+    with the names of the tables added, the declarations their text and JSON columns are read back by, and the shape
+    each added table reads back in (`adopted_state.shape_of`). None when the world holds no frozen state.
 
     A table the database already holds wins over a collection of the same name, as the authoring world's own
     ``state()`` has it. The column types are the ones `_json_type` gives the values, so a column the hosted import
@@ -1233,6 +1241,7 @@ def _adopted_world(
     target = scratch / "world.sqlite"
     created: list[str] = []
     declared: dict[tuple[str, str], str] = {}
+    shapes: dict[str, dict[str, str]] = {}
     try:
         with closing(sqlite3.connect(target)) as out:
             if base.is_file():
@@ -1243,7 +1252,8 @@ def _adopted_world(
                 for (name,) in out.execute("SELECT name FROM sqlite_master WHERE type='table'")
             }
             for name in sorted(collections):
-                rows, keyed = collections[name]
+                rows, shape = collections[name]
+                keyed = shape["kind"] in (adopted_state.KEYED, adopted_state.KEYED_VALUES)
                 if name in held.values():
                     continue
                 if name.lower() in held:
@@ -1282,6 +1292,8 @@ def _adopted_world(
                 )
                 held[name.lower()] = name
                 created.append(name)
+                # Only the tables made here: a collection a table of the world shadows reads back as that table.
+                shapes[name] = shape
             out.commit()
     except AdoptedStateRejected:
         raise
@@ -1289,7 +1301,7 @@ def _adopted_world(
         raise AdoptedStateRejected(
             f"state.json cannot be carried into the hosted seed ({type(exc).__name__})"
         ) from exc
-    return target, created, declared
+    return target, created, declared, shapes
 
 
 def _adopted_sql(world: Path, declared: dict[tuple[str, str], str], **options: Any) -> str:
@@ -1304,26 +1316,29 @@ def _adopted_sql(world: Path, declared: dict[tuple[str, str], str], **options: A
 
 
 def _carry_adopted_state(authoring: Path, seed: Path) -> str | None:
-    """Write the world with the frozen state's tables as ``seed/world.sqlite`` and return the DDL of the tables the
-    state added; None, and nothing written, when the world holds no frozen state."""
+    """Write the world with the frozen state's tables as ``seed/world.sqlite``, and beside it how each of those tables
+    reads back (`adopted_state.SHAPES_FILE`), and return the DDL of the tables the state added; None, and nothing
+    written, when the world holds no frozen state."""
     with tempfile.TemporaryDirectory(prefix="adopted-state-") as scratch:
         built = _adopted_world(authoring, Path(scratch))
         if built is None:
             return None
-        world, created, declared = built
+        world, created, declared, shapes = built
         ddl = _adopted_sql(world, declared, include_rows=False, only_tables=created)
         shutil.copy2(world, seed / "world.sqlite")
+        adopted_state.write_shapes(seed, shapes)
         return ddl
 
 
-def _adopted_state_sql(authoring: Path) -> str | None:
-    """The tables the frozen state adds to the world, and their rows, as SQL; None when there is no frozen state."""
+def _adopted_state_sql(authoring: Path) -> tuple[str, dict[str, dict[str, str]]] | None:
+    """The tables the frozen state adds to the world, and their rows, as SQL, with the shape each reads back in; None
+    when there is no frozen state."""
     with tempfile.TemporaryDirectory(prefix="adopted-state-") as scratch:
         built = _adopted_world(authoring, Path(scratch))
         if built is None:
             return None
-        world, created, declared = built
-        return _adopted_sql(world, declared, only_tables=created)
+        world, created, declared, shapes = built
+        return _adopted_sql(world, declared, only_tables=created), shapes
 
 
 def _same_world(first: Path, second: Path, declared: dict[tuple[str, str], str]) -> bool:
@@ -1331,13 +1346,28 @@ def _same_world(first: Path, second: Path, declared: dict[tuple[str, str], str])
     return _adopted_sql(first, declared) == _adopted_sql(second, declared)
 
 
+def _sealed_shapes(seed: Path) -> dict[str, dict[str, str]] | None:
+    """The shapes record sealed in a bundle's ``seed`` folder; None when it is missing or cannot be read, which never
+    matches what a build of an adopted world writes."""
+    try:
+        return adopted_state.read_shapes(seed)
+    except adopted_state.AdoptedStateError:
+        return None
+
+
 def _seed_carries_state(authoring: Path, sealed: Path) -> bool:
-    """Whether a sealed ``seed/world.sqlite`` is the authoring world with its frozen state carried in."""
+    """Whether a sealed ``seed/world.sqlite`` is the authoring world with its frozen state carried in, and the shapes
+    record beside it says what the frozen state's collections read back as. Rows alone cannot tell ``{"a": 1}`` from
+    ``{"a": {"value": 1}}``, so the record is compared on its own."""
     if not sealed.is_file():
         return False
     with tempfile.TemporaryDirectory(prefix="adopted-state-") as scratch:
         built = _adopted_world(authoring, Path(scratch))
-        return built is not None and _same_world(built[0], sealed, built[2])
+        return (
+            built is not None
+            and _same_world(built[0], sealed, built[2])
+            and _sealed_shapes(sealed.parent) == built[3]
+        )
 
 
 def _adopted_seed_sql(
@@ -1345,13 +1375,19 @@ def _adopted_seed_sql(
     *,
     source: Path | None = None,
     contract: dict[str, Any] | None = None,
+    seed: Path | None = None,
 ) -> tuple[str, list[str]]:
+    """The seed SQL and the authoring files it adopts. With frozen state and a ``seed`` folder, how each carried
+    collection reads back is written there too (`adopted_state.SHAPES_FILE`)."""
     sql, adopted = _world_seed_sql(authoring, source=source, contract=contract)
     carried = _adopted_state_sql(authoring)
     if carried is None:
         return sql, adopted
+    carried_sql, shapes = carried
+    if seed is not None:
+        adopted_state.write_shapes(seed, shapes)
     # The agent's own frozen state, which no branch above reads: after the schema and rows it adds to.
-    return sql + "\n" + carried, [*adopted, adopted_state.STATE_FILE]
+    return sql + "\n" + carried_sql, [*adopted, adopted_state.STATE_FILE]
 
 
 def _world_seed_sql(
@@ -5455,6 +5491,7 @@ def author_bundle_v2(
                 authoring_root,
                 source=source_root,
                 contract=contract_body,
+                seed=seed_dir,
             )
             seed_path.write_text(prefix + schema, encoding="utf-8")
             migrations = ["seed/world.sql"]
@@ -6073,9 +6110,18 @@ def _carried_world(authoring: Path, staging: Path) -> set[str]:
         # The sealed seed carries the agent's frozen state beside the world: it is rebuilt, never copied over.
         with tempfile.TemporaryDirectory(prefix="adopted-state-") as scratch:
             built = _adopted_world(authoring, Path(scratch))
-            if built is None or _same_world(built[0], sealed, built[2]):
+            if built is None:
                 return set()
-            rebuilt, created, declared = built
+            rebuilt, created, declared, shapes = built
+            if _sealed_shapes(staging / "seed") != shapes:
+                # Which tables a hosted world gives back keyed by id is sealed with the bundle; rows alone cannot show
+                # it changed, and a reseal does not rewrite it.
+                raise AdoptedStateRejected(
+                    "state.json changed how its collections are shaped since this bundle was built; "
+                    "build the environment again to carry it"
+                )
+            if _same_world(rebuilt, sealed, declared):
+                return set()
             # The schema is migrated as sealed: a collection, field or column type the state gained since would
             # fail every hosted seed. Only rows may change here.
             schema = staging / "seed" / "source-schema.sql"
@@ -6089,6 +6135,9 @@ def _carried_world(authoring: Path, staging: Path) -> set[str]:
             shutil.copy2(rebuilt, sealed)
         return {"seed/world.sqlite"}
     if sealed.is_file():
+        # A world that no longer keeps frozen state reads every table as its rows: a record of the shapes an earlier
+        # build carried would otherwise still speak for tables of the same names.
+        (staging / "seed" / adopted_state.SHAPES_FILE).unlink(missing_ok=True)
         if world.read_bytes() == sealed.read_bytes():
             return set()
         shutil.copy2(world, sealed)

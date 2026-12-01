@@ -59,6 +59,19 @@ class WorldUnavailable(WorldError):
     """
 
 
+class WorldStateInvalid(WorldUnavailable):
+    """A collection the world carries from the agent's own frozen state cannot be read back in the
+    shape it was authored in: a keyed collection with a row that has no key or two rows under one
+    key, or one value held as several rows.
+
+    Raised rather than letting one row silently win, and a kind of `WorldUnavailable` so a run
+    reports it as the environment's, never as a scenario's mistake. Its message starts with
+    ``code``.
+    """
+
+    code = "adopted_state_invalid"
+
+
 class WorldUsageError(WorldError):
     """A `put`, `change` or `drop` cannot be carried out as asked.
 

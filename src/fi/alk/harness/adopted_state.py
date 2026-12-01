@@ -1,10 +1,11 @@
 """Scenarios a world that keeps its data in the agent's own state cannot be graded on yet.
 
 A builder that adopts the agent's in-memory state freezes it as ``state.json`` beside the world. A
-hosted run reads the world back from its database as lists of rows, so a check written against
-the adopted collections (mappings keyed by id) cannot be trusted there. Until such checks can be
-proved on the hosted world, a scenario with any code check is left out of the validated set and
-says so; scenarios judged on the call itself are unaffected.
+hosted run reads the world back from its database as rows; the build seals how each carried
+collection was shaped (``SHAPES_FILE``), so a hosted world hands setup and ready the same mappings
+keyed by id the authoring world does. Until checks can be proved on the hosted world, a scenario
+with any code check is left out of the validated set and says so; scenarios judged on the call
+itself are unaffected.
 
 Kept free of heavy imports: the scenario index, the hosted run and the build all read it.
 """
@@ -22,6 +23,23 @@ STATE_FILE = "state.json"
 # The scenarios left out, in a built bundle (sealed with it) and, beside the generic-harness
 # artifacts, in the authoring folder the scenario index is written from.
 EXCLUDED_FILE = "excluded-scenarios.json"
+# How each collection the frozen state carried into the hosted seed reads back, in the bundle's
+# ``seed`` folder beside the seed it describes. A file of the bundle, so the bundle's digest covers
+# it: which tables a hosted world gives back keyed by id cannot change without changing the bundle.
+SHAPES_FILE = "adopted-state-shapes.json"
+SHAPES_VERSION = 1
+# The column a keyed collection's key is carried in (`InProcessStore.ID`).
+KEY_COLUMN = "_id"
+# The column a plain value is carried in (`InProcessStore._rows`).
+VALUE_COLUMN = "value"
+# A collection's shape: records keyed by id, plain values keyed by id, a list of records, a list of
+# plain values, or one plain value.
+KEYED = "keyed"
+KEYED_VALUES = "keyed_values"
+ROWS = "rows"
+VALUES = "values"
+SCALAR = "scalar"
+KINDS = frozenset({KEYED, KEYED_VALUES, ROWS, VALUES, SCALAR})
 
 CHECK_UNSUPPORTED = "adopted_state_check_unsupported"
 NOT_HOSTED = "adopted_state_not_hosted"
@@ -222,6 +240,87 @@ def refusal(selected: Mapping[str, Exclusion]) -> str:
         + "; ".join(item.message for _key, item in sorted(selected.items()))
         + ". Select scenarios judged on the call itself."
     )
+
+
+def shape_of(group: Any) -> dict[str, str]:
+    """How one collection of the frozen state reads back from the rows `InProcessStore._rows` makes of it.
+
+    Per collection, never per record: changed records leave it as it was. An empty collection reads back
+    as records (``{}`` keyed, ``[]`` a list). A collection that mixes records with plain values, or a keyed
+    record that carries its own ``_id`` field (the column its key travels in), could not be read back as it
+    was written, so it is refused rather than guessed at."""
+    if isinstance(group, dict):
+        records = [value for value in group.values() if isinstance(value, dict)]
+        if records and len(records) != len(group):
+            raise AdoptedStateError(
+                "mixes records with plain values under its keys, so it cannot be read back in that shape"
+            )
+        if any(KEY_COLUMN in record for record in records):
+            raise AdoptedStateError(
+                f"has a record with its own {KEY_COLUMN} field, the column its key is carried in"
+            )
+        return {"kind": KEYED if records or not group else KEYED_VALUES}
+    if isinstance(group, list):
+        records = [item for item in group if isinstance(item, dict)]
+        if records and len(records) != len(group):
+            raise AdoptedStateError("mixes records with plain values, so it cannot be read back in that shape")
+        return {"kind": ROWS if records or not group else VALUES}
+    return {"kind": SCALAR}
+
+
+def write_shapes(seed: Path, shapes: Mapping[str, Mapping[str, str]]) -> Path:
+    """Write how each carried collection reads back beside the seed, the same bytes for the same shapes."""
+    path = Path(seed) / SHAPES_FILE
+    body = {"version": SHAPES_VERSION, "collections": {name: dict(shape) for name, shape in shapes.items()}}
+    path.write_text(json.dumps(body, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+    return path
+
+
+def read_shapes(seed: Path) -> dict[str, dict[str, str]] | None:
+    """How each carried collection reads back, from the record sealed in ``seed``; None when there is none,
+    which is every world that does not keep its data in the agent's own state. A record that cannot be read
+    is an error, never a world read back as plain tables."""
+    path = Path(seed) / SHAPES_FILE
+    if not path.is_file():
+        return None
+    try:
+        body = json.loads(path.read_text(encoding="utf-8"))
+        if body["version"] != SHAPES_VERSION:
+            raise ValueError(f"version {body['version']!r}")
+        shapes = {str(name): {"kind": str(shape["kind"])} for name, shape in body["collections"].items()}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise AdoptedStateError(f"{SHAPES_FILE} cannot be read: {type(exc).__name__}") from exc
+    unknown = sorted(name for name, shape in shapes.items() if shape["kind"] not in KINDS)
+    if unknown:
+        raise AdoptedStateError(f"{SHAPES_FILE} names a shape it does not know for {unknown[0][:40]!r}")
+    return shapes
+
+
+def read_back(table: str, rows: Sequence[Mapping[str, Any]], shape: Mapping[str, str]) -> Any:
+    """One carried collection as the authoring world gives it, from the rows the hosted database holds.
+
+    A keyed collection is ``{key: record}``, with the key column taken out of each record exactly once (a
+    record cannot carry a field of that name: `shape_of` refuses it). A row with no key, or two rows under
+    one key, is an error rather than one of them silently winning; so is more than one row for one value."""
+    kind = shape["kind"]
+    if kind == ROWS:
+        return list(rows)
+    if kind == VALUES:
+        return [row.get(VALUE_COLUMN) for row in rows]
+    if kind == SCALAR:
+        if len(rows) > 1:
+            raise AdoptedStateError(f"{table[:40]!r} holds one value, but the database holds {len(rows)} rows for it")
+        return rows[0].get(VALUE_COLUMN) if rows else None
+    held: dict[Any, Any] = {}
+    for row in rows:
+        key = row.get(KEY_COLUMN)
+        if key is None:
+            raise AdoptedStateError(f"{table[:40]!r} is keyed by {KEY_COLUMN}, but a row has none")
+        if key in held:
+            raise AdoptedStateError(f"{table[:40]!r} is keyed by {KEY_COLUMN}, but more than one row has the same one")
+        record = {column: value for column, value in row.items() if column != KEY_COLUMN}
+        held[key] = record.get(VALUE_COLUMN) if kind == KEYED_VALUES else record
+    return held
 
 
 def not_hosted_message(excluded: Sequence[Exclusion]) -> str:

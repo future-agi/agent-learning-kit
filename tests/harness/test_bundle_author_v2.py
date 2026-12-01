@@ -5798,6 +5798,48 @@ def test_a_reseal_that_leaves_every_scenario_out_of_an_adopted_state_world_is_re
     assert not (authoring / "generic-harness" / adopted_state.EXCLUDED_FILE).exists()
 
 
+def test_the_record_of_which_carried_tables_are_keyed_is_inside_the_bundle_seal(tmp_path: Path) -> None:
+    from fi.alk.harness import adopted_state
+    from fi.alk.harness.bundle_author_v2 import _files
+    from fi.alk.harness.process_preflight import PreflightError, _verify_digest, _verify_path_safety
+
+    _source, authoring, _contract = _chat_tools_build(tmp_path)
+    bundle = authoring / "environment-bundle"
+    manifest = load_bundle_v2(bundle)
+    # A sealed bundle's digest is over its manifest and every file it lists, as `_files` lists them.
+    assert seal_bundle_v2(manifest) == manifest.digest
+
+    def sealed_with(kind: str) -> str:
+        # Where a build writes it: beside the seed it describes.
+        adopted_state.write_shapes(bundle / "seed", {"orders": {"kind": kind}})
+        files = _files(bundle)
+        assert f"seed/{adopted_state.SHAPES_FILE}" in {record.path for record in files}
+        return seal_bundle_v2(manifest.model_copy(update={"files": files}))
+
+    keyed = sealed_with("keyed")
+
+    # Read back as rows instead of keyed by id: another bundle.
+    assert sealed_with("rows") != keyed
+    assert sealed_with("keyed") == keyed
+    assert keyed != manifest.digest
+
+    # Preflight holds a bundle to the files it lists: the record cannot be changed after the seal, nor left unlisted.
+    record =f"seed/{adopted_state.SHAPES_FILE}"
+    files = _files(bundle)
+    sealed = manifest.model_copy(update={"files": files})
+    sealed = sealed.model_copy(update={"digest": seal_bundle_v2(sealed)})
+    assert sealed.digest == keyed
+    assert _verify_digest(bundle, sealed) == files
+    _verify_path_safety(bundle, files)
+    adopted_state.write_shapes(bundle / "seed", {"orders": {"kind": "rows"}})
+    with pytest.raises(PreflightError) as changed:
+        _verify_digest(bundle, sealed)
+    assert (changed.value.code, changed.value.message) == ("bundle_file_changed", record)
+    with pytest.raises(PreflightError) as unlisted:
+        _verify_path_safety(bundle, [one for one in files if one.path != record])
+    assert (unlisted.value.code, unlisted.value.message) == ("bundle_file_unlisted", record)
+
+
 @pytest.mark.parametrize("persisted", [False, True])
 def test_a_reseal_compiles_the_tool_a_contract_edit_adds(
     tmp_path: Path, persisted: bool

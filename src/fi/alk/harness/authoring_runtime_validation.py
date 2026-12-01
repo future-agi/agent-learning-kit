@@ -39,6 +39,7 @@ from . import (
 )
 from .contract import AgentContract
 from .prove import JUDGED_CODES
+from .world.errors import WorldStateInvalid
 from .world.snapshot import world_state_digest
 from .catalogue import load_catalogue
 from .certification import CheckStatus
@@ -155,6 +156,17 @@ def _adopted_state_error(exc, *, code: str | None = None) -> "RuntimeValidationE
             ),
         ),
     )
+
+
+def _state_invalid_error(failure, where: str) -> "RuntimeValidationError | None":
+    """The environment-owned failure when a setup or ready phase stopped because a collection the world carries from
+    the agent's own frozen state could not be read back in its authored shape (`WorldStateInvalid`); None for any other
+    phase failure. Typed `adopted_state_invalid`, so no scenario repair runs."""
+    from . import adopted_state
+
+    if failure.code != "world_unavailable" or not failure.message.startswith(f"{WorldStateInvalid.code}:"):
+        return None
+    return _adopted_state_error(adopted_state.AdoptedStateError(f"{where}: {failure.message}"))
 
 
 def _exclusion_counts(authoring: Path, validated: int) -> dict:
@@ -1316,6 +1328,9 @@ async def validate_once(
                         audit_context={"scenario_key": scenario.scenario_key, "world_index": against.world_index, "stage": "validation"},
                     )
                     if result.failure:
+                        invalid = _state_invalid_error(result.failure, f"{scenario.scenario_key}: {name}")
+                        if invalid is not None:
+                            raise invalid
                         raise RuntimeValidationError(
                             phase, f"{scenario.scenario_key}: {name}: {result.failure}"
                         )
@@ -1648,6 +1663,20 @@ async def validate_once(
                 ),
                 diagnostics=exc.diagnostics,
                 cause=exc.cause,
+            )
+            raise validation_error from None
+        except WorldStateInvalid as exc:
+            # A world made over a sealed record of the carried state that cannot be read: the environment's, typed,
+            # so no scenario repair runs.
+            from . import adopted_state
+
+            typed = _adopted_state_error(
+                adopted_state.AdoptedStateError(str(exc).removeprefix(f"{WorldStateInvalid.code}: "))
+            )
+            validation_error = RuntimeValidationError(
+                typed.phase,
+                outbound.redact_outbound_text(str(typed), extra_secret_values=secret_values),
+                diagnostics=typed.diagnostics,
             )
             raise validation_error from None
         except Exception as exc:

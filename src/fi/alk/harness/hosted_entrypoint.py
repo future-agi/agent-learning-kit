@@ -39,6 +39,7 @@ from typing import Any, Callable, Protocol, Sequence
 from pydantic import ValidationError
 
 from ..providers.agent import _redact
+from . import adopted_state
 from . import observability
 from . import outbound as ob
 from . import user_files
@@ -93,6 +94,7 @@ from .scenario_source import (
     bundle_has_scenarios,
 )
 from .usage import UsageJournal, UsageReporter
+from .world.errors import WorldStateInvalid
 from .world.handle import HostedWorld
 from .world.stores.postgres import attached_world_store
 
@@ -766,10 +768,21 @@ class ProcessWorldFactory:
         from .world.observation import load_observations
 
         self._work_directory = work_directory
+        self._bundle_dir = bundle_dir
         self._observations = load_observations(bundle_dir)
         # A release's scenario code is authored with its environment, so it runs isolated; a
         # submitted agent's runs as it always did.
         self._from_release = bundle_dir is not None and _composed_from_release(bundle_dir)
+
+    def _adopted_shapes(self) -> dict[str, dict[str, str]] | None:
+        """The sealed record of the collections this bundle carried from the agent's own frozen state; None for
+        any other bundle. One that cannot be read leaves the world unusable, as the environment's fault."""
+        if self._bundle_dir is None:
+            return None
+        try:
+            return adopted_state.read_shapes(self._bundle_dir / "seed")
+        except adopted_state.AdoptedStateError as exc:
+            raise WorldStateInvalid(f"{WorldStateInvalid.code}: {exc}") from None
 
     async def create(self, runtime: EnvironmentRuntime, *, rng: random.Random) -> World:
         from .world.observation import http_endpoints
@@ -777,6 +790,7 @@ class ProcessWorldFactory:
         endpoint = _find_postgres_endpoint(runtime)
         build_output = await asyncio.to_thread(load_build_output, self._work_directory)
         row_counts = row_counts_for_capability(build_output, endpoint.capability)
+        shapes = await asyncio.to_thread(self._adopted_shapes)
         # The world's own SQL runs as its role; the harness keeps its own address for a snapshot and a restore.
         store = attached_world_store(endpoint)
         return await asyncio.to_thread(
@@ -789,6 +803,7 @@ class ProcessWorldFactory:
             endpoints=http_endpoints(runtime),
             observations=self._observations,
             isolated=self._from_release,
+            adopted_shapes=shapes,
         )
 
 

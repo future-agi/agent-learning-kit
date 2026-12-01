@@ -72,6 +72,7 @@ from .world.errors import (
     WorldQueryRejected,
     WorldReadOnly,
     WorldReservedName,
+    WorldStateInvalid,
     WorldStateTooLarge,
     WorldUnavailable,
     WorldUsageError,
@@ -777,6 +778,10 @@ class _PhaseCrashed(Exception):
         self.cause = cause
 
 
+# The most of a phase worker's `WorldStateInvalid` message carried back: its code and the collection it names fit.
+_WORLD_MESSAGE_CHARS = 240
+
+
 async def _invoke(
     fn: Callable[..., object],
     *args: object,
@@ -854,6 +859,7 @@ async def _invoke(
                 error_types = {
                     error.__name__: error
                     for error in (
+                        WorldStateInvalid,
                         WorldUnavailable,
                         WorldStateTooLarge,
                         WorldReadOnly,
@@ -863,6 +869,14 @@ async def _invoke(
                         WorldError,
                     )
                 }
+                if result.get("world_error") == WorldStateInvalid.__name__:
+                    # A kind of WorldUnavailable, so the environment's; its message keeps the typed code. Only a
+                    # message that starts with that code is carried, and only so much of it: scenario code can
+                    # raise the same error with text of its own.
+                    message = str(result.get("world_message") or "")
+                    if not message.startswith(f"{WorldStateInvalid.code}: "):
+                        message = f"{WorldStateInvalid.code}: {phase} worker raised it"
+                    raise WorldStateInvalid(message[:_WORLD_MESSAGE_CHARS])
                 raise error_types.get(result.get("world_error"), RuntimeError)(
                     f"{phase} worker raised {result['error']}"
                 )
