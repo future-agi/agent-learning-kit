@@ -5365,17 +5365,66 @@ def test_a_shown_word_is_not_the_models_setting(tmp_path, root, tries, model, re
 @pytest.mark.parametrize(
     "text, word, line",
     [
-        pytest.param('p.a("--m", metavar="MODEL_NAME", default="gpt-4o")\n', "MODEL_NAME", 1, id="two-words"),
-        pytest.param('p.a("--m", metavar="LLM", default="gpt-4o")\n', "LLM", 1, id="llm"),
-        pytest.param("p.a('--m', metavar='MODEL', default='gpt-4o')\n", "MODEL", 1, id="single-quotes"),
-        pytest.param('p.a("--m", metavar=r"MODEL", default="gpt-4o")\n', "MODEL", 1, id="string-prefix"),
-        pytest.param('p.a("--m", metavar = "MODEL", default = "gpt-4o")\n', "MODEL", 1, id="spaces"),
-        pytest.param('@click.option("--m", metavar="MODEL", default="gpt-4o")\n', "MODEL", 1, id="decorator"),
-        pytest.param('g(f("--m", metavar="MODEL", default="gpt-4o"))\n', "MODEL", 1, id="nested"),
-        pytest.param('p.a(\n    "--m",\n    metavar="MODEL", default="gpt-4o",\n)\n', "MODEL", 3, id="wrapped"),
-        pytest.param('p.a("--m",\r\n  metavar="MODEL", default="gpt-4o")\r\n', "MODEL", 2, id="crlf"),
-        pytest.param('f(metavar=' + " " * 60 + '"MODEL", default="gpt-4o")\n', "MODEL", 1, id="many-spaces"),
-        pytest.param('); p.a(metavar="MODEL", default="gpt-4o")\n', "MODEL", 1, id="after-an-unbalanced-bracket"),
+        pytest.param(
+            'p.a("--m", metavar="MODEL_NAME", default="gpt-4o")\n',
+            "MODEL_NAME",
+            1,
+            id="two-words",
+        ),
+        pytest.param(
+            'p.a("--m", metavar="LLM", default="gpt-4o")\n', "LLM", 1, id="llm"
+        ),
+        pytest.param(
+            "p.a('--m', metavar='MODEL', default='gpt-4o')\n",
+            "MODEL",
+            1,
+            id="single-quotes",
+        ),
+        pytest.param(
+            'p.a("--m", metavar=r"MODEL", default="gpt-4o")\n',
+            "MODEL",
+            1,
+            id="string-prefix",
+        ),
+        pytest.param(
+            'p.a("--m", metavar = "MODEL", default = "gpt-4o")\n',
+            "MODEL",
+            1,
+            id="spaces",
+        ),
+        pytest.param(
+            '@click.option("--m", metavar="MODEL", default="gpt-4o")\n',
+            "MODEL",
+            1,
+            id="decorator",
+        ),
+        pytest.param(
+            'g(f("--m", metavar="MODEL", default="gpt-4o"))\n', "MODEL", 1, id="nested"
+        ),
+        pytest.param(
+            'p.a(\n    "--m",\n    metavar="MODEL", default="gpt-4o",\n)\n',
+            "MODEL",
+            3,
+            id="wrapped",
+        ),
+        pytest.param(
+            'p.a("--m",\r\n  metavar="MODEL", default="gpt-4o")\r\n',
+            "MODEL",
+            2,
+            id="crlf",
+        ),
+        pytest.param(
+            "f(metavar=" + " " * 60 + '"MODEL", default="gpt-4o")\n',
+            "MODEL",
+            1,
+            id="many-spaces",
+        ),
+        pytest.param(
+            '); p.a(metavar="MODEL", default="gpt-4o")\n',
+            "MODEL",
+            1,
+            id="after-an-unbalanced-bracket",
+        ),
     ],
 )
 def test_a_default_after_a_shown_word_is_the_model(root, text, word, line):
@@ -5385,7 +5434,9 @@ def test_a_default_after_a_shown_word_is_the_model(root, text, word, line):
 def _listed(above):
     """A wrapped call in a list opened ``above`` lines above it, and the line it starts on."""
     return (
-        "params = [\n" + "    1,\n" * (above - 1) + '    click.Option(\n        ["--x"],\n'
+        "params = [\n"
+        + "    1,\n" * (above - 1)
+        + '    click.Option(\n        ["--x"],\n'
         '        metavar="MODEL",\n        default="gpt-4o",\n    ),\n]\n'
     ), above + 1
 
@@ -5393,10 +5444,30 @@ def _listed(above):
 @pytest.mark.parametrize(
     "text, line, expected",
     [
-        pytest.param('p.a("--m", default="gpt-4o", metavar="MODEL")\n', 1, "keep unread unread", id="last"),
-        pytest.param('p.a(\n    "--m",\n    metavar="MODEL",\n    default="gpt-4o",\n)\n', 1, "unnamed unread unread", id="first-line"),
-        pytest.param('p.a("--m", metavar="MODEL", type=str, default="gpt-4o")\n', 1, "keep unread unread", id="an-argument-between"),
-        *(pytest.param(*_listed(above), "unnamed unread unread", id=f"in-a-list-{above}-above") for above in (18, 19, 20, 21)),
+        pytest.param(
+            'p.a("--m", default="gpt-4o", metavar="MODEL")\n',
+            1,
+            "keep unread unread",
+            id="last",
+        ),
+        pytest.param(
+            'p.a(\n    "--m",\n    metavar="MODEL",\n    default="gpt-4o",\n)\n',
+            1,
+            "unnamed unread unread",
+            id="first-line",
+        ),
+        pytest.param(
+            'p.a("--m", metavar="MODEL", type=str, default="gpt-4o")\n',
+            1,
+            "keep unread unread",
+            id="an-argument-between",
+        ),
+        *(
+            pytest.param(
+                *_listed(above), "unnamed unread unread", id=f"in-a-list-{above}-above"
+            )
+            for above in (18, 19, 20, 21)
+        ),
     ],
 )
 def test_a_shown_word_is_refused_as_the_setting(root, text, line, expected):
@@ -5406,8 +5477,18 @@ def test_a_shown_word_is_refused_as_the_setting(root, text, line, expected):
 @pytest.mark.parametrize(
     "text, line, expected",
     [
-        pytest.param('p.a(\n    "--m",\n    metavar="MODEL",\n    default="gpt-4o",\n)\n', 3, "unread unread", id="wrapped"),
-        pytest.param('p.a(\n    "--m",\n    metavar="MODEL"\n)\n', 3, "unread unread", id="no-comma"),
+        pytest.param(
+            'p.a(\n    "--m",\n    metavar="MODEL",\n    default="gpt-4o",\n)\n',
+            3,
+            "unread unread",
+            id="wrapped",
+        ),
+        pytest.param(
+            'p.a(\n    "--m",\n    metavar="MODEL"\n)\n',
+            3,
+            "unread unread",
+            id="no-comma",
+        ),
     ],
 )
 def test_a_shown_word_alone_on_its_line_is_not_read(root, text, line, expected):
@@ -5428,41 +5509,175 @@ _MODEL_BODY = 'metavar="MODEL", default="gpt-4o"'
 @pytest.mark.parametrize(
     "file, text, line, expected",
     [
-        pytest.param("llm.py", 'metavar = "OPENAI_MODEL"\n', 1, NO_VALUE, id="a-variable"),
-        pytest.param("llm.py", 'dest = "OPENAI_MODEL"\n', 1, NO_VALUE, id="another-variable"),
-        pytest.param("llm.py", 'a, metavar = "OPENAI_MODEL", "x"\n', 1, NO_VALUE, id="a-tuple-of-variables"),
-        pytest.param("llm.py", 'X = { metavar = "OPENAI_MODEL" }\n', 1, NO_VALUE, id="in-braces"),
-        pytest.param("llm.py", 'x = [metavar="OPENAI_MODEL"]\n', 1, NO_VALUE, id="in-square-brackets"),
-        pytest.param("llm.py", '(metavar="OPENAI_MODEL")\n', 1, NO_VALUE, id="in-parentheses"),
-        pytest.param("llm.py", 'f(x); metavar = "OPENAI_MODEL"\n', 1, NO_VALUE, id="after-a-call"),
-        pytest.param("llm.py", 'f(  # metavar=\n    "OPENAI_MODEL", "gpt-4o")\n', 1, "unnamed keep keep", id="in-a-comment"),
-        pytest.param("llm.py", 'class A(Base, metavar="OPENAI_MODEL"): ...\n', 1, NO_VALUE, id="a-class"),
+        pytest.param(
+            "llm.py", 'metavar = "OPENAI_MODEL"\n', 1, NO_VALUE, id="a-variable"
+        ),
+        pytest.param(
+            "llm.py", 'dest = "OPENAI_MODEL"\n', 1, NO_VALUE, id="another-variable"
+        ),
+        pytest.param(
+            "llm.py",
+            'a, metavar = "OPENAI_MODEL", "x"\n',
+            1,
+            NO_VALUE,
+            id="a-tuple-of-variables",
+        ),
+        pytest.param(
+            "llm.py", 'X = { metavar = "OPENAI_MODEL" }\n', 1, NO_VALUE, id="in-braces"
+        ),
+        pytest.param(
+            "llm.py",
+            'x = [metavar="OPENAI_MODEL"]\n',
+            1,
+            NO_VALUE,
+            id="in-square-brackets",
+        ),
+        pytest.param(
+            "llm.py", '(metavar="OPENAI_MODEL")\n', 1, NO_VALUE, id="in-parentheses"
+        ),
+        pytest.param(
+            "llm.py", 'f(x); metavar = "OPENAI_MODEL"\n', 1, NO_VALUE, id="after-a-call"
+        ),
+        pytest.param(
+            "llm.py",
+            'f(  # metavar=\n    "OPENAI_MODEL", "gpt-4o")\n',
+            1,
+            "unnamed keep keep",
+            id="in-a-comment",
+        ),
+        pytest.param(
+            "llm.py",
+            'class A(Base, metavar="OPENAI_MODEL"): ...\n',
+            1,
+            NO_VALUE,
+            id="a-class",
+        ),
         pytest.param("llm.py", f"def read({_BODY}): ...\n", 1, LOOKED_UP, id="def"),
-        pytest.param("llm.py", f"def  read({_BODY}): ...\n", 1, LOOKED_UP, id="def-two-spaces"),
-        pytest.param("llm.py", f"async def read({_BODY}): ...\n", 1, LOOKED_UP, id="async-def"),
-        pytest.param("llm.py", f"def read(\n    {_BODY},\n): ...\n", 2, LOOKED_UP, id="def-wrapped"),
-        pytest.param("llm.py", "def " + "a" * 100 + f"({_BODY}): ...\n", 1, LOOKED_UP, id="def-a-long-name"),
-        pytest.param("llm.py", f"def f[T]({_BODY}): ...\n", 1, LOOKED_UP, id="def-type-parameter"),
-        pytest.param("llm.py", f"def moélé({_BODY}): ...\n", 1, LOOKED_UP, id="def-an-accent"),
-        pytest.param("llm.py", f"f(lambda {_BODY}: 1)\n", 1, "unnamed keep keep", id="lambda"),
-        pytest.param("llm.py", f"f(lambda a, {_BODY}: 1)\n", 1, "unnamed keep keep", id="lambda-second"),
-        pytest.param("llm.py", f'f(lambda a="b", {_BODY}: 1)\n', 1, "unnamed keep keep", id="lambda-after-a-string"),
-        pytest.param("llm.py", f'f(lambda a="b:c", {_BODY}: 1)\n', 1, "unnamed keep keep", id="lambda-a-colon-in-a-string"),
-        pytest.param("llm.py", f'f(lambda a={{1: 2}}, {_BODY}, x=1: 1)\n', 1, LOOKED_UP, id="lambda-a-colon"),
-        pytest.param("llm.py", f"f(lambda session, request, context, temperature=0.7, top_p=0.9, timeout=30, {_BODY}, x=1: 1)\n", 1, LOOKED_UP, id="lambda-long"),
-        pytest.param("llm.py", f"f(\n    lambda a,\n    b,\n    c,\n    {_BODY}, x=1: 1)\n", 5, LOOKED_UP, id="lambda-wrapped"),
-        pytest.param("llm.py", f"f(lambda x,  # note: here\n  {_BODY}, x=1: 1)\n", 2, LOOKED_UP, id="lambda-a-comment"),
-        pytest.param("llm.go", 'const (\n\tmetavar = "OPENAI_MODEL"\n)\n', 2, NO_VALUE, id="go"),
-        pytest.param("llm.js", 'const read = (metavar = "OPENAI_MODEL") => process.env[metavar] ?? "gpt-4o"\n', 1, NOT_BESIDE, id="javascript-arrow"),
-        pytest.param("llm.ts", 'const m = process.env[(metavar = "OPENAI_MODEL")] ?? "gpt-4o"\n', 1, NOT_BESIDE, id="typescript-parentheses"),
-        pytest.param("llm.sh", '(\n  metavar="OPENAI_MODEL"\n)\n', 2, NO_VALUE, id="shell"),
-        pytest.param("llm.sh", 'M=$(metavar="OPENAI_MODEL"; echo hi)\n', 1, NO_VALUE, id="shell-dollar"),
-        pytest.param("llm.sh", 'A=(metavar="OPENAI_MODEL")\n', 1, NO_VALUE, id="shell-array"),
-        pytest.param("llm.scala", 'def read(metavar = "OPENAI_MODEL")\n', 1, NO_VALUE, id="scala"),
-        pytest.param("llm.cpp", 'std::string read(const char* metavar = "OPENAI_MODEL", const char* d = "gpt-4o");\n', 1, NOT_BESIDE, id="cpp"),
-        pytest.param("llm.ini", 'pat = ^(foo\nmetavar = "OPENAI_MODEL"\n', 2, NO_VALUE, id="ini"),
+        pytest.param(
+            "llm.py", f"def  read({_BODY}): ...\n", 1, LOOKED_UP, id="def-two-spaces"
+        ),
+        pytest.param(
+            "llm.py", f"async def read({_BODY}): ...\n", 1, LOOKED_UP, id="async-def"
+        ),
+        pytest.param(
+            "llm.py",
+            f"def read(\n    {_BODY},\n): ...\n",
+            2,
+            LOOKED_UP,
+            id="def-wrapped",
+        ),
+        pytest.param(
+            "llm.py",
+            "def " + "a" * 100 + f"({_BODY}): ...\n",
+            1,
+            LOOKED_UP,
+            id="def-a-long-name",
+        ),
+        pytest.param(
+            "llm.py", f"def f[T]({_BODY}): ...\n", 1, LOOKED_UP, id="def-type-parameter"
+        ),
+        pytest.param(
+            "llm.py", f"def moélé({_BODY}): ...\n", 1, LOOKED_UP, id="def-an-accent"
+        ),
+        pytest.param(
+            "llm.py", f"f(lambda {_BODY}: 1)\n", 1, "unnamed keep keep", id="lambda"
+        ),
+        pytest.param(
+            "llm.py",
+            f"f(lambda a, {_BODY}: 1)\n",
+            1,
+            "unnamed keep keep",
+            id="lambda-second",
+        ),
+        pytest.param(
+            "llm.py",
+            f'f(lambda a="b", {_BODY}: 1)\n',
+            1,
+            "unnamed keep keep",
+            id="lambda-after-a-string",
+        ),
+        pytest.param(
+            "llm.py",
+            f'f(lambda a="b:c", {_BODY}: 1)\n',
+            1,
+            "unnamed keep keep",
+            id="lambda-a-colon-in-a-string",
+        ),
+        pytest.param(
+            "llm.py",
+            f"f(lambda a={{1: 2}}, {_BODY}, x=1: 1)\n",
+            1,
+            LOOKED_UP,
+            id="lambda-a-colon",
+        ),
+        pytest.param(
+            "llm.py",
+            f"f(lambda session, request, context, temperature=0.7, top_p=0.9, timeout=30, {_BODY}, x=1: 1)\n",
+            1,
+            LOOKED_UP,
+            id="lambda-long",
+        ),
+        pytest.param(
+            "llm.py",
+            f"f(\n    lambda a,\n    b,\n    c,\n    {_BODY}, x=1: 1)\n",
+            5,
+            LOOKED_UP,
+            id="lambda-wrapped",
+        ),
+        pytest.param(
+            "llm.py",
+            f"f(lambda x,  # note: here\n  {_BODY}, x=1: 1)\n",
+            2,
+            LOOKED_UP,
+            id="lambda-a-comment",
+        ),
+        pytest.param(
+            "llm.go", 'const (\n\tmetavar = "OPENAI_MODEL"\n)\n', 2, NO_VALUE, id="go"
+        ),
+        pytest.param(
+            "llm.js",
+            'const read = (metavar = "OPENAI_MODEL") => process.env[metavar] ?? "gpt-4o"\n',
+            1,
+            NOT_BESIDE,
+            id="javascript-arrow",
+        ),
+        pytest.param(
+            "llm.ts",
+            'const m = process.env[(metavar = "OPENAI_MODEL")] ?? "gpt-4o"\n',
+            1,
+            NOT_BESIDE,
+            id="typescript-parentheses",
+        ),
+        pytest.param(
+            "llm.sh", '(\n  metavar="OPENAI_MODEL"\n)\n', 2, NO_VALUE, id="shell"
+        ),
+        pytest.param(
+            "llm.sh",
+            'M=$(metavar="OPENAI_MODEL"; echo hi)\n',
+            1,
+            NO_VALUE,
+            id="shell-dollar",
+        ),
+        pytest.param(
+            "llm.sh", 'A=(metavar="OPENAI_MODEL")\n', 1, NO_VALUE, id="shell-array"
+        ),
+        pytest.param(
+            "llm.scala", 'def read(metavar = "OPENAI_MODEL")\n', 1, NO_VALUE, id="scala"
+        ),
+        pytest.param(
+            "llm.cpp",
+            'std::string read(const char* metavar = "OPENAI_MODEL", const char* d = "gpt-4o");\n',
+            1,
+            NOT_BESIDE,
+            id="cpp",
+        ),
+        pytest.param(
+            "llm.ini", 'pat = ^(foo\nmetavar = "OPENAI_MODEL"\n', 2, NO_VALUE, id="ini"
+        ),
         pytest.param("llm.kt", f'p.a("--m", {_BODY})\n', 1, LOOKED_UP, id="kotlin"),
-        pytest.param("llm.ipynb", f'p.a("--m", {_BODY})\n', 1, LOOKED_UP, id="notebook"),
+        pytest.param(
+            "llm.ipynb", f'p.a("--m", {_BODY})\n', 1, LOOKED_UP, id="notebook"
+        ),
     ],
 )
 def test_the_same_word_outside_a_python_call_stays_a_setting(
@@ -5481,7 +5696,11 @@ def test_the_same_word_outside_a_python_call_stays_a_setting(
         pytest.param('p.a("--x", metavar="DB_URL", default="hunter2")\n', 1, id="3"),
         pytest.param('p.a("--x", metavar="API_TOKEN", default="hunter2")\n', 1, id="4"),
         pytest.param('p.a("--x", metavar=r"PASSWORD", default="hunter2")\n', 1, id="5"),
-        pytest.param('p.a(\n    "--x",\n    metavar="PASSWORD", default="hunter2",\n)\n', 3, id="6"),
+        pytest.param(
+            'p.a(\n    "--x",\n    metavar="PASSWORD", default="hunter2",\n)\n',
+            3,
+            id="6",
+        ),
     ],
 )
 def test_no_model_is_saved_beside_these_words(tmp_path, root, text, line):
@@ -5507,8 +5726,14 @@ def _on_and_off(monkeypatch, root, text, line):
         pytest.param(f'p.a("--m", {_MODEL_BODY}, type=parse_url)\n', 1, id="2"),
         pytest.param(f'p.a("--m", {_MODEL_BODY})  # the url\n', 1, id="3"),
         pytest.param(f"f({_MODEL_BODY}, max_tokens=5)\n", 1, id="4"),
-        pytest.param(f'p.a(\n    "--m",\n    {_MODEL_BODY},\n    help="the URL",\n)\n', 3, id="5"),
-        pytest.param(f'p.a(\n    "--m",\n    {_MODEL_BODY},\n    nargs=1,\n    type=parse_url,\n)\n', 3, id="6"),
+        pytest.param(
+            f'p.a(\n    "--m",\n    {_MODEL_BODY},\n    help="the URL",\n)\n', 3, id="5"
+        ),
+        pytest.param(
+            f'p.a(\n    "--m",\n    {_MODEL_BODY},\n    nargs=1,\n    type=parse_url,\n)\n',
+            3,
+            id="6",
+        ),
     ],
 )
 def test_the_rule_does_nothing_there(monkeypatch, root, text, line):
@@ -5522,7 +5747,12 @@ def test_the_rule_does_nothing_there(monkeypatch, root, text, line):
     [
         pytest.param(f'p.a("--m", type=lambda s: s, {_MODEL_BODY})\n', id="lambda"),
         pytest.param(f'p.a("--m", {_MODEL_BODY}, help="a\\tb")\n', id="a-backslash"),
-        pytest.param(f'p.a("--m", {_MODEL_BODY}, help="""a b""")\n', id="a-triple-quote"),
+        pytest.param(
+            f'p.a("--m", {_MODEL_BODY}, help="""a b""")\n', id="a-triple-quote"
+        ),
+        pytest.param(
+            f"p.a('--m', {_MODEL_BODY}, help='''a b''')\n", id="a-single-triple-quote"
+        ),
         pytest.param(f'p.a("--m", {_MODEL_BODY}, help=f"{{a}} b")\n', id="an-f-string"),
         pytest.param(f'p.a("--m", {_MODEL_BODY}, help=t"{{a}} b")\n', id="a-t-string"),
         pytest.param(f'p.a("-f", {_MODEL_BODY})\n', id="a-short-option"),
@@ -5538,7 +5768,9 @@ def _same_word(gap, cited):
     """The word given to metavar= and, ``gap`` lines of help below it, to envvar=."""
     help_lines = '        "text"\n' * gap
     if cited == 1:
-        return f'@c.option("--x", {_BODY}, help=(\n{help_lines}), envvar="OPENAI_MODEL")\n'
+        return (
+            f'@c.option("--x", {_BODY}, help=(\n{help_lines}), envvar="OPENAI_MODEL")\n'
+        )
     return (
         f'@c.option(\n    "--x",\n    {_BODY},\n    help=(\n{help_lines}    ),\n'
         '    envvar="OPENAI_MODEL",\n)\n'
@@ -5556,24 +5788,62 @@ _CONTINUED = 'help="text :) \\\nmore",'
     "text, line",
     [
         *(
-            pytest.param(f'f("--m", metavar="MODEL", {argument}="OPENAI_MODEL", default="gpt-4o")\n', 1, id=f"{argument}-after")
+            pytest.param(
+                f'f("--m", metavar="MODEL", {argument}="OPENAI_MODEL", default="gpt-4o")\n',
+                1,
+                id=f"{argument}-after",
+            )
             for argument in ("envvar", "env", "alias", "validation_alias", "env_key")
         ),
-        pytest.param('p.a("--m", metavar="MODEL", default=os.getenv("OPENAI_MODEL", default="gpt-4o"))\n', 1, id="read-in-the-default"),
+        pytest.param(
+            'p.a("--m", metavar="MODEL", default=os.getenv("OPENAI_MODEL", default="gpt-4o"))\n',
+            1,
+            id="read-in-the-default",
+        ),
         *(
-            pytest.param(f'f("--m", {argument}="OPENAI_MODEL", {_BODY})\n', 1, id=f"same-word-{argument}")
+            pytest.param(
+                f'f("--m", {argument}="OPENAI_MODEL", {_BODY})\n',
+                1,
+                id=f"same-word-{argument}",
+            )
             for argument in ("envvar", "env", "alias", "dest")
         ),
-        pytest.param(f'o("--m", "OPENAI_MODEL", {_BODY})\n', 1, id="same-word-positional"),
-        pytest.param(f'@c.option(\n    "--m",\n    envvar="OPENAI_MODEL",\n    {_BODY},\n)\n', 4, id="same-word-wrapped"),
+        pytest.param(
+            f'o("--m", "OPENAI_MODEL", {_BODY})\n', 1, id="same-word-positional"
+        ),
+        pytest.param(
+            f'@c.option(\n    "--m",\n    envvar="OPENAI_MODEL",\n    {_BODY},\n)\n',
+            4,
+            id="same-word-wrapped",
+        ),
         pytest.param(_same_word(17, 3), 3, id="same-word-17-lines-below"),
         pytest.param(_same_word(20, 1), 1, id="same-word-20-lines-below"),
         pytest.param(_IN_A_LIST, 21, id="same-word-in-a-list-18-above"),
-        pytest.param(f'@o(\n"--x",\n{_BODY},\n{_CONTINUED}\nenvvar="OPENAI_MODEL",\n)\n', 3, id="a-continued-string-between"),
-        pytest.param(f'@o("--x", {_BODY}, {_CONTINUED} envvar="OPENAI_MODEL")\n', 1, id="a-continued-string-on-one-line"),
-        pytest.param(f'@o(\n"--x",\n{_BODY},\nhelp=f"{{d["a)"]}}",\nenvvar="OPENAI_MODEL",\n)\n', 3, id="a-quote-inside-an-f-string"),
-        pytest.param(f'@o(\n"--x",\n{_BODY},\nhelp="""q\\""" ) """,\nenvvar="OPENAI_MODEL", # "\n)\n', 3, id="an-escaped-triple-quote"),
-        pytest.param(f'@o(\n"--x",\n{_BODY},\na="""m\n ) " \n""", b=("g" ")"),\nenvvar="OPENAI_MODEL", # "\n)\n', 3, id="after-a-triple-quotes-end"),
+        pytest.param(
+            f'@o(\n"--x",\n{_BODY},\n{_CONTINUED}\nenvvar="OPENAI_MODEL",\n)\n',
+            3,
+            id="a-continued-string-between",
+        ),
+        pytest.param(
+            f'@o("--x", {_BODY}, {_CONTINUED} envvar="OPENAI_MODEL")\n',
+            1,
+            id="a-continued-string-on-one-line",
+        ),
+        pytest.param(
+            f'@o(\n"--x",\n{_BODY},\nhelp=f"{{d["a)"]}}",\nenvvar="OPENAI_MODEL",\n)\n',
+            3,
+            id="a-quote-inside-an-f-string",
+        ),
+        pytest.param(
+            f'@o(\n"--x",\n{_BODY},\nhelp="""q\\""" ) """,\nenvvar="OPENAI_MODEL", # "\n)\n',
+            3,
+            id="an-escaped-triple-quote",
+        ),
+        pytest.param(
+            f'@o(\n"--x",\n{_BODY},\na="""m\n ) " \n""", b=("g" ")"),\nenvvar="OPENAI_MODEL", # "\n)\n',
+            3,
+            id="after-a-triple-quotes-end",
+        ),
     ],
 )
 def test_a_shown_word_hides_no_setting_the_call_reads(root, text, line):
@@ -5597,7 +5867,9 @@ def test_of_two_owners_the_one_that_is_looked_up_is_asked_for(root):
     "tries, model",
     [
         pytest.param([ALONE, ALONE], None, id="the-name-twice"),
-        pytest.param([ALONE, WITH_OPENAI], ("gpt-4o", "OPENAI_MODEL"), id="then-with-it"),
+        pytest.param(
+            [ALONE, WITH_OPENAI], ("gpt-4o", "OPENAI_MODEL"), id="then-with-it"
+        ),
         pytest.param([WITH_OPENAI], ("gpt-4o", "OPENAI_MODEL"), id="with-it"),
         pytest.param([ONLY_OPENAI], ("", "OPENAI_MODEL"), id="only-it"),
     ],
@@ -5611,22 +5883,93 @@ def test_the_setting_a_call_also_shows_is_saved(tmp_path, root, tries, model):
 @pytest.mark.parametrize(
     "text, word, expected",
     [
-        pytest.param('f("--m", dest="MODEL", default="gpt-4o")\n', "MODEL", LOOKED_UP, id="dest"),
-        pytest.param('f(help="MODEL", default="gpt-4o")\n', "MODEL", LOOKED_UP, id="help"),
-        pytest.param('Param(name="MODEL", default="gpt-4o")\n', "MODEL", LOOKED_UP, id="name"),
-        pytest.param('Prompt.ask("LLM", default="gpt-4o")\n', "LLM", LOOKED_UP, id="no-argument-name"),
-        pytest.param('f(xmetavar="MODEL", default="gpt-4o")\n', "MODEL", LOOKED_UP, id="a-longer-name"),
-        pytest.param('f(a.metavar="MODEL", default="gpt-4o")\n', "MODEL", LOOKED_UP, id="an-attribute"),
-        pytest.param('f (metavar="MODEL", default="gpt-4o")\n', "MODEL", LOOKED_UP, id="a-space-before-the-bracket"),
-        pytest.param('p.a("--m", metavar="MODEL", default="gpt-4o", help="MODEL to use")\n', "MODEL", LOOKED_UP, id="the-word-in-a-help-text"),
-        pytest.param('p.a("--m", metavar="MODEL", default="gpt-4o")  # MODEL\n', "MODEL", LOOKED_UP, id="the-word-in-a-comment"),
-        pytest.param('MODEL = p.a("--m", metavar="MODEL", default="gpt-4o")\n', "MODEL", LOOKED_UP, id="the-word-as-a-variable"),
-        pytest.param('p.a("--m", type=lambda s: s, metavar="MODEL", default="gpt-4o")\n', "MODEL", LOOKED_UP, id="a-lambda-before"),
-        pytest.param('f(lambda x: x, metavar="MODEL", default="gpt-4o")\n', "MODEL", LOOKED_UP, id="a-positional-lambda-before"),
-        pytest.param('p.a("--m", metavar=f"MODEL", default="gpt-4o")\n', "MODEL", LOOKED_UP, id="an-f-string"),
-        pytest.param('p.a("--m", metavar="""MODEL""", default="gpt-4o")\n', "MODEL", "keep unread unread", id="a-triple-quoted-word"),
-        pytest.param('f(metavar=("MODEL", "T"), default="gpt-4o")\n', "MODEL", NOT_BESIDE, id="a-tuple"),
-        pytest.param('f(metavar=_("MODEL"), default="gpt-4o")\n', "MODEL", NOT_BESIDE, id="translated"),
+        pytest.param(
+            'f("--m", dest="MODEL", default="gpt-4o")\n', "MODEL", LOOKED_UP, id="dest"
+        ),
+        pytest.param(
+            'f(help="MODEL", default="gpt-4o")\n', "MODEL", LOOKED_UP, id="help"
+        ),
+        pytest.param(
+            'Param(name="MODEL", default="gpt-4o")\n', "MODEL", LOOKED_UP, id="name"
+        ),
+        pytest.param(
+            'Prompt.ask("LLM", default="gpt-4o")\n',
+            "LLM",
+            LOOKED_UP,
+            id="no-argument-name",
+        ),
+        pytest.param(
+            'f(xmetavar="MODEL", default="gpt-4o")\n',
+            "MODEL",
+            LOOKED_UP,
+            id="a-longer-name",
+        ),
+        pytest.param(
+            'f(a.metavar="MODEL", default="gpt-4o")\n',
+            "MODEL",
+            LOOKED_UP,
+            id="an-attribute",
+        ),
+        pytest.param(
+            'f (metavar="MODEL", default="gpt-4o")\n',
+            "MODEL",
+            LOOKED_UP,
+            id="a-space-before-the-bracket",
+        ),
+        pytest.param(
+            'p.a("--m", metavar="MODEL", default="gpt-4o", help="MODEL to use")\n',
+            "MODEL",
+            LOOKED_UP,
+            id="the-word-in-a-help-text",
+        ),
+        pytest.param(
+            'p.a("--m", metavar="MODEL", default="gpt-4o")  # MODEL\n',
+            "MODEL",
+            LOOKED_UP,
+            id="the-word-in-a-comment",
+        ),
+        pytest.param(
+            'MODEL = p.a("--m", metavar="MODEL", default="gpt-4o")\n',
+            "MODEL",
+            LOOKED_UP,
+            id="the-word-as-a-variable",
+        ),
+        pytest.param(
+            'p.a("--m", type=lambda s: s, metavar="MODEL", default="gpt-4o")\n',
+            "MODEL",
+            LOOKED_UP,
+            id="a-lambda-before",
+        ),
+        pytest.param(
+            'f(lambda x: x, metavar="MODEL", default="gpt-4o")\n',
+            "MODEL",
+            LOOKED_UP,
+            id="a-positional-lambda-before",
+        ),
+        pytest.param(
+            'p.a("--m", metavar=f"MODEL", default="gpt-4o")\n',
+            "MODEL",
+            LOOKED_UP,
+            id="an-f-string",
+        ),
+        pytest.param(
+            'p.a("--m", metavar="""MODEL""", default="gpt-4o")\n',
+            "MODEL",
+            "keep unread unread",
+            id="a-triple-quoted-word",
+        ),
+        pytest.param(
+            'f(metavar=("MODEL", "T"), default="gpt-4o")\n',
+            "MODEL",
+            NOT_BESIDE,
+            id="a-tuple",
+        ),
+        pytest.param(
+            'f(metavar=_("MODEL"), default="gpt-4o")\n',
+            "MODEL",
+            NOT_BESIDE,
+            id="translated",
+        ),
     ],
 )
 def test_what_is_not_plainly_a_shown_word_is_answered_as_before(
@@ -5638,24 +5981,40 @@ def test_what_is_not_plainly_a_shown_word_is_answered_as_before(
 @pytest.mark.parametrize(
     "text, expected",
     [
-        pytest.param('x = opt(metavar="OPENAI_MODEL"); ChatOpenAI(model="gpt-4o", timeout=os.getenv("OPENAI_MODEL"))\n', "keep", id="read-beside-it"),
-        pytest.param('x = opt(metavar="OPENAI_MODEL", model="gpt-4o"); y = os.getenv("OPENAI_MODEL")\n', "beside", id="shown-beside-it"),
+        pytest.param(
+            'x = opt(metavar="OPENAI_MODEL"); ChatOpenAI(model="gpt-4o", timeout=os.getenv("OPENAI_MODEL"))\n',
+            "keep",
+            id="read-beside-it",
+        ),
+        pytest.param(
+            'x = opt(metavar="OPENAI_MODEL", model="gpt-4o"); y = os.getenv("OPENAI_MODEL")\n',
+            "beside",
+            id="shown-beside-it",
+        ),
     ],
 )
 def test_a_setting_beside_a_model_is_answered_as_before(root, text, expected):
     assert answers(root, text, "OPENAI_MODEL")[2] == expected
 
 
-_ENVVAR_FIRST = '@c.option("--m", envvar="OPENAI_MODEL", metavar="MODEL", default="gpt-4o")\n'
-_ENVVAR_LAST = '@c.option("--m", metavar="MODEL", default="gpt-4o", envvar="OPENAI_MODEL")\n'
+_ENVVAR_FIRST = (
+    '@c.option("--m", envvar="OPENAI_MODEL", metavar="MODEL", default="gpt-4o")\n'
+)
+_ENVVAR_LAST = (
+    '@c.option("--m", metavar="MODEL", default="gpt-4o", envvar="OPENAI_MODEL")\n'
+)
 
 
 @pytest.mark.parametrize(
     "text, tries, model",
     [
         pytest.param(_ENVVAR_FIRST, [ALONE], ("gpt-4o", ""), id="1-name"),
-        pytest.param(_ENVVAR_FIRST, [WITH_OPENAI, WITH_OPENAI], None, id="1-both-twice"),
-        pytest.param(_ENVVAR_FIRST, [ONLY_OPENAI], ("", "OPENAI_MODEL"), id="1-setting"),
+        pytest.param(
+            _ENVVAR_FIRST, [WITH_OPENAI, WITH_OPENAI], None, id="1-both-twice"
+        ),
+        pytest.param(
+            _ENVVAR_FIRST, [ONLY_OPENAI], ("", "OPENAI_MODEL"), id="1-setting"
+        ),
         pytest.param(_ENVVAR_LAST, [ALONE], ("gpt-4o", ""), id="2-name"),
     ],
 )
@@ -5669,7 +6028,11 @@ def test_argument_order(tmp_path, root, text, tries, model):
         pytest.param(f"def \\\n  f({_BODY}): ...\n", 2, id="def-continued"),
         pytest.param(f"class \\\n  A(B, {_BODY}): ...\n", 2, id="class-continued"),
         pytest.param("def" + " " * 80 + f"f({_BODY}): ...\n", 1, id="def-many-spaces"),
-        pytest.param("def" + " " * 20 + "a" * 60 + f"({_BODY}): ...\n", 1, id="def-spaces-and-a-long-name"),
+        pytest.param(
+            "def" + " " * 20 + "a" * 60 + f"({_BODY}): ...\n",
+            1,
+            id="def-spaces-and-a-long-name",
+        ),
         pytest.param(f"def néw({_BODY}): ...\n", 1, id="def-a-combining-accent"),
         pytest.param(f"case Foo({_BODY}): ...\n", 1, id="case"),
     ],
@@ -5682,7 +6045,9 @@ def test_forms_that_are_not_told_from_a_call(root, text, line):
 
 @pytest.mark.parametrize("default", ['"gpt-4o"', 'default="gpt-4o"'])
 def test_a_setting_read_off_something_is_kept_with_the_default_after_it(root, default):
-    found = answers(root, f"make_llm(settings.OPENAI_MODEL, {default})\n", "OPENAI_MODEL")
+    found = answers(
+        root, f"make_llm(settings.OPENAI_MODEL, {default})\n", "OPENAI_MODEL"
+    )
 
     assert found[:2] == ["keep", "keep"]
 
@@ -5720,15 +6085,53 @@ _N = 100_000
 @pytest.mark.parametrize(
     "text, line",
     [
-        pytest.param("f(" + 'metavar="MODEL", ' * (_N // 17) + 'default="gpt-4o")\n', 1, id="one-call"),
-        pytest.param('f(metavar="MODEL", ' * 2000 + 'default="gpt-4o"' + ")" * 2000 + "\n", 1, id="nested"),
-        pytest.param("(" * _N + 'metavar="MODEL", default="gpt-4o"\n', 1, id="bare-brackets"),
-        pytest.param("f(" * (_N // 2) + 'metavar="MODEL", default="gpt-4o"\n', 1, id="calls"),
-        pytest.param("f(" + "".join(f'metavar="MODEL_{i}", default="gpt-4o", ' for i in range(_N // 38)) + ")\n", 1, id="many-owners"),
-        pytest.param("f(" + ", ".join(f"a{i}" for i in range(_N // 8)) + ', metavar="MODEL", default="gpt-4o")\n', 1, id="many-names"),
-        pytest.param(f'f(metavar="MODEL", default="gpt-4o", help="{"A" * _N}")\n', 1, id="capitals-in-a-help-text"),
-        pytest.param(f'f(metavar="MODEL", default="gpt-4o")  # {"A" * _N}\n', 1, id="capitals-in-a-comment"),
-        pytest.param(f'f(\n  "{"A" * _N}",\n  metavar="MODEL", default="gpt-4o",\n)\n', 3, id="capitals-on-another-line"),
+        pytest.param(
+            "f(" + 'metavar="MODEL", ' * (_N // 17) + 'default="gpt-4o")\n',
+            1,
+            id="one-call",
+        ),
+        pytest.param(
+            'f(metavar="MODEL", ' * 2000 + 'default="gpt-4o"' + ")" * 2000 + "\n",
+            1,
+            id="nested",
+        ),
+        pytest.param(
+            "(" * _N + 'metavar="MODEL", default="gpt-4o"\n', 1, id="bare-brackets"
+        ),
+        pytest.param(
+            "f(" * (_N // 2) + 'metavar="MODEL", default="gpt-4o"\n', 1, id="calls"
+        ),
+        pytest.param(
+            "f("
+            + "".join(
+                f'metavar="MODEL_{i}", default="gpt-4o", ' for i in range(_N // 38)
+            )
+            + ")\n",
+            1,
+            id="many-owners",
+        ),
+        pytest.param(
+            "f("
+            + ", ".join(f"a{i}" for i in range(_N // 8))
+            + ', metavar="MODEL", default="gpt-4o")\n',
+            1,
+            id="many-names",
+        ),
+        pytest.param(
+            f'f(metavar="MODEL", default="gpt-4o", help="{"A" * _N}")\n',
+            1,
+            id="capitals-in-a-help-text",
+        ),
+        pytest.param(
+            f'f(metavar="MODEL", default="gpt-4o")  # {"A" * _N}\n',
+            1,
+            id="capitals-in-a-comment",
+        ),
+        pytest.param(
+            f'f(\n  "{"A" * _N}",\n  metavar="MODEL", default="gpt-4o",\n)\n',
+            3,
+            id="capitals-on-another-line",
+        ),
     ],
 )
 def test_a_long_line_beside_a_shown_word_is_checked_quickly(root, text, line, setting):
@@ -7861,8 +8264,18 @@ def test_many_reads_inside_deep_brackets_are_checked_quickly(root, opener, befor
 @pytest.mark.parametrize(
     "file, text, line",
     [
-        pytest.param("llm.py", 'm = os.getenv("OPENAI_MODEL", "gpt-4o")\n', 1, id="a-line-without-it"),
-        pytest.param("llm.py", 'p.a(\n    metavar="MODEL",\n    default="gpt-4o",\n)\n', 3, id="on-the-line-above"),
+        pytest.param(
+            "llm.py",
+            'm = os.getenv("OPENAI_MODEL", "gpt-4o")\n',
+            1,
+            id="a-line-without-it",
+        ),
+        pytest.param(
+            "llm.py",
+            'p.a(\n    metavar="MODEL",\n    default="gpt-4o",\n)\n',
+            3,
+            id="on-the-line-above",
+        ),
         pytest.param("llm.kt", SHOWN_WORD + "\n", 1, id="not-python"),
     ],
 )
