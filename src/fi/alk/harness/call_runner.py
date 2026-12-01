@@ -3290,7 +3290,9 @@ def _fold_spans(from_spans: list[Call]) -> tuple[list[Call], dict[tuple[str, str
         ],
         links,
     )
-    unfolded = {id(span) for span in apart}
+    # A tool with a call that CrewAI's span and another's around it recorded, and that handed work on, reads as it did.
+    nested = _nested_tools(from_spans)
+    unfolded = {id(span) for span in [*apart, *(span for span in from_spans if _tool_key(span.name) in nested)]}
     graded = {id(span) for span in graded_calls(from_spans)}
     for turn in itertools.count(1):
         folded = [
@@ -3316,7 +3318,7 @@ def _fold_spans(from_spans: list[Call]) -> tuple[list[Call], dict[tuple[str, str
             tools = {_tool_key(kept.name) for kept in lost}
             lost = [kept for kept, _group in folded if _tool_key(kept.name) in tools]
         unfolded.update(id(span) for span in _linked(lost, links))
-    marks = {id(kept): kept.delegated_to for kept, _group in folded}
+    marks = {id(kept): (kept.delegated_to, kept.transferred) for kept, _group in folded}
     for kept, group in folded:
         for span in group.values():
             if span is kept:
@@ -3334,7 +3336,7 @@ def _fold_spans(from_spans: list[Call]) -> tuple[list[Call], dict[tuple[str, str
     names = {span.name for span in left if id(span) in changed}
     for kept, _group in folded:
         if kept.name in names:
-            kept.delegated_to = marks[id(kept)]
+            kept.delegated_to, kept.transferred = marks[id(kept)]
     for span in left:
         span.parent_span_id = kept_as.get(span.parent_span_id, span.parent_span_id)
         parent = span.runtime_ids.get("parent_event_id")
@@ -3533,13 +3535,21 @@ class _Around(str):
     """The name of another framework's tracer, whose span has CrewAI's of the same call in it: ``inside``, as a call."""
 
     inside: Call
-    # The hand-offs of the runs in it, and whether each passed control.
-    handed: list[tuple[str, bool]]
+    # The ids of CrewAI's spans in it. Where one of them has a line of its own, this is none.
+    spans: list[str]
+
+
+class _Nested(str):
+    """The name of CrewAI's tracer, on its line of a call that another framework's span of it is around, where the call
+    hands work or control on."""
 
 
 class _Inside(str):
-    """The name of CrewAI's tracer, on its record of a call that another framework's span is around. With no name, on a
-    further hand-off of such a call."""
+    """The name of CrewAI's tracer, on its record of a call that another framework's span is around."""
+
+
+def _nested_tools(from_spans: list[Call]) -> set[str]:
+    return {_tool_key(span.name) for span in from_spans if isinstance(span.trace_mark, _Nested)}
 
 
 def _crewai_s_own(from_spans: list[Call], written: list[Call]) -> tuple[list[Call], set[str]]:
@@ -3547,29 +3557,22 @@ def _crewai_s_own(from_spans: list[Call], written: list[Call]) -> tuple[list[Cal
     observer recorded: its words are what CrewAI's span is compared with, whatever the other recorded of the call. Never
     more of a tool than the observer has lines of it, first those that are like one. And the tools of those calls."""
     around = [span for span in from_spans if isinstance(span.trace_mark, _Around)]
-    if not around:
-        return from_spans, set()
     lines = (call for call in graded_calls(written) if call.trace_mark == _CREWAI_OBSERVER)
     observed = sorted(lines, key=_when_ended)
     crewai = [span for span in from_spans if _lends_beside_observer(span)]
-    # With the hand-off of the call, which is on the span around it.
-    inside = [
-        dataclasses.replace(
-            span.trace_mark.inside, delegated_to=span.delegated_to, transferred=span.transferred, ended_at=span.ended_at
-        )
-        for span in around
-    ]
+    inside = [span.trace_mark.inside for span in around]
     like = _of_lines([*crewai, *inside], observed)
     free = collections.Counter(_tool_key(line.name) for line in observed)
     free.subtract(_tool_key(span.name) for span in [*crewai, *inside] if id(span) in like)
+    nested = _nested_tools(from_spans)
     own: dict[int, Call] = {}
     for span, ours in zip(around, inside):
         tool = _tool_key(span.name)
         if id(ours) not in like:
             free[tool] -= 1
-        if id(ours) in like or free[tool] >= 0:
+        if id(ours) in like or free[tool] >= 0 or tool in nested:
             own[id(span)] = ours
-    return [own.get(id(span), span) for span in from_spans], {_tool_key(span.name) for span in own.values()}
+    return [own.get(id(span), span) for span in from_spans], nested | {_tool_key(span.name) for span in own.values()}
 
 
 def _when_ended(call: Call) -> tuple[float, float, str]:
@@ -3590,8 +3593,14 @@ def _others_first(
     others = [span for span in from_spans if id(span) not in last]
     graded = {id(call) for call in graded_calls(calls)}
     before = {id(call): _where(call) for call in calls}
+    passed = {id(call) for call in calls if call.transferred}
     of_another = [span for span in _of_another_call(calls, from_spans) if id(span) not in last]
-    later = [span for span in from_spans if id(span) in last]
+    # Of spans that nothing tells apart, the ones too many are then CrewAI's, which add no call.
+    nested = _nested_tools(from_spans)
+    later = sorted(
+        (span for span in from_spans if id(span) in last),
+        key=lambda span: _tool_key(span.name) in nested and _lends_beside_observer(span),
+    )
     joined = list(_merged([*calls, *of_another], others, later))
     # Once is enough: what is put back makes no other call a job (`_lend_only`).
     still = {id(call) for call in graded_calls(joined)}
@@ -3599,7 +3608,7 @@ def _others_first(
         if id(call) in graded and id(call) not in still:
             delegated, parent, _parent_span_id, _relationship = before[id(call)]
             if not delegated:
-                call.delegated_to = ""
+                call.delegated_to, call.transferred = "", id(call) in passed
             elif not parent:
                 call.runtime_ids = {key: value for key, value in call.runtime_ids.items() if key != "parent_event_id"}
     return joined, later
@@ -3757,10 +3766,6 @@ def _lend_only(
     added = [span for span in from_spans if id(span) in lines]
     merged = _merged([*calls, *added], from_spans)
     kept = [call for call in merged if id(call) in before or id(call) in lines or not lends_only(call)]
-    for span, call in _lost_hand_offs(kept, from_spans, before):
-        # Not one that another of them was just lent to.
-        if call is not None and not call.delegated_to:
-            _lend_shared([span], [call])
     stays = {id(call) for call in kept}
     left_out = {call.runtime_ids.get("event_id") for call in merged if id(call) not in stays} - {None}
     for call in kept:
@@ -3775,58 +3780,12 @@ def _lend_only(
     for call in kept:
         if id(call) in graded and id(call) not in still:
             delegated, parent, _place, _relationship = before[id(call)]
-            call.delegated_to = delegated
+            call.delegated_to, call.transferred = delegated, id(call) in passed
             call.runtime_ids = {key: value for key, value in call.runtime_ids.items() if key != "parent_event_id"}
             # With a mark and a parent of its own it is lost to an added call, which changes no other's reading.
             if parent and not delegated:
                 call.runtime_ids["parent_event_id"] = parent
-    # One that was put back, or where each call has one, is kept beside them as a worker's run, which is no call.
-    for span, _call in _lost_hand_offs(kept, from_spans, before):
-        for call in kept:
-            if span.transferred and _tool_key(call.name) == _tool_key(span.name) and not call.delegated_to:
-                call.transferred = call.transferred and id(call) in passed
-        kept.append(dataclasses.replace(span, handoff=True))
-    return _without_tracers(sorted(kept, key=lambda call: call.at))
-
-
-def _lost_hand_offs(
-    kept: list[Call], from_spans: list[Call], before: Mapping[int, tuple[str, str | None, str, str]]
-) -> list[tuple[Call, Call | None]]:
-    """The hand-offs of calls with CrewAI's span in another framework's that no call kept has: each with the call of its
-    tool with no hand-off that ended nearest, if there is one, which is taken for the one it is of. A call that had one
-    before any span was joined may name it otherwise."""
-    handed = [
-        span
-        for span in sorted(from_spans, key=_when_ended)
-        if isinstance(span.trace_mark, (_Inside, _Around)) and span.delegated_to
-    ]
-    stays = {id(call) for call in kept}
-    lost = [span for span in handed if id(span) not in stays]
-    has = {id(span) for span in handed} & stays
-    of_tool: dict[str, list[Call]] = {}
-    for call in kept:
-        if not call.handoff:
-            of_tool.setdefault(_tool_key(call.name), []).append(call)
-    for same in (
-        lambda span, call: _tool_key(call.delegated_to) == _tool_key(span.delegated_to),
-        lambda _span, call: bool(before.get(id(call), ("",))[0]),
-    ):
-        for span in list(lost):
-            near = of_tool.get(_tool_key(span.name), [])
-            one = next((call for call in near if id(call) not in has and call.delegated_to and same(span, call)), None)
-            if one is not None:
-                has.add(id(one))
-                lost.remove(span)
-    found = []
-    for span in lost:
-        near = [call for call in of_tool.get(_tool_key(span.name), []) if not call.delegated_to]
-        # One that only another tracer saw may be another call.
-        found.append((span, min(near, key=lambda call: _apart(call, span), default=None)))
-    return found
-
-
-def _apart(call: Call, span: Call) -> tuple[bool, float]:
-    return call.source == evidence.SPAN, abs(_when_ended(call)[0] - _when_ended(span)[0])
+    return _without_tracers(kept)
 
 
 def tool_routes(contract: Mapping[str, Any]) -> dict[str, str]:
@@ -3896,49 +3855,16 @@ def _call_of(record: dict[str, Any], name: str) -> Call:
         kept = {key: inside[key] for key in _INSIDE if key in inside}
         around.inside = _call_of({**record, **kept, "scope": CREWAI_SCOPE, "inside": None}, name)
         around.inside.trace_mark = _Inside(CREWAI_SCOPE)
-        handed = inside.get("handed")
-        pairs = [one for one in handed if isinstance(one, list) and len(one) == 2] if isinstance(handed, list) else []
-        around.handed = [(name, passed is True) for name, passed in pairs if isinstance(name, str) and name]
+        spans = inside.get("spans")
+        around.spans = [one for one in spans if isinstance(one, str)] if isinstance(spans, list) else []
         call.trace_mark = around
+    elif record.get("nested") is True and call.trace_mark == CREWAI_SCOPE:
+        call.trace_mark = _Nested(CREWAI_SCOPE)
     return call
 
 
 def _when_run(call: Call) -> tuple[float, str]:
-    return call.ended_at, json.dumps([call.arguments, call.result, call.ok, call.delegated_to], sort_keys=True, default=repr)
-
-
-def _at_start(call: Call) -> tuple[bool, bool, str]:
-    # A worker starts before the call that handed it the work ends as a control pass.
-    return call.transferred, isinstance(call.trace_mark, _Around), call.delegated_to
-
-
-def _further_hand_offs(
-    from_spans: list[Call], started: Mapping[str | None, list[str]], inner: set[str | None]
-) -> list[Call]:
-    """Give each call with CrewAI's span in it its hand-off, and return a worker's run for each other that it made: a
-    call has one, and its span and the run inside it can have one each."""
-    further: list[Call] = []
-    for span in from_spans:
-        around, event_id = span.trace_mark, span.runtime_ids.get("event_id")
-        if not isinstance(around, _Around) and event_id not in inner:
-            continue
-        handed = list(around.handed) if isinstance(around, _Around) else []
-        handed += [(name, False) for name in sorted(started.get(event_id, []))]
-        hand_offs: dict[str, tuple[str, bool]] = {}
-        for name, passed in [(span.delegated_to, span.transferred), *handed]:
-            if name:
-                hand_offs.setdefault(_tool_key(name), (name, passed))
-        for at, (name, passed) in enumerate(hand_offs.values()):
-            if not at:
-                span.delegated_to, span.transferred = name, passed
-                continue
-            row = dataclasses.replace(
-                span, arguments={}, result=None, ok=True, error=None, handoff=True, delegated_to=name, transferred=passed
-            )
-            row.trace_mark, row.ended_at = _Inside(""), 0.0 if passed else span.ended_at
-            row.runtime_ids = {**span.runtime_ids, **({"event_id": f"{event_id}:{at}"} if event_id else {})}
-            further.append(row)
-    return further
+    return call.ended_at, json.dumps([call.arguments, call.result, call.ok], sort_keys=True, default=repr)
 
 
 def _read_file_tool_calls(
@@ -4045,35 +3971,21 @@ def _read_file_tool_calls(
             calls.remove(extra)
     # A worker still out when the process stopped: its hand-off has no end and no answer, never an invented return. Or a
     # call whose own span never ended, with what CrewAI's span inside it recorded.
-    seen = {span.runtime_ids["event_id"]: span for span in from_spans if span.runtime_ids.get("event_id")}
+    seen = {span.runtime_ids.get("event_id") for span in from_spans} - {None}
     first: dict[str | None, Call] = {}
     ran: dict[str | None, Call] = {}
-    # The workers that started in a call with CrewAI's span in it: an ended call's line may not say which.
-    started: dict[str | None, list[str]] = {}
-    inner: set[str | None] = set()
     for call in opened:
-        event_id = call.runtime_ids.get("event_id")
-        around = isinstance(call.trace_mark, _Around)
-        inner.update({event_id} if around else ())
-        if call.delegated_to and not (call.ended_at or call.transferred):
-            if around or event_id not in seen or isinstance(seen[event_id].trace_mark, _Around):
-                started.setdefault(event_id, []).append(call.delegated_to)
+        event_id, around = call.runtime_ids.get("event_id"), call.trace_mark
         if event_id in seen:
             continue
-        if call.ended_at:
-            # Only the line of a run inside it has an end: of those the last, which was written knowing more.
-            if event_id not in ran or _when_run(call) > _when_run(ran[event_id]):
-                ran[event_id] = call
-        elif event_id not in first or _at_start(call) < _at_start(first[event_id]):
-            first[event_id] = call
-    for event_id in {**ran, **first}:
-        call, run = first.get(event_id), ran.get(event_id)
-        if run is not None and not (call is not None and call.transferred):
-            # What the run inside it recorded of the call. Nothing returns from a control pass.
-            run.ended_at = 0.0 if run.transferred else run.ended_at
-            call = run
-        from_spans.append(call)
-    from_spans.extend(_further_hand_offs(from_spans, started, inner))
+        if not isinstance(around, _Around):
+            first.setdefault(event_id, call)
+        elif seen.isdisjoint(around.spans):
+            # The last line of a run inside it was written knowing more.
+            ran[event_id] = max(call, ran.get(event_id, call), key=_when_run)
+    stands = {**ran, **first}
+    written = dict.fromkeys(call.runtime_ids.get("event_id") for call in opened)
+    from_spans.extend(stands[event_id] for event_id in written if event_id in stands)
     if strict and unreadable and not calls and not from_spans:
         raise ToolCaptureFailed(
             f"tool_trace file has no readable record ({unreadable} unreadable)"
