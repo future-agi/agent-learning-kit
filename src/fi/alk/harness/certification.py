@@ -86,6 +86,17 @@ class CertificationRuntime(BaseModel):
         return data
 
 
+class CertificationNotice(BaseModel):
+    """A scenario left out of the validated set, and why. Not a failure: a certified environment may carry them."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    code: str = Field(min_length=1)
+    scenario: str = Field(min_length=1)
+    checks: tuple[str, ...] = ()
+    message: str = Field(min_length=1)
+
+
 class CertificationChecks(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -102,6 +113,13 @@ class CertificationChecks(BaseModel):
     # Whether the judge answered one short request during the check; recorded only when the
     # environment has a judged sub-goal.
     judge_reachable: CheckStatus | None = None
+    # Recorded only for a world whose data the agent keeps in its own state, where code-checked scenarios are left
+    # out (`adopted_state`): how many the suite held, how many were left out and how many were validated, with a
+    # notice for each one left out.
+    scenarios_total: int | None = Field(default=None, ge=0)
+    scenarios_excluded: int | None = Field(default=None, ge=0)
+    scenarios_validated: int | None = Field(default=None, ge=0)
+    notices: tuple[CertificationNotice, ...] = ()
 
     @property
     def records_chat_ingress(self) -> bool:
@@ -116,6 +134,13 @@ class CertificationChecks(BaseModel):
             data.pop("chat_ingress", None)
         if self.judge_reachable is None and isinstance(data, dict):
             data.pop("judge_reachable", None)
+        if isinstance(data, dict):
+            # Every other world keeps its certificate's fingerprint and format.
+            for name in ("scenarios_total", "scenarios_excluded", "scenarios_validated"):
+                if getattr(self, name) is None:
+                    data.pop(name, None)
+            if not self.notices:
+                data.pop("notices", None)
         return data
 
 

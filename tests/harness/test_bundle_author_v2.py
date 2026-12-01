@@ -5771,6 +5771,33 @@ def _chat_tools_build(tmp_path: Path) -> tuple[Path, Path, dict]:
     return source, authoring, contract
 
 
+def test_a_reseal_that_leaves_every_scenario_out_of_an_adopted_state_world_is_refused_not_certified(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness import adopted_state
+    from fi.alk.harness.bundle_author_v2 import AdoptedStateRejected
+    from fi.alk.harness.catalogue import Catalogue, SubGoal, save_catalogue
+
+    _source, authoring, _contract = _chat_tools_build(tmp_path)
+    bundle = authoring / "environment-bundle"
+    digest = load_bundle_v2(bundle).digest
+    # The world now keeps its data in the agent's own state, and its one scenario is settled in code.
+    (authoring / "state.json").write_text(json.dumps({"orders": {"NW-5003": {"total": 1}}}), encoding="utf-8")
+    save_catalogue(
+        Catalogue(sub_goals=[SubGoal(name="works", check="def check(world, calls):\n    return None\n")]),
+        authoring,
+    )
+
+    with pytest.raises(AdoptedStateRejected) as refused:
+        reseal_scenarios(authoring)
+
+    assert refused.value.code == "adopted_state_not_hosted"
+    assert "one" in str(refused.value)
+    assert "code-checked scenarios are not supported on adopted-state worlds yet" in str(refused.value)
+    assert load_bundle_v2(bundle).digest == digest
+    assert not (authoring / "generic-harness" / adopted_state.EXCLUDED_FILE).exists()
+
+
 @pytest.mark.parametrize("persisted", [False, True])
 def test_a_reseal_compiles_the_tool_a_contract_edit_adds(
     tmp_path: Path, persisted: bool

@@ -30,6 +30,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .adopted_state import exclusion_markers
 from .catalogue import Catalogue, SubGoal
 from .json_file import write_json_atomic
 from .python_source import KIT_PYTHON
@@ -234,6 +235,8 @@ def write_index(scenarios: list[Scenario], destination: Path) -> Path:
     destination = Path(destination)
     destination.mkdir(parents=True, exist_ok=True)
     path = destination / INDEX
+    # Empty for every world but one whose scenarios were left out (`adopted_state`), whose entries say so.
+    excluded = exclusion_markers(destination)
     # Whole or not at all: writers submit side by side and a reader never sees half an index.
     write_json_atomic(
         path,
@@ -242,6 +245,7 @@ def write_index(scenarios: list[Scenario], destination: Path) -> Path:
                 **document_for(one),
                 "steps": len(one.solution),
                 "folder": f"{SCENARIOS}/{one.name}",
+                **(excluded.get(one.scenario_key) or excluded.get(one.name) or {}),
             }
             for one in scenarios
         ],

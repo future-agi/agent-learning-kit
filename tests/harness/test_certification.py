@@ -97,6 +97,78 @@ def test_certificate_is_canonical_and_tamper_evident() -> None:
         HarnessCertification.model_validate(body)
 
 
+def test_certificate_of_a_world_with_nothing_left_out_carries_no_counts() -> None:
+    body = json.loads(_certificate().model_dump_json())
+
+    for name in ("scenarios_total", "scenarios_excluded", "scenarios_validated", "notices"):
+        assert name not in body["checks"]
+    assert HarnessCertification.model_validate(body).fingerprint == body["fingerprint"]
+
+
+def _certificate_with_a_scenario_left_out() -> HarnessCertification:
+    from fi.alk.harness.certification import CertificationNotice
+
+    held = _certificate()
+    notice = CertificationNotice(
+        code="adopted_state_check_unsupported",
+        scenario="refund-over-threshold",
+        checks=("refund_recorded",),
+        message="refund-over-threshold is excluded: code-checked scenarios are not supported on "
+        "adopted-state worlds yet",
+    )
+    return HarnessCertification.create(
+        status=held.status,
+        source=held.source,
+        authoring=held.authoring,
+        compiler=held.compiler,
+        runtime=held.runtime,
+        checks=held.checks.model_copy(
+            update={
+                "scenario_setup_ready": "4/4",
+                "scenarios_total": 5,
+                "scenarios_excluded": 1,
+                "scenarios_validated": 4,
+                "notices": (notice,),
+            }
+        ),
+        repairs=held.repairs,
+        limitations=(*held.limitations, f"{notice.code}: {notice.message}"),
+    )
+
+
+def test_certificate_carries_counts_and_notices_and_stays_tamper_evident(tmp_path: Path) -> None:
+    certificate = _certificate_with_a_scenario_left_out()
+    body = json.loads(certificate.model_dump_json())
+
+    assert body["checks"]["scenarios_total"] == 5
+    assert body["checks"]["scenarios_excluded"] == 1
+    assert body["checks"]["scenarios_validated"] == 4
+    assert body["checks"]["notices"] == [
+        {
+            "code": "adopted_state_check_unsupported",
+            "scenario": "refund-over-threshold",
+            "checks": ["refund_recorded"],
+            "message": body["checks"]["notices"][0]["message"],
+        }
+    ]
+    assert HarnessCertification.model_validate(body).fingerprint == certificate.fingerprint
+    assert certificate.fingerprint != _certificate().fingerprint
+
+    body["checks"]["scenarios_excluded"] = 0
+    with pytest.raises(ValidationError, match="fingerprint_mismatch"):
+        HarnessCertification.model_validate(body)
+
+    # Validated against the scenarios left in, the gate accepts it: 4 of 4.
+    path = tmp_path / "runtime-validation.json"
+    path.write_text(certificate.model_dump_json(), encoding="utf-8")
+    assert (
+        verify_runtime_certification(
+            path, bundle_digest=_digest("f"), source_digest=_digest("a")
+        ).fingerprint
+        == certificate.fingerprint
+    )
+
+
 def test_certificate_preserves_legacy_repair_history_fingerprint() -> None:
     body = json.loads(_certificate().model_dump_json())
 

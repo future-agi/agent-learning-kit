@@ -88,6 +88,7 @@ from .joint_judge import judge_sub_goals_jointly as _judge_sub_goals_jointly
 from .scenario_source import (
     AgentDocumentFailed,
     BundleScenarioSource,
+    ExcludedScenarioSelected,
     ScenarioDocumentInvalid,
     bundle_has_scenarios,
 )
@@ -3044,6 +3045,18 @@ async def run_job(
                 fail_stage=HarnessStage.VALIDATING_SCENARIOS,
                 code=exc.code,
                 message=exc.message,
+            )
+        except ExcludedScenarioSelected as exc:
+            # A scenario the build left out of its validated set is never graded: the whole run is
+            # refused, naming it, rather than the entry being dropped without a word.
+            if adapter.is_fenced:
+                await _bounded_close()
+                return EXIT_FENCED
+            return await _fail(
+                domain=FailureDomain.ENVIRONMENT,
+                fail_stage=HarnessStage.VALIDATING_SCENARIOS,
+                code=exc.code,
+                message=str(exc),
             )
         except ScenarioDocumentInvalid as exc:
             # A scenario document that will not even compile is a generation-stage content defect

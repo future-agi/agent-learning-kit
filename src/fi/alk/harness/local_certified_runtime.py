@@ -245,6 +245,22 @@ async def run_local_certified(
         try:
             await pool.start()
             scenarios = load_scenarios(bundle_dir)
+            from . import adopted_state
+
+            try:
+                left_out = {item.scenario_key: item for item in adopted_state.read_excluded(bundle_dir)}
+            except adopted_state.AdoptedStateError as exc:
+                raise LocalCertifiedRunError(
+                    "environment", adopted_state.INVALID, str(exc), completed_scenarios=0
+                ) from exc
+            if left_out:
+                # Every scenario in the bundle would be graded: one the build left out is refused, never skipped.
+                raise LocalCertifiedRunError(
+                    "environment",
+                    adopted_state.CHECK_UNSUPPORTED,
+                    adopted_state.refusal(left_out),
+                    completed_scenarios=0,
+                )
             context = CallRunnerContext(
                 job=job,
                 bundle_dir=bundle_dir,

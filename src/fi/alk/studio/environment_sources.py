@@ -370,7 +370,7 @@ def _same_inherited_scenario(
 
 
 def _reseal_scenarios(request: ResealScenariosRequest) -> dict[str, Any]:
-    from fi.alk.harness.bundle_author_v2 import reseal_scenarios
+    from fi.alk.harness.bundle_author_v2 import AdoptedStateRejected, reseal_scenarios
     from fi.alk.harness.bundle_v2 import load_bundle_v2, seal_bundle_v2
     from fi.alk.harness.folder import (
         document_for,
@@ -682,6 +682,9 @@ def _reseal_scenarios(request: ResealScenariosRequest) -> dict[str, Any]:
                     "source_bundle_invalid", "The authoring archive could not be resealed"
                 ) from None
             raise EnvironmentInputError(exc.code, exc.detail) from None
+        except AdoptedStateRejected as exc:
+            # The agent's frozen state or its scenarios cannot be hosted: said with its own code.
+            raise EnvironmentInputError(exc.code, str(exc)) from None
         except Exception:
             raise EnvironmentInputError(
                 "source_bundle_invalid", "The authoring archive could not be resealed"

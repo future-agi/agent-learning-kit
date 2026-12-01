@@ -4059,6 +4059,83 @@ def test_execution_manifest_runs_only_the_selected_trial_entries() -> None:
     asyncio.run(scenario())
 
 
+def test_a_run_asking_for_a_scenario_the_build_left_out_is_refused_before_any_trial() -> None:
+    from fi.alk.harness import adopted_state
+
+    async def scenario() -> None:
+        left_out = adopted_state.Exclusion(
+            scenario_key="coded", name="coded", checks=("holds",)
+        )
+        files = {
+            **_scenario_doc_files(
+                "passing",
+                scenario_key="passing",
+                sub_goals=["fine"],
+            ),
+            **_scenario_doc_files(
+                "coded",
+                scenario_key="coded",
+                sub_goals=["holds"],
+                checks={"holds": "def check(world, calls):\n    return None\n"},
+            ),
+            adopted_state.EXCLUDED_FILE: json.dumps(
+                {"scenarios": [left_out.document()]}
+            ).encode("utf-8"),
+        }
+        harness = _build_harness(
+            scenarios=[],
+            instances=1,
+            use_default_scenario_source=True,
+            bundle_writer=lambda bundle_dir: _write_bundle_with_scenario_files(
+                bundle_dir, files
+            ),
+        )
+        job = json.loads(harness.job_path.read_text(encoding="utf-8"))
+        job["scenario_count"] = 2
+        # One selected scenario is fine; the other is one the build left out. The whole run is refused.
+        job["metadata"]["execution_manifest"] = [
+            {
+                "execution_key": "trial-fine",
+                "scenario_key": "passing",
+                "scenario_id": "platform-passing",
+                "dataset_row_id": None,
+                "trial_index": 1,
+                "call_execution_id": "call-fine",
+            },
+            {
+                "execution_key": "trial-left-out",
+                "scenario_key": "coded",
+                "scenario_id": "platform-coded",
+                "dataset_row_id": None,
+                "trial_index": 1,
+                "call_execution_id": "call-left-out",
+            },
+        ]
+        harness.job_path.write_text(json.dumps(job), encoding="utf-8")
+
+        code = await he.run_job(
+            harness.job_path, harness.source, harness.output, deps=harness.deps
+        )
+
+        assert code == he.EXIT_OK
+        terminals = harness.transport.terminal_events()
+        assert len(terminals) == 1
+        failure = terminals[0]["payload"]["failure"]
+        assert failure["code"] == "adopted_state_check_unsupported"
+        assert failure["domain"] == "environment"
+        assert failure["stage"] == "validating_scenarios"
+        assert "coded" in failure["message"]
+        assert "holds" in failure["message"]
+        assert (
+            "code-checked scenarios are not supported on adopted-state worlds yet"
+            in failure["message"]
+        )
+        # Nothing was graded, not even the selected scenario that was fine.
+        assert harness.transport.receipts == {}
+
+    asyncio.run(scenario())
+
+
 def test_empty_scenario_key_from_bundle_document_fails_cleanly_via_existing_validation() -> (
     None
 ):
@@ -4480,6 +4557,7 @@ TESTS = [
     test_bundle_without_scenarios_keeps_the_notwired_regression,
     test_default_scenario_source_authors_and_stops_before_execution,
     test_execution_manifest_runs_only_the_selected_trial_entries,
+    test_a_run_asking_for_a_scenario_the_build_left_out_is_refused_before_any_trial,
     test_empty_scenario_key_from_bundle_document_fails_cleanly_via_existing_validation,
     test_mutation_adapter_off_makes_the_e2e_test_fail,
     test_unregistered_scenario_with_empty_scenario_id_receipt_still_drops_safely,

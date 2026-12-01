@@ -48,6 +48,8 @@ def test_agent_source_and_unsupported_failures_stop_immediately() -> None:
         "agent_tool_argument_invalid",
         "credential_missing",
         "unsupported_source_construct",
+        "adopted_state_not_hosted",
+        "adopted_state_invalid",
     ):
         decision = RepairController().decide(_observation("candidate-a", code))
         assert decision.action is RepairAction.REJECT

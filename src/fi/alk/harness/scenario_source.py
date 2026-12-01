@@ -25,7 +25,7 @@ import json
 import logging
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Mapping, Sequence
 
 from pydantic import ValidationError
 
@@ -99,6 +99,13 @@ class ScenarioDocumentInvalid(RuntimeError):
     `read_all` swallows exactly this and continues, which is right for a human editing a suite by
     hand and wrong for a hosted job, where a bad scenario silently vanishing from the run reads as
     a suite that passed with fewer scenarios than it should have."""
+
+
+class ExcludedScenarioSelected(ScenarioDocumentInvalid):
+    """A run asked to grade a scenario the build left out of the validated set (`adopted_state`). Refused whole,
+    before any trial starts: dropping the entry would be a silent skip."""
+
+    code = "adopted_state_check_unsupported"
 
 
 
@@ -868,7 +875,9 @@ class BundleScenarioSource:
             getattr(job, "metadata", {}).get("execution_manifest") or []
         )
         if execution_manifest:
-            return _scenarios_for_execution_manifest(scenarios, execution_manifest)
+            return _scenarios_for_execution_manifest(
+                scenarios, execution_manifest, excluded=_excluded_in_bundle(bundle_dir)
+            )
         # Authoring registers the complete validated suite but does not begin
         # execution. The platform returns stable identities keyed by scenario
         # key; a later selected-Run manifest chooses from those identities.
@@ -923,12 +932,33 @@ class BundleScenarioSource:
 
 
 
+def _excluded_in_bundle(bundle_dir: Path) -> dict[str, Any]:
+    """The scenarios the sealed bundle left out of its validated set, by key; none for any other bundle."""
+    from . import adopted_state
+
+    try:
+        return {item.scenario_key: item for item in adopted_state.read_excluded(bundle_dir)}
+    except adopted_state.AdoptedStateError as exc:
+        # An exclusions record that cannot be read cannot be trusted to say nothing was left out.
+        raise ScenarioDocumentInvalid(str(exc)) from exc
+
+
 def _scenarios_for_execution_manifest(
     scenarios: Sequence[_CompiledScenario],
     execution_manifest: Sequence[dict[str, Any]],
+    *,
+    excluded: Mapping[str, Any] | None = None,
 ) -> tuple[_CompiledScenario, ...]:
-    """Select and duplicate authored scenarios using platform-frozen trial identities."""
+    """Select and duplicate authored scenarios using platform-frozen trial identities.
 
+    A scenario in ``excluded`` is never graded: a manifest naming one is refused whole, naming each."""
+
+    asked = {str(entry.get("scenario_key") or "") for entry in execution_manifest}
+    left_out = {key: item for key, item in (excluded or {}).items() if key in asked}
+    if left_out:
+        from . import adopted_state
+
+        raise ExcludedScenarioSelected(adopted_state.refusal(left_out))
     by_key = {scenario.scenario_key: scenario for scenario in scenarios}
     execution_keys: set[str] = set()
     selected: list[_CompiledScenario] = []

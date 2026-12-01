@@ -13,6 +13,7 @@ import ast
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import shlex
@@ -24,13 +25,14 @@ import tempfile
 import tomllib
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Iterable, Sequence
+from typing import Any, Collection, Iterable, Sequence
 from urllib.parse import urlsplit
 
 import yaml
 from packaging.specifiers import InvalidSpecifier, SpecifierSet
 from packaging.version import Version
 
+from . import adopted_state
 from .actors import (
     ACTOR_RULES_FILE,
     ACTORS_FILE,
@@ -117,6 +119,8 @@ from .provision import source_fingerprint
 from .provider_lifecycle import ProviderRepositoryManifest, load_provider_manifest
 from .provider_import import ProviderImportSpec
 from .reviewed_build import PIN_FILE, load_review_pin
+from .source_model import is_harness_table
+from .world.stores.inprocess import InProcessStore
 from .world.tools import _binding
 from .world_door import (
     DOOR_CAPABILITIES,
@@ -133,6 +137,15 @@ from .scenario_source import declared_tool_names, deterministic_names, load_one
 
 class BundleAuthorError(RuntimeError):
     """A source cannot be compiled into an honest hosted process bundle."""
+
+
+class AdoptedStateRejected(BundleAuthorError):
+    """The agent's own frozen state cannot be carried into the hosted seed, or its scenarios cannot be told
+    apart. The environment's to report, typed by ``code``; nothing a scenario repair could change."""
+
+    def __init__(self, message: str, code: str = adopted_state.INVALID) -> None:
+        super().__init__(message)
+        self.code = code
 
 
 logger = logging.getLogger(__name__)
@@ -292,14 +305,20 @@ def _reuse_certified_bundle(
         actual["source_schema"] = certificate.source.schema_hash
     mismatched = sorted(name for name in expected if expected[name] != actual[name])
     world, seed = authoring / "world.sqlite", frozen / "seed"
-    if world.is_file() and (
-        (seed / "world.sqlite").is_file()
-        and (seed / "world.sqlite").read_bytes() != world.read_bytes()
-        or (seed / "world-ir.json").is_file()
-        and not _imports_to(
-            world, seed / "source-model.json", seed / "world-ir.json"
+    if (authoring / adopted_state.STATE_FILE).is_file():
+        # The seed is the world with the agent's frozen state carried in, which is not the file itself. Compared
+        # by what it holds: a rebuilt SQLite file is not byte for byte the same.
+        stale = not _seed_carries_state(authoring, seed / "world.sqlite")
+    else:
+        stale = world.is_file() and (
+            (seed / "world.sqlite").is_file()
+            and (seed / "world.sqlite").read_bytes() != world.read_bytes()
+            or (seed / "world-ir.json").is_file()
+            and not _imports_to(
+                world, seed / "source-model.json", seed / "world-ir.json"
+            )
         )
-    ):
+    if stale:
         # The frozen bundle must seed the world.sqlite the environment is known by.
         mismatched.append("world.sqlite")
     if mismatched:
@@ -627,6 +646,7 @@ def _sqlite_sql(
     contract_declarations: dict[tuple[str, str], str] | None = None,
     include_schema: bool = True,
     include_rows: bool = True,
+    only_tables: Collection[str] | None = None,
 ) -> str:
     statements: list[str] = []
     contract_declarations = contract_declarations or {}
@@ -639,6 +659,7 @@ def _sqlite_sql(
                 "SELECT name FROM sqlite_master WHERE type='table' "
                 "AND name NOT LIKE 'sqlite_%' ORDER BY name"
             )
+            if only_tables is None or row[0] in only_tables
         ]
         for table in tables:
             info = list(connection.execute(f"PRAGMA table_info({_identifier(table)})"))
@@ -1088,7 +1109,252 @@ def _postgres_schema_sql(
         )
 
 
+def _no_constant(name: str) -> Any:
+    raise ValueError("non-finite number")
+
+
+def _clean_text(value: str, what: str) -> None:
+    """Refuse text the hosted database cannot store: NUL, or what is not Unicode at all."""
+    if "\x00" in value:
+        raise AdoptedStateRejected(f"state.json {what} holds a NUL character")
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        raise AdoptedStateRejected(f"state.json {what} holds text that is not valid Unicode") from None
+
+
+def _clean_name(name: str, what: str) -> None:
+    _clean_text(name, what)
+    if not name or len(name.encode("utf-8")) > 63:
+        raise AdoptedStateRejected(f"state.json {what} name {name[:40]!r} is empty or longer than 63 bytes")
+
+
+def _clean_value(value: Any, depth: int = 0) -> None:
+    """Refuse a value the seed import or the database would reject, and nesting past a bound."""
+    if depth > adopted_state.MAX_DEPTH:
+        raise AdoptedStateRejected(f"state.json nests deeper than {adopted_state.MAX_DEPTH} levels")
+    if value is None or isinstance(value, bool):
+        return
+    if isinstance(value, int):
+        if not -(2**63) <= value < 2**63:
+            raise AdoptedStateRejected("state.json holds an integer outside 64 bits")
+    elif isinstance(value, float):
+        if not math.isfinite(value):
+            raise AdoptedStateRejected("state.json holds a number that is not finite")
+    elif isinstance(value, str):
+        _clean_text(value, "value")
+    elif isinstance(value, list):
+        for item in value:
+            _clean_value(item, depth + 1)
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            _clean_text(str(key), "key")
+            _clean_value(item, depth + 1)
+    else:
+        raise AdoptedStateRejected("state.json holds a value JSON cannot carry")
+
+
+def _adopted_rows(authoring: Path) -> dict[str, tuple[list[dict[str, Any]], bool]]:
+    """Each collection of the agent's frozen state as the hosted world reads it back, with whether it is keyed.
+
+    The encoding is the store's own (`InProcessStore._rows`): a keyed group is its records with the key carried as
+    ``_id``, a list its records, anything else a ``value``. Bounded, and every refusal is typed: the file comes
+    from the build and is not trusted."""
+    path = authoring / adopted_state.STATE_FILE
+    try:
+        if path.stat().st_size > adopted_state.MAX_STATE_BYTES:
+            raise AdoptedStateRejected(f"state.json is larger than {adopted_state.MAX_STATE_BYTES} bytes")
+        state = json.loads(path.read_text(encoding="utf-8"), parse_constant=_no_constant)
+    except AdoptedStateRejected:
+        raise
+    except (OSError, ValueError, RecursionError) as exc:
+        raise AdoptedStateRejected(f"state.json cannot be read ({type(exc).__name__})") from exc
+    # A state that is not a mapping is the one collection ``state``, as the authoring world reads it.
+    groups = state if isinstance(state, dict) else ({} if state is None else {"state": state})
+    if len(groups) > adopted_state.MAX_COLLECTIONS:
+        raise AdoptedStateRejected(f"state.json holds more than {adopted_state.MAX_COLLECTIONS} collections")
+    held: dict[str, tuple[list[dict[str, Any]], bool]] = {}
+    total = 0
+    for name, group in groups.items():
+        name = str(name)
+        _clean_name(name, "collection")
+        if name.lower().startswith("sqlite_") or is_harness_table(name):
+            raise AdoptedStateRejected(f"state.json collection {name[:40]!r} has a name the database reserves")
+        rows = InProcessStore._rows(group)
+        total += len(rows)
+        if total > adopted_state.MAX_STATE_ROWS:
+            raise AdoptedStateRejected(f"state.json holds more than {adopted_state.MAX_STATE_ROWS} records")
+        for row in rows:
+            if len(row) > adopted_state.MAX_COLUMNS:
+                raise AdoptedStateRejected(
+                    f"state.json collection {name[:40]!r} has a record with more than "
+                    f"{adopted_state.MAX_COLUMNS} fields"
+                )
+            for column, value in row.items():
+                _clean_name(str(column), "field")
+                _clean_value(value)
+        held[name] = (rows, isinstance(group, dict))
+    if len({name.lower() for name in held}) != len(held):
+        raise AdoptedStateRejected("state.json holds collections whose names differ only in case")
+    return held
+
+
+def _text_cell(value: Any) -> str | None:
+    if value is None:
+        return None
+    return value if isinstance(value, str) else json.dumps(value, sort_keys=True, allow_nan=False)
+
+
+# What a column of this Postgres type is declared in SQLite, and how a value is stored there: the declaration
+# `_sqlite_sql` reads back as that type (JSON text becomes jsonb by `_sqlite_json_type`).
+_ADOPTED_CELLS: dict[str, tuple[str, Any]] = {
+    "boolean": ("BOOLEAN", lambda value: None if value is None else int(value)),
+    "bigint": ("INTEGER", lambda value: value),
+    "double precision": ("REAL", lambda value: None if value is None else float(value)),
+    "jsonb": ("TEXT", _text_cell),
+}
+
+
+def _adopted_world(
+    authoring: Path, scratch: Path
+) -> tuple[Path, list[str], dict[tuple[str, str], str]] | None:
+    """The authoring world.sqlite plus a table for each collection of the agent's frozen state, built in ``scratch``;
+    with the names of the tables added and the declarations their text and JSON columns are read back by. None when
+    the world holds no frozen state.
+
+    A table the database already holds wins over a collection of the same name, as the authoring world's own
+    ``state()`` has it. The column types are the ones `_json_type` gives the values, so a column the hosted import
+    reads as a number is one, and a mixed column is text. A text column stays text however its strings read: a
+    state value ``"[]"`` is a string, not an array."""
+    if not (authoring / adopted_state.STATE_FILE).is_file():
+        return None
+    collections = _adopted_rows(authoring)
+    base = authoring / "world.sqlite"
+    target = scratch / "world.sqlite"
+    created: list[str] = []
+    declared: dict[tuple[str, str], str] = {}
+    try:
+        with closing(sqlite3.connect(target)) as out:
+            if base.is_file():
+                with closing(sqlite3.connect(f"file:{base}?mode=ro", uri=True)) as source:
+                    source.backup(out)
+            held = {
+                str(name).lower(): str(name)
+                for (name,) in out.execute("SELECT name FROM sqlite_master WHERE type='table'")
+            }
+            for name in sorted(collections):
+                rows, keyed = collections[name]
+                if name in held.values():
+                    continue
+                if name.lower() in held:
+                    raise AdoptedStateRejected(
+                        f"state.json collection {name[:40]!r} differs only in case from a table of the world"
+                    )
+                columns = sorted({str(column) for row in rows for column in row}, key=lambda c: (c != "_id", c))
+                columns = columns or ["_id" if keyed else "value"]
+                if len(columns) > adopted_state.MAX_COLUMNS:
+                    # The table is the union of its records' fields, not the widest record.
+                    raise AdoptedStateRejected(
+                        f"state.json collection {name[:40]!r} has more than "
+                        f"{adopted_state.MAX_COLUMNS} fields across its records"
+                    )
+                if len({column.lower() for column in columns}) != len(columns):
+                    raise AdoptedStateRejected(
+                        f"state.json collection {name[:40]!r} has fields that differ only in case"
+                    )
+                types = [_json_type([row.get(column) for row in rows]) for column in columns]
+                cells = [_ADOPTED_CELLS.get(sql_type, ("TEXT", _text_cell)) for sql_type in types]
+                for column, sql_type in zip(columns, types):
+                    if sql_type in ("text", "jsonb"):
+                        declared[(name, column)] = sql_type.upper()
+                out.execute(
+                    f"CREATE TABLE {_identifier(name)} ("
+                    + ", ".join(f"{_identifier(column)} {kind}" for column, (kind, _) in zip(columns, cells))
+                    + ")"
+                )
+                out.executemany(
+                    f"INSERT INTO {_identifier(name)} ({', '.join(map(_identifier, columns))}) "
+                    f"VALUES ({', '.join('?' for _ in columns)})",
+                    [
+                        tuple(store(row.get(column)) for column, (_, store) in zip(columns, cells))
+                        for row in rows
+                    ],
+                )
+                held[name.lower()] = name
+                created.append(name)
+            out.commit()
+    except AdoptedStateRejected:
+        raise
+    except (sqlite3.Error, OverflowError, UnicodeError, RecursionError, ValueError) as exc:
+        raise AdoptedStateRejected(
+            f"state.json cannot be carried into the hosted seed ({type(exc).__name__})"
+        ) from exc
+    return target, created, declared
+
+
+def _adopted_sql(world: Path, declared: dict[tuple[str, str], str], **options: Any) -> str:
+    """`_sqlite_sql` over a world with the frozen state carried in, its carried columns read back as built. Every
+    failure is the typed refusal, never a traceback: the values came from the build and are not trusted."""
+    try:
+        return _sqlite_sql(world, contract_declarations=declared, **options)
+    except (sqlite3.Error, RecursionError, OverflowError, UnicodeError, ValueError) as exc:
+        raise AdoptedStateRejected(
+            f"state.json cannot be carried into the hosted seed ({type(exc).__name__})"
+        ) from exc
+
+
+def _carry_adopted_state(authoring: Path, seed: Path) -> str | None:
+    """Write the world with the frozen state's tables as ``seed/world.sqlite`` and return the DDL of the tables the
+    state added; None, and nothing written, when the world holds no frozen state."""
+    with tempfile.TemporaryDirectory(prefix="adopted-state-") as scratch:
+        built = _adopted_world(authoring, Path(scratch))
+        if built is None:
+            return None
+        world, created, declared = built
+        ddl = _adopted_sql(world, declared, include_rows=False, only_tables=created)
+        shutil.copy2(world, seed / "world.sqlite")
+        return ddl
+
+
+def _adopted_state_sql(authoring: Path) -> str | None:
+    """The tables the frozen state adds to the world, and their rows, as SQL; None when there is no frozen state."""
+    with tempfile.TemporaryDirectory(prefix="adopted-state-") as scratch:
+        built = _adopted_world(authoring, Path(scratch))
+        if built is None:
+            return None
+        world, created, declared = built
+        return _adopted_sql(world, declared, only_tables=created)
+
+
+def _same_world(first: Path, second: Path, declared: dict[tuple[str, str], str]) -> bool:
+    """Whether two SQLite worlds hold the same tables and rows. A rebuilt file is not byte for byte the same file."""
+    return _adopted_sql(first, declared) == _adopted_sql(second, declared)
+
+
+def _seed_carries_state(authoring: Path, sealed: Path) -> bool:
+    """Whether a sealed ``seed/world.sqlite`` is the authoring world with its frozen state carried in."""
+    if not sealed.is_file():
+        return False
+    with tempfile.TemporaryDirectory(prefix="adopted-state-") as scratch:
+        built = _adopted_world(authoring, Path(scratch))
+        return built is not None and _same_world(built[0], sealed, built[2])
+
+
 def _adopted_seed_sql(
+    authoring: Path,
+    *,
+    source: Path | None = None,
+    contract: dict[str, Any] | None = None,
+) -> tuple[str, list[str]]:
+    sql, adopted = _world_seed_sql(authoring, source=source, contract=contract)
+    carried = _adopted_state_sql(authoring)
+    if carried is None:
+        return sql, adopted
+    # The agent's own frozen state, which no branch above reads: after the schema and rows it adds to.
+    return sql + "\n" + carried, [*adopted, adopted_state.STATE_FILE]
+
+
+def _world_seed_sql(
     authoring: Path,
     *,
     source: Path | None = None,
@@ -1192,6 +1458,13 @@ def _generic_postgres_seed_artifacts(
         )
     seed = staging / "seed"
     schema_path = seed / "source-schema.sql"
+    if (authoring / adopted_state.STATE_FILE).is_file() and not legacy_world.is_file():
+        raise AdoptedStateRejected(
+            "state.json is held with no world.sqlite to carry it in; only a SQLite world can seed it"
+        )
+    # The agent's own frozen state, which the hosted database would otherwise never hold. Written as the seed
+    # world.sqlite, whatever else is known of the world: a World IR cannot carry rows it was not imported from.
+    adopted_ddl = _carry_adopted_state(authoring, seed)
     if source_schemas:
         schema_sql = _postgres_schema_sql(source_schemas, contract=contract)
     else:
@@ -1208,8 +1481,14 @@ def _generic_postgres_seed_artifacts(
             contract_declarations=_contract_column_declarations(contract),
             include_rows=False,
         )
+    if adopted_ddl:
+        # On a line of its own: a source schema that ends in a comment with no newline would comment it out.
+        schema_sql = schema_sql.rstrip("\n") + "\n" + adopted_ddl
     schema_path.write_text(prefix + schema_sql, encoding="utf-8")
-    if canonical_world.is_file() and (
+    if adopted_ddl is not None:
+        world_path = seed / "world.sqlite"
+        adopted_world = "world.sqlite"
+    elif canonical_world.is_file() and (
         not legacy_world.is_file() or world_ir_is_imported(authoring)
     ):
         world_path = seed / "world-ir.json"
@@ -1236,6 +1515,7 @@ def _generic_postgres_seed_artifacts(
             adopted_contracts.append(f"generic-harness/{name}")
     adopted = [f"source/{artifact.relative_path}" for artifact in source_schemas] + [
         adopted_world,
+        *([adopted_state.STATE_FILE] if adopted_ddl is not None else []),
         *adopted_contracts,
     ]
     return ["seed/source-schema.sql"], [f"seed/{world_path.name}"], adopted
@@ -4564,6 +4844,37 @@ def _copy_sub_goal_catalogue(authoring: Path, staging: Path) -> list[str]:
     return [CATALOGUE]
 
 
+def _seal_exclusions(staging: Path) -> list[adopted_state.Exclusion]:
+    """Write which of the staged scenarios have a code check, which a world that keeps its data in the agent's own
+    state cannot grade on the hosted database (`adopted_state`). Every scenario is read: one that cannot be is an
+    error, never one nobody looked at."""
+    try:
+        excluded = adopted_state.excluded_scenarios(staging)
+    except adopted_state.AdoptedStateError as exc:
+        raise AdoptedStateRejected(str(exc), exc.code) from exc
+    adopted_state.write_excluded(staging, excluded)
+    return excluded
+
+
+def _mark_exclusions(authoring: Path, excluded: Sequence[adopted_state.Exclusion] | None) -> None:
+    """Record the scenarios left out beside the authoring artifacts, and mark them in the scenario index the platform
+    reads. The index is written from the folders, so nothing is written when there are none.
+
+    ``excluded`` None is a world that keeps no frozen state: a record an earlier build left is removed and the index
+    written again without its marks; with no such record nothing is touched."""
+    held = authoring / "generic-harness" / adopted_state.EXCLUDED_FILE
+    if excluded is None:
+        if not held.is_file():
+            return
+        held.unlink()
+    else:
+        adopted_state.write_excluded(authoring / "generic-harness", excluded)
+    from .folder import read_all, write_index
+
+    if present := read_all(authoring):
+        write_index(present, authoring)
+
+
 def _copy_chat_authoring(
     authoring: Path, staging: Path, *, include_simulator: bool = True
 ) -> list[str]:
@@ -5054,6 +5365,10 @@ def author_bundle_v2(
         if include_scenarios:
             _copy_scenarios(authoring_root, temporary, count=job.scenario_count)
             adopted_catalogue = _copy_sub_goal_catalogue(authoring_root, temporary)
+            if (authoring_root / adopted_state.STATE_FILE).is_file():
+                # Sealed with the bundle, so what a run may grade is part of what was certified.
+                _seal_exclusions(temporary)
+                adopted_catalogue.append(adopted_state.EXCLUDED_FILE)
             if (authoring_root / ACTORS_FILE).is_file():
                 shutil.copy2(authoring_root / ACTORS_FILE, temporary / ACTORS_FILE)
                 adopted_catalogue.append(ACTORS_FILE)
@@ -5405,6 +5720,16 @@ def reseal_scenarios(authoring: str | Path, *, skip: Iterable[str] = (), reviewe
         _copy_scenarios(authoring_root, staging, count=count, skip=skip, sealed=bundle)
         if (authoring_root / CATALOGUE).is_file():
             shutil.copy2(authoring_root / CATALOGUE, staging / CATALOGUE)
+        # An edited scenario set is told apart again: one that gained a code check is left out, one that lost its
+        # checks is not.
+        excluded = (
+            _seal_exclusions(staging)
+            if (authoring_root / adopted_state.STATE_FILE).is_file()
+            else None
+        )
+        if excluded and len(excluded) == sum(1 for path in (staging / "scenarios").iterdir() if path.is_dir()):
+            # Nothing would be left to validate or run: refused as a build would be, never certified as 0/0.
+            raise AdoptedStateRejected(adopted_state.not_hosted_message(excluded), adopted_state.NOT_HOSTED)
         compiled, processes, metadata = _carry_contract(authoring_root, staging, manifest)
         seed = _reseeded(manifest, authoring_root, staging)
         world_changed = seed is not manifest.seed
@@ -5450,9 +5775,16 @@ def reseal_scenarios(authoring: str | Path, *, skip: Iterable[str] = (), reviewe
     except Exception:
         shutil.rmtree(staging, ignore_errors=True)
         raise
+    # The scenario list the platform reads says which of them are left out, as the build wrote it; a world that no
+    # longer keeps its state drops the marks an earlier build left.
+    _mark_exclusions(authoring_root, excluded)
     if (resealed.metadata or {}).get("generic_harness") == "v1":
         _recertify_scenarios(
-            authoring_root, bundle_digest=resealed.digest, count=count, world_changed=world_changed
+            authoring_root,
+            bundle_digest=resealed.digest,
+            count=count,
+            world_changed=world_changed,
+            excluded=excluded,
         )
     return resealed.digest
 
@@ -5731,6 +6063,31 @@ def _carried_world(authoring: Path, staging: Path) -> set[str]:
     if not world.is_file():
         return set()
     sealed = staging / "seed" / "world.sqlite"
+    adopted = (authoring / adopted_state.STATE_FILE).is_file()
+    if adopted and not sealed.is_file() and (staging / "seed" / "world-ir.json").is_file():
+        # A World IR seed was sealed before the world held frozen state; it cannot carry the state's rows.
+        raise AdoptedStateRejected(
+            "state.json was added after this bundle was built; build the environment again to carry it"
+        )
+    if sealed.is_file() and adopted:
+        # The sealed seed carries the agent's frozen state beside the world: it is rebuilt, never copied over.
+        with tempfile.TemporaryDirectory(prefix="adopted-state-") as scratch:
+            built = _adopted_world(authoring, Path(scratch))
+            if built is None or _same_world(built[0], sealed, built[2]):
+                return set()
+            rebuilt, created, declared = built
+            # The schema is migrated as sealed: a collection, field or column type the state gained since would
+            # fail every hosted seed. Only rows may change here.
+            schema = staging / "seed" / "source-schema.sql"
+            ddl = _adopted_sql(rebuilt, declared, include_rows=False, only_tables=created)
+            migrated = set(schema.read_text(encoding="utf-8").splitlines()) if schema.is_file() else set()
+            if not schema.is_file() or any(line not in migrated for line in ddl.splitlines() if line.strip()):
+                raise AdoptedStateRejected(
+                    "state.json changed its collections, fields or their types since this bundle was built; "
+                    "build the environment again to carry them"
+                )
+            shutil.copy2(rebuilt, sealed)
+        return {"seed/world.sqlite"}
     if sealed.is_file():
         if world.read_bytes() == sealed.read_bytes():
             return set()
@@ -5758,10 +6115,19 @@ def _carried_world(authoring: Path, staging: Path) -> set[str]:
 
 
 def _recertify_scenarios(
-    authoring: Path, *, bundle_digest: str, count: int, world_changed: bool = False
+    authoring: Path,
+    *,
+    bundle_digest: str,
+    count: int,
+    world_changed: bool = False,
+    excluded: Sequence[adopted_state.Exclusion] | None = None,
 ) -> None:
     from .authoring_runtime_validation import _artifact_digest
-    from .certification import GenericHarnessArtifactStore, HarnessCertification
+    from .certification import (
+        CertificationNotice,
+        GenericHarnessArtifactStore,
+        HarnessCertification,
+    )
 
     path = authoring / "runtime-validation.json"
     if not path.is_file():
@@ -5776,17 +6142,37 @@ def _recertify_scenarios(
         "scenarios changed after runtime validation were proved against the authoring world, "
         "not the runtime"
     )
+    checked = {"scenario_setup_ready": f"{count}/{count}"}
+    carried = held.limitations
+    if excluded is not None:
+        # Only the scenarios left in are validated; each one left out is counted and noticed again.
+        validated = count - len(excluded)
+        checked = {
+            "scenario_setup_ready": f"{validated}/{validated}",
+            "scenarios_total": count,
+            "scenarios_excluded": len(excluded),
+            "scenarios_validated": validated,
+            "notices": tuple(CertificationNotice(**item.notice()) for item in excluded),
+        }
+        carried = (
+            *(
+                item
+                for item in held.limitations
+                if not item.startswith(f"{adopted_state.CHECK_UNSUPPORTED}: ")
+            ),
+            *(item.limitation for item in excluded),
+        )
     certificate = HarnessCertification.create(
         status=held.status,
         source=held.source,
         authoring=held.authoring.model_copy(update=update),
         compiler=held.compiler.model_copy(update={"bundle_digest": bundle_digest}),
         runtime=held.runtime,
-        checks=held.checks.model_copy(update={"scenario_setup_ready": f"{count}/{count}"}),
+        checks=held.checks.model_copy(update=checked),
         repairs=held.repairs,
         diagnostics=held.diagnostics,
         limitations=(
-            *held.limitations,
+            *carried,
             note,
             *(
                 ("world data changed after runtime validation was carried into the seed; the "
