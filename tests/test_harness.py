@@ -11304,6 +11304,20 @@ def test_aim_for_reports_the_default_share_and_takes_the_person_s_own(
     )
 
 
+_REAL_QUOTE_PLACES_THEM: list = []
+
+
+@pytest.fixture(autouse=True)
+def _actor_citations_judged_to_place_them(monkeypatch):
+    """The build's actor-citation judge answers yes for every test not about it; `_judge_decides` puts the real one
+    back with a scripted model."""
+    from fi.alk.harness.world import tools as world_tools_module
+
+    if not _REAL_QUOTE_PLACES_THEM:
+        _REAL_QUOTE_PLACES_THEM.append(world_tools_module._quote_places_them)
+    monkeypatch.setattr(world_tools_module, "_quote_places_them", lambda quote, who, destination: True)
+
+
 def _named_in_material(root):
     """An attached file that names the people these tests add, and the `named_in` that cites it."""
     (root / "knowledge").mkdir(exist_ok=True)
@@ -11332,7 +11346,7 @@ def test_the_build_adds_an_actor_only_where_the_agent_s_material_names_them(tmp_
         asyncio.run(add({**spouse, "named_in": [{"kind": "file", "ref": "file:team.md", "quote": "a spouse helps"}]})),
         asyncio.run(add({**spouse, "named_in": [{"kind": "assumption", "quote": "callers bring a spouse"}]})),
     ]
-    assert all(one.get("is_error") and "names that person" in str(one) for one in refused)
+    assert all(one.get("is_error") and "add no actor" in str(one) for one in refused)
     assert all(one.id != "partner" for one in load_actors(tmp_path).actors)
 
     supervisor = {"id": "supervisor", "name": "Ana Silva", "role": "Supervisor"}
@@ -11387,32 +11401,88 @@ def test_the_build_takes_an_actor_from_a_file_the_platform_attached(tmp_path):
     assert not _added(add, [{"kind": "file", "ref": "file:handbook.docx", "quote": "a spouse"}], "partner")
 
 
-def test_the_build_takes_an_actor_only_from_words_that_name_its_role_or_name(tmp_path, monkeypatch):
-    """A citation holds only when its words name the actor: its role or its name, as whole words, whatever their
-    case or spacing. Real words of the material that name someone else are refused, in any language."""
+def _judge_decides(monkeypatch, decisions):
+    """The real citation judge, with its model call answered from `decisions` (quote -> places, None for no decision);
+    returns the quotes it was asked about."""
+    from fi.alk.harness import judge
+    from fi.alk.harness.world import tools as world_tools_module
+
+    monkeypatch.setattr(world_tools_module, "_quote_places_them", _REAL_QUOTE_PLACES_THEM[0])
+    asked = []
+
+    def answer(conversation, tools, forced, **_):
+        quote = conversation[0]["content"].split("Cited words:\n", 1)[1].split("\n\nCall decide.", 1)[0]
+        asked.append(quote)
+        places = decisions.get(quote)
+        if places is None:
+            return {"tool_calls": []}
+        return {"tool_calls": [{"function": {"name": "decide", "arguments": json.dumps({"places": places, "why": ""})}}]}
+
+    monkeypatch.setattr(judge, "chat_completion", answer)
+    return asked
+
+
+def test_the_build_takes_an_actor_only_where_the_judge_finds_the_words_place_them(tmp_path, monkeypatch):
+    """Real words of the material that merely mention a word, describe someone else, or tell the agent to keep a
+    person out are refused; words that put the person in a decision are taken. The words must be in the material
+    before the judge is asked."""
     import asyncio
 
-    profile = tmp_path / "profile.json"
-    profile.write_text(json.dumps({"system_prompt": "Help callers with their refunds. 退款需要店长批准。"}))
-    monkeypatch.setenv("ALK_PROVIDER_IMPORT_PROFILE_PATH", str(profile))
     rules = [
-        "A refund over $150 needs the approval of the STORE   supervisor on duty",
-        "Un reembolso de más de 150 dólares necesita la aprobación de la supervisora de tienda",
+        "Every Customer may ask about an Order; the Agent answers it",
+        "Never contact the spouse of a customer",
+        "A refund over $150 needs the approval of the store supervisor on duty",
+        "退款需要店长批准",
     ]
     add = _build_add_actor(tmp_path, AgentContract(agent="a", hard_constraints=rules))
+    asked = _judge_decides(
+        monkeypatch,
+        {
+            "Every Customer may ask about an Order": False,
+            "the Agent answers it": False,
+            "Never contact the spouse of a customer": False,
+            "店": False,
+            "the approval of the store supervisor on duty": True,
+            "退款需要店长批准": True,
+        },
+    )
 
-    def added(actor, role, named_in):
-        return not asyncio.run(
-            add({"id": actor, "name": f"{actor.title()} Lee", "role": role, "named_in": named_in})
-        ).get("is_error")
+    def added(actor, role, quote):
+        reply = asyncio.run(
+            add({"id": actor, "name": f"{actor.title()} Lee", "role": role,
+                 "named_in": [{"kind": "rule", "quote": quote}]})
+        )
+        return not reply.get("is_error")
 
-    assert not added("partner", "Spouse", [{"kind": "rule", "quote": "refund"}])
-    assert not added("partner", "Spouse", [{"kind": "prompt", "quote": "their"}])
-    # A word inside a longer one is not the role.
-    assert not added("visor", "Visor", [{"kind": "rule", "quote": "store   supervisor on duty"}])
-    assert added("supervisor", "Store supervisor", [{"kind": "rule", "quote": "the STORE   supervisor on duty"}])
-    assert added("supervisora", "Supervisora de tienda", [{"kind": "rule", "quote": "la supervisora de tienda"}])
-    assert added("dianzhang", "店长", [{"kind": "prompt", "quote": "退款需要店长批准"}])
+    assert not added("customer", "Customer", "Every Customer may ask about an Order")
+    assert not added("agent", "Agent", "the Agent answers it")
+    assert not added("order", "Order", "Every Customer may ask about an Order")
+    assert not added("spouse", "Spouse", "Never contact the spouse of a customer")
+    assert not added("shop", "店", "店")
+    assert added("supervisor", "Store supervisor", "the approval of the store supervisor on duty")
+    assert added("dianzhang", "店长", "退款需要店长批准")
+    # Words the material does not hold are refused before any judge is asked.
+    assert not added("spouse2", "Spouse", "a spouse helps with returns")
+    assert "a spouse helps with returns" not in asked
+
+
+def test_an_actor_whose_citation_the_judge_cannot_decide_is_refused_to_retry(tmp_path, monkeypatch):
+    """No decision (no judge, a failed call, no answer) never adds the actor: the reply asks for the same call again,
+    and a later decision adds it."""
+    import asyncio
+
+    quote = "the approval of the store supervisor on duty"
+    add = _build_add_actor(tmp_path, AgentContract(agent="a", hard_constraints=[f"A refund needs {quote}"]))
+    decisions = {quote: None}
+    _judge_decides(monkeypatch, decisions)
+    actor = {"id": "supervisor", "name": "Ana Silva", "role": "Store supervisor",
+             "named_in": [{"kind": "rule", "quote": quote}]}
+
+    undecided = asyncio.run(add(actor))
+    assert undecided.get("is_error") and "undecided, retry" in str(undecided)
+    decisions[quote] = True
+    assert not asyncio.run(add(actor)).get("is_error")
+
 
 
 def test_the_build_refuses_an_actor_citing_a_file_nobody_attached(tmp_path):

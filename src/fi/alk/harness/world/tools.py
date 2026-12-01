@@ -662,27 +662,80 @@ def _attached_text(ref: str, destination: Path) -> tuple[bool, str | None]:
     return (name in listed or f"knowledge/{name}" in listed), ""
 
 
-def _comparable_words(text: str) -> str:
-    """Text as two names in it are compared: case set aside, every run of other characters one space."""
-    return " ".join(re.sub(r"[\W_]+", " ", text.casefold()).split())
+# What the build asked the judge about each citation, so a repeated `add_actor` is not judged twice.
+ACTOR_CITATION_CHECKS = ".futureagi-actor-citations.json"
+UNDECIDED = "undecided"
+_PLACES_PROMPT = (
+    "An environment for testing an agent may include other people, played by actors: someone in the situation of "
+    "the agent's users (with them, speaking up or taking over), or someone who owns a decision the agent depends on "
+    "(an approval, a refusal, a grant of access). The builder wants to add the actor below, citing the words below "
+    "from the agent's own material as the reason. Decide whether these words, as written, put this person or their "
+    "part in the users' situation or make them own a decision the agent depends on. Words that only mention a "
+    "similar word, describe someone else, or tell the agent to avoid or never involve them do not.\n\n"
+    "Actor: {who}\n\nCited words:\n{quote}\n\nCall decide."
+)
 
 
-def _names_them(quote: str, who: list[str]) -> bool:
-    """Whether the quoted words name the actor: its role or its name, whole words, whatever their case or spacing
-    (the rule `add_actor` writes a role by). In a script written without spaces, contained is enough."""
-    said = f" {_comparable_words(quote)} "
-    for label in who:
-        wanted = _comparable_words(label)
-        if wanted and (f" {wanted} " in said or (not wanted.isascii() and wanted in said)):
-            return True
-    return False
+def _quote_places_them(quote: str, who: str, destination: Path) -> bool | None:
+    """One forced judge call at temperature 0, as `grounding` judges a case against a rule: whether the cited words
+    place this person in the users' situation or make them own a decision the agent depends on. None when it could
+    not be decided (no judge here, a failed call, no decision); a decision is kept in `ACTOR_CITATION_CHECKS`."""
+    from ..json_file import write_json_atomic
+    from ..judge import chat_completion
+
+    key = hashlib.sha256(json.dumps([quote, who]).encode()).hexdigest()
+    try:
+        checks = json.loads((destination / ACTOR_CITATION_CHECKS).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        checks = {}
+    if isinstance(checks, dict) and isinstance(checks.get(key), bool):
+        return checks[key]
+
+    @tool(
+        "decide",
+        "Whether the cited words place this person in the users' situation or make them own a decision.",
+        schema({"places": bool, "why": str}, ["places", "why"]),
+    )
+    async def decide(args: dict[str, Any]) -> dict[str, Any]:  # pragma: no cover - never executed
+        return {}
+
+    conversation = [{"role": "user", "content": _PLACES_PROMPT.format(who=who, quote=quote)}]
+    try:
+        message = chat_completion(conversation, [decide], True, temperature=0)
+    except Exception:  # noqa: BLE001 - any failure leaves the citation undecided, never accepted
+        return None
+    for call in message.get("tool_calls") or []:
+        function = call.get("function") or {}
+        try:
+            places = json.loads(function.get("arguments") or "{}").get("places")
+        except (ValueError, AttributeError):
+            continue
+        if function.get("name") == "decide" and isinstance(places, bool):
+            try:
+                write_json_atomic(destination / ACTOR_CITATION_CHECKS, {**(checks or {}), key: places})
+            except OSError:  # a cache that cannot be written only costs a repeated call
+                pass
+            return places
+    return None
 
 
 def _citation_problem(
-    one: dict[str, Any], contract: AgentContract | None, destination: Path, who: list[str]
+    one: dict[str, Any], contract: AgentContract | None, destination: Path, who: str
 ) -> str | None:
-    """Why one `named_in` citation does not hold, or None when it does. The quoted words name the actor (`who`, its
-    role and name), and they are checked against what this build holds: the connected agent's prompt or the
+    """Why one `named_in` citation does not hold, or None when it does. Its words are checked against what this build
+    holds (`_material_problem`), then a judge decides whether they place the actor (`who`) in the users' situation or
+    make them own a decision (`_quote_places_them`). Undecided is `UNDECIDED`, never a hold."""
+    problem = _material_problem(one, contract, destination)
+    if problem is not None:
+        return problem
+    places = _quote_places_them(str(one.get("quote") or ""), who, destination)
+    if places is None:
+        return UNDECIDED
+    return None if places else "the words do not place this person in the users' situation or a decision"
+
+
+def _material_problem(one: dict[str, Any], contract: AgentContract | None, destination: Path) -> str | None:
+    """Why one citation's words are not where it says, or None when they are: the connected agent's prompt or the
     contract's quote of it, the agent's rules, its files (a PDF or Word file by its text, `grounding.resolve_sources`),
     a file attached to the build, or the request the person wrote."""
     from types import SimpleNamespace
@@ -698,8 +751,6 @@ def _citation_problem(
         return f"{kind!r} is not a citation the build can check; cite one of {', '.join(NAMED_IN_KINDS)}"
     if not quote:
         return "no words were quoted"
-    if not _names_them(str(one.get("quote") or ""), who):
-        return f"the quoted words do not name the actor's role or name ({' / '.join(one for one in who if one)})"
     if kind == "prompt":
         held = normalise(provider_prompt() + "\n" + (contract.system_prompt_excerpt if contract is not None else ""))
         return None if quote in held else "the words are not in the agent's prompt"
@@ -729,7 +780,7 @@ def _citation_problem(
 
 
 def _unnamed_in_material(
-    cited: Any, contract: AgentContract | None, destination: Path, who: list[str]
+    cited: Any, contract: AgentContract | None, destination: Path, who: str
 ) -> str | None:
     """Why a new actor is refused during the build: none of its `named_in` citations holds
     (`_citation_problem`). None when one holds."""
@@ -737,14 +788,19 @@ def _unnamed_in_material(
     problems = [(one, _citation_problem(one, contract, destination, who)) for one in cited]
     if any(problem is None for _, problem in problems):
         return None
+    if any(problem == UNDECIDED for _, problem in problems):
+        return (
+            f"Not added ({UNDECIDED}, retry): whether the cited words place this person could not be decided now. "
+            "Send the same `add_actor` again; it is not accepted until it is decided."
+        )
     why = (
         "; ".join(f"{one.get('ref') or one.get('kind')}: {problem}" for one, problem in problems)
         or "nothing was cited"
     )
     return (
-        "Not added: an actor is added only where the agent's material or the person names that person or their "
-        "part. Send `named_in` with the exact words that name them, their `role` as written there: from the agent's "
-        f"prompt, a rule, a file of its material, or the person's request ({why}). If none names anyone else, add no "
+        "Not added: an actor is added only where the agent's material or the person puts that person in the users' "
+        "situation or a decision the agent depends on. Send `named_in` with the exact words that do: from the "
+        f"agent's prompt, a rule, a file of its material, or the person's request ({why}). If none does, add no "
         "actor: an agent whose users are alone gets no cast."
     )
 
@@ -835,7 +891,7 @@ def world_actor_tools(
     async def add_actor(args: dict[str, Any]) -> dict[str, Any]:
         listing = load_actors(destination)
         current = listing.by_id().get(str(args.get("id") or ""))
-        who = [str(args.get("role") or ""), str(args.get("name") or "")]
+        who = " · ".join(one for one in (str(args.get("name") or ""), str(args.get("role") or "")) if one)
         if sourced and current is None and (
             unnamed := _unnamed_in_material(args.get("named_in"), contract, destination, who)
         ):
