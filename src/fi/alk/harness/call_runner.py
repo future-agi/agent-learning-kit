@@ -3197,7 +3197,7 @@ def _fold_spans(from_spans: list[Call]) -> tuple[list[Call], dict[tuple[str, str
     """The spans with each call two tracers recorded kept once, and how many calls each two tracers both recorded. A
     line that names no tracer is never folded, nor two lines of one tracer."""
     from_spans = _without_started_jobs(from_spans)
-    named = {span.runtime_ids.get("event_id"): span.name for span in from_spans}
+    named = {span.runtime_ids["event_id"]: span.name for span in from_spans if span.runtime_ids.get("event_id")}
     jobs = {id(span) for span in from_spans if _is_job(span, named)}
     # The spans of one call, by tracer.
     groups: list[dict[str, Call]] = []
@@ -3208,7 +3208,7 @@ def _fold_spans(from_spans: list[Call]) -> tuple[list[Call], dict[tuple[str, str
             (abs(span.at - next(iter(group.values())).at), at, into)
             for at, span in enumerate(spans)
             for into, group in enumerate(groups)
-            if all((id(span) in jobs) == (id(one) in jobs) and _one_call(span, one) for one in group.values())
+            if all(_one_call(span, one) and (id(span) in jobs) == (id(one) in jobs) for one in group.values())
         )
         taken: dict[int, int] = {}
         for _apart, at, into in near:
@@ -3230,7 +3230,8 @@ def _fold_spans(from_spans: list[Call]) -> tuple[list[Call], dict[tuple[str, str
                 continue
             _lend_shared([span], [kept])
             dropped.add(id(span))
-            kept_as[span.runtime_ids.get("event_id", "")] = kept.runtime_ids.get("event_id", "")
+            if span.runtime_ids.get("event_id"):
+                kept_as[span.runtime_ids["event_id"]] = kept.runtime_ids.get("event_id", "")
             pair = (kept.trace_mark, span.trace_mark)
             folds[pair] = folds.get(pair, 0) + 1
     left = [span for span in from_spans if id(span) not in dropped]
@@ -3246,9 +3247,9 @@ def _one_call(span: Call, other: Call) -> bool:
     """Whether two tracers' spans can be one call: the same tool, at one time (one process, one clock), and nothing
     both recorded differs. Arguments count only where both kept them whole in one shape: each tracer may wrap them."""
     if not (
-        _tool_key(span.name) == _tool_key(other.name)
-        and 0 < span.at < (other.ended_at or other.at)
+        0 < span.at < (other.ended_at or other.at)
         and 0 < other.at < (span.ended_at or span.at)
+        and _tool_key(span.name) == _tool_key(other.name)
         and not _recorded_differently(span, other)
     ):
         return False

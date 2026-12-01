@@ -704,6 +704,37 @@ def test_a_third_tracers_line_joins_only_lines_it_contradicts_none_of(tmp_path) 
     assert _orders(calls) == ["A1001", "A9"]
 
 
+@pytest.mark.parametrize("nameless", ["langsmith", "traceai_langchain"])
+def test_a_folded_line_with_no_id_becomes_no_other_lines_parent(tmp_path, nameless) -> None:
+    hand_off = {**_OURS, "name": "ask_shipping", "delegated_to": "Shipping", "event_id": "ours-handed"}
+    again = {**_THEIRS, "name": "ask_shipping", "event_id": "theirs-handed"}
+    (hand_off if nameless == "traceai_langchain" else again).pop("event_id")
+    top = {**_OURS, "at": 5.0, "ended_at": 6.0, "parent_event_id": ""}
+
+    calls = _callback(tmp_path, [], [hand_off, again, top])
+
+    assert [(call.name, call.parent_span_id, call.relationship) for call in calls] == [
+        ("ask_shipping", "", ""), ("look_up_order", "", ""),
+    ]
+    assert "parent_event_id" not in calls[1].runtime_ids
+
+
+def test_a_control_pass_which_has_no_end_folds_into_a_line_that_was_running_when_it_started(tmp_path) -> None:
+    passed = {**_OURS, "name": "transfer_to_billing", "delegated_to": "Billing", "transfer": True}
+    del passed["ended_at"]
+    theirs = {**_THEIRS, "name": "transfer_to_billing"}
+
+    (call,) = _callback(tmp_path, [], [passed, theirs])
+
+    assert (call.runtime_ids["event_id"], call.delegated_to, call.transferred) == ("ours", "Billing", True)
+    # Before it started, or with no end either: nothing says the two were one.
+    assert len(_callback(tmp_path / "later", [], [passed, {**theirs, "at": 1.1}])) == 2
+    swapped = [{**passed, "scope": "langsmith"}, {**theirs, "scope": "traceai_langchain", "at": 1.1}]
+    assert len(_callback(tmp_path / "swapped", [], swapped)) == 2
+    endless = {key: value for key, value in theirs.items() if key != "ended_at"}
+    assert len(_callback(tmp_path / "endless", [], [passed, {**endless, "at": 1.0}])) == 2
+
+
 def test_a_jobs_hand_off_that_two_tracers_recorded_is_one(tmp_path) -> None:
     launches = [_OURS, _THEIRS]
     job = {**_OURS, "parent_event_id": "ours", "event_id": "our-job", "delegated_to": "Worker", "at": 2.1,
