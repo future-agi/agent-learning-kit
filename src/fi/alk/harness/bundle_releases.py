@@ -112,6 +112,8 @@ class _Catalogue:
 
     def __init__(self, tools: Sequence[ToolDefinition], world: GeneratedWorld, *, speaks: bool = False) -> None:
         runs = [one for one in tools if one.name in world.handlers and executes(world, one.name)]
+        # Writes the world would only acknowledge: a trainer calling one is told it worked while nothing changes.
+        self.hollow_writes = sorted({one.name for one in tools if one.mutates_state} - {one.name for one in runs})
         self._effects = {one.name: "write" if one.mutates_state else "read" for one in runs}
         published = [
             PublicTool(one.name, one.description, tuple((one.parameters.get("properties") or {}).keys()))
@@ -250,6 +252,12 @@ class BundleReleases:
             tools = _Catalogue(load_tools(environment_root), probe, speaks=self._customer is not None)
         finally:
             probe.close()
+        if tools.hollow_writes:
+            # A read the world cannot run is only left unpublished; a write would reward changes that never happen.
+            raise ReleaseError(
+                "tools_hollow",
+                f"{environment.name} cannot run these writing tools itself: {', '.join(tools.hollow_writes)}",
+            )
         # A hosted bundle's `contract.json` is `releases._contract`: the suite's name and the agent's tools, nothing the
         # simulator prompt reads. The prompt itself is the suite's sealed `simulator_prompt.md`, copied beside the world.
         simulator_root = Path(self._scratch.name) / environment.name / "simulator"

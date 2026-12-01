@@ -229,6 +229,25 @@ def test_only_tools_the_world_executes_are_published(releases, built):
     assert "get_order" not in {t.name for t in _Catalogue(load_tools(built / "environment"), world).published()}
 
 
+def test_a_release_whose_writing_tool_cannot_run_is_refused_with_its_name(built, monkeypatch):
+    """RL plan, decision 4: a hollow write would let a trainer be rewarded for a change that never happens."""
+    import fi.alk.harness.bundle_releases as module
+
+    real = module.executes
+    monkeypatch.setattr(module, "executes", lambda world, name: name != "cancel_order" and real(world, name))
+    with pytest.raises(ReleaseError) as refused:
+        BundleReleases([(built / "environment", built / "suite")])
+    assert refused.value.code == "tools_hollow" and "cancel_order" in refused.value.detail
+
+    # A read it cannot run is left unpublished, and the release still serves.
+    monkeypatch.setattr(module, "executes", lambda world, name: name != "get_order" and real(world, name))
+    served = BundleReleases([(built / "environment", built / "suite")])
+    try:
+        assert "get_order" not in {tool.name for tool in served.tools(ENV)}
+    finally:
+        served.close()
+
+
 def test_reward_parity_with_sealing(releases, judge):
     right = releases.open_episode(ENV, split=None, index=None, task=TASK)
     assert all(receipt.public.ok for receipt in _play(right, _solution(releases)))
