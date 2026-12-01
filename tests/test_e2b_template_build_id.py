@@ -68,6 +68,15 @@ def test_the_template_stamps_a_build_id_only_for_an_image_this_run_built(script)
     assert "ALK_BUILD_ID" not in script.HOSTED_RUNTIME_ENV
 
 
+def test_the_template_carries_the_images_handler_isolation(script):
+    """The image's ENV may not reach a command, so the template repeats the handler isolation the
+    image sets, as it repeats PATH and the rest of that block."""
+    image = (ROOT / "Dockerfile.hosted").read_text(encoding="utf-8")
+    assert "ALK_HANDLER_ISOLATION=namespace" in image
+    for revision in (None, CLEAN):
+        assert script._template_envs(revision)["ALK_HANDLER_ISOLATION"] == "namespace"
+
+
 class _Published(Exception):
     pass
 

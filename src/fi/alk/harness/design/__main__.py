@@ -286,10 +286,11 @@ def main(argv: list[str] | None = None) -> int:
     # Said before the design is paid for, not when it is sealed.
     if problem := output_problem(Path(args.output)):
         raise SystemExit(f"--output: {problem}; choose a new folder")
-    # The design's handlers and checks are model-written: they run in their own process.
-    os.environ["ALK_HANDLER_ISOLATION"] = (
-        os.environ.get("ALK_HANDLER_ISOLATION") or "process"
-    )
+    # The design's handlers and checks are model-written: they run in their own process. A
+    # laptop has no user namespace for them, so the local command asks for a plain child unless
+    # the host chose; `hosted` returned above and keeps the image's namespace.
+    if not os.environ.get("ALK_HANDLER_ISOLATION", "").strip():
+        os.environ["ALK_HANDLER_ISOLATION"] = "process"
     return asyncio.run(_design(args))
 
 
