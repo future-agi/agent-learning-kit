@@ -11,6 +11,7 @@ import os
 import re
 import tempfile
 import time
+import uuid
 from pathlib import Path
 import sys
 from typing import Any, Literal
@@ -302,15 +303,20 @@ async def submit(*, source: Path, out: Path, name: str, count: int,
                        artifacts={'level': 'full'}, source=job_source,
                        scenario_count=count, metadata=metadata,
                        credential_values=values if not existing else {})
+        from fi.platform import RequestOptions
+
+        # The platform requires an Idempotency-Key; each distinct body gets its own key.
+        def create_job():
+            return jobs.create(**payload, options=RequestOptions(idempotency_key=uuid.uuid4().hex))
         try:
-            created = jobs.create(**payload)
+            created = create_job()
         except Exception as exc:
             if not selected or not _version_mismatch(exc):
                 raise
             _report_version_mismatch(exc)
             selected = False
             payload['source'] = {'kind': 'archive', 'archive_artifact_id': source_id}
-            created = jobs.create(**payload)
+            created = create_job()
         job_id = _component(created['job']['job_id'])
         step = 'wait'
         deadline = time.monotonic() + WAIT_TIMEOUT

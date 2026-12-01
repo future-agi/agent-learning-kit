@@ -70,8 +70,9 @@ class Fake:
         assert file.read() == b'private-file-content'
         return NS(secret_ref={'manager': 'platform-vault', 'key': 'file-ref', 'purpose': 'target_provider'})
 
-    def create(self, *, agent, artifacts, source, scenario_count, metadata, credential_values):
+    def create(self, *, agent, artifacts, source, scenario_count, metadata, credential_values, options=None):
         self.calls.append('create')
+        self.options = options
         self.payload = dict(agent=agent, artifacts=artifacts, source=source,
                             scenario_count=scenario_count, metadata=metadata,
                             credential_values=credential_values)
@@ -134,6 +135,13 @@ def test_submit_happy_path_uses_archive_source_and_downloads_layout(source, tmp_
     assert (out / 'transcripts/call-1.json').is_file()
     from fi.alk.harness.run.simulation import read_run
     assert read_run(out, 'run-1')['scenarios'][0]['status'] == 'passed'
+
+
+def test_submit_sends_the_idempotency_key_job_create_requires(source, tmp_path):
+    # POST /harness-jobs/ answers 400 "Idempotency-Key header is required" without one.
+    fake = Fake()
+    assert run(source, tmp_path, fake) == 0
+    assert fake.options.idempotency_key
 
 
 def test_submit_never_sends_fi_names(source, tmp_path, capsys):

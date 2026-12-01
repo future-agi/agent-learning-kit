@@ -80,19 +80,21 @@ def test_stale_bundle_prompts_and_defaults_to_fresh_in_ci_when_digest_differs(so
 def test_version_mismatch_falls_back_to_fresh_build(source, tmp_path, bundle, capsys):
     fake = BundleFake()
     create = fake.create
-    attempted = []
+    attempted, keys = [], []
     class Conflict(Exception):
         status_code = 409
         code = 'bundle_version_mismatch'
         body = {'error': code, 'details': {'expected': '3', 'got': '2'}}
     def create_with_mismatch(**kwargs):
         attempted.append(kwargs['source']['kind'])
+        keys.append(kwargs['options'].idempotency_key)
         if kwargs['source']['kind'] == 'bundle':
             raise Conflict('private-provider-key')
         return create(**kwargs)
     fake.create = create_with_mismatch
     assert run(source, tmp_path, fake) == 0
     assert attempted == ['bundle', 'archive']
+    assert all(keys) and keys[0] != keys[1]  # a different body needs a fresh key
     output = str(capsys.readouterr())
     assert 'expected 3' in output and 'got 2' in output and 'fresh build' in output
     assert 'private-provider-key' not in output
