@@ -11404,10 +11404,12 @@ def test_the_build_reads_an_actor_s_citation_in_a_pdf_or_word_file_of_the_agent_
     monkeypatch.setenv("ALK_HARNESS_SOURCE_ROOT", str(source))
     add = _build_add_actor(tmp_path)
     quote = "need the store supervisor approval"
-    assert not _added(add, [{"kind": "file", "ref": "file:policy.pdf", "quote": "a spouse helps"}])
-    assert _added(add, [{"kind": "file", "ref": "file:policy.pdf", "quote": quote}])
     assert _added(add, [{"kind": "file", "ref": "file:policy.docx", "quote": quote}], actor="deputy")
     assert not _added(add, [{"kind": "file", "ref": "file:policy.docx", "quote": "a spouse helps"}], actor="partner")
+    # A PDF is read with the documents extra, which the hosted image installs.
+    pytest.importorskip("pypdf")
+    assert not _added(add, [{"kind": "file", "ref": "file:policy.pdf", "quote": "a spouse helps"}])
+    assert _added(add, [{"kind": "file", "ref": "file:policy.pdf", "quote": quote}])
 
 
 def test_the_build_takes_an_actor_the_person_asked_for_in_their_own_words(tmp_path):
