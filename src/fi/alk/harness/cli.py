@@ -1805,6 +1805,7 @@ def build_parser() -> argparse.ArgumentParser:
     auto.add_argument("--count", type=int, default=10, help="number of scenarios")
     auto.add_argument("--model", default=None, help=argparse.SUPPRESS)
     auto.add_argument("--run-model", default=None, help=argparse.SUPPRESS)
+    auto.add_argument("--keep-platform-secrets", action="store_true")
     _add_mode_flags(auto)
     auto.set_defaults(run=_auto)
 
@@ -1869,6 +1870,17 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     if message := _mode.notice(mode):
         print(message, file=sys.stderr)
+    if mode.execution is _mode.Execution.PLATFORM and args.run is _auto and not getattr(args, "authoring_only", False):
+        from .submit import submit
+
+        if mode.telemetry is _mode.Telemetry.OFF:
+            print("a platform run is always recorded on the platform; --telemetry off only skips copying results back", file=sys.stderr)
+        source = Path(args.path).expanduser().resolve()
+        name = (args.name or source.name).strip()
+        out = Path(args.out).expanduser().resolve() if args.out else artifact_dir(new_id(name))
+        return asyncio.run(submit(source=source, out=out, name=name, count=args.count,
+                                  interactive=sys.stdin.isatty(),
+                                  keep_platform_secrets=args.keep_platform_secrets))
     return asyncio.run(args.run(args))
 
 

@@ -1,0 +1,203 @@
+import asyncio
+import builtins
+import json
+import os
+from types import SimpleNamespace as NS
+
+import pytest
+
+from fi.alk.harness import cli, submit as module
+
+
+class Fake:
+    """Synchronous SDK resources; explicit keyword signatures mirror resources/base.py."""
+    def __init__(self, existing=False):
+        self.calls = []
+        self.existing = existing
+        self.credentials = None
+        self.payload = None
+        self.uploaded = {}
+        self.simulation = NS(jobs=self, environments=NS(
+            list=self.environments, get=self.environment,
+            versions=NS(list=self.versions, create_agent=self.create_agent)),
+            executions=NS(list_calls=self.list_calls), calls=NS(get=self.call),
+            wait_for_agent_version=self.wait_for_agent_version)
+
+    def upload_sources(self, *, files, paths, name=None):
+        self.calls.append('upload_sources')
+        self.uploaded = {path: file.read() for path, file in zip(paths, files)}
+        return NS(source_id='source-1')
+
+    def environments(self):
+        return [NS(id='env-1', name='agent')] if self.existing else []
+
+    def environment(self, id):
+        assert id == 'env-1'
+        return NS(overview=NS(agent=NS(id='definition-1')))
+
+    def versions(self, id):
+        assert id == 'env-1'
+        return NS(agent=[NS(id='old', is_default=True, credential_names=['OPENAI_API_KEY']),
+                         NS(id='older', is_default=False, credential_names=['NEW_KEY'])])
+
+    def create_agent(self, id, *, archive_artifact_id):
+        assert id == 'env-1' and archive_artifact_id == 'source-1'
+        return NS(agent_version=NS(id='source-version'))
+
+    def wait_for_agent_version(self, environment_id, version_id):
+        return NS(id=version_id, preflight_status='passed')
+
+    def set_secret_values(self, *, environment_values, environment_id, files=None):
+        self.calls.append('set_secret_values')
+        self.credentials = environment_values
+        return NS(agent_version=NS(id='credential-version'))
+
+    def upload_secret_file(self, *, file, environment_name):
+        self.calls.append('upload_secret_file')
+        assert file.read() == b'private-file-content'
+        return NS(secret_ref={'manager': 'platform-vault', 'key': 'file-ref', 'purpose': 'target_provider'})
+
+    def create(self, *, agent, artifacts, source, scenario_count, metadata, credential_values):
+        self.calls.append('create')
+        self.payload = dict(agent=agent, artifacts=artifacts, source=source,
+                            scenario_count=scenario_count, metadata=metadata,
+                            credential_values=credential_values)
+        return {'job': {'job_id': 'job-1'}}
+
+    def get(self, id):
+        self.calls.append('get')
+        assert id == 'job-1'
+        return {'job': {'job_id': id, 'run_id': 'run-1', 'test_execution_id': 'execution-1'},
+                'status': {'state': 'completed', 'failed_scenarios': 0},
+                'receipts': [{'scenario_key': 'case-1', 'status': 'passed'}]}
+
+    def list_calls(self, test_execution_id):
+        self.calls.append('download')
+        assert test_execution_id == 'execution-1'
+        return [{'id': 'call-1'}]
+
+    def call(self, call_execution_id):
+        assert call_execution_id == 'call-1'
+        return {'id': 'call-1', 'transcript': [{'role': 'assistant', 'content': 'hello'}]}
+
+
+@pytest.fixture(autouse=True)
+def clean_env(monkeypatch):
+    monkeypatch.setattr(os, 'environ', {'FI_API_KEY': 'private-fi-key',
+                                     'FI_SECRET_KEY': 'private-fi-secret'})
+
+
+@pytest.fixture
+def source(tmp_path):
+    root = tmp_path / 'source'
+    root.mkdir()
+    (root / 'agent.py').write_text('print("hello")')
+    (root / '.env').write_text('OPENAI_API_KEY=private-provider-key\nFI_API_KEY=private-repo-fi\nALK_X=private-alk\n')
+    return root
+
+
+def run(source, tmp_path, fake, **kwargs):
+    return asyncio.run(module.submit(source=source, out=tmp_path / 'out', name='agent',
+                                    count=2, interactive=False, client=fake, **kwargs))
+
+
+def test_submit_happy_path_uses_archive_source_and_downloads_layout(source, tmp_path):
+    fake = Fake()
+    assert run(source, tmp_path, fake) == 0
+    assert fake.calls == ['upload_sources', 'create', 'get', 'download']
+    assert fake.payload['source'] == {'kind': 'archive', 'archive_artifact_id': 'source-1'}
+    out = tmp_path / 'out'
+    assert json.loads((out / 'job.json').read_text())['job_id'] == 'job-1'
+    assert (out / 'runs.json').is_file()
+    assert (out / 'runs/run-1/run.json').is_file()
+    assert (out / 'runs/run-1/case-1/result.json').is_file()
+    assert (out / 'transcripts/call-1.json').is_file()
+
+
+def test_submit_never_sends_fi_names(source, tmp_path, capsys):
+    fake = Fake()
+    assert run(source, tmp_path, fake) == 0
+    assert set(fake.payload['credential_values']) == {'OPENAI_API_KEY'}
+    assert set(fake.uploaded) == {'agent.py'}
+    output = str(capsys.readouterr())
+    assert not any(value in output for value in ['private-provider-key', 'private-repo-fi',
+                                               'private-fi-key', 'private-fi-secret', 'private-alk'])
+
+
+@pytest.mark.parametrize('keep', [False, True])
+def test_rerun_with_existing_name_asks_before_replacing(source, tmp_path, capsys, keep):
+    fake = Fake(existing=True)
+    assert run(source, tmp_path, fake, keep_platform_secrets=keep) == 0
+    assert ('set_secret_values' in fake.calls) is not keep
+    assert fake.payload['credential_values'] == {}
+    assert fake.payload['metadata']['agent_definition_id'] == 'definition-1'
+    assert fake.payload['metadata']['agent_version_id'] == ('source-version' if keep else 'credential-version')
+    message = 'OPENAI_API_KEY already exists on environment "agent"; it will be replaced (creates a new agent version). Use --keep-platform-secrets to keep the stored value.'
+    assert capsys.readouterr().out.count(message) == (0 if keep else 1)
+
+
+@pytest.mark.parametrize('answer, replaced', [('y', True), ('', False)])
+def test_interactive_replacement_defaults_to_no(source, tmp_path, monkeypatch, answer, replaced):
+    fake = Fake(existing=True)
+    monkeypatch.setattr(builtins, 'input', lambda prompt: answer)
+    assert asyncio.run(module.submit(source=source, out=tmp_path / 'out', name='agent',
+                                    count=2, interactive=True, client=fake)) == 0
+    assert ('set_secret_values' in fake.calls) == replaced
+
+
+def test_file_secret_is_staged_and_excluded_from_source(source, tmp_path):
+    (source / '.env').write_text('GOOGLE_APPLICATION_CREDENTIALS=key.json')
+    (source / 'key.json').write_text('private-file-content')
+    fake = Fake()
+    assert run(source, tmp_path, fake) == 0
+    assert set(fake.uploaded) == {'agent.py'}
+    assert fake.payload['credential_values'] == {}
+    assert fake.payload['agent']['secret_refs']['GOOGLE_APPLICATION_CREDENTIALS']['key'] == 'file-ref'
+
+
+def test_source_excludes_generated_files_and_symlinks(source, tmp_path):
+    for directory in ['.git', '.venv', 'node_modules', 'runs', 'environment-bundle']:
+        (source / directory).mkdir()
+        (source / directory / 'data').write_text('excluded')
+    (source / 'link.py').symlink_to(source / 'agent.py')
+    fake = Fake()
+    assert run(source, tmp_path, fake) == 0
+    assert set(fake.uploaded) == {'agent.py'}
+
+
+def test_platform_without_keys_exits_2_with_message(source, monkeypatch, capsys):
+    monkeypatch.setattr(os, 'environ', {})
+    assert cli.main(['auto', '--path', str(source), '--on', 'platform']) == 2
+    assert '--on platform needs FI_API_KEY and FI_SECRET_KEY' in capsys.readouterr().err
+
+
+def test_on_platform_with_telemetry_off_warns(source, tmp_path, monkeypatch, capsys):
+    seen = []
+    async def submit(**kwargs):
+        seen.append(kwargs)
+        return 0
+    monkeypatch.setattr(module, 'submit', submit)
+    assert cli.main(['auto', '--path', str(source), '--out', str(tmp_path / 'out'),
+                     '--on', 'platform', '--telemetry', 'off', '--keep-platform-secrets']) == 0
+    assert seen[0]['keep_platform_secrets'] is True
+    assert 'a platform run is always recorded on the platform; --telemetry off only skips copying results back' in capsys.readouterr().err
+
+
+def test_telemetry_off_submits_without_copying(source, tmp_path, monkeypatch):
+    monkeypatch.setenv('ALK_TELEMETRY', 'off')
+    fake = Fake()
+    assert run(source, tmp_path, fake) == 0
+    assert 'create' in fake.calls and 'get' in fake.calls and 'download' not in fake.calls
+    assert not (tmp_path / 'out').exists()
+
+
+def test_missing_sdk_exits_2(source, tmp_path, monkeypatch, capsys):
+    original = builtins.__import__
+    def no_sdk(name, *args, **kwargs):
+        if name == 'fi.platform':
+            raise ModuleNotFoundError(name)
+        return original(name, *args, **kwargs)
+    monkeypatch.setattr(builtins, '__import__', no_sdk)
+    assert run(source, tmp_path, None) == 2
+    assert 'install agent-learning-kit[platform] to use --on platform' in capsys.readouterr().err
+    assert not (tmp_path / 'out').exists()
