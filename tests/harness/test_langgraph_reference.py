@@ -747,3 +747,66 @@ def test_on_the_pinned_libraries_each_thread_has_its_own_orders_and_every_call_i
         "look_up_order",
     ] * 2
     assert not any(record["is_error"] for record in records)
+
+
+SPANS_DRIVER = PINNED_DRIVER.replace(
+    "adapter.close()",
+    "adapter.close()\nfrom opentelemetry import trace\ntrace.get_tracer_provider().force_flush()",
+)
+
+
+def test_on_the_pinned_libraries_a_turn_s_spans_are_its_calls_and_no_turn_reads_as_a_job(
+    tmp_path: Path,
+) -> None:
+    # The kit's span package copies the thread's id to `session.id`, which the recorder also reads to tell a
+    # background job's run apart: a second conversation in the same process is no job of the first.
+    _require_pins()
+    for name in ("traceai-langchain", "opentelemetry-sdk"):
+        try:
+            importlib.metadata.version(name)
+        except importlib.metadata.PackageNotFoundError:
+            pytest.skip(f"{name} is not installed")
+    assert importlib.metadata.version("traceai-langchain") == "0.2.1"
+    from fi.alk.harness import simulation_mark_bootstrap, simulation_worker_events
+
+    run = tmp_path / "run"
+    shutil.copytree(EXAMPLE, run)
+    hook = tmp_path / "hook"
+    hook.mkdir()
+    for module in (simulation_mark_bootstrap, simulation_worker_events):
+        shutil.copy2(module.__file__, hook)
+    (hook / "sitecustomize.py").write_text(
+        "import simulation_mark_bootstrap\nsimulation_mark_bootstrap.install()\n", encoding="utf-8"
+    )
+    trace = tmp_path / "calls.jsonl"
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _ChatCompletions)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        run_tracer(
+            [sys.executable, "-c", SPANS_DRIVER],
+            hook,
+            run,
+            {
+                "PYTHONPATH": os.pathsep.join([str(hook), str(REPO / "src"), str(run)]),
+                "ALK_LANGGRAPH_ENTRYPOINT": "agent.py:graph",
+                "HARNESS_TOOL_TRACE": str(trace),
+                "ALK_OBSERVE_FRAMEWORKS": "1",
+                "ALK_TOOL_SPANS_JOIN": "empty_list_only",
+                "ALK_TOOL_TRACE_BINDINGS": None,
+                "OPENAI_API_KEY": "test-key",
+                "OPENAI_BASE_URL": f"http://127.0.0.1:{server.server_address[1]}/v1",
+                "OPENAI_API_BASE": None,
+                "OPENAI_MODEL": "stub-model",
+            },
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    lines = [json.loads(line) for line in trace.read_text(encoding="utf-8").splitlines()]
+    ended = [line for line in lines if not line.get("opened")]
+    assert [line["name"] for line in ended] == ["start_return", "look_up_order"] * 2
+    for line in ended:
+        assert (line["source"], line["scope"]) == ("otel", "traceai_langchain")
+        assert line["arguments"] and line["output"] and not line["is_error"]
+        assert line.get("kind") != "handoff"
