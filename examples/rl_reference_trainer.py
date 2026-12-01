@@ -5,6 +5,7 @@ drive the episode, collect a reward that means what a simulation verdict means, 
 the samples that were actually judged.
 
     export FI_API_KEY=...
+    export FI_SECRET_KEY=...    # both halves of your key pair; the RL service refuses an API key alone
     python examples/rl_reference_trainer.py --environment retail-returns --episodes 20
 
 The policy here is a hand-written rule, not a model, so the loop is the thing you are reading
@@ -107,7 +108,7 @@ def main() -> None:
     parser.add_argument("--environment", default="retail-returns")
     parser.add_argument("--split", default="train")
     parser.add_argument("--episodes", type=int, default=10)
-    parser.add_argument("--base-url", default=None, help="defaults to the configured API URL")
+    parser.add_argument("--base-url", default=None, help="defaults to Future AGI's hosted RL service; pass one only to use your own sandbox")
     args = parser.parse_args()
     train(
         args.environment,
