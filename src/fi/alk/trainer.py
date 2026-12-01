@@ -65,8 +65,9 @@ _STREAM_READ_TIMEOUT = 600.0
 # `base_url` you pass yourself is the whole root and is used exactly as given.
 RL_PATH = "/simulate/api/rl/v1"
 # While a session's sandbox boots, the front door answers 503 + `X-Backend-State: starting` and
-# a `Retry-After`. We wait that out for up to this long per call, as the reference client does.
-_STARTING_PATIENCE = 600.0
+# a `Retry-After`. We wait that out for up to this long per call: just past Platform's own boot limit
+# (15 minutes), after which it has failed the session and answers with why.
+_STARTING_PATIENCE = 16 * 60.0
 _DEFAULT_RETRY_AFTER = 2.0
 # Swapped out in tests so they never sleep for real.
 _now = time.monotonic
@@ -74,7 +75,15 @@ _sleep = time.sleep
 
 
 class TrainerError(RuntimeError):
-    """The service refused, or the episode cannot continue."""
+    """The service refused, or the episode cannot continue.
+
+    ``code`` is the service's error code when it sent one, such as ``sandbox_lost``,
+    ``rl_session_limit`` or ``rl_admissions_closed``.
+    """
+
+    def __init__(self, message: str, *, code: str | None = None) -> None:
+        super().__init__(message)
+        self.code = code
 
 
 class ActionAmbiguous(TrainerError):
@@ -486,11 +495,16 @@ class Episode:
 
     @staticmethod
     def _raise_for(status: int, body: Any) -> None:
-        if status >= 400:
-            detail = (body or {}).get("detail") if isinstance(body, Mapping) else body
-            if status == 410:
-                raise TrainerError(f"this episode was already closed ({detail})")
-            raise TrainerError(f"the service refused with {status}: {detail}")
+        if status < 400:
+            return
+        # Platform answers {error, message}; the sandbox's own routes answer {detail}.
+        fields = body if isinstance(body, Mapping) else {}
+        code = fields.get("error")
+        said = fields.get("message") or fields.get("detail") or (body if not fields else None)
+        named = f"{code}: {said}" if code else said
+        if status == 410:
+            raise TrainerError(f"this episode was already closed ({named})", code=code)
+        raise TrainerError(f"the service refused with {status}: {named}", code=code)
 
 
 # --- opening an episode ----------------------------------------------------------------

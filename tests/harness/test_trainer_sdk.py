@@ -399,6 +399,19 @@ def test_a_gone_session_says_it_was_already_closed() -> None:
             open_episode.prompt()
 
 
+def test_platforms_error_code_reaches_the_trainer() -> None:
+    class _Lost(_Transport):
+        def request(self, method, url, *, headers, json_body=None):
+            if url.endswith("/prompt"):
+                return 410, {"error": "sandbox_lost", "message": "open a new session", "retryable": False}
+            return super().request(method, url, headers=headers, json_body=json_body)
+
+    with _open(_Lost()) as open_episode:
+        with pytest.raises(TrainerError) as raised:
+            open_episode.prompt()
+    assert raised.value.code == "sandbox_lost" and "open a new session" in str(raised.value)
+
+
 def test_result_usable_is_the_field_to_branch_on() -> None:
     assert EpisodeResult(reward=1.0, graded=True, status="passed").usable is True
     assert EpisodeResult(reward=0.0, graded=True, status="failed").usable is True
@@ -500,10 +513,11 @@ def test_a_starting_sandbox_is_waited_out_honouring_retry_after(clock: _Clock) -
 def test_starting_past_the_bound_is_a_clear_error(clock: _Clock) -> None:
     transport = _Transport()
     transport.starting_create = 10_000
-    with pytest.raises(TrainerError, match="still starting after 600s"):
+    # Just past Platform's 15-minute boot limit, by which time it has failed the session itself.
+    with pytest.raises(TrainerError, match="still starting after 960s"):
         with _open(transport):
             pass
-    assert 590 <= sum(clock.slept) <= 600
+    assert 950 <= sum(clock.slept) <= 960
 
 
 def test_an_ordinary_503_is_not_retried(clock: _Clock) -> None:
