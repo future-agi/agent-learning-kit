@@ -22,12 +22,14 @@ from aiortc import (
 from aiortc.mediastreams import MediaStreamError
 
 from fi.simulate.agent.definition import RetellTargetConfig
+from fi.simulate.agent.definition import RETELL_WEB_CALL_URL
 from fi.simulate.simulation.bridge.audio import PCMResampler
 from fi.simulate.simulation.bridge.connector import ConnectorConfig, ProviderConnector
 
 logger = logging.getLogger(__name__)
 RETELL_SAMPLE_RATE = 48000
-RETELL_API_URL = "https://api.retellai.com/v3/create-web-call"
+# The default lives with the target config; one copy, so the two never drift.
+RETELL_API_URL = RETELL_WEB_CALL_URL
 FRAME_SAMPLES = 960
 FRAME_BYTES = FRAME_SAMPLES * 2
 MAX_PENDING_BYTES = RETELL_SAMPLE_RATE * 2 * 10
@@ -35,6 +37,7 @@ AGENT_TRACK_TIMEOUT_SECONDS = 30.0
 RECV_FRAME_TIMEOUT_SECONDS = 30.0
 REQUEST_TIMEOUT_SECONDS = 15.0
 CLOSING_STATES = {"ended", "replaced"}
+_TIMEOUT_ERRORS = (asyncio.TimeoutError, TimeoutError)
 
 
 class RetellWebCallError(RuntimeError):
@@ -42,6 +45,14 @@ class RetellWebCallError(RuntimeError):
         super().__init__(code if status is None else f"{code}:{status}")
         self.code = code
         self.status = status
+
+    @property
+    def retryable(self) -> bool:
+        """A cause that passes: a rate limit, Retell's media servers at capacity (502/503 on
+        the session call) or another 5xx, or a timeout."""
+        if self.status is not None:
+            return self.status == 429 or self.status >= 500
+        return self.code.endswith("_timeout")
 
 
 class _CallerAudioTrack(MediaStreamTrack):
@@ -63,6 +74,9 @@ class _CallerAudioTrack(MediaStreamTrack):
         if self.readyState != "live":
             raise MediaStreamError
         if self._started_at is None:
+            # Audio queued while the connection was coming up would otherwise
+            # become a permanent delay on everything the caller says.
+            self._pending.clear()
             self._started_at = time.monotonic()
         delay = self._started_at + self._pts / RETELL_SAMPLE_RATE - time.monotonic()
         if delay > 0:
@@ -78,8 +92,14 @@ class _CallerAudioTrack(MediaStreamTrack):
         return frame
 
 
-def _is_tls_relay(url: str) -> bool:
-    return url.startswith("turns:")
+def _relay_rank(url: str) -> int:
+    """aiortc keeps only the first TURN URL it sees, so the one most likely to get through a
+    restrictive network goes first: TLS on 443, then TCP, then UDP. STUN keeps its place."""
+    if url.startswith("turns:"):
+        return 0
+    if url.startswith("turn:") and "transport=tcp" in url.lower():
+        return 1
+    return 2
 
 
 def _ice_servers(servers: Any) -> list[RTCIceServer]:
@@ -94,17 +114,12 @@ def _ice_servers(servers: Any) -> list[RTCIceServer]:
             continue
         result.append(
             RTCIceServer(
-                urls=sorted(
-                    (str(url) for url in urls),
-                    key=lambda url: not _is_tls_relay(url),
-                ),
+                urls=sorted((str(url) for url in urls), key=_relay_rank),
                 username=server.get("username"),
                 credential=server.get("credential"),
             )
         )
-    return sorted(
-        result, key=lambda server: not any(_is_tls_relay(u) for u in server.urls)
-    )
+    return sorted(result, key=lambda server: min(map(_relay_rank, server.urls)))
 
 
 def _mono_pcm(frame: av.AudioFrame, resampler: av.AudioResampler) -> bytes:
@@ -128,6 +143,7 @@ class RetellWebCallConnector(ProviderConnector):
         self._track_future: asyncio.Future[MediaStreamTrack] | None = None
         self._agent_disconnected = asyncio.Event()
         self._agent_ready = asyncio.Event()
+        self._pc_connected = asyncio.Event()
         self._call_id: str | None = None
         self._access_token: str | None = None
         self._session_url: str | None = None
@@ -145,6 +161,8 @@ class RetellWebCallConnector(ProviderConnector):
                 api_key=api_key,
                 assistant_id=target.agent_id,
                 api_url=str(target.api_url),
+                call_metadata=dict(target.call_metadata),
+                call_variables=dict(target.call_variables),
             )
         )
 
@@ -178,30 +196,71 @@ class RetellWebCallConnector(ProviderConnector):
             await self._open_session()
             if self._track_future is None:
                 raise RetellWebCallError("retell_webcall_track_future_missing")
-            await asyncio.wait_for(
-                asyncio.shield(self._track_future),
-                timeout=AGENT_TRACK_TIMEOUT_SECONDS,
-            )
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + AGENT_TRACK_TIMEOUT_SECONDS
+            try:
+                await asyncio.wait_for(
+                    asyncio.shield(self._track_future),
+                    timeout=AGENT_TRACK_TIMEOUT_SECONDS,
+                )
+            except _TIMEOUT_ERRORS as exc:
+                raise RetellWebCallError("retell_webcall_agent_track_timeout") from exc
+            await self._wait_until_connected(max(0.0, deadline - loop.time()))
             logger.info("retell_webcall_connected", extra={"call_id": self._call_id})
-        except asyncio.TimeoutError as exc:
-            await self.disconnect()
-            raise RetellWebCallError("retell_webcall_agent_track_timeout") from exc
         except Exception:
             await self.disconnect()
             raise
 
+    async def _wait_until_connected(self, timeout: float) -> None:
+        pc = self._pc
+        if pc is None:
+            raise RetellWebCallError("retell_webcall_connect_failed")
+        if pc.connectionState == "connected":
+            return
+        connected = asyncio.ensure_future(self._pc_connected.wait())
+        dead = asyncio.ensure_future(self._agent_disconnected.wait())
+        try:
+            done, _ = await asyncio.wait(
+                {connected, dead},
+                timeout=timeout,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+        finally:
+            for task in (connected, dead):
+                task.cancel()
+            await asyncio.gather(connected, dead, return_exceptions=True)
+        if connected in done and pc.connectionState == "connected":
+            return
+        if not done:
+            raise RetellWebCallError("retell_webcall_connect_timeout")
+        raise RetellWebCallError("retell_webcall_connect_failed")
+
     async def _create_call(self) -> None:
         assert self._http is not None
-        async with self._http.post(
-            self._config.api_url,
-            headers={"Authorization": f"Bearer {self._config.api_key}"},
-            json={"agent_id": self._config.assistant_id},
-        ) as response:
-            if response.status != 201:
-                raise RetellWebCallError(
-                    "retell_webcall_create_failed", response.status
-                )
-            payload = await response.json()
+        create: dict[str, object] = {"agent_id": self._config.assistant_id}
+        if self._config.call_metadata:
+            create["metadata"] = dict(self._config.call_metadata)
+        if self._config.call_variables:
+            create["retell_llm_dynamic_variables"] = dict(self._config.call_variables)
+        try:
+            async with self._http.post(
+                self._config.api_url,
+                headers={"Authorization": f"Bearer {self._config.api_key}"},
+                json=create,
+            ) as response:
+                if response.status != 201:
+                    raise RetellWebCallError(
+                        "retell_webcall_create_failed", response.status
+                    )
+                payload = await response.json()
+        except _TIMEOUT_ERRORS as exc:
+            raise RetellWebCallError("retell_webcall_create_timeout") from exc
+        except (aiohttp.ContentTypeError, ValueError) as exc:
+            # A 201 whose body isn't JSON.
+            raise RetellWebCallError("retell_webcall_response_invalid") from exc
+        except aiohttp.ClientError as exc:
+            # Refused or reset before Retell answered.
+            raise RetellWebCallError("retell_webcall_create_failed") from exc
         if not isinstance(payload, dict):
             raise RetellWebCallError("retell_webcall_response_invalid")
         for field in ("call_id", "access_token"):
@@ -238,21 +297,30 @@ class RetellWebCallConnector(ProviderConnector):
 
         @pc.on("connectionstatechange")
         def _on_state() -> None:
+            if pc.connectionState == "connected":
+                self._pc_connected.set()
             if pc.connectionState in {"failed", "closed"}:
                 self._agent_disconnected.set()
 
         await pc.setLocalDescription(await pc.createOffer())
         sessions_url = _sessions_url(self._config.api_url, self._call_id)
-        async with self._http.post(
-            sessions_url,
-            headers=self._session_headers(),
-            json={"identity": "client", "sdp": pc.localDescription.sdp},
-        ) as response:
-            if response.status not in (200, 201):
-                raise RetellWebCallError(
-                    "retell_webcall_session_failed", response.status
-                )
-            answer = await response.json()
+        try:
+            async with self._http.post(
+                sessions_url,
+                headers=self._session_headers(),
+                json={"identity": "client", "sdp": pc.localDescription.sdp},
+            ) as response:
+                if response.status not in (200, 201):
+                    raise RetellWebCallError(
+                        "retell_webcall_session_failed", response.status
+                    )
+                answer = await response.json()
+        except _TIMEOUT_ERRORS as exc:
+            raise RetellWebCallError("retell_webcall_session_timeout") from exc
+        except (aiohttp.ContentTypeError, ValueError) as exc:
+            raise RetellWebCallError("retell_webcall_session_response_invalid") from exc
+        except aiohttp.ClientError as exc:
+            raise RetellWebCallError("retell_webcall_session_failed") from exc
         session_id = answer.get("session_id") if isinstance(answer, dict) else None
         sdp = answer.get("sdp") if isinstance(answer, dict) else None
         if not isinstance(session_id, str) or not isinstance(sdp, str):
@@ -311,7 +379,9 @@ class RetellWebCallConnector(ProviderConnector):
                     return_when=asyncio.FIRST_COMPLETED,
                 )
                 if frame_task not in done:
-                    break
+                    if ended in done:
+                        break
+                    raise RetellWebCallError("retell_webcall_agent_audio_timeout")
                 try:
                     frame = frame_task.result()
                 except MediaStreamError:
@@ -347,8 +417,16 @@ class RetellWebCallConnector(ProviderConnector):
             return
         try:
             if session_url and self._access_token:
-                async with http.delete(session_url, headers=self._session_headers()):
-                    pass
+                async with http.delete(
+                    session_url, headers=self._session_headers()
+                ) as response:
+                    # aiohttp doesn't raise on a 4xx or 5xx: an expired token or a Retell
+                    # error at hang-up is read here. 404 means the session is already gone.
+                    if response.status >= 300 and response.status != 404:
+                        logger.warning(
+                            "retell_webcall_session_end_failed",
+                            extra={"call_id": self._call_id, "status": response.status},
+                        )
         except (aiohttp.ClientError, asyncio.TimeoutError):
             logger.warning(
                 "retell_webcall_session_end_failed", extra={"call_id": self._call_id}

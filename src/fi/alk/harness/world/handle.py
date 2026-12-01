@@ -10,12 +10,16 @@ message naming what it did wrong rather than a `KeyError` or a driver traceback 
 
 from __future__ import annotations
 
+import json
 import random
+import time
 from pathlib import Path
 from . import files
 import re
 from collections.abc import Mapping, Sequence
 from typing import Any
+
+import requests
 
 from .errors import (
     WorldQueryRejected,
@@ -26,8 +30,9 @@ from .errors import (
     WorldUsageError,
 )
 from .observation import HttpObservationHandle, ObservationWorld
-from .runtime import Call
+from .runtime import Call, refusal_code_for
 from .stores.postgres import PostgresStore
+from .workspace_channel import WorkspaceClient, WorkspaceService
 
 # The harness's own isolation canary. It exists to prove worlds are really separate from each
 # other, never to hold scenario data, so scenario code is never allowed to see or touch it.
@@ -46,6 +51,13 @@ _READ_KEYWORDS = {"select", "with", "values"}
 # unknown attribute — a capability probe, a dunder, a typo — still reads as a plain
 # `AttributeError` instead of masquerading as a write refusal.
 _WRITE_VERBS = frozenset({"put", "change", "drop", "call"})
+
+# A route in `endpoint_for` naming a tool the bundle's MCP Toolbox serves, rather than a path behind the tool proxy.
+MCP_ROUTE = "mcp:"
+
+
+def _catalogue_text(value: Any) -> str:
+    return value.decode("utf-8") if isinstance(value, bytes) else str(value)
 
 
 class HostedWorld(HttpObservationHandle):
@@ -66,10 +78,18 @@ class HostedWorld(HttpObservationHandle):
         *,
         _validate_baseline: bool = True,
         workspace_roots: Mapping[str, Path | str] | None = None,
+        workspace_channel: WorkspaceClient | None = None,
         endpoints: Mapping[str, str] | None = None,
         observations=None,
+        isolated: bool = False,
     ) -> None:
         """Wrap `store` as the `World` surface for one scenario.
+
+        `isolated` is set for a world of a sealed environment release: its setup, ready and checks
+        are authored with that environment, so they run in the isolated child its handlers do.
+
+        In a phase worker, `workspace_channel` stands in for `workspace_roots`: the harness
+        process serves the workspace files (`workspace_channel.py`).
 
         `baseline_row_counts` is keyed by the bare `pg_tables.tablename` value — no schema
         prefix, no quoting — for every table `public` held when the baseline was frozen. A
@@ -84,14 +104,39 @@ class HostedWorld(HttpObservationHandle):
         self._workspace_roots = {
             name: Path(root) for name, root in (workspace_roots or {}).items()
         }
+        self._workspace_channel = workspace_channel
         self.world_index = world_index
         self.rng = rng
+        self.isolated = isolated
         # Row counts as they stood when the baseline was frozen, keyed by table. Never
         # re-measured: a live count would make the cap depend on what a scenario already wrote,
         # and the whole point is that it is decided before any scenario runs.
         self._baseline_row_counts = dict(baseline_row_counts)
+        # Tools a live proof may play: bound by `bind_tools` to a route behind the bundle's tool
+        # proxy. Unbound, `call` refuses as before; `runtime_tools` marks every contract tool so a
+        # step for an unbound one reads assumed, never executed.
+        self.runtime_tools: set[str] = set()
+        self.endpoint_for: dict[str, str] = {}
+        self.calls: list[Call] = []
+        self._tool_proxy = ""
+        self._mcp_toolbox = ""
         if _validate_baseline:
             self._require_baseline_coverage(self._visible_tables())
+
+    def bind_tools(
+        self,
+        tool_proxy: str,
+        endpoint_for: Mapping[str, str],
+        runtime_tools: Sequence[str],
+        *,
+        mcp_toolbox: str = "",
+    ) -> None:
+        """Let `call` play the tools in `endpoint_for`: a path goes through the tool proxy, an `MCP_ROUTE` to the
+        bundle's MCP Toolbox at `mcp_toolbox`."""
+        self._tool_proxy = str(tool_proxy or "").rstrip("/")
+        self._mcp_toolbox = str(mcp_toolbox or "").rstrip("/")
+        self.endpoint_for = {name: str(path).strip("/") for name, path in endpoint_for.items() if path}
+        self.runtime_tools = set(runtime_tools) | set(self.endpoint_for)
 
     # -- reading ------------------------------------------------------------------------------
 
@@ -100,14 +145,22 @@ class HostedWorld(HttpObservationHandle):
             **self._http_client._execution_state(),
             "kind": "hosted",
             "dsn": self._store.dsn(),
+            # How the world's store resets (`attached_world_store`): the phase worker's store does the same.
+            "admin_dsn": getattr(self._store, "_admin_dsn", None),
+            "restore_as_role": bool(getattr(self._store, "_restore_as_role", False)),
+            "reader_dsn": getattr(self._store, "_reader_dsn", None),
+            "log_dsn": getattr(self._store, "_log_dsn", None),
             "world_index": self.world_index,
             "rng": self.rng.getstate(),
             "baseline": self._baseline_row_counts,
             "read_only": False,
-            "workspace_roots": {
-                name: str(root) for name, root in self._workspace_roots.items()
-            },
         }
+
+    def _workspace_service(self, *, read_only: bool = False) -> WorkspaceService | None:
+        """What answers a phase worker's workspace requests; None when there is no workspace."""
+        if not self._workspace_roots:
+            return None
+        return WorkspaceService(self, read_only=read_only)
 
     def _workspace(self, name: str) -> Path:
         try:
@@ -118,9 +171,19 @@ class HostedWorld(HttpObservationHandle):
     def write_file(self, workspace: str, path: str, content: str) -> None:
         if not isinstance(content, str):
             raise WorldUsageError("write_file content must be text")
+        if self._workspace_channel is not None:
+            self._workspace_channel.request(
+                "write_file", workspace=workspace, path=path, content=content
+            )
+            return
         files.write(self._workspace(workspace), path, content.encode("utf-8"))
 
     def read_file(self, workspace: str, path: str) -> str:
+        if self._workspace_channel is not None:
+            reply = self._workspace_channel.request(
+                "read_file", workspace=workspace, path=path
+            )
+            return reply["content"]
         try:
             return files.read(self._workspace(workspace), path).decode("utf-8")
         except UnicodeDecodeError as exc:
@@ -210,6 +273,42 @@ class HostedWorld(HttpObservationHandle):
         _reject_unless_read(sql)
         return self._store.query(sql, tuple(params))
 
+    @property
+    def record_store(self) -> PostgresStore:
+        """The store a proof writes an actor's record change to, as the run's door writes it to the world's records.
+        Writable, and not on `ReadOnlyWorld`."""
+        return self._store
+
+    def _read_log(self, statement: str) -> list[dict[str, Any]]:
+        """The harness's own log, read as the world's log reader where the store has one."""
+        reader = getattr(self._store, "read_log", None)
+        return reader(statement) if reader is not None else self.query(statement)
+
+    def events(
+        self, actor_id: str | None = None, outcome: str | None = None
+    ) -> list[dict[str, Any]]:
+        """This trial's action log: every action attempted in the world, whose it was and what came of it. No log is
+        no events; a log that cannot be read raises `EvidenceUnavailable`."""
+        from ..world_door import EvidenceUnavailable, is_attempt, logged_rows
+
+        try:
+            rows = self._read_log("SELECT * FROM public._alk_tool_trace ORDER BY at, id")
+        except Exception as exc:  # noqa: BLE001 - told apart below: no log, or a log out of reach
+            try:
+                present = self._read_log("SELECT to_regclass('public._alk_tool_trace') IS NOT NULL AS present")
+            except Exception:  # noqa: BLE001 - the database itself is out of reach
+                raise EvidenceUnavailable("the world's action log could not be read") from exc
+            if present and not present[0].get("present"):
+                return []
+            raise EvidenceUnavailable("the world's action log could not be read") from exc
+        return [
+            row
+            for row in logged_rows(rows)
+            if is_attempt(row)
+            and (actor_id is None or (row.get("actor_id") or "agent") == actor_id)
+            and (outcome is None or row["outcome"] == outcome)
+        ]
+
     # -- writing ------------------------------------------------------------------------------
 
     def put(
@@ -284,19 +383,80 @@ class HostedWorld(HttpObservationHandle):
                 )
         return self._store.remove(collection, key, by=by)
 
+    def forward(
+        self,
+        endpoint: str,
+        arguments: Mapping[str, Any] | None = None,
+        *,
+        record_as: str = "",
+        record: bool = True,
+        timeout: float = 30.0,
+    ) -> Call:
+        """POST `arguments` as JSON to `endpoint` behind the bundle's tool proxy, which forwards it to
+        the agent's own tools service and records the call. The same wire format a provisioned
+        world uses for a submitted service. An `MCP_ROUTE` endpoint is a `tools/call` to the MCP Toolbox."""
+
+        if endpoint.startswith(MCP_ROUTE):
+            return self._forward_mcp(endpoint[len(MCP_ROUTE):], arguments, record_as=record_as, record=record)
+        if not self._tool_proxy:
+            raise WorldUnavailable("no tool proxy is bound to this world, so no tool can be played")
+        args = dict(arguments or {})
+        name = record_as or endpoint.strip("/")
+        at = time.time()
+        try:
+            response = requests.post(f"{self._tool_proxy}/{endpoint.strip('/')}", json=args, timeout=timeout)
+            try:
+                body: Any = response.json()
+            except ValueError:
+                body = response.text
+            refused = response.status_code >= 400
+            error = (json.dumps(body, default=str) if not isinstance(body, str) else body) if refused else ""
+            call = Call(
+                name=name,
+                arguments=args,
+                result=body,
+                ok=not refused,
+                refused=refused,
+                error=error,
+                at=at,
+                refusal_code=refusal_code_for(response.status_code),
+            )
+        except requests.RequestException as exc:
+            call = Call(name=name, arguments=args, ok=False, error=f"{type(exc).__name__}: {exc}", at=at)
+        if record:
+            self.calls.append(call)
+        return call
+
+    def _forward_mcp(
+        self, tool: str, arguments: Mapping[str, Any] | None, *, record_as: str, record: bool
+    ) -> Call:
+        """Call `tool` on the bundle's MCP Toolbox, the server the agent's own toolbox client reaches."""
+        if not self._mcp_toolbox:
+            raise WorldUnavailable(f"no MCP Toolbox is bound to this world, so {tool} cannot be played")
+        args = dict(arguments or {})
+        at = time.time()
+        ok, result, error, refused = mcp_tool_call(self._mcp_toolbox, tool, args)
+        call = Call(
+            name=record_as or tool, arguments=args, result=result, ok=ok, refused=refused, error=error, at=at
+        )
+        if record:
+            self.calls.append(call)
+        return call
+
     def call(self, name: str, arguments: Mapping[str, Any] | None = None) -> Call:
         """Play one of the agent's own tools against this world.
 
-        Not implemented: the `http_tool` evidence seam's wire format is not pinned anywhere in
-        the contracts yet, and guessing at a shape here would ship one nobody agreed to and
-        scenario code would end up depending on. Raising unconditionally is the honest answer
-        until the evidence layer pins it — run-time scenario code should not need this anyway,
-        since `setup` already runs at proof time and the data verbs cover the rest.
+        Only a service-backed tool bound by `bind_tools` can be played: its route behind the tool
+        proxy is the one wire format pinned here. A tool the agent runs in its own process has no
+        endpoint, and any other is not guessed at, so both refuse.
         """
-        raise WorldUnavailable(
-            "the http_tool shim wire format is not yet pinned by the contracts — report, "
-            "don't guess."
-        )
+        endpoint = self.endpoint_for.get(name)
+        if not endpoint:
+            raise WorldUnavailable(
+                f"{name} has no bound service endpoint; only service-backed tools behind the tool "
+                "proxy can be played, so say so rather than guess."
+            )
+        return self.forward(endpoint, arguments, record_as=name)
 
     def read_only(self) -> "ReadOnlyWorld":
         """The view `ready` and `check` run against: every write verb refuses outright.
@@ -316,6 +476,9 @@ class HostedWorld(HttpObservationHandle):
         instead of special-casing hosted agents in the validator.
         """
 
+        if self._workspace_channel is not None:
+            workspaces = self._workspace_channel.request("checkpoint")["digest"]
+            return (self._store.freeze(), workspaces)
         if not self._workspace_roots:
             return self._store.freeze()
         workspaces = self._workspace_snapshot()
@@ -324,13 +487,21 @@ class HostedWorld(HttpObservationHandle):
     def revert(self, checkpoint: Any) -> None:
         """Restore a checkpoint captured before a probe or smoke action."""
 
+        if self._workspace_channel is not None:
+            database, digest = checkpoint
+            self._workspace_channel.request("revert", digest=digest)
+            self._store.restore(database)
+            return
         if not self._workspace_roots:
             self._store.restore(checkpoint)
             return
         database, workspaces = checkpoint
+        self._workspace_restore(workspaces)
+        self._store.restore(database)
+
+    def _workspace_restore(self, workspaces) -> None:
         for name, saved in workspaces.items():
             files.restore(self._workspace(name), saved)
-        self._store.restore(database)
 
     # -- internal -----------------------------------------------------------------------------
 
@@ -384,9 +555,8 @@ class HostedWorld(HttpObservationHandle):
         rows = self._store.query(
             "SELECT tablename FROM pg_tables WHERE schemaname = 'public' ORDER BY tablename"
         )
-        return [
-            row["tablename"] for row in rows if row["tablename"] != CONFORMANCE_TABLE
-        ]
+        names = [_catalogue_text(row["tablename"]) for row in rows]
+        return [name for name in names if name != CONFORMANCE_TABLE]
 
     def _table_columns(self, table: str) -> set[str]:
         rows = self._store.query(
@@ -394,7 +564,7 @@ class HostedWorld(HttpObservationHandle):
             "WHERE table_schema = 'public' AND table_name = %s",
             (table,),
         )
-        return {row["column_name"] for row in rows}
+        return {_catalogue_text(row["column_name"]) for row in rows}
 
     def _primary_key_order(self, table: str) -> list[str]:
         """This table's primary key columns, in index order.
@@ -416,7 +586,7 @@ class HostedWorld(HttpObservationHandle):
             """,
             (table,),
         )
-        return [row["attname"] for row in rows]
+        return [_catalogue_text(row["attname"]) for row in rows]
 
     def _resolve_by(self, table: str) -> str:
         """The column to key `change`/`drop` on when scenario code did not name one.
@@ -470,8 +640,16 @@ class ReadOnlyWorld(HttpObservationHandle):
     def _execution_state(self) -> dict[str, Any]:
         return {**self.__world._execution_state(), "read_only": True}
 
+    def _workspace_service(self) -> WorkspaceService | None:
+        return self.__world._workspace_service(read_only=True)
+
     def query(self, sql: str, params: Sequence[Any] = ()) -> list[dict[str, Any]]:
         return self.__world.query(sql, params)
+
+    def events(
+        self, actor_id: str | None = None, outcome: str | None = None
+    ) -> list[dict[str, Any]]:
+        return self.__world.events(actor_id, outcome)
 
     def put(
         self, collection: str, record: Mapping[str, Any], *, key: str = ""
@@ -519,6 +697,44 @@ class ReadOnlyWorld(HttpObservationHandle):
                 "a run."
             )
         raise AttributeError(name)
+
+
+def mcp_request(address: str, method: str, params: Mapping[str, Any], *, timeout: float = 30.0) -> dict[str, Any]:
+    """One JSON-RPC request to the stateless, JSON-answering MCP server at `address` (the bundle's MCP Toolbox), as
+    its parsed response. A transport failure or a non-JSON answer raises `requests.RequestException` or `ValueError`."""
+    response = requests.post(
+        f"{address.rstrip('/')}/mcp/",
+        json={"jsonrpc": "2.0", "id": 1, "method": method, "params": dict(params)},
+        headers={"accept": "application/json, text/event-stream"},
+        timeout=timeout,
+    )
+    body = response.json()
+    if not isinstance(body, dict):
+        raise ValueError(f"MCP {method} answered {type(body).__name__}, not a JSON-RPC response")
+    return body
+
+
+def mcp_tool_call(address: str, tool: str, arguments: Mapping[str, Any]) -> tuple[bool, Any, str, bool]:
+    """`(ok, result, error, refused)` of one `tools/call`. A tool error or a JSON-RPC error is a refusal, as an
+    HTTP 4xx is behind the tool proxy; a server that cannot be reached is a failure, not a refusal. The result is the
+    tool's text content, parsed as JSON where it is JSON."""
+
+    try:
+        body = mcp_request(address, "tools/call", {"name": tool, "arguments": dict(arguments)})
+    except (requests.RequestException, ValueError) as exc:
+        return False, None, f"{type(exc).__name__}: {exc}", False
+    if "error" in body:
+        return False, None, json.dumps(body["error"], default=str), True
+    result = body.get("result") if isinstance(body.get("result"), dict) else {}
+    texts = [str(item.get("text") or "") for item in result.get("content") or [] if isinstance(item, dict)]
+    text = "\n".join(texts)
+    try:
+        value: Any = json.loads(text) if text else None
+    except ValueError:
+        value = text
+    if result.get("isError"):
+        return False, value, text, True
+    return True, value, "", False
 
 
 def _is_word_char(char: str) -> bool:

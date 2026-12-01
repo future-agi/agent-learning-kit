@@ -6,13 +6,25 @@ import http.cookiejar
 import http.cookies
 import os
 import re
+import sys
 import time
 import urllib.error
 import urllib.request
-from typing import Any, Mapping, Optional, Sequence
+from typing import Any, Callable, Mapping, Optional, Sequence
 from urllib.parse import quote, urlparse, urlsplit, urlunsplit, urlencode
 
+import httpx
+
 from .http_events import CompletedToolEvents, CompletedToolRows
+from .http_stream import (
+    HTTPStreamSpec,
+    SSEComplete,
+    SSEDecoder,
+    SSEProtocolError,
+    SSEReducer,
+    _MISSING,
+    _select,
+)
 
 from fi._diagnostics import safe_endpoint, sanitize_diagnostic
 
@@ -164,6 +176,7 @@ class HTTPAgentWrapper(AgentWrapper):
         completed_tool_events: Optional[Mapping[str, Any]] = None,
         completed_tools: Optional[Mapping[str, Any]] = None,
         setup_secrets: Optional[Mapping[str, str]] = None,
+        sse: Optional[Mapping[str, Any]] = None,
     ) -> None:
         if not endpoint:
             raise ValueError("endpoint is required")
@@ -182,10 +195,16 @@ class HTTPAgentWrapper(AgentWrapper):
         self.metadata = dict(metadata or {})
         self.request_template = request_template
         self.response_path = str(response_path or "").strip()
+        self.sse = HTTPStreamSpec.model_validate(sse) if sse is not None else None
+        if self.sse is not None and self.protocol != "json_template":
+            raise ValueError("SSE transport requires a JSON template interface")
         self.setup_requests = [dict(item) for item in (setup_requests or [])]
         self.failure_rule = dict(failure_rule) if failure_rule else None
         self.secret_values = dict(secret_values) if secret_values is not None else None
         self._private_response_values = dict(private_response_values or {})
+        # Whether a cancelled request may be left running instead of drained: true once nothing reuses this world,
+        # as after the person stopped the run, where draining would wait out the agent's own reply.
+        self.abandon_on_cancel: Callable[[], bool] = lambda: False
         self.completed_tool_events = (
             CompletedToolEvents.model_validate(completed_tool_events)
             if completed_tool_events is not None
@@ -241,6 +260,7 @@ class HTTPAgentWrapper(AgentWrapper):
         self._setup_complete = False
         self._setup_values: dict[str, Any] = {}
         self._response_headers = {}
+        self._stream_trace: dict[str, Any] = {}
         self._auth_values: set[str] = set()
         self._cookies = http.cookiejar.CookieJar()
         self._opener = urllib.request.build_opener(
@@ -268,6 +288,7 @@ class HTTPAgentWrapper(AgentWrapper):
         response = AgentResponse(content="")
         self._response_text = ""
         self._response_status = 0
+        self._stream_trace = {}
         secrets = None
         try:
             headers = self._request_headers()
@@ -286,9 +307,29 @@ class HTTPAgentWrapper(AgentWrapper):
             endpoint = _render_endpoint_path(
                 self.endpoint, _template_context(input, extra=self._setup_values)
             )
-            status_code, response_payload = await self._run_request(
-                self._post_json, request_payload, headers, endpoint=endpoint
-            )
+            stream_result = None
+            if self.sse:
+                try:
+                    (
+                        status_code,
+                        response_payload,
+                        stream_result,
+                    ) = await self._run_stream_request(
+                        request_payload, headers, endpoint=endpoint
+                    )
+                except (TimeoutError, asyncio.TimeoutError) as exc:
+                    self._stream_trace = {
+                        **self._stream_trace,
+                        "stream_state": "incomplete",
+                        "stream_reason": "sse_deadline",
+                    }
+                    raise _ResponseFailure(
+                        "stream", self._response_status, "SSE call deadline exceeded"
+                    ) from exc
+            else:
+                status_code, response_payload = await self._run_request(
+                    self._post_json, request_payload, headers, endpoint=endpoint
+                )
             if not 200 <= status_code < 300:
                 raise _ResponseFailure(
                     "http",
@@ -302,7 +343,15 @@ class HTTPAgentWrapper(AgentWrapper):
                     response_payload, self.failure_rule, status_code
                 )
             stage = "extract"
-            response = self._agent_response_from_payload(response_payload)
+            response = self._agent_response_from_payload(
+                response_payload,
+                content_override=stream_result.text if stream_result else None,
+                evidence_payload=(
+                    stream_result.payloads[-1]
+                    if stream_result and stream_result.payloads
+                    else None
+                ),
+            )
             if self.completed_tool_events or self.completed_tools:
                 stage = "tool_events"
                 if response.tool_calls:
@@ -323,12 +372,27 @@ class HTTPAgentWrapper(AgentWrapper):
                     "native_completed_tools": observed,
                 }
         except Exception as exc:
-            network_error = isinstance(
-                exc, (urllib.error.URLError, TimeoutError, ConnectionError)
+            network_error = (
+                isinstance(
+                    exc,
+                    (
+                        urllib.error.URLError,
+                        httpx.HTTPError,
+                        TimeoutError,
+                        ConnectionError,
+                    ),
+                )
+                or self._stream_trace.get("stream_reason") == "sse_disconnect"
             )
-            timeout_error = isinstance(exc, TimeoutError) or (
-                isinstance(exc, urllib.error.URLError)
-                and isinstance(exc.reason, TimeoutError)
+            timeout_error = (
+                isinstance(
+                    exc, (TimeoutError, asyncio.TimeoutError, httpx.TimeoutException)
+                )
+                or self._stream_trace.get("stream_reason") == "sse_deadline"
+                or (
+                    isinstance(exc, urllib.error.URLError)
+                    and isinstance(exc.reason, TimeoutError)
+                )
             )
             if self.secret_values is not None:
                 secrets = {
@@ -348,11 +412,16 @@ class HTTPAgentWrapper(AgentWrapper):
                     )
                 }
             status_code = getattr(
-                exc, "status",
-                self._response_status if stage == "tool_events" else self._response_status or status_code,
+                exc,
+                "status",
+                self._response_status
+                if stage == "tool_events"
+                else self._response_status or status_code,
             )
             failure_stage = (
-                stage if stage in {"setup", "tool_events"} else getattr(exc, "stage", stage)
+                stage
+                if stage in {"setup", "tool_events"}
+                else getattr(exc, "stage", stage)
             )
             if stage == "tool_events":
                 self._response_text = ""
@@ -409,6 +478,7 @@ class HTTPAgentWrapper(AgentWrapper):
             "response_excerpt": sanitize_diagnostic(self._response_text, secrets)
             if error and stage != "tool_events"
             else "",
+            **self._stream_trace,
         }
         response.events.append(
             SimulationEvent(
@@ -446,6 +516,8 @@ class HTTPAgentWrapper(AgentWrapper):
         try:
             return await asyncio.shield(task)
         except asyncio.CancelledError:
+            if self.abandon_on_cancel():
+                raise
             # A cancelled thread can still mutate the target. Drain before world reset.
             while not task.done():
                 try:
@@ -456,6 +528,36 @@ class HTTPAgentWrapper(AgentWrapper):
                     break
             if not task.cancelled():
                 task.exception()
+            raise
+
+    async def _run_stream_request(self, payload, headers, *, endpoint):
+        task = asyncio.create_task(self._post_sse(payload, headers, endpoint=endpoint))
+        try:
+            if self._deadline is None:
+                return await asyncio.shield(task)
+            return await asyncio.wait_for(
+                asyncio.shield(task), timeout=self._remaining_timeout()
+            )
+        except asyncio.CancelledError:
+            try:
+                await asyncio.wait_for(
+                    asyncio.shield(task), timeout=self._remaining_timeout()
+                )
+            except (TimeoutError, asyncio.TimeoutError):
+                task.cancel()
+                try:
+                    await task
+                except (Exception, asyncio.CancelledError):
+                    pass
+            except (Exception, asyncio.CancelledError):
+                pass
+            raise
+        except (TimeoutError, asyncio.TimeoutError):
+            task.cancel()
+            try:
+                await task
+            except (Exception, asyncio.CancelledError):
+                pass
             raise
 
     def _remaining_timeout(self):
@@ -591,6 +693,220 @@ class HTTPAgentWrapper(AgentWrapper):
             payload=payload,
             headers=headers,
         )
+
+    async def _post_sse(
+        self,
+        payload: Mapping[str, Any],
+        headers: Mapping[str, str],
+        *,
+        endpoint: str,
+    ) -> tuple[int, list[Any], SSEComplete]:
+        headers = validate_http_headers(
+            {
+                **{
+                    name: value
+                    for name, value in headers.items()
+                    if name.lower() not in {"accept", "accept-encoding"}
+                },
+                "Accept": "text/event-stream",
+                "Accept-Encoding": "identity",
+            }
+        )
+        self._auth_values.update(
+            value
+            for name, value in headers.items()
+            if name.lower() != "content-type" and value
+        )
+        for name, value in headers.items():
+            if name.lower() == "cookie" and value:
+                cookies = http.cookies.SimpleCookie()
+                try:
+                    cookies.load(value)
+                except http.cookies.CookieError:
+                    raise ValueError("HTTP Cookie header invalid") from None
+                if not cookies:
+                    raise ValueError("HTTP Cookie header invalid")
+                self._auth_values.update(item.value for item in cookies.values())
+        decoder = SSEDecoder()
+        reducer = SSEReducer(self.sse)
+        completion_path_seen = False
+
+        def accept_frame(frame):
+            nonlocal completion_path_seen
+            envelope = {"event": frame.event, "data": frame.data, "id": frame.event_id}
+            if _select(envelope, self.sse.completion.path) is not _MISSING:
+                completion_path_seen = True
+            return reducer.accept(frame, bytes_received=decoder.bytes_received)
+
+        try:
+            async with httpx.AsyncClient(
+                cookies=self._cookies,
+                follow_redirects=False,
+                trust_env=False,
+                timeout=httpx.Timeout(self._remaining_timeout()),
+            ) as client:
+                async with client.stream(
+                    "POST", endpoint, json=dict(payload), headers=dict(headers)
+                ) as response:
+                    status = response.status_code
+                    self._response_status = status
+                    self._response_headers = {
+                        name.lower(): value for name, value in response.headers.items()
+                    }
+                    if (
+                        self.completed_tool_events
+                        and self.completed_tool_events.source == "endpoint"
+                    ):
+                        self._correlation_id = response.headers.get(
+                            self.completed_tool_events.correlation_header
+                        )
+                    if not 200 <= status < 300:
+                        raw = b""
+                        async for chunk in response.aiter_raw():
+                            raw += chunk
+                            if len(raw) > 1024 * 1024:
+                                self._response_text = ""
+                                raise _ResponseFailure(
+                                    "size",
+                                    status,
+                                    "HTTP response exceeds 1048576 bytes",
+                                )
+                        self._response_text = raw.decode("utf-8", errors="replace")
+                        try:
+                            value = json.loads(self._response_text) if raw else {}
+                        except json.JSONDecodeError:
+                            value = self._response_text
+                        raise _ResponseFailure(
+                            "http",
+                            status,
+                            _response_error_text(value)
+                            or f"HTTP target returned status {status}",
+                        )
+                    content_type = (
+                        response.headers.get("content-type", "")
+                        .partition(";")[0]
+                        .strip()
+                        .lower()
+                    )
+                    if content_type != "text/event-stream":
+                        self._record_incomplete_stream(
+                            decoder, reducer, reason="sse_content_type"
+                        )
+                        raise _ResponseFailure(
+                            "stream",
+                            status,
+                            "SSE endpoint did not return text/event-stream",
+                        )
+                    if response.headers.get(
+                        "content-encoding", "identity"
+                    ).lower() not in {
+                        "",
+                        "identity",
+                    }:
+                        self._record_incomplete_stream(
+                            decoder, reducer, reason="sse_encoding"
+                        )
+                        raise _ResponseFailure(
+                            "stream",
+                            status,
+                            "Compressed SSE responses are not supported",
+                        )
+                    async for chunk in response.aiter_raw():
+                        for frame in decoder.feed(chunk):
+                            complete = accept_frame(frame)
+                            if complete:
+                                self._record_stream_trace(complete, state="complete")
+                                self._response_text = ""
+                                return status, list(complete.payloads), complete
+                    for frame in decoder.finish():
+                        complete = accept_frame(frame)
+                        if complete:
+                            self._record_stream_trace(complete, state="complete")
+                            self._response_text = ""
+                            return status, list(complete.payloads), complete
+                    raise reducer.incomplete(bytes_received=decoder.bytes_received)
+        except asyncio.CancelledError:
+            self._response_text = reducer.text[:4096]
+            self._stream_trace = {
+                "stream_state": "incomplete",
+                "stream_reason": "sse_cancelled",
+                "stream_bytes_received": decoder.bytes_received,
+                "stream_events_received": reducer.events_received,
+                "stream_last_event_id": reducer.last_event_id,
+            }
+            raise
+        except httpx.TimeoutException as exc:
+            self._response_text = reducer.text[:4096]
+            self._stream_trace = {
+                "stream_state": "incomplete",
+                "stream_reason": "sse_deadline",
+                "stream_bytes_received": decoder.bytes_received,
+                "stream_events_received": reducer.events_received,
+                "stream_last_event_id": reducer.last_event_id,
+            }
+            raise _ResponseFailure(
+                "stream", self._response_status, "SSE call deadline exceeded"
+            ) from exc
+        except httpx.HTTPError as exc:
+            if not self._response_status:
+                raise
+            self._response_text = reducer.text[:4096]
+            self._stream_trace = {
+                "stream_state": "incomplete",
+                "stream_reason": "sse_disconnect",
+                "stream_bytes_received": decoder.bytes_received,
+                "stream_events_received": reducer.events_received,
+                "stream_last_event_id": reducer.last_event_id,
+            }
+            raise _ResponseFailure(
+                "stream", self._response_status, "SSE connection ended unexpectedly"
+            ) from exc
+        except SSEProtocolError as exc:
+            self._response_text = (exc.partial_text or reducer.text)[:4096]
+            self._stream_trace = {
+                "stream_state": "incomplete",
+                "stream_reason": exc.code,
+                "stream_completion_path_seen": completion_path_seen,
+                "stream_bytes_received": exc.bytes_received or decoder.bytes_received,
+                "stream_events_received": exc.events_received
+                or reducer.events_received,
+                "stream_last_event_id": exc.last_event_id or reducer.last_event_id,
+            }
+            raise _ResponseFailure("stream", self._response_status, str(exc)) from exc
+        finally:
+            if "client" in locals():
+                for cookie in client.cookies.jar:
+                    self._cookies.set_cookie(cookie)
+                self._auth_values.update(
+                    cookie.value for cookie in self._cookies if cookie.value
+                )
+                if (
+                    len(self._cookies) > 64
+                    or sum(len(cookie.value) for cookie in self._cookies) > 65536
+                ):
+                    self._cookies.clear()
+                    if sys.exc_info()[0] is None:
+                        raise ValueError("HTTP session cookies exceed safe limits")
+
+    def _record_stream_trace(self, complete: SSEComplete, *, state: str) -> None:
+        self._stream_trace = {
+            "stream_state": state,
+            "stream_reason": None,
+            "stream_bytes_received": complete.bytes_received,
+            "stream_events_received": complete.events_received,
+            "stream_last_event_id": complete.last_event_id,
+        }
+
+    def _record_incomplete_stream(
+        self, decoder: SSEDecoder, reducer: SSEReducer, *, reason: str
+    ) -> None:
+        self._stream_trace = {
+            "stream_state": "incomplete",
+            "stream_reason": reason,
+            "stream_bytes_received": decoder.bytes_received,
+            "stream_events_received": reducer.events_received,
+            "stream_last_event_id": reducer.last_event_id,
+        }
 
     def _request_json(
         self,
@@ -754,6 +1070,8 @@ class HTTPAgentWrapper(AgentWrapper):
                     "arguments": arguments,
                     "result": result,
                     "ok": not (error or result_error),
+                    # The id the agent gave the call, kept on the kit's record of it; nothing pairs records by it yet.
+                    **({"id": key} if key else {}),
                 }
             )
         if spec.id_path:
@@ -848,9 +1166,7 @@ class HTTPAgentWrapper(AgentWrapper):
                 event_request=True,
             )
             if not 200 <= status < 300:
-                raise _ResponseFailure(
-                    "tool_events", status, "event endpoint failed"
-                )
+                raise _ResponseFailure("tool_events", status, "event endpoint failed")
             items = _select_response_value(payload, spec.items_path)
             if not isinstance(items, list):
                 raise _ResponseFailure(
@@ -904,10 +1220,14 @@ class HTTPAgentWrapper(AgentWrapper):
             result = _select_response_value(
                 observation, failure.result_path if failure else spec.result_path
             )
-            error = True if failure else (
-                _select_response_value(observation, spec.error_path)
-                if spec.error_path
-                else False
+            error = (
+                True
+                if failure
+                else (
+                    _select_response_value(observation, spec.error_path)
+                    if spec.error_path
+                    else False
+                )
             )
             if (
                 not isinstance(name, str)
@@ -930,6 +1250,8 @@ class HTTPAgentWrapper(AgentWrapper):
                     "arguments": arguments,
                     "result": result,
                     "ok": not (error or result_error),
+                    # The id the agent gave the call: the one its action and its completion share.
+                    **({"id": str(key)} if key not in (None, "") else {}),
                 }
             )
             if correlation is not None:
@@ -965,9 +1287,19 @@ class HTTPAgentWrapper(AgentWrapper):
         self._remaining_timeout()
         return b"".join(chunks)
 
-    def _agent_response_from_payload(self, payload: Any) -> AgentResponse:
+    def _agent_response_from_payload(
+        self,
+        payload: Any,
+        *,
+        content_override: str | None = None,
+        evidence_payload: Any = None,
+    ) -> AgentResponse:
         if self.protocol == "json_template":
-            selected = _select_response_value(payload, self.response_path)
+            selected = (
+                content_override
+                if content_override is not None
+                else _select_response_value(payload, self.response_path, text=True)
+            )
             if isinstance(selected, Mapping):
                 raise ValueError(
                     "response_path must select chat content, not a JSON object"
@@ -987,7 +1319,9 @@ class HTTPAgentWrapper(AgentWrapper):
                     )
                 tool_calls, tool_responses = [], []
             else:
-                tool_calls, tool_responses = _nested_tool_evidence(payload)
+                tool_calls, tool_responses = _nested_tool_evidence(
+                    evidence_payload if evidence_payload is not None else payload
+                )
             return AgentResponse(
                 content=_content_text(selected),
                 tool_calls=tool_calls,
@@ -1109,6 +1443,23 @@ def _render_template(value: Any, context: Mapping[str, Any]) -> Any:
     return _PLACEHOLDER.sub(replacement, value)
 
 
+class _StreamedEvents(list):
+    """The events of a streamed reply (server-sent events or JSON lines), in the order sent."""
+
+
+def _streamed_text(pieces: list[str]) -> str:
+    """Deltas join; a stream whose pieces each strictly extend the last, or end on the whole text, keeps its last."""
+    if pieces[-1] == "".join(pieces[:-1]):
+        return pieces[-1]
+    cumulative = pieces[:-1] if len(pieces) > 2 and pieces[-1] == pieces[-2] else pieces
+    if all(
+        len(later) > len(earlier) and later.startswith(earlier)
+        for earlier, later in zip(cumulative, cumulative[1:])
+    ):
+        return pieces[-1]
+    return "".join(pieces)
+
+
 def _decode_json_or_sse(text: str) -> Any:
     try:
         return json.loads(text)
@@ -1125,9 +1476,16 @@ def _decode_json_or_sse(text: str) -> Any:
             except json.JSONDecodeError:
                 events.append(data)
         if events:
-            return events
+            return _StreamedEvents(events)
+        # Newline-delimited JSON, one object per line, as some agent servers stream.
+        lines = [line for line in text.splitlines() if line.strip()]
+        if lines:
+            try:
+                return _StreamedEvents(json.loads(line) for line in lines)
+            except json.JSONDecodeError:
+                pass
         raise ValueError(
-            "HTTP target returned neither JSON nor JSON server-sent events"
+            "HTTP target returned neither JSON, JSON server-sent events nor JSON lines"
         )
 
 
@@ -1156,7 +1514,8 @@ def _tool_result_error(result: Any, path: str) -> bool:
     raise ValueError("tool result error must be null, boolean or string")
 
 
-def _select_response_value(payload: Any, path: str) -> Any:
+def _select_response_value(payload: Any, path: str, *, text: bool = False) -> Any:
+    """The value at ``path``; with ``text``, a streamed reply's pieces are its reply text, not its latest event."""
     if not path:
         return payload
     segments = [raw for raw in path.removeprefix("$").strip(".").split(".") if raw]
@@ -1177,7 +1536,19 @@ def _select_response_value(payload: Any, path: str) -> Any:
                 # response schema describes one event.  A path such as ``content.parts.0.text``
                 # is therefore still meaningful: select the latest event matching that shape.
                 # This is envelope-driven rather than framework-specific and leaves explicit
-                # numeric paths (including negative indexes) unchanged.
+                # numeric paths (including negative indexes) unchanged. A streamed reply's
+                # text is spread over its events instead.
+                if text and isinstance(current, _StreamedEvents):
+                    pieces = []
+                    for item in current:
+                        try:
+                            piece = select(item, offset)
+                        except ValueError:
+                            continue
+                        if piece is not None:
+                            pieces.append(piece)
+                    if pieces and all(isinstance(piece, str) for piece in pieces):
+                        return _streamed_text(pieces)
                 last_error: ValueError | None = None
                 for item in reversed(current):
                     try:
@@ -1196,6 +1567,20 @@ def _select_response_value(payload: Any, path: str) -> Any:
     return select(payload, 0)
 
 
+# How a stream marks a tool call as an unfinished copy of a call it is still sending. These are
+# Google ADK's words: `partial` on an event, `willContinue` (`will_continue` unaliased) on its
+# function call. A call read under either is not a call; only the finished copy is (TH-10449).
+# An event's marker covers only that event's own calls, the ones in its `content` and `parts`;
+# a history or any other field the event carries keeps its own markers.
+_UNFINISHED_EVENT_MARKERS = frozenset({"partial"})
+_UNFINISHED_CALL_MARKERS = frozenset({"willContinue", "will_continue"})
+_EVENT_BODY_KEYS = frozenset({"content", "parts"})
+
+
+def _marked_unfinished(value: Mapping[str, Any], markers: frozenset[str]) -> bool:
+    return any(value.get(marker) is True for marker in markers)
+
+
 def _nested_named_values(value: Any, names: set[str]) -> list[Any]:
     """Find semantic values in an arbitrary JSON/SSE envelope.
 
@@ -1205,10 +1590,20 @@ def _nested_named_values(value: Any, names: set[str]) -> list[Any]:
     neutral while preserving tool evidence that would otherwise be thrown away.
     """
 
-    found: list[Any] = []
+    return [found for found, _unfinished in _nested_named_entries(value, names)]
+
+
+def _nested_named_entries(
+    value: Any, names: set[str], unfinished: bool = False
+) -> list[tuple[Any, bool]]:
+    """`_nested_named_values`, each value paired with whether it is one of the own calls of an
+    event the stream marks unfinished: on that event, or in its `content` and `parts`."""
+
+    found: list[tuple[Any, bool]] = []
     if isinstance(value, Mapping):
         if value.get("role") == "tool" or value.get("type") == "tool":
             return found
+        unfinished = unfinished or _marked_unfinished(value, _UNFINISHED_EVENT_MARKERS)
         if (
             "tool_calls" in names
             and (
@@ -1219,13 +1614,13 @@ def _nested_named_values(value: Any, names: set[str]) -> list[Any]:
             and value["tool_calls"]
         ):
             # Canonical calls own IDs; provider aliases in this message are not new requests.
-            return [value["tool_calls"]]
+            return [(value["tool_calls"], unfinished)]
         for key, item in value.items():
             # Descriptions and tool payloads cannot request harness tools.
             if key in {"metadata", "args", "arguments"}:
                 continue
             if str(key) in names:
-                found.append(item)
+                found.append((item, unfinished))
             if key in {
                 "function_call",
                 "functionCall",
@@ -1235,11 +1630,63 @@ def _nested_named_values(value: Any, names: set[str]) -> list[Any]:
                 "tool_responses",
             }:
                 continue
-            found.extend(_nested_named_values(item, names))
+            found.extend(
+                _nested_named_entries(
+                    item, names, unfinished and str(key) in _EVENT_BODY_KEYS
+                )
+            )
     elif isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
         for item in value:
-            found.extend(_nested_named_values(item, names))
+            found.extend(_nested_named_entries(item, names, unfinished))
     return found
+
+
+def _finished_call_items(payload: Any) -> list[dict[str, Any]]:
+    """The tool calls in one reply, without the unfinished copies of a call the stream also
+    sent finished.
+
+    A call the stream marks unfinished is dropped when a finished call with its id and its
+    tool's name is in the same reply. A call never disappears: an id and name seen only
+    unfinished keep their last copy, and an unfinished call with no id is read as before.
+    Unmarked calls are read as before, so two finished calls that share an id stay two.
+    """
+
+    items: list[tuple[dict[str, Any], bool]] = []
+    for value, unfinished in _nested_named_entries(
+        payload, {"function_call", "functionCall", "tool_calls"}
+    ):
+        for item in _mapping_items([value]):
+            items.append(
+                (item, unfinished or _marked_unfinished(item, _UNFINISHED_CALL_MARKERS))
+            )
+    finished = {
+        _call_key(item)
+        for item, unfinished in items
+        if not unfinished and item.get("id")
+    }
+    last_unfinished = {
+        _call_key(item): index
+        for index, (item, unfinished) in enumerate(items)
+        if unfinished and item.get("id")
+    }
+    kept: list[dict[str, Any]] = []
+    for index, (item, unfinished) in enumerate(items):
+        if unfinished and item.get("id"):
+            key = _call_key(item)
+            if key in finished or last_unfinished[key] != index:
+                continue
+        kept.append(item)
+    return kept
+
+
+def _call_key(item: Mapping[str, Any]) -> tuple[str, str]:
+    """A call's id and its tool's name, in the ADK (`name`) or OpenAI (`function.name`) shape."""
+
+    function = item.get("function")
+    name = item.get("name")
+    if name is None and isinstance(function, Mapping):
+        name = function.get("name")
+    return str(item["id"]), str(name or "")
 
 
 def _mapping_items(values: Sequence[Any]) -> list[dict[str, Any]]:
@@ -1267,10 +1714,7 @@ def _without_payload_node(value, excluded):
 def _nested_tool_evidence(
     payload: Any,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    raw_calls = _mapping_items(
-        _nested_named_values(payload, {"function_call", "functionCall", "tool_calls"})
-    )
-    calls = _openai_tool_calls(raw_calls)
+    calls = _openai_tool_calls(_finished_call_items(payload))
 
     raw_responses = _mapping_items(
         _nested_named_values(

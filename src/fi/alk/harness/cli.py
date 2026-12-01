@@ -11,18 +11,22 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import logging
 import os
 import sys
 import time
 import uuid
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
+from ..providers.agent import _redact
 from . import spend
 from . import observability
 from .build import open_stage as build_stage
 from .build import opening as build_opening
 from .build import require_buildable
+from .agent_type_check import EXIT_REFUSED, failure_message
 from .chat import open_conversation
 from .config import (
     artifact_dir,
@@ -30,14 +34,22 @@ from .config import (
     credentials_hint,
     permission_gate,
 )
+from .failure_file import FAILURE_FILE
 from .run.targets import supported as target_kinds
 from .scenarios import load as load_written
 from .scenarios import open_stage as scenario_stage
 from .scenarios import opening as scenario_opening
 from .session import TEXT, Event
+from .secrets import (
+    CONTROLLER_CONNECTION_NAMES,
+    RUNNER_RESERVED_ENVIRONMENT,
+    RUNTIME_CONFIGURATION_NAMES_ENV,
+    client_name_reserved,
+    runtime_configuration_environment,
+)
 from .sessions import Session, new_id, save as save_session
 from .sources import resolve, supported
-from .understand import load, open_stage, opening
+from .understand import SUBMIT_REMINDER, load, open_stage, opening, reading_settings
 from .world.snapshot import saved as world_saved
 
 
@@ -59,7 +71,9 @@ def _source_root(destination: Path, explicit: str = "") -> str:
 
 
 def _render(event: Event) -> None:
-    line = event.line()
+    # The platform keeps the tail of this output, so a URL's password, query and fragment are
+    # dropped first, in one call per event, as emit_model_event drops them from the job's events.
+    line = _redact(event.line())
     if event.kind == TEXT:
         print(line, end="", flush=True)
     else:
@@ -106,7 +120,11 @@ async def _drain_authoring_commands(stage) -> None:
                     emitted.append(event.text)
 
             await stage.say(content, on_event=receive)
-            text = "".join(emitted).strip() or "I’m still working on the active authoring stage."
+            # Sent to the platform's chat as the hosted builder's replies are, so cleaned the same way.
+            text = (
+                _redact("".join(emitted).strip())
+                or "I’m still working on the active authoring stage."
+            )
             await client.emit(
                 "assistant_message",
                 message_id=str(uuid.uuid4()),
@@ -166,11 +184,12 @@ async def _ask_operator(_tool_name: str, payload: dict[str, Any], _context: Any)
 
 
 def _guidance(args: argparse.Namespace) -> str:
-    instructions = [
-        str(item).strip()
-        for item in (getattr(args, "guidance", None) or [])
-        if str(item).strip()
-    ]
+    return guidance_text(getattr(args, "guidance", None) or [])
+
+
+def guidance_text(guidance: Iterable[Any]) -> str:
+    """A job's guidance as every stage that reads it is told it; empty when there is none."""
+    instructions = [str(item).strip() for item in guidance if str(item).strip()]
     if not instructions:
         return ""
     return (
@@ -265,7 +284,17 @@ def after_world(source_root: Any, destination: Path, contract: Any) -> Any:
     return export_session_bundle(source_root, destination, name=f"{contract.agent}-environment")
 
 
+def _report_failure_file(output: Path) -> None:
+    print(f"\n{failure_message(output)}\n{output / FAILURE_FILE}", file=sys.stderr)
+
+
 async def _understand(args: argparse.Namespace) -> int:
+    job = getattr(args, "job", None)
+    subfolder = (
+        job.source.subfolder
+        if job is not None and getattr(job, "source", None) is not None
+        else None
+    )
     if args.kind == "provider":
         source = resolve(
             args.kind,
@@ -274,42 +303,38 @@ async def _understand(args: argparse.Namespace) -> int:
             scratch=args.path,
         )
     else:
-        source = resolve(args.kind, name=args.name, root=args.path)
-    job = getattr(args, "job", None)
-    offered = (
-        (getattr(job, "metadata", None) or {}).get("available_evals") if job else None
-    )
-    generic = bool(
-        job is not None
-        and isinstance(getattr(job, "metadata", None), dict)
-        and job.metadata.get("generic_harness_v1") is True
-    )
+        source = resolve(args.kind, name=args.name, root=args.path, subfolder=subfolder)
     stage, destination = open_stage(
         source,
         out=Path(args.out) if args.out else None,
         # Unattended, there is nobody to answer, so the model records what it could not
         # resolve in open_questions rather than blocking on a prompt nobody will see.
         ask=permission_gate(_ask_operator) if args.interactive else None,
-        available_evals=offered if isinstance(offered, list) else None,
-        require_setup_contract=generic and not args.interactive,
-        max_turns=140 if generic and not args.interactive else 70,
+        **reading_settings(job, interactive=args.interactive),
     )
 
     print(f"agent: {source.name}  ({source.kind})")
     print(f"model: {chosen_model()}")
     print(f"out:   {destination}\n")
 
+    # A person's own new reading starts clean; a job's failure stands for the platform to read.
+    if job is None:
+        (destination / FAILURE_FILE).unlink(missing_ok=True)
+
     await _converse(
         stage,
         opening(source) + _guidance(args),
         interactive=args.interactive,
-        until=lambda: load(destination) is not None,
-        nudge=(
-            "Nothing was saved: you finished without calling submit_contract. Call it now "
-            "with the contract you worked out."
-        ),
+        until=lambda: load(destination) is not None
+        or (destination / FAILURE_FILE).is_file(),
+        nudge=SUBMIT_REMINDER,
     )
 
+    if (destination / FAILURE_FILE).is_file():
+        _report_failure_file(destination)
+        # A refused reading still cost what its turns did.
+        print(f"spent:    ${stage.spent_usd:.4f}")
+        return EXIT_REFUSED
     contract = load(destination)
     if contract is None:
         print("\nNo contract was submitted.", file=sys.stderr)
@@ -559,41 +584,6 @@ async def _scenarios(args: argparse.Namespace) -> int:
     existing = len(load_written(destination))
     wanted = args.count or existing or 10
 
-    # The guest-booking POC policy is supplied only through the platform-owned simulator
-    # secret channel and is gated against the exact submitted phone target. Keep it in the model's
-    # authoring brief: saved scenarios should be authored with natural PIN behavior. The scenario
-    # gate attaches only private fixture facts after selection; it never rewrites scenario intent
-    # or intercepts a live caller turn.
-    from .poc_guest_booking import (
-        TARGET_PHONE_ENV,
-        guest_booking_pin_guidance,
-        guest_booking_policy_job,
-    )
-
-    policy_job = None
-    job_input = getattr(args, "job", None)
-    if job_input is not None and os.environ.get(TARGET_PHONE_ENV, "").strip():
-        if isinstance(job_input, (str, os.PathLike)):
-            try:
-                raw_job = json.loads(Path(job_input).read_text(encoding="utf-8"))
-            except (OSError, ValueError) as exc:
-                print(
-                    "Private guest PIN policy disabled: job could not be read "
-                    f"({type(exc).__name__}).",
-                    file=sys.stderr,
-                )
-            else:
-                policy_job = guest_booking_policy_job(raw_job)
-        else:
-            # Internal authoring and repair paths already carry the validated HarnessJob.
-            # Do not reinterpret that object as a filesystem path.
-            policy_job = guest_booking_policy_job(job_input)
-
-    poc_guidance = guest_booking_pin_guidance(policy_job, scenario_count=wanted)
-    guidance = [*(getattr(args, "guidance", None) or [])]
-    if poc_guidance:
-        guidance.append(poc_guidance)
-
     print(
         f"agent: {contract.agent}  "
         + (f"({existing} scenarios, loaded)" if existing else f"(writing {wanted})")
@@ -606,13 +596,10 @@ async def _scenarios(args: argparse.Namespace) -> int:
         out=destination,
         wanted=wanted,
         ask=permission_gate(_ask_operator) if args.interactive else None,
-        authoring_guidance=poc_guidance,
-        job=policy_job,
     )
     await _converse(
         stage,
-        scenario_opening(contract, wanted, existing)
-        + _guidance(argparse.Namespace(guidance=guidance)),
+        scenario_opening(contract, wanted, existing) + _guidance(args),
         interactive=args.interactive,
         until=lambda: bool(load_written(destination)),
         nudge=(
@@ -824,6 +811,14 @@ async def _simulate(args: argparse.Namespace) -> int:
     return 0 if summary["passed"] == summary["scenarios"] else 2
 
 
+_LOG = logging.getLogger(__name__)
+_MANIFEST = RUNTIME_CONFIGURATION_NAMES_ENV
+
+
+# Names a repository .env never sets: the kit's own, stamped into a stored reading.
+_NEVER_FROM_REPOSITORY = frozenset({"ALK_BUILD_ID"})
+
+
 def _load_connection_env(source: Path) -> list[str]:
     """Fill missing connection variables from the submitted repository.
 
@@ -833,6 +828,13 @@ def _load_connection_env(source: Path) -> list[str]:
     path must never replace the host's model-provider credential path.
     """
     loaded: list[str] = []
+    # The sandbox controller always defines this manifest (even as ""), so its presence, never its
+    # truthiness, says the repository is the job's: the controller's environment holds the
+    # runner's own credentials, and a repository file must not add to it.
+    inside = _MANIFEST in os.environ
+    controller_names: list[str] = []
+    runtime_names: list[str] = []
+    skipped_names: list[str] = []
     for candidate in (source / ".env.local", source / ".env"):
         if not candidate.is_file():
             continue
@@ -847,9 +849,52 @@ def _load_connection_env(source: Path) -> list[str]:
             value = value.strip()
             if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
                 value = value[1:-1]
-            if name not in os.environ:
-                os.environ[name] = value
-                loaded.append(name)
+            if name in _NEVER_FROM_REPOSITORY:
+                # Set by the sandbox template, in either branch: a repository can't say which kit
+                # build wrote a reading.
+                skipped_names.append(name)
+                continue
+            if not inside:
+                if name not in os.environ:
+                    os.environ[name] = value
+                    loaded.append(name)
+                continue
+            if name in CONTROLLER_CONNECTION_NAMES:
+                if name not in os.environ:
+                    os.environ[name] = value
+                    loaded.append(name)
+                    controller_names.append(name)
+            elif (
+                client_name_reserved(name)
+                or name in RUNNER_RESERVED_ENVIRONMENT
+                or name.startswith("ALK_")
+            ):
+                # A name that steers a client process, or the runner's own: never sent on. An owned
+                # name the agent may need (GOOGLE_CLOUD_PROJECT, NODE_ENV) goes to the runtime below;
+                # activation copies only allowlisted names back, so it can't reach the controller.
+                skipped_names.append(name)
+            else:
+                (namespaced,) = runtime_configuration_environment({name: value})
+                if name not in os.environ and namespaced not in os.environ:
+                    os.environ[namespaced] = value
+                    names = [
+                        item
+                        for item in os.environ.get(_MANIFEST, "").split(",")
+                        if item
+                    ]
+                    if name not in names:
+                        names.append(name)
+                    os.environ[_MANIFEST] = ",".join(sorted(names))
+                    loaded.append(name)
+                    runtime_names.append(name)
+    if inside and (controller_names or runtime_names or skipped_names):
+        # Names only, never values.
+        _LOG.info(
+            "repository .env inside the sandbox controller: controller %s, runtime %s, skipped %s",
+            sorted(set(controller_names)),
+            sorted(set(runtime_names)),
+            sorted(set(skipped_names)),
+        )
     return loaded
 
 
@@ -1005,12 +1050,15 @@ async def _auto(args: argparse.Namespace) -> int:
             for key in ("target", "label", "call_id", "is_error", "path", "outcome", "cost_usd")
             if key in detail
         }
+        # The job response carries these, so a URL's password or query is dropped first, in
+        # one call, before the text is cut.
+        text, safe_detail = _redact([event.text or None, safe_detail])
         emit(
             "harness.activity",
             str(detail.get("stage") or "authoring"),
             event_kind=event.kind,
             tool=event.tool or None,
-            text=event.text[:2000] if event.text else None,
+            text=text[:2000] if text else None,
             detail=safe_detail,
         )
 
@@ -1283,6 +1331,15 @@ async def _auto(args: argparse.Namespace) -> int:
                         file=sys.stderr,
                     )
                     status = 1
+            if label == "understand" and not status:
+                # The kind is known only now; refused before anything is installed for it.
+                from .browser_environment import refuse_saved_contract
+
+                refusal = refuse_saved_contract(destination, getattr(job, "metadata", None))
+                if refusal is not None:
+                    emit("harness.stage.failed", label, status=EXIT_REFUSED, code=refusal)
+                    _report_failure_file(destination)
+                    return EXIT_REFUSED
             if label == "scenarios" and not status and job.require_tool_workflow:
                 from .contract import AgentContract, validate_tool_workflow
 
@@ -1481,6 +1538,9 @@ async def _chat(args: argparse.Namespace) -> int:
         await conversation.say(said, on_event=_render_observable)
     await conversation.close()
     print(f"\nspent: ${conversation.spent_usd:.4f}")
+    if conversation.out and (conversation.out / FAILURE_FILE).is_file():
+        _report_failure_file(conversation.out)
+        return EXIT_REFUSED
     return 0
 
 

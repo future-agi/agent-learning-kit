@@ -25,6 +25,8 @@ from typing import Any, Callable, Sequence
 
 import requests
 
+from fi.simulate.simulation.call_actors import someone_else
+
 from .backends import SessionSpec, tool, tool_server
 from .catalogue import criteria_text
 from .config import chosen_model, provider_env
@@ -91,6 +93,10 @@ How to decide:
 7. The channel can add content of its own that the agent did not produce, such as a recorded
    notice a phone line plays or a system message around a chat. When the agent's instructions do
    not ask for it, it is not the agent's: judge the agent only on what it said and did itself.
+8. Hold the agent to what it was told and what the results of its own actions showed it. The records
+   show what happened. The agent is never expected to know a record its own actions never showed it.
+   It is still wrong when it states as fact something nothing it was told or saw supports, or skips a
+   lookup its rules require.
 """.strip()
 JUDGE_EXPLANATION = """
 `explanation` is shown to the agent's owner. Write one or two plain sentences about what the agent
@@ -121,6 +127,12 @@ recording, the transcript, the actions or the records.
 """.strip()
 
 
+NOT_APPLICABLE = "Not applicable: "
+INCONCLUSIVE = "Inconclusive: "
+# Never decided: the evidence this sub-goal reads never arrived. Counted as evaluated-of-requested, never pass or fail.
+UNMEASURED = "Unmeasured: "
+
+
 def verdict_of(args: dict[str, Any]) -> tuple[bool | None, str]:
     """A `decide` call as (held, explanation); inconclusive is undecided."""
     explanation = str(args.get("explanation") or "").strip()
@@ -128,10 +140,22 @@ def verdict_of(args: dict[str, Any]) -> tuple[bool | None, str]:
     if not verdict and isinstance(args.get("passed"), bool):
         verdict = "pass" if args["passed"] else "fail"
     if verdict == "not_applicable":
-        return True, f"Not applicable: {explanation}"
+        return True, f"{NOT_APPLICABLE}{explanation}"
     if verdict == "inconclusive":
-        return None, f"Inconclusive: {explanation}"
+        return None, f"{INCONCLUSIVE}{explanation}"
     return verdict == "pass", explanation
+
+
+def verdict_named(held: bool | None, reason: str | None) -> str | None:
+    """The verdict `verdict_of` gave as (held, reason): pass, fail, not_applicable, inconclusive or None."""
+    reason = reason or ""
+    if held is True and reason.startswith(NOT_APPLICABLE):
+        return "not_applicable"
+    if held is None:
+        if reason.startswith(INCONCLUSIVE):
+            return "inconclusive"
+        return "unmeasured" if reason.startswith(UNMEASURED) else None
+    return "pass" if held else "fail"
 
 
 def compared(goal: Any) -> str:
@@ -146,6 +170,23 @@ class NoGateway(RuntimeError):
 def judge_model() -> str:
     """The judge's model. Set ALK_JUDGE_MODEL to run it on something other than the harness model."""
     return os.environ.get(JUDGE_MODEL_ALIAS, "").strip() or chosen_model()
+
+
+_REACHABLE_TIMEOUT_SECONDS = 20
+
+
+def judge_reachable(timeout: float = _REACHABLE_TIMEOUT_SECONDS) -> str:
+    """``passed`` when the judge's model answers one tiny request in ``timeout`` seconds, else
+    ``failed``: a judged sub-goal cannot be graded without it."""
+    try:
+        chat_completion(
+            [{"role": "user", "content": "Reply with the single word: ready"}], [], False, timeout=timeout, max_tokens=5
+        )
+    except Exception as exc:  # noqa: BLE001 - any failure means the judge cannot grade
+        logger.warning("judge not reachable in the check: %s", type(exc).__name__)
+        logger.debug("judge reachability failure", exc_info=True)
+        return "failed"
+    return "passed"
 
 
 def _short(value: object) -> object:
@@ -174,11 +215,20 @@ class CallEvidence:
     rule that a judge has listened to the recording and read the transcript before it decides.
     """
 
-    def __init__(self, world: Any, messages: Sequence[Any], recording: str | None, label: str) -> None:
+    def __init__(
+        self,
+        world: Any,
+        messages: Sequence[Any],
+        recording: str | None,
+        label: str,
+        actors: dict[str, Any] | None = None,
+    ) -> None:
         self.world = world
         self.messages = messages
         self.recording = recording
         self.label = label
+        # Who else took part and what each did in the world, when: the same record the trial view shows.
+        self.actors = actors
         # Evidence a tool returned this turn: looked at only once the judge's next turn has read it.
         self.fetched: set[str] = set()
         # False where tool results reach the model inside one session, with no turns to count.
@@ -273,6 +323,21 @@ class CallEvidence:
         if not native:
             tools.append(query_world)
         tools.append(read_transcript)
+        if self.actors:
+
+            @tool(
+                "read_actors",
+                "Everyone else who took part: each actor's part in the call (came in, reached the agent, why not), "
+                "every action each took in the world, with when and what the world made of it, and the brief each "
+                "played from. Use it to see what the agent was dealing with; the sub-goal still grades the agent, never "
+                "an actor.",
+                schema({}, []),
+            )
+            async def read_actors(args: dict[str, Any]) -> dict[str, Any]:
+                self._fetched("actors")
+                return _say(_dump(self.actors))
+
+            tools.append(read_actors)
         return tools + ([listen] if self.recording else [])
 
     def verdict_problem(self, args: dict[str, Any]) -> str | None:
@@ -313,7 +378,7 @@ async def run_judge_conversation(
         forced = step == steps - 1
         evidence.delivered()
         try:
-            reply = await asyncio.to_thread(_complete, conversation, tools, forced)
+            reply = await asyncio.to_thread(chat_completion, conversation, tools, forced)
         except NoGateway:
             raise
         except Exception as exc:  # noqa: BLE001 - a judge that could not run is not a failed agent
@@ -380,7 +445,7 @@ async def request_final_verdicts(
     evidence.looked.update({"listen", "transcript"})
     try:
         try:
-            reply = await asyncio.to_thread(_complete, messages, [decide], True)
+            reply = await asyncio.to_thread(chat_completion, messages, [decide], True)
         except NoGateway:
             raise
         except Exception:
@@ -388,20 +453,33 @@ async def request_final_verdicts(
                 raise
             # The recording itself was refused: decide from the transcript.
             unplayable = [*messages[:2], {"role": "user", "content": _UNPLAYABLE}]
-            reply = await asyncio.to_thread(_complete, unplayable, [decide], True)
+            reply = await asyncio.to_thread(chat_completion, unplayable, [decide], True)
         for call in reply.get("tool_calls") or []:
             await _run([decide], call)
     except Exception as exc:  # noqa: BLE001 - a judge that could not run is not a failed agent
         logger.warning("judge's final request for %s could not run: %s", evidence.label, exc)
 
 
-def describe_call(agent_instructions: str, scenario: Any, calls: Sequence[Any], recording: str | None) -> str:
+def describe_call(
+    agent_instructions: str,
+    scenario: Any,
+    calls: Sequence[Any],
+    recording: str | None,
+    messages: Sequence[Any] = (),
+) -> str:
     """What every judging mode tells the judge about the call, after the sub-goals themselves."""
     return (
         f"The agent's own instructions:\n{agent_instructions.strip() or '(not given)'}\n\n"
         f"{_customer_side(scenario)}"
+        f"{_others_present(messages)}"
         f"{_reference_solution(scenario)}"
         f"Actions the agent took:\n{_dump_calls(calls)}\n\n"
+        + (
+            "Each action's `at` and each transcript turn's [at ...] are the same clock, in seconds: a claim the "
+            "agent made about a tool's result before that tool was called is not supported by it.\n\n"
+            if any(getattr(call, "at", 0) for call in calls)
+            else ""
+        )
         + (
             ""
             if calls
@@ -421,10 +499,11 @@ async def judge_sub_goal(
     scenario: Any = None,
     agent_instructions: str = "",
     recording: str | None = None,
+    actors: dict[str, Any] | None = None,
 ) -> tuple[bool | None, str]:
     """Decide one judged sub-goal in its own conversation: (passed, explanation). Never raises."""
     name = getattr(goal, "name", "")
-    evidence = CallEvidence(world, messages, recording, name)
+    evidence = CallEvidence(world, messages, recording, name, actors)
     verdict: dict[str, tuple[bool | None, str]] = {}
 
     @tool(
@@ -448,7 +527,7 @@ async def judge_sub_goal(
         f"Sub-goal {name!r}: {getattr(goal, 'what', '') or '(no summary)'}\n\n"
         + compared(goal)
         + f"Criteria:\n{criteria_text(getattr(goal, 'judged', ''))}\n\n"
-        + describe_call(agent_instructions, scenario, calls, recording)
+        + describe_call(agent_instructions, scenario, calls, recording, messages)
         + "Look as needed, then call decide."
     )
     ask = "Everything needed is above. Call decide now with its verdict."
@@ -542,22 +621,48 @@ def _reference_solution(scenario: Any) -> str:
     )
 
 
-_SPEAKERS = {"user": "Customer", "assistant": "Agent"}
+_SPEAKERS = {"user": "Customer", "assistant": "Agent", "task": "Task"}
+
+
+def _speaker(message: dict[str, Any]) -> str:
+    role = str(message.get("role") or "")
+    if role == "actor":
+        return someone_else(str(message.get("name") or ""))
+    return _SPEAKERS.get(role, role or "unknown")
+
+
+def _others_present(messages: Sequence[Any]) -> str:
+    """Who else spoke, so a request is attributed to the person who made it."""
+    names = sorted(
+        {
+            str(m.get("name") or "someone else")
+            for m in messages
+            if isinstance(m, dict) and m.get("role") == "actor"
+        }
+    )
+    if not names:
+        return ""
+    return f"Also heard during the call: {', '.join(names)}. They are not the person being served.\n\n"
 
 
 def _transcript(messages: Sequence[Any]) -> str:
     """The turns as spoken, oldest first. A long call keeps its tail, where a readback would be."""
     body = "\n".join(
-        f"{_SPEAKERS.get(str(m.get('role')), m.get('role') or 'unknown')}: "
-        f"{str(m.get('content') or '').strip()}"
+        (f"[at {float(m['at']):.1f}] " if m.get("at") else "") + f"{_speaker(m)}: {str(m.get('content') or '').strip()}"
         for m in messages
         if isinstance(m, dict)
     )
     return body if len(body) <= _TRANSCRIPT_LIMIT else "...\n" + body[-_TRANSCRIPT_LIMIT:]
 
 
-def _complete(
-    conversation: list[dict[str, Any]], tools: Sequence[Any], forced: bool
+def chat_completion(
+    conversation: list[dict[str, Any]],
+    tools: Sequence[Any],
+    forced: bool,
+    *,
+    temperature: float | None = None,
+    timeout: float = _TURN_TIMEOUT_SECONDS,
+    max_tokens: int | None = None,
 ) -> dict[str, Any]:
     """One turn of the judge on the gateway's OpenAI-compatible chat completions."""
     env = provider_env(judge_model())
@@ -578,11 +683,15 @@ def _complete(
         ]
     if forced:
         body["tool_choice"] = {"type": "function", "function": {"name": "decide"}}
+    if temperature is not None:
+        body["temperature"] = temperature
+    if max_tokens is not None:
+        body["max_tokens"] = max_tokens
     response = requests.post(
         f"{base}/v1/chat/completions",
         headers={"Authorization": f"Bearer {key}"},
         json=body,
-        timeout=_TURN_TIMEOUT_SECONDS,
+        timeout=timeout,
     )
     response.raise_for_status()
     answer = response.json()
@@ -632,6 +741,7 @@ def _recording(path: str) -> dict[str, Any]:
 
 
 def _call(call: Any) -> dict[str, Any]:
+    at = getattr(call, "at", 0.0) or 0.0
     return {
         "name": getattr(call, "name", ""),
         "arguments": getattr(call, "arguments", None) or {},
@@ -639,7 +749,9 @@ def _call(call: Any) -> dict[str, Any]:
         "ok": bool(getattr(call, "ok", False)),
         "refused": bool(getattr(call, "refused", False)),
         "error": str(getattr(call, "error", "") or ""),
+        **({"at": round(float(at), 1)} if at else {}),
     }
+
 
 
 def _say(text: str, *, error: bool = False) -> dict[str, Any]:

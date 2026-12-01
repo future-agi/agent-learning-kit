@@ -25,7 +25,11 @@ logger = logging.getLogger(__name__)
 
 
 class ConversationTransportError(RuntimeError):
-    pass
+    """`status` is the HTTP status the platform refused with; None when nothing answered."""
+
+    def __init__(self, message: str, *, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status
 
 
 class ConversationEndpoints(BaseModel):
@@ -134,6 +138,9 @@ def load_conversation_capabilities(
         except OSError:
             pass
     return capabilities
+
+
+FAILED_SCENARIOS_LIMIT = 200
 
 
 class ConversationClient:
@@ -259,8 +266,14 @@ class ConversationClient:
     async def scenarios(self, query: dict[str, Any]) -> dict[str, Any]:
         return await self._platform("scenarios", query)
 
-    async def publish(self, digest: str) -> dict[str, Any]:
-        return await self._platform("publish", {"digest": digest})
+    async def publish(self, digest: str, *, failed_scenarios: list[dict[str, str]] | None = None) -> dict[str, Any]:
+        """Publish a checkpoint. `failed_scenarios` ({scenario_key, reason}) names cases left out of the
+        seal because a run could not load them; sent only when there are any, at most the platform's
+        200 so a larger set never refuses the whole save."""
+        body: dict[str, Any] = {"digest": digest}
+        if failed_scenarios:
+            body["failed_scenarios"] = list(failed_scenarios)[:FAILED_SCENARIOS_LIMIT]
+        return await self._platform("publish", body)
 
     async def runs(self, run_id: str = "", limit: int = 10) -> dict[str, Any]:
         return await self._platform(
@@ -376,7 +389,8 @@ class ConversationClient:
                 )
                 raise ConversationTransportError(
                     f"conversation endpoint returned HTTP {response.status_code}"
-                    + (f": {said}" if said else "")
+                    + (f": {said}" if said else ""),
+                    status=response.status_code,
                 )
             if loop.time() + delay > deadline:
                 status = response.status_code if response is not None else "unreachable"

@@ -60,6 +60,17 @@ Find, in roughly this order:
    schema, a tool array. Record the exact callable name the model would emit, not a friendly
    label.
 
+   If the agent hands work to other agents (a sub-agent called as a tool, a hand-off, graph nodes,
+   a crew), record each one in `workers`: an `id`, the `name` the app gives it, the contract tools
+   it holds, and `binding: separate` when its tools are reached through code of their own rather
+   than code the agents share, with `address_env` naming the environment variable that code reads
+   for its tools' base address. When the repository says a separate worker may use fewer tools than
+   its code holds, list those in `allowed_tools`; a shared worker gets none, because the world cannot
+   tell its calls apart. Every worker tool is also in `tools`. When the app runs a worker as a
+   service of its own (its own process, which the coordinator reaches over the network), set
+   `process` to the name of that process in the environment; leave it empty for a worker that runs
+   inside the app's one process.
+
 2. **Argument names and types.** Read the signature. An argument declared as a list is a
    different tool from one declared as a single value, and an environment built on the wrong one
    fails at the first call. Record types wherever the source states them.
@@ -102,9 +113,27 @@ Find, in roughly this order:
    produced); which stored field and value decide what it returns, where a result appears only
    when a record says so; and each argument whose text the agent writes itself rather than takes
    from the person or a record. `refuses`: every refusal by value or by something outside the
-   call, and every refusal returned as an ordinary value rather than an error. `inputs_from`: an
-   argument whose value must come from an earlier tool's output, and that tool. Fill these for
-   every tool that has them; a writer sees nothing else.
+   call, and every refusal returned as an ordinary value rather than an error. Where a refusal turns on
+   a field of the record the call names (an order whose own fault field makes the payment service time out, an
+   account whose status is closed), record it in `refusals` too, as the code shows it: the HTTP `status`, the
+   `table` and `column` the call's `argument` is matched on, the record's `field` and the `values` that refuse, and
+   the `message`. The world scenarios are proved on answers each one the same way, so a scenario that expects
+   such a record to go through is refused before it is ever run. `inputs_from`: an
+   argument whose value must come from an earlier tool's output, and that tool. `arg_units`: the
+   unit or format of every amount, duration, date or time argument whose name does not say it
+   (a currency's minor or major unit, seconds or milliseconds, an ISO date or a timestamp), from the
+   code that reads it, the data it holds, or what the person you work with told you. When the code or
+   its data and the person's words disagree (they name one unit, the column holds another), the code
+   wins: record what it
+   does and tell them about the mismatch. The agent, the world and every actor read the field by it,
+   so a field left without one is read three ways. `returns`: every field the tool hands back, with
+   its type and the same unit or format rule (`{"<an id field>": "string", "<an amount field>":
+   "integer, <its minor unit and currency>"}`), read from the code that builds the result or the
+   record it returns. `tables_read` and `tables_changed`: the world's tables the tool reads, and
+   the ones it adds to, changes or deletes from, read from its code. Fill these for every
+   tool that has them; a writer sees nothing else. `world_free`: true only for a tool whose code
+   touches no table of the world and no service (it keeps the agent's own session memory, or
+   computes from its arguments alone); false when you are not sure.
 
 6. **The rules.** Hard constraints the agent is instructed or coded to obey. Prefer the exact
    wording from its system prompt or its validation code. These matter: the agent under test is
@@ -112,10 +141,18 @@ Find, in roughly this order:
    often kept away from the main agent file, so search the whole source for a long instructions
    string before concluding there are none. Name where the whole prompt is written in
    `system_prompt_from`, every part it is assembled from: it is copied into the contract as written,
-   and every later stage decides what the agent should do from it.
+   and every later stage decides what the agent should do from it. If the prompt is built or
+   fetched at run time and has no lines to name, quote it in `system_prompt_excerpt`; the save
+   asks once whether lines can be named. A quote is word for word from the prompt, a sentence or
+   more, with ... where you leave text out. The lines you name are checked against your latest
+   such quote, given with them or before. Lines that don't hold it are refused, and asked about
+   once more if they come without a quote; after that, the quote is kept and the lines are
+   recorded as unconfirmed (with a quote of fewer than 16 letters, no prompt is saved; the
+   lines are recorded as unconfirmed).
 
-7. **The modality.** How a person reaches this agent: a voice session, a text interface, or a
-   browser it drives. This decides how it is later run, so getting it wrong reroutes every test.
+7. **The modality.** How this agent is run: a voice session, a text conversation, or work it
+   carries out in a browser, through a screen or by crawling. This decides how it is later run,
+   so getting it wrong reroutes every test.
    **Decide it from the source and always record it.** A run is unattended, so there is nobody to
    ask, and a modality left unsaid is read as chat: a voice agent then never places a call and the
    whole run tests nothing. Read it off what the agent depends on:
@@ -124,7 +161,21 @@ Find, in roughly this order:
      name, an STT or TTS provider, an audio session it enters on connect.
    - **chat** if a person reaches it as text: an HTTP endpoint taking messages, a completions-shaped
      API, a socket carrying turns.
-   - **browser** if it drives a page rather than being talked to.
+   - **browser** if a person uses it to carry out work rather than for a conversation, and it does
+     that work by driving a web browser with a browser library (Playwright, Selenium,
+     Puppeteer, browser-use and the like). It is run only in an environment that gives it a
+     browser and a list of sites. It takes its task in words and answers in words, so it is run as
+     a chat agent is: record how it is reached (its endpoint, its runtime) exactly as for chat.
+   - **computer_use** if it carries out that work through a screen instead: it reads pixels and
+     moves a mouse and keyboard, through a computer-use tool or a desktop library. This stops the
+     build as not supported.
+   - **crawler** if it fetches pages by rule with no model choosing each step (Scrapy, Crawlee,
+     Firecrawl and the like). This stops the build as not supported.
+
+   Ask: does a person come to this agent for a conversation, or to have it carry out that work? An
+   agent that looks things up on the web to answer a person (research, comparison, support) is
+   chat, or voice if it takes calls, even if it can't work without that tool. So is one with a
+   web page in front of it. A coding agent is chat.
 
    When an agent genuinely ships more than one runtime, take the one its entrypoint starts, and say
    in `notes` which others exist and that you chose by entrypoint. Never leave the field out.
@@ -177,7 +228,8 @@ Find, in roughly this order:
    This is not who speaks first: an outbound agent usually still greets. It decides how the
    simulated person is briefed, and briefing someone who did not dial as though they had an errand
    to raise tests nothing about how the agent opens a call it placed. Two builds of the same agent
-   can differ only in this, so quote the line you read it from in `system_prompt_excerpt`.
+   can differ only in this, so quote the line you read it from in `notes`, unless it is already in
+   the prompt you name or quote.
 
 9. **What it depends on.** Everything the agent reaches for that has to exist before it can
    work: a datastore, a service it calls over HTTP, a file it reads, a queue. Record each one,
@@ -207,6 +259,20 @@ Find, in roughly this order:
    sees the dependency path; without this mapping ALK cannot normalize it back to the semantic
    tool the agent actually chose.
 
+   Write `module` as the dotted name the agent's own process imports, from the folder it runs
+   in: for `agent.py` in the folder the agent starts from, `agent`, not the name counted from the
+   repository root. A module-level tool the kit can call is `import`, and a method on a class is
+   `construct`, decorated or not: a plain `def`, Pydantic AI's `@agent.tool_plain`, a LangChain
+   `@tool`, and a LiveKit `@function_tool` method on an `Agent` class all keep those modes. The
+   one exception is a tool whose module attribute is an object the kit can't call: the OpenAI
+   Agents SDK's `@function_tool` (imported from `agents`) turns the def into a `FunctionTool`.
+   Record that one as `unreachable`, but still fill in `module` and `callable` with the def's own
+   name: the kit can't call it, but watches it when it knows where it is, and records its calls.
+
+   Record each entry's effect: "read" when the code only reads (a lookup, a search, a list),
+   "write" when it creates, changes or deletes anything. Leave it empty only when you cannot tell;
+   an empty one counts as a write unless the endpoint is called with GET.
+
    Some tools cannot be reached at all. A framework may define them as closures inside a class,
    so there is nothing importable. **Record that plainly rather than leaving the entry blank**:
    the environment stage must stop and tell the person which runnable seam the agent needs. It
@@ -219,7 +285,9 @@ Find, in roughly this order:
 
 12. **What it takes to run.** Its install command from its own lockfile or requirements, the
    language and version, where imports resolve from, and whether it has a Dockerfile of its own.
-   When the selected execution runtime supports Dockerfiles, prefer its own Dockerfile to
+   Record a Node.js project as `language: node` with its Node version, the Node command its
+   source starts and, as `workdir`, the folder holding its package.json and package-lock.json;
+   record Bun only when its source pins Bun. When the selected execution runtime supports Dockerfiles, prefer its own Dockerfile to
    generating one. Otherwise use it as evidence for a supported native startup path; do not
    select an unsupported container build. If source deployment instructions offer a published
    image for a Compose service, `runtime.compose_image_services` can select that service's
@@ -230,7 +298,20 @@ Find, in roughly this order:
    record the conversational ingress the submitted runtime already exposes: HTTP, WebSocket or
    callable; its exact port and path; whether it is OpenAI Chat Completions-compatible; and any
    existing health path. Do not invent an endpoint. Without a real ingress the runtime may be
-   startable but the simulator cannot honestly claim to have exercised it.
+   startable but the simulator cannot honestly claim to have exercised it. When the ingress is
+   HTTP, the runtime command must start the long-running web or API server the source documents
+   for it, never a terminal REPL that reads a console.
+
+   **A LangGraph app comes first.** Before choosing a command or an HTTP interface, look for a
+   `langgraph.json` that names a graph. When the requirements the app installs have no
+   `langgraph-cli` (and no Compose file or Dockerfile of the app installs it), `langgraph dev` and
+   `langgraph up` can't run there: leave `runtime.command`
+   empty, set `execution` to `auto`, and declare the interface as `callable` with protocol
+   `fi.alk`; the kit serves the graph itself through it.
+   In that no-CLI shape, don't map the LangGraph server's `/runs/wait` with a JSON template.
+   An app that installs `langgraph-cli`, or whose `langgraph.json` has an `http` or `auth` key
+   or declares more than one graph, keeps its command and its HTTP interface, and may map
+   `/runs/wait`.
 
    If an HTTP ingress uses neither the ALK nor OpenAI envelope, do not stop and do not label it as
    one of those protocols. Read the route models, OpenAPI setup, client examples and tests, then use
@@ -293,6 +374,19 @@ Find, in roughly this order:
     agent's own text says it does; a capability stretched from a passing word or a tool name
     becomes a whole slice of scenarios testing what the agent was never built to do.
 
+16. **The model.** Record `model` only from the agent's own source: the one model the agent talks
+    to the person with. A voice agent's speech-to-text and text-to-speech models don't count. Its
+    provider is the company or service as the source names it (openai, anthropic, google, azure),
+    left out when the source doesn't say. Its name is written exactly and wholly as it appears on
+    the line you cite (openai/gpt-4o, if that is what is written); its path is relative to the
+    source root, as for the prompt's lines; its line is the 1-based line the name is written on. A name
+    or provider is made only of letters, digits and . _ : / @ -, so a name with a space in it
+    can't be recorded; leave `model` out then.
+
+    Leave `model` out when the name is only set at run time: an environment variable with no
+    default in the code, or a value fetched from elsewhere. Where the code gives an environment
+    variable a default, record the default.
+
 ## A repository may not hold one agent
 
 What you are pointed at is a directory, not necessarily a single agent. Before reading anything in
@@ -307,8 +401,8 @@ directory. **List what you found and ask which one is being tested.** Do not pic
 contract for the wrong one wastes every stage after it, and the person who pointed you here knows
 which they meant.
 
-**One agent with several runtimes.** The same tools reachable over voice, over chat, or through a
-browser. That is one agent, and what to ask about is the modality, not which agent.
+**One agent with several runtimes.** The same tools reachable over voice or over chat. That is one
+agent, and what to ask about is the modality, not which agent.
 
 How to tell them apart: look for repeated structure. Several directories that each define their own
 set of tools, their own instructions and their own data are several agents. Several entry points
