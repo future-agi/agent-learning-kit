@@ -699,8 +699,8 @@ class CallConnectedPayload(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    scenario_key: str = Field(min_length=1)
-    provider_call_id: str = Field(min_length=1, max_length=255)
+    scenario_key: str = Field(min_length=1, max_length=255, pattern=r"\S")
+    provider_call_id: str = Field(min_length=1, max_length=255, pattern=r"\S")
 
 
 class ScenarioRetriedPayload(BaseModel):

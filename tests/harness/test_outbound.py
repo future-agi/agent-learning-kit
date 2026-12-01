@@ -800,14 +800,26 @@ def test_scenario_started_scenario_attempt_is_closed_to_one_or_two() -> None:
     "payload",
     [
         {"scenario_key": "k", "provider_call_id": ""},
+        {"scenario_key": "k", "provider_call_id": " "},
+        {"scenario_key": "k", "provider_call_id": "\t\n"},
         {"scenario_key": "k", "provider_call_id": "c" * 256},
         {"scenario_key": "", "provider_call_id": "call-1"},
+        {"scenario_key": "  ", "provider_call_id": "call-1"},
+        {"scenario_key": "k" * 256, "provider_call_id": "call-1"},
         {"scenario_key": "k"},
     ],
 )
 def test_call_connected_needs_a_scenario_and_a_provider_call_id(payload) -> None:
     with pytest.raises(ValidationError):
         _event(OutboundEventType.CALL_CONNECTED, HarnessStage.RUNNING, payload)
+
+
+def test_call_connected_takes_ids_up_to_the_platform_s_limit() -> None:
+    _event(
+        OutboundEventType.CALL_CONNECTED,
+        HarnessStage.RUNNING,
+        {"scenario_key": "k" * 255, "provider_call_id": "c" * 255},
+    )
 
 
 def test_parallelism_degraded_effective_must_be_strictly_below_requested() -> None:
