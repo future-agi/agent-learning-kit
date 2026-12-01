@@ -635,13 +635,185 @@ def _tables_the_source_lacks(
     return problems
 
 
+NAMED_IN_KINDS = ("prompt", "rule", "file", "requirement")
+
+
+def _attached_text(ref: str, destination: Path) -> tuple[bool, str | None]:
+    """A file the platform attached to this build that the sandbox holds no copy of: (attached, its text). A design's
+    upload reads as parsed (`design.documents`), None when it could not be read; one the agent's attached-file roles
+    list holds no text here. (False, None) for any other file."""
+    from ..actors import knowledge_roles
+    from ..design.documents import parsed_root
+    from ..design.workspace import DESIGN, load_design
+
+    name = ref.removeprefix("file:").strip().lstrip("/")
+    if (destination / DESIGN).is_file():
+        for one in load_design(destination).documents:
+            if name in (one.file, one.name):
+                if one.error:
+                    return True, None
+                folder = parsed_root(destination) / one.name
+                return True, "\n".join(
+                    (folder / f"{part['name']}.md").read_text(encoding="utf-8")
+                    for part in one.parts
+                    if part.get("kind") == "text" and (folder / f"{part['name']}.md").is_file()
+                )
+    listed = knowledge_roles(destination)
+    return (name in listed or f"knowledge/{name}" in listed), ""
+
+
+# What the build asked the judge about each citation, so a repeated `add_actor` is not judged twice.
+ACTOR_CITATION_CHECKS = ".futureagi-actor-citations.json"
+UNDECIDED = "undecided"
+_PLACES_PROMPT = (
+    "An environment for testing an agent may include other people, played by actors: someone in the situation of "
+    "the agent's users (with them, speaking up or taking over), or someone who owns a decision the agent depends on "
+    "(an approval, a refusal, a grant of access). The builder wants to add the actor below, citing the words below "
+    "from the agent's own material as the reason. Decide whether these words, as written, put this person or their "
+    "part in the users' situation or make them own a decision the agent depends on. Words that only mention a "
+    "similar word, describe someone else, or tell the agent to avoid or never involve them do not.\n\n"
+    "Actor: {who}\n\nCited words:\n{quote}\n\nCall decide."
+)
+
+
+def _quote_places_them(quote: str, who: str, destination: Path) -> bool | None:
+    """One forced judge call at temperature 0, as `grounding` judges a case against a rule: whether the cited words
+    place this person in the users' situation or make them own a decision the agent depends on. None when it could
+    not be decided (no judge here, a failed call, no decision); a decision is kept in `ACTOR_CITATION_CHECKS`."""
+    from ..json_file import write_json_atomic
+    from ..judge import chat_completion
+
+    key = hashlib.sha256(json.dumps([quote, who]).encode()).hexdigest()
+    try:
+        checks = json.loads((destination / ACTOR_CITATION_CHECKS).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        checks = {}
+    if isinstance(checks, dict) and isinstance(checks.get(key), bool):
+        return checks[key]
+
+    @tool(
+        "decide",
+        "Whether the cited words place this person in the users' situation or make them own a decision.",
+        schema({"places": bool, "why": str}, ["places", "why"]),
+    )
+    async def decide(args: dict[str, Any]) -> dict[str, Any]:  # pragma: no cover - never executed
+        return {}
+
+    conversation = [{"role": "user", "content": _PLACES_PROMPT.format(who=who, quote=quote)}]
+    try:
+        message = chat_completion(conversation, [decide], True, temperature=0)
+    except Exception:  # noqa: BLE001 - any failure leaves the citation undecided, never accepted
+        return None
+    for call in message.get("tool_calls") or []:
+        function = call.get("function") or {}
+        try:
+            places = json.loads(function.get("arguments") or "{}").get("places")
+        except (ValueError, AttributeError):
+            continue
+        if function.get("name") == "decide" and isinstance(places, bool):
+            try:
+                write_json_atomic(destination / ACTOR_CITATION_CHECKS, {**(checks or {}), key: places})
+            except OSError:  # a cache that cannot be written only costs a repeated call
+                pass
+            return places
+    return None
+
+
+def _citation_problem(
+    one: dict[str, Any], contract: AgentContract | None, destination: Path, who: str
+) -> str | None:
+    """Why one `named_in` citation does not hold, or None when it does. Its words are checked against what this build
+    holds (`_material_problem`), then a judge decides whether they place the actor (`who`) in the users' situation or
+    make them own a decision (`_quote_places_them`). Undecided is `UNDECIDED`, never a hold."""
+    problem = _material_problem(one, contract, destination)
+    if problem is not None:
+        return problem
+    places = _quote_places_them(str(one.get("quote") or ""), who, destination)
+    if places is None:
+        return UNDECIDED
+    return None if places else "the words do not place this person in the users' situation or a decision"
+
+
+def _material_problem(one: dict[str, Any], contract: AgentContract | None, destination: Path) -> str | None:
+    """Why one citation's words are not where it says, or None when they are: the connected agent's prompt or the
+    contract's quote of it, the agent's rules, its files (a PDF or Word file by its text, `grounding.resolve_sources`),
+    a file attached to the build, or the request the person wrote."""
+    from types import SimpleNamespace
+
+    from ..design.workspace import DESIGN, load_design
+    from ..grounding import agent_source_root, resolve_sources
+    from ..leaks import normalise
+    from ..scenario import ScenarioSource
+    from ..understand import provider_prompt
+
+    kind, quote = one.get("kind"), normalise(str(one.get("quote") or ""))
+    if kind not in NAMED_IN_KINDS:
+        return f"{kind!r} is not a citation the build can check; cite one of {', '.join(NAMED_IN_KINDS)}"
+    if not quote:
+        return "no words were quoted"
+    if kind == "prompt":
+        held = normalise(provider_prompt() + "\n" + (contract.system_prompt_excerpt if contract is not None else ""))
+        return None if quote in held else "the words are not in the agent's prompt"
+    if kind == "requirement":
+        request = load_design(destination).requirements if (destination / DESIGN).is_file() else ""
+        if not request.strip():
+            return "this build holds no request from the person"
+        return None if quote in normalise(request) else "the words are not in the person's request"
+    try:
+        source = ScenarioSource.model_validate(one)
+    except (TypeError, ValueError) as exc:
+        return f"not a citation of {{kind, ref, quote}}: {exc}"
+    [result] = resolve_sources(
+        SimpleNamespace(sources=[source]), contract, destination, agent_source_root(destination)
+    )
+    if result["resolved"] is True:
+        return None
+    if result["resolved"] is False:
+        return result["problem"]
+    attached, text = _attached_text(source.ref, destination)
+    if not attached:
+        return "not found among the agent's source or this build's attached files"
+    if text is None:
+        return "the attached file could not be read"
+    # An attached file only the platform holds is not readable here; one parsed here must hold the words.
+    return None if not text or quote in normalise(text) else "the attached file does not contain the quoted words"
+
+
+def _unnamed_in_material(
+    cited: Any, contract: AgentContract | None, destination: Path, who: str
+) -> str | None:
+    """Why a new actor is refused during the build: none of its `named_in` citations holds
+    (`_citation_problem`). None when one holds."""
+    cited = [one for one in cited or [] if isinstance(one, dict)]
+    problems = [(one, _citation_problem(one, contract, destination, who)) for one in cited]
+    if any(problem is None for _, problem in problems):
+        return None
+    if any(problem == UNDECIDED for _, problem in problems):
+        return (
+            f"Not added ({UNDECIDED}, retry): whether the cited words place this person could not be decided now. "
+            "Send the same `add_actor` again; it is not accepted until it is decided."
+        )
+    why = (
+        "; ".join(f"{one.get('ref') or one.get('kind')}: {problem}" for one, problem in problems)
+        or "nothing was cited"
+    )
+    return (
+        "Not added: an actor is added only where the agent's material or the person puts that person in the users' "
+        "situation or a decision the agent depends on. Send `named_in` with the exact words that do: from the "
+        f"agent's prompt, a rule, a file of its material, or the person's request ({why}). If none does, add no "
+        "actor: an agent whose users are alone gets no cast."
+    )
+
+
 def world_actor_tools(
     destination: Path,
     contract: AgentContract | None = None,
     collections: Callable[[], list[str]] | None = None,
+    sourced: bool = False,
 ) -> list[Any]:
     """The tools that keep the environment's actors: for the build and the builder chat. `collections` reads the
-    world's collections while it is being built; without it they come from the saved source model."""
+    world's collections while it is being built; without it they come from the saved source model. `sourced` (the
+    build, where no person asks for anyone) adds a new actor only where the agent's material names them."""
     if not actors_on(current_actors_switch()):
         # Actors are off for this environment: none is offered, so none is kept.
         return []
@@ -665,6 +837,23 @@ def world_actor_tools(
     # Known before the call when the world is already built (the builder chat), so one request is one confirmation.
     listed = world_actions()
     records = world_records()
+    input_schema = actor_input_schema()
+    if sourced:
+        input_schema["properties"]["named_in"] = {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "kind": {"type": "string", "enum": list(NAMED_IN_KINDS)},
+                    "ref": {"type": "string"},
+                    "quote": {"type": "string"},
+                },
+                "required": ["kind", "quote"],
+            },
+            "description": "Where this person or their part is named, needed to add a new actor, each with `quote` "
+            "the exact words: the agent's `prompt`, a `rule` of the agent, a `file` of its source or attached files "
+            "(`ref` file:<path>), or the person's own `requirement` in their words. Never saved on the actor",
+        }
 
     @tool(
         "add_actor",
@@ -697,12 +886,19 @@ def world_actor_tools(
         "scenario, so neither names one scenario's people."
         + (f" The world's actions: {', '.join(listed)}." if listed else "")
         + (f" Record changes: {', '.join(records)}." if records else ""),
-        actor_input_schema(),
+        input_schema,
     )
     async def add_actor(args: dict[str, Any]) -> dict[str, Any]:
         listing = load_actors(destination)
         current = listing.by_id().get(str(args.get("id") or ""))
-        given = {name: value for name, value in args.items() if name not in ("provenance", "share_actions")}
+        who = " · ".join(one for one in (str(args.get("name") or ""), str(args.get("role") or "")) if one)
+        if sourced and current is None and (
+            unnamed := _unnamed_in_material(args.get("named_in"), contract, destination, who)
+        ):
+            return _err(unnamed)
+        given = {
+            name: value for name, value in args.items() if name not in ("provenance", "share_actions", "named_in")
+        }
         confirmed = args.get("share_actions")
         # One action or a list of them; anything else confirms nothing.
         shared = (
@@ -2406,6 +2602,7 @@ def world_tools(
                 destination,
                 contract,
                 collections=lambda: list(getattr(getattr(world, "store", None), "collections", list)()),
+                sourced=True,
             ),
         ],
     )

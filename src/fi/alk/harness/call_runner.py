@@ -241,6 +241,8 @@ _RUN_SECONDS_PAD_SECONDS = 60.0
 # first in the ordinary case; it only ever fires itself for a genuinely hung SDK (a real post-dial
 # machinery failure) -- a runner-owned asyncio.wait_for as the last-resort bound.
 _OUTER_WAIT_FOR_PAD_SECONDS = 60.0
+# How long a placed call waits for the platform to hear its provider id before it goes on anyway.
+_CALL_CONNECTED_SEND_SECONDS = 10.0
 
 # Unpinned by any contract and no producer exists yet. Isolated as one
 # constant + two functions (`_clear_tool_trace_calls`, `collect_tool_trace_calls`) so a real
@@ -447,6 +449,30 @@ async def _default_place_call(
             busy.reset(token)
 
 
+def _call_connected_server(
+    call_connected: Callable[[str, str], Awaitable[None]] | None,
+    scenario_key: str,
+    loop: asyncio.AbstractEventLoop,
+) -> Callable[[dict[str, Any]], dict[str, Any]] | None:
+    """Answers the call worker's word that a call was placed by telling the platform, before the call goes on."""
+    if call_connected is None:
+        return None
+
+    def serve(request: dict[str, Any]) -> dict[str, Any]:
+        provider_call_id = request.get("provider_call_id")
+        if request.get("op") != "call_connected" or not isinstance(provider_call_id, str) or not provider_call_id:
+            return {}
+        sent = asyncio.run_coroutine_threadsafe(call_connected(scenario_key, provider_call_id), loop)
+        try:
+            sent.result(timeout=_CALL_CONNECTED_SEND_SECONDS)
+        except Exception as exc:  # noqa: BLE001 - best-effort telemetry, never fails the call
+            sent.cancel()
+            logger.warning("call_connected_not_sent scenario=%s: %s", scenario_key, type(exc).__name__)
+        return {}
+
+    return serve
+
+
 def _takes_stop_when(place_call: Any) -> bool:
     try:
         parameters = inspect.signature(place_call).parameters.values()
@@ -478,6 +504,9 @@ class CallRunnerContext:
     # Whether the person stopped the run: a cancel of a call's task is a user stop only while this reads true. Read
     # per call, never kept on the runner, which serves every concurrent call.
     stop_requested: Callable[[], bool] = lambda: False
+    # Tells the platform the provider's id for a call the moment it is placed (scenario key, provider call id), so a
+    # stop can check that call by id. None sends nothing.
+    call_connected: Callable[[str, str], Awaitable[None]] | None = None
     # Under per-user isolation, where the conversation's tool calls run: a handler child's
     # socket. None runs them in this process, as with one fixed user.
     handler_channel: "HandlerChannel | None" = None
@@ -3375,9 +3404,17 @@ def _one_call(span: Call, other: Call) -> bool:
 def _merge_beside_observer(calls: list[Call], from_spans: list[Call], written: list[Call]) -> tuple[Call, ...]:
     """The calls joined with the spans. Where the kit's own CrewAI observer recorded a graded call it says what the
     model called, and CrewAI's spans describe those calls: they lend, and add none."""
-    if any(call.trace_mark == _CREWAI_OBSERVER for call in graded_calls(written)):
-        return _lend_only(calls, from_spans, lambda span: span.trace_mark == CREWAI_SCOPE and not span.handoff)
+    if _observed_by_crewai(written):
+        return _lend_only(calls, from_spans, _lends_beside_observer)
     return _merge_span_calls(calls, from_spans)
+
+
+def _observed_by_crewai(written: list[Call]) -> bool:
+    return any(call.trace_mark == _CREWAI_OBSERVER for call in graded_calls(written))
+
+
+def _lends_beside_observer(span: Call) -> bool:
+    return span.trace_mark == CREWAI_SCOPE and not span.handoff
 
 
 def _lend_only(calls: list[Call], from_spans: list[Call], lends_only: Callable[[Call], bool]) -> tuple[Call, ...]:
@@ -3623,6 +3660,7 @@ TOOL_SPANS_ON = "tool_spans_on"
 TOOL_SPANS_NOT_INSTALLED = "tool_spans_not_installed"
 TOOL_SPANS_NOT_ON = "tool_spans_not_on"
 TOOL_SPANS_SILENT = "tool_spans_silent"
+TOOL_SPANS_LEFT_OUT = "tool_spans_left_out"
 # Where the build switched the spans on, two tracers recorded the same calls and each was counted once.
 TOOL_SPANS_FOLDED = "tool_spans_folded"
 # What the mark hook can note: the frameworks it instruments, each with the package that does
@@ -3704,13 +3742,15 @@ def tool_span_notices(
     live = sorted({framework for framework, state in noted if state == "on"})
     missing = sorted({framework for framework, state in noted if state == "not_installed"})
     # Tool spans only: a hand-off span says nothing of whether the source recorded the tools.
-    tool_spans = [span for span in _read_file_tool_calls(runtime)[1] if not span.handoff]
+    written, from_spans = _read_file_tool_calls(runtime)
+    tool_spans = [span for span in from_spans if not span.handoff]
     wrote = {span.trace_mark for span in tool_spans}
     # One that turned on after all, in another process or at the process's own asking, is not said to have stayed off.
     declined = sorted(
         {framework for framework, state in noted if state == "not_on"}
         - set(on)
-        - {framework for framework, package in _OBSERVED_FRAMEWORKS.items() if package in wrote}
+        # A package may name its tracer after a module of its own.
+        - {one for one, name in _OBSERVED_FRAMEWORKS.items() if any((w + ".").startswith(name + ".") for w in wrote)}
     )
     if on:
         notices.append({"code": TOOL_SPANS_ON, "message": f"Framework span sources were on for {', '.join(on)}."})
@@ -3737,6 +3777,11 @@ def tool_span_notices(
                 "agent ran; the calls are the other sources' records.",
             }
         )
+    if not _spans_into_an_empty_list(runtime) and _observed_by_crewai(written):
+        if left_out := sum(map(_lends_beside_observer, _merged(written, from_spans))):
+            said = f"{left_out} CrewAI tool run(s) match no call CrewAI reported and are not counted: tools the app or "
+            said += "another tool ran, or calls whose report was lost."
+            notices.append({"code": TOOL_SPANS_LEFT_OUT, "message": said})
     return notices
 
 
@@ -3764,7 +3809,7 @@ def hand_off_notices(runtime: Any) -> list[dict[str, Any]]:
     for line in lines:
         try:
             record = json.loads(line)
-        except ValueError:
+        except (ValueError, RecursionError):
             continue
         if isinstance(record, dict) and record.get("kind") == HAND_OFF_UNRECORDED:
             return [
@@ -5120,6 +5165,11 @@ class CallRunnerImpl:
                 environ=call_environ,
                 work_directory=self._context.work_directory / "call-workers",
                 stop_requested=self._context.stop_requested,
+                serve=_call_connected_server(
+                    self._context.call_connected,
+                    scenario.scenario_key,
+                    asyncio.get_running_loop(),
+                ),
             )
             return SimulationReport.model_validate(result)
 

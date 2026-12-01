@@ -90,6 +90,20 @@ def _parsed(path: Path, target: Path, cwd: Path) -> str:
     return (done.stderr.strip().splitlines() or ["could not be read"])[-1][:300]
 
 
+def document_text(path: Path) -> str | None:
+    """A PDF's or Word file's text, parsed in its sandboxed child as any document is; None when it cannot be read."""
+    import tempfile
+
+    with tempfile.TemporaryDirectory(prefix="alk-document-") as work:
+        target = Path(work) / "parsed"
+        if _parsed(path, target, Path(work)):
+            return None
+        listed = json.loads((target / "parts.json").read_text(encoding="utf-8"))["parts"]
+        return "\n".join(
+            (target / f"{one['name']}.md").read_text(encoding="utf-8") for one in listed if one["kind"] == "text"
+        )
+
+
 def parse_documents(source: Path, out: Path) -> list[DocumentRecord]:
     """Parse every file in `source` into `out/<name>/`, one sandboxed child each. A document
     already parsed from the same bytes is kept as it is."""
