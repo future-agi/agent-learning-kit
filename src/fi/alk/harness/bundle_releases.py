@@ -30,7 +30,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
-from fi.alk.splits import SplitPolicy
+from fi.alk.splits import TEST, TRAIN
 
 from .actors import without_actors
 from .call_runner import (
@@ -244,7 +244,7 @@ class BundleReleases:
             # A roster that disagrees with the suite is a Platform/sandbox mismatch, never served around.
             if unknown := sorted(set(roster) - set(scenarios)):
                 raise ReleaseError("roster_mismatch", f"roster names scenarios not in {suite.name}: {unknown}")
-            if bad := sorted({name for name in roster.values() if name not in SplitPolicy().names}):
+            if bad := sorted({name for name in roster.values() if name not in (TRAIN, TEST)}):
                 raise ReleaseError("roster_mismatch", f"roster names unknown splits: {bad}")
             splits = dict(roster)
         # The world every episode restores from, with the suite's policy profile applied, as sealing proved it.
