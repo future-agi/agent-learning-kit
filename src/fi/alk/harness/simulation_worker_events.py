@@ -554,12 +554,20 @@ class _ToolSpans:
             if above is None:
                 return None
             kind = _kind(above[0])
-            if kind in kinds:
+            if kind in kinds and not (kind == "TOOL" and self._in_its_call(above[0])):
                 return above[0]
             if kind == "AGENT":
                 return None
             parent = above[1]
         return None
+
+    def _in_its_call(self, span):
+        """Another framework's span of the call that a CrewAI span is inside of: that one is the call's line."""
+        if _scope(span).get("scope") != CREWAI_SCOPE:
+            return None
+        outer = self._above(span.get_span_context().span_id, ("TOOL",))
+        other = outer is not None and _scope(outer).get("scope") != CREWAI_SCOPE
+        return outer if other and _same_tool(outer, span) else None
 
     def _root(self, span_id):
         """The run with no parent that ``span_id`` sits in, if it is still open."""
@@ -646,7 +654,8 @@ class _ToolSpans:
                     return (handed, "observed") if handed else ("", "unknown")
                 agent = parent
             elif kind == "TOOL" and agent is not None:
-                return _hex(parent), "observed"
+                outer = self._in_its_call(above[0])
+                return _hex(outer.get_span_context().span_id if outer else parent), "observed"
             elif kind != "TOOL" and above[1] in self._live:
                 name = _first(above[0].attributes or {}, ("lc_agent_name",))
                 handing = self._live[above[1]][0]
@@ -807,6 +816,10 @@ class _ToolSpans:
                     self._wrapped.discard(span_id)
                     self._handed.pop(span_id, None)
                     self._passed.discard(span_id)
+                elif outer := self._in_its_call(span):
+                    handed = self._handed.pop(span_id, None)
+                    if handed:
+                        self._handed[outer.get_span_context().span_id] = handed
                 else:
                     outer = self._above(span_id, ("TOOL",))
                     if outer is not None and _same_tool(outer, span):

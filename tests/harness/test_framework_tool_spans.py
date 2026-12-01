@@ -79,9 +79,8 @@ def _run(
     return lines
 
 
-def _sealed(tmp_path: Path) -> list[dict]:
-    """The hook's lines as the sandbox reads and seals them."""
-    runtime = EnvironmentRuntime(
+def _runtime(tmp_path: Path) -> EnvironmentRuntime:
+    return EnvironmentRuntime(
         runtime_id="rt-1",
         world_index=0,
         bundle_digest="sha256:" + "0" * 64,
@@ -89,7 +88,11 @@ def _sealed(tmp_path: Path) -> list[dict]:
         endpoints={},
         metadata={"tool_trace_path": str(tmp_path / "calls.jsonl")},
     )
-    return [trace_row(call) for call in call_runner.collect_file_tool_calls(runtime)]
+
+
+def _sealed(tmp_path: Path) -> list[dict]:
+    """The hook's lines as the sandbox reads and seals them."""
+    return [trace_row(call) for call in call_runner.collect_file_tool_calls(_runtime(tmp_path))]
 
 
 def _placed(rows: list[dict]) -> list[tuple]:
@@ -3293,6 +3296,57 @@ def test_a_deeply_nested_line_never_loses_the_other_calls(tmp_path: Path, source
     )
     names = [row["name"] for row in _sealed(tmp_path)]
     assert "other" in names and "deep" in names
+    if levels < 5000:
+        assert "nested" in names
+
+
+@pytest.mark.parametrize("levels", [600, 900])
+def test_a_deeply_nested_call_keeps_its_own_arguments_and_result(tmp_path: Path, levels: int) -> None:
+    deep = "[" * levels + "]" * levels
+    (tmp_path / "calls.jsonl").write_text(
+        '{"name": "nested", "arguments": {"a": ' + deep + ', "of": "x\\u0000y"}, "output": ' + deep + ', "at": 2.0}\n'
+    )
+    (call,) = call_runner._read_file_tool_calls(_runtime(tmp_path))[0]
+
+    assert call.arguments["of"] == "xy"
+    for value in (call.arguments["a"], call.result):
+        count = 0
+        while value:
+            (value,) = value
+            count += 1
+        assert count == levels - 1
+
+
+def test_good_arguments_stay_where_only_the_result_is_nested_deeply(tmp_path: Path) -> None:
+    deep = "[" * 900 + "]" * 900
+    line = {"name": "look_up", "arguments": '{"order_id": "A-1"}', "output": deep, "source": "otel", "at": 1.0}
+    (tmp_path / "calls.jsonl").write_text(json.dumps(line) + "\n")
+
+    assert [call.arguments for call in call_runner._read_file_tool_calls(_runtime(tmp_path))[1]] == [{"order_id": "A-1"}]
+
+
+@pytest.mark.parametrize("compare", [call_runner._unlike, call_runner._alike])
+def test_values_nested_too_deeply_to_compare_are_said_to_be_neither_the_same_nor_different(compare) -> None:
+    class Deep:
+        def __eq__(self, _other):
+            raise RecursionError
+
+        __ne__ = __eq__
+        __hash__ = None
+
+    assert compare(Deep(), Deep()) is False
+
+
+def test_two_records_of_a_deeply_nested_call_are_one_call(tmp_path: Path) -> None:
+    deep = "[" * 900 + "]" * 900
+    lines = [
+        '{"name": "nested", "arguments": {"a": ' + deep + '}, "output": "ok", "at": 1.0}',
+        json.dumps({"name": "nested", "arguments": '{"a": ' + deep + "}", "output": "ok", "source": "otel",
+                    "event_id": "e1", "at": 1.0, "ended_at": 2.0}),
+    ]
+    (tmp_path / "calls.jsonl").write_text("\n".join(lines) + "\n")
+
+    assert len(call_runner.collect_file_tool_calls(_runtime(tmp_path))) == 1
 
 
 @pytest.mark.parametrize("source", ["otel", "crewai", "agent's own"])
@@ -3877,6 +3931,150 @@ def test_a_crewai_span_adds_no_call_to_another_source_s_beside_the_observer(tmp_
     assert [call.name for call in _graded(runtime, [told])] == ["outer"]
 
 
+_TWO_CALLS = """
+with agent():
+    with tool("check", "ok", order_id="A-1"):
+        pass
+    with tool("look_up", "Order A-2", order_id="A-2"):
+        with tool("inner", "Order A-2", order_id="A-2"):
+            pass
+"""
+
+
+@pytest.mark.parametrize(
+    ("listed", "named"),
+    [
+        # The reply names one of the two: the observer and the span both say the model made the other. What that tool
+        # ran itself is no call of the model's.
+        ([("check", {"order_id": "A-1"}, "ok")], ["check", "look_up"]),
+        # Its own shape of a call is that call still.
+        ([("check", {"order_id": "A-1"}, "ok"), ("look_up", {"query": {"id": "A-2"}}, {"found": True})],
+         ["check", "look_up"]),
+        ([("look_up", {"query": {"id": "A-2"}}, {"found": True})], ["check", "look_up"]),
+        ([("Look Up", {}, None), ("check", {"order_id": "A-1"}, "ok")], ["Look Up", "check"]),
+        # A call that is no tool's the observer saw takes none of them away.
+        ([("other", {}, "x")], ["check", "look_up", "other"]),
+    ],
+)
+def test_a_call_the_reply_s_list_leaves_out_is_one_where_observer_and_span_saw_it(
+    tmp_path: Path, listed: list, named: list
+) -> None:
+    lines = [_observed("check", "ok", at=1.0), _observed("look_up", "Order A-2", {"order_id": "A-2"}, at=2.0)]
+    told = [Call(name=name, arguments=sent, result=back, at=1.0) for name, sent, back in listed]
+
+    assert sorted(call.name for call in _graded(_beside(tmp_path, _TWO_CALLS, lines), told)) == named
+
+
+@pytest.mark.parametrize(
+    ("listed", "observed", "count"),
+    [(1, 2, 2), (2, 2, 2), (3, 2, 3), (1, 1, 1), (2, 1, 2), (1, 3, 3)],
+)
+@pytest.mark.parametrize("same", [True, False], ids=["same arguments", "its own shape"])
+def test_no_more_calls_are_added_than_the_observer_has_beside_the_list(
+    tmp_path: Path, listed: int, observed: int, count: int, same: bool
+) -> None:
+    # The same call again and again, and one run more that the observer has no line of.
+    spans = """
+    with agent():
+        for _ in range(%d):
+            with tool("look", "Order", order_id="A-1"):
+                pass
+    """ % (observed + 1)
+    lines = [_observed("look", "Order", at=1.0 + at) for at in range(observed)]
+    sent = {"order_id": "A-1"} if same else {"id": "A-1"}
+    told = [Call(name="look", arguments=sent, result="Order" if same else "yes", at=1.0 + at) for at in range(listed)]
+
+    assert len(_graded(_beside(tmp_path, spans, lines), told)) == count
+
+
+def test_a_list_left_by_the_agent_s_own_file_gains_no_call_from_a_span(tmp_path: Path) -> None:
+    # The observer's lines are the list: a run of the tool more, with no line, is none.
+    spans = """
+    with agent():
+        with tool("look", "Order", order_id="A-1"):
+            pass
+        with tool("look", "Order", order_id="A-2"):
+            pass
+    """
+    runtime = _beside(tmp_path, spans, [_observed("look", "Order")])
+
+    assert len(_graded(runtime)) == 1
+
+
+_IN_ANOTHER = """
+other = trace.get_tracer("traceai_langchain")
+def outer(name="look_up", back="from the other"):
+    import contextlib
+    @contextlib.contextmanager
+    def made():
+        with other.start_as_current_span(name, attributes={
+            KIND: "TOOL", "gen_ai.tool.name": name, "input.value": '{"order_id": "A-1"}',
+        }) as one:
+            yield
+            one.set_attribute("output.value", back)
+    return made()
+"""
+
+
+def _lines_of(tmp_path: Path, spans: str) -> list[tuple]:
+    records = _run(tmp_path, _CREWAI_SPANS + _IN_ANOTHER + textwrap.dedent(spans))
+    return [(one["name"], one["scope"], one["output"], one.get("delegated_to", "")) for one in records]
+
+
+@pytest.mark.parametrize(
+    ("spans", "written"),
+    [
+        ('with outer():\n    with tool("look_up", "from CrewAI", order_id="A-1"): pass',
+         [("look_up", "traceai_langchain", "from the other", "")]),
+        # CrewAI's own two spans of a call in the other's: still the other's line alone.
+        ('with outer():\n    with tool("look_up", "x", order_id="A-1"):\n        with tool("look_up", "y", order_id="A-1"): pass',
+         [("look_up", "traceai_langchain", "from the other", "")]),
+        # Any other pair is as it was: the inner span is the line.
+        ('with tool("look_up", "from CrewAI", order_id="A-1"):\n    with outer(): pass',
+         [("look_up", "traceai_langchain", "from the other", "")]),
+        ('with tool("look_up", "x", order_id="A-1"):\n    with tool("look_up", "y", order_id="A-1"): pass',
+         [("look_up", "traceai_crewai", "y", "")]),
+        ('with outer(back="1"):\n    with outer(back="2"): pass', [("look_up", "traceai_langchain", "2", "")]),
+        # Not the same tool, and not in it: a line each.
+        ('with outer("ask"):\n    with tool("look_up", "y", order_id="A-1"): pass',
+         [("look_up", "traceai_crewai", "y", ""), ("ask", "traceai_langchain", "from the other", "")]),
+        ('with outer():\n    with agent():\n        with tool("look_up", "y", order_id="A-1"): pass',
+         [("look_up", "traceai_crewai", "y", ""), ("look_up", "traceai_langchain", "from the other", "")]),
+    ],
+    ids=["CrewAI's in another's", "two of CrewAI's in another's", "another's in CrewAI's", "both CrewAI's",
+         "both another's", "another tool", "an agent between"],
+)
+def test_a_crewai_span_inside_another_framework_s_span_of_the_call_is_not_its_line(
+    tmp_path: Path, spans: str, written: list
+) -> None:
+    assert _lines_of(tmp_path, spans) == written
+
+
+def test_what_ran_in_a_crewai_span_that_is_no_line_sits_in_the_line_of_the_call(tmp_path: Path) -> None:
+    records = _run(
+        tmp_path,
+        _CREWAI_SPANS + _IN_ANOTHER + textwrap.dedent("""
+        with outer("ask_billing"):
+            with tool("ask_billing", "done", question="q"):
+                with other.start_as_current_span("run", attributes={KIND: "AGENT", "gen_ai.agent.name": "Billing"}):
+                    with other.start_as_current_span("refund", attributes={KIND: "TOOL", "gen_ai.tool.name": "refund"}):
+                        pass
+        """),
+    )
+    opened, refund, ask = records
+
+    assert [one["name"] for one in records] == ["ask_billing", "refund", "ask_billing"]
+    assert opened["opened"] is True and opened["event_id"] == ask["event_id"] == refund["parent_span_id"]
+    assert {one["scope"] for one in records} == {"traceai_langchain"} and ask["delegated_to"] == "Billing"
+
+
+def test_a_call_of_another_framework_s_agent_is_counted_though_a_crewai_tool_is_inside_it(tmp_path: Path) -> None:
+    spans = _IN_ANOTHER + 'with outer():\n    with tool("look_up", "x", order_id="A-1"): pass\n'
+    runtime = _beside(tmp_path, spans, [_observed("check", "ok", {"n": 1})])
+
+    assert sorted(call.name for call in _graded(runtime)) == ["check", "look_up"]
+
+
 def _add(runtime: EnvironmentRuntime, *lines: dict) -> EnvironmentRuntime:
     with open(runtime.metadata["tool_trace_path"], "a", encoding="utf-8") as trace:
         for line in lines:
@@ -4102,6 +4300,44 @@ def test_the_arguments_beside_a_withheld_one_are_compared_as_values(tmp_path: Pa
     (tmp_path / "calls.jsonl").write_text(json.dumps(written) + "\n" + json.dumps(line) + "\n")
 
     assert len(_sealed(tmp_path)) == 1
+
+
+@pytest.mark.parametrize(
+    ("sent", "spanned", "count"),
+    [
+        ({"id": "A-1", "pin": "1"}, {"id": "A-1", "pin": _WITHHELD}, 1),
+        ({"id": "A-1", "pin": "1"}, {"id": "A-2", "pin": _WITHHELD}, 2),
+        ([{"id": "A-1"}, "s"], [{"id": "A-1"}, _WITHHELD], 1),
+        ([{"id": "A-1"}, "s"], [{"id": "A-2"}, _WITHHELD], 2),
+        ({"of": {"id": 1, "pin": "1"}}, {"of": {"id": "1", "pin": _WITHHELD}}, 1),
+        ({"of": {"id": 1, "pin": "1"}}, {"of": {"id": "2", "pin": _WITHHELD}}, 2),
+        ('{"id": "A-1", "pin": "1"}', json.dumps({"id": "A-2", "pin": _WITHHELD}), 2),
+        ('{"id": "A-1", "pin": "1"}', json.dumps({"id": "A-1", "pin": _WITHHELD}), 1),
+        # What was withheld can be any value, of any kind.
+        ({"id": "A-1", "pin": {"a": [1]}}, {"id": "A-1", "pin": _WITHHELD}, 1),
+        # Nothing of it is left to compare.
+        ({"pin": "1", "key": "2"}, {"pin": _WITHHELD, "key": _WITHHELD}, 1),
+        # A key the other has not: not the same.
+        ({"id": "A-1"}, {"id": "A-1", "pin": _WITHHELD}, 2),
+    ],
+)
+def test_a_value_withheld_inside_an_argument_hides_no_more_than_itself(
+    tmp_path: Path, sent, spanned, count: int
+) -> None:
+    (line,) = _crewai_call(tmp_path, _wrapped({"order": spanned}), '"ok"')
+    written = {"name": "look_up", "arguments": {"order": sent}, "output": "ok", "at": 1.0}
+    (tmp_path / "calls.jsonl").write_text(json.dumps(written) + "\n" + json.dumps(line) + "\n")
+
+    assert len(_sealed(tmp_path)) == count
+
+
+def test_an_argument_with_nothing_left_of_it_is_no_claim_on_a_call() -> None:
+    span = Call(name="look", arguments={"order": {"pin": _WITHHELD}, "empty": {}, "n": "5"}, at=1.0)
+    span.trace_mark, span.input_omitted = "traceai_crewai", True
+
+    assert call_runner._argument_values(span) == {"empty": {}, "n": 5.0}
+    span.arguments = {"order": [_WITHHELD]}
+    assert call_runner._argument_values(span) is None
 
 
 def test_a_call_with_every_argument_withheld_is_read_on_the_rest_of_its_record(tmp_path: Path) -> None:

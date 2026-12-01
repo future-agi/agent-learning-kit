@@ -3333,7 +3333,7 @@ def _beside(
         linked = _linked([kept], [one for one in from_spans if one.trace_mark in (tracer, kept.trace_mark)], jobs)
         theirs = [one for one in linked if one.trace_mark == tracer]
         same = len(linked) <= 2 * len(theirs) and all(
-            not one.input_omitted and same_json(one.arguments, theirs[0].arguments) for one in theirs
+            not one.input_omitted and _alike(one.arguments, theirs[0].arguments) for one in theirs
         )
         answer = (theirs[0].arguments if same else None, len(linked) >= 2 * len(theirs))
         known.update({(tracer, id(one)): answer for one in linked})
@@ -3363,8 +3363,8 @@ def _stays_on(kept: Call, told: dict[str, Any] | None, other: Call, no_more: boo
     arguments = (
         not other.arguments
         or told
-        or same_json(other.arguments, kept.arguments)
-        or (mine and same_json(mine, theirs))
+        or _alike(other.arguments, kept.arguments)
+        or (mine and _alike(mine, theirs))
         or (kept.arguments and not kept.input_omitted and no_more)
         or (
             other.input_omitted
@@ -3384,7 +3384,7 @@ def _stays_on(kept: Call, told: dict[str, Any] | None, other: Call, no_more: boo
 
 def _begins_with(kept: Any, other: Any) -> bool:
     """Whether a value cut short is the start of the one that stays, or the same."""
-    return same_json(kept, other) or (isinstance(kept, str) and isinstance(other, str) and kept.startswith(other))
+    return _alike(kept, other) or (isinstance(kept, str) and isinstance(other, str) and kept.startswith(other))
 
 
 def _one_call(span: Call, other: Call) -> bool:
@@ -3398,14 +3398,15 @@ def _one_call(span: Call, other: Call) -> bool:
     ):
         return False
     mine, theirs = _argument_values(span), _argument_values(other)
-    return not (mine and theirs and mine.keys() == theirs.keys() and mine != theirs)
+    return not (mine and theirs and mine.keys() == theirs.keys() and _unlike(mine, theirs))
 
 
 def _merge_beside_observer(calls: list[Call], from_spans: list[Call], written: list[Call]) -> tuple[Call, ...]:
     """The calls joined with the spans. Where the kit's own CrewAI observer recorded a graded call it says what the
-    model called, and CrewAI's spans describe those calls: they lend, and add none."""
+    model called, and CrewAI's spans describe those calls: they lend, and add none but a call the observer recorded
+    that a list from elsewhere leaves out."""
     if _observed_by_crewai(written):
-        return _lend_only(calls, from_spans, _lends_beside_observer)
+        return _lend_only(calls, from_spans, _lends_beside_observer, _unlisted(calls, written))
     return _merge_span_calls(calls, from_spans)
 
 
@@ -3417,9 +3418,51 @@ def _lends_beside_observer(span: Call) -> bool:
     return span.trace_mark == CREWAI_SCOPE and not span.handoff
 
 
-def _lend_only(calls: list[Call], from_spans: list[Call], lends_only: Callable[[Call], bool]) -> tuple[Call, ...]:
-    """The calls with what their spans lend, and no call that only a span of those that ``lends_only`` saw. A lend
-    never takes a call out of the graded list."""
+def _unlisted(calls: list[Call], written: list[Call]) -> list[Call]:
+    """The calls the CrewAI observer recorded that ``calls`` leaves out. A call of theirs is one of the observer's of
+    that tool, with the same arguments where there is one: each may write them in a shape of its own."""
+    listed = {id(call) for call in calls}
+    recorded = {id(call) for call in written}
+    lines = [call for call in graded_calls(written) if call.trace_mark == _CREWAI_OBSERVER and id(call) not in listed]
+    theirs = [call for call in graded_calls(calls) if id(call) not in recorded]
+    for exactly in (True, False):
+        for call in list(theirs):
+            one = next(
+                (
+                    line
+                    for line in lines
+                    if _tool_key(line.name) == _tool_key(call.name)
+                    and not (exactly and _unlike(_argument_values(line), _argument_values(call)))
+                ),
+                None,
+            )
+            if one is not None:
+                lines = [line for line in lines if line is not one]
+                theirs = [other for other in theirs if other is not call]
+    return lines
+
+
+def _of_lines(spans: list[Call], lines: list[Call]) -> set[int]:
+    """The spans, by id, that are one of ``lines``: never more of a tool than it has lines. Nothing of either changes."""
+    found: set[int] = set()
+    for tool in {_tool_key(line.name) for line in lines}:
+        ours = [span for span in spans if _tool_key(span.name) == tool]
+        copies = [dataclasses.replace(span, runtime_ids=dict(span.runtime_ids)) for span in ours]
+        theirs = [
+            dataclasses.replace(line, runtime_ids=dict(line.runtime_ids)) for line in lines if _tool_key(line.name) == tool
+        ]
+        groups, apart, _can_be = _pair_tool(copies, theirs, set())
+        # Which of a group are the lines, nothing says: as many as it has.
+        unpaired = [*apart, *(span for left, calls_left in groups for span in left[len(calls_left) :])]
+        found |= {id(span) for span, copied in zip(ours, copies) if not any(copied is one for one in unpaired)}
+    return found
+
+
+def _lend_only(
+    calls: list[Call], from_spans: list[Call], lends_only: Callable[[Call], bool], unlisted: Sequence[Call] = ()
+) -> tuple[Call, ...]:
+    """The calls with what their spans lend, and no call that only a span of those that ``lends_only`` saw, unless it
+    is one of ``unlisted``. A lend never takes a call out of the graded list."""
     graded = {id(call) for call in graded_calls(calls)}
     before = {
         id(call): (call.delegated_to, call.runtime_ids.get("parent_event_id"), call.parent_span_id, call.relationship)
@@ -3427,6 +3470,10 @@ def _lend_only(calls: list[Call], from_spans: list[Call], lends_only: Callable[[
     }
     merged = _merged(calls, from_spans)
     kept = [call for call in merged if id(call) in before or not lends_only(call)]
+    if unlisted:
+        stays = {id(call) for call in kept}
+        added = _of_lines([call for call in merged if id(call) not in stays], list(unlisted))
+        kept = [call for call in merged if id(call) in stays or id(call) in added]
     stays = {id(call) for call in kept}
     left_out = {call.runtime_ids.get("event_id") for call in merged if id(call) not in stays} - {None}
     for call in kept:
@@ -3527,11 +3574,8 @@ def _read_file_tool_calls(
             if _langchain_arguments(arguments):
                 result = _unwrapped_result(result)
             arguments = _unwrapped_arguments(arguments)
-        try:
-            # Text read as JSON just now may hold what its own text did not.
-            arguments, result = _storable(arguments), _storable(result)
-        except RecursionError:
-            arguments, result = {"raw": _truncate(str(record.get("arguments")))}, _truncate(str(output))
+        # Text read as JSON just now may hold what its own text did not.
+        arguments, result = _storable(arguments), _storable(result)
         call = Call(
             name=name,
             arguments=arguments,
@@ -3625,17 +3669,29 @@ def _read_file_tool_calls(
 
 def _storable(value: Any) -> Any:
     """A value with nothing in it that cannot be stored: no NUL, and no half of a surrogate pair, in its keys too."""
-    if isinstance(value, str):
-        value = value.replace("\x00", "")
-        try:
-            value.encode("utf-8")
-        except UnicodeEncodeError:
-            value = value.encode("utf-8", "replace").decode("utf-8")
-        return value
-    if isinstance(value, dict):
-        return {_storable(key): _storable(one) for key, one in value.items()}
-    if isinstance(value, list):
-        return [_storable(one) for one in value]
+
+    def clean(one: Any) -> Any:
+        if isinstance(one, str):
+            one = one.replace("\x00", "")
+            try:
+                one.encode("utf-8")
+            except UnicodeEncodeError:
+                one = one.encode("utf-8", "replace").decode("utf-8")
+        elif isinstance(one, dict):
+            one = {clean(key): held for key, held in one.items()}
+            ahead.append((one, list(one)))
+        elif isinstance(one, list):
+            one = list(one)
+            ahead.append((one, range(len(one))))
+        return one
+
+    # Not by recursion: a value is cleaned however deeply it is nested.
+    ahead: list[tuple[Any, Iterable[Any]]] = []
+    value = clean(value)
+    while ahead:
+        held, places = ahead.pop()
+        for at in places:
+            held[at] = clean(held[at])
     return value
 
 
@@ -3997,7 +4053,7 @@ def _pair_tool(
             if mine is not None and theirs is not None
             else set()
         )
-        if any(mine[key] != theirs[key] for key in shared):
+        if any(_unlike(mine[key], theirs[key]) for key in shared):
             return None
         return bool(shared), call.ok == span.ok
 
@@ -4114,7 +4170,23 @@ def _both_crewai(span: Call, call: Call) -> bool:
 
 
 def _same_result(span: Call, call: Call) -> bool:
-    return _both_crewai(span, call) or _loose(span.result) == _loose(call.result)
+    return _both_crewai(span, call) or not _unlike(_loose(span.result), _loose(call.result))
+
+
+def _unlike(one: Any, other: Any) -> bool:
+    """Whether two loose values differ. Nothing says so of two nested too deeply to compare."""
+    try:
+        return bool(one != other)
+    except RecursionError:
+        return False
+
+
+def _alike(one: Any, other: Any) -> bool:
+    """Whether two values are the same JSON. Nothing says so of two nested too deeply to compare."""
+    try:
+        return same_json(one, other)
+    except RecursionError:
+        return False
 
 
 def _recorded_differently(span: Call, call: Call) -> bool:
@@ -4191,14 +4263,39 @@ def _pair_interchangeable(
 
 def _argument_values(call: Call) -> dict[str, Any] | None:
     """A call's arguments as both tracers would agree on them ("5" and 5 alike), or None when it kept none whole. A
-    CrewAI span may have withheld some: the rest are whole."""
+    CrewAI span may have withheld some, or a part of some: the rest is whole."""
     if call.trace_mark == CREWAI_SCOPE and call.input_omitted and set(call.arguments) != {"raw"}:
-        return {
-            key: _loose(value) for key, value in call.arguments.items() if not crewai_withheld(value)
-        } or None
+        shown = {key: _shown(_loose(value)) for key, value in call.arguments.items()}
+        return {key: value for key, value in shown.items() if value is not _WITHHELD} or None
     if call.input_omitted or not call.arguments or set(call.arguments) == {"raw"}:
         return None
     return {key: _loose(value) for key, value in call.arguments.items()}
+
+
+class _Withheld:
+    """A value a span withheld: it can be any value."""
+
+    __hash__ = None  # type: ignore[assignment]
+
+    def __eq__(self, other: object) -> bool:
+        return True
+
+
+_WITHHELD = _Withheld()
+
+
+def _shown(value: Any) -> Any:
+    """A CrewAI span's value with each withheld one in it able to be any, or `_WITHHELD` where nothing else is left."""
+    held = list(value.values()) if isinstance(value, dict) else value
+    if isinstance(held, list) and held:
+        try:
+            held = [_shown(one) for one in held]
+        except RecursionError:
+            return _WITHHELD
+        if all(one is _WITHHELD for one in held):
+            return _WITHHELD
+        return dict(zip(value, held)) if isinstance(value, dict) else held
+    return _WITHHELD if isinstance(value, str) and crewai_withheld(value) else value
 
 
 def _loose(value: Any) -> Any:
