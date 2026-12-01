@@ -4872,6 +4872,8 @@ def test_a_simulator_session_that_closed_reports_what_closed_it(
         for record in caplog.records
         if record.msg.startswith("simulator voice session closed")
     ]
+    ids = f"run=run_session_closed case={metadata['test_case_id']} details="
+    assert line.startswith(f"simulator voice session closed {ids}")
     assert json.loads(line.partition("details=")[2]) == {
         **failure["details"],
         "error_label": "livekit.plugins.deepgram.stt.STT",

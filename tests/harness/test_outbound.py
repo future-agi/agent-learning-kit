@@ -3556,6 +3556,11 @@ _BAD_TEXT_SENT = "a\ufffdb\ufffdc\ufffdd"
             {"scenario_key": _BAD_TEXT, "world_index": 0, "scenario_attempt": 1},
         ),
         (
+            OutboundEventType.CALL_CONNECTED,
+            HarnessStage.RUNNING,
+            {"scenario_key": _BAD_TEXT, "provider_call_id": _BAD_TEXT},
+        ),
+        (
             OutboundEventType.SCENARIO_RETRIED,
             HarnessStage.RUNNING,
             {
