@@ -20,6 +20,7 @@ hosted verdict means:
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import shutil
@@ -189,6 +190,16 @@ class _Trial:
         return outcome
 
 
+def _shared_across_splits(scenarios: Mapping[str, Scenario], splits: Mapping[str, str]) -> list[list[str]]:
+    """Groups of tasks that are the same task (instruction and reference solution) but sit in different splits."""
+    same: dict[str, list[str]] = {}
+    for key, scenario in scenarios.items():
+        if key in splits:
+            task = json.dumps([scenario.instruction, [step.model_dump(mode="json") for step in scenario.solution]], sort_keys=True)
+            same.setdefault(task, []).append(key)
+    return [sorted(keys) for keys in same.values() if len({splits[key] for key in keys}) > 1]
+
+
 class BundleReleases:
     """`ors_routes.Releases` over sealed environment and suite releases on disk.
 
@@ -243,6 +254,9 @@ class BundleReleases:
             if bad := sorted({name for name in roster.values() if name not in (TRAIN, TEST)}):
                 raise ReleaseError("roster_mismatch", f"roster names unknown splits: {bad}")
             splits = dict(roster)
+        if leaked := _shared_across_splits(scenarios, splits):
+            # The same task in train and test would let training see a test answer.
+            raise ReleaseError("split_overlap", f"identical tasks in more than one split: {leaked}")
         # The world every episode restores from, with the suite's policy profile applied, as sealing proved it.
         world_root = Path(self._scratch.name) / environment.name / WORLD
         shutil.copytree(environment_root / WORLD, world_root)

@@ -248,6 +248,28 @@ def test_a_release_whose_writing_tool_cannot_run_is_refused_with_its_name(built,
         served.close()
 
 
+def test_the_same_task_in_train_and_test_is_refused(built, monkeypatch):
+    """RL plan, T28: a task in both splits would let training see a test answer."""
+    import fi.alk.harness.bundle_releases as module
+
+    roster = dict(split_suite(built / "suite"))
+    serving = BundleReleases([(built / "environment", built / "suite")], rosters={ENV: roster})
+    scenarios = serving._releases[ENV].scenarios
+    serving.close()
+    assert module._shared_across_splits(scenarios, roster) == []  # the sealed suite has none
+
+    train = next(key for key, split in roster.items() if split == "train")
+    test = next(key for key, split in roster.items() if split == "test")
+    twin = scenarios[test].model_copy(update={"instruction": scenarios[train].instruction, "solution": scenarios[train].solution})
+    real = module.read_folder
+    monkeypatch.setattr(
+        module, "read_folder", lambda root, folder: twin if real(root, folder) == scenarios[test] else real(root, folder)
+    )
+    with pytest.raises(ReleaseError) as refused:
+        BundleReleases([(built / "environment", built / "suite")], rosters={ENV: roster})
+    assert refused.value.code == "split_overlap" and train in refused.value.detail and test in refused.value.detail
+
+
 def test_reward_parity_with_sealing(releases, judge):
     right = releases.open_episode(ENV, split=None, index=None, task=TASK)
     assert all(receipt.public.ok for receipt in _play(right, _solution(releases)))
