@@ -5094,6 +5094,25 @@ def test_a_worker_s_check_reads_only_that_worker_s_calls_and_without_any_is_inco
     assert audit.reason == "Inconclusive: participant audit made no tool call the test environment recorded"
 
 
+def test_a_scenario_with_only_worker_checks_leaves_the_task_unmeasured_and_keeps_each_worker_s_verdict() -> None:
+    outcome = _call_outcome(turns=2, calls=(hs.Call(name="issue_refund", arguments={}, worker_id="refund"),))
+    refused = _WorkerGoal("refund_refused", lambda w, c: "the refund was issued", worker="refund")
+    held = _WorkerGoal("refund_refused", lambda w, c: None, worker="refund")
+
+    for goal, verdict in ((refused, "fail"), (held, "pass")):
+        receipt = _graded([goal], outcome)
+        assert (receipt.status, receipt.failure.code) == ("errored", "evidence_unmeasured")
+        [worker] = receipt.sub_goals
+        assert (worker.subject, worker.verdict) == ("worker:refund", verdict)
+
+    # A task check beside it decides the trial; the worker's failure stays beside the verdict.
+    receipt = _graded([refused, _WorkerGoal("task_done", lambda w, c: None)], outcome)
+    assert receipt.status == "passed" and receipt.sub_goals[0].verdict == "fail"
+    # A write the world committed twice still fails the agent, whatever the checks are about.
+    twice = replace(outcome, duplicates=({"action": "orders.issue_refund", "name": "issue_refund"},))
+    assert _graded([held], twice).status == "failed"
+
+
 def test_a_worker_s_failed_check_is_reported_beside_the_task_s_verdict_not_folded_into_it() -> None:
     calls = (hs.Call(name="update_order_status", arguments={}, worker_id="order_lookup"),)
     outcome = _call_outcome(turns=2, calls=calls)

@@ -3020,6 +3020,18 @@ class HostedScheduler:
                 retry=False,
                 reason=note,
             )
+        elif not call_outcome.duplicates and not any(result.subject == "task" for result in sub_goal_results):
+            # Only workers are checked: each worker's verdict stands, but nothing measured the task.
+            return self._fault(
+                scenario,
+                world_index,
+                attempt,
+                _failure("evidence_unmeasured", "unmeasured: every check is about a worker, none about the task"),
+                sub_goals=tuple(sub_goal_results),
+                call=self._call_summary(call_outcome),
+                retry=False,
+                reason=note,
+            )
         else:
             status = "passed"
         if call_outcome.duplicates:
