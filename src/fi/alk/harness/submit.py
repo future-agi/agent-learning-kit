@@ -256,8 +256,18 @@ async def submit(*, source: Path, out: Path, name: str, count: int,
                 current = next(v for v in _get(versions, 'agent') if _get(v, 'is_default'))
                 stored = set(_get(current, 'credential_names') or [])
                 comparison.update({alias: 'different' if alias in stored else 'new' for alias in binary_files})
+        metadata = {'agent_name': name}
+        next_version = None
+        if existing:
+            # Bind the fresh source to a version so kept secrets remain server-side.
+            detail = environments.get(env_id)
+            metadata['agent_definition_id'] = _get(_get(_get(detail, 'overview'), 'agent'), 'id')
+            version = environments.versions.create_agent(env_id, archive_artifact_id=source_id)
+            version_id = _get(_get(version, 'agent_version'), 'id')
+            number = re.fullmatch(r'v([0-9]+)', _get(_get(version, 'agent_version'), 'label', '') or '')
+            # A replacement adds one version on top of the source version just created.
+            next_version = int(number[1]) + 1 if number else None
         values, file_refs = {}, {}
-        replaced = []
         for alias in sorted(set(plan.values) | set(plan.files)):
             status = comparison.get(alias, 'new')
             if status == 'unchanged':
@@ -265,34 +275,24 @@ async def submit(*, source: Path, out: Path, name: str, count: int,
             if status == 'different':
                 if keep_platform_secrets:
                     continue
-                if interactive and input(f'Replace {alias} on environment "{name}" with a different value? [y/N] ').strip().lower() != 'y':
+                if next_version is None:
+                    raise SubmitError(step)
+                print(f'{alias} already exists on environment "{name}" with a different value. '
+                      f'It will be replaced (creates agent version {next_version}). '
+                      'Use --keep-platform-secrets to keep the stored value.')
+                if interactive and input(f'Replace {alias}? [y/N] ').strip().lower() != 'y':
                     continue
-                replaced.append(alias)
             if alias in plan.files:
                 with plan.files[alias].open('rb') as stream:
                     result = jobs.upload_secret_file(file=stream, environment_name=alias)
                 file_refs[alias] = _json(_get(result, 'secret_ref'))
             else:
                 values[alias] = plan.values[alias]
-        metadata = {'agent_name': name}
         if existing:
-            # Bind the fresh source to a version so kept secrets remain server-side.
-            detail = environments.get(env_id)
-            metadata['agent_definition_id'] = _get(_get(_get(detail, 'overview'), 'agent'), 'id')
-            version = environments.versions.create_agent(env_id, archive_artifact_id=source_id)
-            version_id = _get(_get(version, 'agent_version'), 'id')
             if values or file_refs:
                 version = jobs.set_secret_values(environment_id=env_id, environment_values=values,
                                                  files=list(file_refs.values()))
                 version_id = _get(_get(version, 'agent_version'), 'id')
-                label = _get(_get(version, 'agent_version'), 'label', '')
-                number = re.fullmatch(r'v([0-9]+)', label or '')
-                if replaced and not number:
-                    raise SubmitError(step)
-                for alias in replaced:
-                    print(f'{alias} already exists on environment "{name}" with a different value. '
-                          f'It will be replaced (creates agent version {number[1]}). '
-                          'Use --keep-platform-secrets to keep the stored value.')
             checked = client.simulation.wait_for_agent_version(env_id, version_id)
             if _get(checked, 'preflight_status') != 'passed':
                 raise SubmitError(step)

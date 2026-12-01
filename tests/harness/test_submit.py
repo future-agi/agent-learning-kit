@@ -54,7 +54,8 @@ class Fake:
 
     def create_agent(self, id, *, archive_artifact_id):
         assert id == 'env-1' and archive_artifact_id == 'source-1'
-        return NS(agent_version=NS(id='source-version'))
+        self.calls.append('create_agent')
+        return NS(agent_version=NS(id='source-version', label='v16'))
 
     def wait_for_agent_version(self, environment_id, version_id):
         return NS(id=version_id, preflight_status='passed')
@@ -398,3 +399,20 @@ def test_unchanged_file_secret_not_reuploaded(source, tmp_path):
     assert run(source, tmp_path, fake) == 0
     assert 'upload_secret_file' not in fake.calls
     assert 'set_secret_values' not in fake.calls
+
+
+def test_replace_message_shown_before_prompt_and_upload(source, tmp_path, monkeypatch, capsys):
+    fake = Fake(existing=True)
+    seen = {}
+
+    def answer(prompt):
+        seen['before_prompt'] = capsys.readouterr().out
+        seen['uploaded_yet'] = 'set_secret_values' in fake.calls
+        return 'y'
+
+    monkeypatch.setattr(builtins, 'input', answer)
+    assert asyncio.run(module.submit(source=source, out=tmp_path / 'out', name='agent',
+                                    count=2, interactive=True, client=fake)) == 0
+    assert ('OPENAI_API_KEY already exists on environment "agent" with a different value. '
+            'It will be replaced (creates agent version 17).') in seen['before_prompt']
+    assert seen['uploaded_yet'] is False
