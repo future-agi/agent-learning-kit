@@ -331,6 +331,17 @@ def _storable(value: Any) -> Any:
     return value
 
 
+def _masked(text: str, extra_secret_values: tuple[str, ...]) -> str:
+    """``text`` masked as it is and, where that finds something, as it reads without the
+    characters `_storable` replaces."""
+    masked = redact_outbound_text(text, extra_secret_values)
+    if not _UNSTORABLE_TEXT.search(masked):
+        return masked
+    plain = _UNSTORABLE_TEXT.sub("", masked)
+    plain_masked = redact_outbound_text(plain, extra_secret_values)
+    return masked if plain_masked == plain else plain_masked
+
+
 # =================================================================================================
 # Capabilities -- `/run/futureagi/capabilities.json`, "Authentication" section.
 # =================================================================================================
@@ -955,30 +966,26 @@ def build_event_record(
     if type is OutboundEventType.LOG:
         level, message = payload.get("level"), payload.get("message")
         if isinstance(message, str):
-            message = _storable(redact_outbound_text(message, extra_secret_values))
+            message = _storable(_masked(message, extra_secret_values))
             if isinstance(level, str):
                 message = truncate_log_message(level, message)
             payload["message"] = message
     elif type is OutboundEventType.WORLD_UNHEALTHY:
         cause = payload.get("cause")
         if isinstance(cause, str):
-            payload["cause"] = redact_outbound_text(cause, extra_secret_values)
+            payload["cause"] = _masked(cause, extra_secret_values)
     elif type is OutboundEventType.BASELINE_FROZEN:
         baseline_ref = payload.get("baseline_ref")
         if isinstance(baseline_ref, str):
-            payload["baseline_ref"] = redact_outbound_text(
-                baseline_ref, extra_secret_values
-            )
+            payload["baseline_ref"] = _masked(baseline_ref, extra_secret_values)
     elif type is OutboundEventType.TERMINAL:
         failure = payload.get("failure")
         if isinstance(failure, dict):
             redacted_failure = dict(failure)
             if isinstance(failure.get("code"), str):
-                redacted_failure["code"] = redact_outbound_text(
-                    failure["code"], extra_secret_values
-                )
+                redacted_failure["code"] = _masked(failure["code"], extra_secret_values)
             if isinstance(failure.get("message"), str):
-                redacted_failure["message"] = redact_outbound_text(
+                redacted_failure["message"] = _masked(
                     failure["message"], extra_secret_values
                 )
             payload["failure"] = redacted_failure

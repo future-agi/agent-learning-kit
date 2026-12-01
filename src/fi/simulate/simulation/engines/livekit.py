@@ -5644,9 +5644,10 @@ class _SimulatorSessionClosed(Exception):
     here, it may carry a provider's response.
 
     ``message`` and ``details`` reach the customer, in a receipt or in the report a run
-    returns, so they name only the part that failed. Which plugin it was and the cause's
-    class are in ``log_details``, for the log alone. A status is an HTTP status, or the
-    code a plugin's websocket closed with.
+    returns. The message names only the part that failed; the report's details also hold
+    the close reason, which part it was and the status. Which plugin it was and the
+    cause's class are in ``log_details``, for the log alone. A status is an HTTP status,
+    or the code a plugin's websocket closed with.
     """
 
     def __init__(self, close_event: Any) -> None:

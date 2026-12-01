@@ -3669,6 +3669,52 @@ def test_a_secret_is_masked_before_text_is_replaced() -> None:
     assert record["payload"]["message"] == "used *** to sign in"
 
 
+@pytest.mark.parametrize("bad", ["\x00", "\ud800"])
+@pytest.mark.parametrize(
+    "type_, stage, place",
+    [
+        (OutboundEventType.LOG, HarnessStage.RUNNING, "message"),
+        (OutboundEventType.WORLD_UNHEALTHY, HarnessStage.RUNNING, "cause"),
+        (
+            OutboundEventType.BASELINE_FROZEN,
+            HarnessStage.VALIDATING_ENVIRONMENT,
+            "baseline_ref",
+        ),
+        (OutboundEventType.TERMINAL, HarnessStage.FAILED, "code"),
+        (OutboundEventType.TERMINAL, HarnessStage.FAILED, "failure message"),
+    ],
+)
+def test_masking_and_replacing_agree(type_, stage, place, bad) -> None:
+    secret = "made-up-word"
+    text = f"a{bad}b {secret[:4]}{bad}{secret[4:]} end"
+    payload = {
+        "message": {"level": "error", "message": text},
+        "cause": {"world_index": 0, "cause": text},
+        "baseline_ref": {
+            "inputs_digest": "sha256:" + "1" * 64,
+            "baseline_ref": text,
+        },
+        "code": _terminal_payload(code=text),
+        "failure message": _terminal_payload(message=text),
+    }[place]
+
+    record = build_event_record(
+        event_id="event_" + "a" * 32,
+        job_id="job-1",
+        attempt_id="attempt-1",
+        attempt_number=1,
+        emitted_at=NOW,
+        stage=stage,
+        type=type_,
+        payload=payload,
+        extra_secret_values=(secret,),
+    )
+
+    sent = canonical_bytes(record).decode("utf-8")
+    assert "ab *** end" in sent
+    assert secret[4:] not in sent
+
+
 def test_build_result_receipt_redacts_sub_goal_and_evaluation_reasons_and_failure_message() -> (
     None
 ):
