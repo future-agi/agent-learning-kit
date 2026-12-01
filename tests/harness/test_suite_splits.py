@@ -1,4 +1,6 @@
-"""split_suite on a really sealed catalogue suite (retail): the SDK path adds nothing to the rule."""
+"""A sealed suite carries its split (`splits.json`) on a really sealed catalogue suite (retail):
+the sealer decides it with the shared rule, a re-seal moves nothing, a derived suite carries its
+parent's file byte for byte, and the SDK reads what was sealed."""
 
 from __future__ import annotations
 
@@ -11,7 +13,15 @@ import pytest
 from fi.alk import splits
 from fi.alk.environments import designed, retail
 from fi.alk.harness.releases import (
+    SPLITS,
+    SUITE_MANIFEST,
     ReleaseError,
+    ScenarioOrigin,
+    SuiteReleaseV1,
+    SuiteScenario,
+    _sealed,
+    _write_manifest,
+    list_files,
     load_suite_release,
     seal_suite_release,
 )
@@ -20,11 +30,28 @@ from fi.alk.harness.suite_splits import split_suite
 
 @pytest.fixture(scope="module")
 def built(tmp_path_factory) -> Path:
-    out = tmp_path_factory.mktemp("clinic")
+    out = tmp_path_factory.mktemp("retail")
     here = Path(retail.__file__).parent
     designed.build_environment(here, out / "environment")
-    designed.build_suite(here, out / "suite", out / "environment")
+    source = tmp_path_factory.mktemp("source") / "retail"
+    shutil.copytree(here, source)
+    (source / "suite" / SPLITS).unlink(missing_ok=True)  # decided fresh, not read back
+    designed.build_suite(source, out / "suite", out / "environment")
     return out
+
+
+def _declared(suite: Path) -> dict[str, str]:
+    return json.loads((suite / SPLITS).read_text())["splits"]
+
+
+def _reseal(built: Path, suite: Path, **kwargs) -> None:
+    for stale in ("suite.json", "proofs.json"):
+        (suite / stale).unlink(missing_ok=True)
+    release = load_suite_release(built / "suite")
+    seal_suite_release(
+        suite, name=release.name, environment_root=built / "environment",
+        policy_profile=release.policy_profile, **kwargs,
+    )
 
 
 def _edited(built: Path, tmp_path: Path, edit) -> Path:
@@ -32,13 +59,15 @@ def _edited(built: Path, tmp_path: Path, edit) -> Path:
     suite = tmp_path / "suite"
     shutil.copytree(built / "suite", suite)
     edit(suite)
-    for stale in ("suite.json", "proofs.json"):
-        (suite / stale).unlink()
-    seal_suite_release(
-        suite, name=load_suite_release(built / "suite").name, environment_root=built / "environment",
-        policy_profile=load_suite_release(built / "suite").policy_profile,
-    )
+    _reseal(built, suite)
     return suite
+
+
+def _remanifest(suite: Path) -> None:
+    """Rewrite the manifest over the files as they are now: a release sealed by some other kit."""
+    raw = json.loads((suite / SUITE_MANIFEST).read_text())
+    raw["files"] = [r.model_dump() for r in list_files(suite, SUITE_MANIFEST)]
+    _write_manifest(suite, SUITE_MANIFEST, _sealed(SuiteReleaseV1.model_validate(raw)))
 
 
 def _scenario_json(suite: Path, key: str) -> Path:
@@ -53,94 +82,222 @@ def _patch(suite: Path, key: str, **fields) -> None:
     path.write_text(json.dumps({**json.loads(path.read_text()), **fields}))
 
 
-def test_real_suite_gets_a_real_split(built):
-    release = load_suite_release(built / "suite")
-    plan = split_suite(built / "suite")
-    assert set(plan.splits) == {e.key for e in release.scenarios}
-    assert set(plan.splits.values()) == {"train", "test"}
-    assert sum(plan.counts.values()) == len(release.scenarios)
-    assert plan.counts["train"] >= 1
-    assert plan.counts["test"] == splits.target_held_size(len(release.scenarios))
-
-
-def test_matches_the_rule_called_directly(built):
-    release = load_suite_release(built / "suite")
-    folders = {
-        json.loads(p.read_text())["scenario_key"]: json.loads(p.read_text())
-        for p in (built / "suite" / "scenarios").glob("*/scenario.json")
-    }
-    tasks = [
-        splits.Task(e.key, str(folders[e.key].get("use_case") or "").strip().casefold())
-        for e in release.scenarios
-    ]
-    direct = splits.plan(tasks, {}, seed=release.name)
-    assert dict(split_suite(built / "suite").splits) == dict(direct.splits)
-
-
-def test_deterministic(built):
-    assert split_suite(built / "suite").splits == split_suite(built / "suite").splits
-
-
-def test_growth_moves_nothing(built, tmp_path):
-    before = split_suite(built / "suite")
-    source = next((built / "suite" / "scenarios").iterdir())
+def _grow(sources: list[Path]):
+    """Add a copy of each source scenario, under a new key."""
 
     def grow(suite: Path) -> None:
-        for n in range(3):
+        for n, source in enumerate(sources):
             copy = suite / "scenarios" / f"extra_{n}"
             shutil.copytree(source, copy)
             data = json.loads((copy / "scenario.json").read_text())
             data.update(scenario_key=f"extra_{n}", name=f"extra_{n}")
             (copy / "scenario.json").write_text(json.dumps(data))
 
-    grown = _edited(built, tmp_path, grow)
-    after = split_suite(grown, assigned=before.splits)
-    assert len(after.splits) == len(before.splits) + 3
-    assert all(after.splits[k] == v for k, v in before.splits.items())
+    return grow
+
+
+def _tasks(suite: Path) -> list[splits.Task]:
+    return [
+        splits.Task(data["scenario_key"], str(data.get("use_case") or "").strip().casefold())
+        for data in (
+            json.loads(p.read_text()) for p in (suite / "scenarios").glob("*/scenario.json")
+        )
+    ]
+
+
+def test_the_seal_writes_the_rules_split_into_the_digest(built):
+    release = load_suite_release(built / "suite")
+    raw = json.loads((built / "suite" / SPLITS).read_text())
+    assert raw["rule"] == splits.RULE
+    assert SPLITS in {record.path for record in release.files}
+    direct = splits.plan(_tasks(built / "suite"), {}, seed=release.name)
+    assert raw["splits"] == dict(direct.splits)
+    assert set(raw["splits"]) == {e.key for e in release.scenarios}
+    assert raw["splits"].values() and set(raw["splits"].values()) == {"train", "test"}
+
+
+def test_split_suite_reads_the_sealed_split(built):
+    plan = split_suite(built / "suite")
+    assert dict(plan.splits) == _declared(built / "suite")
+    assert dict(plan.assign) == {}
+    assert plan.counts["test"] == splits.target_held_size(len(plan.splits))
+
+
+def test_the_same_split_seals_byte_for_byte(built, tmp_path):
+    suite = _edited(built, tmp_path, lambda suite: (suite / SPLITS).unlink())
+    assert (suite / SPLITS).read_bytes() == (built / "suite" / SPLITS).read_bytes()
+
+
+def test_a_reseal_with_new_scenarios_moves_nothing(built, tmp_path):
+    before = _declared(built / "suite")
+    # Ten different scenarios, so the extras spread over the categories as real growth does.
+    keys = sorted(before)[::9][:10]
+    grown = _edited(built, tmp_path, _grow([_scenario_json(built / "suite", k).parent for k in keys]))
+    after = _declared(grown)
+    assert {key: after[key] for key in before} == before
+    assert set(after) - set(before) == {f"extra_{n}" for n in range(10)}
+    # The bug this fixes: deciding the grown suite afresh moves existing tasks.
+    fresh = splits.plan(_tasks(grown), {}, seed=load_suite_release(grown).name).splits
+    assert any(fresh[key] != split for key, split in before.items())
+
+
+def test_a_removed_scenario_is_dropped_and_moves_nothing(built, tmp_path):
+    before = _declared(built / "suite")
+    gone = next(key for key, split in before.items() if split == "test")
+    suite = _edited(built, tmp_path, lambda suite: shutil.rmtree(_scenario_json(suite, gone).parent))
+    after = _declared(suite)
+    assert after == {key: split for key, split in before.items() if key != gone}
+
+
+def test_another_rules_split_is_refused_not_redecided(built, tmp_path):
+    def stale(suite: Path) -> None:
+        raw = json.loads((suite / SPLITS).read_text())
+        (suite / SPLITS).write_text(json.dumps({**raw, "rule": "futureagi.split.v0"}))
+
+    with pytest.raises(ReleaseError) as refused:
+        _edited(built, tmp_path, stale)
+    assert refused.value.code == "suite_splits_rule"
+
+
+def test_an_unknown_split_value_is_refused(built, tmp_path):
+    def val(suite: Path) -> None:
+        raw = json.loads((suite / SPLITS).read_text())
+        key = next(iter(raw["splits"]))
+        (suite / SPLITS).write_text(json.dumps({**raw, "splits": {**raw["splits"], key: "val"}}))
+
+    with pytest.raises(ReleaseError) as refused:
+        _edited(built, tmp_path, val)
+    assert refused.value.code == "suite_splits_invalid"
+
+
+@pytest.mark.parametrize(
+    ("content", "code"),
+    [
+        ({"rule": splits.RULE, "splits": {"no-such-scenario": "test"}}, "suite_splits_invalid"),
+        ({"rule": "futureagi.split.v2", "splits": {}}, "suite_splits_rule"),
+        ({"splits": {}}, "suite_splits_invalid"),
+    ],
+)
+def test_load_refuses_a_sealed_split_it_cannot_trust(built, tmp_path, content, code):
+    suite = tmp_path / "suite"
+    shutil.copytree(built / "suite", suite)
+    (suite / SPLITS).write_text(json.dumps(content))
+    _remanifest(suite)
+    with pytest.raises(ReleaseError) as refused:
+        load_suite_release(suite)
+    assert refused.value.code == code
+
+
+def test_a_release_sealed_before_splits_loads_and_the_sdk_computes_its_split(built, tmp_path):
+    suite = tmp_path / "suite"
+    shutil.copytree(built / "suite", suite)
+    (suite / SPLITS).unlink()
+    _remanifest(suite)
+    load_suite_release(suite)
+    plan = split_suite(suite)
+    assert dict(plan.splits) == _declared(built / "suite")  # what sealing it again would write
 
 
 def test_scenario_without_sub_goals_gets_no_split(built, tmp_path):
-    key = next(iter(split_suite(built / "suite").splits))
+    key = next(iter(_declared(built / "suite")))
+
     def ungraded(suite: Path) -> None:
         _patch(suite, key, sub_goals=[])
         for check in _scenario_json(suite, key).parent.glob("checks/*.py"):
             check.unlink()  # sealing refuses a check no sub-goal asks for
 
     suite = _edited(built, tmp_path, ungraded)
+    assert key not in _declared(suite)
     assert key not in split_suite(suite).splits
 
 
 def test_tampered_suite_is_refused(built, tmp_path):
     suite = tmp_path / "suite"
     shutil.copytree(built / "suite", suite)
-    _patch(suite, next(iter(split_suite(suite).splits)), use_case="tampered")
+    raw = json.loads((suite / SPLITS).read_text())
+    key = next(k for k, v in raw["splits"].items() if v == "test")
+    (suite / SPLITS).write_text(json.dumps({**raw, "splits": {**raw["splits"], key: "train"}}))
     with pytest.raises(ReleaseError):
         split_suite(suite)
 
 
 def test_empty_use_case_is_pooled_like_platform(built, tmp_path):
-    keys = list(split_suite(built / "suite").splits)
+    keys = list(_declared(built / "suite"))
 
     def blank(suite: Path) -> None:
+        (suite / SPLITS).unlink()  # decide afresh over the edited categories
         _patch(suite, keys[0], use_case="  ")
         _patch(suite, keys[1], use_case="")
         _patch(suite, keys[2], use_case="BOOK ")  # casefolds into the "book" group
 
     suite = _edited(built, tmp_path, blank)
-    release = load_suite_release(suite)
-    tasks = [
-        splits.Task(k, c)
-        for k, c in {keys[0]: "", keys[1]: "", keys[2]: "book"}.items()
-    ]
-    rest = {
-        json.loads(p.read_text())["scenario_key"]: json.loads(p.read_text())
-        for p in (suite / "scenarios").glob("*/scenario.json")
+    tasks = _tasks(suite)
+    assert {t.key: t.category for t in tasks if t.key in keys[:3]} == {
+        keys[0]: "", keys[1]: "", keys[2]: "book"
     }
-    tasks += [
-        splits.Task(e.key, str(rest[e.key].get("use_case") or "").strip().casefold())
-        for e in release.scenarios
-        if e.key not in keys[:3]
-    ]
-    assert dict(split_suite(suite).splits) == dict(
-        splits.plan(tasks, {}, seed=release.name).splits
+    assert _declared(suite) == dict(
+        splits.plan(tasks, {}, seed=load_suite_release(suite).name).splits
     )
+
+
+# --- derived suites ---------------------------------------------------------------------------
+
+
+def _child(built: Path, tmp_path: Path, parent: Path, *, custom: bool = True, drop: str | None = None):
+    """Stage a derived suite of `parent` as composition_edit.seal_change does: every kept parent
+    scenario byte for byte, one custom scenario, the parent's sub-goals and simulator prompt."""
+    release = load_suite_release(parent)
+    child = tmp_path / "child"
+    (child / "scenarios").mkdir(parents=True)
+    entries = []
+    for entry in release.scenarios:
+        if entry.key == drop:
+            continue
+        shutil.copytree(parent / entry.path, child / entry.path)
+        entries.append(
+            SuiteScenario(key=entry.key, path=entry.path, origin=ScenarioOrigin.BASE, derived_from=entry.key)
+        )
+    if custom:
+        source = parent / release.scenarios[0].path
+        shutil.copytree(source, child / "scenarios" / "custom_one")
+        data = json.loads((child / "scenarios/custom_one/scenario.json").read_text())
+        data.update(scenario_key="custom_one", name="custom_one")
+        (child / "scenarios/custom_one/scenario.json").write_text(json.dumps(data))
+        entries.append(SuiteScenario(key="custom_one", path="scenarios/custom_one", origin=ScenarioOrigin.CUSTOM))
+    for name in ("sub_goals.json", "simulator_prompt.md"):
+        shutil.copyfile(parent / name, child / name)
+    return child, entries
+
+
+def test_a_child_carries_its_parents_split_byte_for_byte(built, tmp_path):
+    parent = built / "suite"
+    gone = next(iter(_declared(parent)))
+    child, entries = _child(built, tmp_path, parent, drop=gone)
+    _reseal(built, child, scenarios=entries, parent_root=parent)
+    assert (child / SPLITS).read_bytes() == (parent / SPLITS).read_bytes()
+    load_suite_release(child)  # the inherited file may name the scenario the child removed
+    plan = split_suite(child)
+    assert "custom_one" not in plan.splits  # Platform seats custom scenarios, not the sealer
+    assert gone not in plan.splits
+    assert dict(plan.splits) == {k: v for k, v in _declared(parent).items() if k != gone}
+
+
+def test_a_child_that_changes_its_parents_split_is_refused(built, tmp_path):
+    parent = built / "suite"
+    child, entries = _child(built, tmp_path, parent)
+    (child / SPLITS).write_bytes(
+        (parent / SPLITS).read_bytes().replace(b'"test"', b'"train"', 1)
+    )
+    with pytest.raises(ReleaseError) as refused:
+        _reseal(built, child, scenarios=entries, parent_root=parent)
+    assert refused.value.code == "suite_splits_changed"
+
+
+def test_a_child_of_a_release_sealed_before_splits_pins_its_computed_split(built, tmp_path):
+    parent = tmp_path / "parent"
+    shutil.copytree(built / "suite", parent)
+    (parent / SPLITS).unlink()
+    _remanifest(parent)
+    child, entries = _child(built, tmp_path, parent)
+    _reseal(built, child, scenarios=entries, parent_root=parent)
+    assert _declared(child) == dict(split_suite(parent).splits) == _declared(built / "suite")

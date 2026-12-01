@@ -8,7 +8,8 @@ from pathlib import Path
 
 import pytest
 
-from fi.alk.splits import SplitPolicy, Task, plan, target_held_size
+from fi.alk import splits
+from fi.alk.splits import Task, plan, target_held_size
 
 CASES = json.loads((Path(__file__).parent / "fixtures" / "split_cases.json").read_text())
 
@@ -121,22 +122,21 @@ def test_a_shrunken_suite_may_exceed_the_share_and_nothing_moves():
     assert p.splits == assigned
 
 
-def test_a_lower_target_cannot_move_an_existing_task():
+def test_an_over_full_test_split_cannot_move_an_existing_task():
     tasks = suite(100)
-    first = plan(tasks, {}, seed="s")
-    lower = plan(tasks, first.splits, seed="s", policy=SplitPolicy(max_held_share=0.1))
-    assert lower.splits == first.splits
+    assigned = {t.key: "test" if i < 50 else "train" for i, t in enumerate(tasks)}
+    assert plan(tasks, assigned, seed="s").splits == assigned
 
 
-def test_plan_never_refuses_a_suite_below_min_held():
-    p = plan(suite(5), {}, seed="s", policy=SplitPolicy(min_held=4))
-    assert sum(p.counts.values()) == 5
+def test_plan_never_refuses_a_suite_below_min_test_tasks():
+    p = plan(suite(splits.MIN_TEST_TASKS + 1), {}, seed="s")
+    assert sum(p.counts.values()) == splits.MIN_TEST_TASKS + 1
 
 
-@pytest.mark.parametrize("names", [("train",), ("train", "val", "test"), ()])
-def test_only_two_way_splits_are_accepted(names):
-    with pytest.raises(ValueError, match="two-way"):
-        plan(suite(10), {}, seed="s", policy=SplitPolicy(names=names))
+def test_the_constants_are_platforms():
+    assert (splits.MAX_TEST_SHARE, splits.MIN_TEST_TASKS) == (0.3, 4)
+    assert (splits.LARGE_TEST_SHARE, splits.LARGE_TEST_FLOOR) == (0.2, 60)
+    assert splits.RULE == "futureagi.split.v1"
 
 
 @pytest.mark.parametrize(("size", "target"), [(0, 0), (13, 4), (200, 60), (300, 60), (301, 61), (1000, 200)])

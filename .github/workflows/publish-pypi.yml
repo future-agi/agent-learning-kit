@@ -23,6 +23,9 @@ on:
       - pyproject.toml
       - src/**
       - tests/harness/test_ready_environments.py
+      - tests/harness/test_ready_splits.py
+      - tests/harness/test_suite_splits.py
+      - tests/test_splits.py
 
 permissions:
   contents: read
@@ -456,6 +459,15 @@ jobs:
           uv run --frozen --python 3.12 --extra harness-stores --with pytest \
             pytest -q -rs tests/harness/test_ready_environments.py | tee pytest.out
           ! grep -q "SKIPPED" pytest.out
+      # Each ready suite's committed suite/splits.json is what sealing it writes, and a re-seal with
+      # new scenarios moves no split (regenerate: python -m fi.alk.environments.ready --write-splits).
+      - name: Check the ready suites' splits
+        shell: bash
+        run: |
+          set -euo pipefail
+          uv run --frozen --python 3.12 --extra harness-stores --with pytest \
+            pytest -q -rs tests/test_splits.py tests/harness/test_suite_splits.py \
+            tests/harness/test_ready_splits.py
 
   ready-environments-version:
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
