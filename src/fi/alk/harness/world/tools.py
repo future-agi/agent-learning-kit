@@ -635,44 +635,89 @@ def _tables_the_source_lacks(
     return problems
 
 
-def _unnamed_in_material(cited: Any, contract: AgentContract | None, destination: Path) -> str | None:
-    """Why a new actor is refused during the build: none of its `named_in` sources holds. A `prompt` source holds
-    when the connected agent's prompt (or the contract's quote of it) has the words; any other resolves as a
-    scenario's source does (`grounding.resolve_sources`), where a source the platform decides (an uploaded file,
-    a chat message, an evidence case) holds here and a `requirement` holds with the person's words. An assumption
-    never holds. None when one holds."""
+NAMED_IN_KINDS = ("prompt", "rule", "file", "requirement")
+
+
+def _attached_text(ref: str, destination: Path) -> tuple[bool, str | None]:
+    """A file the platform attached to this build that the sandbox holds no copy of: (attached, its text). A design's
+    upload reads as parsed (`design.documents`), None when it could not be read; one the agent's attached-file roles
+    list holds no text here. (False, None) for any other file."""
+    from ..actors import knowledge_roles
+    from ..design.documents import parsed_root
+    from ..design.workspace import DESIGN, load_design
+
+    name = ref.removeprefix("file:").strip().lstrip("/")
+    if (destination / DESIGN).is_file():
+        for one in load_design(destination).documents:
+            if name in (one.file, one.name):
+                if one.error:
+                    return True, None
+                folder = parsed_root(destination) / one.name
+                return True, "\n".join(
+                    (folder / f"{part['name']}.md").read_text(encoding="utf-8")
+                    for part in one.parts
+                    if part.get("kind") == "text" and (folder / f"{part['name']}.md").is_file()
+                )
+    listed = knowledge_roles(destination)
+    return (name in listed or f"knowledge/{name}" in listed), ""
+
+
+def _citation_problem(one: dict[str, Any], contract: AgentContract | None, destination: Path) -> str | None:
+    """Why one `named_in` citation does not hold, or None when it does. Each is checked against what this build
+    holds: the connected agent's prompt or the contract's quote of it, the agent's rules, its files (a PDF or Word file
+    by its text, `grounding.resolve_sources`), a file attached to the build, or the request the person wrote."""
     from types import SimpleNamespace
 
+    from ..design.workspace import DESIGN, load_design
     from ..grounding import agent_source_root, resolve_sources
     from ..leaks import normalise
     from ..scenario import ScenarioSource
     from ..understand import provider_prompt
 
-    cited = [one for one in cited or [] if isinstance(one, dict)]
-    prompt = normalise(provider_prompt() + "\n" + (contract.system_prompt_excerpt if contract is not None else ""))
-    if any(
-        one.get("kind") == "prompt" and normalise(str(one.get("quote") or "")) in prompt
-        for one in cited
-        if normalise(str(one.get("quote") or ""))
-    ):
-        return None
+    kind, quote = one.get("kind"), normalise(str(one.get("quote") or ""))
+    if kind not in NAMED_IN_KINDS:
+        return f"{kind!r} is not a citation the build can check; cite one of {', '.join(NAMED_IN_KINDS)}"
+    if not quote:
+        return "no words were quoted"
+    if kind == "prompt":
+        held = normalise(provider_prompt() + "\n" + (contract.system_prompt_excerpt if contract is not None else ""))
+        return None if quote in held else "the words are not in the agent's prompt"
+    if kind == "requirement":
+        request = load_design(destination).requirements if (destination / DESIGN).is_file() else ""
+        if not request.strip():
+            return "this build holds no request from the person"
+        return None if quote in normalise(request) else "the words are not in the person's request"
     try:
-        sources = [ScenarioSource.model_validate(one) for one in cited if one.get("kind") != "prompt"]
+        source = ScenarioSource.model_validate(one)
     except (TypeError, ValueError) as exc:
-        return f"Not added: `named_in` is a list of {{kind, ref, quote}}: {exc}"
-    sources = [one for one in sources if one.kind != "assumption"]
-    why = (
-        "the words are not in the agent's prompt"
-        if any(one.get("kind") == "prompt" for one in cited)
-        else "nothing was cited but an assumption" if cited else "nothing was cited"
+        return f"not a citation of {{kind, ref, quote}}: {exc}"
+    [result] = resolve_sources(
+        SimpleNamespace(sources=[source]), contract, destination, agent_source_root(destination)
     )
-    if sources:
-        results = resolve_sources(
-            SimpleNamespace(sources=sources), contract, destination, agent_source_root(destination)
-        )
-        if any(one["resolved"] is not False for one in results):
-            return None
-        why = "; ".join(f"{one['ref'] or one['kind']}: {one['problem']}" for one in results)
+    if result["resolved"] is True:
+        return None
+    if result["resolved"] is False:
+        return result["problem"]
+    attached, text = _attached_text(source.ref, destination)
+    if not attached:
+        return "not found among the agent's source or this build's attached files"
+    if text is None:
+        return "the attached file could not be read"
+    # An attached file only the platform holds is not readable here; one parsed here must hold the words.
+    return None if not text or quote in normalise(text) else "the attached file does not contain the quoted words"
+
+
+def _unnamed_in_material(cited: Any, contract: AgentContract | None, destination: Path) -> str | None:
+    """Why a new actor is refused during the build: none of its `named_in` citations holds
+    (`_citation_problem`). None when one holds."""
+    cited = [one for one in cited or [] if isinstance(one, dict)]
+    problems = [(one, _citation_problem(one, contract, destination)) for one in cited]
+    if any(problem is None for _, problem in problems):
+        return None
+    why = (
+        "; ".join(f"{one.get('ref') or one.get('kind')}: {problem}" for one, problem in problems)
+        or "nothing was cited"
+    )
     return (
         "Not added: an actor is added only where the agent's material or the person names that person or their "
         "part. Send `named_in` with the exact words: from the agent's prompt, a rule, a file of its material, or "
@@ -720,10 +765,7 @@ def world_actor_tools(
             "items": {
                 "type": "object",
                 "properties": {
-                    "kind": {
-                        "type": "string",
-                        "enum": ["prompt", "rule", "file", "requirement", "chat_message", "evidence_case"],
-                    },
+                    "kind": {"type": "string", "enum": list(NAMED_IN_KINDS)},
                     "ref": {"type": "string"},
                     "quote": {"type": "string"},
                 },

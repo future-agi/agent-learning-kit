@@ -11362,11 +11362,39 @@ def _added(add, named_in, actor="supervisor"):
     ).get("is_error")
 
 
-def test_the_build_takes_an_actor_from_a_file_the_platform_holds(tmp_path):
-    """An uploaded file or knowledge document the platform keeps is not in the sandbox: the platform resolves it, as
-    for a scenario's source, so it is not refused here."""
+def test_the_build_takes_an_actor_from_a_file_the_platform_attached(tmp_path):
+    """A file the platform attached to this build that the sandbox holds no copy of (listed in the attached-file
+    roles) cannot be read here and is not refused; a design's upload is read as parsed."""
+    from fi.alk.harness.design.documents import parsed_root
+    from fi.alk.harness.design.workspace import Design, DocumentRecord, save_design
+
+    (tmp_path / "knowledge").mkdir()
+    (tmp_path / "knowledge" / "roles.json").write_text(json.dumps({"knowledge/refund-policy.pdf": "policy"}))
     add = _build_add_actor(tmp_path)
     assert _added(add, [{"kind": "file", "ref": "file:refund-policy.pdf", "quote": "the supervisor approves"}])
+
+    parsed = parsed_root(tmp_path) / "handbook"
+    parsed.mkdir(parents=True)
+    (parsed / "text.md").write_text("Refunds over $150 need the store supervisor's approval.")
+    upload = DocumentRecord(
+        name="handbook", file="handbook.docx", sha256="0" * 64, size=1, kind="docx",
+        parts=[{"name": "text", "title": "text", "kind": "text", "chars": 55}],
+    )
+    save_design(tmp_path, Design(name="desk", documents=[upload]))
+    assert _added(add, [{"kind": "file", "ref": "file:handbook.docx", "quote": "the store supervisor"}], "deputy")
+    assert not _added(add, [{"kind": "file", "ref": "file:handbook.docx", "quote": "a spouse"}], "partner")
+
+
+def test_the_build_refuses_an_actor_citing_a_file_nobody_attached(tmp_path):
+    add = _build_add_actor(tmp_path)
+    assert not _added(add, [{"kind": "file", "ref": "file:refund-policy.pdf", "quote": "the supervisor approves"}])
+
+
+def test_the_build_refuses_an_actor_citing_a_chat_message_or_an_evidence_case(tmp_path):
+    """Neither is held in the sandbox, so neither can name anyone during the build."""
+    add = _build_add_actor(tmp_path)
+    assert not _added(add, [{"kind": "chat_message", "ref": "chat:42", "quote": "add my supervisor"}])
+    assert not _added(add, [{"kind": "evidence_case", "ref": "evidence:7", "quote": "the supervisor joined"}])
 
 
 def test_the_build_reads_an_actor_s_citation_in_a_pdf_or_word_file_of_the_agent_s_source(tmp_path, monkeypatch):
@@ -11406,16 +11434,30 @@ def test_the_build_reads_an_actor_s_citation_in_a_pdf_or_word_file_of_the_agent_
     quote = "need the store supervisor approval"
     assert _added(add, [{"kind": "file", "ref": "file:policy.docx", "quote": quote}], actor="deputy")
     assert not _added(add, [{"kind": "file", "ref": "file:policy.docx", "quote": "a spouse helps"}], actor="partner")
-    # A PDF is read with the documents extra, which the hosted image installs.
-    pytest.importorskip("pypdf")
     assert not _added(add, [{"kind": "file", "ref": "file:policy.pdf", "quote": "a spouse helps"}])
     assert _added(add, [{"kind": "file", "ref": "file:policy.pdf", "quote": quote}])
+    # A document that cannot be parsed says so, never that it lacks the words.
+    (source / "broken.pdf").write_bytes(b"%PDF-1.4 not a document")
+    import asyncio
+
+    broken = asyncio.run(
+        add({"id": "clerk", "name": "Clerk Lee", "role": "Clerk",
+             "named_in": [{"kind": "file", "ref": "file:broken.pdf", "quote": quote}]})
+    )
+    assert "broken.pdf could not be read" in str(broken)
 
 
 def test_the_build_takes_an_actor_the_person_asked_for_in_their_own_words(tmp_path):
+    """A `requirement` holds only with words of the request the build holds; without one, none holds."""
+    from fi.alk.harness.design.workspace import Design, save_design
+
     add = _build_add_actor(tmp_path)
+    asked = [{"kind": "requirement", "quote": "a supervisor who approves large refunds"}]
+    assert not _added(add, asked)
+    save_design(tmp_path, Design(name="desk", requirements="Please add a supervisor who approves large refunds."))
+    assert not _added(add, [{"kind": "requirement", "quote": "a spouse who chimes in"}])
     assert not _added(add, [{"kind": "requirement", "quote": ""}])
-    assert _added(add, [{"kind": "requirement", "quote": "add a supervisor who approves large refunds"}])
+    assert _added(add, asked)
 
 
 def test_the_build_takes_an_actor_a_connected_agent_s_prompt_names(tmp_path, monkeypatch):
