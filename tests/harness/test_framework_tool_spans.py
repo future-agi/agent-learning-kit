@@ -4828,13 +4828,116 @@ def test_a_call_and_its_job_are_the_worker_s_that_a_transfer_named(tmp_path: Pat
     assert (job.parent_span_id, job.relationship) == place and "Billing" in (call.worker_id, call.worker_label)
 
 
+def _agent(name: str, body: str = "pass") -> str:
+    return (f'with other.start_as_current_span("run", attributes={{KIND: "AGENT", "gen_ai.agent.name": {name!r}}}):\n'
+            + textwrap.indent(body, "    ") + "\n")
+
+
+@pytest.mark.parametrize("beside", ["alone", "observed", "listed"])
+@pytest.mark.parametrize("ends", [False, True], ids=["never ended", "ended"])
+@pytest.mark.parametrize("order", ["in both, the outer first", "in both, the inner first", "in two inside one another"])
+def test_each_worker_of_a_call_with_crewai_s_span_in_another_s_is_kept(
+    tmp_path: Path, order: str, ends: bool, beside: str
+) -> None:
+    one, two = _agent("W1"), _agent("W2")
+    if order == "in two inside one another":
+        inside = 'with inner("Order 1"):\n' + textwrap.indent('with inner("Order 1"):\n' + textwrap.indent(one, "    ") + two, "    ")
+    else:
+        inside = 'with inner("Order 1"):\n' + textwrap.indent(two, "    ")
+        inside = one + inside if order == "in both, the outer first" else inside + one
+    body = "held = bare()\nheld.__enter__()\n" + inside + ("held.__exit__(None, None, None)\n" if ends else "")
+    runtime = _beside(tmp_path, _IN_ANOTHER + _NOTHING_KEPT + body + "import os\nos._exit(0)\n",
+                      [_observed("look_up", "Order 1", at=time.time())] if beside != "alone" else [])
+    told = [Call(name="look_up", arguments={"order_id": "A-1"}, result="Order 1", at=1.0)] if beside == "listed" else []
+    calls = call_runner.collect_seam_calls(runtime, None, told)
+
+    assert sorted(call.delegated_to for call in calls if call.delegated_to) == ["W1", "W2"]
+    assert len(call_runner.graded_calls(calls)) == 1
+
+
+@pytest.mark.parametrize("where", ["in the outer", "in the inner"])
+@pytest.mark.parametrize("beside", ["alone", "observed"])
+@pytest.mark.parametrize("nested", [False, True], ids=["CrewAI's span alone", "in another's"])
+def test_the_call_of_a_worker_s_stays_in_its_hand_off(tmp_path: Path, nested: bool, beside: str, where: str) -> None:
+    worker = _agent("Billing", 'with bare("ask", input_value=\'{"o": "B"}\', output_value="RB"): pass')
+    inner = 'with inner("Order 1"):\n' + textwrap.indent(worker if where == "in the inner" or not nested else "pass\n", "    ")
+    body = "with bare():\n" + textwrap.indent(inner + (worker if where == "in the outer" else ""), "    ") if nested else inner
+    runtime = _beside(tmp_path, _IN_ANOTHER + _NOTHING_KEPT + body,
+                      [_observed("look_up", "Order 1", at=time.time())] if beside == "observed" else [])
+
+    (ask,) = [call for call in _graded(runtime) if call.name == "ask"]
+
+    assert ask.relationship == "observed" and ask.parent_span_id
+
+
+def test_a_hand_off_of_a_call_that_the_list_names_otherwise_is_no_call_more(tmp_path: Path) -> None:
+    spans = _IN_ANOTHER + _NOTHING_KEPT + 'with bare():\n    with inner("Order 1"):\n' + textwrap.indent(_agent("Billing"), " " * 8)
+    runtime = _beside(tmp_path, spans, [_observed("look_up", "Order 1", at=time.time())])
+    calls = call_runner.collect_seam_calls(runtime, None, [Call(name="search", arguments={"id": "A-1"}, result="Order 1", at=1.0)])
+
+    assert [call.name for call in call_runner.graded_calls(calls)] == ["search"]
+    assert [call.delegated_to for call in calls if call.delegated_to] == ["Billing"]
+
+
+def test_a_control_pass_that_is_put_back_leaves_no_pass_on_the_call(tmp_path: Path) -> None:
+    passing = 'with other.start_as_current_span("run", attributes={\n    KIND: "AGENT", "gen_ai.agent.name": "Billing", "graph.node.parent_id": "Support agent"}): pass\n'
+    body = "".join(f'with bare():\n    with inner("Order {at}", "A-{at}"):\n' + textwrap.indent(passing if at == 1 else "pass", " " * 8)
+                   + "\n" for at in (1, 2))
+    lines = [_observed("look_up", f"Order {at}", {"order_id": f"A-{at}"}, at=float(at)) for at in (1, 2)]
+    runtime = _beside(tmp_path, _IN_ANOTHER + _NOTHING_KEPT + _agent("Support agent", body), lines)
+    calls = call_runner.collect_seam_calls(runtime, None, ())
+
+    assert [(call.delegated_to, call.transferred) for call in calls if call.delegated_to or call.transferred] == [("Billing", True)]
+    assert len(call_runner.graded_calls(calls)) == 2
+
+
+def test_a_hand_off_that_the_list_already_names_is_said_once(tmp_path: Path) -> None:
+    spans = _IN_ANOTHER + _NOTHING_KEPT + 'with bare():\n    with inner("Order 1"):\n' + textwrap.indent(_agent("billing_key"), " " * 8)
+    runtime = _beside(tmp_path, spans, [_observed("look_up", "Order 1", at=time.time())])
+    told = [Call(name="look_up", arguments={"order_id": "A-1"}, result="Order 1", at=1.0, delegated_to="Billing Specialist")]
+    calls = call_runner.collect_seam_calls(runtime, None, told)
+
+    assert [call.delegated_to for call in calls if call.delegated_to] == ["Billing Specialist"]
+
+
+@pytest.mark.parametrize("back", ["Order 1", "Said: order 1"])
+def test_a_hand_off_into_a_list_that_takes_no_call_from_spans_is_kept(tmp_path: Path, back: str) -> None:
+    spans = _IN_ANOTHER + _NOTHING_KEPT + "with bare():\n" + textwrap.indent(_agent("Billing"), "    ") + '    with inner("Order 1"): pass\n'
+    runtime = _beside(tmp_path, spans, [])
+    runtime.metadata["tool_spans_join"] = call_runner.SPANS_INTO_AN_EMPTY_LIST
+    calls = call_runner.collect_seam_calls(runtime, None, [Call(name="look_up", arguments={"order_id": "A-1"}, result=back, at=1.0)])
+
+    assert [(call.result, call.delegated_to) for call in calls] == [(back, "Billing")]
+
+
+@pytest.mark.parametrize("listed", [False, True])
+def test_the_worker_of_a_run_that_outlives_the_span_around_it_is_kept(tmp_path: Path, listed: bool) -> None:
+    body = textwrap.dedent("""
+        outer = other.start_span("look_up", attributes={KIND: "TOOL", "gen_ai.tool.name": "look_up"})
+        held = trace.use_span(outer)
+        held.__enter__()
+        run = inner("Order 1")
+        run.__enter__()
+        one = other.start_as_current_span("run", attributes={KIND: "AGENT", "gen_ai.agent.name": "Billing"})
+        one.__enter__()
+        outer.end()
+        import os
+        os._exit(0)
+    """)
+    runtime = _beside(tmp_path, _IN_ANOTHER + _NOTHING_KEPT + body, [])
+    told = [Call(name="look_up", arguments={"order_id": "A-1"}, result="Order 1", at=1.0)] if listed else []
+
+    assert [call.delegated_to for call in call_runner.collect_seam_calls(runtime, None, told)] == ["Billing"]
+
+
 def test_the_order_of_a_call_s_opened_lines_changes_nothing(tmp_path: Path) -> None:
     runtime = _beside(tmp_path, "pass", [])
     one = {"name": "look", "arguments": "", "output": "", "source": "otel", "scope": "other", "event_id": "o", "at": 10.0,
            "opened": True}
     lines = [{**one, "delegated_to": "Pre"}, {**one, "delegated_to": "Billing", "transfer": True}]
     lines += [{**one, "output": back, "ended_at": at, "inside": {}} for back, at in (("inner", 11.0), ("R1", 12.0))]
-    for some in (lines, lines[:2], lines[2:], lines[1:]):
+    tied = [{**line, "ended_at": 11.0} for line in lines[2:]]
+    for some in (lines, lines[:2], lines[2:], lines[1:], tied):
         read = set()
         for order in itertools.permutations(some):
             (tmp_path / "calls.jsonl").write_text("".join(json.dumps(line) + "\n" for line in order))

@@ -505,13 +505,18 @@ class _ToolSpans:
         tool_id = handing.get_span_context().span_id
         attributes = handing.attributes or {}
         tool = _first(attributes, _TOOL_NAME_KEYS) or handing.name
-        if not tool or tool_id in self._opened_hand_offs:
+        # The run it started in, where that is CrewAI's inside the call's span: each may have a worker.
+        run = self._above(span_id, ("TOOL",), its_call=False)
+        run_id = run.get_span_context().span_id
+        if not tool or run_id in self._opened_hand_offs:
             return
-        self._opened_hand_offs[tool_id] = None
+        self._opened_hand_offs[run_id] = None
         if len(self._opened_hand_offs) > _LAUNCHES_MAX:
             self._opened_hand_offs.popitem(last=False)
         record = self._opened_line(handing, tool_id, tool)
         record["delegated_to"] = name[:256]
+        if run is not handing:
+            record["inside"] = {}
         self._forget_cleared_call()
         _append(self._path, record)
         self._appended = True
@@ -895,7 +900,7 @@ class _ToolSpans:
                 worker = _self_handing(span)
                 if worker:
                     self._self_hand_off(span, span_id, worker, ended=True)
-                handing = self._above(span_id, ("TOOL",))
+                handing = self._above(span_id, ("TOOL",), its_call=False)
                 name = self._agent_name(span)
                 if name:
                     self._confirm_above(span_id, name)
@@ -922,12 +927,6 @@ class _ToolSpans:
                     self._handed.pop(span_id, None)
                     self._passed.discard(span_id)
                 elif outer := self._in_its_call(span):
-                    handed = self._handed.pop(span_id, None)
-                    if handed:
-                        self._handed[outer.get_span_context().span_id] = handed
-                    if span_id in self._passed:
-                        self._passed.discard(span_id)
-                        self._passed.add(outer.get_span_context().span_id)
                     self._inner_ended(span, outer)
                 else:
                     outer = self._above(span_id, ("TOOL",))
@@ -968,24 +967,27 @@ class _ToolSpans:
     def _inner_ended(self, span, outer) -> None:
         """Keep what a CrewAI span recorded for the line of the call it is inside of, and write that line already: it
         stands where the call's own span never ends. `opened` then is of that span: the run inside it ended."""
-        outer_id = outer.get_span_context().span_id
+        outer_id, span_id = (one.get_span_context().span_id for one in (outer, span))
         inner = {"is_error": _failed(span)}
+        # Each hand-off of a run inside, and whether it passed control.
+        own = self._handed.pop(span_id, None)
+        handed = [[own[:256], span_id in self._passed]] if own else []
+        self._passed.discard(span_id)
         for key, keys, flag in _PAYLOADS:
             _payload(inner, key, span, keys, flag)
         if outer_id in self._inner:
             # One inside this one may have kept what it did not.
             _take(inner, span, self._inner[outer_id])
+            handed += self._inner[outer_id].get("handed", [])
+        if handed:
+            inner["handed"] = handed
         self._inner[outer_id] = inner
         name = _first(outer.attributes or {}, _TOOL_NAME_KEYS) or outer.name
         record = self._opened_line(outer, outer_id, name)
         record.update(is_error=inner["is_error"], ended_at=(span.end_time or 0) / 1e9)
         _take(record, outer, inner)
         record["inside"] = _unlike(inner, record)
-        if outer_id in self._handed:
-            record["delegated_to"] = self._handed[outer_id][:256]
-            if outer_id in self._passed:
-                record["transfer"] = True
-        span_id = span.get_span_context().span_id
+        self._hand_off_of(record, outer_id, self._handed.get(outer_id))
         worker = self._worker(span, span_id, self._above(span_id, ("AGENT",)))
         if worker:
             self._made_by(record, span_id, worker)
@@ -1105,12 +1107,9 @@ class _ToolSpans:
             self._made_by(record, span_id, worker)
         if agent is not None:
             record["parent_event_id"] = _hex(agent.get_span_context().span_id)
-        delegated = self._handed.pop(span_id, None)
-        if delegated:
-            record["delegated_to"] = delegated[:256]
-            if span_id in self._passed:
-                record["transfer"] = True
-                record.pop("ended_at")
+        self._hand_off_of(record, span_id, self._handed.pop(span_id, None))
+        if "transfer" in record:
+            record.pop("ended_at")
         self._passed.discard(span_id)
         target = _transfer_target(attributes)
         # The framework's own transfer tool with no recorded target hands control to the next agent run in this run.
@@ -1173,6 +1172,16 @@ class _ToolSpans:
                 else None
             )
         )
+
+    def _hand_off_of(self, record, span_id, name) -> None:
+        """Put the call's hand-off in its line: its span's own, or the first of the runs inside it."""
+        passed = span_id in self._passed
+        if not name and self._inner.get(span_id, {}).get("handed"):
+            name, passed = self._inner[span_id]["handed"][0]
+        if name:
+            record["delegated_to"] = name[:256]
+            if passed:
+                record["transfer"] = True
 
     def _made_by(self, record, span_id, worker) -> None:
         """Say which agent made the call, and the transfer that started it where the tree does not say the place."""
