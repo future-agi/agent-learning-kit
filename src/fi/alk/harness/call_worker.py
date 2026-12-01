@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import faulthandler
 import logging
 import os
@@ -36,7 +37,28 @@ def _call_announcer(fd: int):
             receive_message(channel, limit=MAX_CHANNEL_MESSAGE_BYTES)
 
     async def announce(provider_call_id: str) -> None:
-        await asyncio.to_thread(ask, provider_call_id)
+        loop = asyncio.get_running_loop()
+        answered = loop.create_future()
+
+        def settle(error: Exception | None) -> None:
+            if answered.done():
+                return
+            if error is None:
+                answered.set_result(None)
+            else:
+                answered.set_exception(error)
+
+        def run() -> None:
+            error: Exception | None = None
+            try:
+                ask(provider_call_id)
+            except Exception as exc:
+                error = exc
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(settle, error)
+
+        threading.Thread(target=run, name="call-announcer", daemon=True).start()
+        await answered
 
     return announce
 
