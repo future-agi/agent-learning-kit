@@ -80,14 +80,15 @@ def _choose_bundle(bundle: LocalBundle | None, *, interactive: bool,
     if not bundle or fresh_build:
         return False
     if bundle.stale:
-        print('warning: the source has changed since this bundle was built')
+        print('warning: this bundle was certified from different source files (or with an older ALK); '
+              're-run harness auto locally to re-certify, or use --fresh-build')
     if use_bundle:
         return True
     if interactive:
         return input(f'Upload the existing bundle (built {bundle.built_at}) or do a fresh build '
                      'on the platform? [B/f] ').strip().lower() in ('', 'b')
     if bundle.stale:
-        print('Using a fresh build on the platform because the source has changed.')
+        print('Using a fresh build on the platform because the bundle source fingerprint does not match.')
         return False
     return True
 

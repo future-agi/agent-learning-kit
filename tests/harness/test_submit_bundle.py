@@ -60,13 +60,23 @@ def test_existing_bundle_uploaded_by_default_non_interactive(source, tmp_path, b
     assert (bundle / 'platform-runs/job-1/runs.json').exists()
 
 
-def test_stale_bundle_prompts_and_defaults_to_fresh_in_ci_when_digest_differs(source, tmp_path, bundle, capsys, monkeypatch):
-    (source / 'agent.py').write_text('changed')
+@pytest.mark.parametrize('mismatch', ['changed_source', 'old_fingerprint'])
+def test_stale_bundle_prompts_and_defaults_to_fresh_in_ci_when_digest_differs(source, tmp_path, bundle, capsys, monkeypatch, mismatch):
+    if mismatch == 'changed_source':
+        (source / 'agent.py').write_text('changed')
+    else:
+        manifest = bundle / 'generic-harness/certified-bundle/manifest.json'
+        data = json.loads(manifest.read_text())
+        data['provenance']['source_digest'] = 'b' * 64
+        manifest.write_text(json.dumps(data))
+    message = ('this bundle was certified from different source files (or with an older ALK); '
+               're-run harness auto locally to re-certify, or use --fresh-build')
     assert module.find_local_bundle(bundle, source).stale
     fake = BundleFake()
     assert run(source, tmp_path, fake) == 0
     assert fake.payload['source']['kind'] == 'archive'
-    assert 'source has changed' in capsys.readouterr().out
+    assert message in capsys.readouterr().out
+    assert 'upload_bundle' not in fake.calls
     prompts = []
     monkeypatch.setattr(builtins, 'input', lambda prompt: prompts.append(prompt) or 'f')
     fake = BundleFake()
@@ -74,7 +84,7 @@ def test_stale_bundle_prompts_and_defaults_to_fresh_in_ci_when_digest_differs(so
     assert asyncio.run(module.submit(source=source, out=bundle, name='agent', count=1,
                                     interactive=True, client=fake)) == 1
     assert any('Upload the existing bundle (built ' in p and '[B/f]' in p for p in prompts)
-    assert 'warning: the source has changed since this bundle was built' in capsys.readouterr().out
+    assert message in capsys.readouterr().out
 
 
 @pytest.mark.parametrize('body', [
