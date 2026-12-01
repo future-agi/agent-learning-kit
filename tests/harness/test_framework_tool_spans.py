@@ -3302,9 +3302,19 @@ def test_a_deeply_nested_line_never_loses_the_other_calls(tmp_path: Path, source
         assert "nested" in names
 
 
-@pytest.mark.parametrize("levels", [600, 900])
-def test_a_deeply_nested_call_keeps_its_own_arguments_and_result(tmp_path: Path, levels: int) -> None:
+def _nested(levels: int) -> str:
+    """JSON nested this deeply, where this Python reads it: 3.12 reads 1500 levels, 3.11 does not."""
     deep = "[" * levels + "]" * levels
+    try:
+        json.loads(deep)
+    except RecursionError:
+        pytest.skip("this Python does not read JSON that deep")
+    return deep
+
+
+@pytest.mark.parametrize("levels", [600, 900, 1500])
+def test_a_deeply_nested_call_keeps_its_own_arguments_and_result(tmp_path: Path, levels: int) -> None:
+    deep = _nested(levels)
     (tmp_path / "calls.jsonl").write_text(
         '{"name": "nested", "arguments": {"a": ' + deep + ', "of": "x\\u0000y"}, "output": ' + deep + ', "at": 2.0}\n'
     )
@@ -3319,8 +3329,9 @@ def test_a_deeply_nested_call_keeps_its_own_arguments_and_result(tmp_path: Path,
         assert count == levels - 1
 
 
-def test_good_arguments_stay_where_only_the_result_is_nested_deeply(tmp_path: Path) -> None:
-    deep = "[" * 900 + "]" * 900
+@pytest.mark.parametrize("levels", [900, 1500])
+def test_good_arguments_stay_where_only_the_result_is_nested_deeply(tmp_path: Path, levels: int) -> None:
+    deep = _nested(levels)
     line = {"name": "look_up", "arguments": '{"order_id": "A-1"}', "output": deep, "source": "otel", "at": 1.0}
     (tmp_path / "calls.jsonl").write_text(json.dumps(line) + "\n")
 

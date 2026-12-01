@@ -579,6 +579,8 @@ def test_on_the_callback_route_a_lent_parent_never_takes_a_call_out_of_the_grade
     assert len(graded_calls(on)) == 2
     assert [call.delegated_to for call in on] == ["", "Worker"]
     assert [call.runtime_ids.get("parent_event_id") for call in on] == [None, None]
+    # The span joined the second call, so it was there to lend.
+    assert on[1].ended_at == 6.5 and SPAN in on[1].seen_by
 
 
 def test_on_the_callback_route_a_lent_hand_off_mark_stays_on_a_call_it_does_not_take_out(tmp_path) -> None:
@@ -617,6 +619,8 @@ def test_the_reading_ends_and_crewai_s_spans_change_no_graded_call_of_it(tmp_pat
         signal.signal(signal.SIGALRM, before)
 
     assert _graded(with_crewai) == _graded(without)
+    # Three were made. The call that the other tracer's span adds takes the one with a mark of its own off the list, as
+    # with no observer: a known limit, and no lend.
     assert len(graded_calls(without)) == 2
 
 

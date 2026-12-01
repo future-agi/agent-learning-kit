@@ -3413,7 +3413,8 @@ def _merge_beside_observer(calls: list[Call], from_spans: list[Call], written: l
 
 def _others_first(calls: list[Call], from_spans: list[Call]) -> tuple[list[Call], list[Call]]:
     """The calls joined with every other tracer's spans, as where the observer recorded nothing, and CrewAI's spans,
-    still to be joined: none of those takes the place of another's."""
+    still to be joined: none of those takes the place of another's. A call they add can take one that has a hand-off
+    mark and a parent of its own out of the graded list, as it does with no observer: only a lend is put back."""
     others = [span for span in from_spans if not _lends_beside_observer(span)]
     return list(_merged(calls, others)), [span for span in from_spans if _lends_beside_observer(span)]
 
