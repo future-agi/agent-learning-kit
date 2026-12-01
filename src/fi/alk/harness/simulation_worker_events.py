@@ -92,7 +92,7 @@ _TOOL_RESULT_KEYS = (
 )
 # traceAI's CrewAI instrumentor puts a tool's arguments in an object that also names the tool, writes the result as
 # JSON, and puts one of these where it withheld a value.
-_CREWAI_SCOPE = "traceai_crewai"
+CREWAI_SCOPE = "traceai_crewai"
 _CREWAI_CALL = {"tool_name", "tool_args"}
 _CREWAI_WITHHELD = (
     "__REDACTED__",
@@ -203,12 +203,6 @@ def _hex(span_id) -> str:
     return format(span_id, "016x")
 
 
-def _scope(span) -> dict:
-    """The name of the tracer that made the span, for a line to carry."""
-    name = getattr(getattr(span, "instrumentation_scope", None), "name", None)
-    return {"scope": name[:256]} if isinstance(name, str) and name else {}
-
-
 def _bounded(record, key, value, flag) -> None:
     """Keep at most the payload limit of ``value``, and say when some of it was left out."""
     record[key] = value[:_PAYLOAD_MAX]
@@ -216,35 +210,55 @@ def _bounded(record, key, value, flag) -> None:
         record[flag] = True
 
 
+def _scope(span) -> dict:
+    """The name of the tracer that made the span, for a line to carry."""
+    name = getattr(getattr(span, "instrumentation_scope", None), "name", None)
+    return {"scope": name[:256]} if isinstance(name, str) and name else {}
+
+
 def _payload(record, key, span, keys, flag) -> None:
     """Put a tool span's arguments or result in the record, as the tool itself was given or gave them."""
     value = _first(span.attributes or {}, keys) or ""
-    if _scope(span).get("scope") == _CREWAI_SCOPE:
-        if any(marker in value for marker in _CREWAI_WITHHELD):
-            # Not whole: nothing to hold against what another tracer recorded of this call.
-            record[flag] = True
+    if _scope(span).get("scope") == CREWAI_SCOPE:
         value = _crewai_payload(value, keys is _TOOL_ARGUMENT_KEYS)
+        if crewai_withheld(value):
+            # Not whole: what was withheld is not held against what another tracer recorded of this call.
+            record[flag] = True
     _bounded(record, key, value, flag)
 
 
 def _crewai_payload(value, arguments):
+    """The arguments out of the object that names the tool, and text out of its JSON; anything else as it came."""
     try:
         read = json.loads(value)
-        if arguments:
-            if not (isinstance(read, dict) and set(read) == _CREWAI_CALL):
-                return value
+        if arguments and isinstance(read, dict) and set(read) == _CREWAI_CALL:
             read = read["tool_args"]
-        if read is None:
-            return ""
-        if not isinstance(read, str):
-            return json.dumps(read)
-        # Out of its JSON, text may hold what cannot be stored: a NUL is left out (as in `_first`), and half of a
-        # surrogate pair leaves the value as it was written.
-        read = read.replace("\x00", "")
-        read.encode("utf-8")
-        return read
+            if read is None:
+                return ""
+            return read if isinstance(read, str) else json.dumps(read)
+        return read if isinstance(read, str) and not arguments else value
     except (ValueError, RecursionError):
         return value
+
+
+def crewai_withheld(value) -> bool:
+    """Whether the instrumentor withheld ``value`` or any value in it, in text that holds JSON too."""
+    ahead = [value]
+    while ahead:
+        one = ahead.pop()
+        if isinstance(one, dict):
+            ahead.extend(one.values())
+        elif isinstance(one, list):
+            ahead.extend(one)
+        elif isinstance(one, str):
+            if one in _CREWAI_WITHHELD:
+                return True
+            if one.lstrip()[:1] in ("{", "[", '"'):
+                try:
+                    ahead.append(json.loads(one))
+                except (ValueError, RecursionError):
+                    pass
+    return False
 
 
 def _transfer_target(attributes):
@@ -737,6 +751,9 @@ class _ToolSpans:
             and "." not in agent.name
         ):
             return agent.name
+        if _scope(agent).get("scope") == CREWAI_SCOPE:
+            # Its agent spans name no agent, and the tool above one is no worker.
+            return None
         handing = self._above(agent.get_span_context().span_id, ("TOOL",))
         if handing is not None:
             return _first(handing.attributes or {}, _TOOL_NAME_KEYS) or handing.name
