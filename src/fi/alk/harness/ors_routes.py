@@ -209,6 +209,7 @@ def ors_router(
         try:
             return ors_adapter.create_episode(session, episode)
         except OrsError as exc:
+            episode.close()  # a concurrent /create won the session, so nothing else will release this world
             raise _refuse(exc) from exc
 
     @router.get("/{environment}/prompt")

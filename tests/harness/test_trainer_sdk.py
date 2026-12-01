@@ -16,7 +16,6 @@ from fi.alk.trainer import (
     ActionAmbiguous,
     BackendStarting,
     RequestsTransport,
-    Episode,
     EpisodeResult,
     TrainerError,
     episode,
@@ -360,6 +359,32 @@ def test_tasks_returns_opaque_handles() -> None:
         api_key="k", secret_key="s", transport=transport,
     )
     assert handles == ["h1", "h2"]
+
+
+def test_a_failed_release_still_returns_the_reward() -> None:
+    class _Undeletable(_Transport):
+        def request(self, method, url, *, headers, json_body=None):
+            if url.endswith("/delete"):
+                return 503, {"detail": "busy"}
+            return super().request(method, url, headers=headers, json_body=json_body)
+
+    with _open(_Undeletable()) as open_episode:
+        with pytest.warns(UserWarning, match="graded but not released"):
+            result = open_episode.finish()
+    assert (result.reward, result.graded) == (1.0, True)
+
+
+def test_a_dropped_stream_is_ambiguous_not_a_crash(monkeypatch) -> None:
+    import requests
+
+    transport = trainer_module.RequestsTransport()
+
+    def dropped(*args, **kwargs):
+        raise requests.ReadTimeout("read timed out")
+
+    monkeypatch.setattr(transport._session, "request", dropped)
+    with pytest.raises(ActionAmbiguous, match="dropped"):
+        list(transport.stream("POST", "https://x.invalid/e/call", headers={}, json_body={}))
 
 
 def test_a_gone_session_says_it_was_already_closed() -> None:

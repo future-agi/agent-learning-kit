@@ -63,7 +63,8 @@ _TERMINAL_DESCRIPTION = (
     "The message is not used: grading reads what happened in the world."
 )
 # The customer ending the conversation ends the episode, either way it ended.
-_CUSTOMER_LEFT = frozenset({EndReason.CUSTOMER_DONE, EndReason.CUSTOMER_GAVE_UP})
+# A conversation that ended on a line to the customer: they left, or it ran out of turns.
+_CONVERSATION_OVER = frozenset({EndReason.CUSTOMER_DONE, EndReason.CUSTOMER_GAVE_UP, EndReason.STEP_LIMIT})
 
 # A release that cannot grade an episode yet yields no decision; that is an ungraded trial.
 _UNGRADED = Decision(
@@ -430,8 +431,8 @@ def _run_tool(
     if not public.ok:
         return run_tool_error(public.error or "refused")
     blocks = [{"type": "text", "text": json.dumps(public.output)}]
-    if episode.observe().end_reason in _CUSTOMER_LEFT:
-        # The customer ended the conversation, so this line is the episode's last: grade now and
+    if episode.observe().end_reason in _CONVERSATION_OVER:
+        # The conversation is over, so this line is the episode's last: grade now and
         # put the reward on it, as a stock client expects, rather than refusing its next call.
         return _finish(session, episode, grade, blocks)
     return run_tool_success(blocks)

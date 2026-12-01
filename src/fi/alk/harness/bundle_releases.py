@@ -363,6 +363,7 @@ class BundleReleases:
                 catalogue=release.tools,
                 customer=customer,
                 speech_tool=speech or "say",
+                turn_limit=max(1, scenario.max_turns) if customer is not None else None,
                 release=world.close,
             )
         except BaseException:
@@ -462,5 +463,6 @@ class BundleReleases:
         try:
             held, why = settled(self._judge(goal, world, calls, messages=messages, scenario=scenario))
         except Exception:  # noqa: BLE001 - an unusable judge leaves the sub-goal undecided, never failed
+            _log.warning("judging %s failed; it stays undecided", goal.name, exc_info=True)
             return None, ""
         return held, why
