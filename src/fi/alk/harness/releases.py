@@ -1756,7 +1756,7 @@ def seal_suite_release(
     _check_simulator_prompt(root)
     from .suite_splits import sealed_splits
 
-    splits = sealed_splits(root, name, loaded, parent[0] if parent else None)
+    splits = sealed_splits(root, name, loaded, parent)
     (root / PROOFS).unlink(missing_ok=True)
     proofs = _prove_all(root, environment_root, policy, profile, loaded)
     if not postgres_dsn and any(
@@ -1788,7 +1788,8 @@ def seal_suite_release(
     )
     from .scenario_source import _presented
 
-    (root / SPLITS).write_bytes(splits)
+    if splits is not None:
+        (root / SPLITS).write_bytes(splits)
     (root / PROVISION).write_text(
         json.dumps(
             {
@@ -1851,9 +1852,9 @@ def load_suite_release(root: str | Path) -> SuiteReleaseV1:
     _check_suite_contents(root, suite.scenarios, parent=None)
     from .suite_splits import read_splits
 
-    # A derived suite's inherited split may name scenarios it removed. A release sealed before
-    # splits has no file and still loads; `split_suite` computes its split.
-    read_splits(root, None if suite.parent else {entry.key for entry in suite.scenarios})
+    # The split may name scenarios the suite no longer has: a split is kept once decided. A
+    # release sealed before splits has no file and still loads.
+    read_splits(root)
     proofs = _read_json(root / PROOFS, "suite_release_invalid")
     if proofs.get("environment") != suite.environment.digest or set(
         proofs.get("scenarios") or {}
