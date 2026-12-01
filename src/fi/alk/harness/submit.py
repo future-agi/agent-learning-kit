@@ -329,14 +329,24 @@ async def submit(*, source: Path, out: Path, name: str, count: int,
         step = 'download'
         if reuse_output:
             out = out / 'platform-runs' / job_id
-        if _mode.current().telemetry is not _mode.Telemetry.OFF:
-            out.parent.mkdir(parents=True, exist_ok=True)
-            with tempfile.TemporaryDirectory(prefix='.alk-submit-', dir=out.parent) as temporary:
-                staged = Path(temporary) / 'results'
+        from .sessions import record_run
+
+        host = os.environ.get('HARNESS_PLATFORM_URL') or os.environ.get('FI_BASE_URL') or 'https://api.futureagi.com'
+        url = f'{host.rstrip("/")}/simulate/api/harness-jobs/{job_id}/'
+        bundle_digest = bundle.digest if selected else _get(_get(document.get('job', {}), 'metadata', {}), 'bundle_digest')
+        if not isinstance(bundle_digest, str) or not re.fullmatch(r'sha256:[0-9a-f]{64}', bundle_digest):
+            bundle_digest = None
+        out.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix='.alk-submit-', dir=out.parent) as temporary:
+            staged = Path(temporary) / 'results'
+            if _mode.current().telemetry is not _mode.Telemetry.OFF:
                 _download(client, document, staged)
-                # Rename on the same filesystem publishes the complete reading at once.
-                # An existing nonempty output (including a concurrent writer) is never replaced.
-                staged.replace(out)
+            record_run(staged, identifier=out.name, name=name, source=source, where='platform',
+                       stage='completed', bundle_digest=bundle_digest,
+                       job_id=job_id, url=url)
+            # Publish results and provenance together; preserve any existing reading.
+            staged.replace(out)
+        print(f'Platform run: {url} · local record: {out}')
         return 2 if document['status'].get('failed_scenarios') else 0
     except Exception as exc:
         failure = exc if isinstance(exc, SubmitError) else SubmitError(step)

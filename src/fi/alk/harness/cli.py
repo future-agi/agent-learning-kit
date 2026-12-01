@@ -1075,6 +1075,9 @@ async def _auto(args: argparse.Namespace) -> int:
                 run_model=getattr(args, "run_model", None),
                 adjustments_path=Path(adjustments) if adjustments else None,
             )
+            from .sessions import record_run
+
+            record_run(destination, name=name, source=source, where='local', stage=status.stage.value)
             if status.stage is HarnessStage.COMPLETED:
                 return 2 if status.detail == "agent checks failed" else 0
             # Repair hides the specific code (the live gate ended generic), so key on the source shape.
@@ -1573,6 +1576,9 @@ async def _auto_stages(
         print(f"\nautomatic authoring complete: {destination}")
         return 0
 
+    from .sessions import record_run
+
+    record_run(destination, name=name, source=source, where='local', stage='completed')
     from .artifacts import ArtifactIntegrityError, seal_artifacts
 
     emit("harness.stage.started", "uploading_artifacts")
@@ -1652,10 +1658,24 @@ def _add_mode_flags(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--local-only", action="store_true")
 
 
+async def _sessions(args: argparse.Namespace) -> int:
+    from .sessions import listed_runs
+
+    for session in listed_runs(Path(args.out) if args.out else None):
+        details = ' '.join(str(value) for value in (session.bundle_digest, session.job_id, session.url) if value)
+        print(f'[{session.where}] {session.id} {session.agent} {session.stage} {details}'.rstrip())
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="agent-harness", description=__doc__)
     # Talking to it is the way in, so that is what happens when you just start it.
     sub = parser.add_subparsers(dest="stage", required=False)
+    listing = sub.add_parser('sessions', aliases=['list'], help='list local and platform runs')
+    listing.add_argument('action', nargs='?', choices=['list'])
+    listing.add_argument('--out', help='session root (defaults to artifacts/sessions)')
+    listing.set_defaults(run=_sessions)
+
 
     understand = sub.add_parser(
         "understand", help="read an agent and produce its contract"
@@ -1856,6 +1876,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if getattr(args, "run", None) is None:
         args = parser.parse_args([*(argv or []), "chat"])
+    if args.run is _sessions:
+        return asyncio.run(args.run(args))
     from fi.alk import _mode
 
     execution = getattr(args, "on", None)

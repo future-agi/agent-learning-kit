@@ -209,7 +209,8 @@ def test_telemetry_off_submits_without_copying(source, tmp_path, monkeypatch):
     fake = Fake()
     assert run(source, tmp_path, fake) == 0
     assert 'create' in fake.calls and 'get' in fake.calls and 'download' not in fake.calls
-    assert not (tmp_path / 'out').exists()
+    assert (tmp_path / 'out/session.json').is_file()
+    assert not (tmp_path / 'out/runs.json').exists()
 
 
 def test_missing_sdk_exits_2(source, tmp_path, monkeypatch, capsys):
