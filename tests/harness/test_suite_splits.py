@@ -120,7 +120,7 @@ def test_split_suite_reads_the_sealed_split(built):
     plan = split_suite(built / "suite")
     assert dict(plan.splits) == _declared(built / "suite")
     assert dict(plan.assign) == {}
-    assert plan.counts["test"] == splits.target_held_size(len(plan.splits))
+    assert plan.counts["test"] == splits.target_test_size(len(plan.splits))
 
 
 def test_the_same_split_seals_byte_for_byte(built, tmp_path):

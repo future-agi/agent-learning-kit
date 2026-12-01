@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from fi.alk import splits
-from fi.alk.splits import Task, plan, target_held_size
+from fi.alk.splits import Task, plan, target_test_size
 
 CASES = json.loads((Path(__file__).parent / "fixtures" / "split_cases.json").read_text())
 
@@ -22,7 +22,7 @@ def suite(n: int, cats: int = 5, prefix: str = "k") -> list[Task]:
     return [Task(f"{prefix}{i:03d}", f"c{i % cats}") for i in range(n)]
 
 
-def held_in(tasks, splits, cat):
+def in_test(tasks, splits, cat):
     return sum(1 for t in tasks if t.category == cat and splits[t.key] == "test")
 
 
@@ -68,20 +68,20 @@ def test_a_lone_single_task_category_stays_in_train():
 def test_single_task_categories_split_as_one_group():
     tasks = [Task(f"s{i}", f"solo{i}") for i in range(20)]
     p = plan(tasks, {}, seed="s")
-    assert p.counts["test"] == target_held_size(20) == 6
+    assert p.counts["test"] == target_test_size(20) == 6
     assert p.counts["train"] == 14
 
 
 def test_first_lock_follows_category_sizes():
     tasks = [Task(f"a{i}", "big") for i in range(70)] + [Task(f"b{i}", "small") for i in range(30)]
     p = plan(tasks, {}, seed="s")
-    assert (held_in(tasks, p.splits, "big"), held_in(tasks, p.splits, "small")) == (21, 9)
+    assert (in_test(tasks, p.splits, "big"), in_test(tasks, p.splits, "small")) == (21, 9)
 
 
 def test_a_first_lock_puts_every_category_in_test():
     tasks = suite(60, cats=6)
     p = plan(tasks, {}, seed="s")
-    assert all(held_in(tasks, p.splits, f"c{i}") >= 1 for i in range(6))
+    assert all(in_test(tasks, p.splits, f"c{i}") >= 1 for i in range(6))
 
 
 def test_a_new_category_on_a_full_split_takes_one_test_task():
@@ -89,7 +89,7 @@ def test_a_new_category_on_a_full_split_takes_one_test_task():
     first = plan(old, {}, seed="s")
     new = [Task(f"n{i}", "fresh") for i in range(2)]  # target 18 -> 19: one seat, spent on coverage
     p = plan(old + new, first.splits, seed="s")
-    assert held_in(new, p.splits, "fresh") == 1
+    assert in_test(new, p.splits, "fresh") == 1
 
 
 def test_coverage_never_takes_a_categorys_only_train_task():
@@ -102,7 +102,7 @@ def test_coverage_never_takes_a_categorys_only_train_task():
 
 def test_an_empty_suite_plans_nothing_without_dividing_by_zero():
     p = plan([], {}, seed="s")
-    assert (dict(p.splits), dict(p.assign), p.held_target) == ({}, {}, 0)
+    assert (dict(p.splits), dict(p.assign), p.test_target) == ({}, {}, 0)
     assert p.counts == {"train": 0, "test": 0}
 
 
@@ -140,8 +140,8 @@ def test_the_constants_are_platforms():
 
 
 @pytest.mark.parametrize(("size", "target"), [(0, 0), (13, 4), (200, 60), (300, 60), (301, 61), (1000, 200)])
-def test_the_held_target_flips_branch_around_the_large_floor(size, target):
-    assert target_held_size(size) == target
+def test_the_test_target_flips_branch_around_the_large_floor(size, target):
+    assert target_test_size(size) == target
 
 
 @pytest.mark.parametrize("case", CASES, ids=[c["name"] for c in CASES])
@@ -150,4 +150,4 @@ def test_matches_platforms_recorded_output(case):
     p = plan(tasks, case["assigned"], seed=case["seed"])
     assert dict(p.splits) == case["expected"]
     assert dict(p.counts) == case["expected_counts"]
-    assert p.held_target == case["expected_held_target"]
+    assert p.test_target == case["expected_held_target"]

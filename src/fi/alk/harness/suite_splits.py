@@ -12,7 +12,7 @@ import json
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-from fi.alk.splits import RULE, TEST, TRAIN, SplitPlan, Task, plan, target_held_size
+from fi.alk.splits import RULE, TEST, TRAIN, SplitPlan, Task, plan, target_test_size
 
 from .catalogue import load_catalogue
 from .folder import read_folder
@@ -132,5 +132,5 @@ def split_suite(suite_root: str | Path) -> SplitPlan:
         splits=splits,
         assign={},
         counts={name: values.count(name) for name in (TRAIN, TEST)},
-        held_target=target_held_size(len(splits)),
+        test_target=target_test_size(len(splits)),
     )

@@ -33,7 +33,7 @@ def load_oracle(path: str):
 
 
 def make_case(rng: random.Random, size: int, n_cats: int, single: int, assigned_frac: float,
-              held_frac: float = 0.3) -> dict:
+              test_frac: float = 0.3) -> dict:
     """``single`` of the categories are single-task, ``n_cats`` of the rest share the bulk
     (n_cats may be 0 for blank-category suites)."""
     cats = [f"c{i}" for i in range(n_cats)]
@@ -50,7 +50,7 @@ def make_case(rng: random.Random, size: int, n_cats: int, single: int, assigned_
     assigned = {}
     for t in tasks:
         if rng.random() < assigned_frac:
-            assigned[t["key"]] = "test" if rng.random() < held_frac else "train"
+            assigned[t["key"]] = "test" if rng.random() < test_frac else "train"
     return {"seed": f"seed-{rng.randrange(10**6)}", "tasks": tasks, "assigned": assigned}
 
 
@@ -64,7 +64,7 @@ def oracle_run(oracle, case: dict) -> dict:
         "splits": {back[k]: v for k, v in p.splits.items()},
         "assign": {back[k]: v for k, v in p.assign.items()},
         "counts": {"train": p.train, "test": p.test},
-        "held_target": p.test_target,
+        "test_target": p.test_target,
     }
 
 
@@ -72,14 +72,14 @@ def ours_run(case: dict) -> dict:
     tasks = [splits.Task(t["key"], t["category"]) for t in case["tasks"]]
     p = splits.plan(tasks, case["assigned"], seed=case["seed"])
     return {"splits": dict(p.splits), "assign": dict(p.assign),
-            "counts": dict(p.counts), "held_target": p.held_target}
+            "counts": dict(p.counts), "test_target": p.test_target}
 
 
 def random_cases(n: int):
     rng = random.Random(20260130)
     for i in range(n):
         if i % 3 == 2:
-            # Dense categories: more groups than held seats, so `_seats`' uncovered
+            # Dense categories: more groups than test seats, so `_seats`' uncovered
             # ordering decides which groups get one. The spread below almost never
             # reaches that branch, because `ceil(share * size)` seats cover every
             # group once the suite is large relative to its category count. A
@@ -111,11 +111,11 @@ FIXTURE_SHAPES = [  # (name, size, n_cats, single, assigned_frac)
 
 def fixture_cases(oracle) -> list[dict]:
     out = []
-    for i, (name, size, cats, single, frac, *held) in enumerate(FIXTURE_SHAPES):
-        case = make_case(random.Random(1000 + i), size, cats, single, frac, *held)
+    for i, (name, size, cats, single, frac, *test_frac) in enumerate(FIXTURE_SHAPES):
+        case = make_case(random.Random(1000 + i), size, cats, single, frac, *test_frac)
         r = oracle_run(oracle, case)
         out.append({"name": name, **case, "expected": r["splits"],
-                    "expected_counts": r["counts"], "expected_held_target": r["held_target"]})
+                    "expected_counts": r["counts"], "expected_held_target": r["test_target"]})
     return out
 
 
