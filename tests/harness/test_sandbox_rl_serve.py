@@ -88,8 +88,13 @@ def test_the_roster_is_the_split_not_a_computed_one(client, sandbox_root, roster
 
 
 def test_a_sandbox_serves_one_environment_and_refuses_a_second_load(client, sandbox_root, roster):
-    assert _serve(client, sandbox_root, roster).status_code == 200
-    assert _serve(client, sandbox_root, roster).status_code == 409
+    first = _serve(client, sandbox_root, roster)
+    assert first.status_code == 200
+    # The same request again is Platform retrying a lost response: it gets the same answer.
+    again = _serve(client, sandbox_root, roster)
+    assert (again.status_code, again.json()) == (200, first.json())
+    inverted = {key: "test" if split == "train" else "train" for key, split in roster.items()}
+    assert _serve(client, sandbox_root, inverted).status_code == 409
 
 
 def test_a_bundle_outside_the_sandbox_root_is_refused(client, sandbox_root, roster, tmp_path):

@@ -49,10 +49,6 @@ from .episode_driver import (
 )
 from .terminal_verdict import REWARD_DEFINITION, Decision, Status, reward_for
 
-# The spec's own limits, carried here so a caller does not have to rediscover them.
-SESSION_IDLE_SECONDS = 15 * 60
-# A completed action's result stays replayable for this long, for a dropped connection.
-RESULT_LINGER_SECONDS = 60
 # Responses above this are split across `chunk` events before `end`.
 CHUNK_BYTES = 4096
 
@@ -67,7 +63,8 @@ _TERMINAL_DESCRIPTION = (
     "The message is not used: grading reads what happened in the world."
 )
 # The customer ending the conversation ends the episode, either way it ended.
-_CUSTOMER_LEFT = frozenset({EndReason.CUSTOMER_DONE, EndReason.CUSTOMER_GAVE_UP})
+# A conversation that ended on a line to the customer: they left, or it ran out of turns.
+_CONVERSATION_OVER = frozenset({EndReason.CUSTOMER_DONE, EndReason.CUSTOMER_GAVE_UP, EndReason.STEP_LIMIT})
 
 # A release that cannot grade an episode yet yields no decision; that is an ungraded trial.
 _UNGRADED = Decision(
@@ -159,14 +156,6 @@ class SessionStore:
 # --- discovery -------------------------------------------------------------------------
 
 
-def health() -> dict[str, Any]:
-    return {"status": "ok"}
-
-
-def list_environments(names: list[str]) -> list[str]:
-    return list(names)
-
-
 def splits_response(splits: list[Split]) -> list[dict[str, Any]]:
     return [{"name": one.name, "type": one.type.value} for one in splits]
 
@@ -178,11 +167,6 @@ def tasks_response(env_name: str, handles: list[str]) -> dict[str, Any]:
     `/create`, so nothing a caller holds can be substituted for them.
     """
     return {"env_name": env_name, "tasks": list(handles)}
-
-
-def task_range(handles: list[str], start: int | None, stop: int | None) -> list[str]:
-    """A slice of a split's handles, with Python slice semantics, as the spec specifies."""
-    return handles[start:stop]
 
 
 def prompt_blocks(observation: PublicObservation) -> list[dict[str, Any]]:
@@ -291,14 +275,17 @@ def delete_episode(store: SessionStore, sid: str | None) -> dict[str, Any]:
 
     The reference client calls this in a `finally`, and again from its dead-session teardown,
     so it must be idempotent; a refusal on a clean shutdown helps no one. It no longer carries
-    the reward, which the terminal tool returns. Freezing is a no-op on a finished episode.
+    the reward, which the terminal tool returns. The world is released here: a deleted session
+    keeps only its id, for the 410 a late retry gets.
     """
     if not sid:
         raise OrsError(400, "missing X-Session-ID header")
     session = store.get(sid)
     if session is not None and not session.deleted:
         if session.episode is not None:
-            session.episode.freeze()
+            session.episode.close()
+        session.episode = None
+        session.results.clear()
         session.deleted = True
     return {"sid": sid}
 
@@ -444,8 +431,8 @@ def _run_tool(
     if not public.ok:
         return run_tool_error(public.error or "refused")
     blocks = [{"type": "text", "text": json.dumps(public.output)}]
-    if episode.observe().end_reason in _CUSTOMER_LEFT:
-        # The customer ended the conversation, so this line is the episode's last: grade now and
+    if episode.observe().end_reason in _CONVERSATION_OVER:
+        # The conversation is over, so this line is the episode's last: grade now and
         # put the reward on it, as a stock client expects, rather than refusing its next call.
         return _finish(session, episode, grade, blocks)
     return run_tool_success(blocks)

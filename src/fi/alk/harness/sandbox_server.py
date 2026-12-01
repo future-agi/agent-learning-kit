@@ -2765,11 +2765,13 @@ class _ServedReleases:
 
     def __init__(self) -> None:
         self._loaded: Any | None = None
+        self._request: ServeRequest | None = None
         self._lock = threading.Lock()
 
     def serve(self, root: Path, request: ServeRequest) -> dict[str, Any]:
         from .bundle_releases import BundleReleases
         from .episode_customer import StageCustomer
+        from .joint_judge import judge_sub_goals_jointly
         from .releases import ReleaseError
 
         bundle = Path(request.bundle_root).resolve()
@@ -2783,6 +2785,8 @@ class _ServedReleases:
             # One locked environment per sandbox, fixed once served, so a session cannot be
             # repointed at another release halfway through.
             if self._loaded is not None:
+                if request == self._request:
+                    return self._summary(request.environment)  # a retry after a lost response
                 raise HTTPException(status_code=409, detail="this sandbox is already serving")
             try:
                 loaded = BundleReleases(
@@ -2790,6 +2794,7 @@ class _ServedReleases:
                     rosters={request.environment: request.roster},
                     # The trainer's model is the agent; the person it serves is the hosted chat customer.
                     customer=StageCustomer.for_scenario,
+                    joint_judge=judge_sub_goals_jointly,
                 )
             except ReleaseError as exc:
                 raise HTTPException(status_code=400, detail=f"{exc.code}: {exc.detail}") from exc
@@ -2798,12 +2803,12 @@ class _ServedReleases:
                     status_code=400,
                     detail=f"bundle holds {loaded.environments()}, not {request.environment!r}",
                 )
-            self._loaded = loaded
-        tasks = sum(
-            len(loaded.task_handles(request.environment, split.name))
-            for split in loaded.splits(request.environment)
-        )
-        return {"environment": request.environment, "tasks": tasks}
+            self._loaded, self._request = loaded, request
+        return self._summary(request.environment)
+
+    def _summary(self, environment: str) -> dict[str, Any]:
+        tasks = sum(len(self._loaded.task_handles(environment, split.name)) for split in self._loaded.splits(environment))
+        return {"environment": environment, "tasks": tasks}
 
     def _served(self) -> Any:
         if self._loaded is None:

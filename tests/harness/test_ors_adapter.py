@@ -24,11 +24,9 @@ from fi.alk.harness.ors_adapter import (
     create_session,
     delete_episode,
     grading_status,
-    health,
     ping,
     prompt_blocks,
     splits_response,
-    task_range,
     tasks_response,
     terminal_output,
     tools_response,
@@ -104,10 +102,6 @@ def _new(store: SessionStore):
 # --- discovery -------------------------------------------------------------------------
 
 
-def test_health_and_environments() -> None:
-    assert health() == {"status": "ok"}
-
-
 def test_splits_carry_their_type_and_default_to_validation() -> None:
     body = splits_response([Split("train", SplitType.TRAIN), Split("holdout")])
     assert body == [
@@ -120,13 +114,6 @@ def test_tasks_are_opaque_handles_only() -> None:
     """A caller must never hold anything that could substitute for the real task."""
     body = tasks_response("retail-returns", ["h1", "h2"])
     assert body == {"env_name": "retail-returns", "tasks": ["h1", "h2"]}
-
-
-def test_task_range_uses_python_slice_semantics() -> None:
-    handles = ["a", "b", "c", "d"]
-    assert task_range(handles, 1, 3) == ["b", "c"]
-    assert task_range(handles, None, 2) == ["a", "b"]
-    assert task_range(handles, 2, None) == ["c", "d"]
 
 
 def test_the_prompt_is_blocks_and_includes_dialogue_so_far() -> None:
@@ -439,3 +426,17 @@ def test_delete_is_idempotent_and_carries_no_grade() -> None:
     assert delete_episode(store, "unknown") == {"sid": "unknown"}
     with pytest.raises(OrsError):
         delete_episode(store, None)
+
+
+def test_delete_releases_the_world_once_and_keeps_only_the_id() -> None:
+    store = SessionStore()
+    session = _new(store)
+    released: list[str] = []
+    episode = _episode()
+    episode.release = lambda: released.append("world")
+    create_episode(session, episode)
+    delete_episode(store, session.sid)
+    delete_episode(store, session.sid)
+    assert released == ["world"]
+    assert episode.observe().closed
+    assert store.get(session.sid).episode is None

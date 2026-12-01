@@ -46,6 +46,7 @@ from __future__ import annotations
 import json
 import time
 import uuid
+import warnings
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, Iterator, Mapping, Protocol
@@ -57,6 +58,8 @@ from .config import current_config, get_api_key, get_secret_key
 # Our own field on a terminal result, carrying what the standard cannot express.
 GRADING_FIELD = "futureagi_grading"
 _DEFAULT_TIMEOUT = 60.0
+# An action's stream can be silent while it runs: the terminal tool sends nothing until judging ends.
+_STREAM_READ_TIMEOUT = 600.0
 
 # Platform's RL front door. The default address is the configured API URL plus this prefix; a
 # `base_url` you pass yourself is the whole root and is used exactly as given.
@@ -172,13 +175,25 @@ class RequestsTransport:
     def stream(
         self, method: str, url: str, *, headers: Mapping[str, str], json_body: Any = None
     ) -> Iterator[tuple[str, str]]:
-        """Server-sent events, yielded as (event name, raw data) as they arrive."""
+        """Server-sent events, yielded as (event name, raw data) as they arrive.
+
+        A connection that drops or times out mid-stream is ambiguous, since the action may have
+        landed: ``Episode.reconnect`` re-sends it under the same id.
+        """
+        try:
+            yield from self._events(method, url, headers=headers, json_body=json_body)
+        except requests.RequestException as exc:
+            raise ActionAmbiguous(f"the connection dropped before the result arrived: {exc}") from exc
+
+    def _events(
+        self, method: str, url: str, *, headers: Mapping[str, str], json_body: Any
+    ) -> Iterator[tuple[str, str]]:
         with self._session.request(
             method,
             url,
             headers={**headers, "Accept": "text/event-stream"},
             json=json_body,
-            timeout=self.timeout,
+            timeout=(self.timeout, max(self.timeout, _STREAM_READ_TIMEOUT)),
             stream=True,
         ) as response:
             if (starting := _starting(response.status_code, response.headers)) is not None:
@@ -334,7 +349,7 @@ class Episode:
         Returns ``None`` when nothing has been sent yet. If the first request landed, the
         service replays its result and does not act again; if it never arrived, the service
         runs it now, once. Either way the action happens exactly once. The service keeps a
-        completed result only briefly, so this is for an immediate retry, not for history.
+        completed result until the episode is finished, so this is for a retry, not for history.
         """
         if self._last_action is None:
             return None
@@ -402,6 +417,7 @@ class Episode:
         if self._finished:
             raise TrainerError("this episode is already finished")
         self._finished = True
+        unreleased: str | None = None
         try:
             if self._ended is not None:
                 # Already graded on the action that ended it; asking again would be refused.
@@ -413,15 +429,23 @@ class Episode:
                     raise TrainerError("this environment advertises no terminal tool to end an episode")
                 payload = self._run(self._terminal_tool, {}, uuid.uuid4().hex)
         finally:
-            status, body = self._transport.request(
-                "POST", f"{self._base}/delete", headers=self._headers
-            )
-        self._raise_for(status, body)
+            try:
+                status, body = self._transport.request(
+                    "POST", f"{self._base}/delete", headers=self._headers
+                )
+                self._raise_for(status, body)
+            except (TrainerError, requests.RequestException) as exc:
+                # The grade is already in hand: failing to release the episode must not lose it.
+                unreleased = str(exc)
         if payload is None:
-            return self._ended  # type: ignore[return-value]
-        if not payload.get("ok"):
+            result = self._ended
+        elif not payload.get("ok"):
             raise TrainerError(f"the terminal tool was refused: {payload.get('error')}")
-        return self._episode_result(payload)
+        else:
+            result = self._episode_result(payload)
+        if unreleased is not None:
+            warnings.warn(f"the episode was graded but not released: {unreleased}", stacklevel=2)
+        return result  # type: ignore[return-value]
 
     @staticmethod
     def _episode_result(payload: Mapping[str, Any]) -> EpisodeResult:

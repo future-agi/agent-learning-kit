@@ -20,12 +20,11 @@ hosted verdict means:
 
 from __future__ import annotations
 
-import asyncio
-import inspect
+import logging
+import os
 import shutil
 import tempfile
 import uuid
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
@@ -46,8 +45,9 @@ from .checks import reference_of, run_check
 from .contract import AgentContract
 from .episode_driver import Customer, EndReason, Episode, PublicTool
 from .folder import read_folder
-from .hosted_scheduler import SubGoalResult
+from .hosted_scheduler import JUDGE_MODE_ENV, SubGoalResult
 from .job import actors_on, current_actors_switch
+from .joint_judge import OFF_SCRIPT
 from .judge import INCONCLUSIVE, UNMEASURED, judge_sub_goal
 from .ors_adapter import Split, SplitType
 from .prove import executes, has_actors, prepared
@@ -65,7 +65,7 @@ from .scenario import Scenario
 from .simulator import SIMULATOR
 from .suite_splits import split_suite
 from .terminal_verdict import Decision, Status, decide
-from .world.runtime import Call, GeneratedWorld
+from .world.runtime import Call, GeneratedWorld, settled
 from .world.snapshot import restore
 from .world_door import Outcome, ToolCall, routed_faults
 
@@ -75,6 +75,8 @@ Judge = Callable[..., Any]
 # Builds one episode's simulated person: `StageCustomer.for_scenario` in production, a script in a test.
 # `world_root` is the folder holding the suite's sealed `simulator_prompt.md`.
 CustomerFactory = Callable[..., Customer]
+
+_log = logging.getLogger(__name__)
 
 _SPLIT_TYPES = {"train": SplitType.TRAIN, "test": SplitType.TEST}
 SPEECH_TOOL = "say"
@@ -185,18 +187,6 @@ class _Trial:
         return outcome
 
 
-def _settle(judged: Any) -> Any:
-    """A judge's answer; an async judge runs on its own loop, since `grade` is called from a running one."""
-    if not inspect.isawaitable(judged):
-        return judged
-
-    async def wait() -> Any:
-        return await judged
-
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        return pool.submit(asyncio.run, wait()).result()
-
-
 class BundleReleases:
     """`ors_routes.Releases` over sealed environment and suite releases on disk.
 
@@ -213,9 +203,13 @@ class BundleReleases:
         *,
         rosters: Mapping[str, Mapping[str, str]] | None = None,
         judge: Judge = judge_sub_goal,
+        joint_judge: Judge | None = None,
         customer: CustomerFactory | None = None,
     ) -> None:
         self._judge = judge
+        # As the hosted scheduler: judged sub-goals go to one judge together, which also reports a customer
+        # who left the scenario. Sub-goals it leaves out, or a judge that fails, fall back to `judge` alone.
+        self._joint_judge = joint_judge
         self._customer = customer
         self._scratch = tempfile.TemporaryDirectory(prefix="bundle-releases-")
         self._releases: dict[str, _Release] = {}
@@ -369,6 +363,8 @@ class BundleReleases:
                 catalogue=release.tools,
                 customer=customer,
                 speech_tool=speech or "say",
+                turn_limit=max(1, scenario.max_turns) if customer is not None else None,
+                release=world.close,
             )
         except BaseException:
             world.close()  # the episode never opened, so nothing else will release this world
@@ -399,6 +395,7 @@ class BundleReleases:
         )
         reference = reference_of(scenario.solution)
         results: list[SubGoalResult] = []
+        pending: list[tuple[int, Any]] = []  # judged sub-goals still to decide, by their place in `results`
         lacking: set[str] = set()
         for name in scenario.sub_goals:
             goal = trial.catalogue.named(name)
@@ -427,8 +424,14 @@ class BundleReleases:
                 elif not (calls or messages):
                     held, why = None, f"{UNMEASURED}the call left no words, actions or recording to judge it from"
                 else:
-                    held, why = self._judged(goal, world, calls, messages, scenario)
+                    pending.append((len(results), goal))
             results.append(SubGoalResult(name, held, why, judged, subject=goal.subject))
+        off_script = ""
+        if pending:
+            together, off_script = self._judged_together([goal for _, goal in pending], world, calls, messages, scenario)
+            for place, goal in pending:
+                held, why = together.get(goal.name) or self._judged(goal, world, calls, messages, scenario)
+                results[place] = replace(results[place], held=held, reason=why)
         log = trial.door.log.rows()
         return decide(
             results,
@@ -436,14 +439,30 @@ class BundleReleases:
             world_failures=world_failure_reasons(world_failure_notices(log)),
             duplicates=duplicate_commits(log, scenario.solution),
             lacking_evidence=frozenset(lacking),
+            off_script=off_script or None,
         )
+
+    def _judged_together(
+        self, goals: list[Any], world: GeneratedWorld, calls: list[Call], messages: list[dict[str, str]], scenario: Scenario
+    ) -> tuple[dict[str, tuple[bool | None, str]], str]:
+        """The joint judge's verdicts by sub-goal name, and its report of a customer who left the scenario."""
+        if self._joint_judge is None or os.environ.get(JUDGE_MODE_ENV, "").strip().lower() == "separate":
+            return {}, ""
+        try:
+            decided = settled(self._joint_judge(goals, world, calls, messages=messages, scenario=scenario))
+            off_script = str(decided.get(OFF_SCRIPT, (None, ""))[1] or "")
+        except Exception:  # noqa: BLE001 - a failed shared judge falls back to judging each alone
+            _log.warning("judging %d sub-goals together failed, judging each alone", len(goals), exc_info=True)
+            return {}, ""
+        return {goal.name: decided[goal.name] for goal in goals if goal.name in decided}, off_script
 
     def _judged(
         self, goal: Any, world: GeneratedWorld, calls: list[Call], messages: list[dict[str, str]], scenario: Scenario
     ) -> tuple[bool | None, str]:
         """One judged sub-goal; a judge that raises or answers in another shape decides nothing."""
         try:
-            held, why = _settle(self._judge(goal, world, calls, messages=messages, scenario=scenario))
+            held, why = settled(self._judge(goal, world, calls, messages=messages, scenario=scenario))
         except Exception:  # noqa: BLE001 - an unusable judge leaves the sub-goal undecided, never failed
+            _log.warning("judging %s failed; it stays undecided", goal.name, exc_info=True)
             return None, ""
         return held, why

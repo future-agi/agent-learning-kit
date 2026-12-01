@@ -135,7 +135,7 @@ def ors_router(
 
     @router.get("/list_environments")
     async def list_environments() -> list[str]:
-        return ors_adapter.list_environments(releases.environments())
+        return releases.environments()
 
     @router.get("/{environment}/splits")
     async def splits(environment: str) -> list[dict[str, Any]]:
@@ -175,7 +175,7 @@ def ors_router(
             raise _refuse(exc) from exc
 
     @router.post("/create")
-    async def create(
+    def create(  # sync: opening restores a world and waits on the customer, so it runs off the event loop
         body: _CreateBody,
         x_session_id: str | None = Header(default=None, alias="X-Session-ID"),
     ) -> dict[str, Any]:
@@ -209,6 +209,7 @@ def ors_router(
         try:
             return ors_adapter.create_episode(session, episode)
         except OrsError as exc:
+            episode.close()  # a concurrent /create won the session, so nothing else will release this world
             raise _refuse(exc) from exc
 
     @router.get("/{environment}/prompt")
@@ -252,7 +253,7 @@ def ors_router(
     # --- finishing ---------------------------------------------------------------------
 
     @router.post("/delete")
-    async def delete(
+    def delete(  # sync: closing joins the customer's thread
         x_session_id: str | None = Header(default=None, alias="X-Session-ID"),
     ) -> dict[str, Any]:
         try:

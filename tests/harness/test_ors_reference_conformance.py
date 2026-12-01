@@ -223,7 +223,7 @@ class StockClient:
         if response.status_code == 404:
             response = self.http.get("/retail-returns/tools", headers=self.headers())
         assert response.status_code == 200, response.text
-        listing = ListToolsOutput.model_validate(response.json())
+        ListToolsOutput.model_validate(response.json())  # the reference model must accept it
         raw = response.json().get("terminal_tool")
         self.terminal = TerminalToolSpec(**raw) if raw else None
         return [ToolSpec(**tool) for tool in response.json()["tools"]]

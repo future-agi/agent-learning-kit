@@ -564,6 +564,19 @@ def test_after_the_customer_leaves_a_call_is_finished_without_saying_how_they_le
         assert leak not in later["error"].lower()
 
 
+def test_running_out_of_turns_finishes_the_episode_with_its_reward() -> None:
+    class _OneTurn(_ReleasesWithCustomer):
+        def open_episode(self, environment, *, split, index, task):
+            opened = super().open_episode(environment, split=split, index=index, task=task)
+            opened.turn_limit = 1
+            return opened
+
+    client = _client(_OneTurn(marker=""))  # a customer who never leaves on their own
+    sid = _open(client)
+    output = _say(client, sid, "Let me check that for you.")["output"]
+    assert (output["finished"], output["reward"]) == (True, 1.0)
+
+
 def test_the_customer_leaving_an_ungraded_trial_still_yields_null() -> None:
     releases = _ReleasesWithCustomer(
         "[DONE]",

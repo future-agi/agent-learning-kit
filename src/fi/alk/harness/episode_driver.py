@@ -37,7 +37,7 @@ import threading
 import time
 from dataclasses import dataclass, field, replace
 from enum import Enum
-from typing import Any, Mapping, Protocol, Sequence
+from typing import Any, Callable, Mapping, Protocol, Sequence
 
 from .run.conversation import DONE, FINISHED, GAVE_UP, RAN_OUT, STUCK, Exchange, Transcript
 from .world_door import AGENT, Outcome, ToolCall, WorldDoor
@@ -206,8 +206,13 @@ class Episode:
     # they answer comes back in that action's result. Without one, nothing below changes.
     customer: Customer | None = None
     speech_tool: str = "say"
+    # With a customer, the conversation stops after this many agent turns, as the hosted path's `max_turns` does.
+    turn_limit: int | None = None
+    # Frees what the world holds once the episode is done with it; whoever opened the world supplies it.
+    release: Callable[[], None] | None = None
 
     _sequence: int = field(default=0, init=False)
+    _turns: int = field(default=0, init=False)
     _closed: bool = field(default=False, init=False)
     _end_reason: EndReason | None = field(default=None, init=False)
     _messages: list[str] = field(default_factory=list, init=False)
@@ -308,6 +313,17 @@ class Episode:
             self._stop(reason)
         return self.observe()
 
+    def close(self) -> None:
+        """Freeze, then free the world. Idempotent; after this the episode can only be observed."""
+        self.freeze()
+        release, self.release = self.release, None
+        if release is None:
+            return
+        try:
+            release()
+        except Exception:  # noqa: BLE001 - a failed teardown must not undo a recorded grade
+            _log.warning("episode %s: releasing the world failed", self.episode_id, exc_info=True)
+
     # --- internals ---------------------------------------------------------------------
 
     def _stop(self, reason: EndReason) -> None:
@@ -357,10 +373,14 @@ class Episode:
             self._record("customer", words)
         if words:
             self._messages.append(words)
-        output = {"result": public.output, "customer": words, "conversation_ended": left}
+        self._turns += 1
+        ran_out = not left and self.turn_limit is not None and self._turns >= self.turn_limit
+        output = {"result": public.output, "customer": words, "conversation_ended": left or ran_out}
         self._heard[public.action_id] = output
         if left:
             self._stop(EndReason.CUSTOMER_GAVE_UP if STUCK in said_back else EndReason.CUSTOMER_DONE)
+        elif ran_out:
+            self._stop(EndReason.STEP_LIMIT)
         return replace(receipt, public=replace(public, output=output))
 
     def _reject_unpublished(self, tool: str, arguments: Mapping[str, Any]) -> None:
