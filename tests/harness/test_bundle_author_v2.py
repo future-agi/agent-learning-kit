@@ -6327,9 +6327,14 @@ def test_reseal_without_a_sealed_bundle_changes_nothing(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("authored", [False, True])
 def test_source_transport_reseals_generated_scenarios_in_current_archive(
-    tmp_path: Path, authored: bool,
+    tmp_path: Path, authored: bool, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from test_genuine_agent_source_scenarios import _reviewed_order_knowledge
+
+    from fi.alk.harness import source_grounding
+
+    # The reseal is a release check, which holds an unjudged case; no judge runs offline.
+    monkeypatch.setattr(source_grounding, "_harness_source_judge", lambda *_: (True, True, ""))
 
     from fi.alk.harness.catalogue import Catalogue
     from fi.alk.harness.folder import read_folder, write_folder
