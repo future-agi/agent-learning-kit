@@ -420,3 +420,67 @@ def test_the_build_check_lets_the_framework_s_injected_job_tools_through(tmp_pat
     blocked = blockers(factory, str(source))
     assert [one for one in blocked if one.startswith("refund")]
     assert not [one for one in blocked if "launch_async_subagent" in one]
+
+
+def _traced_contract(module="agent", callable="look_up_order"):
+    return AgentContract.model_validate({
+        "agent": "support", "real_use_cases": ["look up orders"],
+        "tools": [{"name": "look_up_order"}],
+        "tool_entrypoints": [{"tool": "look_up_order", "mode": "unreachable",
+                              "module": module, "callable": callable}],
+    })
+
+
+def test_an_openai_agents_function_tool_recorded_unreachable_with_its_location_does_not_block_the_build(tmp_path):
+    from fi.alk.harness.build import blockers
+
+    (tmp_path / "agent.py").write_text("from agents import function_tool\n@function_tool\ndef look_up_order(order_id: str) -> str: ...\n")
+    assert blockers(_traced_contract(), str(tmp_path)) == []
+
+
+def test_certify_tool_inventory_keeps_a_traced_function_tool_runtime_only(tmp_path):
+    from fi.alk.harness.tool_certification import ToolProbeMode
+
+    (tmp_path / "agent.py").write_text("from agents import function_tool\n@function_tool\ndef look_up_order(order_id: str) -> str: ...\n")
+    item, = certify_tool_inventory(_traced_contract(), tmp_path, external_provider=False, source=tmp_path).tools
+    assert item.availability is ToolAvailability.RUNTIME_ONLY
+    assert item.probe_mode is ToolProbeMode.RUNTIME_ONLY
+    assert item.entrypoint_mode == "unreachable"
+    assert item.schema_validated
+    assert item.implementation_validated is False
+
+
+@pytest.mark.parametrize("module,callable,code", [
+    ("", "", "from agents import function_tool\ndef look_up_order(): ...\n"),
+    ("agent", "look_up_order", "from agents import function_tool\n"),
+    ("agent", "look_up_order", "def look_up_order(): ...\n"),
+    ("vendor.tools", "look_up_order", "from agents import function_tool\ndef look_up_order(): ...\n"),
+    ("../agent", "look_up_order", "from agents import function_tool\ndef look_up_order(): ...\n"),
+    ("agent", "bad-name", "from agents import function_tool\ndef look_up_order(): ...\n"),
+])
+def test_an_unreachable_tool_still_blocks_without_proof_it_is_traced(tmp_path, module, callable, code):
+    from fi.alk.harness.build import blockers
+
+    (tmp_path / "agent.py").write_text(code)
+    contract = _traced_contract(module, callable)
+    assert any("look_up_order" in problem for problem in blockers(contract, str(tmp_path)))
+    item, = certify_tool_inventory(contract, tmp_path, external_provider=False, source=tmp_path).tools
+    assert item.availability is ToolAvailability.REJECTED
+
+
+def test_openai_agents_example_unreachable_tools_are_traced(tmp_path):
+    import json
+    import shutil
+    from fi.alk.harness.build import blockers
+
+    root = Path(__file__).resolve().parents[2]
+    source = tmp_path / "source"
+    shutil.copytree(root / "examples/harness/openai_agents_support", source)
+    payload = json.loads((Path(__file__).parent / "fixtures/readings_12nov/openai_agents.json").read_text())
+    for entry in payload["tool_entrypoints"]:
+        entry["module"] = "agent"
+    contract = AgentContract.model_validate(payload)
+    assert blockers(contract, str(source)) == []
+    report = certify_tool_inventory(contract, tmp_path, external_provider=False, source=source)
+    assert report.total == 3
+    assert all(item.availability is ToolAvailability.RUNTIME_ONLY for item in report.tools)
