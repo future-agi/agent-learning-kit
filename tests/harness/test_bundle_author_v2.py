@@ -4199,6 +4199,65 @@ def test_declared_langgraph_graph_compiles_without_agent_script(tmp_path: Path) 
     assert sealed_contract["runtime"]["interface"]["kind"] == "callable"
 
 
+def _graph_plan(tmp_path: Path, *, modality: str = "chat", runtime: dict | None = None, kind: str = "callable", agent=""):
+    source = tmp_path / "graph"
+    source.mkdir()
+    (source / "graph.py").write_text("graph = object()\n", encoding="utf-8")
+    (source / "requirements.txt").write_text("langgraph\ncrewai==1.15.33\n", encoding="utf-8")
+    (source / "langgraph.json").write_text(json.dumps({"graphs": {"Example": "./graph.py:graph"}}), encoding="utf-8")
+    if agent:
+        (source / "agent.py").write_text(agent, encoding="utf-8")
+    return resolve_environment_plan(
+        source, _job(connector="auto"), contract_runtime=runtime or {"language": "python"},
+        contract_interface_kind=kind, contract_modality=modality,
+    )
+
+
+def test_a_graph_agent_with_no_command_has_its_spans_switched_on_once(tmp_path: Path) -> None:
+    plan = _graph_plan(tmp_path)
+    control = _control(plan)
+
+    assert "ALK_LANGGRAPH_ENTRYPOINT" in control.environment
+    assert {k: control.environment.get(k) for k in _CALLBACK_SPAN_ENVIRONMENT} == _CALLBACK_SPAN_ENVIRONMENT
+    assert control.build_commands.count(framework_instrumentation_command()) == 1
+    assert control.build_commands[-1] == framework_instrumentation_command()
+    # The observer that writes calls of its own stays off, and the tracer keeps what it watched.
+    assert "ALK_CREWAI_TOOL_TRACE" not in control.environment
+    assert not _observed_by_frameworks(plan.processes)
+
+
+def test_a_graph_bundle_tells_the_reader_to_join_its_spans_as_a_callback_bundle_s(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    from fi.alk.harness import call_runner
+    from fi.alk.harness.process_runtime import ProcessRuntimeProvider
+
+    plan = _graph_plan(tmp_path)
+    provider = object.__new__(ProcessRuntimeProvider)
+    provider._manifest = SimpleNamespace(
+        processes=list(plan.processes), runtime=SimpleNamespace(control_service=plan.control_service)
+    )
+    provider._context = SimpleNamespace(work_directory=tmp_path, dispatch_id="", job_id="job-1")
+
+    assert provider._control_metadata(0)["tool_spans_join"] == call_runner.SPANS_INTO_AN_EMPTY_LIST
+
+
+def test_a_voice_graph_agent_gets_no_span_switch(tmp_path: Path) -> None:
+    plan = _graph_plan(tmp_path, modality="voice", agent="print('x')\n")
+
+    assert all("ALK_TOOL_SPANS_JOIN" not in (getattr(p, "environment", None) or {}) for p in plan.processes)
+
+
+def test_a_graph_folder_s_agent_with_a_command_keeps_kit_devs_reading(tmp_path: Path) -> None:
+    plan = _graph_plan(
+        tmp_path, kind="command", agent="print('x')\n",
+        runtime={"language": "python", "execution": "native", "command": ["python", "agent.py"]},
+    )
+
+    assert "ALK_LANGGRAPH_ENTRYPOINT" not in _control(plan).environment
+    assert "ALK_TOOL_SPANS_JOIN" not in _control(plan).environment
+
+
 def test_langgraph_graph_outside_source_is_rejected(tmp_path: Path) -> None:
     source = tmp_path / "source"
     source.mkdir()
