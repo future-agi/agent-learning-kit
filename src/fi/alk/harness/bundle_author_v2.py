@@ -2411,6 +2411,73 @@ def _langgraph_command_cannot_run(
         return False
 
 
+def _callable_graph_without_callback(
+    source_root: Path, run_folder: Path, runtime: dict[str, Any]
+) -> str | None:
+    """The one graph ``langgraph.json`` declares, when a chat reading wrote a ``callable``
+    interface with a command but the source exports no ``agent_callback`` to call.
+
+    A command can't establish a callable interface, so that contract is refused as written; the
+    graph is what the kit serves for it, as with no command. Every one of these must hold, and
+    any doubt returns None, which keeps the refusal: the interface is ``callable`` with
+    ``fi.alk``; the command is not empty; it is not a framework server the kit already describes;
+    no Compose selection and no Dockerfile; ``langgraph.json`` is at most 64 KB, has no ``http``
+    or ``auth`` key, and declares one valid graph; and no module-level ``agent_callback`` is
+    found (more than one keeps its own error).
+    """
+    graph = _callable_graph_route(source_root, run_folder, runtime)
+    try:
+        if graph is None or _discover_callback_entrypoint(run_folder) is not None:
+            return None
+    except (OSError, RuntimeError, ValueError):
+        # BundleAuthorError is a RuntimeError: two callbacks keep their own error.
+        return None
+    return graph
+
+
+def _callable_graph_route(
+    source_root: Path, run_folder: Path, runtime: dict[str, Any]
+) -> str | None:
+    """The graph a ``callable`` interface with a command is served as, when it has no
+    ``agent_callback``: every condition of ``_callable_graph_without_callback`` but the search
+    for a callback, which the contract save does under its own budget."""
+    interface = runtime.get("interface")
+    if (
+        not isinstance(interface, dict)
+        or str(interface.get("kind") or "").strip().lower() != "callable"
+        or str(interface.get("protocol") or "fi.alk") != "fi.alk"
+        or not runtime.get("command")
+    ):
+        return None
+    if runtime.get("execution") == "compose" or runtime.get("compose_file") or runtime.get("service"):
+        return None
+    lookup = (
+        source_root / runtime["source_subfolder"]
+        if runtime.get("source_subfolder")
+        else source_root
+    )
+    if any((lookup / name).is_file() for name in COMPOSE_FILE_NAMES):
+        return None
+    if (run_folder / "Dockerfile").is_file() or runtime.get("dockerfile"):
+        return None
+    if server_runtime(source_root, runtime) is not None:
+        return None
+    path = run_folder / "langgraph.json"
+    try:
+        if not path.is_file() or path.stat().st_size > _LANGGRAPH_JSON_LARGEST:
+            return None
+        document = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, RecursionError, ValueError):
+        return None
+    if not isinstance(document, dict) or {"http", "auth"} & set(document):
+        return None
+    try:
+        return _langgraph_entrypoint(run_folder)
+    except (OSError, RuntimeError, ValueError):
+        # BundleAuthorError is a RuntimeError: two graphs or an invalid one.
+        return None
+
+
 def _submitted_command(process: SourceProcess, command: list[str]) -> list[str]:
     """Run a contract argv inside the dependency environment selected for the source."""
 
@@ -4773,6 +4840,35 @@ def author_bundle_v2(
             }
             contract_body = {**contract_body, "runtime": runtime}
             interface = runtime["interface"]
+        graph = (
+            _callable_graph_without_callback(source_root, run_folder, runtime)
+            if contract_modality == "chat"
+            else None
+        )
+        if graph is not None:
+            # A callable interface with a command and no `agent_callback` can't run as written:
+            # serve the graph `langgraph.json` declares, as with no command. A native run needs
+            # a command (`runtime_native_command_missing`), so it becomes `auto`.
+            logger.info(
+                "runtime.command %.200s replaced: callable interface has no agent_callback; "
+                "serving langgraph.json graph %s",
+                runtime.get("command"),
+                graph,
+            )
+            runtime = {
+                **runtime,
+                "command": [],
+                **({"execution": "auto"} if runtime.get("execution") == "native" else {}),
+                "interface": {
+                    "kind": "callable",
+                    "protocol": "fi.alk",
+                    "path": "",
+                    "health_path": "",
+                    "include_tools": False,
+                },
+            }
+            contract_body = {**contract_body, "runtime": runtime}
+            interface = runtime["interface"]
         if isinstance(interface, dict):
             contract_interface_kind = str(interface.get("kind") or "").strip().lower()
             native_runtime = server_runtime(source_root, runtime)
@@ -4849,7 +4945,9 @@ def author_bundle_v2(
             raise BundleAuthorError(
                 "generated_runtime_entrypoint_ambiguous: callable interface requires a "
                 "source-exported module-level agent_callback; runtime.command alone does "
-                "not establish a one-shot chat interface. Inspect the source and declare "
+                "not establish a one-shot chat interface. For a graph that a langgraph.json "
+                "declares (exactly one graph), keep kind=callable, leave runtime.command "
+                "empty and set execution to auto. Otherwise inspect the source and declare "
                 "its native chat transport, or kind=command only if the command accepts "
                 "a chat request and exits with the response."
             )

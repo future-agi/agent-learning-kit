@@ -4199,6 +4199,141 @@ def test_declared_langgraph_graph_compiles_without_agent_script(tmp_path: Path) 
     assert sealed_contract["runtime"]["interface"]["kind"] == "callable"
 
 
+_ONE_GRAPH = {"graphs": {"support_desk": "./agent.py:graph"}}
+# A command a reading wrote beside a callable interface, which starts no chat interface at all.
+_FILLER_COMMAND = ["python", "-m", "langgraph_cli", "--help"]
+
+
+def _graph_app(
+    root: Path, config: dict[str, object] | None, files: dict[str, str] | None = None
+) -> Path:
+    """A LangGraph app as uploads ship it: no agent_callback, no langgraph-cli installed, and
+    ``config`` as its langgraph.json (None for none)."""
+    root.mkdir()
+    (root / "requirements.txt").write_text("langgraph\n", encoding="utf-8")
+    (root / "agent.py").write_text("graph = object()\n", encoding="utf-8")
+    if config is not None:
+        (root / "langgraph.json").write_text(json.dumps(config), encoding="utf-8")
+    for name, text in (files or {}).items():
+        (root / name).write_text(text, encoding="utf-8")
+    return root
+
+
+def _callable_with_command_bundle(tmp_path: Path, source: Path, **runtime: object):
+    authoring = _authoring(tmp_path)
+    (authoring / "contract.json").write_text(
+        json.dumps(
+            {
+                "modality": "chat",
+                "runtime": {
+                    "language": "python",
+                    "command": _FILLER_COMMAND,
+                    "interface": {
+                        "kind": "callable",
+                        "protocol": "fi.alk",
+                        "include_tools": True,
+                    },
+                    **runtime,
+                },
+                "data_store": {"kind": "none"},
+                "tools": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    with sqlite3.connect(authoring / "world.sqlite") as database:
+        database.execute("CREATE TABLE fixture (id TEXT PRIMARY KEY)")
+    output = tmp_path / "bundle"
+    manifest = author_bundle_v2(
+        source=source,
+        job=_job(connector="auto", metadata={"generic_harness_v1": True}),
+        authoring=authoring,
+        output=output,
+    )
+    return manifest, output
+
+
+def test_callable_with_a_filler_command_serves_the_declared_langgraph_graph(
+    tmp_path: Path,
+) -> None:
+    source = _graph_app(tmp_path / "source", _ONE_GRAPH)
+
+    manifest, output = _callable_with_command_bundle(tmp_path, source)
+
+    agent = _agent_of(manifest)
+    assert agent.environment["ALK_LANGGRAPH_ENTRYPOINT"] == "agent.py:graph"
+    assert "ALK_CALLBACK_ENTRYPOINT" not in agent.environment
+    runtime = _sealed(output)["runtime"]
+    assert runtime["command"] == []
+    assert runtime["interface"]["kind"] == "callable"
+    assert runtime["interface"]["protocol"] == "fi.alk"
+    assert runtime["interface"]["include_tools"] is False
+
+
+def test_callable_with_a_filler_command_and_native_execution_seals_auto(
+    tmp_path: Path,
+) -> None:
+    source = _graph_app(tmp_path / "source", _ONE_GRAPH)
+
+    manifest, output = _callable_with_command_bundle(tmp_path, source, execution="native")
+
+    assert _agent_of(manifest).environment["ALK_LANGGRAPH_ENTRYPOINT"] == "agent.py:graph"
+    runtime = _sealed(output)["runtime"]
+    assert runtime["execution"] == "auto"
+    assert runtime["command"] == []
+
+
+def test_callable_graph_route_keeps_the_sources_tool_service(tmp_path: Path) -> None:
+    source = _graph_app(
+        tmp_path / "source", _ONE_GRAPH, files={"ops.py": "print('tools')\n"}
+    )
+    service = {
+        "command": ["python", "ops.py", "--port", "8787"],
+        "port": 8787,
+        "url_environment": "NORTHWIND_API_URL",
+    }
+
+    manifest, output = _callable_with_command_bundle(
+        tmp_path, source, execution="native", tool_service=service
+    )
+
+    assert {"agent", "tools-api", "tool-proxy"} <= {
+        process.name for process in manifest.processes
+    }
+    assert manifest.capabilities["tools_api"].service == "tools-api"
+    agent = _agent_of(manifest)
+    assert agent.environment["ALK_LANGGRAPH_ENTRYPOINT"] == "agent.py:graph"
+    assert agent.environment["NORTHWIND_API_URL"] == "{{TOOLS_API_URL}}"
+    runtime = _sealed(output)["runtime"]
+    assert runtime["tool_service"] == service
+    assert runtime["command"] == [] and runtime["execution"] == "auto"
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        pytest.param(None, id="no-langgraph-json"),
+        pytest.param(
+            {"graphs": {"a": "./agent.py:graph", "b": "./agent.py:graph"}}, id="two-graphs"
+        ),
+        pytest.param({**_ONE_GRAPH, "http": {"app": "./agent.py:app"}}, id="http-key"),
+    ],
+)
+def test_callable_with_a_command_and_no_servable_graph_is_still_refused(
+    tmp_path: Path, config: dict[str, object] | None
+) -> None:
+    source = _graph_app(tmp_path / "source", config)
+
+    with pytest.raises(
+        BundleAuthorError, match="generated_runtime_entrypoint_ambiguous"
+    ) as failure:
+        _callable_with_command_bundle(tmp_path, source)
+
+    assert "langgraph.json" in str(failure.value)
+    assert "runtime.command" in str(failure.value)
+    assert not (tmp_path / "bundle" / "contract.json").exists()
+
+
 def test_langgraph_graph_outside_source_is_rejected(tmp_path: Path) -> None:
     source = tmp_path / "source"
     source.mkdir()
