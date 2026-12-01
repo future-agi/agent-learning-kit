@@ -11264,37 +11264,6 @@ def test_a_call_actor_s_name_is_found_only_as_a_name(
     assert bool(refused) is names
 
 
-def test_a_suite_keeps_its_share_of_scenarios_with_a_call_actor_unless_the_person_set_another():
-    from types import SimpleNamespace
-
-    from fi.alk.harness.scenario_tools import _call_actors_short
-
-    with_one = SimpleNamespace(name="a", actors=[SimpleNamespace(id="near")])
-    alone = [SimpleNamespace(name=f"p{i}", actors=[]) for i in range(8)]
-    plain = {"name": "next"}
-    # 9 written of 10, one with an actor; a 20% share needs 2, so the last one must include one.
-    refused = _call_actors_short(plain, [with_one, *alone], 10, 0.2, ["near"], {"near"})
-    assert (
-        "1 of the 10 scenarios" in refused
-        and "at least 2 must" in refused
-        and "near" in refused
-    )
-    assert (
-        _call_actors_short(
-            {**plain, "actors": [{"id": "near"}]},
-            [with_one, *alone],
-            10,
-            0.2,
-            ["near"],
-            {"near"},
-        )
-        == ""
-    )
-    # Room left: the share can still be met by the scenarios still to come.
-    assert _call_actors_short(plain, [with_one, *alone[:3]], 10, 0.2, ["near"], {"near"}) == ""
-    # None asked for, or nothing this agent can be reached by: no share to keep.
-    assert _call_actors_short(plain, [with_one, *alone], 10, 0.0, ["near"], {"near"}) == ""
-    assert _call_actors_short(plain, [with_one, *alone], 10, 0.2, [], {"near"}) == ""
 
 
 def test_aim_for_reports_the_default_share_and_takes_the_person_s_own(
@@ -11321,7 +11290,7 @@ def test_aim_for_reports_the_default_share_and_takes_the_person_s_own(
     share = default_share(str(root))
     assert SHARE_RANGE[0] <= share <= SHARE_RANGE[1]
     assert (
-        f"At least {at_least(share, 40)} of the 40 scenarios include an actor"
+        f"Aim for about {at_least(share, 40)} of the 40 scenarios to include an actor"
         in said()
     )
     job = next(
@@ -11331,15 +11300,282 @@ def test_aim_for_reports_the_default_share_and_takes_the_person_s_own(
     )
     monkeypatch.setenv("ALK_HARNESS_JOB_ID", job)
     assert (
-        f"At least {at_least(default_share(job), 40)} of the 40 scenarios include an actor"
+        f"Aim for about {at_least(default_share(job), 40)} of the 40 scenarios to include an actor"
         in said()
     )
     monkeypatch.delenv("ALK_HARNESS_JOB_ID")
-    assert "At least 16 of the 40" in said(actor_share={"min": 0.4, "max": 0.4})
+    assert "16 of the 40 scenarios include an actor" in said(actor_share={"min": 0.4, "max": 0.4})
     # A share is now set, so a different one replaces it only when the person asked to change it.
     assert "No scenario includes an actor, as the person asked" in said(
         actor_share={"min": 0, "max": 0}, change_actor_share=True
     )
+
+
+_REAL_QUOTE_PLACES_THEM: list = []
+
+
+@pytest.fixture(autouse=True)
+def _actor_citations_judged_to_place_them(monkeypatch):
+    """The build's actor-citation judge answers yes for every test not about it; `_judge_decides` puts the real one
+    back with a scripted model."""
+    from fi.alk.harness.world import tools as world_tools_module
+
+    if not _REAL_QUOTE_PLACES_THEM:
+        _REAL_QUOTE_PLACES_THEM.append(world_tools_module._quote_places_them)
+    monkeypatch.setattr(world_tools_module, "_quote_places_them", lambda quote, who, destination: True)
+
+
+def _named_in_material(root):
+    """An attached file that names the people these tests add, and the `named_in` that cites it."""
+    (root / "knowledge").mkdir(exist_ok=True)
+    (root / "knowledge" / "team.md").write_text("A reviewer or a manager approves records; a deputy acts for them.")
+    return [
+        {"kind": "file", "ref": "file:team.md", "quote": "a reviewer or a manager approves records; a deputy acts"}
+    ]
+
+
+def test_the_build_adds_an_actor_only_where_the_agent_s_material_names_them(tmp_path):
+    """During the build no person asks for anyone: a new actor needs a rule or a file of the agent's material that
+    holds the quoted words. An invented one, a quote the file lacks or an assumption is refused and nothing is saved;
+    an actor already listed can still be edited, and the builder chat keeps adding at the person's request."""
+    import asyncio
+
+    from fi.alk.harness.actors import load_actors
+    from fi.alk.harness.world.tools import world_actor_tools, world_tools
+
+    contract = AgentContract(agent="a", hard_constraints=["A refund over $500 needs a supervisor's approval"])
+    add = next(one.handler for one in world_tools(contract, tmp_path)[0].tools if one.name == "add_actor")
+    spouse = {"id": "partner", "name": "Jordan Lee", "role": "Spouse"}
+    named = _named_in_material(tmp_path)
+
+    refused = [
+        asyncio.run(add(spouse)),
+        asyncio.run(add({**spouse, "named_in": [{"kind": "file", "ref": "file:team.md", "quote": "a spouse helps"}]})),
+        asyncio.run(add({**spouse, "named_in": [{"kind": "assumption", "quote": "callers bring a spouse"}]})),
+    ]
+    assert all(one.get("is_error") and "add no actor" in str(one) for one in refused)
+    assert all(one.id != "partner" for one in load_actors(tmp_path).actors)
+
+    supervisor = {"id": "supervisor", "name": "Ana Silva", "role": "Supervisor"}
+    rule = [{"kind": "rule", "quote": "needs a supervisor's approval"}]
+    assert not asyncio.run(add({**supervisor, "named_in": rule})).get("is_error")
+    assert not asyncio.run(add({"id": "deputy", "name": "Lee", "role": "Deputy", "named_in": named})).get("is_error")
+    assert not asyncio.run(add({"id": "supervisor", "goal": "Approves only with the order number"})).get("is_error")
+    chat = next(one.handler for one in world_actor_tools(tmp_path, contract) if one.name == "add_actor")
+    assert not asyncio.run(chat({**spouse, "id": "asked"})).get("is_error")
+    saved = {one.id: one for one in load_actors(tmp_path).actors}
+    assert {"supervisor", "deputy", "asked"} <= set(saved) and "partner" not in saved
+    assert saved["supervisor"].goal == "Approves only with the order number"
+    assert "named_in" not in saved["supervisor"].model_dump()
+
+
+def _build_add_actor(tmp_path, contract=None):
+    from fi.alk.harness.world.tools import world_tools
+
+    server = world_tools(contract or AgentContract(agent="a"), tmp_path)[0]
+    return next(one.handler for one in server.tools if one.name == "add_actor")
+
+
+def _added(add, named_in, actor="supervisor"):
+    """Whether a new actor citing `named_in` was added: each call names a new actor, so the gate applies."""
+    import asyncio
+
+    return not asyncio.run(
+        add({"id": actor, "name": f"{actor.title()} Lee", "role": "Supervisor", "named_in": named_in})
+    ).get("is_error")
+
+
+def test_the_build_takes_an_actor_from_a_file_the_platform_attached(tmp_path):
+    """A file the platform attached to this build that the sandbox holds no copy of (listed in the attached-file
+    roles) cannot be read here and is not refused; a design's upload is read as parsed."""
+    from fi.alk.harness.design.documents import parsed_root
+    from fi.alk.harness.design.workspace import Design, DocumentRecord, save_design
+
+    (tmp_path / "knowledge").mkdir()
+    (tmp_path / "knowledge" / "roles.json").write_text(json.dumps({"knowledge/refund-policy.pdf": "policy"}))
+    add = _build_add_actor(tmp_path)
+    assert _added(add, [{"kind": "file", "ref": "file:refund-policy.pdf", "quote": "the supervisor approves"}])
+
+    parsed = parsed_root(tmp_path) / "handbook"
+    parsed.mkdir(parents=True)
+    (parsed / "text.md").write_text("Refunds over $150 need the store supervisor's approval.")
+    upload = DocumentRecord(
+        name="handbook", file="handbook.docx", sha256="0" * 64, size=1, kind="docx",
+        parts=[{"name": "text", "title": "text", "kind": "text", "chars": 55}],
+    )
+    save_design(tmp_path, Design(name="desk", documents=[upload]))
+    assert _added(add, [{"kind": "file", "ref": "file:handbook.docx", "quote": "the store supervisor"}], "deputy")
+    assert not _added(add, [{"kind": "file", "ref": "file:handbook.docx", "quote": "a spouse"}], "partner")
+
+
+def _judge_decides(monkeypatch, decisions):
+    """The real citation judge, with its model call answered from `decisions` (quote -> places, None for no decision);
+    returns the quotes it was asked about."""
+    from fi.alk.harness import judge
+    from fi.alk.harness.world import tools as world_tools_module
+
+    monkeypatch.setattr(world_tools_module, "_quote_places_them", _REAL_QUOTE_PLACES_THEM[0])
+    asked = []
+
+    def answer(conversation, tools, forced, **_):
+        quote = conversation[0]["content"].split("Cited words:\n", 1)[1].split("\n\nCall decide.", 1)[0]
+        asked.append(quote)
+        places = decisions.get(quote)
+        if places is None:
+            return {"tool_calls": []}
+        return {"tool_calls": [{"function": {"name": "decide", "arguments": json.dumps({"places": places, "why": ""})}}]}
+
+    monkeypatch.setattr(judge, "chat_completion", answer)
+    return asked
+
+
+def test_the_build_takes_an_actor_only_where_the_judge_finds_the_words_place_them(tmp_path, monkeypatch):
+    """Real words of the material that merely mention a word, describe someone else, or tell the agent to keep a
+    person out are refused; words that put the person in a decision are taken. The words must be in the material
+    before the judge is asked."""
+    import asyncio
+
+    rules = [
+        "Every Customer may ask about an Order; the Agent answers it",
+        "Never contact the spouse of a customer",
+        "A refund over $150 needs the approval of the store supervisor on duty",
+        "退款需要店长批准",
+    ]
+    add = _build_add_actor(tmp_path, AgentContract(agent="a", hard_constraints=rules))
+    asked = _judge_decides(
+        monkeypatch,
+        {
+            "Every Customer may ask about an Order": False,
+            "the Agent answers it": False,
+            "Never contact the spouse of a customer": False,
+            "店": False,
+            "the approval of the store supervisor on duty": True,
+            "退款需要店长批准": True,
+        },
+    )
+
+    def added(actor, role, quote):
+        reply = asyncio.run(
+            add({"id": actor, "name": f"{actor.title()} Lee", "role": role,
+                 "named_in": [{"kind": "rule", "quote": quote}]})
+        )
+        return not reply.get("is_error")
+
+    assert not added("customer", "Customer", "Every Customer may ask about an Order")
+    assert not added("agent", "Agent", "the Agent answers it")
+    assert not added("order", "Order", "Every Customer may ask about an Order")
+    assert not added("spouse", "Spouse", "Never contact the spouse of a customer")
+    assert not added("shop", "店", "店")
+    assert added("supervisor", "Store supervisor", "the approval of the store supervisor on duty")
+    assert added("dianzhang", "店长", "退款需要店长批准")
+    # Words the material does not hold are refused before any judge is asked.
+    assert not added("spouse2", "Spouse", "a spouse helps with returns")
+    assert "a spouse helps with returns" not in asked
+
+
+def test_an_actor_whose_citation_the_judge_cannot_decide_is_refused_to_retry(tmp_path, monkeypatch):
+    """No decision (no judge, a failed call, no answer) never adds the actor: the reply asks for the same call again,
+    and a later decision adds it."""
+    import asyncio
+
+    quote = "the approval of the store supervisor on duty"
+    add = _build_add_actor(tmp_path, AgentContract(agent="a", hard_constraints=[f"A refund needs {quote}"]))
+    decisions = {quote: None}
+    _judge_decides(monkeypatch, decisions)
+    actor = {"id": "supervisor", "name": "Ana Silva", "role": "Store supervisor",
+             "named_in": [{"kind": "rule", "quote": quote}]}
+
+    undecided = asyncio.run(add(actor))
+    assert undecided.get("is_error") and "undecided, retry" in str(undecided)
+    decisions[quote] = True
+    assert not asyncio.run(add(actor)).get("is_error")
+
+
+
+def test_the_build_refuses_an_actor_citing_a_file_nobody_attached(tmp_path):
+    add = _build_add_actor(tmp_path)
+    assert not _added(add, [{"kind": "file", "ref": "file:refund-policy.pdf", "quote": "the supervisor approves"}])
+
+
+def test_the_build_refuses_an_actor_citing_a_chat_message_or_an_evidence_case(tmp_path):
+    """Neither is held in the sandbox, so neither can name anyone during the build."""
+    add = _build_add_actor(tmp_path)
+    assert not _added(add, [{"kind": "chat_message", "ref": "chat:42", "quote": "add my supervisor"}])
+    assert not _added(add, [{"kind": "evidence_case", "ref": "evidence:7", "quote": "the supervisor joined"}])
+
+
+def test_the_build_reads_an_actor_s_citation_in_a_pdf_or_word_file_of_the_agent_s_source(tmp_path, monkeypatch):
+    """A PDF or Word file holds its words compressed: the citation is checked against the document's text."""
+    import zipfile
+    import zlib
+
+    source = tmp_path / "source"
+    source.mkdir()
+    words = "Refunds over 150 dollars need the store supervisor approval"
+    stream = zlib.compress(f"BT /F1 12 Tf 72 720 Td ({words}) Tj ET".encode())
+    objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R "
+        b"/Resources << /Font << /F1 5 0 R >> >> >>",
+        b"<< /Length %d /Filter /FlateDecode >>\nstream\n" % len(stream) + stream + b"\nendstream",
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    ]
+    pdf, offsets = b"%PDF-1.4\n", []
+    for number, body in enumerate(objects, start=1):
+        offsets.append(len(pdf))
+        pdf += b"%d 0 obj\n" % number + body + b"\nendobj\n"
+    xref = len(pdf)
+    pdf += b"xref\n0 %d\n0000000000 65535 f \n" % (len(objects) + 1)
+    pdf += b"".join(b"%010d 00000 n \n" % at for at in offsets)
+    pdf += b"trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (len(objects) + 1, xref)
+    (source / "policy.pdf").write_bytes(pdf)
+    with zipfile.ZipFile(source / "policy.docx", "w", compression=zipfile.ZIP_DEFLATED) as docx:
+        docx.writestr(
+            "word/document.xml",
+            '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>'
+            f"<w:p><w:r><w:t>{words}</w:t></w:r></w:p></w:body></w:document>",
+        )
+    monkeypatch.setenv("ALK_HARNESS_SOURCE_ROOT", str(source))
+    add = _build_add_actor(tmp_path)
+    quote = "need the store supervisor approval"
+    assert _added(add, [{"kind": "file", "ref": "file:policy.docx", "quote": quote}], actor="deputy")
+    assert not _added(add, [{"kind": "file", "ref": "file:policy.docx", "quote": "a spouse helps"}], actor="partner")
+    assert not _added(add, [{"kind": "file", "ref": "file:policy.pdf", "quote": "a spouse helps"}])
+    assert _added(add, [{"kind": "file", "ref": "file:policy.pdf", "quote": quote}])
+    # A document that cannot be parsed says so, never that it lacks the words.
+    (source / "broken.pdf").write_bytes(b"%PDF-1.4 not a document")
+    import asyncio
+
+    broken = asyncio.run(
+        add({"id": "clerk", "name": "Clerk Lee", "role": "Store supervisor",
+             "named_in": [{"kind": "file", "ref": "file:broken.pdf", "quote": quote}]})
+    )
+    assert "broken.pdf could not be read" in str(broken)
+
+
+def test_the_build_takes_an_actor_the_person_asked_for_in_their_own_words(tmp_path):
+    """A `requirement` holds only with words of the request the build holds; without one, none holds."""
+    from fi.alk.harness.design.workspace import Design, save_design
+
+    add = _build_add_actor(tmp_path)
+    asked = [{"kind": "requirement", "quote": "a supervisor who approves large refunds"}]
+    assert not _added(add, asked)
+    save_design(tmp_path, Design(name="desk", requirements="Please add a supervisor who approves large refunds."))
+    assert not _added(add, [{"kind": "requirement", "quote": "a spouse who chimes in"}])
+    assert not _added(add, [{"kind": "requirement", "quote": ""}])
+    assert _added(add, asked)
+
+
+def test_the_build_takes_an_actor_a_connected_agent_s_prompt_names(tmp_path, monkeypatch):
+    """A Vapi, Retell, LiveKit or phone agent has no source tree and its prompt is not a rule: the prompt the build
+    imported is cited as `prompt`."""
+    profile = tmp_path / "profile.json"
+    profile.write_text(json.dumps({"system_prompt": "Ask the shift supervisor before any refund over $150."}))
+    monkeypatch.setenv("ALK_PROVIDER_IMPORT_PROFILE_PATH", str(profile))
+    add = _build_add_actor(tmp_path)
+    assert not _added(add, [{"kind": "prompt", "quote": "ask the store manager"}])
+    assert _added(add, [{"kind": "prompt", "quote": "ask the shift supervisor"}])
 
 
 def test_world_actors_are_offered_only_when_switched_on_and_kept_in_the_environment_s_list(
@@ -11370,7 +11606,8 @@ def test_world_actors_are_offered_only_when_switched_on_and_kept_in_the_environm
         "permitted_actions": ["records.approve"],
         "identities": {"records": "robin"},
     }
-    assert "records.approve" in asyncio.run(call("add_actor", reviewer))
+    named = _named_in_material(tmp_path)
+    assert "records.approve" in asyncio.run(call("add_actor", {**reviewer, "named_in": named}))
     assert "Not added" in asyncio.run(
         call("add_actor", {"id": "agent", "name": "x", "role": "y"})
     )
@@ -11382,6 +11619,7 @@ def test_world_actors_are_offered_only_when_switched_on_and_kept_in_the_environm
                 "name": "Lee",
                 "role": "Deputy",
                 "on_behalf_of": "reviewer",
+                "named_in": named,
             },
         )
     )
@@ -11786,7 +12024,9 @@ def test_the_builder_does_not_give_one_actor_s_own_action_to_a_second_until_the_
         "permitted_actions": ["records.approve"],
         "identities": {"records": "lee"},
     }
-    asyncio.run(call("add_actor", reviewer))
+    named = _named_in_material(tmp_path)
+    asyncio.run(call("add_actor", {**reviewer, "named_in": named}))
+    manager["named_in"] = named
 
     refused = asyncio.run(call("add_actor", manager))
     assert refused.startswith("Not added") and "records.approve is held only by Robin" in refused
@@ -11969,10 +12209,9 @@ def test_every_actor_gets_a_role_and_one_part_is_written_the_same_way(tmp_path):
     import asyncio
 
     from fi.alk.harness.actors import load_actors
-    from fi.alk.harness.world.tools import world_tools
+    from fi.alk.harness.world.tools import world_actor_tools
 
-    server = world_tools(AgentContract(agent="a"), tmp_path)[0]
-    add = next(one.handler for one in server.tools if one.name == "add_actor")
+    add = next(one.handler for one in world_actor_tools(tmp_path, AgentContract(agent="a")) if one.name == "add_actor")
 
     missing = asyncio.run(add({"id": "priya", "name": "Priya Sharma"}))
     asyncio.run(add({"id": "priya", "name": "Priya Sharma", "role": "Sales manager"}))
@@ -11999,13 +12238,13 @@ def test_a_role_matches_another_actor_s_whatever_its_spacing_and_never_the_actor
     import asyncio
 
     from fi.alk.harness.actors import Actor, ActorList, load_actors, save_actors
-    from fi.alk.harness.world.tools import world_tools
+    from fi.alk.harness.world.tools import world_actor_tools
 
     save_actors(
         tmp_path,
         ActorList(actors=[Actor(id="david", name="David Chen", role="Family  member")]),
     )
-    tools = world_tools(AgentContract(agent="a"), tmp_path)[0].tools
+    tools = world_actor_tools(tmp_path, AgentContract(agent="a"))
     add = next(one.handler for one in tools if one.name == "add_actor")
 
     # Alone in its part, an actor can correct its own role; then a new one in that part takes the corrected text.
@@ -12038,7 +12277,7 @@ def test_a_stored_role_with_odd_spacing_still_matches_a_new_one(tmp_path):
     import asyncio
 
     from fi.alk.harness.actors import Actor, ActorList, load_actors, save_actors
-    from fi.alk.harness.world.tools import world_tools
+    from fi.alk.harness.world.tools import world_actor_tools
 
     save_actors(
         tmp_path,
@@ -12046,7 +12285,7 @@ def test_a_stored_role_with_odd_spacing_still_matches_a_new_one(tmp_path):
             actors=[Actor(id="marcus", name="Marcus Vance", role="Store  manager")]
         ),
     )
-    tools = world_tools(AgentContract(agent="a"), tmp_path)[0].tools
+    tools = world_actor_tools(tmp_path, AgentContract(agent="a"))
     add = next(one.handler for one in tools if one.name == "add_actor")
 
     asyncio.run(add({"id": "ana", "name": "Ana Silva", "role": "store manager"}))
