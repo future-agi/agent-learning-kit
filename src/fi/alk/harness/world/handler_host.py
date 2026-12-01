@@ -281,6 +281,7 @@ def _call_record(value: Any) -> dict[str, Any]:
         "refused": bool(getattr(value, "refused", False)),
         "at": float(getattr(value, "at", 0.0) or 0.0),
         "refusal_code": str(getattr(value, "refusal_code", "") or ""),
+        "truncated": bool(getattr(value, "truncated", False)),
     }
 
 
@@ -414,6 +415,7 @@ def run_authored(
                     ok=bool(outcome.get("ok")),
                     said=str(outcome.get("said") or ""),
                     broken=bool(outcome.get("broken")),
+                    unmeasured=str(outcome.get("unmeasured") or ""),
                 )
             else:
                 raise HandlerHostError(

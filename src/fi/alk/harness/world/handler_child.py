@@ -125,6 +125,7 @@ class AuthoredOutcome:
     ok: bool
     said: str = ""
     broken: bool = False
+    unmeasured: str = ""
 
 
 _ID_NOISE = re.compile(r"[\s\-_.:/#]")
@@ -257,6 +258,8 @@ def same_value(first: Any, second: Any) -> bool:
 
 
 def _with(call: Any, arguments: Mapping[str, Any]) -> bool:
+    if not arguments:
+        return True
     given = getattr(call, "arguments", None) or {}
     return all(same_value(given.get(field), value) for field, value in arguments.items())
 
@@ -313,6 +316,70 @@ def exactly_once(calls: Sequence[Any], name: str, **arguments: Any) -> bool:
 
 
 # What a check is given wherever it runs: these read only the values and calls they are handed.
+# The two ways livekit_tool_trace_bootstrap marks a value in a bounded record.
+_CUT_NOTE = re.compile(r" \[cut from [0-9]+ characters\]")
+_UNENCODABLE = "the tracer could not encode this value"
+TRUNCATED_EVIDENCE = (
+    "the tool trace did not capture the complete field read by this check"
+)
+
+
+class TruncatedEvidence(Exception):
+    """A check read a value for which the tracer recorded only a placeholder."""
+
+
+def _contains_cut(value: Any) -> bool:
+    if isinstance(value, str):
+        # A failed output can be the string representation of a mapping of cut values.
+        return value == _UNENCODABLE or _CUT_NOTE.search(value) is not None
+    if isinstance(value, dict):
+        return any(_contains_cut(item) for item in value.values())
+    if isinstance(value, (list, tuple)):
+        return any(_contains_cut(item) for item in value)
+    return False
+
+
+@dataclass
+class _MissingField:
+    reads: set[str]
+
+
+class _CheckFields:
+    def __getattribute__(self, name: str) -> Any:
+        value = super().__getattribute__(name)
+        if isinstance(value, _MissingField):
+            value.reads.add(name)
+            raise TruncatedEvidence(TRUNCATED_EVIDENCE)
+        return value
+
+
+def guarded_calls(calls: Sequence[Any], reads: set[str]) -> list[Any]:
+    """Give checks their usual Call fields, except a field containing cut evidence.
+
+    Guard the whole arguments/result/error field: a check can compare a container or
+    test the type of a value without ever asking a placeholder inside for its value.
+    No cut prefix is copied into the guarded field. Never modify the receipt's calls.
+    """
+    checked = []
+    types: dict[type, type] = {}
+    for call in calls:
+        if getattr(call, "truncated", False):
+            fields = vars(call).copy()
+            for key in ("arguments", "result", "error"):
+                if _contains_cut(fields.get(key)):
+                    fields[key] = _MissingField(reads)
+            # Hosted Call and the standalone child's _Call are different dataclasses.
+            # Keep their normal methods (including dataclass repr) reading guarded fields.
+            kind = type(call)
+            if kind not in types:
+                types[kind] = type("_CheckCall", (_CheckFields, kind), {})
+            guarded: Any = object.__new__(types[kind])
+            vars(guarded).update(fields)
+            call = guarded
+        checked.append(call)
+    return checked
+
+
 PURE_HELPERS = {
     "answered": answered,
     "succeeded": succeeded,
@@ -399,11 +466,22 @@ def evaluate_authored(
 
     try:
         if kind == "check":
-            value = (
-                function(world, list(calls), list(reference))
-                if takes_reference(function)
-                else function(world, list(calls))
-            )
+            reads: set[str] = set()
+            observed = guarded_calls(calls, reads)
+            try:
+                value = (
+                    function(world, observed, list(reference))
+                    if takes_reference(function)
+                    else function(world, observed)
+                )
+            except Exception:
+                if not reads:
+                    raise
+            # An authored check may catch the missing-field exception itself.
+            if reads:
+                return AuthoredOutcome(
+                    False, TRUNCATED_EVIDENCE, unmeasured="truncated_tool_trace"
+                )
         elif kind == "world-check":
             try:
                 wants = len(inspect.signature(function).parameters)
@@ -506,6 +584,7 @@ class _Call:
     refused: bool = False
     at: float = 0.0
     refusal_code: str = ""
+    truncated: bool = False
 
 
 def _call(value: dict[str, Any]) -> _Call:
@@ -518,6 +597,7 @@ def _call(value: dict[str, Any]) -> _Call:
         refused=bool(value.get("refused", False)),
         at=float(value.get("at") or 0.0),
         refusal_code=str(value.get("refusal_code") or ""),
+        truncated=bool(value.get("truncated")),
     )
 
 
@@ -620,6 +700,7 @@ def main() -> None:
                 "ok": outcome.ok,
                 "said": outcome.said,
                 "broken": outcome.broken,
+                "unmeasured": outcome.unmeasured,
             }
             if hasattr(world, "rng"):
                 result["rng"] = encode(world.rng.getstate())

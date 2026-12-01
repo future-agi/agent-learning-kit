@@ -51,6 +51,7 @@ class Outcome:
     held: bool
     said: str = ""
     broken: bool = False
+    unmeasured: str = ""
 
     def line(self) -> str:
         mark = "!" if self.broken else ("x" if self.held else " ")
@@ -287,7 +288,7 @@ def run_check(
         calls=calls,
         reference=reference,
     )
-    return Outcome(name, result.ok, result.said, result.broken)
+    return Outcome(name, result.ok, result.said, result.broken, result.unmeasured)
 
 
 def all_held(outcomes: Sequence[Outcome]) -> bool:

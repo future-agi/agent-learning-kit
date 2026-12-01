@@ -455,6 +455,7 @@ async def _typed_to(
         judge_suite_evals,
         reconcile_task_completion,
         ungraded_sub_goals,
+        unmeasured_checks,
     )
     from .targets import resolve
 
@@ -496,8 +497,12 @@ async def _typed_to(
             f"{name} is not in this catalogue, so nothing graded it"
             for name in ungraded_sub_goals(scenario, catalogue)
         ],
-        state_failures=[f"{one.name}: {one.said}" for one in settled if not one.held],
-        conduct=judgements,
+        state_failures=[
+            f"{one.name}: {one.said}"
+            for one in settled
+            if not one.held and not one.unmeasured
+        ],
+        conduct=judgements + unmeasured_checks(settled),
         checkpoints=checkpoints(settled, judgements),
         crashes=[f"{call.name}: {call.error}" for call in transcript.crashed()],
         ended=transcript.ended,
@@ -543,6 +548,7 @@ def _calls_of(calls: Any) -> list[dict[str, Any]]:
             "refused": call.refused,
             "error": call.error,
             "at": getattr(call, "at", 0.0),
+            **({"truncated": True} if getattr(call, "truncated", False) else {}),
             **{
                 field: getattr(call, field)
                 for field in ("worker_id", "worker_label", "task_id", "task_label")
@@ -605,6 +611,7 @@ async def _spoken_to(
         judge_suite_evals,
         reconcile_task_completion,
         ungraded_sub_goals,
+        unmeasured_checks,
     )
     from .live import wire
     from .tools import configure_source_voice, missing_prerequisites
@@ -827,8 +834,12 @@ async def _spoken_to(
             f"{name} is not in this catalogue, so nothing graded it"
             for name in ungraded_sub_goals(scenario, catalogue)
         ],
-        state_failures=[f"{one.name}: {one.said}" for one in settled if not one.held],
-        conduct=judgements,
+        state_failures=[
+            f"{one.name}: {one.said}"
+            for one in settled
+            if not one.held and not one.unmeasured
+        ],
+        conduct=judgements + unmeasured_checks(settled),
         checkpoints=checkpoints(settled, judgements),
         spent_usd=judged_cost,
         ended=str((case.get("metadata") or {}).get("status") or "finished"),

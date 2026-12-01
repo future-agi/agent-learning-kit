@@ -421,12 +421,15 @@ def reconcile_task_completion(
     (the agent claimed success but no action/state proves it). Conversation-quality remains an
     independent assessment and is never rewritten here.
     """
-    authoritative = [outcome.held for outcome in settled] + [
+    authoritative = [outcome.held for outcome in settled if not outcome.unmeasured] + [
         verdict.holds for verdict in scenario_verdicts
     ]
     if not authoritative:
         return suite_verdicts
     completed = all(authoritative)
+    if completed and any(one.unmeasured for one in settled):
+        # Partial evidence can establish a failure, but cannot prove every requirement passed.
+        return suite_verdicts
     for verdict in suite_verdicts:
         if verdict.kind != "customer_agent_task_completion":
             continue
@@ -560,6 +563,15 @@ def grade_sub_goals(
     return outcomes
 
 
+def unmeasured_checks(settled: list[Outcome]) -> list[Judgement]:
+    """List checks with missing evidence alongside other unmeasured results."""
+    return [
+        Judgement(one.name, one.name, False, why=one.said, unmeasured=one.unmeasured)
+        for one in settled
+        if one.unmeasured
+    ]
+
+
 def checkpoints(settled: list[Outcome], judged: list[Judgement]) -> list[Checkpoint]:
     """Every sub-goal of this scenario, one at a time, and whether each held.
 
@@ -574,6 +586,7 @@ def checkpoints(settled: list[Outcome], judged: list[Judgement]) -> list[Checkpo
             detail=one.said,
         )
         for one in settled
+        if not one.unmeasured
     ]
     checks.extend(
         Checkpoint(
