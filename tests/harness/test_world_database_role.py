@@ -127,7 +127,7 @@ def test_with_one_fixed_user_a_world_s_database_resets_as_before():
     ]
 
 
-def test_an_authoring_lane_is_the_harness_s_alone():
+def test_a_per_user_world_is_never_checked_on_a_lane_without_its_roles():
     provider, runtime, statements = runtime_tests._clone_provider(
         [BaselineStrategy.TEMPLATE_DATABASE]
     )
@@ -137,18 +137,18 @@ def test_an_authoring_lane_is_the_harness_s_alone():
             "endpoints": {
                 **runtime.endpoints,
                 "db": runtime.endpoints["db"].model_copy(
-                    update={"tool_address": "postgresql://alk_w0:x@localhost:14000/w0"}
+                    update={
+                        "tool_address": "postgresql://alk_w0:x@localhost:14000/w0",
+                        "store_address": "postgresql://alk_w0_store:x@localhost:14000/w0",
+                        "log_address": "postgresql://alk_w0_log:x@localhost:14000/w0",
+                    }
                 ),
             }
         }
     )
 
-    lane = asyncio.run(provider.clone_world_database(runtime, "lane3"))
-
-    assert 'REVOKE ALL ON DATABASE "lane3" FROM PUBLIC' in statements
-    assert not [s for s in statements if "GRANT" in s or "ROLE" in s]
-    # The world role's address would still name w0: a handler child on a lane has none.
-    assert lane.endpoints["db"].tool_address is None
+    assert asyncio.run(provider.clone_world_database(runtime, "lane3")) is None
+    assert not [s for s in statements if "lane3" in s]
 
 
 def test_each_world_s_role_has_a_password_of_its_own():
