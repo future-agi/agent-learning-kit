@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Mapping
 
-from fi.alk.splits import SplitPlan, SplitPolicy, Task, plan
+from fi.alk.splits import SplitPlan, Task, plan
 
 from .catalogue import load_catalogue
 from .folder import read_folder
@@ -16,7 +16,6 @@ def split_suite(
     suite_root: str | Path,
     *,
     assigned: Mapping[str, str] | None = None,
-    policy: SplitPolicy = SplitPolicy(),
 ) -> SplitPlan:
     """The train/test split Platform would compute for this sealed suite.
 
@@ -45,4 +44,4 @@ def split_suite(
         tasks.append(Task(entry.key, str(scenario.use_case or "").strip().casefold()))
     if empty := [t for t in tasks if not t.key.strip()]:
         raise ReleaseError("suite_scenario_key_empty", f"{len(empty)} blank scenario key(s)")
-    return plan(tasks, assigned or {}, seed=release.name, policy=policy)
+    return plan(tasks, assigned or {}, seed=release.name)

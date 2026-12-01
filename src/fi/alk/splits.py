@@ -2,7 +2,7 @@
 
 Ported from Platform's ``locked_versions.py`` (``plan_splits``); the arithmetic and the
 hash ordering must not drift, because any change re-seats every split already computed.
-``plan`` never refuses: ``policy.min_held`` is data for the caller's lock decision.
+``plan`` never refuses: ``MIN_TEST_TASKS`` is data for the caller's lock decision.
 """
 
 from __future__ import annotations
@@ -20,13 +20,15 @@ class Task:
     category: str  # stratification key, already casefolded
 
 
-@dataclass(frozen=True)
-class SplitPolicy:
-    names: tuple[str, ...] = ("train", "test")  # names[0] trains; the rest are held back
-    max_held_share: float = 0.3
-    min_held: int = 4
-    large_share: float = 0.2
-    large_floor: int = 60
+# The version of this rule, recorded beside every split it decides (a suite's `splits.json`).
+RULE = "futureagi.split.v1"
+TRAIN = "train"
+TEST = "test"
+# Platform's values, exactly: changing any of them is a new RULE.
+MAX_TEST_SHARE = 0.3
+MIN_TEST_TASKS = 4
+LARGE_TEST_SHARE = 0.2
+LARGE_TEST_FLOOR = 60
 
 
 @dataclass(frozen=True)
@@ -37,14 +39,14 @@ class SplitPlan:
     held_target: int
 
 
-def target_held_size(size: int, policy: SplitPolicy = SplitPolicy()) -> int:
-    """How many tasks the held-back split aims for: ``max_held_share`` of a small
-    suite, ``large_share`` of a large one. New seats never take the split past
-    ``max_held_share``, but retained held tasks never move, so a shrunken suite can
+def target_held_size(size: int) -> int:
+    """How many tasks the test split aims for: ``MAX_TEST_SHARE`` of a small suite,
+    ``LARGE_TEST_SHARE`` of a large one. New seats never take the split past
+    ``MAX_TEST_SHARE``, but retained test tasks never move, so a shrunken suite can
     keep more than that."""
     return min(
-        math.ceil(policy.max_held_share * size),
-        max(policy.large_floor, math.ceil(policy.large_share * size)),
+        math.ceil(MAX_TEST_SHARE * size),
+        max(LARGE_TEST_FLOOR, math.ceil(LARGE_TEST_SHARE * size)),
     )
 
 
@@ -58,11 +60,10 @@ def _seats(
     room: Mapping[str, int],
     target: int,
     seed: str,
-    max_share: float,
 ) -> dict[str, int]:
     """New held-back seats per category group (see Platform's ``_seats``): uncovered
     groups get one seat first, larger first and the pooled ``""`` group last, within
-    ``max_share``; then each remaining seat goes to the group furthest below its share
+    ``MAX_TEST_SHARE``; then each remaining seat goes to the group furthest below its share
     of ``target``. ``room`` caps a group so it keeps a train task."""
     total = sum(sizes.values())
     kept = sum(kept_held.values())
@@ -72,7 +73,7 @@ def _seats(
         (name for name in sizes if not kept_held[name] and room[name] > 0),
         key=lambda name: (name == "", -sizes[name], _order(seed, name)),
     )
-    for name in uncovered[: max(0, math.ceil(max_share * total) - kept)]:
+    for name in uncovered[: max(0, math.ceil(MAX_TEST_SHARE * total) - kept)]:
         seats[name] = 1
     budget = target - kept - sum(seats.values())
     while budget > 0:
@@ -96,7 +97,6 @@ def plan(
     assigned: Mapping[str, str],
     *,
     seed: str,
-    policy: SplitPolicy = SplitPolicy(),
 ) -> SplitPlan:
     """The split of every task: the one it already has, or a new one.
 
@@ -105,11 +105,6 @@ def plan(
     stable hash order of ``seed`` and the key. A category with one task, or none
     named, shares one group with the others like it.
     """
-    if len(policy.names) != 2:
-        raise ValueError(
-            f"only two-way splits are supported, got names={policy.names!r}"
-        )
-    train, held = policy.names
     tasks = list(tasks)
     named: dict[str, int] = defaultdict(int)
     for task in tasks:
@@ -118,7 +113,7 @@ def plan(
     by_group: dict[str, list[Task]] = defaultdict(list)
     for task in tasks:
         by_group[group[task.category]].append(task)
-    target = target_held_size(len(tasks), policy)
+    target = target_held_size(len(tasks))
     kept_held: dict[str, int] = {}
     room: dict[str, int] = {}
     new: dict[str, list[Task]] = {}
@@ -128,26 +123,25 @@ def plan(
             (t for t in members if t.key not in assigned),
             key=lambda t: _order(seed, t.key),
         )
-        kept_held[name] = kept.count(held)
+        kept_held[name] = kept.count(TEST)
         # The group's only train tasks are new ones: keep one of them in train.
-        room[name] = max(0, len(new[name]) - (train not in kept))
+        room[name] = max(0, len(new[name]) - (TRAIN not in kept))
     seats = _seats(
         {name: len(members) for name, members in by_group.items()},
         kept_held,
         room,
         target,
         seed,
-        policy.max_held_share,
     )
     assign: dict[str, str] = {}
     for name, members in new.items():
         for index, task in enumerate(members):
-            assign[task.key] = held if index < seats[name] else train
+            assign[task.key] = TEST if index < seats[name] else TRAIN
     splits = {t.key: assigned.get(t.key) or assign[t.key] for t in tasks}
     values = list(splits.values())
     return SplitPlan(
         splits=splits,
         assign=assign,
-        counts={name: values.count(name) for name in policy.names},
+        counts={name: values.count(name) for name in (TRAIN, TEST)},
         held_target=target,
     )
