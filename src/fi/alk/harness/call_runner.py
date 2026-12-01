@@ -3252,13 +3252,11 @@ def _lend_only(calls: list[Call], from_spans: list[Call], lends_only: Callable[[
         if call.parent_span_id != parent_span_id and call.parent_span_id in left_out:
             # The place a span lent points at a span that is no call here.
             call.parent_span_id, call.relationship = parent_span_id, relationship
-    while True:
-        still = {id(call) for call in graded_calls(kept)}
-        lost = [call for call in kept if id(call) in graded and id(call) not in still]
-        if not lost:
-            break
-        # A lent hand-off mark and parent would read the call as a job repeating the call that launched it.
-        for call in lost:
+    # A lent hand-off mark and parent would read the call as a job repeating the call that launched it. Once is enough:
+    # what is put back makes no other call a job.
+    still = {id(call) for call in graded_calls(kept)}
+    for call in kept:
+        if id(call) in graded and id(call) not in still:
             delegated, parent, _place, _relationship = before[id(call)]
             call.delegated_to = delegated
             call.runtime_ids = {key: value for key, value in call.runtime_ids.items() if key != "parent_event_id"}

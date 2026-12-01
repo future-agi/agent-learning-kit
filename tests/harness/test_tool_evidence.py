@@ -7,6 +7,7 @@ import copy
 import dataclasses
 import json
 import os
+import signal
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -564,6 +565,59 @@ def test_on_the_callback_route_a_lend_never_takes_a_call_out_of_the_graded_list(
 
     assert _graded(on) == _graded(_callback(tmp_path / "off", [], written))
     assert len(graded_calls(on)) == 2
+
+
+def test_on_the_callback_route_a_lent_parent_never_takes_a_call_out_of_the_graded_list(tmp_path) -> None:
+    # The second call names whom it handed to on its own line; the span lends it a parent, which would read it as a
+    # job repeating the first. It keeps its own mark, and the parent comes off.
+    written = [_RAN, {**_RAN, "arguments": {"order_id": "A1002"}, "at": 6.0, "delegated_to": "Worker"}]
+    spans = [{**_SPAN_LINE, "name": "look_up_order", "arguments": "{\"order_id\": \"A1002\"}", "output": "shipped",
+              "event_id": "e2", "parent_event_id": "e0", "at": 6.0, "ended_at": 6.5}]
+
+    on = _callback(tmp_path, [], [*written, *spans])
+
+    assert len(graded_calls(on)) == 2
+    assert [call.delegated_to for call in on] == ["", "Worker"]
+    assert [call.runtime_ids.get("parent_event_id") for call in on] == [None, None]
+
+
+def test_on_the_callback_route_a_lent_hand_off_mark_stays_on_a_call_it_does_not_take_out(tmp_path) -> None:
+    spans = [{**_SPAN_LINE, "name": "look_up_order", "arguments": _A1001, "output": "shipped", "event_id": "e1",
+              "parent_event_id": "e0", "delegated_to": "Worker"}]
+
+    on = _callback(tmp_path, [], [_RAN, *spans])
+
+    assert len(graded_calls(on)) == 1
+    assert [(call.delegated_to, call.runtime_ids.get("parent_event_id")) for call in on] == [("Worker", "e0")]
+
+
+@pytest.mark.skipif(not hasattr(signal, "setitimer"), reason="needs a timer signal")
+def test_the_reading_ends_and_crewai_s_spans_change_no_graded_call_of_it(tmp_path) -> None:
+    observer = {"name": "refund", "arguments": {}, "output": "ok", "at": 1.0, "source": "crewai", "event_id": "o1",
+                "agent_role": "Support", "started_event_id": "o0"}
+    worker = {**_RAN, "delegated_to": "Worker", "event_id": "w1", "parent_event_id": "w0"}
+    plain = {**_SPAN_LINE, "name": "look_up_order", "arguments": "{\"order_id\": \"A9\"}", "output": "delayed",
+             "event_id": "x1", "scope": "another.tracer"}
+    crewai = {"source": "otel", "scope": "traceai_crewai", "name": "refund", "arguments": "{}", "output": "ok",
+              "event_id": "c1", "at": 1.0, "ended_at": 1.5}
+
+    def read(name, lines):
+        return call_runner.collect_seam_calls(_runtime(tmp_path / name, lines), None, ())
+
+    def too_long(*_signal):
+        raise AssertionError("the reading did not end")
+
+    before = signal.signal(signal.SIGALRM, too_long)
+    signal.setitimer(signal.ITIMER_REAL, 20)
+    try:
+        with_crewai = read("with", [observer, worker, plain, crewai])
+        without = read("without", [observer, worker, plain])
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, before)
+
+    assert _graded(with_crewai) == _graded(without)
+    assert len(graded_calls(without)) == 2
 
 
 def test_on_the_callback_route_a_kept_call_never_points_at_a_span_left_out(tmp_path) -> None:
