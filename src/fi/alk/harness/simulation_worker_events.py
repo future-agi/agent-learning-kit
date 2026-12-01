@@ -105,6 +105,12 @@ _CREWAI_WITHHELD = (
     "[omitted oversized structured data]",
     "[omitted unparseable structured data]",
 )
+_NOT_KEPT = {
+    "arguments": "",
+    "output": "",
+    "input_omitted": True,
+    "output_omitted": True,
+}
 _LIVE_SPANS_MAX = 4096
 _TRACE_LINE_MAX = 65536
 _PAYLOAD_MAX = 4096
@@ -268,6 +274,12 @@ def _take(record, span, inner) -> None:
                 record[flag] = True
 
 
+def _unlike(inner, record) -> dict:
+    """What differs in CrewAI's own record of a call from the call's line: CrewAI's observer saw that one."""
+    inner = {"input_omitted": False, "output_omitted": False, **inner}
+    return {key: one for key, one in inner.items() if record.get(key, False) != one}
+
+
 def _disagree(own, inner) -> bool:
     """Whether a value withheld some of itself, or says something else than the one inside it under a name of both."""
     said = {}
@@ -417,8 +429,11 @@ class _ToolSpans:
                 # A span that never ended (a dropped generator, a long-lived server) gives way to new ones; it then
                 # reads as closed, so what ran under it is unknown rather than the top of the app's work.
                 evicted = next(iter(self._live))
-                for one in (self._live, self._inside, self._inner):
-                    one.pop(evicted, None)
+                self._live.pop(evicted)
+                self._inside.pop(evicted, None)
+                if self._inner.pop(evicted, None) is not None:
+                    # Its line was written when the one inside it ended, and what that one recorded is kept no longer.
+                    self._wrapped.add(evicted)
                 self._closed[evicted] = None
             self._live[context.span_id] = (
                 span,
@@ -962,9 +977,12 @@ class _ToolSpans:
         record = self._opened_line(outer, outer_id, name)
         record.update(is_error=inner["is_error"], ended_at=(span.end_time or 0) / 1e9)
         _take(record, outer, inner)
+        record["inside"] = _unlike(inner, record)
         if outer_id in self._handed:
             record["delegated_to"] = self._handed[outer_id][:256]
-        self._keep(record, outer, outer_id, record["output"] or inner["output"])
+        span_id = span.get_span_context().span_id
+        worker = self._worker(span, span_id, self._above(span_id, ("AGENT",)))
+        self._launched(record, inner["output"], span, worker)
 
     def _forget_cleared_call(self) -> None:
         """Forget an earlier call's launches once the harness removes the trace, as it does between calls."""
@@ -1074,20 +1092,8 @@ class _ToolSpans:
             _payload(record, key, span, keys, flag)
         if span_id in self._inner:
             _take(record, span, self._inner[span_id])
-        worker = (
-            _graph_worker(attributes)
-            or _first(attributes, ("gen_ai.agent.name",))
-            or (self._agent_name(agent) if agent is not None else None)
-            # No agent span above it: the agent the span itself names, as a job running in its own run does.
-            or _first(attributes, _AGENT_NAME_KEYS)
-            # Nothing names it, in a served conversation's run: the run's own name, which a graph server sets to the
-            # graph it runs and a launch from this run already takes as its agent.
-            or (
-                self._run_name(span_id)
-                if _first(attributes, _CONVERSATION_KEYS)
-                else None
-            )
-        )
+            record["inside"] = _unlike(self._inner[span_id], record)
+        worker = self._worker(span, span_id, agent)
         if worker:
             record.update(agent_key=worker[:256], agent_role=worker[:256])
             handed_in = self._run_transfers.get(self._root(span_id), {}).get(worker)
@@ -1143,22 +1149,30 @@ class _ToolSpans:
                     # A control pass unless a later line says the agent that made it ran again after its worker.
                     record["opened"] = True
                     pending.append([record, source, False])
-        self._keep(record, span, span_id, record["output"])
+        # What the run inside gave was kept when that ended.
+        output = "" if span_id in self._inner else record["output"]
+        self._launched(record, output, span, record.get("agent_key"))
 
-    def _keep(self, record, span, span_id, output) -> None:
+    def _worker(self, span, span_id, agent):
+        """The agent a tool span's call is of, ``agent`` the agent span above it."""
+        attributes = span.attributes or {}
+        return (
+            _graph_worker(attributes)
+            or _first(attributes, ("gen_ai.agent.name",))
+            or (self._agent_name(agent) if agent is not None else None)
+            # No agent span above it: the agent the span itself names, as a job running in its own run does.
+            or _first(attributes, _AGENT_NAME_KEYS)
+            # Nothing names it, in a served conversation's run: the run's own name, which a graph server sets to the
+            # graph it runs and a launch from this run already takes as its agent.
+            or (
+                self._run_name(span_id)
+                if _first(attributes, _CONVERSATION_KEYS)
+                else None
+            )
+        )
+
+    def _launched(self, record, output, span, worker) -> None:
         """Write the line of a call that gave ``output``, and any run already open that it started as a job."""
-        if span_id in self._inner:
-            # What differs in CrewAI's own record of the call: CrewAI's observer saw that one.
-            inner = {
-                "input_omitted": False,
-                "output_omitted": False,
-                **self._inner[span_id],
-            }
-            record["inside"] = {
-                key: value
-                for key, value in inner.items()
-                if record.get(key, False) != value
-            }
         self._forget_cleared_call()
         if output:
             self._launches.append(
@@ -1171,7 +1185,8 @@ class _ToolSpans:
                     "relationship": record["relationship"],
                     "input_omitted": record.get("input_omitted", False),
                     # No agent names the launching call: the run it sits in, which a graph server names by the graph.
-                    "agent": record.get("agent_key") or self._run_name(span_id),
+                    "agent": (worker or "")[:256]
+                    or self._run_name(span.get_span_context().span_id),
                     "conversation": _first(span.attributes or {}, _CONVERSATION_KEYS),
                 }
             )
@@ -1184,7 +1199,12 @@ class _ToolSpans:
 
 def _append(path, record) -> None:
     line = json.dumps(record, sort_keys=True, default=str)
-    if len(line) > _TRACE_LINE_MAX and record.pop("inside", None) is not None:
+    if len(line) > _TRACE_LINE_MAX and "inside" in record:
+        record["inside"] = {
+            "is_error": record["is_error"],
+            **record["inside"],
+            **_NOT_KEPT,
+        }
         line = json.dumps(record, sort_keys=True, default=str)
     if len(line) > _TRACE_LINE_MAX:
         record.update(
