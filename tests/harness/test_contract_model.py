@@ -5002,7 +5002,7 @@ def test_real_model_ids_are_not_taken_for_credentials(root, name):
 
 
 def test_a_setting_read_beside_a_model_named_on_the_line_is_never_kept(tmp_path, root):
-    # Dileep's case through the tool: the setting passes alone, but the name refused with it is
+    # The reviewed case through the tool: the setting passes alone, but the name refused with it is
     # written on the line as a value, so the setting sits beside the model, not under it.
     (root / "agent.py").write_text(
         'import os\nllm = ChatOpenAI(model="gpt-4o", timeout=int(os.getenv("LLM_TIMEOUT", "30")))\n',
