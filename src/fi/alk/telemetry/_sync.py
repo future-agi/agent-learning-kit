@@ -35,8 +35,9 @@ def sync_enabled() -> bool:
 
     if kill_switch_on():
         return False
-    config = AgentLearningConfig.from_env()
-    return bool(config.api_key and config.secret_key)
+    from fi.alk import _mode
+
+    return _mode.keys_present()
 
 
 def sync_destination() -> dict[str, Any]:

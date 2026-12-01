@@ -89,3 +89,36 @@ def export(mode: Mode, environ: MutableMapping[str, str] | None = None) -> None:
         source["AGENT_LEARNING_TELEMETRY"] = "off"
     elif mode.telemetry is Telemetry.OFFLINE:
         source["AGENT_LEARNING_SYNC"] = "local"
+
+
+def keys_present(environ: Mapping[str, str] | None = None) -> bool:
+    source = os.environ if environ is None else environ
+    repository_names = set(source.get("ALK_REPOSITORY_ENV_NAMES", "").split(","))
+    return all(
+        any(source.get(name, "").strip() for name in names if name not in repository_names)
+        for names in (PLATFORM_KEY_NAMES[::2], PLATFORM_KEY_NAMES[1::2])
+    )
+
+
+def reporting_blocked(environ: Mapping[str, str] | None = None) -> str:
+    source = os.environ if environ is None else environ
+    mode = current(source)
+    if mode.telemetry is Telemetry.OFF:
+        origin = mode.decided_by["telemetry"]
+        return f"telemetry off ({origin}=off), so this run stays local"
+    if mode.telemetry is Telemetry.OFFLINE:
+        return "telemetry offline, so this run is kept locally; upload later with agent-learn runs sync"
+    if not keys_present(source):
+        if keys_present({**source, "ALK_REPOSITORY_ENV_NAMES": ""}):
+            return "Future AGI keys came only from the agent's .env, so this run stays local; export them in your shell to report"
+        return "Future AGI keys not set, so this run stays local"
+    return ""
+
+
+def require_keys(mode: Mode, environ: Mapping[str, str] | None = None) -> None:
+    if keys_present(environ):
+        return
+    if mode.execution is Execution.PLATFORM:
+        raise ModeError("--on platform needs FI_API_KEY and FI_SECRET_KEY")
+    if mode.telemetry is Telemetry.ON:
+        raise ModeError("telemetry=on needs FI_API_KEY and FI_SECRET_KEY")

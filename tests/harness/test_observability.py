@@ -24,6 +24,12 @@ from fi.alk.harness import observability
 _REAL_EXPORTER = observability._exporter
 
 
+@pytest.fixture(autouse=True)
+def reporting_mode(monkeypatch):
+    # These tests exercise exporters; the suite's default queues telemetry locally.
+    monkeypatch.setenv("AGENT_LEARNING_SYNC", "auto")
+
+
 @pytest.fixture
 def exporter(monkeypatch):
     exporter = InMemorySpanExporter()

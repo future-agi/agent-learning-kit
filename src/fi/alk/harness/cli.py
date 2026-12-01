@@ -846,6 +846,8 @@ def _load_connection_env(source: Path) -> list[str]:
     already supplied by the workspace win: in particular, a worker's container-only credential
     path must never replace the host's model-provider credential path.
     """
+    from fi.alk import _mode
+
     loaded: list[str] = []
     # The sandbox controller always defines this manifest (even as ""), so its presence, never its
     # truthiness, says the repository is the job's: the controller's environment holds the
@@ -877,6 +879,11 @@ def _load_connection_env(source: Path) -> list[str]:
                 if name not in os.environ:
                     os.environ[name] = value
                     loaded.append(name)
+                    if name in _mode.PLATFORM_KEY_NAMES:
+                        names = set(os.environ.get("ALK_REPOSITORY_ENV_NAMES", "").split(","))
+                        names.discard("")
+                        names.add(name)
+                        os.environ["ALK_REPOSITORY_ENV_NAMES"] = ",".join(sorted(names))
                 continue
             if name in CONTROLLER_CONNECTION_NAMES:
                 if name not in os.environ:
@@ -1785,6 +1792,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         mode = _mode.resolve(execution=execution, telemetry=telemetry)
         _mode.export(mode)
+        _mode.require_keys(mode)
     except _mode.ModeError as exc:
         print(str(exc), file=sys.stderr)
         return 2

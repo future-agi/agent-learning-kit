@@ -110,10 +110,11 @@ def sync_mode() -> str:
     set (it binds everything, P8-D6); otherwise ``AGENT_LEARNING_SYNC`` —
     ``auto`` (default: emit when keys resolve) or ``local`` (queue only)."""
 
+    from fi.alk import _mode
+
     if kill_switch_on():
         return TELEMETRY_OFF_VALUE
-    value = os.environ.get(SYNC_MODE_ENV, "").strip().lower()
-    return value if value in SYNC_MODES else SYNC_MODE_AUTO
+    return SYNC_MODE_LOCAL if _mode.reporting_blocked() else SYNC_MODE_AUTO
 
 
 def kill_switch_on() -> bool:
@@ -121,7 +122,9 @@ def kill_switch_on() -> bool:
     component including vendored ``fi/*`` (P8-D6; the gate's check 1 statically
     verifies every emission path routes through this one guard)."""
 
-    return os.environ.get(TELEMETRY_ENV, "").strip().lower() == TELEMETRY_OFF_VALUE
+    from fi.alk import _mode
+
+    return _mode.current().telemetry is _mode.Telemetry.OFF
 
 
 def ledger_dir(root: str | Path | None = None) -> Path:

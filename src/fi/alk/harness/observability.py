@@ -31,7 +31,9 @@ _context: dict[str, Any] = {}
 
 
 def enabled() -> bool:
-    if os.getenv("HARNESS_OBSERVABILITY", "").strip().lower() in _OFF:
+    from fi.alk import _mode
+
+    if _mode.reporting_blocked():
         return False
     return bool(os.getenv("FI_API_KEY") and os.getenv("FI_SECRET_KEY"))
 

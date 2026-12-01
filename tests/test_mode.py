@@ -47,3 +47,29 @@ def test_invalid_env_value_raises(name, choices):
 def test_values_are_case_and_space_insensitive():
     assert resolve(execution=" Platform ", environ={}).execution is Execution.PLATFORM
     assert resolve(environ={"ALK_TELEMETRY": " OFF "}).telemetry is Telemetry.OFF
+
+
+@pytest.mark.parametrize("arguments,message", [
+    ({"telemetry": "on"}, "telemetry=on needs FI_API_KEY and FI_SECRET_KEY"),
+    ({"execution": "platform"}, "--on platform needs FI_API_KEY and FI_SECRET_KEY"),
+])
+def test_require_keys_on_without_keys(arguments, message):
+    from fi.alk._mode import require_keys
+
+    with pytest.raises(ModeError, match=message):
+        require_keys(resolve(**arguments, environ={}), environ={})
+
+
+@pytest.mark.parametrize("api,secret", [
+    ("HARNESS_PLATFORM_API_KEY", "HARNESS_PLATFORM_SECRET_KEY"),
+    ("FI_API_KEY", "FI_SECRET_KEY"),
+    ("FUTURE_AGI_API_KEY", "AGENT_LEARNING_SECRET_KEY"),
+])
+def test_keys_present_requires_both_non_repository_names(api, secret):
+    from fi.alk._mode import keys_present
+
+    env = {api: "test-key", secret: "test-secret"}
+    assert keys_present(env)
+    assert not keys_present({api: "test-key"})
+    env["ALK_REPOSITORY_ENV_NAMES"] = secret
+    assert not keys_present(env)
