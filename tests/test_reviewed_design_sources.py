@@ -882,3 +882,12 @@ def test_revealed_policy_answer_is_corrected_before_first_design_approval(tmp_pa
         assert load_design(tmp_path).proposal.rules == [rule]
     finally:
         tools.world.close()
+
+
+@pytest.fixture(autouse=True)
+def _source_judge_agrees(monkeypatch):
+    """No judge runs offline, and a release now holds an unjudged case; these flows assume it agrees.
+    A test that needs another verdict patches the judge itself."""
+    from fi.alk.harness import source_grounding
+
+    monkeypatch.setattr(source_grounding, "_harness_source_judge", lambda *_: (True, True, ""))

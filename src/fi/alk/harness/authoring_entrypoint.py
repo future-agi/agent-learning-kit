@@ -748,6 +748,7 @@ def _refuse_reviewed(output: Path, error: ReleaseError) -> int:
             stage=HarnessStage.GENERATING_SCENARIOS,
             code=error.code,
             message=error.detail,
+            retryable=error.retryable,
         ),
         output,
     )

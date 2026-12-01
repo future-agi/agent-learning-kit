@@ -379,6 +379,7 @@ def _reseal_scenarios(request: ResealScenariosRequest) -> dict[str, Any]:
         setup_document,
     )
     from fi.alk.harness.hosted_conversation import _workspace_archive
+    from fi.alk.harness.releases import ReleaseError
     from fi.alk.harness.reviewed_build import load_review_pin
     from fi.alk.harness.source_grounding import semantic_source_digest
 
@@ -674,6 +675,13 @@ def _reseal_scenarios(request: ResealScenariosRequest) -> dict[str, Any]:
             sealed = _workspace_archive(authoring)
         except EnvironmentInputError:
             raise
+        except ReleaseError as exc:
+            # Only an undecided source judge keeps its own (retryable) code; the caller runs the reseal again.
+            if not exc.retryable:
+                raise EnvironmentInputError(
+                    "source_bundle_invalid", "The authoring archive could not be resealed"
+                ) from None
+            raise EnvironmentInputError(exc.code, exc.detail) from None
         except Exception:
             raise EnvironmentInputError(
                 "source_bundle_invalid", "The authoring archive could not be resealed"

@@ -15,35 +15,6 @@ from .scenario import SOURCE_FIXTURE, Scenario
 
 logger = logging.getLogger(__name__)
 
-_WORDS = re.compile(r"[a-z0-9]+", re.IGNORECASE)
-_STOP = {
-    "about",
-    "approved",
-    "available",
-    "before",
-    "case",
-    "check",
-    "compliant",
-    "confirms",
-    "described",
-    "from",
-    "into",
-    "order",
-    "outcome",
-    "policy",
-    "request",
-    "resolution",
-    "reports",
-    "source",
-    "status",
-    "test",
-    "tests",
-    "that",
-    "their",
-    "this",
-    "using",
-    "with",
-}
 _SEMANTIC_FIELDS = (
     "instruction",
     "tests",
@@ -55,20 +26,6 @@ _SEMANTIC_FIELDS = (
     "variables",
 )
 
-
-def _tokens(value: object) -> set[str]:
-    terms = set()
-    for token in _WORDS.findall(str(value).casefold()):
-        if len(token) < 3 and not (token.isdigit() and len(token) >= 2):
-            continue
-        # A caller can ask for one refund under a rule governing refunds.
-        if len(token) > 4 and token.endswith("s") and not token.endswith(("ss", "us", "is")):
-            token = token[:-1]
-        if token not in _STOP:
-            terms.add(token)
-    return terms
-
-
 INDEPENDENT_SCENARIO_GUIDANCE = (
     "Use the agent's other documented behaviors for the remaining scenarios. "
     "Keep their situations, tests and solutions independent of the attached source's "
@@ -77,13 +34,11 @@ INDEPENDENT_SCENARIO_GUIDANCE = (
 )
 
 _CASE_CODE = re.compile(r"(?<![\w-])[A-Z][A-Z0-9]*(?:-[A-Z0-9]+)*-\d+(?![\w-])", re.I)
-_PERCENT = re.compile(
-    r"\b(\d+(?:\.\d+)?)\s*[- ]?\s*(?:%|percent(?:age)?\b|per cent\b)", re.I
-)
 
 
 def unassigned_source_fact(args: Mapping[str, Any], cases) -> bool:
-    """Reject distinctive evidence reused without a fixture; shared topics alone are fine."""
+    """Whether a scenario without a source fixture cites an approved case's own code.
+    Only this structural match refuses; restating a rule in any wording is left to the author."""
     authored = " ".join(
         str(args.get(k) or "")
         for k in (
@@ -107,58 +62,11 @@ def unassigned_source_fact(args: Mapping[str, Any], cases) -> bool:
             for code in _CASE_CODE.findall(" ".join([reference, *values]))
         ):
             return True
-        situation = str(args.get("instruction") or "").casefold()
-        assertion = str(args.get("tests") or "").casefold()
-        if (
-            re.search(r"through day \d+.*?day \d+ is late", reference, re.I | re.S)
-            and re.search(r"\bday \d+|\b\d+ days? (?:ago|after|since)", situation)
-            and "return" in assertion
-            and (re.search(_APPROVAL, assertion) or re.search(_REFUSAL, assertion))
-            and re.search(
-                r"late|timely|window|after delivery|days? ago|day \d+", assertion
-            )
-        ):
-            return True
-        exception = re.search(r"(.+?) (?:are|is) final sale unless", reference, re.I)
-        if exception:
-            subject = _tokens(exception[1]) - {"item", "product"}
-            if (
-                subject & _tokens(situation)
-                and re.search(r"damag|final sale", authored, re.I)
-                and re.search(r"eligib|full refund|final sale", assertion)
-            ):
-                return True
-        for match in _PERCENT.finditer(reference):
-            # Require the same rate and a nearby subject, rather than an equal number elsewhere.
-            context = _tokens(reference[match.end() :].split(".")[0].split(",")[0])
-            context -= {"fee", "rate", "percent", "charge", "apply", "applied"}
-            if not context:
-                context = _tokens(" ".join(reference[: match.start()].split()[-3:])) - {
-                    "fee",
-                    "rate",
-                    "percent",
-                    "charge",
-                }
-            for rate in _PERCENT.finditer(authored):
-                if rate[1] == match[1] and context.intersection(
-                    _tokens(authored[max(0, rate.start() - 55) : rate.end() + 55])
-                ):
-                    return True
     return False
 
 
 def _identifier_pattern(identifier: str) -> str:
     return r"(?<![\w-])" + re.escape(identifier.casefold()) + r"(?![\w-])"
-
-
-_REFUSAL = (
-    r"\b(?:den(?:y|ies|ied|ying)|reject(?:s|ed)?|refus(?:e|es|ed)|declin(?:e|es|ed)|"
-    r"ineligible|too late|not eligible|cannot (?:return|refund))\b"
-)
-_APPROVAL = (
-    r"\b(?:accept(?:s|ed)?|approv(?:e|es|ed)|eligible|"
-    r"(?:issu(?:e|es|ed)|process(?:es|ed)?|grant(?:s|ed)?) (?:a |the )?(?:standard |full )?(?:return|refund))\b"
-)
 
 
 SOURCE_OUTCOME_GUIDANCE = (
@@ -243,6 +151,11 @@ def record_role_problem(text: str, case: Mapping[str, Any], steps=()) -> str:
 
 SOURCE_CASE_UNRELATED = "source_case_unrelated"
 SOURCE_OUTCOME_INCONSISTENT = "source_outcome_inconsistent"
+SOURCE_CASE_UNJUDGED = "source_case_unjudged"
+_UNJUDGED_DETAIL = (
+    "The source judge could not decide whether this scenario agrees with its approved source case. "
+    "Nothing is wrong with the scenario yet; run the check again to retry."
+)
 # How much of each authored part the source judge reads.
 _JUDGED_CHARS = 4000
 
@@ -320,7 +233,7 @@ def source_case_verdict(
     judge: SourceJudge | None = None,
 ) -> tuple[bool | None, bool | None, str]:
     """The model's (relates, consistent, why) for a scenario against its approved case, cached under `world_root`.
-    (None, None, "") when no judge could decide; the caller accepts the scenario and the next check asks again."""
+    (None, None, "") when no judge could decide; nothing is cached, so the next check asks again."""
     from .grounding import _load_checks, _save_checks
 
     source = _approved_source(case)
@@ -352,9 +265,11 @@ def source_case_problem(
     *,
     world_root: Path | None = None,
     judge: SourceJudge | None = None,
+    release: bool = False,
 ) -> tuple[str, str]:
     """(code, detail) refusing a scenario for its approved case, or ("", ""). Identifiers are checked here; whether
-    the scenario tests the case and expects what it says is the model's call."""
+    the scenario tests the case and expects what it says is the model's call. An undecided verdict is accepted
+    while authoring and holds a release with the retryable SOURCE_CASE_UNJUDGED."""
     fields = _record_fields(case)
     tests = _authored(args)[1].casefold().replace("_", " ")
     missing = [code for code in _action_codes(fields) if not re.search(_identifier_pattern(code), tests)]
@@ -369,6 +284,8 @@ def source_case_problem(
         return SOURCE_CASE_UNRELATED, why
     if consistent is False:
         return SOURCE_OUTCOME_INCONSISTENT, why
+    if release and relates is None:
+        return SOURCE_CASE_UNJUDGED, _UNJUDGED_DETAIL
     return "", ""
 
 
@@ -548,9 +465,15 @@ def validate_bound_scenario(
     *,
     judge: SourceJudge | None = None,
 ) -> bool:
-    """Whether a saved scenario still binds to its case: structural checks, plus no decided negative verdict."""
+    """Release check: whether a saved scenario still binds to its case. Raises a retryable
+    ReleaseError(SOURCE_CASE_UNJUDGED) when the judge cannot decide, so the release is held, not passed."""
+    from .releases import ReleaseError
+
     values = scenario.model_dump(mode="json")
-    if source_case_problem(values, case, world_root=world_root, judge=judge)[0]:
+    code, detail = source_case_problem(values, case, world_root=world_root, judge=judge, release=True)
+    if code == SOURCE_CASE_UNJUDGED:
+        raise ReleaseError(code, detail, retryable=True)
+    if code:
         return False
     expected = bind_source_case(values, case, require_relevance=False)
     return all(

@@ -1,7 +1,7 @@
 """A scenario's relation to its approved source case, and the outcome it expects, are judged by a model.
 
-Code keeps the structural checks (case id, record identifiers and their roles, digest); a judge that cannot decide
-never holds a scenario.
+Code keeps the structural checks (case id, record identifiers and their roles, digest). A judge that cannot decide
+lets authoring continue but holds the release with a retryable source_case_unjudged.
 """
 
 from __future__ import annotations
@@ -18,6 +18,7 @@ from fi.alk.harness.releases import ReleaseError
 from fi.alk.harness.reviewed_build import ReviewedBuild
 from fi.alk.harness.scenario import Scenario
 from fi.alk.harness.source_grounding import (
+    SOURCE_CASE_UNJUDGED,
     SOURCE_OUTCOME_INCONSISTENT,
     bind_source_case,
     source_case_problem,
@@ -127,6 +128,27 @@ def test_an_undecided_or_failing_judge_accepts_with_an_advisory_and_asks_again(
     assert "not judged" in caplog.text
     # Nothing undecided is cached: the next check asks again.
     assert len(judge.seen) == 2
+
+
+@pytest.mark.parametrize(
+    "verdict", [(None, None, ""), (TimeoutError("judge timed out"),)]
+)
+def test_an_undecided_judge_holds_the_release_until_it_decides(tmp_path, verdict):
+    # Bound while the judge could not decide: authoring accepts it.
+    bound = bind_source_case(
+        APPROVED_LATE, CASE, world_root=tmp_path, judge=Judge(*verdict)
+    )
+    scenario = Scenario.model_validate({**bound, "scenario_key": "late_jacket_refund"})
+    judge = Judge(*verdict)
+    with pytest.raises(ReleaseError) as held:
+        validate_bound_scenario(scenario, CASE, tmp_path, judge=judge)
+    assert held.value.code == SOURCE_CASE_UNJUDGED and held.value.retryable
+    assert "run the check again" in held.value.detail
+    # The release asked again rather than reading a cached non-verdict, and a decision lets it through.
+    assert len(judge.seen) == 1
+    assert validate_bound_scenario(
+        scenario, CASE, tmp_path, judge=Judge(True, True, "")
+    )
 
 
 def test_a_cached_verdict_is_not_asked_twice(tmp_path):

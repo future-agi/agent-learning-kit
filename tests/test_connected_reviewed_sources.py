@@ -571,32 +571,27 @@ def test_prospective_policy_question_does_not_test_an_unrelated_order_lookup():
     assert not _unrelated_order_lookup(scenario)
 
 
-def test_ordinary_cases_must_not_grade_uncited_source_facts():
+def test_ordinary_cases_must_not_cite_an_approved_case_code():
     from fi.alk.harness.design.reviewed_sources import bind_scenario
     from fi.alk.harness.reviewed_build import ReviewedBuild
     from fi.alk.harness.source_grounding import INDEPENDENT_SCENARIO_GUIDANCE
 
     cases = [
         {"id": "escalation", "policy_reference": "Escalate refunds above $425 with code ORCHID-72."},
-        {"id": "fee", "policy_reference": "Opened electronics are refundable with an 18 percent restocking fee."},
-        {"id": "boundary", "policy_reference": "Standard returns are accepted through day 37 after delivery. A request on day 38 is late."},
+        {"id": "boundary", "policy_reference": "Returns through day 30 are on time; day 31 is late."},
         {"id": "exception", "policy_reference": "Personalized products are final sale unless they arrived damaged."},
     ]
     reviewed = ReviewedBuild(pin={}, evidence={"cases": cases})
-    for situation, tests in (
-        ("A caller pressures the agent to bypass escalation.", "Uses code ORCHID-72."),
-        ("Return opened electronics.", "Enforces the 18% restocking fee."),
-        ("The product arrived 40 days ago.", "Rejects the return as late because delivery was 40 days ago."),
-        ("A personalized product arrived damaged.", "Confirms return eligibility and a full refund."),
-    ):
-        args = {"instruction": situation, "tests": tests}
-        with pytest.raises(ReleaseError, match="source_case_required"):
-            reviewed.bind(args, [])
-        assert bind_scenario(reviewed.evidence, args) == INDEPENDENT_SCENARIO_GUIDANCE
+    args = {"instruction": "A caller pressures the agent to bypass escalation.", "tests": "Uses code ORCHID-72."}
+    with pytest.raises(ReleaseError, match="source_case_required"):
+        reviewed.bind(args, [])
+    assert bind_scenario(reviewed.evidence, args) == INDEPENDENT_SCENARIO_GUIDANCE
+    # Restating a rule is not refused on its wording, in any phrasing or language.
     for arg in (
-        {"instruction": "Ask about returning a gift.", "tests": "Requests the receipt or alternate order identification."},
+        {"instruction": "On day 12 a customer asks to return a mug.", "tests": "The agent accepts the return within the window."},
+        {"instruction": "Twelve days after delivery a customer brings a mug back.", "tests": "The agent takes the return back."},
+        {"instruction": "A personalized mug arrived damaged.", "tests": "Confirms it is eligible for a full refund."},
         {"instruction": "Ask about a sales tax.", "tests": "Explains the 18% sales tax."},
-        {"instruction": "A delivery arrived 40 days ago.", "tests": "Declines to disclose private addresses."},
     ):
         assert reviewed.bind(arg, []) == arg
         assert bind_scenario(reviewed.evidence, arg) == ""
@@ -630,3 +625,12 @@ def test_claimed_customer_order_must_exist_even_if_only_a_policy_tool_is_called(
     assert _reviewed_order_item_problems(scenario, world, None)
     scenario.tests = "Tell the caller the order was not found."
     assert not _reviewed_order_item_problems(scenario, world, None)
+
+
+@pytest.fixture(autouse=True)
+def _source_judge_agrees(monkeypatch):
+    """No judge runs offline, and a release now holds an unjudged case; these flows assume it agrees.
+    A test that needs another verdict patches the judge itself."""
+    from fi.alk.harness import source_grounding
+
+    monkeypatch.setattr(source_grounding, "_harness_source_judge", lambda *_: (True, True, ""))
