@@ -127,3 +127,10 @@ def test_v1_bundle_is_not_uploaded(source, tmp_path, bundle):
     data['schema_version'] = 'futureagi.environment-bundle.v1'
     path.write_text(json.dumps(data))
     assert module.find_local_bundle(bundle, source) is None
+
+
+def test_existing_environment_uses_archive_version_even_with_local_bundle(source, tmp_path, bundle):
+    fake = BundleFake(existing=True)
+    assert run(source, tmp_path, fake, use_bundle=True) == 0
+    assert 'upload_bundle' not in fake.calls and 'create' not in fake.calls
+    assert fake.run_version == 'credential-version'

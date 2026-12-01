@@ -19,7 +19,7 @@ class Fake:
         self.comparison = {}
         self.uploaded = {}
         self.simulation = NS(jobs=self, environments=NS(
-            list=self.environments, get=self.environment, secrets=NS(compare=self.compare),
+            list=self.environments, get=self.environment, run=self.run_environment, secrets=NS(compare=self.compare),
             versions=NS(list=self.versions, create_agent=self.create_agent)),
             executions=NS(list_calls=self.list_calls), calls=NS(get=self.call),
             wait_for_agent_version=self.wait_for_agent_version)
@@ -58,6 +58,8 @@ class Fake:
         return NS(agent_version=NS(id='source-version', label='v16'))
 
     def wait_for_agent_version(self, environment_id, version_id):
+        self.calls.append('preflight')
+        self.checked_version = version_id
         return NS(id=version_id, preflight_status='passed')
 
     def set_secret_values(self, *, environment_values, environment_id, files=None):
@@ -77,6 +79,14 @@ class Fake:
                             scenario_count=scenario_count, metadata=metadata,
                             credential_values=credential_values)
         return {'job': {'job_id': 'job-1'}}
+
+    def run_environment(self, id, *, agent_version_id, idempotency_key):
+        assert id == 'env-1'
+        assert agent_version_id == self.checked_version
+        assert idempotency_key
+        self.calls.append('run')
+        self.run_version = agent_version_id
+        return NS(job_id='job-1', environment_id=id)
 
     def get(self, id):
         self.calls.append('get')
@@ -159,9 +169,10 @@ def test_rerun_with_existing_name_asks_before_replacing(source, tmp_path, capsys
     fake = Fake(existing=True)
     assert run(source, tmp_path, fake, keep_platform_secrets=keep) == 0
     assert ('set_secret_values' in fake.calls) is not keep
-    assert fake.payload['credential_values'] == {}
-    assert fake.payload['metadata']['agent_definition_id'] == 'definition-1'
-    assert fake.payload['metadata']['agent_version_id'] == ('source-version' if keep else 'credential-version')
+    assert fake.payload is None
+    assert 'create' not in fake.calls
+    assert fake.run_version == ('source-version' if keep else 'credential-version')
+    assert fake.calls.index('create_agent') < fake.calls.index('preflight') < fake.calls.index('run')
     message = 'OPENAI_API_KEY already exists on environment "agent" with a different value. It will be replaced (creates agent version 17). Use --keep-platform-secrets to keep the stored value.'
     assert capsys.readouterr().out.count(message) == (0 if keep else 1)
 
@@ -330,7 +341,7 @@ def test_failed_version_check_does_not_create_job(source, tmp_path):
     fake = Fake(existing=True)
     fake.simulation.wait_for_agent_version = lambda *args: NS(preflight_status='failed')
     assert run(source, tmp_path, fake) == 1
-    assert 'create' not in fake.calls
+    assert 'create' not in fake.calls and 'run' not in fake.calls
     assert not (tmp_path / 'out').exists()
 
 
@@ -355,8 +366,10 @@ def test_new_source_gets_new_credentials_before_its_check(source, tmp_path):
     with (source / '.env').open('a') as stream:
         stream.write('NEW_KEY=private-new-value\n')
     fake = Fake(existing=True)
-    fake.simulation.wait_for_agent_version = lambda env, version: NS(
-        preflight_status='passed' if version == 'credential-version' else 'failed')
+    def check(env, version):
+        assert version == 'credential-version'
+        return fake.wait_for_agent_version(env, version)
+    fake.simulation.wait_for_agent_version = check
     assert run(source, tmp_path, fake, keep_platform_secrets=True) == 0
     assert set(fake.credentials) == {'NEW_KEY'}
 
@@ -424,3 +437,33 @@ def test_replace_message_shown_before_prompt_and_upload(source, tmp_path, monkey
     assert ('OPENAI_API_KEY already exists on environment "agent" with a different value. '
             'It will be replaced (creates agent version 17).') in seen['before_prompt']
     assert seen['uploaded_yet'] is False
+
+
+def test_duplicate_environment_names_exit_2_and_list_ids(source, tmp_path, capsys):
+    fake = Fake(existing=True)
+    fake.simulation.environments.list = lambda: [NS(id='env-1', name='agent'), NS(id='env-2', name='agent')]
+    assert run(source, tmp_path, fake) == 2
+    error = capsys.readouterr().err
+    assert 'Multiple environments' in error and 'agent' in error
+    assert 'env-1' in error and 'env-2' in error
+    assert not {'create_agent', 'set_secret_values', 'create', 'run'} & set(fake.calls)
+
+
+def test_rerun_does_not_need_agent_definition(source, tmp_path):
+    fake = Fake(existing=True)
+    fake.simulation.environments.get = lambda id: NS(overview=NS(agent=None))
+    assert run(source, tmp_path, fake) == 0
+    assert fake.payload is None
+    assert fake.run_version == 'credential-version'
+
+
+def test_injected_client_works_without_platform_extra(source, tmp_path, monkeypatch):
+    original = builtins.__import__
+    def no_sdk(name, *args, **kwargs):
+        if name == 'fi.platform':
+            raise ModuleNotFoundError(name)
+        return original(name, *args, **kwargs)
+    monkeypatch.setattr(builtins, '__import__', no_sdk)
+    fake = Fake()
+    assert run(source, tmp_path, fake) == 0
+    assert fake.options.idempotency_key

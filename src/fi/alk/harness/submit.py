@@ -206,7 +206,6 @@ async def submit(*, source: Path, out: Path, name: str, count: int,
         reuse_output = (out / 'contract.json').is_file() and (out / 'generic-harness/certified-bundle').is_dir()
         if out.is_symlink() or (out.exists() and (not out.is_dir() or (any(out.iterdir()) and not reuse_output))):
             raise SubmitError('download')
-        selected = _choose_bundle(bundle, interactive=interactive, use_bundle=use_bundle, fresh_build=fresh_build)
         _load_connection_env(source)
         plan = plan_secrets(source, os.environ)
         print(describe(plan))
@@ -222,6 +221,17 @@ async def submit(*, source: Path, out: Path, name: str, count: int,
         if not source_id:
             raise SubmitError(step)
         job_source = {'kind': 'archive', 'archive_artifact_id': source_id}
+        step = 'secrets'
+        environments = client.simulation.environments
+        matches = [env for env in environments.list() if _get(env, 'name') == name]
+        if len(matches) > 1:
+            ids = ', '.join(str(_get(env, 'id')) for env in matches)
+            print(f'Multiple environments named "{name}" found: {ids}. '
+                  'Use a unique environment name.', file=sys.stderr)
+            return 2
+        existing = matches[0] if matches else None
+        selected = not existing and _choose_bundle(
+            bundle, interactive=interactive, use_bundle=use_bundle, fresh_build=fresh_build)
         if selected:
             step = 'upload_bundle'
             uploaded_bundle = _upload_bundle(jobs, bundle, out)
@@ -230,14 +240,18 @@ async def submit(*, source: Path, out: Path, name: str, count: int,
                 raise SubmitError(step)
             job_source.update(kind='bundle', bundle_artifact_id=bundle_id)
         step = 'secrets'
-        environments = client.simulation.environments
-        matches = [env for env in environments.list() if _get(env, 'name') == name]
-        if len(matches) > 1:
-            raise SubmitError('secrets')
-        existing = matches[0] if matches else None
-        comparison = {}
+        metadata = {'agent_name': name}
+        next_version = None
         if existing:
             env_id = _get(existing, 'id')
+            # Bind the fresh source to a version so kept secrets remain server-side.
+            version = environments.versions.create_agent(env_id, archive_artifact_id=source_id)
+            version_id = _get(_get(version, 'agent_version'), 'id')
+            number = re.fullmatch(r'v([0-9]+)', _get(_get(version, 'agent_version'), 'label', '') or '')
+            # A replacement adds one version on top of the source version just created.
+            next_version = int(number[1]) + 1 if number else None
+        comparison = {}
+        if existing:
             candidates = dict(plan.values)
             # Text credentials compare against their file contents, never their local path.
             # Binary files cannot be represented by this JSON string endpoint.
@@ -258,17 +272,6 @@ async def submit(*, source: Path, out: Path, name: str, count: int,
                 current = next(v for v in _get(versions, 'agent') if _get(v, 'is_default'))
                 stored = set(_get(current, 'credential_names') or [])
                 comparison.update({alias: 'different' if alias in stored else 'new' for alias in binary_files})
-        metadata = {'agent_name': name}
-        next_version = None
-        if existing:
-            # Bind the fresh source to a version so kept secrets remain server-side.
-            detail = environments.get(env_id)
-            metadata['agent_definition_id'] = _get(_get(_get(detail, 'overview'), 'agent'), 'id')
-            version = environments.versions.create_agent(env_id, archive_artifact_id=source_id)
-            version_id = _get(_get(version, 'agent_version'), 'id')
-            number = re.fullmatch(r'v([0-9]+)', _get(_get(version, 'agent_version'), 'label', '') or '')
-            # A replacement adds one version on top of the source version just created.
-            next_version = int(number[1]) + 1 if number else None
         values, file_refs = {}, {}
         for alias in sorted(set(plan.values) | set(plan.files)):
             status = comparison.get(alias, 'new')
@@ -295,30 +298,41 @@ async def submit(*, source: Path, out: Path, name: str, count: int,
                 version = jobs.set_secret_values(environment_id=env_id, environment_values=values,
                                                  files=list(file_refs.values()))
                 version_id = _get(_get(version, 'agent_version'), 'id')
+            if not version_id:
+                raise SubmitError(step)
             checked = client.simulation.wait_for_agent_version(env_id, version_id)
             if _get(checked, 'preflight_status') != 'passed':
                 raise SubmitError(step)
-            metadata['agent_version_id'] = version_id
         step = 'create_job'
-        payload = dict(agent={'connector': 'auto', 'secret_refs': file_refs if not existing else {}},
-                       artifacts={'level': 'full'}, source=job_source,
-                       scenario_count=count, metadata=metadata,
-                       credential_values=values if not existing else {})
-        from fi.platform import RequestOptions
+        if existing:
+            created = environments.run(env_id, agent_version_id=version_id,
+                                       idempotency_key=uuid.uuid4().hex)
+            job_id = _component(_get(created, 'job_id'))
+        else:
+            payload = dict(agent={'connector': 'auto', 'secret_refs': file_refs},
+                           artifacts={'level': 'full'}, source=job_source,
+                           scenario_count=count, metadata=metadata,
+                           credential_values=values)
+            try:
+                from fi.platform import RequestOptions
+            except ImportError:
+                # Injected clients can run without the optional platform SDK installed.
+                # An owned client has already required that import above.
+                from types import SimpleNamespace as RequestOptions
 
-        # The platform requires an Idempotency-Key; each distinct body gets its own key.
-        def create_job():
-            return jobs.create(**payload, options=RequestOptions(idempotency_key=uuid.uuid4().hex))
-        try:
-            created = create_job()
-        except Exception as exc:
-            if not selected or not _version_mismatch(exc):
-                raise
-            _report_version_mismatch(exc)
-            selected = False
-            payload['source'] = {'kind': 'archive', 'archive_artifact_id': source_id}
-            created = create_job()
-        job_id = _component(created['job']['job_id'])
+            # The platform requires a distinct Idempotency-Key for each distinct body.
+            def create_job():
+                return jobs.create(**payload, options=RequestOptions(idempotency_key=uuid.uuid4().hex))
+            try:
+                created = create_job()
+            except Exception as exc:
+                if not selected or not _version_mismatch(exc):
+                    raise
+                _report_version_mismatch(exc)
+                selected = False
+                payload['source'] = {'kind': 'archive', 'archive_artifact_id': source_id}
+                created = create_job()
+            job_id = _component(created['job']['job_id'])
         step = 'wait'
         deadline = time.monotonic() + WAIT_TIMEOUT
         while True:
