@@ -73,7 +73,10 @@ def _run(
     assert "hook: failed" not in result.stderr
     if not trace.exists():
         return []
-    return [json.loads(line) for line in trace.read_text().splitlines()]
+    lines = [json.loads(line) for line in trace.read_text().splitlines()]
+    # Every span line, of any kind, names the tracer that made it.
+    assert all(line.get("scope") for line in lines if line.get("source") == "otel")
+    return lines
 
 
 def _sealed(tmp_path: Path) -> list[dict]:
@@ -2907,3 +2910,1284 @@ def test_the_hook_notes_each_frameworks_span_source_beside_the_trace(tmp_path: P
     ]
     # The note is never a line of the trace the calls are read from.
     assert not trace.exists()
+
+
+# As OpenTelemetry's BaseInstrumentor, which logs and returns when the distribution it names is not installed.
+_DECLINES = """
+class {name}:
+    is_instrumented_by_opentelemetry = False
+
+    def instrument(self, **kwargs):
+        {does}
+"""
+
+
+@pytest.mark.parametrize(
+    ("does", "state", "said"),
+    [
+        ("pass", "not_on", "unobserved pydantic_ai, its instrumentor did not turn on"),
+        ("raise RuntimeError('its own failure')", "not_on", "unobserved pydantic_ai, its instrumentor did not turn on"),
+        ("self.is_instrumented_by_opentelemetry = True", "on", ""),
+        # Where there is no such flag to ask, it is taken at its word.
+        ("del type(self).is_instrumented_by_opentelemetry", "on", ""),
+    ],
+)
+def test_the_hook_says_a_span_source_is_on_only_when_its_instrumentor_turned_on(
+    tmp_path: Path, does: str, state: str, said: str
+) -> None:
+    hook = tmp_path / "hook"
+    hook.mkdir()
+    _place_hook(hook)
+    (hook / "sitecustomize.py").write_text(
+        "import simulation_mark_bootstrap\nsimulation_mark_bootstrap.install()\n"
+    )
+    (hook / "pydantic_ai.py").write_text("")
+    (hook / "traceai_pydantic_ai.py").write_text(_DECLINES.format(name="PydanticAIInstrumentor", does=does))
+    result = subprocess.run(
+        [sys.executable, "-c", "import pydantic_ai; print('the app runs')"],
+        env={
+            **os.environ,
+            "PYTHONPATH": str(hook),
+            "HARNESS_TOOL_TRACE": str(tmp_path / "calls.jsonl"),
+            "ALK_OBSERVE_FRAMEWORKS": "1",
+        },
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+
+    assert result.returncode == 0 and result.stdout == "the app runs\n", result.stderr
+    noted = [json.loads(line) for line in (tmp_path / "calls.jsonl.observing").read_text().splitlines()]
+    assert noted == [{"framework": "pydantic_ai", "state": state}]
+    assert (said in result.stderr) if said else ("did not turn on" not in result.stderr)
+
+
+def test_the_process_may_still_turn_on_an_instrumentor_that_declined_for_the_hook(tmp_path: Path) -> None:
+    hook = tmp_path / "hook"
+    hook.mkdir()
+    _place_hook(hook)
+    (hook / "sitecustomize.py").write_text(
+        "import simulation_mark_bootstrap\nsimulation_mark_bootstrap.install()\n"
+    )
+    (hook / "pydantic_ai.py").write_text("")
+    (hook / "traceai_pydantic_ai.py").write_text(
+        "class PydanticAIInstrumentor:\n"
+        "    is_instrumented_by_opentelemetry = False\n"
+        "    def instrument(self, **kwargs):\n"
+        "        self.is_instrumented_by_opentelemetry = kwargs.get('skip_dep_check', False)\n"
+    )
+    script = (
+        "import pydantic_ai\nfrom traceai_pydantic_ai import PydanticAIInstrumentor\n"
+        "ours = PydanticAIInstrumentor()\nours.instrument()\nours.instrument(skip_dep_check=True)\n"
+        "ours.instrument(skip_dep_check=True)\n"
+        "print(ours.is_instrumented_by_opentelemetry, PydanticAIInstrumentor.instrument.__name__)\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        env={
+            **os.environ,
+            "PYTHONPATH": str(hook),
+            "HARNESS_TOOL_TRACE": str(tmp_path / "calls.jsonl"),
+            "ALK_OBSERVE_FRAMEWORKS": "1",
+        },
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.split() == ["True", "instrument"]
+    noted = [json.loads(line)["state"] for line in (tmp_path / "calls.jsonl.observing").read_text().splitlines()]
+    # It is on by the process's own doing, said once.
+    assert noted == ["not_on", "process_own"]
+
+
+@pytest.mark.parametrize(
+    ("package", "env"),
+    [
+        ("raise RuntimeError('boom')", {}),
+        ("x = 1", {}),
+        ("class PydanticAIInstrumentor:\n    def __init__(self): raise ValueError('x')", {}),
+        (
+            "class PydanticAIInstrumentor:\n    def instrument(self): pass\n    @property\n"
+            "    def is_instrumented_by_opentelemetry(self): raise ValueError('x')",
+            {},
+        ),
+        ("class PydanticAIInstrumentor:\n    pass", {}),
+        # OpenTelemetry's own switch: the instrumentor would turn on, and no span would come.
+        ("class PydanticAIInstrumentor:\n    def instrument(self): pass", {"OTEL_SDK_DISABLED": " True "}),
+    ],
+    ids=["import fails", "no such class", "constructor fails", "flag fails", "no instrument", "sdk disabled"],
+)
+def test_a_span_source_that_fails_at_any_step_or_could_write_nothing_is_noted_as_not_on(
+    tmp_path: Path, package: str, env: dict
+) -> None:
+    hook = tmp_path / "hook"
+    hook.mkdir()
+    _place_hook(hook)
+    (hook / "sitecustomize.py").write_text(
+        "import simulation_mark_bootstrap\nsimulation_mark_bootstrap.install()\n"
+    )
+    (hook / "pydantic_ai.py").write_text("")
+    (hook / "traceai_pydantic_ai.py").write_text(package)
+    result = subprocess.run(
+        [sys.executable, "-c", "import pydantic_ai; print('the app runs')"],
+        env={
+            **os.environ,
+            "PYTHONPATH": str(hook),
+            "HARNESS_TOOL_TRACE": str(tmp_path / "calls.jsonl"),
+            "ALK_OBSERVE_FRAMEWORKS": "1",
+            **env,
+        },
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+
+    assert result.returncode == 0 and result.stdout == "the app runs\n", result.stderr
+    assert "unobserved pydantic_ai, its instrumentor did not turn on" in result.stderr
+    noted = [json.loads(line) for line in (tmp_path / "calls.jsonl.observing").read_text().splitlines()]
+    assert noted == [{"framework": "pydantic_ai", "state": "not_on"}]
+
+
+_FLAG = "    is_instrumented_by_opentelemetry = False\n"
+_TURNS_ON = "        type(self).is_instrumented_by_opentelemetry = True\n"
+
+
+@pytest.mark.parametrize(
+    ("package", "script", "env", "said", "states"),
+    [
+        (
+            "tried = []\nclass PydanticAIInstrumentor:\n" + _FLAG + "    def __init__(self):\n        tried.append(1)\n"
+            "        if len(tried) == 1: raise ValueError('x')\n    def instrument(self):\n" + _TURNS_ON,
+            "import pydantic_ai, traceai_pydantic_ai as t\nt.PydanticAIInstrumentor().instrument()\nprint('runs')",
+            {}, "runs", ["not_on", "process_own"],
+        ),
+        (
+            "tried = []\nclass PydanticAIInstrumentor:\n" + _FLAG + "    def instrument(self):\n        tried.append(1)\n"
+            "        if len(tried) == 1: raise ValueError('x')\n" + _TURNS_ON,
+            "import pydantic_ai, traceai_pydantic_ai as t\nt.PydanticAIInstrumentor().instrument()\nprint('runs')",
+            {}, "runs", ["not_on", "process_own"],
+        ),
+        (
+            "class PydanticAIInstrumentor:\n" + _FLAG + "    def instrument(self): pass\n",
+            "import pydantic_ai, sys\ndel sys.modules['pydantic_ai']\nimport pydantic_ai\nprint('runs')",
+            {}, "runs", ["not_on"],
+        ),
+        (
+            "class PydanticAIInstrumentor:\n    @property\n    def is_instrumented_by_opentelemetry(self):\n"
+            "        raise ValueError('flag')\n    def instrument(self, **given): return given\n",
+            "import pydantic_ai, traceai_pydantic_ai as t\nprint(t.PydanticAIInstrumentor().instrument(x=1))",
+            {}, "{'x': 1}", ["not_on"],
+        ),
+        (
+            "class PydanticAIInstrumentor:\n    def instrument(self): pass\n",
+            "import traceai_pydantic_ai\nimport pydantic_ai\nprint('runs')",
+            {"OTEL_SDK_DISABLED": "true"}, "runs", ["not_on"],
+        ),
+        (
+            "class PydanticAIInstrumentor:\n    def instrument(self): pass\n",
+            "import traceai_pydantic_ai\nimport pydantic_ai\nprint('runs')",
+            {}, "runs", ["process_own"],
+        ),
+    ],
+    ids=["constructor fails, on later", "raises, on later", "framework imported again", "flag fails later",
+         "sdk disabled, the process has its own", "the process has its own"],
+)
+def test_what_is_noted_of_an_instrumentor_is_what_became_of_it(
+    tmp_path: Path, package: str, script: str, env: dict, said: str, states: list
+) -> None:
+    hook = tmp_path / "hook"
+    hook.mkdir()
+    _place_hook(hook)
+    (hook / "sitecustomize.py").write_text("import simulation_mark_bootstrap\nsimulation_mark_bootstrap.install()\n")
+    (hook / "pydantic_ai.py").write_text("")
+    (hook / "traceai_pydantic_ai.py").write_text(package)
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        env={**os.environ, "PYTHONPATH": str(hook), "HARNESS_TOOL_TRACE": str(tmp_path / "calls.jsonl"),
+             "ALK_OBSERVE_FRAMEWORKS": "1", **env},
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+
+    assert (result.returncode, result.stdout.strip()) == (0, said), result.stderr
+    noted = [json.loads(line)["state"] for line in (tmp_path / "calls.jsonl.observing").read_text().splitlines()]
+    assert noted == states
+
+
+@pytest.mark.parametrize(
+    ("package", "script", "printed"),
+    [
+        # Asked again, it declines again.
+        (
+            "class PydanticAIInstrumentor:\n    def instrument(self): return 'asked'\n"
+            "    is_instrumented_by_opentelemetry = False",
+            "print(PydanticAIInstrumentor().instrument())",
+            "asked",
+        ),
+        # The hook gives an instrumentor no method of its own.
+        ("class PydanticAIInstrumentor:\n    pass", "print(hasattr(PydanticAIInstrumentor, 'instrument'))", "False"),
+    ],
+    ids=["declines again", "no instrument"],
+)
+def test_an_instrumentor_that_stays_off_is_left_as_it_is_and_noted_once(
+    tmp_path: Path, package: str, script: str, printed: str
+) -> None:
+    hook = tmp_path / "hook"
+    hook.mkdir()
+    _place_hook(hook)
+    (hook / "sitecustomize.py").write_text(
+        "import simulation_mark_bootstrap\nsimulation_mark_bootstrap.install()\n"
+    )
+    (hook / "pydantic_ai.py").write_text("")
+    (hook / "traceai_pydantic_ai.py").write_text(package)
+    result = subprocess.run(
+        [sys.executable, "-c", f"import pydantic_ai\nfrom traceai_pydantic_ai import PydanticAIInstrumentor\n{script}"],
+        env={
+            **os.environ,
+            "PYTHONPATH": str(hook),
+            "HARNESS_TOOL_TRACE": str(tmp_path / "calls.jsonl"),
+            "ALK_OBSERVE_FRAMEWORKS": "1",
+        },
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+
+    assert (result.returncode, result.stdout.strip()) == (0, printed), result.stderr
+    noted = [json.loads(line) for line in (tmp_path / "calls.jsonl.observing").read_text().splitlines()]
+    assert noted == [{"framework": "pydantic_ai", "state": "not_on"}]
+
+
+# A call as traceAI's CrewAI instrumentor (0.1.11) records it: its arguments inside an object that names the tool, its
+# result as JSON, and a value it withheld put as a marker.
+_CREWAI_CALL = """
+crewai = trace.get_tracer({scope!r}, "0.1.11")
+with crewai.start_as_current_span("Agent.kickoff_async", attributes={{"gen_ai.span.kind": "AGENT"}}):
+    with crewai.start_as_current_span("CrewStructuredTool.ainvoke", attributes={{
+        "gen_ai.span.kind": "TOOL", "gen_ai.tool.name": "look_up", "input.value": {sent!r},
+    }}) as one:
+        one.set_attribute("output.value", {back!r})
+"""
+_WITHHELD = "__REDACTED__"
+
+
+def _crewai_call(tmp_path: Path, sent, back, scope: str = "traceai_crewai") -> list[dict]:
+    return _run(tmp_path, _CREWAI_CALL.format(scope=scope, sent=sent, back=back))
+
+
+def _wrapped(tool_args) -> str:
+    return json.dumps({"tool_name": "look_up", "tool_args": tool_args})
+
+
+@pytest.mark.parametrize(
+    ("sent", "back", "arguments", "output", "omitted"),
+    [
+        (_wrapped({"order_id": "A-1"}), '"Order A-1: shipped."', '{"order_id": "A-1"}', "Order A-1: shipped.", ""),
+        (_wrapped({"order_id": "A-1"}), '{"status": "shipped"}', '{"order_id": "A-1"}', '{"status": "shipped"}', ""),
+        (_wrapped({"n": 1}), json.dumps('{"status": "shipped"}'), '{"n": 1}', '{"status": "shipped"}', ""),
+        # `invoke` is also given its arguments as JSON text.
+        (_wrapped('{"order_id": "A-1"}'), "7", '{"order_id": "A-1"}', "7", ""),
+        (_wrapped({}), "null", "{}", "null", ""),
+        (_wrapped(None), "true", "", "true", ""),
+        # The tool's own arguments may carry the same names, inside.
+        (_wrapped({"tool_name": "x", "tool_args": {}}), '"ok"', '{"tool_name": "x", "tool_args": {}}', "ok", ""),
+        (_wrapped({"session_id": _WITHHELD}), '"ok"', '{"session_id": "__REDACTED__"}', "ok", "input"),
+        (_wrapped({"order_id": "A-1"}), json.dumps({"token": _WITHHELD}), '{"order_id": "A-1"}',
+         '{"token": "__REDACTED__"}', "output"),
+        (_wrapped({"order_id": "A-1"}), json.dumps(json.dumps({"token": _WITHHELD})), '{"order_id": "A-1"}',
+         '{"token": "__REDACTED__"}', "output"),
+        (_wrapped({"order_id": "A-1"}), '"[omitted unparseable structured data]"', '{"order_id": "A-1"}',
+         "[omitted unparseable structured data]", "output"),
+        (_wrapped({"a": "[omitted runtime object]"}), '"ok"', '{"a": "[omitted runtime object]"}', "ok", "input"),
+        (_wrapped({"a": "[omitted oversized structured data]"}), '"ok"',
+         '{"a": "[omitted oversized structured data]"}', "ok", "input"),
+        (_wrapped({"a": "[omitted]"}), '"ok"', '{"a": "[omitted]"}', "ok", "input"),
+        # The customer asked for content not to be recorded.
+        (_WITHHELD, _WITHHELD, _WITHHELD, _WITHHELD, "input output"),
+        # `ToolUsage._use` with no parsed call.
+        ("{}", '"ok"', "{}", "ok", ""),
+        ('"order A-1"', '"ok"', '"order A-1"', "ok", ""),
+        (_wrapped({"a": "caf\u00e9"}), '"ok"', '{"a": "caf\\u00e9"}', "ok", ""),
+        ('["tool_name", "tool_args"]', "[1]", '["tool_name", "tool_args"]', "[1]", ""),
+        # An older release of the package writes a result as it is: only text in JSON is taken out of it.
+        (_wrapped({"a": 1}), "1.10", '{"a": 1}', "1.10", ""),
+        (_wrapped({"a": 1}), "1e5", '{"a": 1}', "1e5", ""),
+        (_wrapped({"a": 1}), "12345678901234567890.123", '{"a": 1}', "12345678901234567890.123", ""),
+        (_wrapped({"a": 1}), '{"a":1,"a":2}', '{"a": 1}', '{"a":1,"a":2}', ""),
+        (_wrapped({"a": 1}), "shipped", '{"a": 1}', "shipped", ""),
+        # A tool may return an object with those two keys: only arguments are taken out of one.
+        (_wrapped({"a": 1}), _wrapped({"b": 2}), '{"a": 1}', _wrapped({"b": 2}), ""),
+        # An object with more than the two keys is not the one that names the tool.
+        ('{"tool_name": "x", "tool_args": {}, "n": 1}', '"ok"', '{"tool_name": "x", "tool_args": {}, "n": 1}', "ok", ""),
+        # Text that only holds a marker withheld nothing.
+        (_wrapped({"note": "see [omitted] here"}), json.dumps("a __REDACTED__ word"),
+         '{"note": "see [omitted] here"}', "a __REDACTED__ word", ""),
+        (_wrapped({"a": {"b": [1, {"c": _WITHHELD}]}}), '"ok"', '{"a": {"b": [1, {"c": "__REDACTED__"}]}}', "ok", "input"),
+        (_wrapped({"a": json.dumps({"token": _WITHHELD})}), '"ok"',
+         '{"a": "{\\"token\\": \\"__REDACTED__\\"}"}', "ok", "input"),
+    ],
+)
+def test_a_crewai_call_is_written_with_its_own_arguments_and_result(
+    tmp_path: Path, sent: str, back: str, arguments: str, output: str, omitted: str
+) -> None:
+    (line,) = _crewai_call(tmp_path, sent, back)
+
+    assert (line["name"], line["arguments"], line["output"]) == ("look_up", arguments, output)
+    assert (line.get("input_omitted", False), line.get("output_omitted", False)) == (
+        "input" in omitted, "output" in omitted
+    )
+
+
+def test_a_deeply_nested_crewai_call_is_kept(tmp_path: Path) -> None:
+    own = '{"a": ' + "[" * 1500 + "]" * 1500 + "}"
+    sent = '{"tool_name": "look_up", "tool_args": ' + own + "}"
+    (line,) = _crewai_call(tmp_path, sent, "[" * 2000 + "]" * 2000)
+
+    assert (line["name"], line["output"]) == ("look_up", "[" * 2000 + "]" * 2000)
+    # Python 3.11 cannot read JSON this deep, so the text stays as sent; 3.12 can.
+    assert line["arguments"] in (sent, own)
+    (row,) = _sealed(tmp_path)
+    assert row["name"] == "look_up"
+
+
+def test_text_that_cannot_be_read_as_json_stays_as_it_was_sent(monkeypatch) -> None:
+    # Whatever the Python reading it, and however deep it reads.
+    def too_deep(_text):
+        raise RecursionError
+
+    monkeypatch.setattr(simulation_worker_events.json, "loads", too_deep)
+
+    assert simulation_worker_events._crewai_payload('{"a": 1}', True) == '{"a": 1}'
+    assert simulation_worker_events._crewai_payload('["a"]', False) == '["a"]'
+
+
+def test_a_value_too_deep_to_compare_stays_itself(monkeypatch) -> None:
+    def too_deep(_value):
+        raise RecursionError
+
+    monkeypatch.setattr(call_runner, "_loosened", too_deep)
+
+    assert [call_runner._loose(value) for value in (["a"], {"b": 1})] == [["a"], {"b": 1}]
+
+
+def test_the_notice_of_hand_offs_is_read_past_a_line_nested_too_deeply(tmp_path: Path) -> None:
+    runtime = _beside(tmp_path, "pass", [])
+    with open(runtime.metadata["tool_trace_path"], "a", encoding="utf-8") as trace:
+        trace.write('{"name": "deep", "arguments": ' + "[" * 200_000 + "]" * 200_000 + "}\n")
+        trace.write(json.dumps({"kind": call_runner.HAND_OFF_UNRECORDED}) + "\n")
+
+    assert [notice["code"] for notice in call_runner.hand_off_notices(runtime)] == [call_runner.HAND_OFFS_INCOMPLETE]
+
+
+@pytest.mark.parametrize("levels", [400, 900, 5000])
+@pytest.mark.parametrize("source", ["otel", "crewai", "agent's own"])
+def test_a_deeply_nested_line_never_loses_the_other_calls(tmp_path: Path, source: str, levels: int) -> None:
+    deep = "[" * levels + "]" * levels
+    line = {"name": "deep", "arguments": '{"a": ' + deep + "}", "output": deep, "source": source, "at": 1.0}
+    (tmp_path / "calls.jsonl").write_text(
+        json.dumps(line) + "\n" + '{"name": "nested", "arguments": {"a": ' + deep + '}, "at": 2.0}\n'
+        + json.dumps({"name": "deep", "arguments": {}, "output": "ok", "at": 1.0}) + "\n"
+        + json.dumps({"name": "other", "arguments": {}, "output": "ok", "at": 3.0}) + "\n"
+    )
+    names = [row["name"] for row in _sealed(tmp_path)]
+    assert "other" in names and "deep" in names
+
+
+@pytest.mark.parametrize("source", ["otel", "crewai", "agent's own"])
+@pytest.mark.parametrize(
+    ("written", "kept"),
+    [
+        ("a\x00b", "ab"),
+        ("c\ud800d", "c?d"),
+        ("a\udfff", "a?"),
+        ("\U0001f600 caf\u00e9", "\U0001f600 caf\u00e9"),
+        # Only the half of a pair goes, not its neighbours.
+        ("caf\u00e9 \ud800", "caf\u00e9 ?"),
+        ({"a\x00": ["x\x00y", {"k\ud800": "v\udfff"}]}, {"a": ["xy", {"k?": "v?"}]}),
+        # Storable as text, and no longer once the text is read as JSON.
+        (json.dumps({"a": "x\x00y", "b": "\ud800"}), {"a": "xy", "b": "?"}),
+    ],
+)
+def test_no_call_holds_what_cannot_be_stored(tmp_path: Path, source: str, written, kept) -> None:
+    line = {"name": "look_up", "arguments": {"of": written}, "output": written, "source": source, "at": 1.0}
+    told = {"name": "told", "arguments": json.dumps({"of": written}), "output": written, "is_error": True, "at": 2.0}
+    (tmp_path / "calls.jsonl").write_text(json.dumps(line) + "\n" + json.dumps({**told, "source": source}) + "\n")
+
+    looked, failed = _sealed(tmp_path)
+
+    assert looked["result"] == kept
+    for row in (looked, failed):
+        text = json.dumps(row, ensure_ascii=False)
+        text.encode("utf-8")
+        assert "\\u0000" not in text.replace("\\\\u0000", "")
+    if isinstance(kept, str):
+        assert looked["arguments"] == failed["arguments"] == {"of": kept}
+
+
+def test_the_proxys_failure_text_holds_nothing_that_cannot_be_stored(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(call_runner, "door_failure", lambda _output: "down\x00 \ud800")
+    line = {"name": "look_up", "arguments": {}, "output": "x", "source": "otel", "at": 1.0, "event_id": "e1"}
+    (tmp_path / "calls.jsonl").write_text(json.dumps(line) + "\n")
+
+    (row,) = _sealed(tmp_path)
+
+    assert row["error"] == "down ?"
+
+
+def test_a_crewai_call_is_read_with_nothing_that_cannot_be_stored(tmp_path: Path) -> None:
+    sent = _wrapped({"order_id": "a\x00b\ud800", "more": {"k\x00": "v"}})
+    _crewai_call(tmp_path, sent, json.dumps({"caf\u00e9": "x\x00y"}))
+
+    (row,) = _sealed(tmp_path)
+
+    assert row["arguments"] == {"order_id": "ab?", "more": {"k": "v"}}
+    assert row["result"] == {"caf\u00e9": "xy"}
+
+
+def test_an_object_with_letters_beyond_ascii_can_be_stored_wherever_it_is_cut(tmp_path: Path) -> None:
+    back = json.dumps({"a": "x" * 4084 + "\U0001f600" * 4}, ensure_ascii=False)
+    sent = _wrapped({"a": "x" * 4084 + "\U0001f600" * 4})
+    (line,) = _crewai_call(tmp_path, sent, back)
+
+    assert len(line["arguments"]) == len(line["output"]) == 4096
+    json.dumps([line["arguments"], line["output"]], ensure_ascii=False).encode("utf-8")
+    (row,) = _sealed(tmp_path)
+    json.dumps(row, ensure_ascii=False).encode("utf-8")
+
+
+def test_the_arguments_are_taken_out_before_the_line_is_cut(tmp_path: Path) -> None:
+    (line,) = _crewai_call(tmp_path, _wrapped({"note": "x" * 5000}), json.dumps("y" * 5000))
+
+    assert line["arguments"].startswith('{"note": "xxx') and len(line["arguments"]) == 4096
+    assert line["output"] == "y" * 4096
+    assert line["input_omitted"] is True and line["output_omitted"] is True
+
+
+@pytest.mark.parametrize("scope", ["probe", "traceai_crewai_other", "openinference.instrumentation.crewai"])
+def test_only_that_instrumentor_s_calls_are_read_that_way(tmp_path: Path, scope: str) -> None:
+    sent, back = _wrapped({"session_id": _WITHHELD}), json.dumps("[omitted]")
+    (line,) = _crewai_call(tmp_path, sent, back, scope)
+
+    assert (line["arguments"], line["output"]) == (sent, back)
+    assert "input_omitted" not in line and "output_omitted" not in line
+
+
+def test_a_crewai_hand_off_written_at_its_start_has_its_own_arguments_too(tmp_path: Path) -> None:
+    records = _run(
+        tmp_path,
+        """
+        crewai = trace.get_tracer("traceai_crewai", "0.1.11")
+        with crewai.start_as_current_span("Tool.run", attributes={
+            "gen_ai.span.kind": "TOOL", "gen_ai.tool.name": "ask",
+            "input.value": '{"tool_name": "ask", "tool_args": {"token": "__REDACTED__"}}',
+        }):
+            with span("Worker", **{"gen_ai.span.kind": "AGENT", "gen_ai.agent.name": "Worker"}):
+                pass
+        """,
+    )
+    opened = next(one for one in records if one.get("opened"))
+    assert opened["arguments"] == '{"token": "__REDACTED__"}' and opened["input_omitted"] is True
+
+
+_CREWAI_OBSERVER = {
+    "source": "crewai", "agent_id": "b1", "agent_key": "0a1b2c", "agent_role": "Support agent", "event_id": "e-1",
+}
+
+
+def test_each_line_names_the_tracer_of_its_own_span_and_a_hand_off_the_tracer_of_the_tool_that_made_it(
+    tmp_path: Path,
+) -> None:
+    records = _run(
+        tmp_path,
+        """
+        other = trace.get_tracer("other." + "x" * 300)
+        with tracer.start_as_current_span("refund", attributes={"gen_ai.span.kind": "TOOL", "gen_ai.tool.name": "refund"}):
+            with other.start_as_current_span("Refund worker", attributes={"gen_ai.span.kind": "AGENT", "graph.node.id": "Refund worker"}):
+                with other.start_as_current_span("look_up", attributes={"gen_ai.span.kind": "TOOL", "gen_ai.tool.name": "look_up"}):
+                    pass
+    """,
+    )
+    assert [(r["name"], r.get("opened", False), r["scope"]) for r in records] == [
+        ("refund", True, "probe"),
+        ("look_up", False, ("other." + "x" * 300)[:256]),
+        ("refund", False, "probe"),
+    ]
+
+
+def test_a_span_whose_tracer_has_no_name_is_still_written(tmp_path: Path) -> None:
+    class _Span:
+        attributes: dict = {}
+
+    assert simulation_worker_events._scope(_Span()) == {}
+    _Span.instrumentation_scope = type("Scope", (), {"name": ""})()
+    assert simulation_worker_events._scope(_Span()) == {}
+    _Span.instrumentation_scope = type("Scope", (), {"name": 7})()
+    assert simulation_worker_events._scope(_Span()) == {}
+
+
+@pytest.mark.parametrize("own", [{}, _CREWAI_OBSERVER], ids=["tracer", "observer"])
+@pytest.mark.parametrize("join", ["", call_runner.SPANS_INTO_AN_EMPTY_LIST], ids=["default", "callback"])
+@pytest.mark.parametrize(
+    ("arguments", "result", "sent", "back"),
+    [
+        ({"order_id": "A-1"}, "Order A-1: shipped.", {"order_id": "A-1"}, "Order A-1: shipped."),
+        ({"order_id": "A-1"}, {"status": "shipped"}, {"order_id": "A-1"}, {"status": "shipped"}),
+        ({"order_id": "A-1"}, '{"status": "shipped"}', {"order_id": "A-1"}, '{"status": "shipped"}'),
+        ({"order_id": "A-1"}, '["a", "b"]', {"order_id": "A-1"}, '["a", "b"]'),
+        ({"order_id": "A-1"}, "[A-1] shipped", {"order_id": "A-1"}, "[omitted unparseable structured data]"),
+        ({"order_id": "A-1"}, {"token": "t"}, {"order_id": "A-1"}, {"token": _WITHHELD}),
+        ({"order_id": "A-1"}, '{"token": "t"}', {"order_id": "A-1"}, json.dumps({"token": _WITHHELD})),
+        ({"session_id": "s"}, "ok", {"session_id": _WITHHELD}, "ok"),
+        ({"order_id": "A-1", "pin": "1"}, "ok", {"order_id": "A-1", "pin": _WITHHELD}, "ok"),
+        ({}, "ok", {}, "ok"),
+        ({"order_id": "A-1"}, None, {"order_id": "A-1"}, None),
+    ],
+)
+def test_a_crewai_call_its_tracer_and_its_span_both_saw_is_one_call(
+    tmp_path: Path, own: dict, join: str, arguments, result, sent, back
+) -> None:
+    (line,) = _crewai_call(tmp_path, _wrapped(sent), json.dumps(back))
+    written = {"name": "look_up", "arguments": arguments, "output": result, "is_error": False, "at": line["at"], **own}
+    trace = tmp_path / "calls.jsonl"
+    trace.write_text(json.dumps(written) + "\n" + json.dumps(line) + "\n")
+    runtime = EnvironmentRuntime(
+        runtime_id="rt-1",
+        world_index=0,
+        bundle_digest="sha256:" + "0" * 64,
+        state=RuntimeState.READY,
+        endpoints={},
+        metadata={"tool_trace_path": str(trace), **({"tool_spans_join": join} if join else {})},
+    )
+
+    (call,) = call_runner.graded_calls(call_runner.collect_seam_calls(runtime, None, ()))
+
+    assert call.arguments == arguments
+    assert (call.source, call.seen_by) == ("tracer", ["span"])
+
+
+# A call of a CrewAI agent as each record holds it. Written by hand from the packages' source, nothing recorded:
+# traceai-crewai 0.1.11 and crewai 1.15.33. The span keeps the tool's own return value as JSON (`_wrappers.py:406-408`,
+# `_finish`), after `_privacy.py:211-291` (`_safe_data`) has gone over it, twice when it is an object or a list (`mask`,
+# :326, reads the attribute's text again). The observer's event holds the text CrewAI gave the model: `str` of that
+# value, or what the tool's own formatter or an after-tool hook made of it (`agent_utils.py:1441-1454`,
+# `structured_tool.py:59-71`, `agent_executor.py:2259, 2308-2318`).
+_OBJECT = "[omitted runtime object]"
+_UNREAD = "[omitted unparseable structured data]"
+
+
+class _Printed:
+    """A value of the app's own class, which CrewAI gives the model as text."""
+
+    def __init__(self, text: str) -> None:
+        self.text = text
+
+    def __str__(self) -> str:
+        return self.text
+
+
+# kind: (what the tool returned, what the span keeps of it). The line is in `_privacy.py`.
+_KINDS = {
+    "text": ("shipped", "shipped"),  # :242
+    "empty text": ("", ""),  # :242
+    "none": (None, None),  # :243
+    "object": ({"s": 1}, {"s": 1}),  # :245
+    "text of an object": ('{"s": 1}', '{"s": 1}'),  # :234, text again
+    "text that starts with a bracket": ("[A-1] ok", _UNREAD),  # :232
+    "text of a list": ('["a","b"]', '["a", "b"]'),  # :234
+    "object, one field withheld": ({"token": "t", "ok": 1}, {"token": _WITHHELD, "ok": 1}),  # :248
+    "text of one": ('{"token": "t"}', '{"token": "__REDACTED__"}'),  # :234, :248
+    "true": (True, True),  # :243
+    "whole number": (7, 7),  # :243
+    "text of a number": ("007", "007"),  # :242
+    "number": (1.5, 1.5),  # :243
+    "tuple": ((1, 2), [1, 2]),  # :262, :282
+    "list": ([1, 2], [1, 2]),  # :282
+    "object with a key that is no text": ({1: "a", "b": 2}, {"b": 2}),  # :260
+    "set": ({1}, _OBJECT),  # :291
+    # Its first text starts with a bracket, so the second reading withholds it again (:226, :232).
+    "object holding a date": (_Printed("{'at': datetime.datetime(2026, 1, 1, 0, 0)}"), {"at": _UNREAD}),
+    "decimal": (_Printed("1.5"), _OBJECT),  # :291
+    "model": (_Printed("a=1"), _OBJECT),  # :291
+    "text with a NUL": ("a\x00b", "a\x00b"),  # :242
+    "object with a NUL": ({"a": "x\x00y"}, {"a": "x\x00y"}),  # :245
+    "text of one with a NUL": ('{"a": "x\\u0000y"}', '{"a": "x\\u0000y"}'),  # :234
+    "text with half a pair": ("a\ud800b", "a\ud800b"),  # :242
+    "object with half a pair": ({"a": "x\ud800y"}, {"a": "x\ud800y"}),  # :245
+    "letters beyond ascii": ("\U0001f600 caf\u00e9", "\U0001f600 caf\u00e9"),  # :242
+    "text that holds a marker": ("see [omitted] here", "see [omitted] here"),  # :242
+    "long text": ("y" * 50000, "y" * 50000),  # :242; only text of an object is held to a size (:227)
+    "nested object": ({"a": {"b": {"c": {"d": 1}}}}, {"a": {"b": {"c": {"d": 1}}}}),  # :245
+    "object of true and null": ({"ok": True, "x": None}, {"ok": True, "x": None}),  # :243
+    "not a number": ({"x": float("nan")}, {"x": float("nan")}),  # :243
+    "quoted text": ('"hi"', '"hi"'),  # :226, neither bracket
+    "text null": ("null", "null"),  # :242
+    "text true": ("true", "true"),  # :242
+    "text of an object with a key twice": ('{"a":1,"a":2}', '{"a": 2}'),  # :230, :234
+    "python text of an object": ("{'a': 1}", _UNREAD),  # :232
+    "text of text of an object": ('"{\\"a\\": 1}"', '"{\\"a\\": 1}"'),  # :226, neither bracket
+    "text with spaces around it": ("  text  ", "  text  "),  # :242
+}
+
+
+def _observed(tool: str, output, arguments=None, agent: str = "Support agent", at: float = 1.0, **more) -> dict:
+    """The line of the kit's own CrewAI observer (`crewai_runtime_observer_bootstrap._event_to_record`)."""
+    return {
+        "name": tool, "arguments": {"order_id": "A-1"} if arguments is None else arguments, "output": output,
+        "is_error": False, "at": at, "source": "crewai", "agent_id": agent + " id", "agent_key": agent + " key",
+        "agent_role": agent, "event_id": f"{tool} {at} event", "parent_event_id": "run event",
+        "started_event_id": f"{tool} {at} started", "from_cache": False, **more,
+    }
+
+
+# An agent's span is named after its class and method and names no agent (`_standalone.py:41-46`); a crew's task the
+# same (`_wrappers.py:126-143`). A tool's is as `_wrappers.py:375-392` makes it, its arguments as `:447-462` puts them.
+_CREWAI_SPANS = """
+import json
+crewai = trace.get_tracer("traceai_crewai", "0.1.11")
+KIND = "gen_ai.span.kind"
+def agent(name="Agent.kickoff_async"):
+    return crewai.start_as_current_span(name, attributes={KIND: "AGENT", "input.value": "[]"})
+def tool(name, back, fails=False, **arguments):
+    import contextlib
+    @contextlib.contextmanager
+    def made():
+        with crewai.start_as_current_span("Tool.run", attributes={
+            KIND: "TOOL", "input.value": json.dumps({"tool_name": name, "tool_args": arguments}),
+            "gen_ai.tool.name": name,
+        }, record_exception=False, set_status_on_exception=False) as one:
+            yield
+            if fails:
+                one.set_status(StatusCode.ERROR)
+            else:
+                one.set_status(StatusCode.OK)
+                one.set_attribute("output.value", json.dumps(back))
+    return made()
+"""
+
+
+def _beside(tmp_path: Path, spans: str, lines: list[dict], join: str = "") -> EnvironmentRuntime:
+    """The spans as the recorder writes them, and the observer's lines beside them."""
+    _run(tmp_path, _CREWAI_SPANS + textwrap.dedent(spans))
+    with open(tmp_path / "calls.jsonl", "a", encoding="utf-8") as trace:
+        for line in lines:
+            trace.write(json.dumps(line) + "\n")
+    return EnvironmentRuntime(
+        runtime_id="rt-1",
+        world_index=0,
+        bundle_digest="sha256:" + "0" * 64,
+        state=RuntimeState.READY,
+        endpoints={},
+        metadata={
+            "tool_trace_path": str(tmp_path / "calls.jsonl"), **({"tool_spans_join": join} if join else {})
+        },
+    )
+
+
+def _graded(runtime: EnvironmentRuntime, observed=()) -> list[Call]:
+    return call_runner.graded_calls(call_runner.collect_seam_calls(runtime, None, observed))
+
+
+_ONE_AGENT_ONE_TOOL = """
+with agent():
+    with tool("look_up", {back}, order_id="A-1"):
+        pass
+"""
+_JOINS = pytest.mark.parametrize(
+    "join", ["", call_runner.SPANS_INTO_AN_EMPTY_LIST], ids=["command", "callback"]
+)
+
+
+@_JOINS
+@pytest.mark.parametrize("kind", sorted(_KINDS))
+def test_a_call_crewai_s_observer_and_span_both_saw_is_one_call_whatever_the_tool_returned(
+    tmp_path: Path, kind: str, join: str
+) -> None:
+    returned, kept = _KINDS[kind]
+    text = str(returned)
+    cut = {"output_omitted": True} if len(text) > 4096 else {}
+    spans = _ONE_AGENT_ONE_TOOL.format(back="json.loads(%r)" % json.dumps(kept))
+
+    (call,) = _graded(_beside(tmp_path, spans, [_observed("look_up", text[:4096], **cut)], join))
+
+    assert (call.source, call.trace_mark, call.worker_label) == ("tracer", "crewai", "Support agent")
+    assert call.seen_by == ["span"] and call.ended_at
+    json.dumps(trace_row(call), ensure_ascii=False).encode("utf-8")
+
+
+# The text the model was given is the app's own: a formatter's, a schema's, or an after-tool hook's. Any of them may
+# turn any value into any text (`agent_utils.py:1454`, `structured_tool.py:80-81`, `agent_executor.py:2308-2310`).
+@_JOINS
+@pytest.mark.parametrize(
+    ("kept", "text"),
+    [
+        ("Order A-1", "Order A-1 (checked)"),
+        ("Order A-1", ""),
+        ({"s": 1}, '{"s":1,"note":null}'),
+        ([1, 200], "(1, 200)"),
+        (None, "nothing to say"),
+        (7, "seven"),
+    ],
+)
+def test_a_crewai_call_is_one_whatever_text_the_app_made_of_its_result(
+    tmp_path: Path, kept, text: str, join: str
+) -> None:
+    spans = _ONE_AGENT_ONE_TOOL.format(back=repr(kept))
+
+    (call,) = _graded(_beside(tmp_path, spans, [_observed("look_up", text)], join))
+
+    assert call.trace_mark == "crewai" and call.seen_by == ["span"]
+    assert call.result == call_runner._structured(text)
+
+
+@_JOINS
+def test_a_failure_a_crewai_tool_returned_is_one_failed_call(tmp_path: Path, join: str) -> None:
+    # The span is set OK when the tool returns (`_wrappers.py:407`); CrewAI reads the failure from what it returned
+    # (`tool_failure.py:157`) and puts it on the event (`agent_executor.py:2324`), of which the observer keeps the type.
+    failed = _observed("look_up", "<ToolFailure>", is_error=True, output_omitted=True)
+    spans = _ONE_AGENT_ONE_TOOL.format(back=repr(_OBJECT))
+
+    (call,) = _graded(_beside(tmp_path, spans, [failed], join))
+
+    assert (call.ok, call.seen_by) == (False, ["span"])
+
+
+@_JOINS
+def test_an_error_a_crewai_tool_raised_is_one_failed_call(tmp_path: Path, join: str) -> None:
+    # `_wrappers.py:400-402`; the event is `ToolUsageErrorEvent` (`agent_executor.py:2270-2280`).
+    spans = """
+    with agent():
+        with tool("look_up", None, fails=True, order_id="A-1"):
+            pass
+    """
+
+    (call,) = _graded(_beside(tmp_path, spans, [_observed("look_up", "no such order", is_error=True)], join))
+
+    assert (call.ok, call.error, call.seen_by) == (False, "no such order", ["span"])
+
+
+@_JOINS
+def test_a_crewai_run_that_failed_lends_nothing_to_a_call_that_worked(tmp_path: Path, join: str) -> None:
+    # The app ran the tool itself and it raised (`_wrappers.py:400-402`); the model's own call was answered from
+    # CrewAI's cache, which runs no tool (`agent_executor.py:2227-2240`).
+    spans = """
+    with tool("look_up", None, fails=True, order_id="A-1"):
+        pass
+    """
+    runtime = _beside(tmp_path, spans, [_observed("look_up", "Order A-1")], join)
+
+    (call,) = _graded(runtime)
+
+    assert call.ok and not call.seen_by and not call.ended_at
+
+
+# A tool whose own code runs another tool: the span is on `run` itself (`__init__.py:120-123`), and the event only comes
+# from the executor, for a call the model made (`agent_executor.py:2313`).
+_TOOL_IN_A_TOOL = """
+with agent():
+    with tool("outer", "Order A-1", order_id="A-1"):
+        with tool("inner", "Order A-1", order_id="A-1"):
+            pass
+"""
+
+
+@_JOINS
+def test_a_tool_a_crewai_tool_ran_is_no_call_of_the_model_s(tmp_path: Path, join: str) -> None:
+    runtime = _beside(tmp_path, _TOOL_IN_A_TOOL, [_observed("outer", "Order A-1")], join)
+
+    assert [(call.name, call.trace_mark) for call in _graded(runtime)] == [("outer", "crewai")]
+    if not join:
+        assert len(call_runner.graded_calls(call_runner.collect_file_tool_calls(runtime))) == 1
+
+
+def test_a_call_the_text_protocol_tried_again_is_the_observer_s_to_count(tmp_path: Path) -> None:
+    # `ToolUsage._use` is one span however often it tries again inside (`__init__.py:85-88`), and each failed try is an
+    # event of its own (`tool_usage.py:709, 1020`). A call it refuses to repeat is a span with no event (`:510`).
+    spans = """
+    with agent("Task._execute_core"):
+        with tool("boom", "I encountered an error", order_id="A-1"):
+            pass
+        with tool("look", "Order A-1", order_id="A-1"):
+            pass
+        with tool("look", "I tried reusing the same input", order_id="A-1"):
+            pass
+    """
+    tries = [_observed("boom", "no such order", at=float(at), is_error=True) for at in (1, 2, 3)]
+    runtime = _beside(tmp_path, spans, [*tries, _observed("look", "Order A-1", at=4.0)])
+
+    assert sorted(call.name for call in _graded(runtime)) == ["boom", "boom", "boom", "look"]
+
+
+# An agent, or a crew, run inside a tool.
+_AGENT_IN_A_TOOL = """
+with agent():
+    with tool("ask_billing", "done", question="q"):
+        with agent({name!r}):
+            with tool("refund", "refunded A-1", order_id="A-1"):
+                pass
+"""
+
+
+@_JOINS
+@pytest.mark.parametrize("name", ["Agent.kickoff_async", "Agent.kickoff", "Task._execute_core", "Task._aexecute_core"])
+def test_an_agent_run_inside_a_crewai_tool_owns_its_calls_and_is_not_named_after_the_tool(
+    tmp_path: Path, name: str, join: str
+) -> None:
+    lines = [
+        _observed("refund", "refunded A-1", agent="Billing agent", at=2.0),
+        _observed("ask_billing", "done", {"question": "q"}),
+    ]
+    calls = {call.name: call for call in _graded(_beside(tmp_path, _AGENT_IN_A_TOOL.format(name=name), lines, join))}
+
+    assert {name: call.worker_label for name, call in calls.items()} == {
+        "ask_billing": "Support agent", "refund": "Billing agent",
+    }
+    for call in calls.values():
+        assert call.seen_by == ["span"] and call.ended_at and not call.delegated_to
+
+
+def test_a_crewai_span_names_no_tool_as_an_agent_nor_hands_a_call_to_itself(tmp_path: Path) -> None:
+    runtime = _beside(tmp_path, _AGENT_IN_A_TOOL.format(name="Agent.kickoff_async"), [])
+
+    calls = {call.name: call for call in _graded(runtime)}
+
+    assert set(calls) == {"ask_billing", "refund"}
+    for call in calls.values():
+        assert (call.worker_label, call.worker_id, call.delegated_to) == ("", "", "")
+
+
+def test_a_crewai_agent_whose_span_names_it_keeps_its_name(tmp_path: Path) -> None:
+    # A later release may name it, in the attribute or in the span's own name.
+    spans = """
+    with agent("Support agent"):
+        with tool("ask_billing", "done", question="q"):
+            with crewai.start_as_current_span("Agent.kickoff", attributes={KIND: "AGENT", "gen_ai.agent.name": "Billing"}):
+                with tool("refund", "refunded", order_id="A-1"):
+                    pass
+    """
+    calls = {call.name: call for call in _graded(_beside(tmp_path, spans, []))}
+
+    assert (calls["refund"].worker_label, calls["ask_billing"].worker_label) == ("Billing", "Support agent")
+    assert calls["ask_billing"].delegated_to == "Billing"
+
+
+@_JOINS
+def test_calls_made_at_once_are_the_ones_the_model_made(tmp_path: Path, join: str) -> None:
+    spans = """
+    made = [("look", {"order_id": "A-%d" % at}, "Order") for at in range(3)]
+    made += [("roll", {}, 1), ("roll", {}, 6), ("flag", {"order_id": "A-1"}, True), ("flag", {"order_id": "A-2"}, True)]
+    with agent():
+        open_ = [crewai.start_span("Tool.run", attributes={
+            KIND: "TOOL", "input.value": json.dumps({"tool_name": name, "tool_args": arguments}), "gen_ai.tool.name": name,
+        }) for name, arguments, back in made]
+        for one, (name, arguments, back) in zip(open_, made):
+            one.set_attribute("output.value", json.dumps(back))
+        for one in reversed(open_):
+            one.end()
+    """
+    lines = [_observed("look", "Order", {"order_id": f"A-{at}"}, at=1.0 + at / 10) for at in range(3)]
+    lines += [_observed("roll", "1", {}, at=2.0), _observed("roll", "6", {}, at=2.1)]
+    lines += [_observed("flag", "True", {"order_id": f"A-{at}"}, at=3.0 + at) for at in (1, 2)]
+
+    calls = _graded(_beside(tmp_path, spans, lines, join))
+
+    assert sorted((call.name, json.dumps(call.arguments)) for call in calls) == sorted(
+        (line["name"], json.dumps(line["arguments"])) for line in lines
+    )
+    assert {call.trace_mark for call in calls} == {"crewai"}
+
+
+# The same tool with the same arguments, twice, and a different result each time: results do not choose which span is
+# whose, so only their order can.
+@_JOINS
+@pytest.mark.parametrize("workers", [("Support agent",) * 2, ("Support agent", "Billing agent")], ids=["one", "two"])
+@pytest.mark.parametrize("texts", [("True", "False"), ("yes", "no")], ids=["the tool's", "a hook's"])
+@pytest.mark.parametrize(
+    ("times", "own"),
+    [(((10, 20), (30, 40)), True), (((10, 40), (20, 30)), False), (((10, 30), (20, 40)), False)],
+    ids=["in turn", "one inside the other", "overlapping"],
+)
+def test_the_same_call_twice_keeps_its_own_worker_and_never_the_other_s_end(
+    tmp_path: Path, times, own: bool, texts, workers, join: str
+) -> None:
+    spans = f"""
+    second = 1_000_000_000
+    for (start, end), back in zip({times!r}, (True, False)):
+        owner = crewai.start_span("Agent.kickoff_async", attributes={{KIND: "AGENT"}}, start_time=start * second)
+        one = crewai.start_span(
+            "Tool.run", context=trace.set_span_in_context(owner), start_time=start * second,
+            attributes={{KIND: "TOOL", "input.value": json.dumps({{"tool_name": "roll", "tool_args": {{}}}}),
+                        "gen_ai.tool.name": "roll", "output.value": json.dumps(back)}},
+        )
+        one.set_status(StatusCode.OK)
+        one.end(end_time=end * second)
+        owner.end(end_time=end * second)
+    """
+    lines = [
+        _observed("roll", text, {}, agent=worker, at=float(end))
+        for text, worker, (_start, end) in zip(texts, workers, times)
+    ]
+
+    calls = _graded(_beside(tmp_path, spans, lines, join))
+
+    assert len(calls) == 2
+    by_event = {call.runtime_ids["event_id"]: call for call in calls}
+    for text, worker, (_start, end) in zip(texts, workers, times):
+        call = by_event[f"roll {float(end)} event"]
+        assert (call.worker_label, call.result) == (worker, call_runner._structured(text))
+        assert call.ended_at == end if own else call.ended_at in (0, None, end)
+
+
+@pytest.mark.parametrize("kind", sorted(_KINDS))
+def test_with_no_observer_line_crewai_s_span_is_the_call(tmp_path: Path, kind: str) -> None:
+    spans = _ONE_AGENT_ONE_TOOL.format(back="json.loads(%r)" % json.dumps(_KINDS[kind][1]))
+
+    (call,) = _graded(_beside(tmp_path, spans, []))
+
+    assert (call.source, call.trace_mark, call.arguments) == ("span", "", {"order_id": "A-1"})
+    json.dumps(trace_row(call), ensure_ascii=False).encode("utf-8")
+
+
+def test_with_no_observer_line_a_tool_the_app_ran_itself_counts_too(tmp_path: Path) -> None:
+    spans = """
+    with tool("look", "Order A-1", order_id="A-1"):
+        pass
+    with tool("look", "Order A-2", order_id="A-2"):
+        pass
+    """
+    assert [call.name for call in _graded(_beside(tmp_path, spans, []))] == ["look", "look"]
+
+
+def test_beside_the_observer_a_tool_the_app_ran_itself_is_no_call(tmp_path: Path) -> None:
+    spans = """
+    with tool("look", "Order A-2", order_id="A-2"):
+        pass
+    with agent():
+        with tool("look_up", "shipped", order_id="A-1"):
+            pass
+    """
+    assert [call.name for call in _graded(_beside(tmp_path, spans, [_observed("look_up", "shipped")]))] == ["look_up"]
+
+
+def test_a_crewai_span_adds_no_call_to_another_source_s_beside_the_observer(tmp_path: Path) -> None:
+    runtime = _beside(tmp_path, _TOOL_IN_A_TOOL, [_observed("outer", "Order A-1")])
+    told = Call(name="outer", arguments={"order_id": "A-1"}, result="Order A-1", at=1.0)
+
+    assert [call.name for call in _graded(runtime, [told])] == ["outer"]
+
+
+def _add(runtime: EnvironmentRuntime, *lines: dict) -> EnvironmentRuntime:
+    with open(runtime.metadata["tool_trace_path"], "a", encoding="utf-8") as trace:
+        for line in lines:
+            trace.write(json.dumps(line) + "\n")
+    return runtime
+
+
+def test_another_framework_s_span_still_adds_the_call_only_it_saw_beside_the_observer(tmp_path: Path) -> None:
+    runtime = _beside(tmp_path, _TOOL_IN_A_TOOL, [_observed("outer", "Order A-1")])
+    _add(runtime, {"name": "search", "arguments": "{}", "output": "found", "source": "otel", "at": 1.0, "ended_at": 2.0,
+                   "event_id": "a1", "scope": "traceai_langchain", "relationship": "observed"})
+
+    assert {(call.name, call.source, call.trace_mark) for call in _graded(runtime)} == {
+        ("outer", "tracer", "crewai"), ("search", "span", ""),
+    }
+
+
+@pytest.mark.parametrize("scope", ["openinference.instrumentation.crewai", "traceai_crewai_other", ""])
+def test_a_crewai_span_of_another_tracer_joins_as_it_did(tmp_path: Path, scope: str) -> None:
+    runtime = _beside(tmp_path, "pass", [_observed("look_up", "True")])
+    _add(runtime, {"name": "look_up", "arguments": '{"order_id": "A-1"}', "output": "true", "source": "otel", "at": 1.0,
+                   "ended_at": 2.0, "event_id": "a1", **({"scope": scope} if scope else {})})
+
+    assert len(_graded(runtime)) == 2
+
+
+def test_the_kit_s_crewai_span_and_another_tracer_s_line_are_held_to_their_results(tmp_path: Path) -> None:
+    line = {**_observed("look_up", "True"), "source": "tracer"}
+
+    assert len(_graded(_beside(tmp_path, _ONE_AGENT_ONE_TOOL.format(back="True"), [line]))) == 2
+
+
+def test_a_call_that_stays_holds_no_place_in_a_crewai_span_that_is_no_call(tmp_path: Path) -> None:
+    runtime = _beside(tmp_path, _TOOL_IN_A_TOOL, [_observed("outer", "Order A-1")])
+    of_crewai = {"source": "otel", "scope": "traceai_crewai", "output": "", "arguments": "{}", "relationship": "observed"}
+    _add(
+        runtime,
+        {**of_crewai, "name": "ask", "event_id": "b1", "delegated_to": "Worker", "at": 1.0, "ended_at": 4.0},
+        {**of_crewai, "name": "search", "event_id": "b2", "parent_span_id": "b1", "at": 2.0, "ended_at": 3.0,
+         "scope": "traceai_langchain"},
+    )
+    calls = {call.name: call for call in _graded(runtime)}
+
+    assert set(calls) == {"outer", "search"}
+    assert (calls["search"].parent_span_id, calls["search"].relationship) == ("", "")
+
+
+def test_a_crewai_worker_s_run_is_no_call_and_stays(tmp_path: Path) -> None:
+    runtime = _beside(tmp_path, _TOOL_IN_A_TOOL, [_observed("outer", "Order A-1")])
+    _add(runtime, {"source": "otel", "scope": "traceai_crewai", "name": "Worker", "kind": "handoff", "transfer": True,
+                   "delegated_to": "Worker", "arguments": "", "output": "", "event_id": "b1", "at": 1.0})
+
+    assert {call.name for call in call_runner.collect_seam_calls(runtime, None, ())} == {"Worker", "outer"}
+    assert [call.name for call in _graded(runtime)] == ["outer"]
+
+
+def test_an_observer_s_call_that_failed_is_a_graded_call(tmp_path: Path) -> None:
+    runtime = _beside(tmp_path, _TOOL_IN_A_TOOL, [_observed("outer", "no such order", is_error=True)])
+
+    assert [(call.name, call.ok) for call in _graded(runtime)] == [("outer", False)]
+
+
+def test_a_call_that_stays_keeps_its_place_in_another_framework_s_call_that_stays(tmp_path: Path) -> None:
+    runtime = _beside(tmp_path, _TOOL_IN_A_TOOL, [_observed("outer", "Order A-1")])
+    of_another = {"source": "otel", "scope": "traceai_langchain", "output": "", "arguments": "{}",
+                  "relationship": "observed"}
+    _add(
+        runtime,
+        {**of_another, "name": "ask", "event_id": "b1", "delegated_to": "Worker", "at": 1.0, "ended_at": 4.0},
+        {**of_another, "name": "search", "event_id": "b2", "parent_span_id": "b1", "at": 2.0, "ended_at": 3.0},
+    )
+    # A call with no id of its own takes the span's place, here in a call that stays.
+    untold = {"name": "fetch", "arguments": {}, "output": "", "at": 2.0, "source": "tracer"}
+    _add(runtime, untold, {**of_another, "name": "fetch", "event_id": "b3", "parent_span_id": "b1", "at": 2.1,
+                           "ended_at": 2.9})
+    calls = {call.name: call for call in _graded(runtime)}
+
+    assert set(calls) == {"outer", "ask", "search", "fetch"}
+    assert (calls["search"].parent_span_id, calls["fetch"].parent_span_id) == ("b1", "b1")
+
+
+def test_a_call_that_took_another_s_hand_off_mark_is_put_back(tmp_path: Path) -> None:
+    spans = """
+    other = trace.get_tracer("other")
+    with agent():
+        with tool("ask_billing", "done", question="q"):
+            with other.start_as_current_span("Billing", attributes={KIND: "AGENT", "gen_ai.agent.name": "Billing"}):
+                with other.start_as_current_span("refund", attributes={
+                    KIND: "TOOL", "gen_ai.tool.name": "refund", "input.value": '{"order_id": "A-1"}',
+                }):
+                    pass
+        with tool("ask_billing", "done again", question="r"):
+            pass
+    """
+    lines = [_observed("ask_billing", said, {"question": asked}, at=at)
+             for asked, said, at in (("q", "done", 1.0), ("r", "done again", 2.0))]
+
+    assert sorted(call.name for call in _graded(_beside(tmp_path, spans, lines))) == [
+        "ask_billing", "ask_billing", "refund"
+    ]
+
+
+def _noting(runtime: EnvironmentRuntime, *notes: tuple[str, str]) -> EnvironmentRuntime:
+    with open(str(runtime.metadata["tool_trace_path"]) + ".observing", "w", encoding="utf-8") as handle:
+        for framework, state in notes:
+            handle.write(json.dumps({"framework": framework, "state": state}) + "\n")
+    return runtime
+
+
+@pytest.mark.parametrize(
+    ("lines", "join", "left_out"),
+    [
+        ([_observed("outer", "Order A-1")], "", 1),
+        # The observer lost both: its only line is another call's.
+        ([_observed("look", "x", {"order_id": "A-9"})], "", 2),
+        ([_observed("outer", "Order A-1"), _observed("inner", "Order A-1", at=1.1)], "", 0),
+        # With no line of the observer's the spans are the calls; on the callback route that rule is not this one.
+        ([], "", 0),
+        ([{**_observed("outer", "Order A-1"), "source": "tracer"}], "", 0),
+        ([_observed("outer", "Order A-1")], call_runner.SPANS_INTO_AN_EMPTY_LIST, 0),
+    ],
+    ids=["a tool ran a tool", "lost", "each has its line", "no line", "another tracer's line", "callback"],
+)
+def test_it_is_said_when_crewai_spans_are_left_out(tmp_path: Path, lines: list, join: str, left_out: int) -> None:
+    runtime = _noting(_beside(tmp_path, _TOOL_IN_A_TOOL, lines, join), ("crewai", "on"))
+    calls = call_runner.collect_seam_calls(runtime, None, ())
+    before = [trace_row(call) for call in calls]
+
+    notices = {one["code"]: one["message"] for one in call_runner.tool_span_notices(runtime, calls)}
+
+    assert (call_runner.TOOL_SPANS_LEFT_OUT in notices) is bool(left_out)
+    if left_out:
+        assert notices[call_runner.TOOL_SPANS_LEFT_OUT].startswith(f"{left_out} CrewAI tool run(s)")
+    # Saying so changes no call.
+    assert [trace_row(call) for call in calls] == before
+    assert [trace_row(call) for call in call_runner.collect_seam_calls(runtime, None, ())] == before
+
+
+def test_a_worker_s_run_left_beside_the_observer_is_not_said_to_be_left_out(tmp_path: Path) -> None:
+    runtime = _noting(_beside(tmp_path, "pass", [_observed("outer", "Order A-1")]), ("crewai", "on"))
+    _add(runtime, {"source": "otel", "scope": "traceai_crewai", "name": "Worker", "kind": "handoff", "transfer": True,
+                   "delegated_to": "Worker", "arguments": "", "output": "", "event_id": "b1", "at": 1.0})
+
+    codes = [notice["code"] for notice in call_runner.tool_span_notices(runtime, _graded(runtime))]
+
+    assert call_runner.TOOL_SPANS_LEFT_OUT not in codes
+
+
+@pytest.mark.parametrize(
+    ("framework", "scope", "stays"),
+    [
+        ("claude_agent_sdk", "traceai_claude_agent_sdk", False),
+        # The packages' own names for their tracers (claude-agent-sdk 0.1.1, pydantic-ai 0.1.0).
+        ("claude_agent_sdk", "traceai_claude_agent_sdk._instrumentor", False),
+        ("pydantic_ai", "traceai_pydantic_ai._instrumentor", False),
+        ("claude_agent_sdk", "traceai_claude_agent_sdk_other", True),
+        ("claude_agent_sdk", "other.traceai_claude_agent_sdk", True),
+    ],
+)
+def test_not_on_is_taken_back_by_the_spans_of_the_package_s_own_tracer(
+    tmp_path: Path, framework: str, scope: str, stays: bool
+) -> None:
+    runtime = _noting(_beside(tmp_path, "pass", []), (framework, "not_on"))
+    _add(runtime, {"source": "otel", "scope": scope, "name": "look_up", "arguments": "{}", "output": "ok",
+                   "event_id": "e1", "at": 1.0})
+
+    codes = [notice["code"] for notice in call_runner.tool_span_notices(runtime, ())]
+
+    assert (call_runner.TOOL_SPANS_NOT_ON in codes) is stays
+
+
+def test_an_agent_of_another_framework_is_named_after_the_tool_that_ran_it(tmp_path: Path) -> None:
+    # Only CrewAI's agent spans name no agent.
+    records = _run(
+        tmp_path,
+        """
+        other = trace.get_tracer("traceai_langchain")
+        with other.start_as_current_span("ask", attributes={"gen_ai.span.kind": "TOOL", "gen_ai.tool.name": "ask_billing"}):
+            with other.start_as_current_span("A.run", attributes={"gen_ai.span.kind": "AGENT"}):
+                with other.start_as_current_span("t", attributes={"gen_ai.span.kind": "TOOL", "gen_ai.tool.name": "refund"}):
+                    pass
+    """,
+    )
+
+    assert [(one["name"], one.get("agent_key")) for one in records if one["name"] == "refund"] == [
+        ("refund", "ask_billing")
+    ]
+
+
+def test_the_observer_s_hand_off_alone_leaves_crewai_s_spans_as_the_calls(tmp_path: Path) -> None:
+    ran = {**_observed("Support agent", "done", {"task": "d"}), "kind": "handoff", "delegated_to": "Support agent"}
+
+    assert [call.name for call in _graded(_beside(tmp_path, _TOOL_IN_A_TOOL, [ran]))] == ["outer", "inner"]
+
+
+def test_the_line_names_the_tracer_that_made_the_span(tmp_path: Path) -> None:
+    (line,) = _crewai_call(tmp_path, _wrapped({"order_id": "A-1"}), '"ok"')
+    assert line["scope"] == "traceai_crewai"
+    (tmp_path / "other").mkdir()
+    (other,) = _crewai_call(tmp_path / "other", _wrapped({}), '"ok"', "x.y")
+    assert other["scope"] == "x.y"
+
+
+@pytest.mark.parametrize("held", [{"session_id": _WITHHELD}, {"a": {"b": [_WITHHELD]}}, {"a": json.dumps({"t": _WITHHELD})}])
+@pytest.mark.parametrize(
+    ("order_id", "count"), [("A-1", 1), ("A-2", 2)], ids=["one call", "two calls"]
+)
+def test_a_withheld_argument_leaves_the_others_to_tell_two_calls_apart(
+    tmp_path: Path, held: dict, order_id: str, count: int
+) -> None:
+    (line,) = _crewai_call(tmp_path, _wrapped({"order_id": order_id, **held}), '"ok"')
+    assert line["input_omitted"] is True
+    written = {"name": "look_up", "arguments": {"order_id": "A-1", **dict.fromkeys(held, "s")}, "output": "ok",
+               "is_error": False, "at": 1.0}
+    (tmp_path / "calls.jsonl").write_text(json.dumps(written) + "\n" + json.dumps(line) + "\n")
+
+    assert len(_sealed(tmp_path)) == count
+
+
+def test_the_arguments_beside_a_withheld_one_are_compared_as_values(tmp_path: Path) -> None:
+    (line,) = _crewai_call(tmp_path, _wrapped({"n": "5", "session_id": _WITHHELD}), '"ok"')
+    written = {"name": "look_up", "arguments": {"n": 5, "session_id": "s"}, "output": "ok", "at": 1.0}
+    (tmp_path / "calls.jsonl").write_text(json.dumps(written) + "\n" + json.dumps(line) + "\n")
+
+    assert len(_sealed(tmp_path)) == 1
+
+
+def test_a_call_with_every_argument_withheld_is_read_on_the_rest_of_its_record(tmp_path: Path) -> None:
+    (line,) = _crewai_call(tmp_path, _wrapped({"session_id": _WITHHELD}), '"ok"')
+    written = {"name": "look_up", "arguments": {"session_id": "s"}, "output": "ok", "is_error": False, "at": 1.0}
+    (tmp_path / "calls.jsonl").write_text(json.dumps(written) + "\n" + json.dumps(line) + "\n")
+
+    (row,) = _sealed(tmp_path)
+    assert row["arguments"] == {"session_id": "s"}
+
+
+def test_a_hand_off_with_every_argument_withheld_is_the_call_that_names_whom_it_handed_to(tmp_path: Path) -> None:
+    calls = [
+        {"name": "ask", "arguments": {"coworker": name, "session_id": "s"}, "output": "ok", "at": 1.0}
+        for name in ("Sales", "Billing")
+    ]
+    span = {"name": "ask", "arguments": {"session_id": _WITHHELD}, "input_omitted": True, "output": "ok", "at": 1.0,
+            "source": "otel", "scope": "traceai_crewai", "event_id": "e1", "delegated_to": "Billing"}
+    (tmp_path / "calls.jsonl").write_text("".join(json.dumps(line) + "\n" for line in [*calls, span]))
+
+    assert [(row["arguments"]["coworker"], row.get("delegated_to", "")) for row in _sealed(tmp_path)] == [
+        ("Sales", ""), ("Billing", "Billing")
+    ]
+
+
+def test_arguments_cut_short_are_not_held_against_a_call_s_argument_named_raw(tmp_path: Path) -> None:
+    call = {"name": "look_up", "arguments": {"raw": "x", "order_id": "A-1"}, "output": "ok", "at": 1.0}
+    span = {**call, "arguments": '{"raw": "x", "order', "input_omitted": True, "source": "otel",
+            "scope": "traceai_crewai", "event_id": "e1"}
+    (tmp_path / "calls.jsonl").write_text(json.dumps(call) + "\n" + json.dumps(span) + "\n")
+
+    (row,) = _sealed(tmp_path)
+    assert row["arguments"] == {"raw": "x", "order_id": "A-1"}
+
+
+@pytest.mark.parametrize("scope", [["traceai_crewai"], {"a": 1}, 7, None])
+def test_a_tracer_s_name_that_is_no_text_names_no_tracer(tmp_path: Path, scope) -> None:
+    runtime = _add(_beside(tmp_path, "", []), {"name": "look_up", "arguments": {}, "output": "ok", "at": 1.0,
+                                               "source": "otel", "event_id": "e1", "scope": scope})
+
+    (call,) = _graded(runtime)
+
+    assert call.trace_mark == ""
+    (span,) = call_runner._read_file_tool_calls(runtime)[1]
+    assert span.trace_mark == ""
+    call_runner.tool_span_notices(runtime, [call])
+
+
+def test_only_a_span_s_line_names_a_tracer(tmp_path: Path) -> None:
+    spans = _ONE_AGENT_ONE_TOOL.format(back=repr("Order A-1"))
+    runtime = _beside(tmp_path, spans, [_observed("look_up", "Order A-1 (checked)", scope="traceai_crewai")])
+
+    (call,) = _graded(runtime)
+
+    assert (call.trace_mark, call.seen_by) == ("crewai", ["span"])
+
+
+@pytest.mark.parametrize("scope", ["traceai_langchain", ""])
+def test_only_crewai_s_withheld_arguments_are_read_apart(tmp_path: Path, scope: str) -> None:
+    # Only the kit's CrewAI tracer's arguments are compared one by one where they are marked not whole.
+    line = {"name": "look_up", "arguments": {"order_id": "A-2", "session_id": _WITHHELD}, "output": "ok",
+            "input_omitted": True, "source": "otel", "at": 1.0, "event_id": "e1", **({"scope": scope} if scope else {})}
+    written = {"name": "look_up", "arguments": {"order_id": "A-1", "session_id": "s"}, "output": "ok", "at": 1.0}
+    (tmp_path / "calls.jsonl").write_text(json.dumps(written) + "\n" + json.dumps(line) + "\n")
+
+    assert len(_sealed(tmp_path)) == 1
+
+
+def test_two_crewai_calls_that_differ_are_still_two(tmp_path: Path) -> None:
+    (line,) = _crewai_call(tmp_path, _wrapped({"order_id": "A-2"}), '"ok"')
+    written = {"name": "look_up", "arguments": {"order_id": "A-1"}, "output": "ok", "is_error": False, "at": 1.0}
+    (tmp_path / "calls.jsonl").write_text(json.dumps(written) + "\n" + json.dumps(line) + "\n")
+
+    assert len(_sealed(tmp_path)) == 2
+
+
+def test_a_call_only_a_crewai_span_saw_has_the_arguments_the_tool_was_given(tmp_path: Path) -> None:
+    _crewai_call(tmp_path, _wrapped({"order_id": "A-1"}), json.dumps('{"status": "shipped"}'))
+
+    (row,) = _sealed(tmp_path)
+
+    assert row["arguments"] == {"order_id": "A-1"} and row["result"] == {"status": "shipped"}
+
+
+def test_the_build_installs_the_crewai_instrumentor_that_watches_an_agent_s_own_kickoff() -> None:
+    # It watches `Agent.kickoff_async` and a tool called natively. The recorder above reads what it writes.
+    from fi.alk.harness.generated_runtime import FRAMEWORK_INSTRUMENTORS
+
+    assert dict(FRAMEWORK_INSTRUMENTORS)["crewai"] == "traceai-crewai==0.1.11"
