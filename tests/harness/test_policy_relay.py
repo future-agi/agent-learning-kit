@@ -9,8 +9,12 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from types import SimpleNamespace
+
 import pytest
 
+from fi.alk.harness import process_runtime as pr
+from fi.alk.harness.bundle_v2 import ProcessUser, SourceProcess
 from fi.alk.harness.policy_relay import EPISODE_HEADER, PolicyRelay
 
 TRAINER_KEY = "sk-trainer-secret-91c2"
@@ -196,3 +200,88 @@ def test_an_unreachable_trainer_is_a_502_and_the_key_is_not_in_it(call_file) -> 
     assert answer.status == 502
     assert json.loads(content)["error"]["code"] == "policy_unreachable"
     assert TRAINER_KEY.encode() not in content
+
+
+# --- how a hosted run wires it: the key, the endpoint and one relay per world --------------------------------------
+
+
+def test_no_customer_process_receives_the_trainers_key_even_when_it_claims_it() -> None:
+    process = SourceProcess(
+        name="agent",
+        kind="source",
+        working_directory=".",
+        build_commands=[],
+        run_command=["python3", "-c", "pass"],
+        environment={},
+        secret_purposes=["target_provider", "policy_endpoint"],
+        user=ProcessUser.SVC_AGENT,
+        depends_on=[],
+    )
+
+    selected = pr.select_process_secrets(
+        process,
+        secret_values={"OPENAI_API_KEY": "customer", "FI_POLICY_API_KEY": TRAINER_KEY},
+        secret_purposes={"OPENAI_API_KEY": "target_provider", "FI_POLICY_API_KEY": "policy_endpoint"},
+    )
+
+    assert selected == {"OPENAI_API_KEY": "customer"}
+
+
+def _job(tmp_path: Path, metadata: dict) -> Path:
+    (tmp_path / "job.json").write_text(json.dumps({"job_id": "job-1", "metadata": metadata}))
+    return tmp_path
+
+
+def test_the_endpoint_is_read_from_the_job_and_its_key_from_the_policy_secret(tmp_path: Path) -> None:
+    keys = {"OPENAI_API_KEY": "customer", "FI_POLICY_API_KEY": TRAINER_KEY}
+    purposes = {"OPENAI_API_KEY": "target_provider", "FI_POLICY_API_KEY": "policy_endpoint"}
+
+    assert pr._read_policy_endpoint(tmp_path, keys, purposes) is None
+    assert pr._read_policy_endpoint(_job(tmp_path, {}), keys, purposes) is None
+    named = _job(tmp_path, {"policy_endpoint": {"base_url": "https://trainer.example/v1"}})
+    assert pr._read_policy_endpoint(named, keys, purposes) == ("https://trainer.example/v1", TRAINER_KEY)
+
+
+@pytest.mark.parametrize(
+    "endpoint,purposes",
+    [
+        ({"base_url": "https://trainer.example/v1"}, {"FI_POLICY_API_KEY": "target_provider"}),
+        ({"url": "https://trainer.example/v1"}, {"FI_POLICY_API_KEY": "policy_endpoint"}),
+        ("https://trainer.example/v1", {"FI_POLICY_API_KEY": "policy_endpoint"}),
+    ],
+)
+def test_an_endpoint_the_spawn_cannot_use_fails_it_rather_than_leaving_the_agent_on_its_own_model(
+    tmp_path: Path, endpoint, purposes
+) -> None:
+    with pytest.raises(pr.ProcessRuntimeError) as raised:
+        pr._read_policy_endpoint(
+            _job(tmp_path, {"policy_endpoint": endpoint}), {"FI_POLICY_API_KEY": TRAINER_KEY}, purposes
+        )
+    assert raised.value.code == "spawn_failed"
+
+
+def test_each_world_gets_its_own_relay_reading_its_own_call_file(tmp_path: Path, trainer) -> None:
+    context = SimpleNamespace(
+        policy_endpoint=(trainer.url, TRAINER_KEY), policy_relays={}, work_directory=tmp_path
+    )
+    try:
+        first = pr._policy_environment(context, 0)
+        again = pr._policy_environment(context, 0)
+        other = pr._policy_environment(context, 1)
+        assert first == again
+        assert first["OPENAI_BASE_URL"] != other["OPENAI_BASE_URL"]
+        assert TRAINER_KEY not in json.dumps([first, other])
+        assert context.policy_relays[1].episode() is None
+        pr.simulation_call_file(tmp_path, 1).parent.mkdir(parents=True)
+        pr.simulation_call_file(tmp_path, 1).write_text("call-in-world-1")
+        assert (context.policy_relays[0].episode(), context.policy_relays[1].episode()) == (None, "call-in-world-1")
+    finally:
+        for relay in context.policy_relays.values():
+            relay.close()
+
+
+def test_a_run_without_an_endpoint_changes_nothing_in_the_agents_environment(tmp_path: Path) -> None:
+    context = SimpleNamespace(policy_endpoint=None, policy_relays={}, work_directory=tmp_path)
+
+    assert pr._policy_environment(context, 0) == {}
+    assert context.policy_relays == {}

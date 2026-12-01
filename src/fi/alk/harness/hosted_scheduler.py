@@ -434,6 +434,8 @@ class CallSummary:
     target_metrics: dict[str, Any] | None = None
     # Writes the world applied twice after the agent's answer was lost: the agent's failure, whatever the checks say.
     duplicate_commits: int = 0
+    # RL path B: the agent's model calls the trainer's relay forwarded in this episode; None on every other run.
+    policy_calls: int | None = None
 
 
 @dataclass(frozen=True)
@@ -1115,6 +1117,11 @@ class WorldPool:
 
     def call_file(self, world_index: int) -> Path:
         return simulation_call_file(self._work_directory, world_index)
+
+    def policy_calls(self, episode: str) -> int | None:
+        """RL path B: the model calls the trainer's relay forwarded for `episode`; None when the run has none."""
+        counter = getattr(self._provisioner, "policy_calls", None)
+        return counter(episode) if counter is not None else None
 
     @property
     def effective_size(self) -> int:
@@ -2325,6 +2332,7 @@ class HostedScheduler:
                     )
             finally:
                 _remove_call_file(call_file)
+            outcome = self._with_policy_calls(outcome, getattr(scenario, "call_execution_id", None))
 
             if isinstance(outcome, _Retry):
                 # R6: `mark_unhealthy()` itself emits `world_unhealthy` now (every demotion path
@@ -3012,6 +3020,13 @@ class HostedScheduler:
             failure=None,
             reason=note,
         )
+
+    def _with_policy_calls(self, outcome: ResultReceipt | _Retry, episode: str | None) -> ResultReceipt | _Retry:
+        """The receipt with the episode's model calls through the trainer's relay, on a path-B run."""
+        if not isinstance(outcome, ResultReceipt) or outcome.call is None or not episode:
+            return outcome
+        calls = self._pool.policy_calls(episode)
+        return outcome if calls is None else replace(outcome, call=replace(outcome.call, policy_calls=calls))
 
     @staticmethod
     def _call_summary(outcome: CallOutcome | None) -> CallSummary | None:

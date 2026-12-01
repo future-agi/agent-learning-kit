@@ -1692,6 +1692,10 @@ class OutboundAdapter:
             duplicate_commits = getattr(receipt.call, "duplicate_commits", 0)
             if duplicate_commits:
                 call["duplicate_commits"] = duplicate_commits
+            policy_calls = getattr(receipt.call, "policy_calls", None)
+            if policy_calls is not None:
+                # Zero is the answer that matters: the agent never called the trainer's model.
+                call["policy_calls"] = policy_calls
         elif receipt.call is not None:
             # `hosted_scheduler.CallSummary.started_at` is `str | None`, but
             # `outbound.CallSummary.started_at` requires a real timestamp -- per the contract a

@@ -6154,3 +6154,29 @@ def test_a_receipt_s_duplicate_commits_reach_the_platform_as_a_field() -> None:
 
     assert asyncio.run(sent(2))["call"]["duplicate_commits"] == 2
     assert "duplicate_commits" not in asyncio.run(sent(0))["call"]
+
+
+def test_a_path_b_receipt_s_policy_call_count_reaches_the_platform_zero_included() -> None:
+    from fi.alk.harness.hosted_scheduler import CallSummary
+
+    async def sent(policy_calls: int | None) -> dict[str, Any]:
+        transport = FakeTransport()
+        adapter = _build_adapter(transport)
+        call = CallSummary(
+            started_at="2026-01-01T00:00:00.000Z",
+            ended_at="2026-01-01T00:00:01.000Z",
+            duration_ms=1000,
+            turns=1,
+            policy_calls=policy_calls,
+        )
+        receipt = ResultReceipt(
+            scenario_key="s1", scenario_id="platform-s1", scenario_attempt=1, world_index=0, status="passed",
+            sub_goals=(), evaluations=(), call=call, failure=None,
+        )
+        await asyncio.wait_for(adapter.receipt(receipt), timeout=5)
+        return transport.receipts[("job-1", "s1")]
+
+    assert asyncio.run(sent(3))["call"]["policy_calls"] == 3
+    # Zero is the answer that the agent never called the trainer's model, so it is sent.
+    assert asyncio.run(sent(0))["call"]["policy_calls"] == 0
+    assert "policy_calls" not in asyncio.run(sent(None))["call"]

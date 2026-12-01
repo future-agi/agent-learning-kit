@@ -2560,6 +2560,8 @@ class CallSummary(BaseModel):
     target_metrics: dict[str, Any] | None = None
     # Writes the world applied twice after the agent's answer was lost; sent only when there were some.
     duplicate_commits: int = Field(default=0, ge=0)
+    # RL path B: the agent's model calls the trainer's relay forwarded in this episode; sent only on such a run.
+    policy_calls: int | None = Field(default=None, ge=0)
 
     @model_validator(mode="after")
     def _validate(self) -> "CallSummary":
@@ -2605,7 +2607,7 @@ def _unset_default_fields(model: BaseModel, prefix: str = "") -> list[str]:
     return names
 
 
-_LATER_CALL_FIELDS = frozenset({"stop_reason", "target_metrics", "duplicate_commits"})
+_LATER_CALL_FIELDS = frozenset({"stop_reason", "target_metrics", "duplicate_commits", "policy_calls"})
 
 
 def _without_unsent_fields(body: dict[str, Any], draft: "ResultReceiptDraft") -> None:

@@ -92,6 +92,7 @@ from .world_roles import (
     world_role_name,
 )
 from .egress_proxy import EgressProxy
+from .policy_relay import PolicyRelay
 from .world_door import (
     HARNESS_TABLES_COMPLETE,
     HARNESS_TABLES_DDL,
@@ -1203,6 +1204,7 @@ def select_process_secrets(
             SecretPurpose.SOURCE_CHECKOUT,
             SecretPurpose.SIMULATOR_PROVIDER,
             SecretPurpose.OBSERVABILITY_EXPORT,
+            SecretPurpose.POLICY_ENDPOINT,
         }
     }
     if include_observability_export:
@@ -4843,6 +4845,9 @@ class SpawnContext:
     # The hosts a controlled run allows (job.json `metadata`); None when egress is not controlled.
     egress_allowed_hosts: tuple[str, ...] | None = None
     egress_proxies: dict[int, EgressProxy] = field(default_factory=dict, repr=False)
+    # RL path B: the outside trainer's (base URL, key) the agent's model calls go to; None on every other run.
+    policy_endpoint: tuple[str, str] | None = field(default=None, repr=False)
+    policy_relays: dict[int, PolicyRelay] = field(default_factory=dict, repr=False)
     runner: ProcessRunner = default_process_runner
     # Shared by `build_process_trees`' `build_commands` steps and `spawn_managed_process`'s
     # postgres `initdb` bootstrap — both are "run one synchronous step, check its exit code."
@@ -4975,9 +4980,17 @@ def spawn_world(
                     require_declared_user=context.require_declared_user,
                     chown=context.chown,
                     customer_code_environment=context.customer_code_environment,
-                    egress_environment=_egress_environment(
-                        context, world_index, endpoints, configuration_addresses
-                    )
+                    # Both are applied last, over the agent's own settings: its proxy and, on a
+                    # path-B run, its model endpoint.
+                    egress_environment={
+                        **(
+                            _egress_environment(
+                                context, world_index, endpoints, configuration_addresses
+                            )
+                            or {}
+                        ),
+                        **_policy_environment(context, world_index),
+                    }
                     if process.user == ProcessUser.SVC_AGENT
                     else None,
                 )
@@ -7796,6 +7809,54 @@ def _egress_environment(
     return proxy.environment(sorted(hosts))
 
 
+def _read_policy_endpoint(
+    work_directory: Path, secret_values: dict[str, str], secret_purposes: dict[str, str]
+) -> tuple[str, str] | None:
+    """RL path B: the trainer's base URL (`job.json` `metadata.policy_endpoint`) and its key, the one secret with the
+    `policy_endpoint` purpose; None on every other run. A run that names an endpoint the spawn cannot use fails it:
+    the agent never falls back to its own model while a trainer waits on its calls."""
+    try:
+        raw = json.loads((work_directory / "job.json").read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as exc:
+        raise _policy_unusable(f"job.json cannot be read as JSON ({exc})") from exc
+    metadata = raw.get("metadata") if isinstance(raw, dict) else None
+    if not isinstance(metadata, dict) or metadata.get("policy_endpoint") is None:
+        return None
+    try:
+        endpoint = HarnessJobMetadata.model_validate(
+            {"policy_endpoint": metadata["policy_endpoint"]}
+        ).policy_endpoint
+    except ValidationError as exc:
+        raise _policy_unusable("job.json metadata.policy_endpoint is not {base_url}") from exc
+    keys = [
+        value
+        for alias, value in secret_values.items()
+        if secret_purposes.get(alias) == SecretPurpose.POLICY_ENDPOINT.value
+    ]
+    if endpoint is None or len(keys) != 1:
+        raise _policy_unusable("a policy endpoint needs exactly one policy_endpoint secret")
+    return endpoint.base_url, keys[0]
+
+
+def _policy_unusable(reason: str) -> ProcessRuntimeError:
+    return ProcessRuntimeError("spawn", "spawn_failed", reason, domain=FailureDomain.INFRASTRUCTURE)
+
+
+def _policy_environment(context: SpawnContext, world_index: int) -> dict[str, str]:
+    """The agent's model settings on a path-B run: this world's relay to the trainer, started once per world; none on
+    every other run."""
+    if context.policy_endpoint is None:
+        return {}
+    relay = context.policy_relays.get(world_index)
+    if relay is None:
+        base_url, key = context.policy_endpoint
+        relay = PolicyRelay(base_url, key, simulation_call_file(context.work_directory, world_index))
+        context.policy_relays[world_index] = relay
+    return relay.environment()
+
+
 def _read_job_secret_purposes(work_directory: Path) -> dict[str, str]:
     """§0.2/§4.1: `/work/job.json` is the provisioner's own configuration source — `agent.
     secret_refs` (§1: `{alias: {manager, key, version, purpose}}`) is where each alias's REAL
@@ -8511,6 +8572,9 @@ class ProcessRuntimeProvider:
                     work_directory
                 ),
                 egress_allowed_hosts=_read_egress_allowed_hosts(work_directory),
+                policy_endpoint=_read_policy_endpoint(
+                    work_directory, self._secret_values, self._secret_purposes
+                ),
                 runner=self._runner,
                 sync_run=self._sync_run,
                 prober=self._prober,
@@ -9497,6 +9561,13 @@ class ProcessRuntimeProvider:
             }
         )
 
+    def policy_calls(self, episode: str) -> int | None:
+        """RL path B: the model calls this run's relays forwarded for `episode`; None on a run without a policy
+        endpoint, so every other run's receipts stay as they were."""
+        if self._context is None or self._context.policy_endpoint is None:
+            return None
+        return sum(relay.calls(episode) for relay in self._context.policy_relays.values())
+
     async def close(self, *, work_directory: Path) -> None:
         import asyncio
 
@@ -9562,6 +9633,9 @@ class ProcessRuntimeProvider:
             for proxy in self._context.egress_proxies.values():
                 proxy.close()
             self._context.egress_proxies.clear()
+            for relay in self._context.policy_relays.values():
+                relay.close()
+            self._context.policy_relays.clear()
         for runtime in self._runtimes.values():
             runtime._local_auth_values.clear()
         self._job_shared_handles = {}
