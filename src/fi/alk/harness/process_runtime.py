@@ -62,6 +62,7 @@ from .bundle_v2 import (
     ManagedProcess,
     ProcessUser,
     ReadinessProbeV2,
+    RuntimeKindV2,
     SecretPurpose,
     SourceProcess,
     StoreEntry,
@@ -2743,10 +2744,16 @@ def spawn_source_process(
     # tools process unreachable and crashed the voice worker on its first tool lookup. Preserve
     # the ordinary secret precedence, then make only the capability variables actually declared
     # by this process authoritative again (the same invariant as the Compose provisioner).
+    # A variable of another name set from such an address (``DATABASE_URL: {{WORLD_DATABASE_URL}}``)
+    # is the same wiring, so it keeps its rendered value.
     authoritative_endpoints = {
         name: address
         for name, address in configuration_addresses.items()
         if name in process.environment
+    } | {
+        name: rendered[name]
+        for name, value in process.environment.items()
+        if not configuration_addresses.keys().isdisjoint(_PLACEHOLDER.findall(value))
     }
     # C2 §4a spawn-time override warning: if an injected secret OVERRIDES a guarded knob/name
     # (injected value present AND a rendered value present AND the two differ), surface a warning
@@ -8402,6 +8409,10 @@ class ProcessRuntimeProvider:
         instances: int,
         require_declared_user: bool,
     ) -> list[EnvironmentRuntime]:
+        if bundle.runtime.kind is RuntimeKindV2.SCENARIOS_ONLY:
+            raise ProcessRuntimeError(
+                "build", "runtime_unsupported", "This scenario bundle has no executable agent."
+            )
         bundle_digest = bundle.digest
         requested = instances
         if isolation_mode() is IsolationMode.PER_USER:

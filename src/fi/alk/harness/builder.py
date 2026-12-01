@@ -14,7 +14,7 @@ import json
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from .backends import (
     ASK_TOOL,
@@ -42,6 +42,9 @@ from .scenarios import writer_worker
 from .session import Stage
 from .tools import schema
 from .proofs import load_shown_proofs, proof_key, record_proof, status_lines, utc_stamp
+
+if TYPE_CHECKING:
+    from .reviewed_build import ReviewedBuild
 
 BUILDER = "builder"
 BIND_AGENT = "bind-agent"
@@ -772,6 +775,7 @@ def open_for_building(
     platform: ToolServer | None = None,
     ask: Callable[..., Any] | None = None,
     hosted_prompt: str = "",
+    reviewed: ReviewedBuild | None = None,
 ) -> Stage:
     """The same harness before its environment has a contract or a world: it has the tools for
     what can be done next, and gains the rest when it is opened again after saving."""
@@ -796,6 +800,8 @@ def open_for_building(
     }
     if platform is not None:
         servers[platform.name] = platform
+    if reviewed is not None:
+        servers.update(reviewed.tool_servers())
     spec = SessionSpec(
         system_prompt=(
             load_skill(BUILDER)
@@ -806,6 +812,7 @@ def open_for_building(
             + work.spec.system_prompt
             + f"\n\nThe environment is being built in {out}."
             + hosted_prompt
+            + (reviewed.brief() if reviewed is not None else "")
         ),
         servers=servers,
         builtins=tuple(dict.fromkeys((*work.spec.builtins, *FILE_TOOLS, ASK_TOOL))),
@@ -902,7 +909,9 @@ def open_builder(
     without: frozenset[str] = frozenset(),
     skill: str = BUILDER,
     postgres_proof: Callable[[Any, Any], str] | None = None,
+    scenario_problem: Callable[[dict[str, Any]], str] | None = None,
     catalogue: Catalogue | None = None,
+    reviewed: ReviewedBuild | None = None,
     removed_lookup: Callable[[str], Awaitable[list[dict[str, Any]]]] | None = None,
     tab_status: Callable[[list[str]], Awaitable[dict[str, Any]]] | None = None,
 ) -> Stage:
@@ -917,10 +926,12 @@ def open_builder(
         contract,
         out,
         out,
-        wanted=max(len(existing), 1),
-        can_grow=True,
-        postgres_proof=postgres_proof,
+        wanted=reviewed.evidence.get("scenario_count", len(reviewed.cases)) if reviewed is not None else max(len(existing), 1),
+        can_grow=reviewed is None,
+        scenario_problem=scenario_problem,
         catalogue=catalogue,
+        postgres_proof=postgres_proof,
+        reviewed=reviewed,
         removed_lookup=removed_lookup,
     )
     servers: dict[str, ToolServer] = {
@@ -938,6 +949,8 @@ def open_builder(
     }
     if platform is not None:
         servers[platform.name] = platform
+    if reviewed is not None:
+        servers.update(reviewed.tool_servers())
     servers.update(more_servers or {})
     if without:
         servers = {
@@ -979,10 +992,11 @@ def open_builder(
             + (f"\n\n{brief}" if brief else "")
             + health_note
             + hosted_prompt
+            + (reviewed.brief() if reviewed is not None else "")
         ),
         servers=servers,
         builtins=(*FILE_TOOLS, ASK_TOOL, DELEGATE_TOOL),
-        workers=writer_worker(contract, out, server, BUILDER_TURNS),
+        workers=writer_worker(contract, out, server, BUILDER_TURNS, reviewed=reviewed),
         cwd=str(out),
         max_turns=BUILDER_TURNS,
         model=chosen_model(),

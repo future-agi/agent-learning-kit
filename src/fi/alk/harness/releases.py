@@ -85,10 +85,11 @@ _STRAY_SUFFIXES = (".pyc", ".pyo")
 class ReleaseError(RuntimeError):
     """A release, binding or manifest is malformed, tampered with, or breaks a contract rule."""
 
-    def __init__(self, code: str, detail: str) -> None:
+    def __init__(self, code: str, detail: str, *, retryable: bool = False) -> None:
         super().__init__(f"{code}: {detail}")
         self.code = code
         self.detail = detail
+        self.retryable = retryable
 
 
 class _Strict(BaseModel):

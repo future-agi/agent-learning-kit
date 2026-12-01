@@ -336,6 +336,18 @@ def peek_secret_values_for_purpose(
     }
 
 
+def require_deferred_agent_settings(manifest: EnvironmentBundleV2, target_values: dict[str, str]) -> None:
+    from .secrets import process_secret_environment_names, target_provider_environment
+
+    required = manifest.metadata.get("deferred_agent_settings", [])
+    supplied = process_secret_environment_names(
+        name for name, value in target_provider_environment(target_values).items() if value.strip()
+    )
+    missing = sorted(set(required) - supplied)
+    if missing:
+        raise PreflightError("target_runtime_configuration_missing", ", ".join(missing))
+
+
 def peek_target_provider_secret_values(
     secrets_path: Path, secret_purposes: dict[str, str]
 ) -> dict[str, str]:
@@ -1572,6 +1584,15 @@ class OutboundAdapter:
         # wait knows it is in flight.
         await self.aflush_events()
 
+    async def call_connected(self, *, scenario_key: str, provider_call_id: str) -> None:
+        await self._aemit_event(
+            stage=HarnessStage.RUNNING,
+            type_=ob.OutboundEventType.CALL_CONNECTED,
+            payload={"scenario_key": scenario_key, "provider_call_id": provider_call_id},
+        )
+        # Sent while the call is live: a stop checks this call with its provider by id.
+        await self.aflush_events()
+
     async def scenario_retried(
         self, *, scenario_key: str, from_world: int, to_world: int, cause: str = ""
     ) -> None:
@@ -2788,6 +2809,7 @@ async def run_job(
         # (never clamped), so an out-of-1..8 W fails HERE with `parallelism_out_of_range`, per
         # §2e.7, rather than being silently laundered into a valid one.
         try:
+            require_deferred_agent_settings(manifest, target_provider_secret_values)
             await asyncio.to_thread(
                 preflight_bundle,
                 bundle_dir,
@@ -3079,6 +3101,9 @@ async def run_job(
             source_directory=source,
             usage_reporter=usage_reporter,
             stop_requested=cancel_requested,
+            call_connected=lambda scenario_key, provider_call_id: adapter.call_connected(
+                scenario_key=scenario_key, provider_call_id=provider_call_id
+            ),
         )
         call_runner = deps.build_call_runner(adapter, call_runner_context)
         scheduler = HostedScheduler(
