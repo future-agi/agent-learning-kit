@@ -114,7 +114,7 @@ def sync_mode() -> str:
 
     if kill_switch_on():
         return TELEMETRY_OFF_VALUE
-    return SYNC_MODE_LOCAL if _mode.reporting_blocked() else SYNC_MODE_AUTO
+    return SYNC_MODE_LOCAL if _mode.current().telemetry is _mode.Telemetry.OFFLINE else SYNC_MODE_AUTO
 
 
 def kill_switch_on() -> bool:
@@ -124,7 +124,10 @@ def kill_switch_on() -> bool:
 
     from fi.alk import _mode
 
-    return _mode.current().telemetry is _mode.Telemetry.OFF
+    try:
+        return _mode.current().telemetry is _mode.Telemetry.OFF
+    except _mode.ModeError:
+        return os.environ.get(TELEMETRY_ENV, "").strip().lower() == TELEMETRY_OFF_VALUE
 
 
 def ledger_dir(root: str | Path | None = None) -> Path:

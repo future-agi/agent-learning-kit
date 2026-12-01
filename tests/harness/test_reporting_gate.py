@@ -26,7 +26,7 @@ def test_repo_env_keys_do_not_enable_reporting(tmp_path):
     assert "FI_API_KEY" in os.environ["ALK_REPOSITORY_ENV_NAMES"]
     assert "came only from the agent's .env" in platform.configured()
     assert observability.enabled() is False
-    assert _contract.sync_mode() == "local"
+    assert _contract.sync_mode() == "auto"
 
 
 def test_shell_keys_enable_reporting_in_auto(monkeypatch):
@@ -70,3 +70,26 @@ def test_repo_loader_does_not_mark_shell_keys(tmp_path, monkeypatch):
     cli._load_connection_env(tmp_path)
     assert _mode.keys_present()
     assert not os.environ.get("ALK_REPOSITORY_ENV_NAMES")
+
+
+def test_missing_keys_preserve_auto_sync_mode():
+    assert _contract.sync_mode() == "auto"
+
+
+@pytest.mark.parametrize("legacy,expected", [("off", True), ("on", False), ("", False)])
+def test_invalid_mode_kill_switch_falls_back(monkeypatch, legacy, expected):
+    monkeypatch.setenv("ALK_TELEMETRY", "invalid")
+    monkeypatch.setenv("AGENT_LEARNING_TELEMETRY", legacy)
+    assert _contract.kill_switch_on() is expected
+
+
+def test_repo_keys_never_build_keyed_exporter(tmp_path, monkeypatch):
+    from fi.alk.telemetry import _emit, _sync
+
+    (tmp_path / ".env").write_text("FI_API_KEY=test-key\nFI_SECRET_KEY=test-secret\n")
+    cli._load_connection_env(tmp_path)
+    calls = []
+    monkeypatch.setattr(_emit, "_build_provider", lambda *args: calls.append(True))
+    assert not _sync.sync_enabled()
+    _emit.keyed_emit(span_name="test", root_attrs={}, project_name="test", headers={})
+    assert calls == []

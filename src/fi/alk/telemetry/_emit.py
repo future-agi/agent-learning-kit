@@ -150,6 +150,11 @@ def keyed_emit(
     (``"deferred"``) — never propagates into the caller's run (R§3.5).
     """
 
+    from ._sync import sync_enabled
+
+    if not sync_enabled():
+        return {"status": "local", "trace_id": None, "reason": "reporting disabled or keys unavailable"}
+
     try:
         provider, recorder = _build_provider(project_name, headers)
         tracer = provider.get_tracer("fi.alk.telemetry")
