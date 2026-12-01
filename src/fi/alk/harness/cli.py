@@ -1019,9 +1019,6 @@ async def _auto(args: argparse.Namespace) -> int:
     reviewed = getattr(args, "reviewed", None)
     if reviewed is not None:
         reviewed.persist_pin(destination)
-    from fi.simulate.runtime.events import CanonicalEvent
-
-    from .events import BufferedEventSink, EventOutbox
     from .job import (
         AgentConnection,
         ExecutionMode,
@@ -1045,6 +1042,38 @@ async def _auto(args: argparse.Namespace) -> int:
             "environment_value_names": _declared_connection_env_names(source),
         },
     )
+    trace_local = getattr(args, "job", None) is None and observability.enabled()
+    try:
+        if trace_local:
+            observability.begin(
+                job.job_id,
+                job.run_id,
+                {},
+                local=True,
+                secret_values=observability.declared_values({
+                    name: os.environ.get(name, "")
+                    for name in _declared_connection_env_names(source)
+                }),
+            )
+        return await _auto_stages(args, source, name, destination, loaded_connection, job)
+    finally:
+        if trace_local:
+            observability.end()
+
+
+async def _auto_stages(
+    args: argparse.Namespace,
+    source: Path,
+    name: str,
+    destination: Path,
+    loaded_connection: list[str],
+    job: Any,
+) -> int:
+    """Run the stages within the caller's tracing lifetime."""
+    from fi.simulate.runtime.events import CanonicalEvent
+
+    from .events import BufferedEventSink, EventOutbox
+
     (destination / "job.json").write_text(
         job.model_dump_json(indent=2) + "\n", encoding="utf-8"
     )

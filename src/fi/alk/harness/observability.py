@@ -1,9 +1,9 @@
-"""Emit a hosted harness run to Observe: one session per job, a span per stage and per scenario,
+"""Emit a harness run to Observe: one session per job, a span per stage and per scenario,
 with the model and tool calls each stage made nested inside it.
 
-Every job reports into the platform's own account, so tenancy travels as attributes. Identifiers
-only. Configured by HARNESS_OBSERVABILITY, FI_API_KEY, FI_SECRET_KEY, FI_BASE_URL and
-FI_HARNESS_PROJECT; absent credentials mean untraced, and every failure here is swallowed.
+Hosted jobs report into the platform's account; local runs report into the user's own account.
+Tenancy travels as identifier attributes only. Configured by HARNESS_OBSERVABILITY, FI_API_KEY,
+FI_SECRET_KEY, FI_BASE_URL and FI_HARNESS_PROJECT; absent credentials mean untraced, and every failure here is swallowed.
 """
 
 from __future__ import annotations
@@ -43,6 +43,8 @@ def begin(
     run_id: str,
     context: Mapping[str, Any] | None = None,
     secret_values: tuple[str, ...] = (),
+    *,
+    local: bool = False,
 ) -> None:
     """Open the job's session, once, as early as the job id is known."""
     global _provider, _tracer, _context
@@ -67,7 +69,8 @@ def begin(
         handlers = {one: signal.getsignal(one) for one in (signal.SIGTERM, signal.SIGINT)}
         try:
             _provider = register(
-                project_name=os.getenv("FI_HARNESS_PROJECT") or "hosted-harness",
+                project_name=os.getenv("FI_HARNESS_PROJECT")
+                or ("alk-local" if local else "hosted-harness"),
                 project_type=ProjectType.OBSERVE,
                 # The platform binds the global provider to its own infrastructure tracing.
                 set_global_tracer_provider=False,
@@ -92,7 +95,7 @@ def begin(
         if organization:
             _session.enter_context(using_user(organization))
         _session.enter_context(using_metadata(dict(_context)))
-        _session.enter_context(using_tags(_tags()))
+        _session.enter_context(using_tags(_tags(local=local)))
     except Exception as error:
         # Untraced must mean nothing can still export. On fi 1.0.0 the provider's shutdown leaves
         # a SimpleSpanProcessor holding fi's HTTPSpanExporter posting, so every processor is
@@ -963,8 +966,8 @@ def _end_stage() -> None:
         _stage_span = None
 
 
-def _tags() -> list[str]:
-    tags = ["hosted-harness"]
+def _tags(*, local: bool = False) -> list[str]:
+    tags = ["alk-local" if local else "hosted-harness"]
     for key in ("connector", "deployment"):
         value = str(_context.get(key) or "")
         if value:

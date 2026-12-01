@@ -28,6 +28,7 @@ _REAL_EXPORTER = observability._exporter
 def reporting_mode(monkeypatch):
     # These tests exercise exporters; the suite's default queues telemetry locally.
     monkeypatch.setenv("AGENT_LEARNING_SYNC", "auto")
+    monkeypatch.setenv("ALK_TELEMETRY", "auto")
 
 
 @pytest.fixture
@@ -139,8 +140,8 @@ class _Run:
         self.provider = None
         self._restore_export = restore_export
 
-    def begin(self, secret_values=()):
-        observability.begin("job", "run", secret_values=secret_values)
+    def begin(self, secret_values=(), **kwargs):
+        observability.begin("job", "run", secret_values=secret_values, **kwargs)
         self.provider = observability._provider
         return self
 
@@ -1994,3 +1995,98 @@ def test_a_price_or_a_count_with_the_pins_digits_is_kept(declared, text):
     ]
 
     assert out == text
+
+
+@pytest.mark.parametrize("project", [None, "custom-local-project"])
+def test_local_begin_uses_local_project_and_tag(_real_begin, monkeypatch, project):
+    import fi_instrumentation
+
+    register = fi_instrumentation.register
+    projects = []
+
+    def record_register(**kwargs):
+        projects.append(kwargs["project_name"])
+        return register(**kwargs)
+
+    monkeypatch.setattr(fi_instrumentation, "register", record_register)
+    if project is None:
+        monkeypatch.delenv("FI_HARNESS_PROJECT", raising=False)
+    else:
+        monkeypatch.setenv("FI_HARNESS_PROJECT", project)
+    run = _real_begin.begin(local=True)
+    with observability.scenario("local", 0):
+        pass
+    assert projects == [project or "alk-local"]
+    assert "alk-local" in run.one().attributes["tag.tags"]
+    assert "hosted-harness" not in run.one().attributes["tag.tags"]
+
+
+def test_local_trace_masks_declared_secret_values(_real_begin):
+    value = "synthetic-connection-value"
+    run = _real_begin.begin(local=True, secret_values=(value,))
+    with run.tracer.start_as_current_span("tool") as span:
+        span.set_attribute("tool.output", "received " + value)
+    assert run.one().attributes["tool.output"] == "received ***"
+
+
+@pytest.mark.parametrize("telemetry,worker", [("auto", False), ("off", False), ("auto", True)])
+@pytest.mark.parametrize("outcome", ["return", "raise", "cleanup_raise"])
+def test_auto_cli_traces_only_when_enabled(tmp_path, monkeypatch, telemetry, worker, outcome):
+    from unittest.mock import Mock
+    from fi.alk.harness import cli, provision
+    from fi.alk.harness.job import AgentConnection, ExecutionMode, HarnessJob, RepositorySource, SourceKind
+
+    source = tmp_path / "source"
+    source.mkdir()
+    value = "synthetic-connection-value"
+    (source / ".env").write_text("CONNECTION_PASSWORD=" + value + "\n")
+    monkeypatch.delenv("CONNECTION_PASSWORD", raising=False)
+    monkeypatch.setenv("FI_API_KEY", "test-api")
+    monkeypatch.setenv("FI_SECRET_KEY", "test-secret")
+    monkeypatch.setenv("ALK_TELEMETRY", telemetry)
+    monkeypatch.delenv("ALK_REPOSITORY_ENV_NAMES", raising=False)
+    args = cli.build_parser().parse_args([
+        "auto", "--path", str(source), "--out", str(tmp_path / "out"),
+    ])
+    if worker:
+        args.job = HarnessJob(job_id="worker-job", run_id="worker-run",
+                              execution=ExecutionMode.LOCAL, agent=AgentConnection(connector="auto"),
+                              source=RepositorySource(kind=SourceKind.LOCAL_REPOSITORY, local_path=str(source)))
+    calls = []
+    begin = Mock(side_effect=lambda *a, **kw: calls.append("begin"))
+    end = Mock(side_effect=lambda: calls.append("end"))
+    monkeypatch.setattr(observability, "begin", begin)
+    monkeypatch.setattr(observability, "end", end)
+    monkeypatch.setattr(observability, "stage_event", lambda *a: None)
+    monkeypatch.setattr(cli, "save_session", lambda *a: None)
+    monkeypatch.setattr(cli.spend, "journal_to", lambda *a: None)
+    monkeypatch.setattr(cli, "_AUTO_EVENT_SINK", None)
+
+    async def stage(args):
+        calls.append("stage")
+        if outcome == "raise":
+            raise RuntimeError("scripted stage failure")
+        return 1
+
+    def stop(*args):
+        calls.append("cleanup")
+        if outcome == "cleanup_raise":
+            raise RuntimeError("scripted cleanup failure")
+
+    monkeypatch.setattr(cli, "_understand", stage)
+    monkeypatch.setattr(provision, "stop", stop)
+    if outcome != "return":
+        with pytest.raises(RuntimeError, match="scripted"):
+            asyncio.run(cli._auto(args))
+    else:
+        assert asyncio.run(cli._auto(args)) == 1
+    if telemetry == "auto" and not worker:
+        assert calls == ["begin", "stage", "cleanup", "end"]
+        begin.assert_called_once()
+        assert begin.call_args.args == ("out", "out", {})
+        assert begin.call_args.kwargs["local"] is True
+        assert value in begin.call_args.kwargs["secret_values"]
+        end.assert_called_once_with()
+    else:
+        begin.assert_not_called()
+        end.assert_not_called()
