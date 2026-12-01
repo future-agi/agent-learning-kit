@@ -427,17 +427,20 @@ def _iter_records(lines: Iterable[str]) -> Iterator[list[str]]:
 
     record: list[str] | None = None
     in_traceback = False
+    # The record's last non-blank line, kept as lines arrive rather than searched for at each header.
+    last_said = ""
     for line in lines:
         indented = line[:1] in (" ", "\t")
+        started = False
         if line.startswith("Traceback (most recent call last)"):
             # Python prints a blank line between "...direct cause..." and the next traceback.
-            said = [one for one in record if one.strip()] if record else []
-            if record is not None and said and said[-1].strip().startswith(_CHAINED):
+            if record is not None and last_said.strip().startswith(_CHAINED):
                 record.append(line)
             else:
                 if record is not None:
                     yield record
                 record = [line]
+                started = True
             in_traceback = True
         elif record is not None and (indented or not line.strip()):
             record.append(line)
@@ -451,7 +454,12 @@ def _iter_records(lines: Iterable[str]) -> Iterator[list[str]]:
             if record is not None:
                 yield record
             record = [line]
+            started = True
             in_traceback = False
+        if line.strip():
+            last_said = line
+        elif started:
+            last_said = ""
     if record is not None:
         yield record
 
@@ -526,14 +534,16 @@ def _collapsed(records: Iterable[list[str]]) -> Iterator[str]:
 _SCANNED_BYTES = 16 * 1024 * 1024
 _KEPT_CHARS = 64 * 1024
 _BACK_CHUNK = 64 * 1024
+# How far before the window a repeated record is followed back; past it the plain window is read.
+_MAX_BACK_SCAN_BYTES = 256 * 1024 * 1024
 
 
-def _lines_before(stream, position: int) -> Iterator[tuple[str, int]]:
-    """The log's lines that end at byte ``position`` (exclusive), last first, each with where it starts; read back
-    in chunks, a line split across two chunks carried to the next."""
+def _lines_before(stream, position: int, floor: int = 0) -> Iterator[tuple[str, int]]:
+    """The log's lines that end at byte ``position`` (exclusive) and start at or after ``floor``, last first, each
+    with where it starts; read back in chunks, a line split across two chunks carried to the next."""
     carry = b""
-    while position > 0:
-        size = min(_BACK_CHUNK, position)
+    while position > floor:
+        size = min(_BACK_CHUNK, position - floor)
         position -= size
         stream.seek(position)
         buffer = stream.read(size) + carry
@@ -545,7 +555,7 @@ def _lines_before(stream, position: int) -> Iterator[tuple[str, int]]:
             begins = end - len(piece)
             yield piece.decode("utf-8", errors="replace"), begins
             end = begins - 1
-    if carry:
+    if carry and position == 0:
         yield carry.decode("utf-8", errors="replace"), 0
 
 
@@ -589,8 +599,9 @@ def _scan_start(stream, size: int) -> int:
         return max(0, start - _KEPT_CHARS)
     shape = _shape(first)
     # Back from it, a record at a time: continuation lines gather until the line that starts their record.
+    floor = max(0, offset - _MAX_BACK_SCAN_BYTES)
     pending: list[str] = []
-    for line, begins in _lines_before(stream, start - 1):
+    for line, begins in _lines_before(stream, start - 1, floor):
         text = line + "\n"
         if _continues(text):
             pending.append(text)
@@ -600,6 +611,10 @@ def _scan_start(stream, size: int) -> int:
         if _shape(record) != shape or not _one_record(record):
             break
         start = begins
+    else:
+        if floor:
+            # The run reaches back further than is followed: read the plain window.
+            return offset
     return max(0, start - _KEPT_CHARS)
 
 

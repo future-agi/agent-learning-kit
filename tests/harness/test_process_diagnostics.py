@@ -482,12 +482,9 @@ _PEM_LINES = [
 def _evidence(tmp_path, source, log_text):
     logs = tmp_path / "process-logs"
     logs.mkdir(exist_ok=True)
-    (logs / f"worlds-w0-agent-{'a' * 32}.log").write_text(log_text)
+    (logs / "worlds-w0-agent-" f"{'a' * 32}.log").write_text(log_text)
     return retained_process_evidence(
-        logs,
-        set(),
-        {"job_key": "unrelated-job-value"},
-        masks=source_secret_masks(source),
+        logs, set(), {"job_key": "unrelated-job-value"}, masks=source_secret_masks(source)
     )
 
 
@@ -509,19 +506,14 @@ def _source(tmp_path, files):
         ("export API_TOKEN=canary-token-export-0003", "canary-token-export-0003"),
         ("export API_TOKEN='canary-token-both-0004'", "canary-token-both-0004"),
         ("API_TOKEN=canary-token-comment-0005 # prod key", "canary-token-comment-0005"),
-        (
-            'API_TOKEN="canary-token-qcomment-0006"  # prod',
-            "canary-token-qcomment-0006",
-        ),
+        ('API_TOKEN="canary-token-qcomment-0006"  # prod', "canary-token-qcomment-0006"),
         ("API_TOKEN=canary-token-spaces-0007   ", "canary-token-spaces-0007"),
         ("api_token: canary-token-colon-0008", "canary-token-colon-0008"),
     ],
 )
 def test_env_style_values_are_masked_from_process_logs(tmp_path, line, leaked):
     source = _source(tmp_path, {".env": f"PORT=8080\n{line}\n"})
-    text = _evidence(
-        tmp_path, source, f"starting with key {leaked} ok\nlistening on 8080\n"
-    )
+    text = _evidence(tmp_path, source, f"starting with key {leaked} ok\nlistening on 8080\n")
     assert leaked not in text
     assert "<redacted>" in text
     assert "listening on 8080" in text
@@ -552,9 +544,7 @@ def test_a_json_key_file_is_masked_whole_and_by_line(tmp_path):
     body = '{\n  "private_key": "canary-json-private-key-0010",\n  "client": "canary-json-client-0011"\n}\n'
     source = _source(tmp_path, {"svc-key.json": body})
     text = _evidence(
-        tmp_path,
-        source,
-        'x "private_key": "canary-json-private-key-0010", y canary-json-client-0011',
+        tmp_path, source, 'x "private_key": "canary-json-private-key-0010", y canary-json-client-0011'
     )
     assert "canary-json-private-key-0010" not in text
     assert "canary-json-client-0011" not in text
@@ -564,17 +554,13 @@ def test_a_value_under_the_minimum_is_left_alone(tmp_path):
     assert MIN_MASKED_LENGTH == 10
     source = _source(
         tmp_path,
-        {
-            ".env": "ENABLED=1\nDEBUG=true\nPORT=8080\nHOST=localhost\nDB=127.0.0.1\nSECRET=canary-long-value-0012\n"
-        },
+        {".env": "ENABLED=1\nDEBUG=true\nPORT=8080\nHOST=localhost\nDB=127.0.0.1\nSECRET=canary-long-value-0012\n"},
     )
     log = "enabled 1 debug true port 8080 host localhost db 127.0.0.1 canary-long-value-0012\n"
     text = _evidence(tmp_path, source, log)
     assert "enabled 1 debug true port 8080 host localhost db 127.0.0.1" in text
     assert "canary-long-value-0012" not in text
-    assert "1" not in source_secret_masks(
-        source
-    ) and "localhost" not in source_secret_masks(source)
+    assert "1" not in source_secret_masks(source) and "localhost" not in source_secret_masks(source)
 
 
 def test_a_listed_file_reached_through_a_link_is_judged_where_it_resolves(tmp_path):
@@ -606,16 +592,12 @@ def test_a_file_not_on_the_list_is_left_alone(tmp_path):
             "config.yaml": "token: canary-yaml-value-0016\n",
         },
     )
-    text = _evidence(
-        tmp_path, source, "canary-source-code-value-0015 canary-yaml-value-0016\n"
-    )
+    text = _evidence(tmp_path, source, "canary-source-code-value-0015 canary-yaml-value-0016\n")
     assert "canary-source-code-value-0015" in text and "canary-yaml-value-0016" in text
 
 
 def test_an_ordinary_log_reads_normally(tmp_path):
-    source = _source(
-        tmp_path, {".env": "PORT=8080\nAPI_TOKEN=canary-ordinary-token-0017\n"}
-    )
+    source = _source(tmp_path, {".env": "PORT=8080\nAPI_TOKEN=canary-ordinary-token-0017\n"})
     log = "INFO server booting\nWARNING db slow\nTraceback: ImportError: no module named foo\n"
     text = _evidence(tmp_path, source, log)
     assert log.strip() in text
@@ -623,26 +605,13 @@ def test_an_ordinary_log_reads_normally(tmp_path):
 
 
 def test_a_listed_file_over_the_size_bound_raises(tmp_path):
-    source = _source(
-        tmp_path,
-        {
-            "big/.env": "KEY=" + "canary-big-" * 10000 + "\n",
-            ".env": "K=canary-small-value-0018\n",
-        },
-    )
+    source = _source(tmp_path, {"big/.env": "KEY=" + "canary-big-" * 10000 + "\n", ".env": "K=canary-small-value-0018\n"})
     with pytest.raises(OSError):
         source_secret_masks(source)
 
 
 def test_a_state_file_over_the_size_bound_is_not_skipped(tmp_path):
-    source = _source(
-        tmp_path,
-        {
-            "infra/terraform.tfstate": '{"v": "canary-tfstate-value-0201", "pad": "'
-            + "x" * 70000
-            + '"}'
-        },
-    )
+    source = _source(tmp_path, {"infra/terraform.tfstate": '{"v": "canary-tfstate-value-0201", "pad": "' + "x" * 70000 + '"}'})
     with pytest.raises(OSError):
         source_secret_masks(source)
 
@@ -651,13 +620,7 @@ def test_listed_files_past_the_total_bound_raise(tmp_path, monkeypatch):
     from fi.alk.harness import process_diagnostics
 
     monkeypatch.setattr(process_diagnostics, "_MAX_MASKED_TOTAL_BYTES", 100)
-    source = _source(
-        tmp_path,
-        {
-            "a/.env": "K=canary-total-value-0202\n" * 3,
-            "b/.env": "K=canary-total-value-0203\n" * 3,
-        },
-    )
+    source = _source(tmp_path, {"a/.env": "K=canary-total-value-0202\n" * 3, "b/.env": "K=canary-total-value-0203\n" * 3})
     with pytest.raises(OSError):
         source_secret_masks(source)
 
@@ -666,11 +629,7 @@ def test_a_walk_past_the_entry_bound_raises(tmp_path, monkeypatch):
     from fi.alk.harness import process_diagnostics
 
     monkeypatch.setattr(process_diagnostics, "_MAX_WALKED_ENTRIES", 5)
-    source = _source(
-        tmp_path,
-        {f"data/{n}.txt": "x" for n in range(8)}
-        | {"backend/.env": "K=canary-walk-value-0204\n"},
-    )
+    source = _source(tmp_path, {f"data/{n}.txt": "x" for n in range(8)} | {"backend/.env": "K=canary-walk-value-0204\n"})
     with pytest.raises(OSError):
         source_secret_masks(source)
 
@@ -698,9 +657,7 @@ def test_a_listed_file_that_cannot_be_read_raises(tmp_path):
 
 
 def test_a_listed_name_that_links_to_an_unlisted_file_is_masked(tmp_path):
-    source = _source(
-        tmp_path, {"conf/app.txt": "API_TOKEN=canary-linked-name-0207\nPORT=8080\n"}
-    )
+    source = _source(tmp_path, {"conf/app.txt": "API_TOKEN=canary-linked-name-0207\nPORT=8080\n"})
     os.symlink(source / "conf" / "app.txt", source / ".env")
     text = _evidence(tmp_path, source, "token canary-linked-name-0207 on 8080\n")
     assert "canary-linked-name-0207" not in text and "on 8080" in text
@@ -713,45 +670,22 @@ def test_an_unlisted_name_that_links_to_a_listed_file_is_still_masked(tmp_path):
 
 
 def test_an_escaped_pem_in_an_env_value_is_masked_once_expanded(tmp_path):
-    body = "\\n".join(
-        [
-            "-----BEGIN PRIVATE KEY-----",
-            "CANARYESCAPEDLINEONEabcdefghijkl",
-            "CANARYESCAPEDLINETWOmnopqrstuvwx",
-            "-----END PRIVATE KEY-----",
-        ]
-    )
+    body = "\\n".join(["-----BEGIN PRIVATE KEY-----", "CANARYESCAPEDLINEONEabcdefghijkl", "CANARYESCAPEDLINETWOmnopqrstuvwx", "-----END PRIVATE KEY-----"])
     source = _source(tmp_path, {".env": f'FIREBASE_PRIVATE_KEY="{body}"\n'})
     expanded = body.replace("\\n", "\n")
-    log = (
-        "key:\n"
-        + expanded
-        + "\nline "
-        + "CANARYESCAPEDLINETWOmnopqrstuvwx"
-        + "\ndone\n"
-    )
+    log = "key:\n" + expanded + "\nline " + "CANARYESCAPEDLINETWOmnopqrstuvwx" + "\ndone\n"
     text = _evidence(tmp_path, source, log)
     assert "CANARYESCAPED" not in text and "done" in text
     (tmp_path / "crlf").mkdir()
     (tmp_path / "tab").mkdir()
-    crlf = _source(
-        tmp_path / "crlf",
-        {
-            ".env": 'SERVICE_KEY="CANARYCRLFLINEONE0123456789\\r\\nCANARYCRLFLINETWO0123456789"\n'
-        },
-    )
+    crlf = _source(tmp_path / "crlf", {".env": 'SERVICE_KEY="CANARYCRLFLINEONE0123456789\\r\\nCANARYCRLFLINETWO0123456789"\n'})
     assert "CANARYCRLFLINETWO0123456789" in source_secret_masks(crlf)
-    tabbed = _source(
-        tmp_path / "tab",
-        {".env": 'SERVICE_KEY="CANARYTABPARTONE01234\\tCANARYTABPARTTWO01234"\n'},
-    )
+    tabbed = _source(tmp_path / "tab", {".env": 'SERVICE_KEY="CANARYTABPARTONE01234\\tCANARYTABPARTTWO01234"\n'})
     assert "CANARYTABPARTONE01234\tCANARYTABPARTTWO01234" in source_secret_masks(tabbed)
 
 
 def test_an_escaped_quote_in_a_quoted_value_is_handled(tmp_path):
-    source = _source(
-        tmp_path, {".env": 'K="ab\\"canary-escaped-quote-0209"\nPORT=8080\n'}
-    )
+    source = _source(tmp_path, {".env": 'K="ab\\"canary-escaped-quote-0209"\nPORT=8080\n'})
     log = 'got ab"canary-escaped-quote-0209 and canary-escaped-quote-0209 on 8080\n'
     text = _evidence(tmp_path, source, log)
     assert "canary-escaped-quote-0209" not in text and "on 8080" in text
@@ -759,9 +693,7 @@ def test_an_escaped_quote_in_a_quoted_value_is_handled(tmp_path):
 
 def test_a_json_string_that_is_a_multi_line_pem_is_masked_whole_and_by_line(tmp_path):
     pem = "\n".join(_PEM_LINES)
-    source = _source(
-        tmp_path, {"svc-key.json": json.dumps({"private_key": pem, "name": "svc"})}
-    )
+    source = _source(tmp_path, {"svc-key.json": json.dumps({"private_key": pem, "name": "svc"})})
     masks = source_secret_masks(source)
     assert pem in masks
     assert _PEM_LINES[1] in masks and _PEM_LINES[2] in masks
@@ -772,21 +704,9 @@ def test_a_json_string_that_is_a_multi_line_pem_is_masked_whole_and_by_line(tmp_
 @pytest.mark.parametrize(
     "name, content, printed",
     [
-        (
-            ".pgpass",
-            "db.internal:5432:app:appuser:canary-pgpass-field-0210\n",
-            "canary-pgpass-field-0210",
-        ),
-        (
-            ".netrc",
-            "machine host.internal login appuser password canary-netrc-field-0211\n",
-            "canary-netrc-field-0211",
-        ),
-        (
-            ".git-credentials",
-            "https://appuser:canary-gitcred-field-0212@git.internal\n",
-            "canary-gitcred-field-0212",
-        ),
+        (".pgpass", "db.internal:5432:app:appuser:canary-pgpass-field-0210\n", "canary-pgpass-field-0210"),
+        (".netrc", "machine host.internal login appuser password canary-netrc-field-0211\n", "canary-netrc-field-0211"),
+        (".git-credentials", "https://appuser:canary-gitcred-field-0212@git.internal\n", "canary-gitcred-field-0212"),
     ],
 )
 def test_a_credential_field_printed_alone_is_masked(tmp_path, name, content, printed):
@@ -819,67 +739,27 @@ _TYPICAL_LOG = (
 
 def test_a_typical_env_masks_the_key_and_leaves_the_diagnostics_readable(tmp_path):
     source = _source(
-        tmp_path,
-        {
-            ".env": _TYPICAL_ENV,
-            ".env.example": _TYPICAL_ENV.replace(
-                "canary-sk-proj-Ab12Cd34Ef56", "your-key-here-1234"
-            ),
-        },
+        tmp_path, {".env": _TYPICAL_ENV, ".env.example": _TYPICAL_ENV.replace("canary-sk-proj-Ab12Cd34Ef56", "your-key-here-1234")}
     )
     text = _evidence(tmp_path, source, _TYPICAL_LOG)
-    for readable in (
-        "gpt-4o-mini",
-        "https://api.openai.com/v1",
-        "http://localhost:8000",
-        "production",
-    ):
+    for readable in ("gpt-4o-mini", "https://api.openai.com/v1", "http://localhost:8000", "production"):
         assert readable in text
-    assert (
-        "The model gpt-4o-mini does not exist (base_url=https://api.openai.com/v1)"
-        in text
-    )
+    assert "The model gpt-4o-mini does not exist (base_url=https://api.openai.com/v1)" in text
     assert "canary-sk-proj-Ab12Cd34Ef56" not in text
     assert "key <redacted> leaked" in text
 
 
-@pytest.mark.parametrize(
-    "name",
-    [
-        ".env.example",
-        ".env.sample",
-        ".env.template",
-        ".env.dist",
-        "prod.env.example",
-        "creds.json.example",
-    ],
-)
+@pytest.mark.parametrize("name", [".env.example", ".env.sample", ".env.template", ".env.dist", "prod.env.example", "creds.json.example"])
 def test_a_template_file_builds_no_masks(tmp_path, name):
-    source = _source(
-        tmp_path,
-        {
-            name: "API_TOKEN=canary-template-token-0101\nDB_PASSWORD=canary-template-pass-0102\n"
-        },
-    )
-    text = _evidence(
-        tmp_path, source, "canary-template-token-0101 canary-template-pass-0102\n"
-    )
+    source = _source(tmp_path, {name: "API_TOKEN=canary-template-token-0101\nDB_PASSWORD=canary-template-pass-0102\n"})
+    text = _evidence(tmp_path, source, "canary-template-token-0101 canary-template-pass-0102\n")
     assert source_secret_masks(source) == frozenset()
     assert "canary-template-token-0101" in text and "canary-template-pass-0102" in text
 
 
 def test_a_secret_named_setting_with_a_plain_word_is_masked(tmp_path):
-    source = _source(
-        tmp_path,
-        {
-            ".env": "DB_PASSWORD=correcthorsebattery\nAPIKEY=plainwordsecret\nMODEL=plainwordmodel\n"
-        },
-    )
-    text = _evidence(
-        tmp_path,
-        source,
-        "pw correcthorsebattery key plainwordsecret model plainwordmodel\n",
-    )
+    source = _source(tmp_path, {".env": "DB_PASSWORD=correcthorsebattery\nAPIKEY=plainwordsecret\nMODEL=plainwordmodel\n"})
+    text = _evidence(tmp_path, source, "pw correcthorsebattery key plainwordsecret model plainwordmodel\n")
     assert "correcthorsebattery" not in text and "plainwordsecret" not in text
     assert "model plainwordmodel" in text
 
@@ -887,33 +767,16 @@ def test_a_secret_named_setting_with_a_plain_word_is_masked(tmp_path):
 def test_a_token_like_value_under_a_plain_name_is_masked(tmp_path):
     source = _source(
         tmp_path,
-        {
-            ".env": "SESSION_ID=a1b2c3d4e5f6a7b8c9d0\nBLOB="
-            + "AbCdEfGhIjKlMnOpQrStUvWxYzAbCdEfGh"
-            + "\nHEX="
-            + "0" * 32
-            + "\n"
-        },
+        {".env": "SESSION_ID=a1b2c3d4e5f6a7b8c9d0\nBLOB=" + "AbCdEfGhIjKlMnOpQrStUvWxYzAbCdEfGh" + "\nHEX=" + "0" * 32 + "\n"},
     )
-    log = (
-        "id a1b2c3d4e5f6a7b8c9d0 blob AbCdEfGhIjKlMnOpQrStUvWxYzAbCdEfGh hex "
-        + "0" * 32
-        + "\n"
-    )
+    log = "id a1b2c3d4e5f6a7b8c9d0 blob AbCdEfGhIjKlMnOpQrStUvWxYzAbCdEfGh hex " + "0" * 32 + "\n"
     text = _evidence(tmp_path, source, log)
-    assert (
-        "a1b2c3d4e5f6a7b8c9d0" not in text
-        and "AbCdEfGhIjKl" not in text
-        and "0" * 32 not in text
-    )
+    assert "a1b2c3d4e5f6a7b8c9d0" not in text and "AbCdEfGhIjKl" not in text and "0" * 32 not in text
 
 
 @pytest.mark.parametrize(
     "value",
-    [
-        "postgres://app:canary-pw-0103@db.internal:5432/app",
-        "https://api.example.com/v1?sig=canary0104",
-    ],
+    ["postgres://app:canary-pw-0103@db.internal:5432/app", "https://api.example.com/v1?sig=canary0104"],
 )
 def test_a_url_with_userinfo_or_a_query_is_masked(tmp_path, value):
     source = _source(tmp_path, {".env": f"BACKEND_URL={value}\n"})
@@ -921,10 +784,10 @@ def test_a_url_with_userinfo_or_a_query_is_masked(tmp_path, value):
     assert value not in text and "canary" not in text
 
 
-_SLACK = (
-    "https://hooks.slack.com/services/T0FAKE1234/B0FAKE5678/fakeWebhookSecretValue24"
+_SLACK = "https://hooks.slack.com/services/T0FAKE1234/B0FAKE5678/fakeWebhookSecretValue24"
+_TELEGRAM = (
+    "https://api.telegram.org/bot1234567890:AAHfakeTelegramToken0123456789abcde/sendMessage"
 )
-_TELEGRAM = "https://api.telegram.org/bot1234567890:AAHfakeTelegramToken0123456789abcde/sendMessage"
 _DISCORD = (
     "https://discord.com/api/webhooks/1234567890123/"
     "fake-Discord_Webhook_Token_Value_abcdefghijkl"
@@ -944,9 +807,7 @@ _DISCORD = (
     ids=["slack", "discord", "plain-name", "telegram-path-token"],
 )
 def test_a_webhook_url_with_its_token_in_the_path_is_masked(tmp_path, line, url):
-    source = _source(
-        tmp_path, {".env": line + "\nOPENAI_API_KEY=sk-live-fakefakefake123\n"}
-    )
+    source = _source(tmp_path, {".env": line + "\nOPENAI_API_KEY=sk-live-fakefakefake123\n"})
     log = f'HTTP Request: POST {url} "HTTP/1.1 404 Not Found"\n'
     text = _evidence(tmp_path, source, log)
     assert url not in text
@@ -1005,19 +866,11 @@ def test_a_webhook_url_with_its_token_in_the_path_is_masked(tmp_path, line, url)
         ),
     ],
     ids=[
-        "urllib3-path",
-        "path-only",
-        "host-case",
-        "default-port",
-        "letters-under-name",
-        "sas-encoded",
-        "username-token",
-        "fragment",
+        "urllib3-path", "path-only", "host-case", "default-port", "letters-under-name",
+        "sas-encoded", "username-token", "fragment",
     ],
 )
-def test_a_secret_urls_token_is_masked_however_the_log_prints_it(
-    tmp_path, line, logged, token
-):
+def test_a_secret_urls_token_is_masked_however_the_log_prints_it(tmp_path, line, logged, token):
     source = _source(tmp_path, {".env": line + "\n"})
     text = _evidence(tmp_path, source, logged + "\n")
     assert token not in text
@@ -1038,16 +891,8 @@ def test_a_secret_urls_token_is_masked_however_the_log_prints_it(
         "https://huggingface.co/meta-llama/Llama-4-Maverick-17B-128E-Instruct-FP8",
     ],
     ids=[
-        "plain",
-        "hf-model",
-        "openai-model",
-        "gemini-model",
-        "vertex-project",
-        "meta-llama-3",
-        "claude-3-5",
-        "claude-sonnet-4",
-        "deepseek",
-        "llama-4-maverick",
+        "plain", "hf-model", "openai-model", "gemini-model", "vertex-project",
+        "meta-llama-3", "claude-3-5", "claude-sonnet-4", "deepseek", "llama-4-maverick",
     ],
 )
 def test_a_url_with_a_model_or_plain_path_is_left_alone(tmp_path, url):
@@ -1069,9 +914,7 @@ def test_ordinary_query_values_and_usernames_stay_readable(tmp_path):
     line = "starting in production mode; connecting as application with sslmode verify-full\n"
     text = _evidence(tmp_path, source, line)
     assert "production" in text and "application" in text and "verify-full" in text
-    assert "hunter2pw-longer" not in _evidence(
-        tmp_path, source, "password hunter2pw-longer\n"
-    )
+    assert "hunter2pw-longer" not in _evidence(tmp_path, source, "password hunter2pw-longer\n")
 
 
 def test_a_letters_only_webhook_token_under_a_plain_name_is_masked(tmp_path):
@@ -1095,8 +938,7 @@ def test_a_webhook_split_over_short_segments_is_masked(tmp_path):
 
 
 _CERT = (
-    "-----BEGIN CERTIFICATE-----\n"
-    + ("MIIBszCCAVmgAwIBAgIUQ0FOQVJZ" * 2 + "\n") * 20
+    "-----BEGIN CERTIFICATE-----\n" + ("MIIBszCCAVmgAwIBAgIUQ0FOQVJZ" * 2 + "\n") * 20
     + "-----END CERTIFICATE-----\n"
 )
 
@@ -1105,18 +947,11 @@ _CERT = (
     "path,body",
     [
         ("certs/cacert.pem", _CERT * 60),
-        (
-            "models/tokenizer.json",
-            '{"model": {"vocab": {'
-            + ", ".join(f'"w{i}": {i}' for i in range(9000))
-            + "}}}",
-        ),
+        ("models/tokenizer.json", '{"model": {"vocab": {' + ", ".join(f'"w{i}": {i}' for i in range(9000)) + "}}}"),
     ],
     ids=["ca-bundle", "tokenizer"],
 )
-def test_a_large_public_listed_file_does_not_withhold_the_evidence(
-    tmp_path, path, body
-):
+def test_a_large_public_listed_file_does_not_withhold_the_evidence(tmp_path, path, body):
     # A CA bundle and a tokenizer hold nothing secret, so their size doesn't stop the masks.
     (tmp_path / path).parent.mkdir(parents=True)
     (tmp_path / path).write_text(body)
@@ -1127,10 +962,7 @@ def test_a_large_public_listed_file_does_not_withhold_the_evidence(
 
 def test_a_commented_ca_bundle_does_not_withhold_the_evidence(tmp_path):
     # certifi's and curl's bundles carry # comments between the certificates.
-    bundle = "".join(
-        f'# Issuer: CN=Example Root {i}\n# Label: "Example {i}"\n' + _CERT
-        for i in range(60)
-    )
+    bundle = "".join(f"# Issuer: CN=Example Root {i}\n# Label: \"Example {i}\"\n" + _CERT for i in range(60))
     (tmp_path / "package" / "certifi").mkdir(parents=True)
     (tmp_path / "package" / "certifi" / "cacert.pem").write_text(bundle)
     (tmp_path / ".env").write_text("API_KEY=canary-public-files-0072\n")
@@ -1141,8 +973,7 @@ def test_a_commented_ca_bundle_does_not_withhold_the_evidence(tmp_path):
 def test_a_large_pem_holding_a_private_key_still_fails_closed(tmp_path):
     (tmp_path / "certs").mkdir()
     (tmp_path / "certs" / "bundle.pem").write_text(
-        _CERT * 60
-        + "-----BEGIN PRIVATE KEY-----\nCANARYKEY\n-----END PRIVATE KEY-----\n"
+        _CERT * 60 + "-----BEGIN PRIVATE KEY-----\nCANARYKEY\n-----END PRIVATE KEY-----\n"
     )
     with pytest.raises(OSError):
         source_secret_masks(tmp_path)
@@ -1151,15 +982,9 @@ def test_a_large_pem_holding_a_private_key_still_fails_closed(tmp_path):
 def test_a_line_of_an_env_file_that_is_not_a_setting_is_masked_like_a_line(tmp_path):
     source = _source(
         tmp_path,
-        {
-            ".env": 'PRIVATE_BLOB="-----BEGIN KEY-----\nCANARYPEMLINE0105abcdefghijklmnop\nAAAAB3NzaC1yc2EAAAADAQABAA==\n-----END KEY-----"\n'
-        },
+        {".env": 'PRIVATE_BLOB="-----BEGIN KEY-----\nCANARYPEMLINE0105abcdefghijklmnop\nAAAAB3NzaC1yc2EAAAADAQABAA==\n-----END KEY-----"\n'},
     )
-    text = _evidence(
-        tmp_path,
-        source,
-        "line CANARYPEMLINE0105abcdefghijklmnop and AAAAB3NzaC1yc2EAAAADAQABAA==\n",
-    )
+    text = _evidence(tmp_path, source, "line CANARYPEMLINE0105abcdefghijklmnop and AAAAB3NzaC1yc2EAAAADAQABAA==\n")
     assert "CANARYPEMLINE" not in text and "AAAAB3NzaC1yc2E" not in text
 
 
@@ -1168,9 +993,7 @@ def test_a_long_line_of_spaces_builds_the_masks_quickly(tmp_path):
     # failed repair attempt, so building them must stay linear in the line's length.
     import time
 
-    (tmp_path / ".env").write_text(
-        "A=x" + " " * 65000 + "y\nAPI_KEY=canary-key-QWERTY-12345\n"
-    )
+    (tmp_path / ".env").write_text("A=x" + " " * 65000 + "y\nAPI_KEY=canary-key-QWERTY-12345\n")
     started = time.perf_counter()
     masks = source_secret_masks(tmp_path)
     took = time.perf_counter() - started
@@ -1414,3 +1237,78 @@ def test_a_root_error_before_more_repeated_multiline_records_than_the_scan_reads
         "[earlier copies of the next 2 lines omitted: 499999]\n"
         "INFO poll pending\n  detail still pending\n"
     )
+
+
+class _CountingReads:
+    """A log stream that counts the bytes read from it."""
+
+    def __init__(self, stream):
+        self._stream = stream
+        self.read_bytes = 0
+
+    def read(self, size=-1):
+        data = self._stream.read(size)
+        self.read_bytes += len(data)
+        return data
+
+    def readline(self, size=-1):
+        data = self._stream.readline(size)
+        self.read_bytes += len(data)
+        return data
+
+    def seek(self, *args):
+        return self._stream.seek(*args)
+
+    def tell(self):
+        return self._stream.tell()
+
+
+def test_a_repeated_run_longer_than_the_back_scan_cap_falls_back_to_the_plain_window(tmp_path, monkeypatch):
+    """A crash loop that writes one line far longer than the back-scan cap: the walk back stops at the cap, reading
+    a bounded amount, and the plain window is read instead of the whole log."""
+    from fi.alk.harness import process_diagnostics
+
+    monkeypatch.setattr(process_diagnostics, "_SCANNED_BYTES", 64 * 1024)
+    monkeypatch.setattr(process_diagnostics, "_MAX_BACK_SCAN_BYTES", 256 * 1024)
+    line = b"2026-12-01T08:12:01.123Z ERROR worker crashed, restarting in 1s\n"
+    log = tmp_path / "process.log"
+    log.write_bytes(b"ERROR stt: provider returned HTTP 402 Payment Required\n" + line * (8 * 1024 * 1024 // len(line)))
+    size = log.stat().st_size
+
+    with log.open("rb") as raw:
+        stream = _CountingReads(raw)
+        offset = process_diagnostics._scan_start(stream, size)
+
+    assert offset == size - process_diagnostics._SCANNED_BYTES
+    window_and_cap = process_diagnostics._SCANNED_BYTES + process_diagnostics._MAX_BACK_SCAN_BYTES
+    assert stream.read_bytes <= window_and_cap + 2 * process_diagnostics._BACK_CHUNK
+
+
+def test_a_long_chain_of_tracebacks_is_split_in_linear_work():
+    """Chained-cause lines and Traceback headers alternating make one growing record: each header looks only at the
+    line before it, so the work grows with the lines, not with their square."""
+    from fi.alk.harness.process_diagnostics import _records
+
+    calls = 0
+
+    class _Line(str):
+        def strip(self, *args):
+            nonlocal calls
+            calls += 1
+            return str.strip(self, *args)
+
+    pairs = 2000
+    lines = [_Line("Traceback (most recent call last):\n")]
+    for _ in range(pairs):
+        lines += [
+            _Line('  File "app.py", line 1, in run\n'),
+            _Line("ValueError: bad input\n"),
+            _Line("\n"),
+            _Line("The above exception was the direct cause of the following exception:\n"),
+            _Line("\n"),
+            _Line("Traceback (most recent call last):\n"),
+        ]
+    lines.append(_Line("RuntimeError: gave up\n"))
+
+    assert len(_records(lines)) == 1
+    assert calls < 5 * len(lines)
