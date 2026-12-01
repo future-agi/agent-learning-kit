@@ -1288,13 +1288,17 @@ def _whose_default(
     ]
 
 
-# The argument whose word is only shown to people: nothing looks MODEL up in metavar="MODEL".
-_LOOKS_NOTHING_UP = "metavar"
-_SHOWN = re.compile(rf"(?<![\w.]){_LOOKS_NOTHING_UP}[ \t]*=[ \t]*[A-Za-z]{{0,2}}[\"']")
+# metavar=, the argument whose word is only shown to people: nothing looks MODEL up in
+# metavar="MODEL".
+_SHOWN = re.compile(r"(?<=[(,\s])metavar[ \t]*=[ \t]*[A-Za-z]{0,2}[\"']")
 # What the scan of a line can misread, or what can make a shown word a parameter's default: a
-# lambda, a backslash, a triple quote, an f-string or a t-string. A quoted text ending in a lone
-# f or t ("-f") is taken for one of the last two.
-_UNSURE = re.compile(r"lambda|\\|\"{3}|'{3}|\b[rR]?[fFtT][rR]?[\"']")
+# lambda, a backslash, a triple quote, an f-string or a t-string, and # or <!--, which the scan
+# takes for a comment's start where Python has none (or the other way round). A quoted text
+# ending in a lone f, t, rf, fr, rt or tr ("-f") is taken for an f-string or a t-string.
+_UNSURE = re.compile(r"lambda|\\|\"{3}|'{3}|\b[rR]?[fFtT][rR]?[\"']|#|<!--")
+# What can leave a string or an f-string's field open at the end of a line above the ones read:
+# a line that ends in a backslash, or a quote with an f or t prefix.
+_OPEN_ABOVE = re.compile(r"(?m)\\$|\b[rR]?[fFtT][rR]?[\"']")
 # Just before a definition's bracket. A name too long to see past is taken for one.
 _DEFINES = re.compile(r"(?:\b(?:def|class)[\s\\]+\w+|\w{70})\Z")
 
@@ -1336,9 +1340,7 @@ def _named_elsewhere(places) -> set[str]:
     """The names in ``places`` (each a statement's text, its spans and where the cited line
     starts in it) that don't only stand where a call shows them to people. A statement and the
     one around it are read as one text."""
-    shown: set[int] = set()
-    for text, spans, shift in places:
-        shown.update(at - shift for at in _shown_words(text, spans))
+    shown = {at - to for text, spans, to in places for at in _shown_words(text, spans)}
     return {
         found.group()
         for text, _, shift in places
@@ -1878,13 +1880,14 @@ def model_problems(
     comment, inside, _ = scanned
     # The names the statement holds anywhere but where it only shows them to people.
     elsewhere: set[str] | None = None
-    if setting or _LOOKS_NOTHING_UP in cited_line:
+    if setting or "metavar" in cited_line:
         text, spans = _statement(lines, model.line - 1, scanned, scan)
         first = max(0, model.line - 1 - _STATEMENT_LINES)
         enclosing = _enclosing_statement(
             lines, model.line - 1, block_open_before(lines, first, **opens), scan
         )
-        if suffix in (".py", ".pyi", ".pyw"):
+        above = "\n".join(lines[max(0, first - 1) : model.line - 1])
+        if suffix in (".py", ".pyi", ".pyw") and not _OPEN_ABOVE.search(above):
             elsewhere = _named_elsewhere([(text, spans, 0), *filter(None, [enclosing])])
             if any(map(names_a_credential, elsewhere)):
                 elsewhere = None

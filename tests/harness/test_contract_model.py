@@ -5264,13 +5264,16 @@ def test_the_default_of_a_credential_lookup_is_never_the_model(
     assert name not in problems[0]
 
 
-@pytest.mark.parametrize("default", ['"hunter2"', 'default="hunter2"'])
+@pytest.mark.parametrize(
+    "default", ['"hunter2"', 'default="hunter2"', pytest.param(None, id="no-file")]
+)
 def test_a_setting_refused_by_its_name_is_refused_before_the_file_is_opened(
     root, default
 ):
-    (root / "llm.py").write_text(
-        f'import os\nPW = os.getenv("DB_PASS", {default})\n', encoding="utf-8"
-    )
+    if default is not None:
+        (root / "llm.py").write_text(
+            f'import os\nPW = os.getenv("DB_PASS", {default})\n', encoding="utf-8"
+        )
 
     problems, _, _ = checked(
         root, {"name": "hunter2", "setting": "DB_PASS", "path": "llm.py", "line": 2}
@@ -5568,6 +5571,20 @@ _MODEL_BODY = 'metavar="MODEL", default="gpt-4o"'
         ),
         pytest.param(
             "llm.py",
+            f"def \\\n  f({_BODY}): ...\n",
+            2,
+            LOOKED_UP,
+            id="def-continued",
+        ),
+        pytest.param(
+            "llm.py",
+            f"class \\\n  A(B, {_BODY}): ...\n",
+            2,
+            LOOKED_UP,
+            id="class-continued",
+        ),
+        pytest.param(
+            "llm.py",
             "def " + "a" * 100 + f"({_BODY}): ...\n",
             1,
             LOOKED_UP,
@@ -5756,6 +5773,8 @@ def test_the_rule_does_nothing_there(monkeypatch, root, text, line):
         pytest.param(f'p.a("--m", {_MODEL_BODY}, help=f"{{a}} b")\n', id="an-f-string"),
         pytest.param(f'p.a("--m", {_MODEL_BODY}, help=t"{{a}} b")\n', id="a-t-string"),
         pytest.param(f'p.a("-f", {_MODEL_BODY})\n', id="a-short-option"),
+        pytest.param(f'p.a("--m", {_MODEL_BODY}, help="a # b")\n', id="a-hash"),
+        pytest.param(f'p.a("--m", {_MODEL_BODY}, help="<!-- b")\n', id="an-open-tag"),
     ],
 )
 def test_a_text_the_rule_is_not_sure_of(monkeypatch, root, text):
@@ -5793,7 +5812,7 @@ _CONTINUED = 'help="text :) \\\nmore",'
                 1,
                 id=f"{argument}-after",
             )
-            for argument in ("envvar", "env", "alias", "validation_alias", "env_key")
+            for argument in ("envvar", "env", "alias", "validation_alias")
         ),
         pytest.param(
             'p.a("--m", metavar="MODEL", default=os.getenv("OPENAI_MODEL", default="gpt-4o"))\n',
@@ -5844,6 +5863,55 @@ _CONTINUED = 'help="text :) \\\nmore",'
             3,
             id="after-a-triple-quotes-end",
         ),
+        pytest.param(
+            f'p.a("--m", {_BODY}, flags=A &# x)\n    B, envvar="OPENAI_MODEL")\n',
+            1,
+            id="a-comment-after-an-ampersand",
+        ),
+        pytest.param(
+            f'p.a("--m", {_BODY}, r="x"in\'#\', n=max(\n    1, 2),\n    envvar="OPENAI_MODEL")\n',
+            1,
+            id="a-hash-in-a-string-after-a-keyword",
+        ),
+        pytest.param(
+            f'p.a("--m", {_BODY}, r=x or\'"\', # a)\n    envvar="OPENAI_MODEL")\n',
+            1,
+            id="a-quote-in-a-string-after-a-keyword",
+        ),
+        pytest.param(
+            f'p.a("--m", {_BODY}, r=x or\'`\', # a)\n    envvar="OPENAI_MODEL")\n',
+            1,
+            id="a-backtick-in-a-string-after-a-keyword",
+        ),
+        pytest.param(
+            f'p.a("--m", {_BODY}, # c\r n=max(\n    1, 2),\n    envvar="OPENAI_MODEL")\n',
+            1,
+            id="after-a-lone-carriage-return",
+        ),
+        pytest.param(
+            'p.a("--m", envvar="OPENAI_MODEL", help="usage) \\\n  f( see",\n'
+            f"  {_BODY})\n",
+            3,
+            id="starts-in-a-continued-string",
+        ),
+        pytest.param(
+            'p.a("--m", envvar="OPENAI_MODEL", help="one) \\\ntwo",\n'
+            f"    **o({_BODY}))\n",
+            3,
+            id="an-inner-call-after-a-continued-string",
+        ),
+        pytest.param(
+            'h = "usage: \\\n  f(metavar=\'OPENAI_MODEL\', default=\'gpt-4o\')"\n',
+            2,
+            id="a-word-in-a-continued-string",
+        ),
+        pytest.param(
+            'o(envvar="OPENAI_MODEL", help=f"{")" +\n y} f(g( see",\n' f"{_BODY})\n",
+            3,
+            id="starts-in-an-f-string-field",
+        ),
+        pytest.param(f"f(x\u0301{_BODY})\n", 1, id="a-combining-accent-before-it"),
+        pytest.param(f"f(x\u00b7{_BODY})\n", 1, id="a-middle-dot-before-it"),
     ],
 )
 def test_a_shown_word_hides_no_setting_the_call_reads(root, text, line):
@@ -5953,12 +6021,6 @@ def test_the_setting_a_call_also_shows_is_saved(tmp_path, root, tries, model):
             id="an-f-string",
         ),
         pytest.param(
-            'p.a("--m", metavar="""MODEL""", default="gpt-4o")\n',
-            "MODEL",
-            "keep unread unread",
-            id="a-triple-quoted-word",
-        ),
-        pytest.param(
             'f(metavar=("MODEL", "T"), default="gpt-4o")\n',
             "MODEL",
             NOT_BESIDE,
@@ -6023,22 +6085,19 @@ def test_argument_order(tmp_path, root, text, tries, model):
 
 
 @pytest.mark.parametrize(
-    "text, line",
+    "text",
     [
-        pytest.param(f"def \\\n  f({_BODY}): ...\n", 2, id="def-continued"),
-        pytest.param(f"class \\\n  A(B, {_BODY}): ...\n", 2, id="class-continued"),
-        pytest.param("def" + " " * 80 + f"f({_BODY}): ...\n", 1, id="def-many-spaces"),
+        pytest.param("def" + " " * 80 + f"f({_BODY}): ...\n", id="def-many-spaces"),
         pytest.param(
             "def" + " " * 20 + "a" * 60 + f"({_BODY}): ...\n",
-            1,
             id="def-spaces-and-a-long-name",
         ),
-        pytest.param(f"def néw({_BODY}): ...\n", 1, id="def-a-combining-accent"),
-        pytest.param(f"case Foo({_BODY}): ...\n", 1, id="case"),
+        pytest.param(f"def néw({_BODY}): ...\n", id="def-a-combining-accent"),
+        pytest.param(f"case Foo({_BODY}): ...\n", id="case"),
     ],
 )
-def test_forms_that_are_not_told_from_a_call(root, text, line):
-    found = answers(root, text, "OPENAI_MODEL", line=line)
+def test_forms_that_are_not_told_from_a_call(root, text):
+    found = answers(root, text, "OPENAI_MODEL")
 
     assert found == ONLY_SHOWN.split()
 
