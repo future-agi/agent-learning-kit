@@ -98,7 +98,7 @@ def _grow(sources: list[Path]):
 
 def _tasks(suite: Path) -> list[splits.Task]:
     return [
-        splits.Task(data["scenario_key"], str(data.get("use_case") or "").strip().casefold())
+        splits.Task(data["scenario_key"], splits.category(data.get("use_case")))
         for data in (
             json.loads(p.read_text()) for p in (suite / "scenarios").glob("*/scenario.json")
         )

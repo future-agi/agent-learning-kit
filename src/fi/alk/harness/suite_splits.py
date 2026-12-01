@@ -12,7 +12,7 @@ import json
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-from fi.alk.splits import RULE, TEST, TRAIN, SplitPlan, Task, plan, target_test_size
+from fi.alk.splits import RULE, TEST, TRAIN, SplitPlan, Task, category, plan, target_test_size
 
 from .catalogue import load_catalogue
 from .folder import read_folder
@@ -71,7 +71,7 @@ def _tasks(root: Path, loaded: Sequence[tuple[Any, Any]]) -> list[Task]:
     empty catalogue grades anything)."""
     catalogue = load_catalogue(root).names()
     tasks = [
-        Task(entry.key, str(scenario.use_case or "").strip().casefold())
+        Task(entry.key, category(scenario.use_case))
         for entry, scenario in loaded
         if not catalogue or catalogue.intersection(scenario.sub_goals)
     ]

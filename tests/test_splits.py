@@ -151,3 +151,8 @@ def test_matches_platforms_recorded_output(case):
     assert dict(p.splits) == case["expected"]
     assert dict(p.counts) == case["expected_counts"]
     assert p.test_target == case["expected_held_target"]
+
+
+@pytest.mark.parametrize(("use_case", "expected"), [(None, ""), ("", ""), ("  ", ""), (" BOOK ", "book")])
+def test_category_trims_and_casefolds_the_use_case_as_platform_does(use_case, expected):
+    assert splits.category(use_case) == expected

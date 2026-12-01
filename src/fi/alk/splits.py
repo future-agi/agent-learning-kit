@@ -17,7 +17,7 @@ from typing import Iterable, Mapping
 @dataclass(frozen=True)
 class Task:
     key: str  # the stable scenario key
-    category: str  # stratification key, already casefolded
+    category: str  # stratification key: `category(use_case)`
 
 
 # The version of this rule, recorded beside every split it decides (a suite's `splits.json`).
@@ -37,6 +37,11 @@ class SplitPlan:
     assign: Mapping[str, str]  # only the tasks that had none before
     counts: Mapping[str, int]
     test_target: int
+
+
+def category(use_case: str | None) -> str:
+    """A task's category: its use case, trimmed and casefolded (Platform's ``_category``)."""
+    return str(use_case or "").strip().casefold()
 
 
 def target_test_size(size: int) -> int:
