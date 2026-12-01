@@ -69,3 +69,22 @@ def test_mode_flags_available(stage, required):
     args = cli.build_parser().parse_args([stage, *required, "--on", "local", "--telemetry", "off"])
     assert args.on == "local"
     assert args.telemetry == "off"
+
+
+def test_notice_printed_once_on_keyed_auto(monkeypatch, capsys):
+    monkeypatch.setenv("FI_API_KEY", "test-key")
+    monkeypatch.setenv("FI_SECRET_KEY", "test-secret")
+    monkeypatch.setenv("HARNESS_PLATFORM_URL", "https://user:password@report.example/path?token=private")
+    assert cli.main(["run", "--name", "x"]) == 0
+    assert capsys.readouterr().err.splitlines() == [
+        "Reporting to report.example · use --local-only to stop"
+    ]
+
+
+@pytest.mark.parametrize("mode,keys", [("off", True), ("offline", True), ("on", True), ("auto", False)])
+def test_no_notice_when_off_or_no_keys(monkeypatch, capsys, mode, keys):
+    if keys:
+        monkeypatch.setenv("FI_API_KEY", "test-key")
+        monkeypatch.setenv("FI_SECRET_KEY", "test-secret")
+    assert cli.main(["run", "--name", "x", "--telemetry", mode]) == 0
+    assert "Reporting to" not in capsys.readouterr().err

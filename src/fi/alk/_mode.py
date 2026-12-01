@@ -122,3 +122,18 @@ def require_keys(mode: Mode, environ: Mapping[str, str] | None = None) -> None:
         raise ModeError("--on platform needs FI_API_KEY and FI_SECRET_KEY")
     if mode.telemetry is Telemetry.ON:
         raise ModeError("telemetry=on needs FI_API_KEY and FI_SECRET_KEY")
+
+
+def notice(mode: Mode, environ: Mapping[str, str] | None = None) -> str:
+    from urllib.parse import urlsplit
+
+    source = dict(os.environ if environ is None else environ)
+    source.update(ALK_EXECUTION=mode.execution.value, ALK_TELEMETRY=mode.telemetry.value)
+    if mode.telemetry is not Telemetry.AUTO or reporting_blocked(source):
+        return ""
+    url = source.get("HARNESS_PLATFORM_URL") or source.get("FI_BASE_URL") or "https://api.futureagi.com"
+    try:
+        host = urlsplit(url).hostname or "api.futureagi.com"
+    except ValueError:
+        host = "api.futureagi.com"
+    return f"Reporting to {host} · use --local-only to stop"

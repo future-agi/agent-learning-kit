@@ -1796,6 +1796,8 @@ def main(argv: list[str] | None = None) -> int:
     except _mode.ModeError as exc:
         print(str(exc), file=sys.stderr)
         return 2
+    if message := _mode.notice(mode):
+        print(message, file=sys.stderr)
     return asyncio.run(args.run(args))
 
 
