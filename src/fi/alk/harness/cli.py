@@ -1568,6 +1568,12 @@ async def _chat(args: argparse.Namespace) -> int:
     return 0
 
 
+def _add_mode_flags(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--on", choices=("local", "platform"), default=None)
+    parser.add_argument("--telemetry", choices=("auto", "on", "offline", "off"), default=None)
+    parser.add_argument("--local-only", action="store_true")
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="agent-harness", description=__doc__)
     # Talking to it is the way in, so that is what happens when you just start it.
@@ -1684,6 +1690,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="only the verdicts, without the conversations as they happen",
     )
+    _add_mode_flags(runs)
     runs.set_defaults(run=_run)
 
     simulation = sub.add_parser(
@@ -1696,6 +1703,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--only", nargs="*", default=None, help="run only these scenarios, by name"
     )
     simulation.add_argument("--model", default=None, help=argparse.SUPPRESS)
+    _add_mode_flags(simulation)
     simulation.set_defaults(run=_simulate)
 
     auto = sub.add_parser(
@@ -1719,6 +1727,7 @@ def build_parser() -> argparse.ArgumentParser:
     auto.add_argument("--count", type=int, default=10, help="number of scenarios")
     auto.add_argument("--model", default=None, help=argparse.SUPPRESS)
     auto.add_argument("--run-model", default=None, help=argparse.SUPPRESS)
+    _add_mode_flags(auto)
     auto.set_defaults(run=_auto)
 
     author = sub.add_parser(
@@ -1765,6 +1774,20 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if getattr(args, "run", None) is None:
         args = parser.parse_args([*(argv or []), "chat"])
+    from fi.alk import _mode
+
+    execution = getattr(args, "on", None)
+    telemetry = getattr(args, "telemetry", None)
+    if getattr(args, "local_only", False):
+        if execution == "platform" or telemetry not in (None, "off"):
+            parser.error("--local-only conflicts with --on platform or --telemetry other than off")
+        execution, telemetry = "local", "off"
+    try:
+        mode = _mode.resolve(execution=execution, telemetry=telemetry)
+        _mode.export(mode)
+    except _mode.ModeError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
     return asyncio.run(args.run(args))
 
 

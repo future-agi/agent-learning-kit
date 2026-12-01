@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 from enum import Enum
-from typing import Mapping
+from typing import Mapping, MutableMapping
 
 
 class Execution(str, Enum):
@@ -79,3 +79,13 @@ def resolve(
 
 def current(environ: Mapping[str, str] | None = None) -> Mode:
     return resolve(environ=environ)
+
+
+def export(mode: Mode, environ: MutableMapping[str, str] | None = None) -> None:
+    source = os.environ if environ is None else environ
+    source["ALK_EXECUTION"] = mode.execution.value
+    source["ALK_TELEMETRY"] = mode.telemetry.value
+    if mode.telemetry is Telemetry.OFF:
+        source["AGENT_LEARNING_TELEMETRY"] = "off"
+    elif mode.telemetry is Telemetry.OFFLINE:
+        source["AGENT_LEARNING_SYNC"] = "local"
