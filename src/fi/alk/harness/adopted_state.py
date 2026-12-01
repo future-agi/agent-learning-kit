@@ -52,6 +52,9 @@ MAX_STATE_BYTES = 4 * 1024 * 1024
 MAX_STATE_ROWS = 100_000
 MAX_COLLECTIONS = 256
 MAX_COLUMNS = 128
+# A hosted world's bare state() leaves out any table over its row cap (world/handle.py STATE_ROW_CAP),
+# so a carried collection past it would read in authoring and be missing on hosted. Kept equal to that cap.
+MAX_COLLECTION_ROWS = 5000
 MAX_DEPTH = 64
 
 _log = logging.getLogger(__name__)

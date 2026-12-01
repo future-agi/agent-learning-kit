@@ -1260,6 +1260,11 @@ def _adopted_world(
                     raise AdoptedStateRejected(
                         f"state.json collection {name[:40]!r} differs only in case from a table of the world"
                     )
+                if len(rows) > adopted_state.MAX_COLLECTION_ROWS:
+                    raise AdoptedStateRejected(
+                        f"state.json collection {name[:40]!r} holds {len(rows)} records, more than the "
+                        f"{adopted_state.MAX_COLLECTION_ROWS} a hosted world reads back in one collection"
+                    )
                 columns = sorted({str(column) for row in rows for column in row}, key=lambda c: (c != "_id", c))
                 columns = columns or ["_id" if keyed else "value"]
                 if len(columns) > adopted_state.MAX_COLUMNS:

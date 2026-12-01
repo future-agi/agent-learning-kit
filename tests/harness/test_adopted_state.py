@@ -514,6 +514,29 @@ def test_a_collection_wider_than_the_bound_across_its_records_is_refused(
     assert not (seed / "world.sqlite").exists()
 
 
+def test_the_collection_row_bound_matches_what_a_hosted_world_reads_back() -> None:
+    from fi.alk.harness.world.handle import STATE_ROW_CAP
+
+    assert adopted_state.MAX_COLLECTION_ROWS == STATE_ROW_CAP == 5000
+
+
+@pytest.mark.parametrize("count", [5000, 5001])
+def test_a_collection_past_the_hosted_row_bound_is_refused_at_build(tmp_path: Path, count: int) -> None:
+    authoring = _authoring(tmp_path, state={"events": [{"n": index} for index in range(count)]})
+    seed = tmp_path / "seed"
+    seed.mkdir()
+
+    if count <= adopted_state.MAX_COLLECTION_ROWS:
+        _carry_adopted_state(authoring, seed)
+        assert (seed / "world.sqlite").is_file()
+        return
+    with pytest.raises(AdoptedStateRejected, match="holds 5001 records, more than the 5000") as rejected:
+        _carry_adopted_state(authoring, seed)
+
+    assert rejected.value.code == "adopted_state_invalid"
+    assert not (seed / "world.sqlite").exists()
+
+
 def test_the_carried_tables_start_on_their_own_line_after_a_schema_ending_in_a_comment(tmp_path: Path) -> None:
     authoring = _authoring(tmp_path)
     source = tmp_path / "source"
