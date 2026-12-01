@@ -2096,10 +2096,16 @@ def world_tool_specs(root: str | Path) -> list[dict[str, Any]]:
     return specs
 
 
-def _contract(name: str, modality: str, tools: Sequence[Any]) -> dict[str, Any]:
+def _contract(
+    name: str,
+    modality: str,
+    tools: Sequence[Any],
+    runtime: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
     """The `contract.json` the runners read: the agent's view of the tools it calls (release
-    `ToolDefinition`s, or a `tool_routed` binding's `agent_tools`)."""
-    from .contract import AgentContract, ToolSpec
+    `ToolDefinition`s, or a `tool_routed` binding's `agent_tools`), and, for a code agent the run
+    starts itself, its runtime, whose interface the chat runner talks to."""
+    from .contract import AgentContract, Runtime, ToolSpec
 
     specs = []
     for tool in tools:
@@ -2116,9 +2122,106 @@ def _contract(name: str, modality: str, tools: Sequence[Any]) -> dict[str, Any]:
                 },
             )
         )
-    return AgentContract(agent=name, modality=modality, tools=specs).model_dump(
-        mode="json"
+    return AgentContract(
+        agent=name,
+        modality=modality,
+        tools=specs,
+        runtime=Runtime.model_validate(dict(runtime)) if runtime else None,
+    ).model_dump(mode="json")
+
+
+CODE_AGENT = "code_agent"  # the job metadata key of a declared agent the run starts from its source
+
+
+def _code_agent_process(
+    source: Path, job: Any, code_agent: Mapping[str, Any]
+) -> tuple[Any, dict[str, Any], list[Any]]:
+    """The process of a customer's code agent on a prebuilt world, its capabilities and readiness.
+
+    It is planned from the agent's source and the runtime its reading found, exactly as the agent's
+    own environment would plan it (`bundle_author_v2.resolve_environment_plan`), with the world's
+    door in front of every tool it runs in its own process. The door routes each call to the
+    world's MCP endpoint (`in_process_door_bootstrap`, route `mcp`), so the binding answers it and
+    the agent's own backend, which is not in this world, is never called."""
+    from .bundle_author_v2 import (
+        BundleAuthorError,
+        in_process_door_bindings,
+        resolve_environment_plan,
+        run_bound_script_as_module,
     )
+
+    runtime = code_agent.get("runtime")
+    if not isinstance(runtime, Mapping) or not runtime:
+        raise ReleaseError(
+            "compose_job_invalid", f"metadata.{CODE_AGENT}.runtime is required"
+        )
+    entrypoints = list(code_agent.get("tool_entrypoints") or [])
+    language = str(runtime.get("language") or "python")
+    try:
+        plan = resolve_environment_plan(
+            source,
+            job,
+            contract_modality="chat",
+            contract_interface_kind=str(
+                (runtime.get("interface") or {}).get("kind") or ""
+            ),
+            contract_runtime=dict(runtime),
+            runtime_dependencies=code_agent.get("runtime_dependencies"),
+            tool_entrypoints=entrypoints,
+            dependencies=code_agent.get("dependencies"),
+        )
+    except BundleAuthorError as exc:
+        raise ReleaseError("compose_agent_unplanned", str(exc)) from exc
+    control = next(
+        (
+            process
+            for process in plan.processes
+            if process.name == plan.control_service
+        ),
+        None,
+    )
+    if control is None:
+        raise ReleaseError(
+            "compose_agent_unplanned", "the agent's code has no process that answers it"
+        )
+    if extra := sorted(set(control.depends_on) - {"world-db"}):
+        raise ReleaseError(
+            "compose_agent_unplanned",
+            f"the agent needs services a prebuilt world does not run: {', '.join(extra)}",
+        )
+    bound = in_process_door_bindings(entrypoints, language)
+    if not bound:
+        raise ReleaseError(
+            "compose_agent_tools_unbound",
+            "none of the agent's tools runs in its own process, so none can be routed to the world",
+        )
+    environment = {
+        **control.environment,
+        "ALK_WORLD_DOOR_URL": f"{{{{{WORLD_MCP_CAPABILITY.upper()}_URL}}}}",
+        "ALK_WORLD_DOOR_ROUTE": "mcp",
+        "ALK_WORLD_DOOR_BINDINGS": json.dumps(bound, sort_keys=True),
+    }
+    framework = str(code_agent.get("framework") or "").strip()
+    if framework:
+        environment["ALK_WORLD_DOOR_FRAMEWORK"] = framework
+    control = control.model_copy(
+        update={
+            "environment": environment,
+            "run_command": run_bound_script_as_module(
+                control.run_command, bound, control.environment
+            ),
+            "depends_on": [WORLD_MCP],
+        }
+    )
+    capabilities = {
+        slug: capability
+        for slug, capability in plan.capabilities.items()
+        if capability.service == control.name
+    }
+    readiness = [
+        probe for probe in plan.readiness if probe.capability in capabilities
+    ]
+    return control, capabilities, readiness
 
 
 def compose_bundle(
@@ -2130,6 +2233,7 @@ def compose_bundle(
     output: str | Path,
     interpreter: str = sys.executable,
     binding_proof_path: str | Path | None = None,
+    source: str | Path | None = None,
 ) -> Any:
     """Verify a run's delivered releases and write the sealed v2 bundle the guest runs.
 
@@ -2141,6 +2245,10 @@ def compose_bundle(
     The world becomes the managed PostgreSQL `world_db` (seeded from the release's world with the
     suite's policy profile applied), the release's handlers run in a per-world tool server that
     records `_alk_tool_trace`, and the provider target is imported against that server.
+
+    A declared agent whose job carries its code (`metadata.code_agent`, and the job's `source`
+    unpacked at `source`) is started beside the world, its in-process tools routed through the
+    binding to the world's MCP endpoint (`_code_agent_process`).
     """
     from .bundle import CapabilityProtocol
     from .bundle_author_v2 import _managed_world_db
@@ -2219,6 +2327,13 @@ def compose_bundle(
     hosted = connector == HOSTED_AGENT
     declared = connector == MCP_CLIENT
     over_mcp = hosted or declared
+    code_agent = (job.metadata or {}).get(CODE_AGENT) if declared else None
+    if code_agent is not None and not isinstance(code_agent, Mapping):
+        raise ReleaseError("compose_job_invalid", f"metadata.{CODE_AGENT} must be an object")
+    if code_agent is not None and source is None:
+        raise ReleaseError(
+            "compose_job_invalid", "a code agent is run from its source; pass --source"
+        )
     if (
         binding.mode not in _COMPOSABLE_MODES
         or connector not in _COMPOSABLE_CONNECTORS
@@ -2295,6 +2410,16 @@ def compose_bundle(
         server_environment["WORLD_READER_DATABASE_URL"] = (
             "{{WORLD_READER_DATABASE_URL}}"
         )
+    agent_processes: list[Any] = []
+    agent_capabilities: dict[str, Any] = {}
+    agent_readiness: list[Any] = []
+    agent_runtime: Mapping[str, Any] | None = None
+    if code_agent is not None:
+        agent_process, agent_capabilities, agent_readiness = _code_agent_process(
+            Path(source), job, code_agent  # type: ignore[arg-type]
+        )
+        agent_processes = [agent_process]
+        agent_runtime = code_agent["runtime"]
     staging = Path(tempfile.mkdtemp(prefix=f".{output.name}.", dir=output.parent))
     try:
         shutil.copytree(
@@ -2323,7 +2448,9 @@ def compose_bundle(
         )
         (staging / "contract.json").write_text(
             json.dumps(
-                _contract(suite.name, modality, agent_tools), indent=2, sort_keys=True
+                _contract(suite.name, modality, agent_tools, agent_runtime),
+                indent=2,
+                sort_keys=True,
             )
             + "\n",
             encoding="utf-8",
@@ -2339,7 +2466,10 @@ def compose_bundle(
             digest=_UNSEALED,
             name=suite.name,
             runtime=BundleRuntimeV2(
-                kind=RuntimeKindV2.PROCESS, evidence_seam=EvidenceSeam.TOOL_TRACE
+                kind=RuntimeKindV2.PROCESS,
+                evidence_seam=EvidenceSeam.TOOL_TRACE,
+                # The customer's own process is the agent under test when the run starts it.
+                control_service=agent_processes[0].name if agent_processes else None,
             ),
             processes=[
                 _managed_world_db(),
@@ -2357,6 +2487,7 @@ def compose_bundle(
                     user=ProcessUser.SVC_TOOLS,
                     depends_on=["world-db"],
                 ),
+                *agent_processes,
             ],
             seed=Seed(
                 stores=[
@@ -2392,12 +2523,14 @@ def compose_bundle(
                     container_port=8080,
                     configuration_name=f"{capability.upper()}_URL",
                 ),
+                **agent_capabilities,
             },
             readiness=[
                 ReadinessProbeV2(capability="world_db", timeout_seconds=180),
                 ReadinessProbeV2(
                     capability=capability, path=health, timeout_seconds=180
                 ),
+                *agent_readiness,
             ],
             files=list_files(staging, BUNDLE_V2_MANIFEST),
             provenance=BundleProvenanceV2(
@@ -2504,6 +2637,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     composition.add_argument("--manifest", required=True)
     composition.add_argument("--job", required=True)
     composition.add_argument("--output", required=True)
+    composition.add_argument(
+        "--source",
+        help="the job's source, unpacked; required for a declared agent run from its code",
+    )
 
     args = parser.parse_args(argv)
     try:
@@ -2552,6 +2689,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 job_path=args.job,
                 output=args.output,
                 binding_proof_path=args.binding_proof,
+                source=args.source,
             )
             print(json.dumps({"bundle": bundle.digest}))
         else:
