@@ -633,3 +633,12 @@ def test_the_terminal_tool_result_carries_the_reward_definition_and_provenance()
         result = open_episode.finish()
     assert result.reward_definition == "futureagi.reward.v1"
     assert result.provenance == {"task": "h1", "split": "train"}
+
+
+def test_each_sub_goals_outcome_is_readable_beside_the_reward() -> None:
+    transport = _Transport(reward=0.0, grading={
+        "graded": True, "status": "failed", "observations": {"sub_goals": {"looked_up": True, "refunded": False}},
+    })
+    with _open(transport) as open_episode:
+        result = open_episode.finish()
+    assert (result.reward, result.sub_goals) == (0.0, {"looked_up": True, "refunded": False})

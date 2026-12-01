@@ -639,6 +639,17 @@ def test_a_grade_names_the_releases_task_and_split_it_scored(releases, built):
     }
 
 
+def test_each_sub_goals_outcome_comes_beside_the_reward_never_in_it(releases):
+    verify, look, cancel = _solution(releases)
+    right = releases.open_episode(ENV, split=None, index=None, task=TASK)
+    _play(right, [verify, look, cancel])
+    wrong = releases.open_episode(ENV, split=None, index=None, task=TASK)
+    _play(wrong, [verify, look])
+    passed, failed = releases.grade(right), releases.grade(wrong)
+    assert (reward_for(passed), passed.sub_goals) == (1.0, {"order_cancelled_as_requested": True})
+    assert (reward_for(failed), failed.sub_goals) == (0.0, {"order_cancelled_as_requested": False})
+
+
 def test_an_event_started_scenario_is_refused_rather_than_given_a_person(releases):
     """The hosted path plays no person for a scenario that starts with an event."""
     release = releases._releases[ENV]

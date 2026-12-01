@@ -64,7 +64,7 @@ from .releases import (
 from .scenario import Scenario
 from .simulator import SIMULATOR
 from .suite_splits import split_suite
-from .terminal_verdict import Decision, Status, decide
+from .terminal_verdict import Decision, Status, decide, task_results
 from .world.runtime import Call, GeneratedWorld, settled
 from .world.snapshot import restore
 from .world_door import Outcome, ToolCall, routed_faults
@@ -433,7 +433,7 @@ class BundleReleases:
                 held, why = together.get(goal.name) or self._judged(goal, world, calls, messages, scenario)
                 results[place] = replace(results[place], held=held, reason=why)
         log = trial.door.log.rows()
-        return decide(
+        decision = decide(
             results,
             unmeasured=unmeasured_reasons(fault_notices(trial.faults, log, calls)) if trial.faults else (),
             world_failures=world_failure_reasons(world_failure_notices(log)),
@@ -441,6 +441,7 @@ class BundleReleases:
             lacking_evidence=frozenset(lacking),
             off_script=off_script or None,
         )
+        return replace(decision, sub_goals={result.name: result.held for result in task_results(results)})
 
     def _judged_together(
         self, goals: list[Any], world: GeneratedWorld, calls: list[Call], messages: list[dict[str, str]], scenario: Scenario

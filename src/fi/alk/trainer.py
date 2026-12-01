@@ -131,6 +131,9 @@ class EpisodeResult:
     # The rules that scored it, and what was scored: compare rewards only when these match.
     reward_definition: str | None = None
     provenance: Mapping[str, Any] | None = None
+    # Each sub-goal's outcome (True, False, or None when undecided), to shape your own signal from. Not the reward:
+    # the reward is ``reward``, and these never change it.
+    sub_goals: Mapping[str, bool | None] | None = None
 
     @property
     def usable(self) -> bool:
@@ -464,6 +467,7 @@ class Episode:
             grading_detail=grading.get("detail"),
             reward_definition=grading.get("reward_definition"),
             provenance=grading.get("provenance"),
+            sub_goals=(grading.get("observations") or {}).get("sub_goals"),
         )
 
     def _close_quietly(self) -> None:
