@@ -545,8 +545,9 @@ class _ToolSpans:
         _append(self._path, record)
         self._appended = True
 
-    def _above(self, span_id, kinds):
-        """The nearest open ancestor of one of ``kinds``, stopping at an agent span."""
+    def _above(self, span_id, kinds, *, its_call=True):
+        """The nearest open ancestor of one of ``kinds``, stopping at an agent span. A tool's span that is inside
+        another's of its call is passed over, unless ``its_call`` is false."""
         entry = self._live.get(span_id)
         parent = entry[1] if entry else None
         while parent is not None:
@@ -554,7 +555,7 @@ class _ToolSpans:
             if above is None:
                 return None
             kind = _kind(above[0])
-            if kind in kinds and not (kind == "TOOL" and self._in_its_call(above[0])):
+            if kind in kinds and not (its_call and kind == "TOOL" and self._in_its_call(above[0])):
                 return above[0]
             if kind == "AGENT":
                 return None
@@ -562,11 +563,15 @@ class _ToolSpans:
         return None
 
     def _in_its_call(self, span):
-        """Another framework's span of the call that a CrewAI span is inside of: that one is the call's line."""
+        """Another framework's span of the call that a CrewAI span is inside of: that one is the call's line. A tracer
+        named after CrewAI is no other framework's."""
         if _scope(span).get("scope") != CREWAI_SCOPE:
             return None
-        outer = self._above(span.get_span_context().span_id, ("TOOL",))
-        other = outer is not None and _scope(outer).get("scope") != CREWAI_SCOPE
+        outer = self._above(span.get_span_context().span_id, ("TOOL",), its_call=False)
+        if outer is not None and _scope(outer).get("scope") == CREWAI_SCOPE:
+            # Asked of each span above once: its answer is this one's.
+            outer = self._in_its_call(outer)
+        other = outer is not None and "crewai" not in _scope(outer).get("scope", "").lower()
         return outer if other and _same_tool(outer, span) else None
 
     def _root(self, span_id):

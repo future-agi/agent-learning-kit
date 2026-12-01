@@ -3406,8 +3406,16 @@ def _merge_beside_observer(calls: list[Call], from_spans: list[Call], written: l
     model called, and CrewAI's spans describe those calls: they lend, and add none but a call the observer recorded
     that a list from elsewhere leaves out."""
     if _observed_by_crewai(written):
-        return _lend_only(calls, from_spans, _lends_beside_observer, _unlisted(calls, written))
+        joined, spans = _others_first(calls, from_spans)
+        return _lend_only(joined, spans, _lends_beside_observer, _unlisted(calls, written))
     return _merge_span_calls(calls, from_spans)
+
+
+def _others_first(calls: list[Call], from_spans: list[Call]) -> tuple[list[Call], list[Call]]:
+    """The calls joined with every other tracer's spans, as where the observer recorded nothing, and CrewAI's spans,
+    still to be joined: none of those takes the place of another's."""
+    others = [span for span in from_spans if not _lends_beside_observer(span)]
+    return list(_merged(calls, others)), [span for span in from_spans if _lends_beside_observer(span)]
 
 
 def _observed_by_crewai(written: list[Call]) -> bool:
@@ -3468,6 +3476,7 @@ def _lend_only(
         id(call): (call.delegated_to, call.runtime_ids.get("parent_event_id"), call.parent_span_id, call.relationship)
         for call in calls
     }
+    ours = {id(call) for call in calls if call.source != evidence.SPAN}
     merged = _merged(calls, from_spans)
     kept = [call for call in merged if id(call) in before or not lends_only(call)]
     if unlisted:
@@ -3477,7 +3486,8 @@ def _lend_only(
     stays = {id(call) for call in kept}
     left_out = {call.runtime_ids.get("event_id") for call in merged if id(call) not in stays} - {None}
     for call in kept:
-        _delegated, _parent, parent_span_id, relationship = before.get(id(call), ("", None, "", ""))
+        # A span's own place may be in one that is no call here.
+        _delegated, _parent, parent_span_id, relationship = before[id(call)] if id(call) in ours else ("", None, "", "")
         if call.parent_span_id != parent_span_id and call.parent_span_id in left_out:
             # The place a span lent points at a span that is no call here.
             call.parent_span_id, call.relationship = parent_span_id, relationship
@@ -3834,7 +3844,7 @@ def tool_span_notices(
             }
         )
     if not _spans_into_an_empty_list(runtime) and _observed_by_crewai(written):
-        if left_out := sum(map(_lends_beside_observer, _merged(written, from_spans))):
+        if left_out := sum(map(_lends_beside_observer, _merged(*_others_first(written, from_spans)))):
             said = f"{left_out} CrewAI tool run(s) match no call CrewAI reported and are not counted: tools the app or "
             said += "another tool ran, or calls whose report was lost."
             notices.append({"code": TOOL_SPANS_LEFT_OUT, "message": said})

@@ -4001,6 +4001,63 @@ def test_a_list_left_by_the_agent_s_own_file_gains_no_call_from_a_span(tmp_path:
     assert len(_graded(runtime)) == 1
 
 
+def _listened(calls: int) -> str:
+    """Calls that a tracer of the app's own sees too, from CrewAI's events: its span is never the tool's parent, and
+    ends after it."""
+    one = """
+from opentelemetry.context import Context
+mine = trace.get_tracer("app_listener")
+for at in range(%d):
+    late = mine.start_span("Tool usage", context=Context(), attributes={
+        KIND: "TOOL", "gen_ai.tool.name": "look", "input.value": json.dumps({"order_id": f"A-{at}"}),
+        "output.value": f"Order {at}",
+    })
+    with tool("look", f"Order {at}", order_id=f"A-{at}"):
+        pass
+    late.end()
+"""
+    return one % calls
+
+
+@pytest.mark.parametrize("calls", [1, 3])
+@pytest.mark.parametrize("listed", [False, True], ids=["own file", "reply list"])
+def test_a_call_that_a_tracer_of_the_app_s_own_saw_too_is_one_call(tmp_path: Path, calls: int, listed: bool) -> None:
+    runtime = _beside(
+        tmp_path,
+        _listened(calls),
+        [_observed("look", f"Order {at}", {"order_id": f"A-{at}"}, at=1.0 + at) for at in range(calls)],
+    )
+    _noting(runtime, ("crewai", "on"))
+    told = [Call(name="look", arguments={"order_id": f"A-{at}"}, result=f"Order {at}", at=1.0) for at in range(calls)]
+
+    assert len(_graded(runtime, told if listed else ())) == calls
+    notices = call_runner.tool_span_notices(runtime, _graded(runtime))
+    assert call_runner.TOOL_SPANS_LEFT_OUT not in {one["code"] for one in notices}
+
+
+def test_another_tracer_s_hand_off_mark_on_an_observer_s_call_stays(tmp_path: Path) -> None:
+    # Only what CrewAI's own span lent is put back.
+    runtime = _beside(tmp_path, "pass", [_observed("ask", "done", {"q": 1}), _observed("look", "x", at=3.0)])
+    _add(runtime, {"name": "ask", "arguments": '{"q": 1}', "output": "done", "source": "otel", "at": 1.0,
+                   "ended_at": 2.0, "event_id": "b1", "scope": "traceai_langchain", "delegated_to": "Billing"})
+
+    assert [(call.name, call.delegated_to) for call in _graded(runtime)] == [("ask", "Billing"), ("look", "")]
+
+
+def test_a_span_of_another_tracer_is_in_no_call_that_crewai_s_span_alone_saw(tmp_path: Path) -> None:
+    spans = """
+    other = trace.get_tracer("other")
+    with agent():
+        with tool("ask", "done", question="q"):
+            with other.start_as_current_span("run", attributes={KIND: "AGENT", "gen_ai.agent.name": "Billing"}):
+                with other.start_as_current_span("refund", attributes={KIND: "TOOL", "gen_ai.tool.name": "refund"}):
+                    pass
+    """
+    runtime = _beside(tmp_path, spans, [_observed("look", "x")])
+
+    assert sorted((call.name, call.parent_span_id) for call in _graded(runtime)) == [("look", ""), ("refund", "")]
+
+
 _IN_ANOTHER = """
 other = trace.get_tracer("traceai_langchain")
 def outer(name="look_up", back="from the other"):
@@ -4035,6 +4092,10 @@ def _lines_of(tmp_path: Path, spans: str) -> list[tuple]:
         ('with tool("look_up", "x", order_id="A-1"):\n    with tool("look_up", "y", order_id="A-1"): pass',
          [("look_up", "traceai_crewai", "y", "")]),
         ('with outer(back="1"):\n    with outer(back="2"): pass', [("look_up", "traceai_langchain", "2", "")]),
+        # A tracer named after CrewAI is no other framework's: the app's own.
+        ('with trace.get_tracer("App.CrewAI").start_as_current_span("look_up", attributes={'
+         'KIND: "TOOL", "gen_ai.tool.name": "look_up"}):\n    with tool("look_up", "y", order_id="A-1"): pass',
+         [("look_up", "traceai_crewai", "y", "")]),
         # Not the same tool, and not in it: a line each.
         ('with outer("ask"):\n    with tool("look_up", "y", order_id="A-1"): pass',
          [("look_up", "traceai_crewai", "y", ""), ("ask", "traceai_langchain", "from the other", "")]),
@@ -4042,12 +4103,23 @@ def _lines_of(tmp_path: Path, spans: str) -> list[tuple]:
          [("look_up", "traceai_crewai", "y", ""), ("look_up", "traceai_langchain", "from the other", "")]),
     ],
     ids=["CrewAI's in another's", "two of CrewAI's in another's", "another's in CrewAI's", "both CrewAI's",
-         "both another's", "another tool", "an agent between"],
+         "both another's", "in a tracer's named after CrewAI", "another tool", "an agent between"],
 )
 def test_a_crewai_span_inside_another_framework_s_span_of_the_call_is_not_its_line(
     tmp_path: Path, spans: str, written: list
 ) -> None:
     assert _lines_of(tmp_path, spans) == written
+
+
+def test_many_crewai_spans_in_another_framework_s_span_of_the_call_are_read_in_time(tmp_path: Path) -> None:
+    # Each span is asked about once a level: asked anew at every level, the work doubles with each.
+    deep = """
+        spans = [outer()] + [tool("look_up", str(at), order_id="A-1") for at in range(40)]
+        for one in spans: one.__enter__()
+        for one in reversed(spans): one.__exit__(None, None, None)
+    """
+    # `_run` stops the process after a minute.
+    assert _lines_of(tmp_path, deep) == [("look_up", "traceai_langchain", "from the other", "")]
 
 
 def test_what_ran_in_a_crewai_span_that_is_no_line_sits_in_the_line_of_the_call(tmp_path: Path) -> None:
