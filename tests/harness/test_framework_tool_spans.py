@@ -4535,6 +4535,9 @@ _LONG = "x" * 5000
         ({"input_value": json.dumps({"x": _LONG, "y": "[omitted]"})}, False, False),
         ({"input_value": json.dumps({"x": _LONG, "y": json.dumps({"z": "__REDACTED__"})})}, False, False),
         ({"input_value": "__REDACTED__"}, False, True),
+        # What is no text is never read.
+        ({"input_value": 7}, True, True),
+        ({"input_value": ["a", "b"]}, True, True),
         # An attribute that is there and empty is what was recorded.
         ({"input_value": ""}, False, False),
         ({"input_value": "{}"}, False, False),
@@ -4554,6 +4557,8 @@ def test_the_line_takes_the_arguments_of_crewai_s_span_where_its_own_are_missing
     [
         ({}, "from CrewAI"),
         ({"output_value": "x" * 5000}, "from CrewAI"),
+        ({"output_value": 42}, "from CrewAI"),
+        ({"output_value": True}, "from CrewAI"),
         ({"output_value": ""}, ""),
         ({"output_value": "__REDACTED__"}, "__REDACTED__"),
         ({"output_value": json.dumps([_LONG, "[omitted]"])}, None),
@@ -4583,7 +4588,9 @@ with bare(**%r):
          {"order_id": "A-1", "key": "[omitted]"}, True),
         # Neither has the arguments: no call with none.
         ("", {}, {}, True),
-        ("", {"input_value": "{}"}, {}, True),
+        # The other recorded that there are none, and CrewAI's span nothing.
+        ("", {"input_value": "{}"}, {}, False),
+        ('{"tool_name": "look_up", "tool_args": null}', {"input_value": "{}"}, {}, False),
         # A tool that takes no arguments.
         ('{"tool_name": "look_up", "tool_args": {}}', {}, {}, False),
         ('{"tool_name": "look_up", "tool_args": {}}', {"input_value": "{}"}, {}, False),
@@ -4611,6 +4618,155 @@ def test_the_call_of_a_span_that_never_ends_is_read(tmp_path: Path, beside: bool
     (standing,) = [one for one in records if one["name"] == "look_up"]
     assert (standing["scope"], standing["opened"]) == ("traceai_langchain", True)
     assert [call.name for call in _graded(runtime)] == ["check"] * beside + ["look_up"]
+
+
+@pytest.mark.parametrize("ends", [True, False], ids=["ended", "never ended"])
+@pytest.mark.parametrize(
+    ("kept", "more", "line", "told"),
+    [
+        # What CrewAI gave the model is in its own words, the other's span has the tool's or none.
+        ({}, {}, {"output": "Order: from CrewAI"}, ()),
+        ({"output_value": "mine"}, {}, {"output": "Order: from CrewAI"}, ()),
+        ({"input_value": '{"kwargs": {"id": 1}}'}, {}, {"output": "from CrewAI"}, ()),
+        ({}, {"fails": True}, {"output": "failed", "is_error": True}, ()),
+        ({"output_value": "mine"}, {}, {"output": "failed", "is_error": True}, ()),
+        ({}, {}, {"output": "Order: from CrewAI"}, [("look_up", {"order_id": "A-1"}, "Order: from CrewAI")]),
+        ({}, {}, {"output": "Order: from CrewAI"}, [("look_up", {"id": "A-1"}, {"found": True})]),
+    ],
+    ids=["its words", "both's words", "arguments of its own", "failed", "said to have failed", "listed", "listed its own way"],
+)
+def test_a_call_with_crewai_s_span_in_another_s_is_the_observer_s(
+    tmp_path: Path, kept: dict, more: dict, line: dict, told: list, ends: bool
+) -> None:
+    spans = "held = bare(**%r)\nheld.__enter__()\nwith inner(**%r): pass\n" % (kept, more)
+    spans += "held.__exit__(None, None, None)\n" if ends else ""
+    runtime = _beside(tmp_path, _IN_ANOTHER + _NOTHING_KEPT + spans + "import os\nos._exit(0)\n", [
+        {**_observed("look_up", "", at=time.time()), **line}, _observed("check", "ok", at=time.time()),
+    ])
+
+    def read(listed):
+        listed = [Call(name=name, arguments=dict(sent), result=back, at=1.0) for name, sent, back in listed]
+        return _graded(runtime, listed)
+
+    calls = read(told)
+    (tmp_path / "calls.jsonl").write_text("".join(
+        text + "\n" for text in (tmp_path / "calls.jsonl").read_text().splitlines() if '"crewai"' in text
+    ))
+    alone = read(told)
+
+    said = [sorted((call.name, repr(call.arguments), repr(call.result), call.ok) for call in of) for of in (calls, alone)]
+    assert said[0] == said[1]
+    assert _left_out(runtime, calls) == ""
+
+
+def test_a_call_of_the_app_s_own_is_counted_beside_one_with_crewai_s_span_in_another_s(tmp_path: Path) -> None:
+    # One whose span kept nothing takes the place of neither call that the observer recorded.
+    spans = _IN_ANOTHER + _NOTHING_KEPT + textwrap.dedent("""
+        with bare(): pass
+        with bare(input_value='{"order_id": "A-1"}'):
+            with inner("Order 1", "A-1"): pass
+        with bare(input_value='{"id": "A-2"}', output_value="Order 2"): pass
+    """)
+    lines = [_observed("look_up", f"Order {at}", {"order_id": f"A-{at}"}, at=float(at)) for at in (1, 2)]
+    calls = _graded(_beside(tmp_path, spans, lines))
+
+    assert sorted((call.arguments.get("order_id", ""), str(call.result or "")) for call in calls) == [
+        ("", ""), ("A-1", "Order 1"), ("A-2", "Order 2"),
+    ]
+
+
+def test_a_hand_off_s_first_line_stays_where_neither_that_stands_for_it_has_an_end(tmp_path: Path) -> None:
+    # A graph's hand-off tool with the worker in it: written as it starts, then as a control pass, which has no end.
+    _run(tmp_path, """
+        graph = {"langgraph_node": "tools", "langgraph_checkpoint_ns": "lead:1|tools:2"}
+        with span("graph", **{"gen_ai.span.kind": "CHAIN"}):
+            with span("tools", **{"gen_ai.span.kind": "CHAIN", **graph}):
+                with span("transfer_to_billing", **{
+                    "gen_ai.span.kind": "TOOL", "gen_ai.tool.name": "transfer_to_billing",
+                    "__handoff_destination": "Billing", **graph,
+                }):
+                    with span("Billing", **{"gen_ai.span.kind": "AGENT", "gen_ai.agent.name": "Billing"}):
+                        pass
+    """)
+    lines = [json.loads(line) for line in (tmp_path / "calls.jsonl").read_text().splitlines()]
+    opened = [line for line in lines if line.get("opened")]
+
+    (call,) = call_runner.collect_seam_calls(_runtime(tmp_path), None, ())
+
+    assert len(opened) == 2 and opened[0]["event_id"] == opened[1]["event_id"]
+    assert (call.delegated_to, call.transferred) == ("Billing", False)
+
+
+def test_a_span_that_gave_way_to_newer_ones_leaves_nothing_behind(tmp_path: Path) -> None:
+    _run(tmp_path, _CREWAI_SPANS + _IN_ANOTHER + _NOTHING_KEPT + textwrap.dedent("""
+        import gc, simulation_worker_events
+        simulation_worker_events._LIVE_SPANS_MAX = 5
+        held = [bare() for _ in range(40)]
+        for at in range(40):
+            one = bare(); one.__enter__()
+            with inner(): pass
+            held.append(one)
+        (kept,) = [one for one in gc.get_objects() if isinstance(one, simulation_worker_events._ToolSpans)]
+        with open(%r, "w") as out:
+            out.write(f"{len(kept._inside)} {len(kept._inner)} {len(kept._live)}")
+        import os
+        os._exit(0)
+    """) % str(tmp_path / "sizes"))
+    inside, inner, live = map(int, (tmp_path / "sizes").read_text().split())
+
+    assert inside <= live and inner <= live
+
+
+def test_crewai_s_tools_inside_one_another_are_each_written_however_many(tmp_path: Path) -> None:
+    records = _run(tmp_path, _CREWAI_SPANS + textwrap.dedent("""
+        from opentelemetry.trace import set_span_in_context
+        made, above = [], None
+        for at in range(1200):
+            name = "ab"[at % 2]
+            above = crewai.start_span("Tool.run", context=set_span_in_context(above) if above else None, attributes={
+                KIND: "TOOL", "gen_ai.tool.name": name, "input.value": "{}"})
+            made.append(above)
+        for one in reversed(made):
+            one.end()
+    """))
+
+    assert len(records) == 1200 and {one["name"] for one in records} == {"a", "b"}
+
+
+@pytest.mark.parametrize("ends", [True, False], ids=["ended", "still open"])
+def test_a_job_that_a_call_in_another_framework_s_span_started_is_its_hand_off(tmp_path: Path, ends: bool) -> None:
+    spans = _CREWAI_SPANS + _IN_ANOTHER + _NOTHING_KEPT + textwrap.dedent("""
+        held = bare("start_job")
+        held.__enter__()
+        with tool("start_job", "job-c", task="q"): pass
+        ENDS
+        root = trace.set_span_in_context(trace.INVALID_SPAN)
+        with other.start_as_current_span("coder", context=root, attributes={
+            KIND: "AGENT", "gen_ai.agent.name": "coder", "gen_ai.conversation.id": "job-c"}):
+            pass
+        import os
+        os._exit(0)
+    """).replace("ENDS", "held.__exit__(None, None, None)" if ends else "")
+    calls = call_runner.collect_seam_calls(_beside(tmp_path, spans[len(_CREWAI_SPANS):], []), None, ())
+
+    (job,) = [call for call in calls if call.delegated_to]
+    (launch,) = [call for call in calls if not call.delegated_to]
+    assert (job.name, job.delegated_to) == ("start_job", "coder")
+    assert job.runtime_ids["parent_event_id"] == launch.runtime_ids["event_id"]
+
+
+def test_a_run_that_is_not_the_call_claims_no_span(tmp_path: Path) -> None:
+    # The outer CrewAI span is of another tool, so what is in it is no run of the other framework's call.
+    spans = _IN_ANOTHER + _NOTHING_KEPT + textwrap.dedent("""
+        with bare():
+            with tool("wrap", "w"):
+                with inner("1", "A-1"): pass
+            with inner("2", "A-2"): pass
+    """)
+    calls = _graded(_beside(tmp_path, spans, []))
+
+    read = sorted((call.name, call.arguments.get("order_id", ""), str(call.result)) for call in calls)
+    assert read == [("look_up", "A-1", "1"), ("look_up", "A-2", "2"), ("wrap", "", "w")]
 
 
 def test_a_call_in_a_run_beside_the_one_that_is_the_call_sits_in_that_run(tmp_path: Path) -> None:
@@ -4833,6 +4989,16 @@ def test_a_crewai_span_that_a_listed_call_joined_is_not_said_to_be_left_out(
 
     assert (said[: len(left_out)] == left_out and bool(said) is bool(left_out)) and len(calls) == len(listed)
     assert [trace_row(call) for call in calls] == before
+
+
+def test_a_span_of_a_line_that_could_be_the_listed_one_is_not_said_to_be_left_out(tmp_path: Path) -> None:
+    lines = [_observed("look", f"Order {at}", {"order_id": f"A-{at}"}, at=float(at)) for at in (1, 2)]
+    runtime = _beside(tmp_path, _SEVERAL % "1, 2", lines)
+    told = [Call(name="look", arguments={"id": "A-2"}, result={"found": True}, at=1.0)]
+    calls = call_runner.collect_seam_calls(runtime, None, told)
+
+    # CrewAI reported both: what is in doubt is which of them the list names.
+    assert len(calls) == 1 and _left_out(runtime, calls) == ""
 
 
 def test_a_call_added_beside_the_list_is_not_said_to_be_left_out(tmp_path: Path) -> None:

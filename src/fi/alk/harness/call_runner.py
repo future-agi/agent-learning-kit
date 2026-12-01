@@ -3521,10 +3521,33 @@ def _merge_beside_observer(calls: list[Call], from_spans: list[Call], written: l
     that a list from elsewhere leaves out."""
     if _observed_by_crewai(written):
         # As each ended, so that what a span is joined with does not depend on the file's order.
-        from_spans = sorted(from_spans, key=_when_ended)
+        from_spans = sorted(_crewai_s_own(from_spans, written), key=_when_ended)
         joined, spans = _others_first(sorted(calls, key=_when_ended) if calls is written else calls, from_spans)
         return _lend_only(joined, spans, _lends_beside_observer, _unlisted(joined, written))
     return _merge_span_calls(calls, from_spans)
+
+
+class _Around(str):
+    """The name of another framework's tracer, whose span has CrewAI's of the same call in it: ``inside``, as a call."""
+
+    inside: Call
+
+
+class _Inside(str):
+    """The name of CrewAI's tracer, whose span was in another framework's of the same call."""
+
+
+def _crewai_s_own(from_spans: list[Call], written: list[Call]) -> list[Call]:
+    """The spans, with CrewAI's own in the place of another framework's that is around it, where the call is one the
+    observer recorded: its words are what CrewAI's span is compared with, whatever the other recorded of the call."""
+    around = [span for span in from_spans if isinstance(span.trace_mark, _Around)]
+    if not around:
+        return from_spans
+    observed = [call for call in graded_calls(written) if call.trace_mark == _CREWAI_OBSERVER]
+    crewai = [span for span in from_spans if _lends_beside_observer(span)]
+    theirs = _of_lines([*crewai, *(span.trace_mark.inside for span in around)], observed)
+    own = {id(span): span.trace_mark.inside for span in around if id(span.trace_mark.inside) in theirs}
+    return [own.get(id(span), span) for span in from_spans]
 
 
 def _when_ended(call: Call) -> tuple[float, float, str]:
@@ -3537,10 +3560,13 @@ def _others_first(calls: list[Call], from_spans: list[Call]) -> tuple[list[Call]
     still to be joined: none of those takes the place of another's. A hand-off mark or a parent that another's span
     lent takes no call out of the graded list. A call that it adds can still take out one whose mark and parent are its
     own, as it does with no observer."""
-    others = [span for span in from_spans if not _lends_beside_observer(span)]
+    # With them CrewAI's own of a call that another's span was around, so that no other span takes that call.
+    others = [span for span in from_spans if isinstance(span.trace_mark, _Inside) or not _lends_beside_observer(span)]
     graded = {id(call) for call in graded_calls(calls)}
     before = {id(call): _where(call) for call in calls}
     joined = list(_merged([*calls, *_of_another_call(calls, from_spans)], others))
+    apart = [call for call in joined if isinstance(call.trace_mark, _Inside)]
+    joined = [call for call in joined if not isinstance(call.trace_mark, _Inside)]
     # Once is enough: what is put back makes no other call a job (`_lend_only`).
     still = {id(call) for call in graded_calls(joined)}
     for call in joined:
@@ -3550,13 +3576,15 @@ def _others_first(calls: list[Call], from_spans: list[Call]) -> tuple[list[Call]
                 call.delegated_to = ""
             elif not parent:
                 call.runtime_ids = {key: value for key, value in call.runtime_ids.items() if key != "parent_event_id"}
-    return joined, [span for span in from_spans if _lends_beside_observer(span)]
+    crewai = (span for span in from_spans if _lends_beside_observer(span) and not isinstance(span.trace_mark, _Inside))
+    return joined, [*apart, *crewai]
 
 
 def _of_another_call(calls: list[Call], from_spans: list[Call]) -> list[Call]:
     """Other tracers' spans that none of the calls can be, by the time they ran (one process, one clock): each call of
     the tool has a CrewAI span that ran at another time, and nothing they recorded is the same."""
-    crewai = [span for span in from_spans if _lends_beside_observer(span)]
+    tools = {_tool_key(span.name) for span in from_spans if not _lends_beside_observer(span)}
+    crewai = [span for span in from_spans if _lends_beside_observer(span) and _tool_key(span.name) in tools]
     theirs = _of_lines(crewai, calls) if crewai and calls else set()
     ran: dict[str, list[Call]] = {}
     for span in crewai:
@@ -3734,6 +3762,63 @@ def tool_routes(contract: Mapping[str, Any]) -> dict[str, str]:
     }
 
 
+def _call_of(record: dict[str, Any], name: str) -> Call:
+    """The call that a line of the tool trace is of."""
+    arguments = record.get("arguments")
+    if isinstance(arguments, str) and not arguments.strip():
+        # A span that recorded no arguments.
+        arguments = {}
+    elif isinstance(arguments, str):
+        try:
+            arguments = _storable(json.loads(arguments))
+        except (ValueError, RecursionError):
+            arguments = {"raw": arguments}
+    if not isinstance(arguments, dict):
+        arguments = {}
+    output = record.get("output")
+    # The proxy's failure answer the agent's tool handed back as its value is a failed call, never a result.
+    failed = door_failure(_structured(output))
+    is_error = bool(record.get("is_error", False)) or failed is not None
+    raw_at = record.get("at")
+    result = None if is_error else _structured(output)
+    if record.get("source") == _SPAN_SOURCE:
+        if _langchain_arguments(arguments):
+            result = _unwrapped_result(result)
+        arguments = _unwrapped_arguments(arguments)
+    # Text read as JSON just now may hold what its own text did not.
+    arguments, result = _storable(arguments), _storable(result)
+    call = Call(
+        name=name,
+        arguments=arguments,
+        result=result,
+        ok=not is_error,
+        error=_storable(failed) or (str(output) if is_error and output is not None else None),
+        **tool_call_attribution(record),
+        runtime_ids=runtime_ids(record),
+        handoff=record.get("kind") == "handoff",
+        at=float(raw_at) if isinstance(raw_at, (int, float)) else 0.0,
+    )
+    ended = record.get("ended_at")
+    call.ended_at = float(ended) if isinstance(ended, (int, float)) else 0.0
+    mark = record.get("source")
+    call.source = evidence.SPAN if mark == _SPAN_SOURCE else evidence.TRACER
+    if call.source == evidence.TRACER and isinstance(mark, str):
+        call.trace_mark = mark
+    scope = record.get("scope")
+    if call.source == evidence.SPAN and isinstance(scope, str) and _TRACER_NAME.fullmatch(scope):
+        # Until the spans are joined (`_merged`).
+        call.trace_mark = scope
+    if record.get("source") == _SPAN_SOURCE and _framework_message(call.result):
+        # Only the framework's message object around the answer: nothing to hold against the call's own.
+        call.output_omitted = True
+    if isinstance(record.get("inside"), dict) and call.trace_mark:
+        around = _Around(call.trace_mark)
+        around.inside = _call_of({**record, **record["inside"], "scope": CREWAI_SCOPE, "inside": None}, name)
+        around.inside.trace_mark = _Inside(CREWAI_SCOPE)
+        call.trace_mark = around
+    return call
+
+
 def _read_file_tool_calls(
     runtime: EnvironmentRuntime, *, strict: bool = False, routes: Mapping[str, str] | None = None
 ) -> tuple[list[Call], list[Call]]:
@@ -3782,54 +3867,8 @@ def _read_file_tool_calls(
         if not isinstance(name, str) or not name:
             unreadable += 1
             continue
-        arguments = record.get("arguments")
-        if isinstance(arguments, str) and not arguments.strip():
-            # A span that recorded no arguments.
-            arguments = {}
-        elif isinstance(arguments, str):
-            try:
-                arguments = _storable(json.loads(arguments))
-            except (ValueError, RecursionError):
-                arguments = {"raw": arguments}
-        if not isinstance(arguments, dict):
-            arguments = {}
-        output = record.get("output")
-        # The proxy's failure answer the agent's tool handed back as its value is a failed call, never a result.
-        failed = door_failure(_structured(output))
-        is_error = bool(record.get("is_error", False)) or failed is not None
-        raw_at = record.get("at")
-        result = None if is_error else _structured(output)
+        call = _call_of(record, name)
         if record.get("source") == _SPAN_SOURCE:
-            if _langchain_arguments(arguments):
-                result = _unwrapped_result(result)
-            arguments = _unwrapped_arguments(arguments)
-        # Text read as JSON just now may hold what its own text did not.
-        arguments, result = _storable(arguments), _storable(result)
-        call = Call(
-            name=name,
-            arguments=arguments,
-            result=result,
-            ok=not is_error,
-            error=_storable(failed) or (str(output) if is_error and output is not None else None),
-            **tool_call_attribution(record),
-            runtime_ids=runtime_ids(record),
-            handoff=record.get("kind") == "handoff",
-            at=float(raw_at) if isinstance(raw_at, (int, float)) else 0.0,
-        )
-        ended = record.get("ended_at")
-        call.ended_at = float(ended) if isinstance(ended, (int, float)) else 0.0
-        mark = record.get("source")
-        call.source = evidence.SPAN if mark == _SPAN_SOURCE else evidence.TRACER
-        if call.source == evidence.TRACER and isinstance(mark, str):
-            call.trace_mark = mark
-        scope = record.get("scope")
-        if call.source == evidence.SPAN and isinstance(scope, str) and _TRACER_NAME.fullmatch(scope):
-            # Until the spans are joined (`_merged`).
-            call.trace_mark = scope
-        if record.get("source") == _SPAN_SOURCE:
-            if _framework_message(call.result):
-                # Only the framework's message object around the answer: nothing to hold against the call's own.
-                call.output_omitted = True
             (opened if record.get("opened") else from_spans).append(call)
             continue
         if record.get("source") != _LIVEKIT_HOOK_SOURCE:
@@ -3885,9 +3924,13 @@ def _read_file_tool_calls(
     # A worker still out when the process stopped: its hand-off has no end and no answer, never an invented return. Or a
     # call whose own span never ended, with what CrewAI's span inside it recorded.
     seen = {span.runtime_ids.get("event_id") for span in from_spans} - {None}
-    # Of several of one call the last: each was written knowing more than the one before.
-    last = {call.runtime_ids.get("event_id"): call for call in opened}
-    from_spans.extend(call for event_id, call in last.items() if event_id not in seen)
+    stands: dict[str | None, Call] = {}
+    for call in opened:
+        event_id = call.runtime_ids.get("event_id")
+        # The first of a call, unless what is inside it ended since: that one was written knowing more.
+        if event_id not in seen and (event_id not in stands or call.ended_at):
+            stands[event_id] = call
+    from_spans.extend(stands.values())
     if strict and unreadable and not calls and not from_spans:
         raise ToolCaptureFailed(
             f"tool_trace file has no readable record ({unreadable} unreadable)"
@@ -4079,8 +4122,16 @@ def tool_span_notices(
 
 def _left_out(calls: Sequence[Call], written: list[Call], from_spans: list[Call]) -> int:
     """How many of CrewAI's spans are none of the trial's calls. Nothing of the calls changes."""
-    joined = [dataclasses.replace(call, runtime_ids=dict(call.runtime_ids)) for call in calls]
-    return sum(map(_lends_beside_observer, _merged(*_others_first(joined or written, from_spans))))
+    from_spans = _crewai_s_own(from_spans, written)
+
+    def left(of: Sequence[Call]) -> int:
+        ours, spans = (
+            [dataclasses.replace(call, runtime_ids=dict(call.runtime_ids)) for call in some] for some in (of, from_spans)
+        )
+        return sum(map(_lends_beside_observer, _merged(*_others_first(ours, spans))))
+
+    # The spans of a line that a list from elsewhere may name match a call CrewAI reported, though no call is theirs.
+    return min(left(calls), left(written)) if calls else left(written)
 
 
 # Written by the agent's observer (`simulation_worker_events.HAND_OFF_UNRECORDED`) when a hand-off could not be kept.
