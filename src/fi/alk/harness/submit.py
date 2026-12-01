@@ -137,7 +137,8 @@ def _version_mismatch(exc: Exception) -> bool:
 def _report_version_mismatch(exc: Exception) -> None:
     # Render only version-shaped fields, never SDK exception text or response bodies.
     body = getattr(exc, 'body', {})
-    detail = body.get('details', body.get('detail', {})) if isinstance(body, dict) else {}
+    # The platform flattens error details into the body; older shapes nest them.
+    detail = body.get('details', body.get('detail', body)) if isinstance(body, dict) else {}
     def version(key):
         value = detail.get(key) if isinstance(detail, dict) else None
         return value if isinstance(value, str) and re.fullmatch(r'[0-9][0-9A-Za-z.+_-]{0,63}', value) else 'unknown'

@@ -77,14 +77,19 @@ def test_stale_bundle_prompts_and_defaults_to_fresh_in_ci_when_digest_differs(so
     assert 'warning: the source has changed since this bundle was built' in capsys.readouterr().out
 
 
-def test_version_mismatch_falls_back_to_fresh_build(source, tmp_path, bundle, capsys):
+@pytest.mark.parametrize('body', [
+    {'error': 'bundle_version_mismatch', 'details': {'expected': '3', 'got': '2'}},
+    # The live platform flattens HostedHarnessError details into the body.
+    {'error': 'bundle_version_mismatch', 'message': 'Rebuild', 'retryable': False, 'expected': '3', 'got': '2'},
+])
+def test_version_mismatch_falls_back_to_fresh_build(source, tmp_path, bundle, capsys, body):
     fake = BundleFake()
     create = fake.create
     attempted, keys = [], []
     class Conflict(Exception):
         status_code = 409
         code = 'bundle_version_mismatch'
-        body = {'error': code, 'details': {'expected': '3', 'got': '2'}}
+    Conflict.body = body
     def create_with_mismatch(**kwargs):
         attempted.append(kwargs['source']['kind'])
         keys.append(kwargs['options'].idempotency_key)
