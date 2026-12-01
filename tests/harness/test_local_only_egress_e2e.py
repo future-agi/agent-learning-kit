@@ -39,7 +39,18 @@ runpy.run_module('fi.alk.harness.cli', run_name='__main__')
 '''
 
 
-def run_cli(tmp_path, sink, flags):
+_RUN_SCRIPT = _SCRIPT.replace(
+    "simulation._run_one = scripted",
+    """from fi.alk.harness import run
+async def scripted_suite(scenarios, contract, destination, **kwargs):
+    return [Result(scenario=s.name, transcript='user: hello\\nagent: hello',
+                   checkpoints=[Checkpoint(name='reply', kind='state', passed=True)])
+            for s in scenarios]
+run.run_suite = scripted_suite""",
+)
+
+
+def run_cli(tmp_path, sink, flags, command='simulate'):
     artifacts = tmp_path / 'artifacts'
     artifacts.mkdir()
     source = tmp_path / 'agent'
@@ -58,11 +69,12 @@ def run_cli(tmp_path, sink, flags):
                OTEL_EXPORTER_OTLP_ENDPOINT=sink.url,
                AGENT_LEARNING_LEDGER_PATH=str(artifacts / 'ledger'),
                NO_PROXY='*', PYTHONPATH=str(Path(__file__).resolve().parents[2] / 'src'))
-    result = subprocess.run([sys.executable, '-c', _SCRIPT, 'simulate', '--name', 'scripted',
+    result = subprocess.run([sys.executable, '-c', _RUN_SCRIPT if command == 'run' else _SCRIPT, command, '--name', 'scripted',
                              '--out', str(artifacts), *flags], env=env,
                             capture_output=True, text=True, timeout=45)
     assert result.returncode == 0, result.stderr + result.stdout
-    assert list((artifacts / 'runs').glob('*/run.json'))
+    if command == 'simulate':
+        assert list((artifacts / 'runs').glob('*/run.json'))
     return artifacts
 
 
@@ -88,3 +100,17 @@ def test_telemetry_offline_writes_ledger_no_egress(tmp_path):
         rows = (artifacts / 'ledger' / 'runs.jsonl').read_text().splitlines()
         assert len(rows) == 1
         assert json.loads(rows[0])['phase'] == 'simulate'
+
+
+def test_run_auto_reports_and_local_only_does_not(tmp_path):
+    for name, flags in [('auto', []), ('local', ['--local-only'])]:
+        folder = tmp_path / name
+        folder.mkdir()
+        with Sink() as sink:
+            run_cli(folder, sink, flags, command='run')
+            requests = sink.requests()
+            if name == 'local':
+                assert requests == []
+            else:
+                assert any(r['method'] == 'POST' and r['path'].startswith('/simulate/api/alk-simulate/') for r in requests)
+                assert any(r['method'] == 'PATCH' and r['path'].endswith('/result/') for r in requests)

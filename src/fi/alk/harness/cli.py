@@ -677,6 +677,7 @@ async def _live(args: argparse.Namespace) -> int:
 
 
 async def _run(args: argparse.Namespace) -> int:
+    from . import platform
     from .run import run_suite
     from .run.grade import summarise
     from .world.snapshot import require_source_implementation
@@ -727,6 +728,14 @@ async def _run(args: argparse.Namespace) -> int:
     )
     print("\n" + summarise(results))
     print(f"\nspent: ${sum(result.spent_usd for result in results):.4f}")
+    reason = platform.configured()
+    if reason:
+        print(f"not reported to the platform: {reason}")
+    else:
+        _, said = platform.deliver(
+            results, chosen, destination, modality=contract.modality or "text"
+        )
+        print("\n".join(said))
     return 0 if all(result.passed for result in results) else 2
 
 
