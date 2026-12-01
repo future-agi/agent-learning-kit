@@ -55,7 +55,8 @@ from .folder import apply_setup, check_ready
 from .grounding import agent_source_root, policy_conflicts, resolve_sources, unresolved
 from .leaks import leaks
 from .proof_records import ControlResult, LeakRecord, PolicyCheck, SourceResult
-from .scenario import Scenario
+from .scenario import SOURCE_FIXTURE, Scenario
+from .source_grounding import reviewed_action_arguments, semantic_source_digest
 from .understand import load
 from .world.runtime import (
     REQUEST_NOT_ACCEPTED,
@@ -153,6 +154,7 @@ class Proof:
     """Whether a scenario holds up, and what happened when it was tried."""
 
     deferred: bool = False
+    reviewed_source_digest: str = ""
     ready: bool = False
     solvable: bool = False
     vacuous: bool = True
@@ -1689,9 +1691,15 @@ def _with_one_wrong(scenario: Scenario) -> list[tuple[str, list[Any], bool]]:
     sets that argument again (a draft the solution itself corrects)."""
     steps = list(getattr(scenario, "solution", None) or ())
     wrong = []
+    case = (getattr(scenario, "fixture", None) or {}).get(SOURCE_FIXTURE) or {}
     for at, step in enumerate(steps):
+        approved = reviewed_action_arguments(case, step.arguments) if isinstance(case, dict) else set()
         for name in step.fixed or ():
-            other = _other_value(step.arguments.get(name))
+            value = step.arguments.get(name)
+            if name in approved and isinstance(value, str) and value and value[-1].isascii() and value[-1].isdigit():
+                other = value[:-1] + str((int(value[-1]) + 1) % 10)
+            else:
+                other = _other_value(value)
             if other is None:
                 continue
             changed = _with_value(step, name, other)
@@ -1777,9 +1785,12 @@ def prove(
     case's controls; None uses the harness judge. `conflict_judge(expected, rule) -> (conflict, why)`
     decides whether a cited rule contradicts the expected outcome; None uses the harness judge.
     `agent_tools` are the tools the agent version under test has, when known; None skips that check."""
+    case = (getattr(scenario, "fixture", None) or {}).get(SOURCE_FIXTURE)
+    # The digest binds the scenario as written, before a run with actors off strips them.
+    source_digest = semantic_source_digest(case, scenario) if isinstance(case, dict) else ""
     if not actors_on(current_actors_switch()):
         scenario = without_actors(scenario)
-    proof = Proof(case_goals=list(case_goals), as_written=as_written)
+    proof = Proof(case_goals=list(case_goals), as_written=as_written, reviewed_source_digest=source_digest)
     if agent_tools is not None:
         proof.missing_tools = sorted({str(step.tool) for step in scenario.solution} - set(agent_tools))
     if contract is None:
@@ -1870,7 +1881,7 @@ def prove(
             proof.broken = [ready.said]
         return proof
     proof.ready = True
-    if postgres_only & {str(step.tool) for step in scenario.solution}:
+    if postgres_only and postgres_only & {str(step.tool) for step in scenario.solution}:
         proof.postgres_only = True
         return proof
 

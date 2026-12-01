@@ -462,6 +462,13 @@ jobs:
           tests/test_release_workflow.py
           tests/test_e2b_template_build_id.py
           tests/test_release_pr_step.py
+          tests/test_source_scenarios.py
+          tests/test_reviewed_design_sources.py
+          tests/test_connected_reviewed_sources.py
+          tests/test_genuine_agent_source_scenarios.py
+          tests/test_environment_source_audiences.py
+          tests/test_environment_inputs.py
+          tests/test_environment_source_transport.py
           tests/episode
       - name: Run the LiveKit reference on the version it pins, failing if it skips
         if: matrix.dependencies == 'minimum-livekit'
