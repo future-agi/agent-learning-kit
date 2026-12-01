@@ -736,6 +736,83 @@ def test_spawn_source_process_keeps_capability_endpoint_over_pasted_env_secret(
     assert captured["TOOLS_API_URL"] == "http://localhost:15101"
 
 
+@pytest.mark.parametrize("saved", [True, False])
+@pytest.mark.parametrize(
+    "template, expected",
+    [
+        ("{{WORLD_DATABASE_URL}}", "postgresql://localhost:15432/w0"),
+        ("{{CACHE_URL}}/2", "redis://localhost:16379/2"),
+    ],
+)
+def test_spawn_source_process_keeps_a_variable_set_from_an_endpoint_over_a_saved_value(
+    tmp_path: Path, template: str, expected: str, saved: bool
+) -> None:
+    process = _source_process(
+        secret_purposes=["target_provider"], environment={"STORE_URL": template}
+    )
+    captured = _spawned_environment(
+        process, tmp_path, {"STORE_URL": "store://saved", "KEY": "saved"} if saved else {}
+    )
+
+    assert captured["STORE_URL"] == expected
+    # Any other saved value still reaches the process.
+    assert captured.get("KEY") == ("saved" if saved else None)
+
+
+def test_spawn_source_process_keeps_what_an_endpoint_s_own_variable_adds(
+    tmp_path: Path,
+) -> None:
+    # A Redis database number is the source's own, so the address does not drop it.
+    process = _source_process(
+        secret_purposes=["target_provider"], environment={"CACHE_URL": "{{CACHE_URL}}/2"}
+    )
+
+    captured = _spawned_environment(process, tmp_path, {"CACHE_URL": "redis://saved"})
+
+    assert captured["CACHE_URL"] == "redis://localhost:16379/2"
+
+
+@pytest.mark.parametrize("value", ["", "plain", "{{WORLD_INDEX}}", "{{WORLD_DIR}}"])
+def test_spawn_source_process_lets_a_saved_value_replace_one_no_endpoint_makes(
+    tmp_path: Path, value: str
+) -> None:
+    process = _source_process(
+        secret_purposes=["target_provider"], environment={"NAME": value}
+    )
+
+    captured = _spawned_environment(process, tmp_path, {"NAME": "saved"})
+
+    assert captured["NAME"] == "saved"
+
+
+def _spawned_environment(
+    process: SourceProcess, tmp_path: Path, saved: dict[str, str]
+) -> dict[str, str]:
+    captured: dict[str, str] = {}
+
+    def runner(argv, *, cwd, env, log_path, user=None, group=None):
+        del argv, cwd, log_path, user, group
+        captured.update(env)
+        return FakeHandle()
+
+    pr.spawn_source_process(
+        process,
+        build_dir=tmp_path / "build",
+        world_dir=tmp_path / "world",
+        world_index=0,
+        port_plan=_solo_port_plan(process.name),
+        configuration_addresses={
+            "WORLD_DATABASE_URL": "postgresql://localhost:15432/w0",
+            "CACHE_URL": "redis://localhost:16379",
+            "TOOLS_API_URL": "http://localhost:15101",
+        },
+        secret_values=saved,
+        secret_purposes=dict.fromkeys(saved, "target_provider"),
+        runner=runner,
+    )
+    return captured
+
+
 def test_select_process_secrets_hard_excludes_source_checkout_even_if_claimed() -> None:
     """F13, p5-round1-review: §1 states `source_checkout` is gateway-only and never uploaded to
     the guest — preflight's `secret_unclaimed`/`secret_missing` pair is scoped to
