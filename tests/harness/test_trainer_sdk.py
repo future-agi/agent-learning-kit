@@ -540,3 +540,71 @@ def test_only_a_503_marked_starting_is_a_wait() -> None:
     assert _requests_transport(plain).request("GET", "u", headers={})[0] == 503
     with pytest.raises(ActionAmbiguous):
         list(_requests_transport(plain).stream("POST", "u", headers={}))
+
+
+# --- the simulated person ending the conversation ----------------------------------------
+
+
+def _customer_leaves(reward: float | None = 1.0, graded: bool = True) -> list[tuple[str, str]]:
+    """The `say` that makes the simulated person leave: the server grades it on the spot."""
+    grading = {
+        "graded": graded,
+        "status": "passed" if graded else "errored",
+        "code": None if graded else "judge_undecided",
+        "detail": None,
+        "reward_definition": "futureagi.reward.v1",
+        "provenance": {"task": "h1", "split": "train"},
+    }
+    return [
+        ("task_id", "ignored"),
+        _end(_ok({"customer": "Thanks, that's all.", "conversation_ended": True},
+                 metadata={"futureagi_grading": grading}, reward=reward, finished=True)),
+    ]
+
+
+def test_when_the_customer_leaves_finish_returns_that_reward_without_asking_again() -> None:
+    """Found by the first real run: the reward arrived on the last `say` and was thrown away,
+    then `finish()` called the terminal tool, which the finished episode refused."""
+    transport = _Transport()
+    transport.scripted = [_customer_leaves(reward=1.0)]
+    with _open(transport) as open_episode:
+        said = open_episode.say("I have cancelled it.")
+        assert said.finished is True
+        assert said.output["customer"] == "Thanks, that's all."
+        result = open_episode.finish()
+    assert (result.reward, result.graded, result.usable) == (1.0, True, True)
+    assert result.reward_definition == "futureagi.reward.v1"
+    assert result.provenance == {"task": "h1", "split": "train"}
+    assert TERMINAL not in [stream["name"] for stream in transport.streams]
+    assert any(url.endswith("/delete") for url in transport.urls), "the world is still released"
+
+
+def test_an_ungraded_ending_from_the_customer_is_still_no_label() -> None:
+    transport = _Transport()
+    transport.scripted = [_customer_leaves(reward=None, graded=False)]
+    with _open(transport) as open_episode:
+        open_episode.say("Done.")
+        result = open_episode.finish()
+    assert result.reward is None and result.usable is False
+    assert result.grading_code == "judge_undecided"
+
+
+def test_acting_after_the_customer_left_is_refused_with_how_to_continue() -> None:
+    transport = _Transport()
+    transport.scripted = [_customer_leaves()]
+    with _open(transport) as open_episode:
+        open_episode.say("Done.")
+        with pytest.raises(TrainerError, match="call finish"):
+            open_episode.call("refund", order_id="ORD-1041")
+        open_episode.finish()
+
+
+def test_the_terminal_tool_result_carries_the_reward_definition_and_provenance() -> None:
+    transport = _Transport(grading={
+        "graded": True, "status": "passed", "reward_definition": "futureagi.reward.v1",
+        "provenance": {"task": "h1", "split": "train"},
+    })
+    with _open(transport) as open_episode:
+        result = open_episode.finish()
+    assert result.reward_definition == "futureagi.reward.v1"
+    assert result.provenance == {"task": "h1", "split": "train"}
