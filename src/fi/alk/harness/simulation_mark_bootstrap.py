@@ -544,6 +544,8 @@ def _patch_proxy(module) -> None:
 # this process turned on, written once when the framework is imported, so a framework that wrote no
 # span can be told from one that was never observed.
 _OBSERVING = ".observing"
+# The frameworks whose instrumentor did not turn on in this process.
+_DECLINED = set()
 
 
 def _observing(framework: str, state: str) -> None:
@@ -562,29 +564,76 @@ def _observing(framework: str, state: str) -> None:
 def _instrument(module, target) -> None:
     """Turn on the framework's instrumentor unless the process already has; it reads the global provider per span."""
     name, attribute = target
+    if os.environ.get("OTEL_SDK_DISABLED", "").strip().lower() == "true":
+        # The process turned OpenTelemetry's SDK off, so no span would come.
+        _declined(module)
+        return
     if name in sys.modules:
         # The process imports the instrumentor itself, and this framework import is part of
-        # that: it instruments with its own settings.
-        _observing(module.__name__, "process_own")
+        # that: it instruments with its own settings. One that did not turn on for the hook is there already.
+        if module.__name__ not in _DECLINED:
+            _observing(module.__name__, "process_own")
         return
     try:
-        instrumentor = getattr(importlib.import_module(name), attribute)()
+        cls = getattr(importlib.import_module(name), attribute)
     except ImportError:
         # The build could not install it: this framework's calls go unobserved, and the log says so.
         _write("unobserved " + module.__name__ + ", its instrumentor is not installed")
         _observing(module.__name__, "not_installed")
         return
-    if getattr(instrumentor, "is_instrumented_by_opentelemetry", False):
-        _observing(module.__name__, "on")
+    except Exception:
+        _declined(module)
         return
-    instrumentor.instrument()
+    try:
+        instrumentor = cls()
+        if getattr(instrumentor, "is_instrumented_by_opentelemetry", False):
+            _observing(module.__name__, "on")
+            return
+        instrumentor.instrument()
+        # OpenTelemetry's base class declines without raising when the distribution it names is not installed. One
+        # that keeps no such flag is taken at its word.
+        on = getattr(instrumentor, "is_instrumented_by_opentelemetry", True)
+    except Exception:
+        on = False
+    if not on:
+        _declined(module)
+        _note_if_turned_on(cls, module)
+        return
     _observing(module.__name__, "on")
-    _yield_to_process(type(instrumentor))
+    _yield_to_process(cls)
     serialiser = _SERIALISERS.get(name)
     if serialiser is not None:
         _guard_serialiser(*serialiser)
     if module.__name__ == "agents":
         _keep_agents_processors()
+
+
+def _declined(module) -> None:
+    _DECLINED.add(module.__name__)
+    _write("unobserved " + module.__name__ + ", its instrumentor did not turn on")
+    _observing(module.__name__, "not_on")
+
+
+def _note_if_turned_on(cls, module) -> None:
+    """Note it when the process later turns on, itself, an instrumentor that did not turn on for the hook."""
+    original = getattr(cls, "instrument", None)
+    if original is None or getattr(original, _PATCHED, False):
+        return
+    noted = []
+
+    def instrument(self, *args, __original=original, **kwargs):
+        result = __original(self, *args, **kwargs)
+        try:
+            if not noted and getattr(self, "is_instrumented_by_opentelemetry", False):
+                noted.append(True)
+                _observing(module.__name__, "process_own")
+        except Exception:
+            pass
+        return result
+
+    functools.update_wrapper(instrument, original)
+    setattr(instrument, _PATCHED, True)
+    cls.instrument = instrument
 
 
 # Instrumentor helpers whose failure to serialise an object into a span would fail the app's call.
