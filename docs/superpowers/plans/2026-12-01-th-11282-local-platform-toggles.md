@@ -646,4 +646,4 @@ Local session records gain `where: "local" | "platform"`, `bundle_digest` and, f
   - Django checks the `environment-bundle/` subtree.
   - After re-certification, the sandbox fails with `bundle_changed_by_certification` unless the certified bundle's digest equals the uploaded digest. This keeps "the exact local bundle runs".
   - Affects E2, E3, E4 and F2.
-- **2026-12-01, phase A:** the simulation-mark hook is dropped only for an explicit `off`/`offline`, not for missing keys. Hosted sandboxes never carry `FI_*` keys.
+- **2026-12-01, phase A:** the simulation-mark hook is dropped only for an explicit `off` (not `offline`, not missing keys): hosted sandboxes never carry `FI_*` keys and may queue sync locally. `HARNESS_OBSERVABILITY=off` only turns off ALK tracing; it does not force telemetry `off`, because the platform sets it in every hosted sandbox (`hosted_harness_gateway.py:707`).

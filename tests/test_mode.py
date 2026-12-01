@@ -18,15 +18,16 @@ def test_alk_env_beats_legacy():
     assert resolve(environ={"ALK_TELEMETRY": "on", "AGENT_LEARNING_TELEMETRY": "off"}).telemetry is Telemetry.ON
 
 
-@pytest.mark.parametrize("name,value", [
-    ("AGENT_LEARNING_TELEMETRY", "off"),
-    ("HARNESS_OBSERVABILITY", "off"),
-    ("HARNESS_OBSERVABILITY", "0"),
-])
-def test_legacy_off_switches_force_off(name, value):
-    mode = resolve(environ={name: value})
+def test_legacy_off_switch_forces_off():
+    mode = resolve(environ={"AGENT_LEARNING_TELEMETRY": "off"})
     assert mode.telemetry is Telemetry.OFF
-    assert mode.decided_by["telemetry"] == name
+    assert mode.decided_by["telemetry"] == "AGENT_LEARNING_TELEMETRY"
+
+
+@pytest.mark.parametrize("value", ["off", "0"])
+def test_harness_observability_only_controls_tracing(value):
+    # The platform sets it off in every hosted sandbox; it must not switch off the mark hook or reporting.
+    assert resolve(environ={"HARNESS_OBSERVABILITY": value}).telemetry is Telemetry.AUTO
 
 
 def test_sync_local_maps_to_offline():

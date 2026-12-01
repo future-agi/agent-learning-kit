@@ -59,7 +59,7 @@ def resolve(
         value = argument if argument is not None else source.get(variable)
         origin = "argument" if argument is not None else variable
         if value is None and name == "telemetry":
-            for legacy in ("AGENT_LEARNING_TELEMETRY", "HARNESS_OBSERVABILITY"):
+            for legacy in ("AGENT_LEARNING_TELEMETRY",):  # HARNESS_OBSERVABILITY gates tracing only
                 if source.get(legacy, "").strip().lower() in {"off", "0", "false"}:
                     value, origin = "off", legacy
                     break

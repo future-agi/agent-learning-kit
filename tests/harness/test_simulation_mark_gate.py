@@ -42,3 +42,12 @@ def test_mark_hook_injected_without_fi_keys_as_hosted_sandboxes_run(tmp_path, mo
         **_EXPORT, "OTEL_EXPORTER_OTLP_ENDPOINT": "http://localhost:9",
     })
     assert (captured["world_dir"] / "sitecustomize.py").exists()
+
+
+def test_mark_hook_kept_when_sync_is_only_queued_locally(tmp_path, monkeypatch):
+    monkeypatch.delenv("ALK_TELEMETRY", raising=False)
+    monkeypatch.setenv("AGENT_LEARNING_SYNC", "local")  # offline: queue the ledger, not drop customer spans
+    captured = _spawn(tmp_path, _source_process(), {
+        **_EXPORT, "OTEL_EXPORTER_OTLP_ENDPOINT": "http://localhost:9",
+    })
+    assert (captured["world_dir"] / "sitecustomize.py").exists()

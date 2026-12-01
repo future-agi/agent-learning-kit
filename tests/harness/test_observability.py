@@ -2090,3 +2090,11 @@ def test_auto_cli_traces_only_when_enabled(tmp_path, monkeypatch, telemetry, wor
     else:
         begin.assert_not_called()
         end.assert_not_called()
+
+
+def test_harness_observability_off_still_disables_tracing(monkeypatch):
+    monkeypatch.setenv("FI_API_KEY", "k")
+    monkeypatch.setenv("FI_SECRET_KEY", "s")
+    monkeypatch.setenv("ALK_TELEMETRY", "auto")
+    monkeypatch.setenv("HARNESS_OBSERVABILITY", "off")
+    assert observability.enabled() is False
