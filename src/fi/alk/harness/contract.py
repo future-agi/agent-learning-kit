@@ -23,7 +23,15 @@ import typing
 from pathlib import Path
 from typing import Any, Literal, NamedTuple
 
-from pydantic import BaseModel, Field, field_validator, model_serializer, model_validator
+from pydantic import (
+    BaseModel,
+    Field,
+    TypeAdapter,
+    ValidationError,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
 from pydantic.json_schema import SkipJsonSchema
 
 from fi.simulate.agent.wrappers.http_events import (
@@ -207,6 +215,8 @@ class ToolSpec(BaseModel):
     arg_values: dict[str, Any] = Field(default_factory=dict)
     # The unit or format a field is written in, where the name alone does not say: `timeout` -> "milliseconds".
     arg_units: dict[str, str] = Field(default_factory=dict)
+    arg_required: list[str] = Field(default_factory=list)
+    arg_bounds: dict[str, dict[str, int | float]] = Field(default_factory=dict)
     # What the tool hands back, by output field: its type and, where the name does not say it, its unit or format.
     returns: dict[str, str] = Field(default_factory=dict)
     # The world's tables the tool reads, and the ones it adds to, changes or deletes from, declared from its code.
@@ -230,12 +240,31 @@ class ToolSpec(BaseModel):
     effects: str = ""
     inputs_from: dict[str, str] = Field(default_factory=dict)
 
+    @field_validator("arg_bounds", mode="before")
+    @classmethod
+    def _numeric_bounds(cls, value: Any) -> dict[str, dict[str, int | float]]:
+        if not isinstance(value, dict):
+            return {}
+        bounds: dict[str, dict[str, int | float]] = {}
+        for argument, bound in value.items():
+            if not isinstance(bound, dict):
+                continue
+            kept = {
+                side: bound[side]
+                for side in ("min", "max")
+                if isinstance(bound.get(side), (int, float))
+                and not isinstance(bound.get(side), bool)
+            }
+            if kept:
+                bounds[str(argument)] = kept
+        return bounds
+
     @model_serializer(mode="wrap")
-    def _omit_unset_world_free(self, handler: Any) -> dict[str, Any]:
-        # A tool not declared world-free, or with no record refusal, writes the same bytes as before those fields
-        # existed, so no contract's fingerprint changes for it.
+    def _omit_unset_fields(self, handler: Any) -> dict[str, Any]:
+        # A tool with none of these fields set writes the same bytes as before those fields existed, so no
+        # contract's fingerprint changes for it.
         data = handler(self)
-        for field in ("world_free", "refusals"):
+        for field in ("arg_required", "arg_bounds", "world_free", "refusals"):
             if not data.get(field):
                 data.pop(field, None)
         return data
@@ -342,10 +371,16 @@ class RuleSource(BaseModel):
 
 
 class ModelSource(BaseModel):
-    """The model the agent talks to the person with, and the line its name is written on."""
+    """The model the agent talks to the person with, and the line its name is written on.
+
+    When the code reads the model from an environment variable, ``setting`` is that variable's
+    name in capitals and the statement the cited line starts reads it; ``name`` is then only the
+    default written for it there (empty when there is none), not the model the customer's run
+    uses."""
 
     provider: str = ""
     name: str = ""
+    setting: str = ""
     path: str = ""
     line: int = 0
 
@@ -354,6 +389,15 @@ class ModelSource(BaseModel):
     def _bare_name(cls, value: Any) -> Any:
         # A bare string is the name alone; the save then asks for path and line.
         return {"name": value} if isinstance(value, str) else value
+
+    @model_serializer(mode="wrap")
+    def _omit_absent_setting(self, handler: Any) -> dict[str, Any]:
+        # A model read with no setting writes the same bytes as before the field existed, so its
+        # setup fingerprint is unchanged.
+        data = handler(self)
+        if not data.get("setting"):
+            data.pop("setting", None)
+        return data
 
 
 class DataStore(BaseModel):
@@ -938,9 +982,13 @@ class Runtime(BaseModel):
     # an otherwise unambiguous Node repository fail the generated-runtime admission path.
     language: str = Field(
         default="",
-        description="Source language. Native process supports Python or Bun with a "
-        "source-declared exact packageManager version and one root bun.lock or bun.lockb. "
-        "Bun requires a matching image toolchain and HTTP command.",
+        description="Source language. Native process supports Python, Bun or Node. Bun needs "
+        "a source-declared exact packageManager bun@x.y.z with one root bun.lock or bun.lockb "
+        "and that exact Bun version in the image. Node supports one npm package: runtime.workdir "
+        "holds package.json with an exact packageManager npm@x.y.z and package-lock.json; npm or "
+        "pnpm workspaces, pnpm and yarn are refused. Node installs without lifecycle scripts and "
+        "runs on the image's Node 22 whatever version the source asks for. Both need an HTTP "
+        "command whose first argument is bun or node.",
     )
     version: str = ""
     install: str = Field(
@@ -1268,18 +1316,53 @@ def _reached(one: Dependency) -> str:
     return "; ".join(said)
 
 
+def field_value(payload: Any, field: str) -> Any:
+    """A field's value in a payload under its own name or the first alias that has one, as
+    AgentContract reads it, or None."""
+    if not isinstance(payload, dict):
+        return None
+    for key in (field, *_ALIASES.get(field, ())):
+        value = payload.get(key)
+        if value:
+            return value
+    return None
+
+
 def prompt_quote(payload: Any) -> str:
     """The quote of the prompt as AgentContract reads it from a payload: under its own name or
     the first alias that has one, a list joined by lines. The save holds it before validating."""
-    if not isinstance(payload, dict):
+    value = field_value(payload, "system_prompt_excerpt")
+    if not value:
         return ""
-    for key in ("system_prompt_excerpt", *_ALIASES["system_prompt_excerpt"]):
-        value = payload.get(key)
-        if value:
-            if isinstance(value, list):
-                return "\n".join(str(item) for item in value)
-            return value if isinstance(value, str) else str(value)
-    return ""
+    if isinstance(value, list):
+        return "\n".join(str(item) for item in value)
+    return value if isinstance(value, str) else str(value)
+
+
+def has_text(value: Any) -> bool:
+    """Whether a value holds any text that is not blank: a blank string, or a list of them,
+    holds none."""
+    if isinstance(value, str):
+        return bool(value.strip())
+    if isinstance(value, (list, tuple)):
+        return any(has_text(item) for item in value)
+    return bool(value)
+
+
+_FLAG = TypeAdapter(bool)
+
+
+def conversational_flag(payload: Any) -> bool:
+    """Whether a payload's agent is conversational, as AgentContract reads the flag: absent or
+    null is its default, true, and "false", "no", "0" or "off" read as false. A value it can't
+    read as either is taken as true here; the save refuses it."""
+    value = payload.get("conversational") if isinstance(payload, dict) else None
+    if value is None:
+        return True
+    try:
+        return _FLAG.validate_python(value)
+    except ValidationError:
+        return True
 
 
 class AgentContract(BaseModel):
@@ -1481,6 +1564,14 @@ class AgentContract(BaseModel):
                         ("effects", tool.effects),
                         ("arguments from", ", ".join(f"{arg} <- {source}" for arg, source in tool.inputs_from.items())),
                         ("units", ", ".join(f"{arg} in {unit}" for arg, unit in sorted(tool.arg_units.items()))),
+                        ("required", ", ".join(tool.arg_required)),
+                        (
+                            "limits",
+                            ", ".join(
+                                f"{arg} " + " ".join(f"{side} {bound[side]}" for side in ("min", "max") if side in bound)
+                                for arg, bound in sorted(tool.arg_bounds.items())
+                            ),
+                        ),
                         ("returns", ", ".join(f"{field}: {kind}" for field, kind in tool.returns.items())),
                         ("reads tables (declared)", ", ".join(tool.tables_read)),
                         ("changes tables (declared)", ", ".join(tool.tables_changed)),
@@ -1573,6 +1664,13 @@ class AgentContract(BaseModel):
             parts.append(
                 "REAL USE CASES (what this agent is actually for):\n  - "
                 + "\n  - ".join(self.real_use_cases)
+            )
+        if self.amendments:
+            parts.append(
+                "CHANGED SINCE THE AGENT WAS READ (these win over THE AGENT'S OWN PROMPT: a use "
+                "case or rule removed here is not tested, and a rule reworded here is tested as "
+                "reworded, even where the prompt still says otherwise):\n  - "
+                + "\n  - ".join(self.amendments)
             )
         if self.tool_entrypoints:
             parts.append(
@@ -1733,6 +1831,8 @@ KEPT_AS_WRITTEN = (
     "ToolSpec.arg_units",
     # The world answers with these as written.
     "ToolSpec.arg_values",
+    "ToolSpec.arg_required",
+    "ToolSpec.arg_bounds",
     "ToolSpec.requires",
     "ToolSpec.inputs_from",
     # Names of the world's tables, matched against the tables a proof run changed
@@ -2112,6 +2212,25 @@ def validate_contract(contract: AgentContract) -> list[str]:
         if unknown_units:
             problems.append(
                 f"tool[{tool.name}]:units-for-unknown-args:{','.join(unknown_units)}"
+            )
+        unknown_required = sorted(set(tool.arg_required) - set(tool.args))
+        if unknown_required:
+            problems.append(
+                f"tool[{tool.name}]:required-unknown-args:{','.join(unknown_required)}"
+            )
+        unknown_bounds = sorted(set(tool.arg_bounds) - set(tool.args))
+        if unknown_bounds:
+            problems.append(
+                f"tool[{tool.name}]:bounds-for-unknown-args:{','.join(unknown_bounds)}"
+            )
+        inverted = sorted(
+            arg
+            for arg, bound in tool.arg_bounds.items()
+            if "min" in bound and "max" in bound and bound["min"] > bound["max"]
+        )
+        if inverted:
+            problems.append(
+                f"tool[{tool.name}]:bounds-min-above-max:{','.join(inverted)}"
             )
         for refusal in tool.refusals:
             if refusal.argument not in tool.args:

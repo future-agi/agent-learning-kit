@@ -44,7 +44,7 @@ from . import outbound as ob
 from . import user_files
 from .actors import ACTOR_RULES_FILE, ACTORS_FILE
 from .backends import GOOGLE_ADK_APPROVAL_ENV
-from .bundle_v2 import BundleV2Error, EnvironmentBundleV2, RuntimeKindV2, load_bundle_v2
+from .bundle_v2 import BUNDLE_V2_MANIFEST, BundleV2Error, EnvironmentBundleV2, RuntimeKindV2, load_bundle_v2
 from .compose_broker import BrokerError, ComposeBrokerClient
 from .framework_detection import FrameworkFolders, framework_folders_for
 from .hosted_compose_bootstrap import initialize_hosted_compose
@@ -334,6 +334,18 @@ def peek_secret_values_for_purpose(
         for alias, value in raw.items()
         if secret_purposes.get(str(alias)) == purpose
     }
+
+
+def require_deferred_agent_settings(manifest: EnvironmentBundleV2, target_values: dict[str, str]) -> None:
+    from .secrets import process_secret_environment_names, target_provider_environment
+
+    required = manifest.metadata.get("deferred_agent_settings", [])
+    supplied = process_secret_environment_names(
+        name for name, value in target_provider_environment(target_values).items() if value.strip()
+    )
+    missing = sorted(set(required) - supplied)
+    if missing:
+        raise PreflightError("target_runtime_configuration_missing", ", ".join(missing))
 
 
 def peek_target_provider_secret_values(
@@ -734,6 +746,15 @@ def row_counts_for_capability(
     )
 
 
+def _composed_from_release(bundle_dir: Path) -> bool:
+    """Whether this sealed bundle was composed from environment and suite releases (`releases.compose_bundle`)."""
+    try:
+        body = json.loads((bundle_dir / BUNDLE_V2_MANIFEST).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return False
+    return (body.get("provenance") or {}).get("source_kind") == "release"
+
+
 class ProcessWorldFactory:
     """Builds a real `HostedWorld` over the runtime's postgres endpoint. `AttachedPostgresStore`
     (not the bare `PostgresStore`) is the correct base here — it takes a raw DSN and never manages
@@ -745,6 +766,9 @@ class ProcessWorldFactory:
 
         self._work_directory = work_directory
         self._observations = load_observations(bundle_dir)
+        # A release's scenario code is authored with its environment, so it runs isolated; a
+        # submitted agent's runs as it always did.
+        self._from_release = bundle_dir is not None and _composed_from_release(bundle_dir)
 
     async def create(self, runtime: EnvironmentRuntime, *, rng: random.Random) -> World:
         from .world.observation import http_endpoints
@@ -763,6 +787,7 @@ class ProcessWorldFactory:
             workspace_roots=runtime.metadata.get("workspace_roots", {}),
             endpoints=http_endpoints(runtime),
             observations=self._observations,
+            isolated=self._from_release,
         )
 
 
@@ -1557,6 +1582,15 @@ class OutboundAdapter:
         )
         # Sent as the call starts, not with its receipt: the platform shows the call under way, and a stop's seal
         # wait knows it is in flight.
+        await self.aflush_events()
+
+    async def call_connected(self, *, scenario_key: str, provider_call_id: str) -> None:
+        await self._aemit_event(
+            stage=HarnessStage.RUNNING,
+            type_=ob.OutboundEventType.CALL_CONNECTED,
+            payload={"scenario_key": scenario_key, "provider_call_id": provider_call_id},
+        )
+        # Sent while the call is live: a stop checks this call with its provider by id.
         await self.aflush_events()
 
     async def scenario_retried(
@@ -2775,6 +2809,7 @@ async def run_job(
         # (never clamped), so an out-of-1..8 W fails HERE with `parallelism_out_of_range`, per
         # §2e.7, rather than being silently laundered into a valid one.
         try:
+            require_deferred_agent_settings(manifest, target_provider_secret_values)
             await asyncio.to_thread(
                 preflight_bundle,
                 bundle_dir,
@@ -3066,6 +3101,9 @@ async def run_job(
             source_directory=source,
             usage_reporter=usage_reporter,
             stop_requested=cancel_requested,
+            call_connected=lambda scenario_key, provider_call_id: adapter.call_connected(
+                scenario_key=scenario_key, provider_call_id=provider_call_id
+            ),
         )
         call_runner = deps.build_call_runner(adapter, call_runner_context)
         scheduler = HostedScheduler(

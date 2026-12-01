@@ -1634,6 +1634,30 @@ async def _without_hold_marker(
             on_unspoken(text)
 
 
+async def _announce_call(provider_call_id: str | None) -> None:
+    """Tell the hosting harness the provider's id for the call just placed. Never fails the call."""
+    on_call_connected = CALL_CONNECTED.get()
+    if on_call_connected is None or not provider_call_id:
+        return
+    try:
+        await on_call_connected(provider_call_id)
+    except Exception as exc:  # noqa: BLE001
+        logger.error(
+            "voice call connected callback failed", exc_info=redacted_exc_info(exc)
+        )
+
+
+def _announce_in_background(provider_call_id: str | None) -> asyncio.Task[None]:
+    return asyncio.create_task(_announce_call(provider_call_id))
+
+
+async def _settle_announcement(task: asyncio.Task[None], timeout: float) -> None:
+    done, _ = await asyncio.wait({task}, timeout=max(timeout, 0.0))
+    if not done:
+        task.cancel()
+        task.add_done_callback(_consume_background_task_result)
+
+
 class LiveKitEngine(BaseEngine):
     async def run(
         self,
@@ -2057,6 +2081,7 @@ class LiveKitEngine(BaseEngine):
         caller_verification: str | None = None
         audio_bridge: LiveKitAudioBridge | None = None
         bridge_task: asyncio.Task[None] | None = None
+        announce_task: asyncio.Task[None] | None = None
         case_started_at = datetime.now(timezone.utc)
         transport = agent_definition.transport or TelephonyTransport()
         profile = _resolve_target_profile(transport.kind)
@@ -2515,6 +2540,7 @@ class LiveKitEngine(BaseEngine):
                     )
                     provider_call_id = audio_bridge.call_id
                     bridge_task = asyncio.create_task(audio_bridge.run())
+                    announce_task = _announce_in_background(provider_call_id)
                 except asyncio.TimeoutError:
                     outcome = _failure_outcome(
                         TestCaseStatus.TIMED_OUT,
@@ -2640,6 +2666,7 @@ class LiveKitEngine(BaseEngine):
                         call_originator.start(), timeout=connect_timeout
                     )
                     provider_call_id = originated_call.call_id
+                    announce_task = _announce_in_background(provider_call_id)
                 except asyncio.TimeoutError:
                     outcome = _failure_outcome(
                         TestCaseStatus.TIMED_OUT,
@@ -3244,6 +3271,8 @@ class LiveKitEngine(BaseEngine):
                         run_id,
                         test_case_id,
                     )
+            if announce_task is not None:
+                await _settle_announcement(announce_task, _cleanup_budget())
             if (
                 api_client is not None
                 and sip_dispatch_rule_id
@@ -4047,6 +4076,12 @@ STOP_CHECK: contextvars.ContextVar[Callable[[], bool] | None] = contextvars.Cont
 )
 _STOP_POLL_SECONDS = 0.25
 
+# The hosting harness's ear for a placed call: set by its call worker for one run, so a stop can check the call with
+# its provider by id while it is still live.
+CALL_CONNECTED: contextvars.ContextVar[Callable[[str], Awaitable[None]] | None] = (
+    contextvars.ContextVar("livekit_call_connected", default=None)
+)
+
 
 # After a person's Stop the call is sealed with what it has: teardown gets this much in all, so the transcript and the
 # recording reach the harness inside its seal bound (15 s from the stop) however long LiveKit takes to let go.
@@ -4214,7 +4249,7 @@ async def _wait_for_conversation_end(
             )
         # A bridge task error is still a real provider-side disconnect.
         if "provider_disconnected" in monitor_failures:
-            completed.add("provider_disconnected")
+            completed.add("provider_bridge_failed")
         for reason in (
             # The person's Stop outranks every other ending.
             "user_canceled",
@@ -4228,6 +4263,7 @@ async def _wait_for_conversation_end(
             "conversation_silence_timeout",
             "conversation_stalled",
             "provider_disconnected",
+            "provider_bridge_failed",
             "closed",
         ):
             if reason in completed:
@@ -5110,6 +5146,20 @@ def _caller_never_spoke(messages: list[dict[str, Any]]) -> bool:
     )
 
 
+_AGENT_ENDED_REASONS = frozenset(
+    {
+        "assistant-ended-call",
+        "assistant-ended-call-after-message-spoken",
+        "assistant-ended-call-with-hangup-task",
+        "assistant-forwarded-call",
+        "assistant-said-end-call-phrase",
+        "agent_hangup",
+    }
+)
+_AGENT_ENDING_TOOLS = frozenset({"endcall", "transfercall"})
+_END_CALL_TOOLS = frozenset({"endcall"})
+
+
 def _recover_successful_provider_end_call(
     outcome: _CaseOutcome,
     provider_summary: EvidenceSourceSummary,
@@ -5131,20 +5181,43 @@ def _recover_successful_provider_end_call(
         return
     if not _has_role_alternation(outcome.messages):
         return
-    calls = provider_summary.metadata.get("tool_calls")
-    if not isinstance(calls, list):
-        return
-    ended_cleanly = any(
-        isinstance(call, dict)
-        and str(call.get("name") or "").strip().lower() == "end_call"
-        and call.get("ok") is not False
-        for call in calls
-    )
-    if not ended_cleanly:
+    if not _provider_reports_agent_ending(provider_summary.metadata):
         return
     outcome.status = TestCaseStatus.COMPLETED
     outcome.failure = None
     outcome.metadata["provider_end_call_recovered"] = True
+
+
+def _provider_reports_agent_ending(metadata: dict[str, Any]) -> bool:
+    reason = (
+        str(metadata.get("ended_reason") or metadata.get("end_reason") or "")
+        .strip()
+        .lower()
+    )
+    if reason in _AGENT_ENDED_REASONS:
+        return True
+    unfinished = _caller_or_unfinished_transfer(reason)
+    if "transfer" in reason and not unfinished:
+        return True
+    calls = metadata.get("tool_calls")
+    if not isinstance(calls, list):
+        return False
+    ending_tools = _END_CALL_TOOLS if unfinished else _AGENT_ENDING_TOOLS
+    return any(
+        isinstance(call, dict)
+        and call.get("ok") is not False
+        and any(
+            str(call.get(field) or "").strip().lower().replace("_", "") in ending_tools
+            for field in ("name", "type")
+        )
+        for call in calls
+    )
+
+
+def _caller_or_unfinished_transfer(reason: str) -> bool:
+    return reason.startswith(("customer", "user")) or any(
+        word in reason for word in ("cancel", "fail", "error")
+    )
 
 
 def _reconcile_provider_observation(
@@ -5261,6 +5334,11 @@ def _target_has_gone_quiet(messages: list[dict[str, Any]]) -> bool:
     return trailing >= _QUIET_AFTER_UNANSWERED_TURNS
 
 
+_TARGET_ENDED_STOP_REASONS = frozenset(
+    {"target_disconnected", "room_disconnected", "provider_disconnected"}
+)
+
+
 def _conversation_outcome(
     stop_reason: str,
     messages: list[dict[str, str]],
@@ -5279,9 +5357,9 @@ def _conversation_outcome(
             metadata={"stop_reason": stop_reason},
         )
     if (
-        stop_reason in {"target_disconnected", "room_disconnected"}
+        stop_reason in _TARGET_ENDED_STOP_REASONS
         and _has_role_alternation(messages)
-        and _has_natural_terminal_exchange(messages)
+        and _has_natural_terminal_exchange(messages, target_ended=True)
     ):
         # A provider target can deliberately end a short call before the generated
         # minimum-turn budget (for example, by accepting a caller's request to hang
@@ -5414,7 +5492,43 @@ def _conversation_outcome(
     )
 
 
-def _has_natural_terminal_exchange(messages: list[dict[str, str]]) -> bool:
+_TRANSFER_WORD = re.compile(r"\btransfer(?:r(?:ing|ed))?\b")
+_TRANSFER_DIRECT_PHRASE = re.compile(
+    r"\b(?:transfer|transferring|connect|connecting)\s+(?:you|your\s+call)\b"
+)
+_TRANSFER_HANDOFF_PHRASE = re.compile(
+    _TRANSFER_DIRECT_PHRASE.pattern
+    + r"|\btransfer(?:r(?:ing|ed))?\s+(?:(?:the|this)\s+call\s+)?(?:over\s+)?to\b"
+    r"|\btransfer(?:ring)?\s+(?:the|this)\s+call\b"
+    r"|\btransferring\s+now\b"
+    r"|\b(?:be|being|get\s+you|have\s+you)\s+transferred\b"
+)
+_TRANSFER_HANDOFF_MARKER = re.compile(r"\b(?:now|connect|connecting|please\s+wait)\b")
+_TRANSFER_REFUSAL = re.compile(
+    r"\b(?:can['\u2019]?t|cannot|can\s+not|unable|not\s+able|won['\u2019]?t)\b"
+)
+
+
+def _is_transfer_handoff(role: str, text: str) -> bool:
+    return (
+        role == "assistant"
+        and _TRANSFER_WORD.search(text) is not None
+        and _TRANSFER_HANDOFF_PHRASE.search(text) is not None
+        and _TRANSFER_HANDOFF_MARKER.search(text) is not None
+    )
+
+
+def _is_direct_transfer_handoff(role: str, text: str) -> bool:
+    return (
+        _is_transfer_handoff(role, text)
+        and _TRANSFER_DIRECT_PHRASE.search(text) is not None
+        and _TRANSFER_REFUSAL.search(text) is None
+    )
+
+
+def _has_natural_terminal_exchange(
+    messages: list[dict[str, str]], *, target_ended: bool = False
+) -> bool:
     """Recognize only explicit terminal language near the end of a call.
 
     This deliberately avoids broad sentiment or short-answer heuristics.  A
@@ -5454,10 +5568,10 @@ def _has_natural_terminal_exchange(messages: list[dict[str, str]]) -> bool:
     if any(marker in text for _role, text in tail for marker in farewell_markers):
         return True
 
+    if target_ended and _is_direct_transfer_handoff(*tail[-1]):
+        return True
     for index, (role, text) in enumerate(tail[:-1]):
-        if role != "assistant" or "transfer" not in text:
-            continue
-        if not any(marker in text for marker in ("now", "connect", "please wait")):
+        if not _is_transfer_handoff(role, text):
             continue
         next_role, acknowledgement = tail[index + 1]
         if next_role == "user" and acknowledgement.rstrip(".! ") in {

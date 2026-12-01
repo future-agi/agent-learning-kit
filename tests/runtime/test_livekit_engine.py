@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
+import time
 import wave
 from pathlib import Path
 from types import SimpleNamespace
@@ -3152,6 +3154,138 @@ def test_web_bridge_joins_as_target_without_sip(
     assert not [call for call in calls if call[0] in {"dispatch", "sip_dial"}]
 
 
+def _placed_call(monkeypatch, path: str, moments: dict[str, float]):
+    engine = _install_engine_fakes(monkeypatch, [])
+    going_on = asyncio.Event()
+
+    def went_on() -> None:
+        going_on.set()
+
+    def hung_up() -> None:
+        moments.setdefault("hung_up", time.monotonic())
+
+    async def _wait_for_target(_room, *, excluded_identities, target_identity, timeout):
+        went_on()
+        return livekit._TargetParticipant(
+            identity=target_identity or "target", sid="target-participant", audio_track_sid="target-track"
+        )
+
+    monkeypatch.setattr(livekit, "_wait_for_target_audio", _wait_for_target)
+    if path == "web":
+
+        class _Bridge:
+            def __init__(self, **_kwargs):
+                self.call_id = "call_web_123"
+                self._closed = asyncio.Event()
+
+            async def connect(self):
+                pass
+
+            async def run(self):
+                went_on()
+                await self._closed.wait()
+
+            async def aclose(self):
+                hung_up()
+                self._closed.set()
+
+        monkeypatch.setattr(_bridge.VapiWebSocketConnector, "from_target", classmethod(lambda *_a, **_k: object()))
+        monkeypatch.setattr(livekit, "LiveKitAudioBridge", _Bridge)
+        agent = _agent(
+            room_mode="managed",
+            room_name="sdk-web-{test_case_id}",
+            transport={"kind": "vapi_websocket"},
+            target={"provider": "vapi", "assistant_id": "assistant_123", "api_key_env": "TARGET_PROVIDER_KEY"},
+        )
+        return engine, agent, going_on, "call_web_123"
+
+    class _Originator:
+        async def start(self):
+            return SimpleNamespace(call_id="call_phone_123")
+
+        async def stop(self, _call_id):
+            hung_up()
+
+        async def reconcile_and_stop(self, **_kwargs):
+            return []
+
+        async def close(self):
+            pass
+
+    async def _dispatch(*_args, **_kwargs):
+        return "SD_reused", False
+
+    monkeypatch.setattr(livekit, "_ensure_sip_inbound_dispatch", _dispatch)
+    monkeypatch.setattr(livekit, "build_call_originator", lambda _transport: _Originator())
+    agent = _agent(
+        room_mode="managed",
+        room_name="sdk-phone-{test_case_id}",
+        transport={"kind": "sip_inbound", "dispatch_rule_name": "inbound-rule", "inbound_call_originator": "vapi"},
+        provider_evidence={"provider": "vapi", "call_id_source": "originator_response"},
+    )
+    return engine, agent, going_on, "call_phone_123"
+
+
+@pytest.mark.parametrize("path", ["web", "phone"])
+def test_a_placed_call_is_named_to_the_harness_without_waiting_for_it(monkeypatch, tmp_path, path) -> None:
+    moments: dict[str, float] = {}
+    engine, agent, going_on, call_id = _placed_call(monkeypatch, path, moments)
+    heard: list[tuple[str, bool]] = []
+
+    async def listen(provider_call_id: str) -> None:
+        with contextlib.suppress(asyncio.TimeoutError):
+            await asyncio.wait_for(going_on.wait(), 0.5)
+        heard.append((provider_call_id, going_on.is_set()))
+
+    async def drive():
+        livekit.CALL_CONNECTED.set(listen)
+        return await engine.run(
+            agent_definition=agent,
+            scenario=_scenario(),
+            run_id="run_placed",
+            min_turn_messages=2,
+            recording_root=tmp_path,
+        )
+
+    report = asyncio.run(drive())
+    assert report.results[0].metadata["status"] == CaseStatus.COMPLETED.value
+    assert heard == [(call_id, True)]
+
+
+@pytest.mark.parametrize("path", ["web", "phone"])
+def test_a_platform_that_never_answers_never_delays_the_hang_up(monkeypatch, tmp_path, path) -> None:
+    monkeypatch.setattr(livekit, "_CLEANUP_STEP_TIMEOUT_SECONDS", 1.0)
+    moments: dict[str, float] = {}
+    engine, agent, _going_on, call_id = _placed_call(monkeypatch, path, moments)
+    cancelled: list[str] = []
+
+    async def never(provider_call_id: str) -> None:
+        moments["announced"] = time.monotonic()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.append(provider_call_id)
+            raise
+
+    async def drive() -> list[str]:
+        livekit.CALL_CONNECTED.set(never)
+        await asyncio.wait_for(
+            engine.run(
+                agent_definition=agent,
+                scenario=_scenario(),
+                run_id="run_unanswered",
+                min_turn_messages=2,
+                recording_root=tmp_path,
+            ),
+            10,
+        )
+        await asyncio.sleep(0)
+        return list(cancelled)
+
+    assert asyncio.run(drive()) == [call_id]
+    assert moments["hung_up"] - moments["announced"] < 0.5
+
+
 # ---------------------------------------------------------------------------
 # Bounded-concurrent case execution (per-run concurrency + ordering)
 # ---------------------------------------------------------------------------
@@ -4114,6 +4248,235 @@ def test_provider_end_call_does_not_hide_a_no_conversation_failure() -> None:
         adapter="retell",
         evidence_class="provider_reported",
         metadata={"tool_calls": [{"name": "end_call", "ok": True}]},
+    )
+
+    livekit._recover_successful_provider_end_call(outcome, summary)
+
+    assert outcome.status == CaseStatus.FAILED
+    assert outcome.failure is not None
+
+
+_TRANSFER_HANDOFF_CALL = [
+    {"role": "assistant", "content": "Harbor Hotels reservations, Good day."},
+    {"role": "assistant", "content": "Are you booking a new stay or changing one?"},
+    {
+        "role": "user",
+        "content": "Hello, I need to speak with a manager right away about a corporate "
+        "reservation dispute.",
+    },
+    {"role": "assistant", "content": "Transferring you to the front desk now."},
+]
+
+
+@pytest.mark.parametrize(
+    "stop_reason", ["provider_disconnected", "target_disconnected", "room_disconnected"]
+)
+def test_agent_transfer_that_ends_the_call_is_completed_for_grading(
+    stop_reason: str,
+) -> None:
+    outcome = livekit._conversation_outcome(
+        stop_reason, _TRANSFER_HANDOFF_CALL, min_turn_messages=6
+    )
+
+    assert outcome.status == CaseStatus.COMPLETED
+    assert outcome.failure is None
+    assert outcome.metadata == {
+        "stop_reason": stop_reason,
+        "short_terminal_exchange": True,
+    }
+
+
+def test_transfer_line_does_not_complete_a_call_the_caller_ended() -> None:
+    outcome = livekit._conversation_outcome(
+        "simulator_end_call", _TRANSFER_HANDOFF_CALL, min_turn_messages=6
+    )
+
+    assert outcome.status == CaseStatus.FAILED
+    assert outcome.failure is not None
+    assert outcome.failure.code == "insufficient_conversation"
+
+
+def test_transfer_line_alone_is_not_a_terminal_exchange_after_silence() -> None:
+    assert not livekit._has_natural_terminal_exchange(_TRANSFER_HANDOFF_CALL)
+
+
+def test_a_crashed_provider_bridge_is_not_the_target_ending_the_call() -> None:
+    class FakeSession:
+        history = SimpleNamespace(items=[])
+
+        def on(self, _event, _callback):
+            return None
+
+    class FakeRoom:
+        def on(self, _event, _callback):
+            return None
+
+        def off(self, _event, _callback):
+            return None
+
+    async def provider_crashed() -> None:
+        await asyncio.sleep(0.01)
+        raise RuntimeError("bridge socket reset")
+
+    async def run() -> str:
+        return await livekit._wait_for_conversation_end(
+            FakeRoom(),
+            FakeSession(),
+            customer_agent=SimpleNamespace(end_requested=asyncio.Event()),
+            target_identity="target-agent",
+            timeout=1,
+            conversation_direction="simulator_first",
+            agent_first_silence_timeout_seconds=30,
+            provider_task=asyncio.create_task(provider_crashed()),
+        )
+
+    reason = asyncio.run(run())
+
+    assert reason == "provider_bridge_failed"
+    farewell = [
+        {"role": "assistant", "content": "Your booking is confirmed."},
+        {"role": "user", "content": "Thanks, bye."},
+    ]
+    outcome = livekit._conversation_outcome(reason, farewell, min_turn_messages=6)
+    assert outcome.status == CaseStatus.FAILED
+    assert outcome.failure is not None
+    assert outcome.failure.code == "insufficient_conversation"
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "i know you asked about a transfer of points.",
+        "please don't disconnect, the transfer fee is ten dollars.",
+        "a transfer is possible, but not right now.",
+        "you can transfer funds once you connect your bank.",
+        "our transfer desk can connect with you now.",
+        "the money was transferred yesterday, it should show now.",
+    ],
+)
+def test_transfer_words_inside_other_words_are_not_a_handoff(line: str) -> None:
+    assert not livekit._is_transfer_handoff("assistant", line)
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "transferring you to the front desk now.",
+        "i'll transfer you, please wait.",
+        "please wait while i transfer your call.",
+        "transferring to billing now.",
+        "let me transfer the call to a specialist now.",
+        "transferring now, please hold.",
+        "you'll be transferred to a specialist now.",
+        "you're being transferred now.",
+    ],
+)
+def test_a_real_transfer_handoff_is_recognised(line: str) -> None:
+    assert livekit._is_transfer_handoff("assistant", line)
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "I can't transfer you right now.",
+        "I cannot transfer your call now.",
+        "I'm unable to transfer you now.",
+        "I'm not able to connect you now.",
+        "I won't transfer you now.",
+        "I'll transfer to savings now.",
+        "Transferring now, please hold.",
+    ],
+)
+def test_an_unanswered_transfer_line_ends_a_call_only_as_a_direct_handoff(
+    line: str,
+) -> None:
+    messages = [*_TRANSFER_HANDOFF_CALL[:-1], {"role": "assistant", "content": line}]
+
+    assert not livekit._has_natural_terminal_exchange(messages, target_ended=True)
+
+
+def _short_call_failure() -> livekit._CaseOutcome:
+    return livekit._failure_outcome(
+        CaseStatus.FAILED,
+        livekit.FailureStage.RUNNING,
+        "insufficient_conversation",
+        "Conversation ended before the required alternating turns completed",
+        messages=_TRANSFER_HANDOFF_CALL,
+    )
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        {"ended_reason": "assistant-forwarded-call"},
+        {"ended_reason": "assistant-ended-call"},
+        {"tool_calls": [{"name": "transferCall"}]},
+        {"tool_calls": [{"name": "endCall"}]},
+        {"end_reason": "call_transfer"},
+        {"end_reason": "agent_hangup"},
+        {
+            "tool_calls": [
+                {"name": "to_front_desk", "type": "transfer_call", "ok": True}
+            ]
+        },
+        {"ended_reason": "customer-ended-call", "tool_calls": [{"name": "endCall"}]},
+    ],
+)
+def test_provider_reported_agent_ending_recovers_short_call_for_eval(
+    metadata: dict[str, object],
+) -> None:
+    outcome = _short_call_failure()
+    summary = livekit.EvidenceSourceSummary(
+        source_id="provider-call",
+        adapter="vapi",
+        evidence_class="provider_reported",
+        metadata=metadata,
+    )
+
+    livekit._recover_successful_provider_end_call(outcome, summary)
+
+    assert outcome.status == CaseStatus.COMPLETED
+    assert outcome.failure is None
+    assert outcome.metadata["provider_end_call_recovered"] is True
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        {"ended_reason": "customer-ended-call"},
+        {"ended_reason": "assistant-error"},
+        {"end_reason": "user_hangup"},
+        {"ended_reason": "customer-ended-call-during-warm-transfer"},
+        {"end_reason": "user_hangup_during_transfer"},
+        {"ended_reason": "call.in-progress.transfer-cancelled-by-assistant"},
+        {"ended_reason": "call.in-progress.error-transfer-failed"},
+        {
+            "tool_calls": [
+                {"name": "to_front_desk", "type": "transfer_call", "ok": False}
+            ]
+        },
+        *(
+            {"ended_reason": reason, "tool_calls": [{"name": "transferCall"}]}
+            for reason in (
+                "customer-ended-call",
+                "customer-ended-call-during-warm-transfer",
+                "assistant-error",
+                "call.in-progress.transfer-cancelled-by-assistant",
+                "call.in-progress.error-transfer-failed",
+            )
+        ),
+        {"end_reason": "user_hangup", "tool_calls": [{"type": "transfer_call"}]},
+    ],
+)
+def test_provider_ending_by_someone_else_keeps_the_short_call_failed(
+    metadata: dict[str, object],
+) -> None:
+    outcome = _short_call_failure()
+    summary = livekit.EvidenceSourceSummary(
+        source_id="provider-call",
+        adapter="vapi",
+        evidence_class="provider_reported",
+        metadata=metadata,
     )
 
     livekit._recover_successful_provider_end_call(outcome, summary)

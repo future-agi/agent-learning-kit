@@ -17,6 +17,7 @@ Three habits throughout, for the same reason:
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import re
@@ -43,19 +44,16 @@ from ..actors import (
 from ..amend import add_rule, drop_rule, fix_tool, set_modality, widen
 from ..catalogue import (
     worker_subjects_note,
-    CONTRACT_FIELDS,
     CONTRACT_SCHEMA,
     CHECK_RULES,
     CRITERIA_RULES,
     SUB_GOAL_RULES,
     already_claimed,
+    authored_sub_goal,
     Catalogue,
-    SubGoal,
     load_catalogue,
     save_catalogue,
     compares_to_a_value,
-    settled_by,
-    validate_sub_goal,
     judged_wording_advisory,
     weak_check_advisory,
     without_delivery_overlay,
@@ -68,7 +66,7 @@ from ..call_actor import (
 )
 from ..checks import reference_of, run_check, run_world_check
 from ..contract import AgentContract, is_data_free_conversation
-from ..seed_rows import only_seed_rows
+from ..seed_rows import only_seed_rows, primary_key
 from ..source_folder import agent_scope, contract_folder, in_agent_scope
 from ..simulator import (
     load_simulator_prompt,
@@ -79,7 +77,7 @@ from ..tools import brief as _brief
 from ..tools import schema
 from .kinds import for_contract
 from .mutate import UNDAMAGED, blind, unnoticed, unnoticed_in_place
-from .probe import dirty_state, probe
+from .probe import ProbeReport, dirty_state, probe
 from ..scenario import Step
 from .runtime import Call, GeneratedWorld
 from .snapshot import MANIFEST, read_manifest, restore, save
@@ -116,6 +114,8 @@ DB_API = (
 # converges on roughly this bar, and rejects a quarter to a third of what it generates.
 ACCEPTABLE = 0.85
 DRAFT = "build-draft.json"
+# What a design's template already failed of the gates on saving a world (`template_gaps`).
+TEMPLATE_GAPS = "template-gaps.json"
 
 # What a world check is, said where the mistake surfaces. A check that inspects nothing is
 # the failure this whole mechanism exists to catch, so the answer says what "inspects
@@ -635,13 +635,185 @@ def _tables_the_source_lacks(
     return problems
 
 
+NAMED_IN_KINDS = ("prompt", "rule", "file", "requirement")
+
+
+def _attached_text(ref: str, destination: Path) -> tuple[bool, str | None]:
+    """A file the platform attached to this build that the sandbox holds no copy of: (attached, its text). A design's
+    upload reads as parsed (`design.documents`), None when it could not be read; one the agent's attached-file roles
+    list holds no text here. (False, None) for any other file."""
+    from ..actors import knowledge_roles
+    from ..design.documents import parsed_root
+    from ..design.workspace import DESIGN, load_design
+
+    name = ref.removeprefix("file:").strip().lstrip("/")
+    if (destination / DESIGN).is_file():
+        for one in load_design(destination).documents:
+            if name in (one.file, one.name):
+                if one.error:
+                    return True, None
+                folder = parsed_root(destination) / one.name
+                return True, "\n".join(
+                    (folder / f"{part['name']}.md").read_text(encoding="utf-8")
+                    for part in one.parts
+                    if part.get("kind") == "text" and (folder / f"{part['name']}.md").is_file()
+                )
+    listed = knowledge_roles(destination)
+    return (name in listed or f"knowledge/{name}" in listed), ""
+
+
+# What the build asked the judge about each citation, so a repeated `add_actor` is not judged twice.
+ACTOR_CITATION_CHECKS = ".futureagi-actor-citations.json"
+UNDECIDED = "undecided"
+_PLACES_PROMPT = (
+    "An environment for testing an agent may include other people, played by actors: someone in the situation of "
+    "the agent's users (with them, speaking up or taking over), or someone who owns a decision the agent depends on "
+    "(an approval, a refusal, a grant of access). The builder wants to add the actor below, citing the words below "
+    "from the agent's own material as the reason. Decide whether these words, as written, put this person or their "
+    "part in the users' situation or make them own a decision the agent depends on. Words that only mention a "
+    "similar word, describe someone else, or tell the agent to avoid or never involve them do not.\n\n"
+    "Actor: {who}\n\nCited words:\n{quote}\n\nCall decide."
+)
+
+
+def _quote_places_them(quote: str, who: str, destination: Path) -> bool | None:
+    """One forced judge call at temperature 0, as `grounding` judges a case against a rule: whether the cited words
+    place this person in the users' situation or make them own a decision the agent depends on. None when it could
+    not be decided (no judge here, a failed call, no decision); a decision is kept in `ACTOR_CITATION_CHECKS`."""
+    from ..json_file import write_json_atomic
+    from ..judge import chat_completion
+
+    key = hashlib.sha256(json.dumps([quote, who]).encode()).hexdigest()
+    try:
+        checks = json.loads((destination / ACTOR_CITATION_CHECKS).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        checks = {}
+    if isinstance(checks, dict) and isinstance(checks.get(key), bool):
+        return checks[key]
+
+    @tool(
+        "decide",
+        "Whether the cited words place this person in the users' situation or make them own a decision.",
+        schema({"places": bool, "why": str}, ["places", "why"]),
+    )
+    async def decide(args: dict[str, Any]) -> dict[str, Any]:  # pragma: no cover - never executed
+        return {}
+
+    conversation = [{"role": "user", "content": _PLACES_PROMPT.format(who=who, quote=quote)}]
+    try:
+        message = chat_completion(conversation, [decide], True, temperature=0)
+    except Exception:  # noqa: BLE001 - any failure leaves the citation undecided, never accepted
+        return None
+    for call in message.get("tool_calls") or []:
+        function = call.get("function") or {}
+        try:
+            places = json.loads(function.get("arguments") or "{}").get("places")
+        except (ValueError, AttributeError):
+            continue
+        if function.get("name") == "decide" and isinstance(places, bool):
+            try:
+                write_json_atomic(destination / ACTOR_CITATION_CHECKS, {**(checks or {}), key: places})
+            except OSError:  # a cache that cannot be written only costs a repeated call
+                pass
+            return places
+    return None
+
+
+def _citation_problem(
+    one: dict[str, Any], contract: AgentContract | None, destination: Path, who: str
+) -> str | None:
+    """Why one `named_in` citation does not hold, or None when it does. Its words are checked against what this build
+    holds (`_material_problem`), then a judge decides whether they place the actor (`who`) in the users' situation or
+    make them own a decision (`_quote_places_them`). Undecided is `UNDECIDED`, never a hold."""
+    problem = _material_problem(one, contract, destination)
+    if problem is not None:
+        return problem
+    places = _quote_places_them(str(one.get("quote") or ""), who, destination)
+    if places is None:
+        return UNDECIDED
+    return None if places else "the words do not place this person in the users' situation or a decision"
+
+
+def _material_problem(one: dict[str, Any], contract: AgentContract | None, destination: Path) -> str | None:
+    """Why one citation's words are not where it says, or None when they are: the connected agent's prompt or the
+    contract's quote of it, the agent's rules, its files (a PDF or Word file by its text, `grounding.resolve_sources`),
+    a file attached to the build, or the request the person wrote."""
+    from types import SimpleNamespace
+
+    from ..design.workspace import DESIGN, load_design
+    from ..grounding import agent_source_root, resolve_sources
+    from ..leaks import normalise
+    from ..scenario import ScenarioSource
+    from ..understand import provider_prompt
+
+    kind, quote = one.get("kind"), normalise(str(one.get("quote") or ""))
+    if kind not in NAMED_IN_KINDS:
+        return f"{kind!r} is not a citation the build can check; cite one of {', '.join(NAMED_IN_KINDS)}"
+    if not quote:
+        return "no words were quoted"
+    if kind == "prompt":
+        held = normalise(provider_prompt() + "\n" + (contract.system_prompt_excerpt if contract is not None else ""))
+        return None if quote in held else "the words are not in the agent's prompt"
+    if kind == "requirement":
+        request = load_design(destination).requirements if (destination / DESIGN).is_file() else ""
+        if not request.strip():
+            return "this build holds no request from the person"
+        return None if quote in normalise(request) else "the words are not in the person's request"
+    try:
+        source = ScenarioSource.model_validate(one)
+    except (TypeError, ValueError) as exc:
+        return f"not a citation of {{kind, ref, quote}}: {exc}"
+    [result] = resolve_sources(
+        SimpleNamespace(sources=[source]), contract, destination, agent_source_root(destination)
+    )
+    if result["resolved"] is True:
+        return None
+    if result["resolved"] is False:
+        return result["problem"]
+    attached, text = _attached_text(source.ref, destination)
+    if not attached:
+        return "not found among the agent's source or this build's attached files"
+    if text is None:
+        return "the attached file could not be read"
+    # An attached file only the platform holds is not readable here; one parsed here must hold the words.
+    return None if not text or quote in normalise(text) else "the attached file does not contain the quoted words"
+
+
+def _unnamed_in_material(
+    cited: Any, contract: AgentContract | None, destination: Path, who: str
+) -> str | None:
+    """Why a new actor is refused during the build: none of its `named_in` citations holds
+    (`_citation_problem`). None when one holds."""
+    cited = [one for one in cited or [] if isinstance(one, dict)]
+    problems = [(one, _citation_problem(one, contract, destination, who)) for one in cited]
+    if any(problem is None for _, problem in problems):
+        return None
+    if any(problem == UNDECIDED for _, problem in problems):
+        return (
+            f"Not added ({UNDECIDED}, retry): whether the cited words place this person could not be decided now. "
+            "Send the same `add_actor` again; it is not accepted until it is decided."
+        )
+    why = (
+        "; ".join(f"{one.get('ref') or one.get('kind')}: {problem}" for one, problem in problems)
+        or "nothing was cited"
+    )
+    return (
+        "Not added: an actor is added only where the agent's material or the person puts that person in the users' "
+        "situation or a decision the agent depends on. Send `named_in` with the exact words that do: from the "
+        f"agent's prompt, a rule, a file of its material, or the person's request ({why}). If none does, add no "
+        "actor: an agent whose users are alone gets no cast."
+    )
+
+
 def world_actor_tools(
     destination: Path,
     contract: AgentContract | None = None,
     collections: Callable[[], list[str]] | None = None,
+    sourced: bool = False,
 ) -> list[Any]:
     """The tools that keep the environment's actors: for the build and the builder chat. `collections` reads the
-    world's collections while it is being built; without it they come from the saved source model."""
+    world's collections while it is being built; without it they come from the saved source model. `sourced` (the
+    build, where no person asks for anyone) adds a new actor only where the agent's material names them."""
     if not actors_on(current_actors_switch()):
         # Actors are off for this environment: none is offered, so none is kept.
         return []
@@ -665,6 +837,23 @@ def world_actor_tools(
     # Known before the call when the world is already built (the builder chat), so one request is one confirmation.
     listed = world_actions()
     records = world_records()
+    input_schema = actor_input_schema()
+    if sourced:
+        input_schema["properties"]["named_in"] = {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "kind": {"type": "string", "enum": list(NAMED_IN_KINDS)},
+                    "ref": {"type": "string"},
+                    "quote": {"type": "string"},
+                },
+                "required": ["kind", "quote"],
+            },
+            "description": "Where this person or their part is named, needed to add a new actor, each with `quote` "
+            "the exact words: the agent's `prompt`, a `rule` of the agent, a `file` of its source or attached files "
+            "(`ref` file:<path>), or the person's own `requirement` in their words. Never saved on the actor",
+        }
 
     @tool(
         "add_actor",
@@ -688,21 +877,28 @@ def world_actor_tools(
         "a record change on the collection the world's rule reads, not one of the agent's own actions. Give an actor "
         "an action the agent takes only when the person asked for that actor to take it. The reply lists what can "
         "be given. Anything else they attempt is refused and recorded as their attempt. Who may take an action is "
-        "decided by this list, never by what anyone says. `role` is who they are to the people around them in a few "
-        "words, and what they bring that the agent has to handle: a fact that can differ from the person's, a "
-        "request of their own, a decision only they make. \"Chimes in with the pickup details\" gives the agent "
-        "nothing to handle; \"Sometimes remembers the pickup differently from the caller\" does. An actor is the "
-        "same in every scenario, so `role` names people by their part (someone with the caller, the manager who "
-        "approves), never by "
-        "one scenario's names."
+        "decided by this list, never by what anyone says. Every actor has an invented person's `name` and a `role`: "
+        'their part, as a short singular title such as "Sales manager" or "Teammate", never their name. Two '
+        "people in the same part get exactly the same `role` text, so the cast reads by role. What they bring that "
+        "the agent has to handle goes in `goal`: a fact that can differ from the person's, a request of their own, "
+        'a decision only they make. "Chimes in with the pickup details" gives the agent nothing to handle; '
+        '"Sometimes remembers the pickup differently from the caller" does. An actor is the same in every '
+        "scenario, so neither names one scenario's people."
         + (f" The world's actions: {', '.join(listed)}." if listed else "")
         + (f" Record changes: {', '.join(records)}." if records else ""),
-        actor_input_schema(),
+        input_schema,
     )
     async def add_actor(args: dict[str, Any]) -> dict[str, Any]:
         listing = load_actors(destination)
         current = listing.by_id().get(str(args.get("id") or ""))
-        given = {name: value for name, value in args.items() if name not in ("provenance", "share_actions")}
+        who = " · ".join(one for one in (str(args.get("name") or ""), str(args.get("role") or "")) if one)
+        if sourced and current is None and (
+            unnamed := _unnamed_in_material(args.get("named_in"), contract, destination, who)
+        ):
+            return _err(unnamed)
+        given = {
+            name: value for name, value in args.items() if name not in ("provenance", "share_actions", "named_in")
+        }
         confirmed = args.get("share_actions")
         # One action or a list of them; anything else confirms nothing.
         shared = (
@@ -716,6 +912,49 @@ def world_actor_tools(
                 f"Not added: {given['surface']!r} is how an actor speaks in the conversation; send it as `channel`. "
                 "`surface` is where it acts in the world."
             )
+        unified = ""
+        if "role" in given or current is None:
+            if not isinstance(given.get("role", ""), str):
+                return _err(
+                    'Not added: `role` is text, their part as a short singular title such as "Teammate".'
+                )
+            role = " ".join(str(given.get("role") or "").split())
+            if not role:
+                return _err(
+                    'Not added: an actor needs a role, their part as a short singular title such as "Teammate".'
+                )
+            # The same part is written the same way for everyone in it, so the cast reads by role. Only other
+            # actors count, so an actor can correct its own role's casing.
+            same = next(
+                (
+                    one.role
+                    for one in listing.actors
+                    if one.id != str(given.get("id") or "")
+                    and " ".join(one.role.split()).casefold() == role.casefold()
+                ),
+                None,
+            )
+            if same is not None and same != role:
+                unified = f" Role written as {same!r}, as for the others in that part."
+            given["role"] = same if same is not None else role
+        if "role" in given or "name" in given:
+            # A role is the part, never the person: checked whichever of the two this call changes.
+            name = " ".join(
+                str(
+                    given.get("name") or (current.name if current is not None else "")
+                ).split()
+            )
+            role = " ".join(
+                str(
+                    given.get("role") or (current.role if current is not None else "")
+                ).split()
+            )
+            if name and role and role.casefold() == name.casefold():
+                changed = "`role`" if "role" in given else "`name`"
+                return _err(
+                    f"Not added: the {changed} sent makes the role {role!r} the same as the name; `role` is "
+                    'their part, such as "Teammate", and `name` the person.'
+                )
         try:
             base = current.model_dump(exclude_none=True) if current is not None else {}
             # A nested field merges the keys sent into what it has, as the top level does.
@@ -818,7 +1057,7 @@ def world_actor_tools(
                 f" {', '.join(unknown)} {'is' if len(unknown) == 1 else 'are'} not among them, so the world "
                 "refuses it; send `permitted_actions` again with actions from that list."
             )
-        return _ok(reply)
+        return _ok(reply + unified)
 
     @tool(
         "drop_actor",
@@ -902,6 +1141,61 @@ def actor_tools_server(contract: AgentContract, destination: Path) -> Any | None
     return tool_server(name=ACTOR_SERVER, version="0.1.0", tools=tools)
 
 
+def _digest(value: Any) -> str:
+    return hashlib.sha256(
+        json.dumps(value, sort_keys=True, default=str).encode()
+    ).hexdigest()
+
+
+def _blind_checks(
+    root: Path, world_checks: dict[str, str]
+) -> tuple[list[str], dict[str, list[str]]]:
+    """Which of these checks cannot fail on the world saved at `root`, and what each kind of
+    damage left green."""
+    survived = unnoticed(
+        root,
+        sorted(world_checks.items()),
+        run=lambda source, broken: run_world_check(source, broken, name="check"),
+        restore=restore,
+    )
+    return blind(survived), survived
+
+
+def template_gaps(contract: AgentContract, root: Path) -> dict[str, Any]:
+    """Which of the gates on saving a world the template's own world at `root` does not meet. A
+    template is a sealed release: a customization answers for what it changes, not for these."""
+    manifest = read_manifest(root)
+    sequences = list(manifest.get("sequences") or [])
+    world_checks = dict(manifest.get("world_checks") or {})
+    world = restore(root)
+    world.isolated = True
+    try:
+        report = probe(world, contract, sequences=sequences, kind=for_contract(contract))
+        handlers, state = _digest(world.handlers), _digest(world.state())
+    finally:
+        world.close()
+    blinded, _survived = _blind_checks(root, world_checks) if world_checks else ([], {})
+    return {
+        "probes": sorted(f"{one.name}: {one.detail}" for one in report.failures),
+        "world_checks": {name: world_checks[name] for name in blinded},
+        # The tools it declares no sequence over, and the data it has no check of.
+        "unsequenced": "" if sequences else handlers,
+        "unchecked": "" if world_checks else state,
+    }
+
+
+def _only_template_rows(
+    world: GeneratedWorld, name: str, template: list[dict[str, Any]]
+) -> bool:
+    """Whether every row of a table is one of the template's, by primary key (by the whole row in
+    a table without one)."""
+    key = primary_key(world.connection, name)
+    if key is not None:
+        known = {row.get(key) for row in template}
+        return all(row.get(key) in known for row in world.state()[name])
+    return all(row in template for row in world.state()[name])
+
+
 def world_tools(
     contract: AgentContract,
     destination: Path,
@@ -909,6 +1203,7 @@ def world_tools(
     source_root: str = "",
     deferred_runtime: bool = False,
     external_runtime: bool = False,
+    implementation: str | None = None,
     catalogue: Catalogue | None = None,
     native_runtime: bool = False,
 ) -> Any:
@@ -916,7 +1211,8 @@ def world_tools(
 
     ``source_root`` is where the agent's own code lives. With it, a tool can be bound to the
     agent's own implementation; without it the agent was given as a specification and its
-    tools have to be written here.
+    tools have to be written here. ``implementation`` is what `save_world` records as the
+    world's `tool_implementation` (a designed environment's handlers are its own).
 
     ``catalogue`` shares one catalogue object with the session's other servers; without it the
     catalogue is read from disk.
@@ -1002,6 +1298,8 @@ def world_tools(
         getattr(world, "external_runtime", False)
     )
     world.refusal_signature = contract.refusal_signature
+    # A designed environment's handlers are its own, model-written: they run isolated.
+    world.isolated = getattr(world, "isolated", False) or implementation == "environment"
     if source_root:
         world.reach(
             source_root, contract_folder(contract)
@@ -1054,6 +1352,22 @@ def world_tools(
             world.runtime_tools = set(contract.tool_names())
         return set(getattr(world, "runtime_tools", set()))
 
+    gaps = (
+        json.loads((destination / TEMPLATE_GAPS).read_text(encoding="utf-8"))
+        if (destination / TEMPLATE_GAPS).is_file()
+        else {}
+    )
+
+    def _probed() -> ProbeReport:
+        report = probe(world, contract, sequences=sequences, kind=kind)
+        inherited = set(gaps.get("probes") or [])
+        report.results = [
+            one
+            for one in report.results
+            if one.passed or f"{one.name}: {one.detail}" not in inherited
+        ]
+        return report
+
     def _verified() -> tuple[list[str], list[str], dict[str, list[str]]]:
         """How the world's own checks fare, and which of them cannot fail.
 
@@ -1087,15 +1401,14 @@ def world_tools(
             # damage. The world being built is never touched.
             held = Path(tempfile.mkdtemp())
             save(world, held, notes="mutation", sequences=sequences)
-            survived = unnoticed(
-                held,
-                checks,
-                run=lambda source, broken: run_world_check(
-                    source, broken, name="check"
-                ),
-                restore=restore,
-            )
-        return failing, blind(survived), survived
+            _blinded, survived = _blind_checks(held, world_checks)
+        inherited = gaps.get("world_checks") or {}
+        cannot_fail = [
+            name
+            for name in blind(survived)
+            if inherited.get(name) != world_checks[name]
+        ]
+        return failing, cannot_fail, survived
 
     @tool(
         "create_schema",
@@ -1749,7 +2062,12 @@ def world_tools(
         "task sub-goal. "
         "`subject` is `task` (the default) or `worker:<id>` for one of the contract's workers: that check is "
         "given only that worker's calls, and is inconclusive when the worker made none."
-        + worker_subjects_note(contract),
+        + worker_subjects_note(contract)
+        + (
+            " `actor` names the actor this sub-goal depends on, by id, when it grades how the agent dealt with that "
+            "actor (it always grades the agent, never the actor): it reads not applicable on a call the actor never "
+            "came into. Leave it empty for a sub-goal about the person's task."
+        ),
         schema(
             {
                 "name": str,
@@ -1759,33 +2077,25 @@ def world_tools(
                 "output": str,
                 "overlay": str,
                 "subject": str,
+                "actor": str,
                 **CONTRACT_SCHEMA,
             },
             ["name", "what"],
         ),
     )
     async def add_sub_goal(args: dict[str, Any]) -> dict[str, Any]:
-        # Repairing a sub-goal keeps whose result it checks and the actor it depends on unless the repair says
-        # otherwise: a fix to its check never quietly turns a worker's check into the task's.
+        # A repair keeps whose result the sub-goal checks and the actor it depends on unless it says otherwise: a fix
+        # to its check never quietly turns a worker's check into the task's.
         previous = next((one for one in catalogue.sub_goals if one.name == str(args.get("name") or "")), None)
         try:
-            sub_goal = SubGoal(
-                name=str(args.get("name") or ""),
-                what=str(args.get("what") or ""),
-                check=str(args.get("check") or ""),
-                judged=str(args.get("judged") or ""),
-                output=str(args.get("output") or "pass_fail"),
-                overlay=str(args.get("overlay") or ""),
-                subject=str(args.get("subject") or (previous.subject if previous is not None else "task")),
-                actor=previous.actor if previous is not None else "",
-                **{field: str(args.get(field) or "") for field in CONTRACT_FIELDS},
+            sub_goal, problems = authored_sub_goal(
+                args,
+                previous=previous,
+                worker_ids={one.id for one in contract.workers},
+                actor_ids=set(load_actors(destination).by_id()),
             )
         except ValueError as invalid:
             return _err(f"Not added: {invalid}")
-        sub_goal.verifier = settled_by(sub_goal)
-        problems = validate_sub_goal(sub_goal)
-        if sub_goal.worker and sub_goal.worker not in {one.id for one in contract.workers}:
-            problems.append(f"subject_unknown_worker: {sub_goal.worker} is not one of the contract's workers")
         if native_runtime and sub_goal.deterministic():
             from ..prove import native_source_problem
 
@@ -1986,7 +2296,7 @@ def world_tools(
                 "DEFERRED: native state, tool behavior and fixture readiness require live validation."
             )
         _runtime_owned()
-        report = probe(world, contract, sequences=sequences, kind=kind)
+        report = _probed()
         scores.append(report.score)
         # Saying the score is going nowhere, rather than leaving it to be noticed. A stage that
         # has misdiagnosed something will otherwise keep applying the same non-fix, and every
@@ -2093,7 +2403,7 @@ def world_tools(
         report = (
             None
             if native_runtime
-            else probe(world, contract, sequences=sequences, kind=kind)
+            else _probed()
         )
         if not native_runtime and report.score < ACCEPTABLE and not data_free:
             return _err(
@@ -2106,7 +2416,11 @@ def world_tools(
         # agents can still have baseline data (for example provider dynamic variables), so
         # ``data_free`` alone is not enough to identify them.  Keep requiring world checks for
         # that data, but do not deadlock authoring on a proof that cannot exist.
-        requires_sequence = bool(contract.tools) and not runtime_only
+        requires_sequence = (
+            bool(contract.tools)
+            and not runtime_only
+            and gaps.get("unsequenced") != _digest(world.handlers)
+        )
         if not sequences and requires_sequence and not data_free:
             return _err(
                 "Not saved. Declare at least one sequence first: a world whose calls each work "
@@ -2125,7 +2439,11 @@ def world_tools(
         # The world has to prove itself, and the proof has to be capable of failing. Both halves
         # matter: checks nobody wrote verify nothing, and checks that pass a world with no data
         # and no working tools verify nothing either.
-        if not world_checks and not data_free:
+        if (
+            not world_checks
+            and not data_free
+            and gaps.get("unchecked") != _digest(world.state())
+        ):
             return _err(
                 "Not saved. This world has no checks of its own yet. Add them with "
                 "add_world_check: what has to be true for this world to be worth testing "
@@ -2180,6 +2498,15 @@ def world_tools(
                 for name in dirty
                 if not only_seed_rows(connection, Path(source_root), name, folder)
             ]
+        if implementation == "environment":
+            # A designed environment's base rows are its template's: its starting state.
+            dirty = [
+                name
+                for name in dirty
+                if not _only_template_rows(
+                    world, name, contract.base_environment.get(name) or []
+                )
+            ]
         if dirty:
             counts = world.state()
             listed = ", ".join(f"{name} ({len(counts[name])} rows)" for name in dirty)
@@ -2217,6 +2544,7 @@ def world_tools(
             # Written out with the world. They are judgement about this agent, and a world reopened
             # without them would have to have them rewritten before it could be saved again.
             world_checks=world_checks,
+            implementation=implementation,
         )
         draft_path.unlink(missing_ok=True)
         tables = world.state()
@@ -2274,6 +2602,7 @@ def world_tools(
                 destination,
                 contract,
                 collections=lambda: list(getattr(getattr(world, "store", None), "collections", list)()),
+                sourced=True,
             ),
         ],
     )

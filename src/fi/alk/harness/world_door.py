@@ -11,7 +11,7 @@ import re
 import threading
 import time
 import uuid
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any, Protocol
@@ -19,6 +19,15 @@ from urllib import error, request
 
 # The agent under test in the action log; no actor takes this id.
 AGENT = "agent"
+# `<trial>:<actor>:h<n>`, matched at its end only so an actor id starting with `h` is never read as one.
+_PRE_RUN_KEY = re.compile(r":h[0-9]+$")
+
+
+def is_pre_run(key: object) -> bool:
+    """Whether an action-log row was written before the run started (a pre-run session's message)."""
+    return bool(_PRE_RUN_KEY.search(str(key or "")))
+
+
 OUTCOMES = ("committed", "refused", "faulted", "duplicate")
 # The HTTP answer a committed key gave, replayed as it was to a retry: status, content type and the raw body (base64).
 Response = dict[str, Any]
@@ -260,6 +269,13 @@ def logged_as(row: Mapping[str, Any]) -> str:
     return str(row.get("action") or row.get("name") or "")
 
 
+def own_tool(row: Mapping[str, Any]) -> str:
+    """The agent's own tool a door recorded beside the route its call took, empty when there is none. A release
+    world's tool server, which alone writes `status`, records the customer's tool there and names its rows by the
+    environment operation, as that world's checks do."""
+    return "" if row.get("status") else str(row.get("agent_tool") or "")
+
+
 def action_matches(logged: str, action: str) -> bool:
     """Whether a logged world action is this one. A `{part}` in `action` (a route's template, `orders.{id}.cancel`)
     stands for any one part."""
@@ -447,6 +463,12 @@ def logged_outcome(row: Mapping[str, Any]) -> str:
     if outcome in (None, "", "committed"):
         return "committed" if ok else ("faulted" if outcome else "refused")
     return str(outcome)
+
+
+def logged_rows(rows: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Log rows with ``outcome`` as `logged_outcome` reads it, so every reader compares the same answer: a failed call
+    a column default left 'committed' reads faulted, and an older row without outcomes reads committed only when ok."""
+    return [{**row, "outcome": logged_outcome(row)} for row in rows]
 
 
 def is_committed(row: Mapping[str, Any]) -> bool:
@@ -1699,14 +1721,17 @@ class PostgresLog:
         with self._connect(options="-c default_transaction_read_only=on") as connection:
             cursor = connection.execute("SELECT * FROM public._alk_tool_trace ORDER BY at ASC")
             columns = [one[0] for one in cursor.description or []]
-            return [dict(zip(columns, row, strict=True)) for row in cursor.fetchall()]
+            return logged_rows(dict(zip(columns, row, strict=True)) for row in cursor.fetchall())
 
     def committed(self, key: str, actor: str) -> tuple[str | None, Any, Any, Response | None] | None:
         action = _ACTION if self._records_action() else "NULL"
         with self._connect() as connection:
             row = connection.execute(
                 f"SELECT {action}, arguments, result FROM public._alk_tool_trace "  # noqa: S608 - a fixed column name
-                "WHERE idempotency_key = %s AND actor_id = %s AND outcome = 'committed' ORDER BY at LIMIT 1",
+                # Committed and ok (`logged_outcome`): a failed call a column default left 'committed' is no result to
+                # replay.
+                "WHERE idempotency_key = %s AND actor_id = %s AND outcome = 'committed' "
+                "AND lower(ok::text) IN ('true', 't') ORDER BY at LIMIT 1",
                 (key, actor),
             ).fetchone()
             if not row:
@@ -1808,6 +1833,14 @@ class PostgresRoster:
         return {"permitted_actions": row[0], "on_behalf_of": row[1]} if row else None
 
 
+# A session the harness opens as one of a world's roles: what the agent's own role settings could otherwise decide
+# for it (its search path, read-only by default, a timeout, how dates and times read), set here.
+WORLD_ROLE_SESSION = (
+    "-c search_path=public -c default_transaction_read_only=off -c statement_timeout=0 -c lock_timeout=0 "
+    "-c TimeZone=UTC -c DateStyle=ISO -c IntervalStyle=postgres"
+)
+
+
 class PostgresRecords:
     """Record changes run on the world's own Postgres database."""
 
@@ -1818,7 +1851,7 @@ class PostgresRecords:
         import psycopg
 
         with psycopg.connect(
-            self.dsn, autocommit=True, connect_timeout=5
+            self.dsn, autocommit=True, connect_timeout=5, options=WORLD_ROLE_SESSION
         ) as connection:
             return int(connection.execute(sql, params).rowcount)
 
@@ -1857,7 +1890,7 @@ class MemoryLog:
 
     def rows(self) -> list[dict[str, Any]]:
         with self._lock:
-            return [dict(one) for one in self._rows]
+            return logged_rows(self._rows)
 
     def committed(self, key: str, actor: str) -> tuple[str | None, Any, Any, Response | None] | None:
         found = next(

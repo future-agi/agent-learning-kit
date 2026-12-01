@@ -51,6 +51,7 @@ def test_overlapping_calls_keep_scenario_settings_private(tmp_path, monkeypatch)
             work_directory,
             stop_requested=None,
             pass_fds=(),
+            serve=None,
         ):
             before = dict(environ)
             assert "HARNESS_PLATFORM_API_KEY" not in environ

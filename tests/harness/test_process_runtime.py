@@ -736,6 +736,83 @@ def test_spawn_source_process_keeps_capability_endpoint_over_pasted_env_secret(
     assert captured["TOOLS_API_URL"] == "http://localhost:15101"
 
 
+@pytest.mark.parametrize("saved", [True, False])
+@pytest.mark.parametrize(
+    "template, expected",
+    [
+        ("{{WORLD_DATABASE_URL}}", "postgresql://localhost:15432/w0"),
+        ("{{CACHE_URL}}/2", "redis://localhost:16379/2"),
+    ],
+)
+def test_spawn_source_process_keeps_a_variable_set_from_an_endpoint_over_a_saved_value(
+    tmp_path: Path, template: str, expected: str, saved: bool
+) -> None:
+    process = _source_process(
+        secret_purposes=["target_provider"], environment={"STORE_URL": template}
+    )
+    captured = _spawned_environment(
+        process, tmp_path, {"STORE_URL": "store://saved", "KEY": "saved"} if saved else {}
+    )
+
+    assert captured["STORE_URL"] == expected
+    # Any other saved value still reaches the process.
+    assert captured.get("KEY") == ("saved" if saved else None)
+
+
+def test_spawn_source_process_keeps_what_an_endpoint_s_own_variable_adds(
+    tmp_path: Path,
+) -> None:
+    # A Redis database number is the source's own, so the address does not drop it.
+    process = _source_process(
+        secret_purposes=["target_provider"], environment={"CACHE_URL": "{{CACHE_URL}}/2"}
+    )
+
+    captured = _spawned_environment(process, tmp_path, {"CACHE_URL": "redis://saved"})
+
+    assert captured["CACHE_URL"] == "redis://localhost:16379/2"
+
+
+@pytest.mark.parametrize("value", ["", "plain", "{{WORLD_INDEX}}", "{{WORLD_DIR}}"])
+def test_spawn_source_process_lets_a_saved_value_replace_one_no_endpoint_makes(
+    tmp_path: Path, value: str
+) -> None:
+    process = _source_process(
+        secret_purposes=["target_provider"], environment={"NAME": value}
+    )
+
+    captured = _spawned_environment(process, tmp_path, {"NAME": "saved"})
+
+    assert captured["NAME"] == "saved"
+
+
+def _spawned_environment(
+    process: SourceProcess, tmp_path: Path, saved: dict[str, str]
+) -> dict[str, str]:
+    captured: dict[str, str] = {}
+
+    def runner(argv, *, cwd, env, log_path, user=None, group=None):
+        del argv, cwd, log_path, user, group
+        captured.update(env)
+        return FakeHandle()
+
+    pr.spawn_source_process(
+        process,
+        build_dir=tmp_path / "build",
+        world_dir=tmp_path / "world",
+        world_index=0,
+        port_plan=_solo_port_plan(process.name),
+        configuration_addresses={
+            "WORLD_DATABASE_URL": "postgresql://localhost:15432/w0",
+            "CACHE_URL": "redis://localhost:16379",
+            "TOOLS_API_URL": "http://localhost:15101",
+        },
+        secret_values=saved,
+        secret_purposes=dict.fromkeys(saved, "target_provider"),
+        runner=runner,
+    )
+    return captured
+
+
 def test_select_process_secrets_hard_excludes_source_checkout_even_if_claimed() -> None:
     """F13, p5-round1-review: §1 states `source_checkout` is gateway-only and never uploaded to
     the guest — preflight's `secret_unclaimed`/`secret_missing` pair is scoped to
@@ -1156,6 +1233,93 @@ def test_a_missing_non_interpreter_build_tool_is_build_failed_not_runtime_unsupp
             source_root=tmp_path / "source",
             build_root=tmp_path / "build",
             run=fake_run,
+        )
+    assert excinfo.value.code == "build_failed"
+
+
+def test_a_toolchain_probe_that_finds_no_node_is_runtime_unsupported(tmp_path: Path) -> None:
+    """The harness's own Node probe failing is the image's fault, not the agent's build."""
+    from fi.alk.harness.bundle_author_v2 import _NODE_TOOLCHAIN_PROBE
+
+    (tmp_path / "source" / "svc").mkdir(parents=True)
+
+    def fake_run(step, *, cwd, env, **kwargs):
+        # The real probe, on a PATH with neither node nor corepack.
+        return subprocess.run(
+            [sys.executable, *step[1:]],
+            cwd=cwd,
+            env={"PATH": str(tmp_path / "no-bin")},
+            capture_output=True,
+            text=True,
+        )
+
+    process = _source_process(
+        working_directory="svc",
+        build_commands=[["python3", "-I", "-c", _NODE_TOOLCHAIN_PROBE], ["npm", "ci"]],
+    )
+    with pytest.raises(pr.ProcessRuntimeError) as excinfo:
+        pr.build_process_tree(
+            process,
+            source_root=tmp_path / "source",
+            build_root=tmp_path / "build",
+            run=fake_run,
+            sleep=lambda _: None,
+        )
+    assert excinfo.value.code == "runtime_unsupported"
+    assert excinfo.value.domain is pr.FailureDomain.ENVIRONMENT
+    assert "runtime_node_toolchain_missing" in str(excinfo.value)
+
+
+def test_an_agent_build_step_that_prints_the_probe_marker_is_still_build_failed(
+    tmp_path: Path,
+) -> None:
+    """Only a harness probe (``python3 -I -c``) can report the image short of a toolchain."""
+    (tmp_path / "source" / "svc").mkdir(parents=True)
+
+    def fake_run(step, *, cwd, env, **kwargs):
+        return subprocess.CompletedProcess(
+            step, 1, stdout="", stderr="runtime_unsupported: not my fault\n"
+        )
+
+    process = _source_process(working_directory="svc", build_commands=[["npm", "ci"]])
+    with pytest.raises(pr.ProcessRuntimeError) as excinfo:
+        pr.build_process_tree(
+            process,
+            source_root=tmp_path / "source",
+            build_root=tmp_path / "build",
+            run=fake_run,
+            sleep=lambda _: None,
+        )
+    assert excinfo.value.code == "build_failed"
+
+
+@pytest.mark.parametrize(
+    "program",
+    [
+        "import sys; sys.exit('runtime_unsupported: not my fault')",
+        "import shutil,subprocess,sys; sys.exit('runtime_unsupported: runtime_node_toolchain_missing')",
+    ],
+)
+def test_only_the_harness_probe_itself_can_report_runtime_unsupported(
+    tmp_path: Path, program: str
+) -> None:
+    """An agent step shaped like the probe (``python3 -I -c`` and the marker) is still the agent's build failure."""
+    (tmp_path / "source" / "svc").mkdir(parents=True)
+    marker = program.split("'")[1]
+
+    def fake_run(step, *, cwd, env, **kwargs):
+        return subprocess.CompletedProcess(step, 1, stdout="", stderr=marker + "\n")
+
+    process = _source_process(
+        working_directory="svc", build_commands=[["python3", "-I", "-c", program]]
+    )
+    with pytest.raises(pr.ProcessRuntimeError) as excinfo:
+        pr.build_process_tree(
+            process,
+            source_root=tmp_path / "source",
+            build_root=tmp_path / "build",
+            run=fake_run,
+            sleep=lambda _: None,
         )
     assert excinfo.value.code == "build_failed"
 
@@ -4637,8 +4801,10 @@ def test_freeze_baseline_readiness_timeout_is_a_typed_depends_on_timeout(
 
 
 def test_freeze_baseline_template_database_seeds_seals_and_measures_row_counts(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # The store's SQL files run through the driver against a real server; this spy records statements only.
+    monkeypatch.setattr(pr, "_run_sql_as_login", lambda path, **kwargs: None)
     manifest = _manifest(
         lambda body: {
             **body,
@@ -4693,7 +4859,7 @@ def test_freeze_baseline_template_database_seeds_seals_and_measures_row_counts(
 
 
 def test_freeze_baseline_seed_commands_run_under_the_stores_declared_user(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """t4 / B2, p6-review-r1: migration/seed files are customer-authored content applied through
     `psql -f`, which honors backslash meta-commands (`\\!`, `\\copy ... program`) — must run under
@@ -4740,15 +4906,17 @@ def test_freeze_baseline_seed_commands_run_under_the_stores_declared_user(
         ),  # a fake uid needs no real os.chown to prove the point.
     )
 
+    ran: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        pr, "_run_sql_as_login", lambda path, **kwargs: ran.append((kwargs["relative_path"], kwargs["login"].username))
+    )
+
     pr.freeze_baseline(manifest, bundle_digest=manifest.digest, context=ctx)
 
-    psql_calls = [
-        (argv, kwargs) for argv, kwargs in seed_calls if argv and argv[0] == "psql"
-    ]
-    assert psql_calls, "expected a psql -f seed invocation"
-    _, kwargs = psql_calls[0]
-    assert kwargs.get("user") == 4444
-    assert kwargs.get("group") == 5555
+    # The bundle's SQL is run by the driver in this process as the restricted login: no psql and no child process
+    # under any OS user, so nothing in it is a client command (`\!`, `\copy ... program`).
+    assert not [argv for argv, _ in seed_calls if argv and argv[0] == "psql"]
+    assert ran == [("db/schema.sql", pr.MIGRATOR_ROLE)]
 
 
 def test_freeze_baseline_datadir_copy_terminates_the_bootstrap_and_snapshots_the_datadir(
@@ -6360,7 +6528,9 @@ def test_provision_fixed_port_above_w1_records_degrade(tmp_path: Path) -> None:
     assert build_output["degrade_reason"] == "fixed_port"
 
 
-def test_provision_reads_seed_files_from_bundle_dir_not_source(tmp_path: Path) -> None:
+def test_provision_reads_seed_files_from_bundle_dir_not_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """B1, p6-review-r1: §2c seed/migration paths are bundle-relative and must resolve against
     the VERIFIED bundle directory, never the untrusted checkout — a bundle declares `migrations:
     ["db/schema.sql"]`; preflight hashes/scans `<bundle_dir>/db/schema.sql`, so reading the same
@@ -6388,6 +6558,8 @@ def test_provision_reads_seed_files_from_bundle_dir_not_source(tmp_path: Path) -
     (bundle_dir / "db" / "schema.sql").write_text("-- schema\n")
 
     calls: list[Any] = []
+    applied: list[Path] = []
+    monkeypatch.setattr(pr, "_run_sql_as_login", lambda path, **kwargs: applied.append(Path(path)))
     provider = _sql_spy_provider(
         sync_run=_recording_sync_run(calls),
         secrets_path=tmp_path / "secrets.json",
@@ -6402,10 +6574,7 @@ def test_provision_reads_seed_files_from_bundle_dir_not_source(tmp_path: Path) -
             require_declared_user=False,
         )
     )
-    seed_calls = [argv for argv, _ in calls if argv and argv[0] == "psql"]
-    assert seed_calls, "expected a psql -f seed invocation"
-    applied_file = seed_calls[0][seed_calls[0].index("-f") + 1]
-    assert applied_file == str(bundle_dir / "db" / "schema.sql")
+    assert applied and applied[0] == bundle_dir / "db" / "schema.sql"
 
 
 def test_provision_empty_strategy_first_clone_reads_seed_files_from_bundle_dir_not_work_directory(
@@ -10170,6 +10339,7 @@ def test_mark_hook_written_with_its_module_first_on_pythonpath_for_every_exporti
         ]
         assert sorted(path.name for path in world.iterdir()) == [
             "simulation_mark_bootstrap.py",
+            "simulation_mark_node.cjs",
             "simulation_measure.py",
             "simulation_worker_events.py",
             "sitecustomize.py",
@@ -10256,6 +10426,67 @@ def test_mark_hook_written_with_its_module_first_on_pythonpath_for_every_exporti
     finally:
         world.chmod(0o755)
     assert again["env"]["PYTHONPATH"] == str(world)
+
+
+def test_node_mark_hook_is_preloaded_first_for_every_exporting_process(tmp_path: Path) -> None:
+    node_hook = Path(pr.__file__).with_name("simulation_mark_node.cjs")
+    process = _source_process(
+        name="agent", environment={"NODE_OPTIONS": "--max-old-space-size=512"}
+    )
+    captured = _spawn(tmp_path / "exporting", process, _EXPORT)
+    world = captured["world_dir"]
+    assert (world / "simulation_mark_node.cjs").read_bytes() == node_hook.read_bytes()
+    assert stat.S_IMODE((world / "simulation_mark_node.cjs").stat().st_mode) == 0o444
+    # The process's own options stay, after ours.
+    assert captured["env"]["NODE_OPTIONS"] == (
+        f'--require="{world / "simulation_mark_node.cjs"}" --max-old-space-size=512'
+    )
+
+    # No export decision, no hook and no option: the process's own value is left as it is.
+    for environment in ({}, None, {"OTEL_RESOURCE_ATTRIBUTES": "fi.simulation.origin=simulation"}):
+        captured = _spawn(tmp_path / "no-mode", process, environment)
+        assert not (captured["world_dir"] / "simulation_mark_node.cjs").exists()
+        assert captured["env"]["NODE_OPTIONS"] == "--max-old-space-size=512"
+    captured = _spawn(tmp_path / "none-set", _source_process(name="agent"))
+    assert "NODE_OPTIONS" not in captured["env"]
+
+
+def test_node_mark_hook_leaves_the_future_agi_keys_to_the_customer(tmp_path: Path) -> None:
+    # The ingest pair reaches the process only under its own names, as for the Python hook.
+    exporting = {
+        **_EXPORT,
+        "FI_SIMULATION_INGEST_API_KEY": "ingest-key",
+        "FI_SIMULATION_INGEST_SECRET_KEY": "ingest-secret",
+    }
+    captured = _spawn(tmp_path / "keyless", _source_process(name="agent"), exporting)
+    assert "NODE_OPTIONS" in captured["env"]
+    assert "FI_API_KEY" not in captured["env"]
+    assert "FI_SECRET_KEY" not in captured["env"]
+
+    own = _source_process(name="agent", environment={"FI_API_KEY": "customer-key"})
+    captured = _spawn(tmp_path / "own-key", own, exporting)
+    assert captured["env"]["FI_API_KEY"] == "customer-key"
+    assert "FI_SECRET_KEY" not in captured["env"]
+
+
+def test_node_mark_hook_drops_node_debug_which_prints_request_headers(tmp_path: Path) -> None:
+    # NODE_DEBUG=http or net writes each request's headers, the ingest pair's included, to stderr.
+    process = _source_process(name="agent", environment={"NODE_DEBUG": "http,net"})
+    captured = _spawn(tmp_path / "exporting", process, _EXPORT)
+    assert "NODE_OPTIONS" in captured["env"]
+    assert "NODE_DEBUG" not in captured["env"]
+    # Without the hook the process keeps its own value.
+    captured = _spawn(tmp_path / "not-exporting", process)
+    assert captured["env"]["NODE_DEBUG"] == "http,net"
+
+
+def test_node_option_quotes_a_path_as_node_reads_it() -> None:
+    assert pr._node_require_option(Path("/work/worlds/w0/agent/hook.cjs")) == (
+        '--require="/work/worlds/w0/agent/hook.cjs"'
+    )
+    assert pr._node_require_option(Path('/work/a b/say "hi"/hook.cjs')) == (
+        '--require="/work/a b/say \\"hi\\"/hook.cjs"'
+    )
 
 
 def test_mark_hook_that_cannot_be_written_fails_the_spawn(tmp_path: Path) -> None:
@@ -10617,6 +10848,7 @@ def test_small_mark_hook_says_so_when_the_mark_module_is_broken(
     world = captured["world_dir"]
     assert sorted(path.name for path in world.iterdir()) == [
         "simulation_mark_bootstrap.py",
+        "simulation_mark_node.cjs",
         "simulation_measure.py",
         "simulation_worker_events.py",
         "sitecustomize.py",

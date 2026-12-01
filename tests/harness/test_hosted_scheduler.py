@@ -2293,6 +2293,36 @@ def test_world_unavailable_retries_once_on_a_fresh_world_and_recovers() -> None:
     asyncio.run(scenario())
 
 
+def test_a_reset_a_check_s_read_could_not_finish_retires_the_world_and_grades_nothing_on_it() -> None:
+    """A reset the store refused (the world's definitions changed while it ran) is ours: the world is discarded and
+    the scenario runs again on a fresh one, never graded on the world that would not go back."""
+    from fi.alk.harness.world.stores import WorldResetRefused
+
+    async def scenario() -> None:
+        outbound = FakeOutbound()
+        pool, _provisioner = _pool(2, outbound=outbound)
+        await pool.start()
+        attempts = {"n": 0}
+
+        def check(world: Any, calls: Any) -> None:
+            attempts["n"] += 1
+            if attempts["n"] == 1:
+                raise WorldResetRefused("the world's definitions changed since its snapshot (functions)")
+
+        runner = FakeCallRunner({"s1": _call_outcome(calls=(hs.Call(name="x", arguments={}),))})
+        scheduler = hs.HostedScheduler(
+            pool=pool, world_factory=FakeWorldFactory(), call_runner=runner, outbound=outbound, job_seed=1
+        )
+        result = await scheduler.run([FakeScenario("s1", "id-1", sub_goals=[FakeSubGoal("goal", check)])])
+        assert result.receipts[0].scenario_attempt == 2
+        kinds = [event for event, _ in outbound.events]
+        assert kinds.count("world_unhealthy") == 1
+        assert kinds.count("scenario_retried") == 1
+        await pool.close()
+
+    asyncio.run(scenario())
+
+
 def test_world_unhealthy_cause_is_truncated_and_redacted() -> None:
     # T7/M7: `cause` is capped at 200 chars and must never carry endpoint credentials.
     async def scenario() -> None:
@@ -2714,6 +2744,88 @@ def test_zero_turns_and_zero_calls_is_still_evidence_missing() -> None:
         receipt = result.receipts[0]
         assert receipt.failure.code == "evidence_missing"
         assert receipt.scenario_attempt == 2
+        await pool.close()
+
+    asyncio.run(scenario())
+
+
+def test_a_collected_trace_with_no_calls_is_graded_not_retried() -> None:
+    # When the harness wrote the trace and read it back, no calls means the agent made none: a
+    # booking scenario fails because nothing was booked, and a scenario that needs no tools is
+    # graded on its own terms. Neither is retried as missing evidence.
+    async def scenario() -> None:
+        outbound = FakeOutbound()
+        pool, _ = _pool(2, outbound=outbound)
+        await pool.start()
+
+        class Runner:
+            async def run(
+                self, scenario: FakeScenario, runtime: EnvironmentRuntime
+            ) -> hs.CallOutcome:
+                return replace(_call_outcome(turns=2, calls=()), evidence_collected=True)
+
+        scheduler = hs.HostedScheduler(
+            pool=pool,
+            world_factory=FakeWorldFactory(),
+            call_runner=Runner(),
+            outbound=outbound,
+            job_seed=1,
+        )
+        booked = FakeSubGoal("booked", lambda w, c: None if c else "nothing was booked")
+        answered = FakeSubGoal("answered", lambda w, c: None)
+        result = await scheduler.run(
+            [
+                FakeScenario("book", "id-1", sub_goals=[booked]),
+                FakeScenario("answer", "id-2", sub_goals=[answered]),
+            ]
+        )
+        receipts = {receipt.scenario_key: receipt for receipt in result.receipts}
+        assert receipts["book"].status == "failed"
+        assert receipts["answer"].status == "passed"
+        assert {receipt.scenario_attempt for receipt in receipts.values()} == {1}
+        assert [event for event, _ in outbound.events].count("scenario_retried") == 0
+        await pool.close()
+
+    asyncio.run(scenario())
+
+
+def test_a_trace_marked_incomplete_is_never_graded_as_a_call_free_run() -> None:
+    # The tool server ran a call whose trace rows could not be written (`_alk_trace_failures`):
+    # the empty trace read back is a failed capture, so even a scenario that needs no tool call is
+    # retried as missing evidence, never passed as one where the agent did nothing.
+    async def scenario() -> None:
+        outbound = FakeOutbound()
+        pool, _ = _pool(2, outbound=outbound)
+        await pool.start()
+
+        class Runner:
+            async def run(
+                self, scenario: FakeScenario, runtime: EnvironmentRuntime
+            ) -> hs.CallOutcome:
+                return replace(
+                    _call_outcome(turns=2, calls=()),
+                    evidence_collected=False,
+                    tool_capture_failed=True,
+                )
+
+        scheduler = hs.HostedScheduler(
+            pool=pool,
+            world_factory=FakeWorldFactory(),
+            call_runner=Runner(),
+            outbound=outbound,
+            job_seed=1,
+        )
+        answered = FakeSubGoal("answered", lambda w, c: None)
+        result = await scheduler.run(
+            [
+                FakeScenario(
+                    "answer", "id-1", sub_goals=[answered], requires_tool_evidence=False
+                )
+            ]
+        )
+        receipt = result.receipts[0]
+        assert receipt.status != "passed"
+        assert receipt.failure.code == "evidence_missing"
         await pool.close()
 
     asyncio.run(scenario())
