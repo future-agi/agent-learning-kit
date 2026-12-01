@@ -2633,7 +2633,12 @@ def spawn_source_process(
             or "ALK_OPENAI_AGENTS_CHAT_COMPLETIONS" in process.environment
             or "ALK_WORLD_DOOR_URL" in process.environment
         )
-        mark_hook_due = "FI_SIMULATION_EXPORT" in customer_code_environment
+        from fi.alk import _mode
+
+        mark_hook_due = (
+            "FI_SIMULATION_EXPORT" in customer_code_environment
+            and not _mode.reporting_blocked()
+        )
         if livekit_hook_due or mark_hook_due:
             sitecustomize_hook = world_dir / "sitecustomize.py"
             # Reset reuses this agent-owned directory. The hook is immutable for the job,
