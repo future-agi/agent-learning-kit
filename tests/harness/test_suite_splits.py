@@ -140,12 +140,25 @@ def test_a_reseal_with_new_scenarios_moves_nothing(built, tmp_path):
     assert any(fresh[key] != split for key, split in before.items())
 
 
-def test_a_removed_scenario_is_dropped_and_moves_nothing(built, tmp_path):
+def test_a_removed_scenario_keeps_its_split_and_moves_nothing(built, tmp_path):
     before = _declared(built / "suite")
     gone = next(key for key, split in before.items() if split == "test")
     suite = _edited(built, tmp_path, lambda suite: shutil.rmtree(_scenario_json(suite, gone).parent))
+    assert _declared(suite) == before
+    assert split_suite(suite) == {key: split for key, split in before.items() if key != gone}
+
+
+def test_a_dropped_test_scenario_returns_to_test_after_growth(built, tmp_path):
+    before = _declared(built / "suite")
+    gone = next(key for key, split in before.items() if split == "test")
+    source = _scenario_json(built / "suite", gone).parent
+    suite = _edited(built, tmp_path, lambda suite: shutil.rmtree(suite / "scenarios" / source.name))
+    _grow([source] * 3)(suite)  # growth in its category while it is gone takes the seat it freed
+    _reseal(built, suite)
+    shutil.copytree(source, suite / "scenarios" / source.name)
+    _reseal(built, suite)
     after = _declared(suite)
-    assert after == {key: split for key, split in before.items() if key != gone}
+    assert {key: after[key] for key in before} == before
 
 
 def test_another_rules_split_loads_but_a_reseal_refuses_to_redecide_it(built, tmp_path):
@@ -175,7 +188,6 @@ def test_an_unknown_split_value_is_refused(built, tmp_path):
 @pytest.mark.parametrize(
     ("content", "code"),
     [
-        ({"rule": splits.RULE, "splits": {"no-such-scenario": "test"}}, "suite_splits_invalid"),
         ({"rule": 2, "splits": {}}, "suite_splits_invalid"),
         ({"splits": {}}, "suite_splits_invalid"),
     ],
@@ -199,7 +211,7 @@ def test_a_release_sealed_before_splits_loads_and_the_sdk_computes_its_split(bui
     assert split_suite(suite) == _declared(built / "suite")  # what sealing it again would write
 
 
-def test_scenario_without_sub_goals_gets_no_split(built, tmp_path):
+def test_an_ungraded_scenario_keeps_its_entry_but_has_no_split(built, tmp_path):
     key = next(iter(_declared(built / "suite")))
 
     def ungraded(suite: Path) -> None:
@@ -208,7 +220,7 @@ def test_scenario_without_sub_goals_gets_no_split(built, tmp_path):
             check.unlink()  # sealing refuses a check no sub-goal asks for
 
     suite = _edited(built, tmp_path, ungraded)
-    assert key not in _declared(suite)
+    assert key in _declared(suite)  # kept, in case it is graded again
     assert key not in split_suite(suite)
 
 
