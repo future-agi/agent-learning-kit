@@ -3248,7 +3248,8 @@ def resolve_environment_plan(
                     dependency.get("kind", "").lower()
                     in {"datastore", "database", "file", "queue"}
                     or (dependency.get("reached") or {}).get("database")
-                    for dependency in (runtime_dependencies or [])
+                    for dependency in [*(runtime_dependencies or []), *(dependencies or [])]
+                    if isinstance(dependency, dict)
                 )
             )
         ):

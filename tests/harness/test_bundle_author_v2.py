@@ -1971,6 +1971,64 @@ def test_native_multi_store_contract_uses_source_compose_dependency_topology(
     assert plan.capabilities["cache_redis"].service == "cache"
 
 
+
+@pytest.mark.parametrize("dockerfile", [False, True], ids=["without_dockerfile", "with_dockerfile"])
+def test_native_multi_store_contract_reads_stores_listed_only_in_contract_dependencies(
+    tmp_path: Path, dockerfile,
+) -> None:
+    source = (
+        Path(__file__).resolve().parents[2]
+        / "examples"
+        / "harness"
+        / "generic_multi_store_chat"
+    )
+    runtime = {
+        "language": "python",
+        "execution": "native",
+        "command": ["python", "agent.py"],
+        **({"dockerfile": "Dockerfile"} if dockerfile else {}),
+        "interface": {
+            "kind": "http",
+            "protocol": "openai_chat",
+            "port": 8080,
+            "path": "/v1/chat/completions",
+            "health_path": "/health",
+        },
+    }
+    dependencies = [
+        {
+            "name": "account store",
+            "kind": "datastore",
+            "engine": "postgresql",
+            "reached": {"dsn_env": "DATABASE_URL", "database": "app"},
+        },
+        {
+            "name": "access cache",
+            "kind": "queue",
+            "engine": "redis",
+            "reached": {"dsn_env": "CACHE_URL"},
+        },
+    ]
+
+    plan = resolve_environment_plan(
+        source,
+        _job(connector="auto"),
+        contract_modality="chat",
+        contract_interface_kind="http",
+        contract_runtime=runtime,
+        runtime_dependencies=[],
+        dependencies=dependencies,
+    )
+
+    assert plan.packaging == "compose"
+    agent = next(process for process in plan.processes if process.name == "agent")
+    assert agent.depends_on == ["world-db", "cache"]
+    assert agent.environment["DATABASE_URL"] == "{{WORLD_DATABASE_URL}}"
+    assert agent.environment["CACHE_URL"] == "{{CACHE_URL}}/2"
+    assert plan.capabilities["target_http"].service == "agent"
+    assert plan.capabilities["cache_redis"].service == "cache"
+
+
 def test_a_native_contract_whose_tools_call_the_shipped_tools_api_runs_it_behind_the_world_s_door(
     tmp_path: Path,
 ) -> None:
@@ -10869,3 +10927,19 @@ def test_a_native_agent_reaches_its_tools_server_through_the_proxy_whatever_is_s
     got = spawning._spawned_environment(agent, tmp_path, values)
 
     assert got["LEDGER_URL"] == "http://localhost:15101"
+
+
+def test_native_contract_whose_dependency_is_only_an_http_service_stays_native(tmp_path):
+    source = Path(__file__).resolve().parents[2] / "examples/harness/generic_multi_store_chat"
+    plan = resolve_environment_plan(
+        source, _job(connector="auto"), contract_modality="chat",
+        contract_interface_kind="http",
+        contract_runtime={
+            "language": "python", "execution": "native", "command": ["python", "agent.py"],
+            "interface": {"kind": "http", "protocol": "openai_chat", "port": 8080,
+                          "path": "/v1/chat/completions", "health_path": "/health"},
+        },
+        runtime_dependencies=[],
+        dependencies=[{"name": "remote", "kind": "service", "engine": "http"}],
+    )
+    assert plan.packaging != "compose"
