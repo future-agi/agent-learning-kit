@@ -4792,9 +4792,7 @@ def _session_error(kind="stt", *, cause=None):
 def _closed_session(kind="stt", *, cause=None):
     from livekit.agents.voice.events import CloseEvent, CloseReason
 
-    return CloseEvent(
-        error=_session_error(kind, cause=cause), reason=CloseReason.ERROR
-    )
+    return CloseEvent(error=_session_error(kind, cause=cause), reason=CloseReason.ERROR)
 
 
 def _session_without_room_io():
@@ -4820,9 +4818,7 @@ def test_a_simulator_session_that_closed_reports_what_closed_it(
     # case used to report its room_io RuntimeError as "LiveKit test case failed". A
     # caller chosen to interrupt reads room_io earlier, before the target is dispatched.
     calls: list = []
-    engine = _order_probe_engine(
-        monkeypatch, calls, session_close=_closed_session()
-    )
+    engine = _order_probe_engine(monkeypatch, calls, session_close=_closed_session())
     if interrupts:
         monkeypatch.setenv("HARNESS_CALLER_BARGE_IN_RATE", "1")
         create = engine._create_customer_agent
@@ -4901,9 +4897,13 @@ def test_a_simulator_session_that_closed_reports_what_closed_it(
 def test_a_closed_session_names_only_the_part_that_failed(kind, part, plugin) -> None:
     closed = livekit._SimulatorSessionClosed(_closed_session(kind))
 
-    assert closed.message == str(closed) == (
-        "The simulator's voice session closed before the conversation began: its "
-        f"{part} failed"
+    assert (
+        closed.message
+        == str(closed)
+        == (
+            "The simulator's voice session closed before the conversation began: its "
+            f"{part} failed"
+        )
     )
     assert closed.details == {
         "close_reason": "error",

@@ -3636,7 +3636,9 @@ def test_replacing_text_keeps_a_cause_within_its_limit(bad) -> None:
 
 
 @pytest.mark.parametrize("bad", ["\x00", "\ud800"])
-def test_a_long_log_message_of_text_the_platform_cannot_store_is_cut_to_fit(bad) -> None:
+def test_a_long_log_message_of_text_the_platform_cannot_store_is_cut_to_fit(
+    bad,
+) -> None:
     record = _event(
         OutboundEventType.LOG,
         HarnessStage.RUNNING,

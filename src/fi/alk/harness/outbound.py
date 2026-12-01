@@ -319,7 +319,11 @@ def _storable(value: Any) -> Any:
     """``value`` with each character the platform cannot store as U+FFFD, in every string at any
     depth, keys included. One character for one, so no length limit is crossed."""
     if isinstance(value, str):
-        return _UNSTORABLE_TEXT.sub("\ufffd", value) if _UNSTORABLE_TEXT.search(value) else value
+        return (
+            _UNSTORABLE_TEXT.sub("\ufffd", value)
+            if _UNSTORABLE_TEXT.search(value)
+            else value
+        )
     if isinstance(value, dict):
         return {_storable(key): _storable(item) for key, item in value.items()}
     if isinstance(value, list):
