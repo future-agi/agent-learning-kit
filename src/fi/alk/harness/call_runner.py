@@ -3181,18 +3181,29 @@ def _join_spans(
 ) -> tuple[Call, ...]:
     """The one place span lines join the calls, for every runner (`collect_seam_calls`). Where the build switched
     spans on with ``SPANS_INTO_AN_EMPTY_LIST``, a span is a call only when no other source recorded a graded call."""
-    join = (getattr(runtime, "metadata", None) or {}).get("tool_spans_join")
-    if join == SPANS_INTO_AN_EMPTY_LIST and from_spans and graded_calls(calls):
+    if _spans_into_an_empty_list(runtime) and from_spans and graded_calls(calls):
         return _lend_only(calls, from_spans, lambda _span: True)
     return _merge_beside_observer(calls, from_spans, written)
+
+
+def _spans_into_an_empty_list(runtime: EnvironmentRuntime) -> bool:
+    return (getattr(runtime, "metadata", None) or {}).get("tool_spans_join") == SPANS_INTO_AN_EMPTY_LIST
 
 
 def _merge_beside_observer(calls: list[Call], from_spans: list[Call], written: list[Call]) -> tuple[Call, ...]:
     """The calls joined with the spans. Where the kit's own CrewAI observer recorded a graded call it says what the
     model called, and CrewAI's spans describe those calls: they lend, and add none."""
-    if any(call.trace_mark == _CREWAI_OBSERVER for call in graded_calls(written)):
-        return _lend_only(calls, from_spans, lambda span: span.trace_mark == CREWAI_SCOPE and not span.handoff)
+    if _observed_by_crewai(written):
+        return _lend_only(calls, from_spans, _lends_beside_observer)
     return _merge_span_calls(calls, from_spans)
+
+
+def _observed_by_crewai(written: list[Call]) -> bool:
+    return any(call.trace_mark == _CREWAI_OBSERVER for call in graded_calls(written))
+
+
+def _lends_beside_observer(span: Call) -> bool:
+    return span.trace_mark == CREWAI_SCOPE and not span.handoff
 
 
 def _lend_only(calls: list[Call], from_spans: list[Call], lends_only: Callable[[Call], bool]) -> tuple[Call, ...]:
@@ -3438,6 +3449,7 @@ TOOL_SPANS_ON = "tool_spans_on"
 TOOL_SPANS_NOT_INSTALLED = "tool_spans_not_installed"
 TOOL_SPANS_NOT_ON = "tool_spans_not_on"
 TOOL_SPANS_SILENT = "tool_spans_silent"
+TOOL_SPANS_LEFT_OUT = "tool_spans_left_out"
 # What the mark hook can note: the frameworks it instruments, each with the package that does
 # (`simulation_mark_bootstrap._INSTRUMENTORS`, which can't be imported here, as importing it installs the hook), and its
 # four states. The note is written by the agent's own process, so a pair outside these is dropped rather than repeated
@@ -3507,13 +3519,15 @@ def tool_span_notices(
     live = sorted({framework for framework, state in noted if state == "on"})
     missing = sorted({framework for framework, state in noted if state == "not_installed"})
     # Tool spans only: a hand-off span says nothing of whether the source recorded the tools.
-    tool_spans = [span for span in _read_file_tool_calls(runtime)[1] if not span.handoff]
+    written, from_spans = _read_file_tool_calls(runtime)
+    tool_spans = [span for span in from_spans if not span.handoff]
     wrote = {span.trace_mark for span in tool_spans}
     # One that turned on after all, in another process or at the process's own asking, is not said to have stayed off.
     declined = sorted(
         {framework for framework, state in noted if state == "not_on"}
         - set(on)
-        - {framework for framework, package in _OBSERVED_FRAMEWORKS.items() if package in wrote}
+        # A package may name its tracer after a module of its own.
+        - {one for one, name in _OBSERVED_FRAMEWORKS.items() if any((w + ".").startswith(name + ".") for w in wrote)}
     )
     notices = []
     if on:
@@ -3541,6 +3555,11 @@ def tool_span_notices(
                 "agent ran; the calls are the other sources' records.",
             }
         )
+    if not _spans_into_an_empty_list(runtime) and _observed_by_crewai(written):
+        if left_out := sum(map(_lends_beside_observer, _merged(written, from_spans))):
+            said = f"{left_out} CrewAI tool run(s) match no call CrewAI reported and are not counted: tools the app or "
+            said += "another tool ran, or calls whose report was lost."
+            notices.append({"code": TOOL_SPANS_LEFT_OUT, "message": said})
     return notices
 
 
@@ -3568,7 +3587,7 @@ def hand_off_notices(runtime: Any) -> list[dict[str, Any]]:
     for line in lines:
         try:
             record = json.loads(line)
-        except ValueError:
+        except (ValueError, RecursionError):
             continue
         if isinstance(record, dict) and record.get("kind") == HAND_OFF_UNRECORDED:
             return [

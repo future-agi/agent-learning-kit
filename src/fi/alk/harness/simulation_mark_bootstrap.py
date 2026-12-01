@@ -544,6 +544,8 @@ def _patch_proxy(module) -> None:
 # this process turned on, written once when the framework is imported, so a framework that wrote no
 # span can be told from one that was never observed.
 _OBSERVING = ".observing"
+# The frameworks whose instrumentor did not turn on in this process.
+_DECLINED = set()
 
 
 def _observing(framework: str, state: str) -> None:
@@ -568,11 +570,12 @@ def _instrument(module, target) -> None:
         return
     if name in sys.modules:
         # The process imports the instrumentor itself, and this framework import is part of
-        # that: it instruments with its own settings.
-        _observing(module.__name__, "process_own")
+        # that: it instruments with its own settings. One that did not turn on for the hook is there already.
+        if module.__name__ not in _DECLINED:
+            _observing(module.__name__, "process_own")
         return
     try:
-        instrumentor = getattr(importlib.import_module(name), attribute)()
+        cls = getattr(importlib.import_module(name), attribute)
     except ImportError:
         # The build could not install it: this framework's calls go unobserved, and the log says so.
         _write("unobserved " + module.__name__ + ", its instrumentor is not installed")
@@ -582,6 +585,7 @@ def _instrument(module, target) -> None:
         _declined(module)
         return
     try:
+        instrumentor = cls()
         if getattr(instrumentor, "is_instrumented_by_opentelemetry", False):
             _observing(module.__name__, "on")
             return
@@ -593,10 +597,10 @@ def _instrument(module, target) -> None:
         on = False
     if not on:
         _declined(module)
-        _note_if_turned_on(type(instrumentor), module)
+        _note_if_turned_on(cls, module)
         return
     _observing(module.__name__, "on")
-    _yield_to_process(type(instrumentor))
+    _yield_to_process(cls)
     serialiser = _SERIALISERS.get(name)
     if serialiser is not None:
         _guard_serialiser(*serialiser)
@@ -605,6 +609,7 @@ def _instrument(module, target) -> None:
 
 
 def _declined(module) -> None:
+    _DECLINED.add(module.__name__)
     _write("unobserved " + module.__name__ + ", its instrumentor did not turn on")
     _observing(module.__name__, "not_on")
 
