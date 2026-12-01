@@ -111,6 +111,9 @@ class ToolResult:
     ok: bool
     output: Any = None
     error: str | None = None
+    # The episode ended on this action (the simulated person left the conversation). Its
+    # reward is already decided: call `finish()` to collect it.
+    finished: bool = False
 
 
 @dataclass(frozen=True)
@@ -122,6 +125,9 @@ class EpisodeResult:
     status: str
     grading_code: str | None = None
     grading_detail: str | None = None
+    # The rules that scored it, and what was scored: compare rewards only when these match.
+    reward_definition: str | None = None
+    provenance: Mapping[str, Any] | None = None
 
     @property
     def usable(self) -> bool:
@@ -266,6 +272,8 @@ class Episode:
         self._finished = False
         self._last_action: tuple[str, str, Mapping[str, Any]] | None = None
         self._terminal_tool: str | None = None
+        # Set when an action came back finished, e.g. the simulated person ended the conversation.
+        self._ended: EpisodeResult | None = None
 
     # --- reading the episode -----------------------------------------------------------
 
@@ -304,9 +312,17 @@ class Episode:
         """
         if self._finished:
             raise TrainerError("this episode is finished; open a new one")
+        if self._ended is not None:
+            raise TrainerError("the conversation has ended; call finish() to collect the reward")
         action_id = _action_id or uuid.uuid4().hex
         self._last_action = (action_id, tool, arguments)
-        return self._to_result(tool, self._run(tool, arguments, action_id))
+        return self._settle(tool, self._run(tool, arguments, action_id))
+
+    def _settle(self, tool: str, payload: Mapping[str, Any]) -> ToolResult:
+        result = self._to_result(tool, payload)
+        if result.finished:
+            self._ended = self._episode_result(payload)
+        return result
 
     def say(self, message: str, *, tool: str = "say") -> ToolResult:
         """Speak to the simulated person. Dialogue is an action, so its order is preserved."""
@@ -323,7 +339,7 @@ class Episode:
         if self._last_action is None:
             return None
         action_id, tool, arguments = self._last_action
-        return self._to_result(tool, self._run(tool, arguments, action_id, reconnecting=True))
+        return self._settle(tool, self._run(tool, arguments, action_id, reconnecting=True))
 
     def _run(
         self,
@@ -370,13 +386,14 @@ class Episode:
         block as JSON, so it is decoded back to the value the tool returned."""
         if not payload.get("ok"):
             return ToolResult(tool=tool, ok=False, error=str(payload.get("error") or "refused"))
-        blocks = (payload.get("output") or {}).get("blocks") or []
+        body = payload.get("output") or {}
+        blocks = body.get("blocks") or []
         text = "\n".join(str(b.get("text") or "") for b in blocks if b.get("type") == "text")
         try:
             output: Any = json.loads(text) if text else None
         except ValueError:
             output = text
-        return ToolResult(tool=tool, ok=True, output=output)
+        return ToolResult(tool=tool, ok=True, output=output, finished=bool(body.get("finished")))
 
     # --- finishing ---------------------------------------------------------------------
 
@@ -386,18 +403,29 @@ class Episode:
             raise TrainerError("this episode is already finished")
         self._finished = True
         try:
-            if self._terminal_tool is None:
-                self._listing()
-            if self._terminal_tool is None:
-                raise TrainerError("this environment advertises no terminal tool to end an episode")
-            payload = self._run(self._terminal_tool, {}, uuid.uuid4().hex)
+            if self._ended is not None:
+                # Already graded on the action that ended it; asking again would be refused.
+                payload = None
+            else:
+                if self._terminal_tool is None:
+                    self._listing()
+                if self._terminal_tool is None:
+                    raise TrainerError("this environment advertises no terminal tool to end an episode")
+                payload = self._run(self._terminal_tool, {}, uuid.uuid4().hex)
         finally:
             status, body = self._transport.request(
                 "POST", f"{self._base}/delete", headers=self._headers
             )
         self._raise_for(status, body)
+        if payload is None:
+            return self._ended  # type: ignore[return-value]
         if not payload.get("ok"):
             raise TrainerError(f"the terminal tool was refused: {payload.get('error')}")
+        return self._episode_result(payload)
+
+    @staticmethod
+    def _episode_result(payload: Mapping[str, Any]) -> EpisodeResult:
+        """A finished action's reward and what it means, from its `RunToolOutput`."""
         output = payload.get("output") or {}
         grading = (output.get("metadata") or {}).get(GRADING_FIELD) or {}
         graded = bool(grading.get("graded"))
@@ -410,6 +438,8 @@ class Episode:
             status=str(grading.get("status") or "unknown"),
             grading_code=grading.get("code"),
             grading_detail=grading.get("detail"),
+            reward_definition=grading.get("reward_definition"),
+            provenance=grading.get("provenance"),
         )
 
     def _close_quietly(self) -> None:
