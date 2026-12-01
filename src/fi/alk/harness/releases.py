@@ -1756,7 +1756,7 @@ def seal_suite_release(
     _check_simulator_prompt(root)
     from .suite_splits import sealed_splits
 
-    splits = sealed_splits(root, name, loaded, parent[0] if parent else None)
+    splits = sealed_splits(root, name, loaded, parent)
     (root / PROOFS).unlink(missing_ok=True)
     proofs = _prove_all(root, environment_root, policy, profile, loaded)
     if not postgres_dsn and any(
@@ -1788,7 +1788,8 @@ def seal_suite_release(
     )
     from .scenario_source import _presented
 
-    (root / SPLITS).write_bytes(splits)
+    if splits is not None:
+        (root / SPLITS).write_bytes(splits)
     (root / PROVISION).write_text(
         json.dumps(
             {

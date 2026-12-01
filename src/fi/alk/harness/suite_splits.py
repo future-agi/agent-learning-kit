@@ -17,7 +17,7 @@ from fi.alk.splits import RULE, TEST, TRAIN, Task, category, plan
 
 from .catalogue import load_catalogue
 from .folder import read_folder
-from .releases import SPLITS, ReleaseError, load_suite_release
+from .releases import SPLITS, ReleaseError, SuiteReleaseV1, load_suite_release
 
 
 def dump_splits(splits: Mapping[str, str]) -> bytes:
@@ -74,22 +74,31 @@ def _tasks(root: Path, loaded: Sequence[tuple[Any, Any]]) -> list[Task]:
 
 
 def sealed_splits(
-    root: Path, name: str, loaded: Sequence[tuple[Any, Any]], parent_root: Path | None
-) -> bytes:
-    """The `splits.json` a seal of `root` writes.
+    root: Path,
+    name: str,
+    loaded: Sequence[tuple[Any, Any]],
+    parent: tuple[Path, SuiteReleaseV1] | None,
+) -> bytes | None:
+    """The `splits.json` a seal of `root` writes, or None when it writes none.
 
     Root suite: the rule over its scorable scenarios, seeded by the suite name, with the file
     already at `root` as the assigned input, so a re-seal moves nothing. An entry for a scenario
-    the suite no longer scores is kept, so the scenario returns to its split: the rule counts only
-    present tasks, so the entry holds no seat meanwhile. Derived suite: the parent's file unchanged (for a parent sealed
-    before splits, the split `split_suite` reports for it), never re-seated here.
+    the suite no longer scores is kept, so the scenario returns to its split: the rule counts
+    only present tasks, so the entry holds no seat meanwhile.
+
+    Derived suite: the parent's file unchanged, never re-seated here. A root parent sealed before
+    splits gets the split `split_suite` computes for it. A derived parent sealed before splits
+    has no split to carry (its root's cannot be rebuilt from a copy), so the child gets no file
+    either and Platform seats it.
     """
-    if parent_root is not None:
-        carried = (
-            (parent_root / SPLITS).read_bytes()
-            if (parent_root / SPLITS).is_file()
-            else dump_splits(split_suite(parent_root))
-        )
+    if parent is not None:
+        parent_root, parent_release = parent
+        if (parent_root / SPLITS).is_file():
+            carried = (parent_root / SPLITS).read_bytes()
+        elif parent_release.parent is None:
+            carried = dump_splits(split_suite(parent_root))
+        else:
+            carried = None
         if (root / SPLITS).is_file() and (root / SPLITS).read_bytes() != carried:
             raise ReleaseError(
                 "suite_splits_changed",
@@ -113,16 +122,24 @@ def split_suite(suite_root: str | Path) -> dict[str, str]:
     this suite scores are returned: the file keeps the split of a scenario removed or no longer
     scored, and a derived suite's custom scenarios have no split (Platform seats those).
 
-    A release sealed before splits has no file. Its split is then computed with the same rule,
-    scorable scenarios and seed (the suite name) the sealer uses, which is exactly what sealing
-    it again would write. Platform also drops scenarios that need a production-only tool; that
-    comes from a run pin the SDK cannot see, so it is not guessed here.
+    A root release sealed before splits has no file. Its split is then computed with the same
+    rule, scorable scenarios and seed (the suite name) the sealer uses, which is exactly what
+    sealing it again would write. Platform also drops scenarios that need a production-only tool;
+    that comes from a run pin the SDK cannot see, so it is not guessed here. A derived release
+    sealed before splits is refused: its roster is not its root's, so the rule over it would not
+    give its root's split.
     """
     root = Path(suite_root)
     release = load_suite_release(root)
+    declared = read_splits(root)
+    if declared is None and release.parent is not None:
+        raise ReleaseError(
+            "suite_splits_unknown",
+            f"a derived suite sealed before {SPLITS} has no split: its root's cannot be rebuilt "
+            "from a copy",
+        )
     loaded = [(entry, read_folder(root, Path(entry.path).name)) for entry in release.scenarios]
     tasks = _tasks(root, loaded)
-    declared = read_splits(root)
     if declared is None:
         return dict(plan(tasks, {}, seed=release.name).splits)
     scored = {task.key for task in tasks}

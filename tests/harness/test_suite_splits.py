@@ -314,3 +314,19 @@ def test_a_child_of_a_release_sealed_before_splits_pins_its_computed_split(built
     child, entries = _child(built, tmp_path, parent)
     _reseal(built, child, scenarios=entries, parent_root=parent)
     assert _declared(child) == split_suite(parent) == _declared(built / "suite")
+
+
+def test_a_copy_sealed_before_splits_has_no_split_and_its_child_gets_none(built, tmp_path):
+    parent = built / "suite"
+    child, entries = _child(built, tmp_path / "a", parent)
+    _reseal(built, child, scenarios=entries, parent_root=parent)
+    (child / SPLITS).unlink()  # a derived suite sealed before splits
+    _remanifest(child)
+    load_suite_release(child)
+    with pytest.raises(ReleaseError) as refused:
+        split_suite(child)  # the rule over the copy's roster is not its root's split
+    assert refused.value.code == "suite_splits_unknown"
+    grandchild, entries = _child(built, tmp_path / "b", child, custom=False)
+    _reseal(built, grandchild, scenarios=entries, parent_root=child)
+    assert not (grandchild / SPLITS).exists()
+    load_suite_release(grandchild)
