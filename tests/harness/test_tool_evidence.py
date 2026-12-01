@@ -13,7 +13,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from fi.alk.harness import call_runner, tool_evidence
+from fi.alk.harness import call_runner, tool_evidence, tool_routing
 from fi.alk.harness.chat_call_runner import HostedChatTarget, _record_completed_tool_call
 from fi.alk.harness.process_runtime import EnvironmentRuntime, RuntimeState
 from fi.alk.harness.tool_evidence import AGENT, SPAN, TRACER, WORLD, seen, tagged
@@ -594,7 +594,8 @@ def test_on_the_callback_route_a_lent_hand_off_mark_stays_on_a_call_it_does_not_
 
 
 @pytest.mark.skipif(not hasattr(signal, "setitimer"), reason="needs a timer signal")
-def test_the_reading_ends_and_crewai_s_spans_change_no_graded_call_of_it(tmp_path) -> None:
+@pytest.mark.parametrize("lent", [{}, {"delegated_to": "Worker"}], ids=["no mark lent", "another tracer lends one"])
+def test_the_reading_ends_and_crewai_s_spans_change_no_graded_call_of_it(tmp_path, lent) -> None:
     observer = {"name": "refund", "arguments": {}, "output": "ok", "at": 1.0, "source": "crewai", "event_id": "o1",
                 "agent_role": "Support", "started_event_id": "o0"}
     worker = {**_RAN, "delegated_to": "Worker", "event_id": "w1", "parent_event_id": "w0"}
@@ -610,18 +611,20 @@ def test_the_reading_ends_and_crewai_s_spans_change_no_graded_call_of_it(tmp_pat
         raise AssertionError("the reading did not end")
 
     before = signal.signal(signal.SIGALRM, too_long)
-    signal.setitimer(signal.ITIMER_REAL, 20)
+    timer = signal.setitimer(signal.ITIMER_REAL, 20)
     try:
-        with_crewai = read("with", [observer, worker, plain, crewai])
-        without = read("without", [observer, worker, plain])
+        theirs = [{**crewai, "scope": "another.tracer", "event_id": "x2", **lent}] if lent else []
+        refunds = [{**observer, "parent_event_id": "o9"}, {**observer, "event_id": "o2", "at": 4.0}] if lent else [observer]
+        with_crewai = read("with", [*refunds, worker, plain, *theirs, crewai])
+        without = read("without", [*refunds, worker, plain, *theirs])
     finally:
-        signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, before)
+        signal.setitimer(signal.ITIMER_REAL, *timer)
 
     assert _graded(with_crewai) == _graded(without)
     # Three were made. The call that the other tracer's span adds takes the one with a mark of its own off the list, as
     # with no observer: a known limit, and no lend.
-    assert len(graded_calls(without)) == 2
+    assert len(graded_calls(without)) == (3 if lent else 2)
 
 
 def test_on_the_callback_route_a_kept_call_never_points_at_a_span_left_out(tmp_path) -> None:
@@ -671,7 +674,7 @@ def _orders(calls) -> list[str]:
     ("two_at_once", ["A-1", "A-2"]),
     ("same_call_twice_at_once", ["A-1", "A-1"]),
     ("a_call_that_failed", ["missing"]),
-    ("a_failed_call_the_second_tracer_called_a_success", ["missing"]),
+    ("another_call_that_failed", ["missing"]),
     ("a_call_inside_a_hand_off", ["A-1", "A-1"]),
     # The transfer and the call the agent it names made: here the kit's line has no end, the other tracer's has one.
     # (Its arguments hold the conversation as text, which is not read as values.)
@@ -690,7 +693,7 @@ def test_two_real_tracers_of_one_run_count_each_call_once(tmp_path, case, orders
 
 
 def test_the_recordings_hold_what_the_tests_above_are_about() -> None:
-    said = {line["scope"]: line["is_error"] for line in _TWO_TRACERS["a_failed_call_the_second_tracer_called_a_success"]}
+    said = {line["scope"]: line["is_error"] for line in _TWO_TRACERS["another_call_that_failed"]}
     assert said == {"traceai_langchain": True, "langsmith": False}
     passes = {line["scope"]: line for line in _TWO_TRACERS["a_control_pass"] if line["name"] == "transfer_to_billing"}
     assert passes["traceai_langchain"]["transfer"] is True and "ended_at" not in passes["traceai_langchain"]
@@ -793,7 +796,7 @@ def test_a_line_is_folded_only_where_its_arguments_stay(tmp_path, why, ours, the
 def test_lines_that_are_not_folded_read_as_with_no_fold(tmp_path, monkeypatch, why, ours, theirs) -> None:
     lines = _at_once(ours, theirs)
     read = _callback(tmp_path / "fold", [], lines)
-    monkeypatch.setattr(call_runner, "_fold_spans", lambda spans: (spans, {}))
+    monkeypatch.setattr(call_runner, "_fold_spans", lambda spans: (spans, {}, 0))
 
     assert [trace_row(call) for call in read] == [trace_row(call) for call in _callback(tmp_path / "off", [], lines)]
 
@@ -1237,6 +1240,195 @@ def test_a_fold_is_said_with_the_two_tracers_and_the_count(tmp_path) -> None:
     assert _folded(tmp_path / "with-a-tracer", [_RAN, _OURS, _THEIRS]) != []
     assert _folded(tmp_path / "one", [_OURS]) == []
     assert _folded(tmp_path / "no-marker", _TWO_TRACERS["two_at_once"], "") == []
+
+
+_MARK = {"delegated_to": "Shipping"}
+_ABOVE = {"parent_event_id": "run"}
+
+
+@pytest.mark.parametrize("ours, theirs, kept", [
+    # An agent run as a tool, called twice; the second call failed before its agent started.
+    (_ABOVE, _MARK, {"ours-0", "ours-1"}),
+    ({**_ABOVE, **_MARK}, {}, {"theirs-0", "ours-1"}),
+    ({**_ABOVE, **_MARK}, _MARK, {"theirs-0", "ours-1"}),
+    (_MARK, {}, {"ours-0", "ours-1"}),
+    ({}, {**_ABOVE, **_MARK}, {"ours-0", "ours-1"}),
+])
+def test_a_fold_takes_no_call_out_of_the_graded_list(tmp_path, ours, theirs, kept) -> None:
+    failed = {"is_error": True, "output": "no agent"}
+    above = {key: ours[key] for key in _ABOVE if key in ours}
+    lines = [
+        {**_OURS, "event_id": "ours-0", **ours},
+        {**_THEIRS, "event_id": "theirs-0", **theirs},
+        {**_OURS, "event_id": "ours-1", "at": 5.0, "ended_at": 6.0, **failed, **above},
+        {**_THEIRS, "event_id": "theirs-1", "at": 4.9, "ended_at": 5.9, **failed},
+    ]
+
+    graded = graded_calls(list(_callback(tmp_path, [], lines)))
+
+    assert {call.runtime_ids["event_id"] for call in graded} == kept
+    assert sorted(call.ok for call in graded) == [False, True]
+
+
+def test_a_fold_at_one_time_takes_no_call_out_of_the_graded_list(tmp_path) -> None:
+    lines = _at_once([{**_ABOVE, **_MARK}, {**_ABOVE, "is_error": True}], [{}, {"is_error": True}])
+
+    graded = graded_calls(list(_callback(tmp_path, [], lines)))
+
+    # Not told apart from the other call, so as on dev: never fewer than the two that were made.
+    assert len(graded) == 3 and sum(call.ok for call in graded) == 1
+
+
+def test_a_lent_mark_puts_no_job_s_repeat_in_the_graded_list(tmp_path) -> None:
+    job = {**_OURS, "event_id": "job", "parent_event_id": "ours", **_MARK, "at": 1.5, "ended_at": 3.0}
+
+    graded = graded_calls(list(_callback(tmp_path, [], [_OURS, job, {**_THEIRS, **_MARK}])))
+
+    assert [call.runtime_ids["event_id"] for call in graded] == ["ours"]
+
+
+def test_one_call_with_a_mark_and_a_place_keeps_both(tmp_path) -> None:
+    (call,) = graded_calls(list(_callback(tmp_path, [], [{**_OURS, **_ABOVE, **_MARK}, _THEIRS])))
+
+    assert (call.runtime_ids["event_id"], call.delegated_to) == ("ours", "Shipping")
+
+
+@pytest.mark.parametrize("theirs", [
+    [{"is_error": True}, {"output": "R2"}],
+    [{"is_error": True}, {"is_error": True, "output": "another failure"}],
+])
+def test_another_call_s_outcome_is_not_folded_into_a_failed_line_of_ours(tmp_path, theirs) -> None:
+    # One line of ours, two of theirs at the same time: which of theirs is ours cannot be told.
+    ours = [{"is_error": True, "output": "timed out"}]
+    results = {call.result or call.error for call in _callback(tmp_path, [], _at_once(ours, theirs))}
+
+    assert {line["output"] for line in theirs if line.get("output")} <= results
+
+
+def test_a_line_is_paired_with_the_one_of_its_own_outcome_first(tmp_path) -> None:
+    # Theirs started nearer to the failed one of ours.
+    ours = [{"is_error": True, "output": "timed out"}, {}]
+    calls = _callback(tmp_path, [], _at_once(ours, [{"output": "R1"}]))
+
+    assert "R1" in {call.result for call in calls}
+
+
+@pytest.mark.parametrize("ours, theirs, made", [
+    # The only line of the tool without a mark is folded into one that has it, or is lent it.
+    ([{**_MARK}, {**_ABOVE, **_MARK}], [{}], 1),
+    ([{**_ABOVE, **_MARK, "arguments": ""}, {**_ABOVE, **_MARK}], [{}], 1),
+])
+def test_a_fold_puts_no_job_s_repeat_in_the_graded_list(tmp_path, ours, theirs, made) -> None:
+    lines = [
+        {**_OURS, **ours[0], "event_id": "ours-0"}, {**_THEIRS, **theirs[0], "event_id": "theirs-0", "arguments": _A1001},
+        {**_OURS, **ours[1], "event_id": "ours-1", "at": 5.0, "ended_at": 6.0},
+    ]
+    dev = {line["event_id"] for line in lines} - {"ours-1"}
+
+    graded = {call.runtime_ids["event_id"] for call in graded_calls(list(_callback(tmp_path, [], lines)))}
+
+    assert "ours-1" not in graded and made <= len(graded) and graded <= dev
+
+
+@pytest.mark.parametrize("third, lines", [
+    # A third tracer has the arguments in a shape of its own, for one call more than the kit has: that one's are kept.
+    ([{"arguments": '{"kwargs": {"id": "A1"}}'}, {"arguments": '{"kwargs": {"id": "A2"}}'}], 4),
+    # The same arguments, or one line for one: the call is one.
+    ([{"arguments": "{\"order_id\": \"A1\"}"}], 1),
+    ([{"arguments": '{"kwargs": {"id": "A1"}}'}], 1),
+])
+def test_a_third_tracer_s_arguments_stay_where_it_has_a_line_more(tmp_path, third, lines) -> None:
+    at_once = _at_once([{"arguments": ""}], [{"arguments": "{\"order_id\": \"A1\"}"}])
+    at_once += [{**_THEIRS, **line, "scope": "third", "event_id": f"third-{n}", "at": 0.91 + n / 2}
+                for n, line in enumerate(third)]
+
+    calls = _callback(tmp_path, [], at_once)
+
+    said = [json.dumps(call.arguments) for call in calls]
+    assert len(calls) == lines and ("A2" in str(third)) is any("A2" in one for one in said)
+
+
+@pytest.mark.parametrize("part, count", [
+    ('{"order_id": "B9", "note": "xx', 2),
+    ('{"note": 1, "order_id": "A1", "more": [1, 2', 1),
+    ('{"order_id": "A', 1),
+    ('{"query": "B9", "note": "xx', 1),
+    ('order B9', 1),
+    ('["B9", 1', 1),
+])
+def test_a_part_that_says_otherwise_is_not_replaced_by_the_other_tracer_s_arguments(tmp_path, part, count) -> None:
+    ours = {**_OURS, "arguments": part, "input_omitted": True}
+
+    calls = _callback(tmp_path, [], [ours, {**_THEIRS, "arguments": '{"order_id": "A1"}'}])
+
+    assert len(calls) == count
+    kept = next(call for call in calls if call.runtime_ids["event_id"] == "ours")
+    assert kept.arguments == ({"order_id": "A1"} if count == 1 else {"raw": part})
+
+
+def test_calls_at_once_that_started_together_are_paired_by_when_they_ended(tmp_path) -> None:
+    # The kit's two started in the other order, and one of them has a mark and a place of its own.
+    lines = [
+        {**_OURS, "arguments": "", "event_id": "long", "at": 0.99, "ended_at": 4.0},
+        {**_THEIRS, "arguments": "", "event_id": "short-2", "at": 0.99, "ended_at": 1.5},
+        {**_THEIRS, "arguments": "", "event_id": "long-2", "at": 1.02, "ended_at": 4.0},
+        {**_OURS, "arguments": "", "event_id": "short", "at": 1.02, "ended_at": 1.5, "output": "", **_ABOVE, **_MARK},
+    ]
+    graded = graded_calls(list(_callback(tmp_path, [], lines)))
+
+    assert {call.ended_at for call in graded} == {1.5, 4.0}
+
+
+def test_a_tool_whose_folds_take_one_another_s_calls_out_is_left_as_it_is(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(call_runner, "_MOST_TURNS", 1)
+    failed = {"is_error": True, "output": "no agent"}
+    lines = [
+        {**_OURS, "event_id": "ours-0", **_ABOVE, **_MARK}, {**_THEIRS, "event_id": "theirs-0"},
+        {**_OURS, "event_id": "ours-1", "at": 5.0, "ended_at": 6.0, **failed},
+        {**_THEIRS, "event_id": "theirs-1", "at": 4.9, "ended_at": 5.9, **failed},
+        {**_OURS, "name": "ship", "event_id": "ours-2", "at": 7.0, "ended_at": 8.0},
+        {**_THEIRS, "name": "ship", "event_id": "theirs-2", "at": 7.0, "ended_at": 8.0},
+    ]
+    calls = _callback(tmp_path, [], lines)
+
+    assert [call.name for call in calls].count("ship") == 1 and len(calls) == 5
+
+
+def test_too_many_calls_at_once_to_compare_are_left_as_they_are_and_said(tmp_path, monkeypatch) -> None:
+    pairs = [{**_OURS, "name": name, "event_id": f"{name}{n}", "at": 1.0 + n / 100, "ended_at": 9.0, "scope": scope}
+             for name, count in (("many", 4), ("few", 2))
+             for scope in ("traceai_langchain", "langsmith") for n in range(count)]
+    for at, line in enumerate(pairs):
+        line["event_id"] += str(at)
+    runtime = _runtime(tmp_path, pairs, route=call_runner.SPANS_INTO_AN_EMPTY_LIST)
+
+    def read():
+        names = [call.name for call in call_runner.collect_seam_calls(runtime, None, ())]
+        said = {one["code"]: one["message"] for one in call_runner.tool_span_notices(runtime, ())}
+        return names.count("many"), names.count("few"), said
+
+    many, few, said = read()
+    assert (many, few) == (4, 2) and call_runner.TOOL_SPANS_NOT_COMPARED not in said
+    # The least of it first, whatever order the lines are in: what is left over is said.
+    monkeypatch.setattr(call_runner, "_PAIRS_COMPARED", 10)
+    many, few, said = read()
+    assert (many, few) == (8, 2)
+    assert said[call_runner.TOOL_SPANS_NOT_COMPARED].startswith("8 tool call records")
+    assert said[call_runner.TOOL_SPANS_FOLDED].startswith("2 tool calls")
+
+
+@pytest.mark.parametrize("asked", [False, True])
+def test_a_call_whose_own_line_came_later_is_not_one_a_request_added(tmp_path, asked) -> None:
+    # Two calls seen first as spans, that nothing tells apart: once their own lines are written, they have those times.
+    spans = [{**_SPAN_LINE, "name": "look_up", "arguments": "", "output": "", "event_id": f"e{n}", "at": 1.0 + n / 10,
+              "ended_at": 3.0} for n in range(2)]
+    lines = [{"name": "look_up", "arguments": {"n": n}, "output": f"o{n}", "at": 2.0 + n / 10} for n in range(2)]
+    again = [{"name": "look_up", "arguments": {"n": 2}, "output": "o2", "at": 5.0}] if asked else []
+    before = call_runner.collect_file_tool_calls(_runtime(tmp_path, spans))
+    after = call_runner.collect_file_tool_calls(_runtime(tmp_path, [*spans, *lines, *again]))
+
+    assert [call.at for call in before] == [1.0, 1.1] and len(after) == 2 + len(again)
+    assert [call.arguments for call in tool_routing._new_calls(before, after)] == [{"n": 2}] * len(again)
 
 
 def test_the_tracers_name_stays_out_of_the_calls(tmp_path) -> None:
