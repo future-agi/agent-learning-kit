@@ -3,6 +3,9 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import ExitStack
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import tarfile
 import json
 import os
 import re
@@ -21,7 +24,7 @@ POLL_INTERVAL = 5.0
 
 
 class SubmitError(RuntimeError):
-    def __init__(self, step: Literal['upload_source', 'secrets', 'create_job', 'wait', 'download']):
+    def __init__(self, step: Literal['upload_bundle', 'upload_source', 'secrets', 'create_job', 'wait', 'download']):
         self.step = step
         super().__init__(f'platform submission failed at {step}')
 
@@ -48,6 +51,96 @@ def _source_files(source: Path, excluded: set[Path]):
                     or name == 'runtime-validation.json'):
                 continue
             yield path, relative
+
+
+@dataclass(frozen=True)
+class LocalBundle:
+    path: Path
+    digest: str
+    source_digest: str
+    built_at: str
+    generator_version: str
+    stale: bool
+
+
+def find_local_bundle(out_root: Path, source: Path) -> LocalBundle | None:
+    """Find the frozen V2 output; never substitute an un-certified export."""
+    from .provision import source_fingerprint
+
+    path = out_root / 'generic-harness' / 'certified-bundle'
+    manifest = path / 'manifest.json'
+    if not manifest.is_file():
+        return None
+    try:
+        data = json.loads(manifest.read_text())
+        provenance = data['provenance']
+        if (data['schema_version'] != 'futureagi.environment-bundle.v2'
+                or not re.fullmatch(r'sha256:[0-9a-f]{64}', data['digest'])
+                or not re.fullmatch(r'[0-9a-f]{64}', provenance['source_digest'])
+                or not provenance['generator_version']):
+            return None
+        return LocalBundle(path, data['digest'], provenance['source_digest'],
+                           datetime.fromtimestamp(manifest.stat().st_mtime, timezone.utc).isoformat(),
+                           provenance['generator_version'],
+                           provenance['source_digest'] != source_fingerprint(source, exclude=out_root))
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def _choose_bundle(bundle: LocalBundle | None, *, interactive: bool,
+                   use_bundle: bool, fresh_build: bool) -> bool:
+    if use_bundle and fresh_build:
+        raise SubmitError('upload_source')
+    if not bundle or fresh_build:
+        return False
+    if bundle.stale:
+        print('warning: the source has changed since this bundle was built')
+    if use_bundle:
+        return True
+    if interactive:
+        return input(f'Upload the existing bundle (built {bundle.built_at}) or do a fresh build '
+                     'on the platform? [B/f] ').strip().lower() in ('', 'b')
+    if bundle.stale:
+        print('Using a fresh build on the platform because the source has changed.')
+        return False
+    return True
+
+
+def _upload_bundle(jobs: Any, bundle: LocalBundle, authoring: Path) -> Any:
+    """Upload only authoring inputs plus the exact locally certified bundle."""
+    if not (authoring / 'contract.json').is_file():
+        raise SubmitError('upload_bundle')
+    with tempfile.TemporaryFile(suffix='.tar.gz') as stream:
+        with tarfile.open(fileobj=stream, mode='w:gz') as archive:
+            for root, target in [(authoring / name, name) for name in
+                                 ('contract.json', 'scenarios', 'handlers', 'schema.sql')] + [
+                                     (bundle.path, 'environment-bundle')]:
+                if not root.exists():
+                    continue
+                paths = [root, *sorted(root.rglob('*'))] if root.is_dir() else [root]
+                for path in paths:
+                    if path.is_symlink() or any(p.is_symlink() for p in path.parents if p != authoring.parent):
+                        raise SubmitError('upload_bundle')
+                    if not path.is_file() or path.name == 'runtime-validation.json':
+                        continue
+                    relative = Path(target) / path.relative_to(root) if path != root else Path(target)
+                    archive.add(path, arcname=relative.as_posix(), recursive=False)
+        stream.seek(0)
+        return jobs.upload_bundle(file=stream)
+
+
+def _version_mismatch(exc: Exception) -> bool:
+    return getattr(exc, 'status_code', None) == 409 and getattr(exc, 'code', None) == 'bundle_version_mismatch'
+
+
+def _report_version_mismatch(exc: Exception) -> None:
+    # Render only version-shaped fields, never SDK exception text or response bodies.
+    body = getattr(exc, 'body', {})
+    detail = body.get('details', body.get('detail', {})) if isinstance(body, dict) else {}
+    def version(key):
+        value = detail.get(key) if isinstance(detail, dict) else None
+        return value if isinstance(value, str) and re.fullmatch(r'[0-9][0-9A-Za-z.+_-]{0,63}', value) else 'unknown'
+    print(f'Bundle version mismatch: expected {version("expected")}, got {version("got")}; using a fresh build on the platform.')
 
 
 def _component(value: Any) -> str:
@@ -82,7 +175,8 @@ def _download(client: Any, document: dict, out: Path) -> None:
 
 async def submit(*, source: Path, out: Path, name: str, count: int,
                  client: Any | None = None, interactive: bool,
-                 keep_platform_secrets: bool = False) -> int:
+                 keep_platform_secrets: bool = False,
+                 use_bundle: bool = False, fresh_build: bool = False) -> int:
     owned = client is None
     step = 'upload_source'
     job_id = None
@@ -106,8 +200,11 @@ async def submit(*, source: Path, out: Path, name: str, count: int,
         out = out.expanduser().absolute()
         if not source.is_dir() or count < 1 or not name.strip():
             raise SubmitError(step)
-        if out.is_symlink() or (out.exists() and (not out.is_dir() or any(out.iterdir()))):
+        bundle = find_local_bundle(out, source)
+        reuse_output = (out / 'contract.json').is_file() and (out / 'generic-harness/certified-bundle').is_dir()
+        if out.is_symlink() or (out.exists() and (not out.is_dir() or (any(out.iterdir()) and not reuse_output))):
             raise SubmitError('download')
+        selected = _choose_bundle(bundle, interactive=interactive, use_bundle=use_bundle, fresh_build=fresh_build)
         _load_connection_env(source)
         plan = plan_secrets(source, os.environ)
         print(describe(plan))
@@ -122,6 +219,14 @@ async def submit(*, source: Path, out: Path, name: str, count: int,
         source_id = _get(uploaded, 'source_id')
         if not source_id:
             raise SubmitError(step)
+        job_source = {'kind': 'archive', 'archive_artifact_id': source_id}
+        if selected:
+            step = 'upload_bundle'
+            uploaded_bundle = _upload_bundle(jobs, bundle, out)
+            bundle_id = _get(uploaded_bundle, 'bundle_artifact_id')
+            if not bundle_id:
+                raise SubmitError(step)
+            job_source.update(kind='bundle', bundle_artifact_id=bundle_id)
         step = 'secrets'
         environments = client.simulation.environments
         matches = [env for env in environments.list() if _get(env, 'name') == name]
@@ -165,11 +270,19 @@ async def submit(*, source: Path, out: Path, name: str, count: int,
                 raise SubmitError(step)
             metadata['agent_version_id'] = version_id
         step = 'create_job'
-        created = jobs.create(agent={'connector': 'auto', 'secret_refs': file_refs if not existing else {}},
-                              artifacts={'level': 'full'},
-                              source={'kind': 'archive', 'archive_artifact_id': source_id},
-                              scenario_count=count, metadata=metadata,
-                              credential_values=values if not existing else {})
+        payload = dict(agent={'connector': 'auto', 'secret_refs': file_refs if not existing else {}},
+                       artifacts={'level': 'full'}, source=job_source,
+                       scenario_count=count, metadata=metadata,
+                       credential_values=values if not existing else {})
+        try:
+            created = jobs.create(**payload)
+        except Exception as exc:
+            if not selected or not _version_mismatch(exc):
+                raise
+            _report_version_mismatch(exc)
+            selected = False
+            payload['source'] = {'kind': 'archive', 'archive_artifact_id': source_id}
+            created = jobs.create(**payload)
         job_id = _component(created['job']['job_id'])
         step = 'wait'
         deadline = time.monotonic() + WAIT_TIMEOUT
@@ -186,6 +299,8 @@ async def submit(*, source: Path, out: Path, name: str, count: int,
         if any(r.get('status') == 'errored' for r in document.get('receipts', [])):
             raise SubmitError(step)
         step = 'download'
+        if reuse_output:
+            out = out / 'platform-runs' / job_id
         if _mode.current().telemetry is not _mode.Telemetry.OFF:
             out.parent.mkdir(parents=True, exist_ok=True)
             with tempfile.TemporaryDirectory(prefix='.alk-submit-', dir=out.parent) as temporary:
