@@ -33,8 +33,10 @@ import atexit
 import asyncio
 import contextlib
 import dataclasses
+import functools
 import gc
 import inspect
+import io
 import json
 import random
 import time
@@ -44,6 +46,7 @@ import re
 import stat
 import tempfile
 import threading
+import tokenize
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -3288,6 +3291,8 @@ def _fold_spans(from_spans: list[Call]) -> tuple[list[Call], dict[tuple[str, str
                 kept_as[span.runtime_ids["event_id"]] = kept.runtime_ids.get("event_id", "")
             pair = (kept.trace_mark, span.trace_mark)
             folds[pair] = folds.get(pair, 0) + 1
+            if _is_its_text(kept, span):
+                kept.result, kept.output_omitted = span.result, False
         if told.get(id(kept)):
             # As the other tracer wrote them, and nothing else of its record.
             kept.arguments, kept.input_omitted = told[id(kept)], False
@@ -3376,6 +3381,7 @@ def _stays_on(kept: Call, told: dict[str, Any] | None, other: Call, no_more: boo
         not (other.result not in (None, "") if other.ok else other.error)
         or (_kept_result(kept) and (no_more or not other.output_omitted))
         or (other.ok and other.output_omitted and _begins_with(kept.result, other.result))
+        or _is_its_text(kept, other)
         or (not kept.ok and (kept.error or other.ok))
     )
     outcome = kept.ok == other.ok or (not kept.ok and kept.trace_mark.startswith(_OWN_TRACERS))
@@ -3395,6 +3401,8 @@ def _one_call(span: Call, other: Call) -> bool:
         and 0 < other.at < (span.ended_at or span.at)
         and _tool_key(span.name) == _tool_key(other.name)
         and not _recorded_differently(span, other)
+        and not _is_other_text(span, other)
+        and not _is_other_text(other, span)
     ):
         return False
     mine, theirs = _argument_values(span), _argument_values(other)
@@ -4542,6 +4550,40 @@ def _framework_message(result: Any) -> bool:
         and set(result) == {"output"}
         and isinstance(result["output"], str)
         and result["output"].startswith("content=")
+    )
+
+
+@functools.lru_cache(maxsize=4096)
+def _message_text(written: str) -> tuple[bool, Any]:
+    """Whether a framework's message has one whole quoted text, with another field or nothing after it, and that text
+    as a result is read. Python's own tokenizer and literal reader find it; anything else is no text."""
+    content = written.removeprefix("content=")
+    try:
+        first = next(tokenize.generate_tokens(io.StringIO(content).readline))
+        rest = content[len(first.string):]
+        if first.type != tokenize.STRING or (rest and not re.match(r" [A-Za-z_]+=", rest)):
+            return False, None
+        text = ast.literal_eval(first.string)
+        return isinstance(text, str), _structured(text)
+    except (SyntaxError, ValueError, RecursionError, tokenize.TokenError):
+        return False, None
+
+
+def _read_message(call: Call) -> tuple[bool, Any]:
+    return _message_text(call.result["output"]) if _framework_message(call.result) else (False, None)
+
+
+def _is_its_text(message: Call, other: Call) -> bool:
+    """Whether what the other recorded, whole, is the text of the first one's message."""
+    readable, text = _read_message(message)
+    return bool(readable and message.ok and other.ok and _kept_result(other) and _alike(text, other.result))
+
+
+def _is_other_text(message: Call, other: Call) -> bool:
+    """Whether what the other recorded, whole, is another text than that of the first one's message."""
+    readable, text = _read_message(message)
+    return bool(
+        readable and _kept_result(other) and type(text) is type(other.result) and not _alike(text, other.result)
     )
 
 

@@ -1285,13 +1285,30 @@ def test_a_message_s_text_and_the_other_tracer_s_same_text_are_one_call(tmp_path
 
 
 @pytest.mark.parametrize("why, ours, theirs", [
-    ("ours was cut short", {"output_omitted": True}, {}),
+    ("ours was cut short", {"output": _message(repr("x" * 4096))[:4096], "output_omitted": True}, {"output": "x" * 4096}),
     ("theirs was cut short", {}, {"output_omitted": True}),
 ])
 def test_a_message_is_not_read_where_either_record_is_not_whole(tmp_path, why, ours, theirs) -> None:
     ours, theirs = {**_OURS, "output": _message(repr(_TEXT)), **ours}, {**_THEIRS, "output": _TEXT, **theirs}
 
     assert len(_callback(tmp_path, [], [ours, theirs])) == 2
+
+
+def test_a_message_whose_text_is_json_is_the_call_that_gave_that_json(tmp_path) -> None:
+    ours = {**_OURS, "output": _message(repr('{"status": "shipped"}'))}
+
+    (call,) = _callback(tmp_path / "same", [], [ours, {**_THEIRS, "output": '{"status": "shipped"}'}])
+    assert call.result == {"status": "shipped"}
+    assert len(_callback(tmp_path / "other", [], [ours, {**_THEIRS, "output": '{"status": "lost"}'}])) == 2
+
+
+def test_a_message_s_text_is_read_once_however_many_calls_ran_at_once(tmp_path) -> None:
+    call_runner._message_text.cache_clear()
+    text = repr("x" * 3000)
+    lines = _at_once([{"output": _message(text)}] * 60, [{"output": "x" * 3000}] * 60)
+    _callback(tmp_path, [], lines)
+
+    assert call_runner._message_text.cache_info().misses == 1
 
 
 def test_a_failed_call_s_message_stays_as_the_framework_wrote_it(tmp_path) -> None:
