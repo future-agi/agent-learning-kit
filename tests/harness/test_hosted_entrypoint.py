@@ -6176,7 +6176,10 @@ def test_a_path_b_receipt_s_policy_call_count_reaches_the_platform_zero_included
         await asyncio.wait_for(adapter.receipt(receipt), timeout=5)
         return transport.receipts[("job-1", "s1")]
 
-    assert asyncio.run(sent(3))["call"]["policy_calls"] == 3
+    path_b = asyncio.run(sent(3))["call"]
+    # The rules the reward was scored by travel with it, so Platform can refuse rules it does not know.
+    assert (path_b["policy_calls"], path_b["reward_definition"]) == (3, "futureagi.reward.v1")
     # Zero is the answer that the agent never called the trainer's model, so it is sent.
     assert asyncio.run(sent(0))["call"]["policy_calls"] == 0
-    assert "policy_calls" not in asyncio.run(sent(None))["call"]
+    other = asyncio.run(sent(None))["call"]
+    assert "policy_calls" not in other and "reward_definition" not in other

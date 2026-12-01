@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from enum import Enum
+import ipaddress
 import json
 import logging
 import os
@@ -16,6 +17,7 @@ import re
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Iterable, Protocol
+from urllib.parse import urlsplit
 
 from pydantic import (
     BaseModel,
@@ -379,6 +381,25 @@ class PolicyEndpoint(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid", frozen=True)
 
     base_url: str = Field(min_length=1)
+
+    @field_validator("base_url")
+    @classmethod
+    def _public_https(cls, value: str) -> str:
+        """The trainer's key travels to this URL, so only https to a named or public host.
+
+        Platform checks the host against its egress rules too; this keeps a loopback, private or link-local address
+        (the cloud metadata service among them) out of the relay even if a job reaches the sandbox some other way.
+        """
+        target = urlsplit(value)
+        if target.scheme != "https" or not target.hostname:
+            raise ValueError("the policy endpoint must be an absolute https URL")
+        try:
+            address = ipaddress.ip_address(target.hostname)
+        except ValueError:
+            return value  # a host name; the sandbox's egress rules decide where it resolves
+        if not address.is_global:
+            raise ValueError("the policy endpoint must not be a loopback, private or link-local address")
+        return value
 
 
 class HarnessJobMetadata(BaseModel):

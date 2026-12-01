@@ -85,6 +85,7 @@ from .process_runtime import (
 )
 from .judge import judge_sub_goal as _judge_sub_goal
 from .joint_judge import judge_sub_goals_jointly as _judge_sub_goals_jointly
+from .terminal_verdict import REWARD_DEFINITION
 from .scenario_source import (
     AgentDocumentFailed,
     BundleScenarioSource,
@@ -1696,6 +1697,7 @@ class OutboundAdapter:
             if policy_calls is not None:
                 # Zero is the answer that matters: the agent never called the trainer's model.
                 call["policy_calls"] = policy_calls
+                call["reward_definition"] = REWARD_DEFINITION
         elif receipt.call is not None:
             # `hosted_scheduler.CallSummary.started_at` is `str | None`, but
             # `outbound.CallSummary.started_at` requires a real timestamp -- per the contract a

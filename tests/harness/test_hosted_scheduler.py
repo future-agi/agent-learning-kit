@@ -5849,6 +5849,43 @@ def test_a_path_b_receipt_counts_the_model_calls_the_relay_forwarded_for_its_epi
     assert labels == ["call-s1"] * 3
 
 
+def test_a_retried_scenario_reports_only_its_last_attempts_model_calls() -> None:
+    made = {"calls": 0}
+
+    class Provisioner(FakeProvisioner):
+        def policy_calls(self, episode: str) -> int:
+            return made["calls"]
+
+    class Runner(FakeCallRunner):
+        async def run(self, scenario, runtime):
+            made["calls"] += 2  # each attempt's agent calls the trainer's model twice
+            return await super().run(scenario, runtime)
+
+    attempts = {"n": 0}
+
+    def check(world: Any, calls: Any) -> None:
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            raise WorldUnavailable("world 0 lost its schema")
+
+    async def scenario() -> hs.RunResult:
+        outbound = FakeOutbound()
+        pool, _ = _pool(2, provisioner=Provisioner(2), outbound=outbound)
+        await pool.start()
+        scheduler = hs.HostedScheduler(
+            pool=pool,
+            world_factory=FakeWorldFactory(),
+            call_runner=Runner({"s1": _call_outcome(calls=(hs.Call(name="x", arguments={}),))}),
+            outbound=outbound,
+            job_seed=1,
+        )
+        scenarios = [FakeScenario("s1", "id-1", sub_goals=[FakeSubGoal("g", check)], call_execution_id="c")]
+        return await asyncio.wait_for(scheduler.run(scenarios), timeout=5.0)
+
+    [receipt] = asyncio.run(scenario()).receipts
+    assert (receipt.scenario_attempt, receipt.call.policy_calls) == (2, 2)
+
+
 def test_a_receipt_off_path_b_carries_no_policy_call_count() -> None:
     async def scenario() -> hs.RunResult:
         outbound = FakeOutbound()
