@@ -925,6 +925,9 @@ class _ToolSpans:
                     handed = self._handed.pop(span_id, None)
                     if handed:
                         self._handed[outer.get_span_context().span_id] = handed
+                    if span_id in self._passed:
+                        self._passed.discard(span_id)
+                        self._passed.add(outer.get_span_context().span_id)
                     self._inner_ended(span, outer)
                 else:
                     outer = self._above(span_id, ("TOOL",))
@@ -980,8 +983,12 @@ class _ToolSpans:
         record["inside"] = _unlike(inner, record)
         if outer_id in self._handed:
             record["delegated_to"] = self._handed[outer_id][:256]
+            if outer_id in self._passed:
+                record["transfer"] = True
         span_id = span.get_span_context().span_id
         worker = self._worker(span, span_id, self._above(span_id, ("AGENT",)))
+        if worker:
+            self._made_by(record, span_id, worker)
         self._launched(record, inner["output"], span, worker)
 
     def _forget_cleared_call(self) -> None:
@@ -1095,11 +1102,7 @@ class _ToolSpans:
             record["inside"] = _unlike(self._inner[span_id], record)
         worker = self._worker(span, span_id, agent)
         if worker:
-            record.update(agent_key=worker[:256], agent_role=worker[:256])
-            handed_in = self._run_transfers.get(self._root(span_id), {}).get(worker)
-            if relationship == "unknown" and handed_in:
-                parent_span_id, relationship = handed_in, "observed"
-                record.update(parent_span_id=parent_span_id, relationship=relationship)
+            self._made_by(record, span_id, worker)
         if agent is not None:
             record["parent_event_id"] = _hex(agent.get_span_context().span_id)
         delegated = self._handed.pop(span_id, None)
@@ -1170,6 +1173,13 @@ class _ToolSpans:
                 else None
             )
         )
+
+    def _made_by(self, record, span_id, worker) -> None:
+        """Say which agent made the call, and the transfer that started it where the tree does not say the place."""
+        record.update(agent_key=worker[:256], agent_role=worker[:256])
+        handed_in = self._run_transfers.get(self._root(span_id), {}).get(worker)
+        if record["relationship"] == "unknown" and handed_in:
+            record.update(parent_span_id=handed_in, relationship="observed")
 
     def _launched(self, record, output, span, worker) -> None:
         """Write the line of a call that gave ``output``, and any run already open that it started as a job."""
