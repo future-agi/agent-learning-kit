@@ -665,6 +665,118 @@ def test_the_kits_line_takes_the_arguments_only_the_other_tracer_kept_whole(
     assert (call.runtime_ids["event_id"], call.ok, call.result) == ("ours", False, None)
 
 
+def _at_once(ours: list[dict], theirs: list[dict]) -> list[dict]:
+    """Each line of both tracers, all running at once and in the order given."""
+    return [
+        {**base, **line, "event_id": f"{base['event_id']}-{n}", "at": base["at"] + n / 100}
+        for base, lines in ((_OURS, ours), (_THEIRS, theirs))
+        for n, line in enumerate(lines)
+    ]
+
+
+_NONE, _A1, _A2 = ({"arguments": text} for text in ("", "{\"order_id\": \"A1\"}", "{\"order_id\": \"A2\"}"))
+_CUT = {"arguments": "{\"order_id\": \"A\"}", "input_omitted": True}
+_WITHHELD, _GIVEN = ({}, True), ({"order_id": "A1"}, False)
+
+
+@pytest.mark.parametrize("why, ours, theirs, read", [
+    ("one call", [_NONE], [_A1], [_GIVEN]),
+    ("two at once that differ", [_NONE, _NONE], [_A1, _A2], [_WITHHELD, _WITHHELD]),
+    ("two at once, the same", [_NONE, _NONE], [_A1, _A1], [_GIVEN, _GIVEN]),
+    # The call they did not record could be the one whose arguments they kept.
+    ("they recorded one of ours", [_NONE, _NONE], [_A1], [_WITHHELD] * 2),
+    ("they recorded two of our three, the same", [_NONE] * 3, [_A1, _A1], [_WITHHELD] * 3),
+    # Whichever of their lines is the nearer, and so the one folded.
+    ("their other line kept none", [_NONE], [_NONE, _A1], [_WITHHELD, ({}, False)]),
+    ("their nearer line kept none", [_NONE], [_A1, _NONE], [_WITHHELD, _GIVEN]),
+    ("their other line kept a part", [_NONE], [{**_A1, "input_omitted": True}, _A1],
+     [_WITHHELD, ({"order_id": "A1"}, True)]),
+    ("their nearer line kept a part", [_NONE], [_A1, {**_A1, "input_omitted": True}], [_WITHHELD, _GIVEN]),
+    # Alike in Python, not as JSON.
+    ("1 and true", [_NONE, _NONE], [{"arguments": "{\"n\": 1}"}, {"arguments": "{\"n\": true}"}], [_WITHHELD, _WITHHELD]),
+    # What was cut short stays as it was, and stays marked.
+    ("two at once, ours cut short", [_CUT, _CUT], [_A1, _A2], [({"order_id": "A"}, True)] * 2),
+    # Ours kept them whole, so nothing is in doubt.
+    ("two at once, ours whole", [_A1, _A1], [_A1, _A1], [_GIVEN, _GIVEN]),
+    ("two at once, and neither kept them", [_NONE, _NONE], [_NONE, _NONE], [({}, False)] * 2),
+])
+def test_arguments_are_taken_only_where_whose_they_are_is_not_in_doubt(tmp_path, why, ours, theirs, read) -> None:
+    # Ours first, then what is left of theirs.
+    calls = sorted(_callback(tmp_path, [], _at_once(ours, theirs)), key=lambda call: call.runtime_ids["event_id"])
+
+    assert [(call.arguments, call.input_omitted) for call in calls] == read
+    # Withheld reads as not kept in the stored trace, never as a call made with none.
+    assert [trace_row(call).get("input_omitted", False) for call in calls] == [cut for _arguments, cut in read]
+
+
+def test_lines_that_could_not_be_this_call_put_nothing_in_doubt(tmp_path) -> None:
+    lines = _at_once([_NONE], [_A1])
+    others = [
+        {**_THEIRS, **_A2, "name": "start_return", "event_id": "another-tool"},
+        {**_THEIRS, **_A2, "at": 5.0, "ended_at": 6.0, "event_id": "later"},
+        {**_THEIRS, **_A2, "agent_key": "Billing", "event_id": "another-worker"},
+        {**_OURS, **_NONE, "at": 7.0, "ended_at": 8.0, "event_id": "ours-later"},
+        # A third tracer's line is judged against ours on its own.
+        {**_THEIRS, **_NONE, "scope": "openinference.instrumentation.langchain", "event_id": "third"},
+    ]
+
+    calls = {call.runtime_ids["event_id"]: call for call in _callback(tmp_path, [], [*lines, *others])}
+
+    assert (calls["ours-0"].arguments, calls["ours-0"].input_omitted) == _GIVEN
+
+
+@pytest.mark.parametrize("why, near, far, read", [
+    # The first of ours is folded with no line of theirs, so it takes none, though all they could be are alike.
+    ("the same", _A1, _A1, [_WITHHELD, _GIVEN, _GIVEN]),
+    # The far line could be only the second of ours: it puts no doubt on the first.
+    ("kept by a line that is not its own", _NONE, _A1, [({}, False), _WITHHELD, _GIVEN]),
+    # Through a line both could be, the far one puts the second's in doubt.
+    ("one differs", _A1, _A2, [_WITHHELD, _WITHHELD, ({"order_id": "A2"}, False)]),
+])
+def test_doubt_is_read_along_the_lines_that_could_each_be_the_same_call(tmp_path, why, near, far, read) -> None:
+    lines = [
+        {**_OURS, **_NONE, "event_id": "first", "at": 1.0, "ended_at": 1.2},
+        {**_OURS, **_NONE, "event_id": "second", "at": 1.08, "ended_at": 3.0},
+        {**_THEIRS, **near, "event_id": "near", "at": 1.07, "ended_at": 1.5},
+        {**_THEIRS, **far, "event_id": "far", "at": 2.0, "ended_at": 3.0},
+    ]
+
+    calls = _callback(tmp_path, [], lines)
+
+    assert [call.runtime_ids["event_id"] for call in calls] == ["first", "second", "far"]
+    assert [(call.arguments, call.input_omitted) for call in calls] == read
+
+
+def test_a_third_tracers_arguments_are_taken_where_the_seconds_are_in_doubt(tmp_path) -> None:
+    third = {**_THEIRS, **_A1, "scope": "openinference.instrumentation.langchain", "event_id": "third"}
+
+    calls = _callback(tmp_path, [], [*_at_once([_NONE], [_A2, _A1]), third])
+
+    ours = next(call for call in calls if call.runtime_ids["event_id"] == "ours-0")
+    assert (ours.arguments, ours.input_omitted) == _GIVEN
+
+
+def test_a_line_could_be_this_call_by_what_its_tracer_recorded_not_by_what_another_lent_it(tmp_path) -> None:
+    # Only theirs name the worker, and a fold lends it: read afterwards, each of ours would fit one of theirs alone.
+    ours = [{**_NONE, "agent_key": ""}, {**_NONE, "agent_key": ""}]
+    theirs = [{**_A1, "agent_key": "Support"}, {**_A2, "agent_key": "Billing"}]
+
+    calls = _callback(tmp_path, [], _at_once(ours, theirs))
+
+    assert {call.worker_id for call in calls} == {"Support", "Billing"}
+    assert [(call.arguments, call.input_omitted) for call in calls] == [_WITHHELD, _WITHHELD]
+
+
+def test_a_jobs_line_puts_no_doubt_on_the_call_that_launched_it(tmp_path) -> None:
+    job = {**_THEIRS, **_A2, "parent_event_id": "theirs", "event_id": "their-job", "delegated_to": "Worker", "at": 1.2,
+           "ended_at": 4.0}
+
+    calls = _callback(tmp_path, [], [{**_OURS, **_NONE}, {**_THEIRS, **_A1}, job])
+
+    ours = next(call for call in calls if call.runtime_ids["event_id"] == "ours")
+    assert (ours.arguments, ours.input_omitted) == _GIVEN
+
+
 @pytest.mark.parametrize("case", list(_TWO_TRACERS))
 def test_without_the_builds_marker_the_second_tracers_lines_read_as_they_did(tmp_path, case) -> None:
     lines = _TWO_TRACERS[case]

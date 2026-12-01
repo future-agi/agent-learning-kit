@@ -3219,24 +3219,37 @@ def _fold_spans(from_spans: list[Call]) -> tuple[list[Call], dict[tuple[str, str
     folds: dict[tuple[str, str], int] = {}
     kept_as: dict[str, str] = {}
     dropped: set[int] = set()
-    for group in groups:
-        # The kit's own tracer's record of the call, else one that kept its arguments.
-        kept = min(
+    # The kit's own tracer's record of the call, else one that kept its arguments.
+    survivors = [
+        min(
             group.values(),
             key=lambda span: (not span.trace_mark.startswith(_OWN_TRACERS), _argument_values(span) is None),
         )
+        for group in groups
+    ]
+    # Chosen before anything is lent below: whose a line could be is read from what its own tracer recorded.
+    takes = [
+        (kept, *_arguments_told(kept, group, tracers, from_spans, jobs))
+        for kept, group in zip(survivors, groups)
+        if not kept.arguments or kept.input_omitted
+    ]
+    for kept, group in zip(survivors, groups):
         for span in group.values():
             if span is kept:
                 continue
             _lend_shared([span], [kept])
-            if (not kept.arguments or kept.input_omitted) and span.arguments and not span.input_omitted:
-                # Only the other tracer kept them whole: as it wrote them, and nothing else of its record.
-                kept.arguments, kept.input_omitted = span.arguments, False
             dropped.add(id(span))
             if span.runtime_ids.get("event_id"):
                 kept_as[span.runtime_ids["event_id"]] = kept.runtime_ids.get("event_id", "")
             pair = (kept.trace_mark, span.trace_mark)
             folds[pair] = folds.get(pair, 0) + 1
+    for kept, told, kept_by_others in takes:
+        if told:
+            # As the other tracer wrote them, and nothing else of its record.
+            kept.arguments, kept.input_omitted = told, False
+        elif kept_by_others:
+            # Whose they are is in doubt: not kept, never a call made with none.
+            kept.input_omitted = True
     left = [span for span in from_spans if id(span) not in dropped]
     for span in left:
         span.parent_span_id = kept_as.get(span.parent_span_id, span.parent_span_id)
@@ -3244,6 +3257,38 @@ def _fold_spans(from_spans: list[Call]) -> tuple[list[Call], dict[tuple[str, str
         if parent in kept_as:
             span.runtime_ids["parent_event_id"] = kept_as[parent]
     return left, folds
+
+
+def _arguments_told(
+    kept: Call, group: dict[str, Call], tracers: set[str], from_spans: list[Call], jobs: set[int]
+) -> tuple[dict[str, Any] | None, bool]:
+    """The arguments another tracer kept whole that are certainly ``kept``'s, and whether a line that could be this call
+    kept any. Certainly: of all the two tracers' lines that could be one of these, the other's all kept the same
+    arguments, and has a line for each of ``kept``'s tracer."""
+    told, kept_by_others = None, False
+    for tracer in sorted(tracers - {kept.trace_mark}):
+        linked = [kept]
+        for one in linked:
+            other_tracer = tracer if one.trace_mark == kept.trace_mark else kept.trace_mark
+            linked += [
+                other
+                for other in from_spans
+                if other.trace_mark == other_tracer
+                and _one_call(other, one)
+                and (id(other) in jobs) == (id(one) in jobs)
+                and all(other is not already for already in linked)
+            ]
+        theirs = [one for one in linked if one.trace_mark == tracer]
+        whole = [one for one in theirs if one.arguments and not one.input_omitted]
+        kept_by_others = kept_by_others or any(_one_call(one, kept) for one in whole)
+        if (
+            tracer in group
+            and len(whole) == len(theirs)
+            and len(linked) <= 2 * len(theirs)
+            and all(same_json(one.arguments, whole[0].arguments) for one in whole)
+        ):
+            told = told or whole[0].arguments
+    return told, kept_by_others
 
 
 def _one_call(span: Call, other: Call) -> bool:
