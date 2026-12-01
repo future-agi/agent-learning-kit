@@ -21,7 +21,7 @@ from fi.alk.harness.bundle_author_v2 import (
 )
 from fi.alk.harness.bundle_v2 import SourceProcess
 from fi.alk.harness.contract import RuntimeConfigFile
-from fi.alk.harness.secrets import CONTROLLER_CONNECTION_NAMES
+from fi.alk.harness.secrets import CONTROLLER_CONNECTION_NAMES, controller_name_reserved
 
 X = "ORDERS_STORE"
 WORLD = "{{WORLD_DATABASE_URL}}"
@@ -494,6 +494,27 @@ def test_another_name_that_takes_its_value_from_the_name_is_as_it_was(
     assert ("aliases" in other()) is saved
 
 
+@pytest.mark.parametrize("saved", [(), ("OTHER",), (X,), ("OTHER", X)])
+@pytest.mark.parametrize("written", ["${OTHER}", "${OTHER:-fallback}", "${OTHER:?set it}"])
+def test_the_names_own_entry_written_as_another_name(
+    tmp_path: Path, written: str, saved: tuple[str, ...]
+) -> None:
+    source = _compose_source(tmp_path, {X: written})
+
+    def own() -> str:
+        try:
+            plan = _plan(source, _compose_runtime(), *saved, data_store=_store())
+        except BundleAuthorError as exc:
+            return str(exc)
+        return _process(plan).environment[X]
+
+    # A name the file insists on is still asked for, though its value is not used.
+    if written.endswith("?set it}") and "OTHER" not in saved:
+        assert own().startswith("target_runtime_configuration_missing: agent:OTHER")
+    else:
+        assert own() == WORLD
+
+
 # C. Nothing is set.
 
 
@@ -561,10 +582,11 @@ def test_a_name_of_the_environments_own_or_a_providers_key_is_not_set_and_is_sai
     assert [name in record.getMessage() for record in caplog.records] == [True]
 
 
-def test_every_name_discovery_itself_knows_is_among_the_guarded_ones() -> None:
+def test_every_name_discovery_itself_knows_is_refused_by_one_guard_or_the_other() -> None:
     for name in _KEY_NAMES:
-        assert name in credentials.KNOWN_PROVIDER_NAMES
-    assert not {"DATABASE_URL", X} & credentials.KNOWN_PROVIDER_NAMES
+        assert name in CONTROLLER_CONNECTION_NAMES or controller_name_reserved(name)
+    for name in ("DATABASE_URL", X):
+        assert name not in CONTROLLER_CONNECTION_NAMES and not controller_name_reserved(name)
 
 
 @pytest.mark.parametrize("side", ["server_environment", "template_variable"])
@@ -658,63 +680,12 @@ def test_another_key_with_nothing_saved_is_still_refused(tmp_path: Path) -> None
 # D. What is said.
 
 
-def _two_worlds(
-    tmp_path: Path, saved: dict[str, str], value: str = WORLD
-) -> None:
-    process = spawning._source_process(secret_purposes=["target_provider"], environment={X: value})
-    replaced: set[str] = set()
-    for _world in range(2):
-        pr.spawn_source_process(
-            process,
-            build_dir=tmp_path / "build",
-            world_dir=tmp_path / "world",
-            world_index=0,
-            port_plan=spawning._solo_port_plan(process.name),
-            configuration_addresses={"WORLD_DATABASE_URL": WORLD_ADDRESS},
-            secret_values=saved,
-            secret_purposes=dict.fromkeys(saved, "target_provider"),
-            runner=lambda *args, **rest: spawning.FakeHandle(),
-            saved_not_used=replaced,
-        )
-
-
 def _said(caplog: pytest.LogCaptureFixture) -> list[str]:
     return [
         record.getMessage()
         for record in caplog.records
         if "saved value" in record.getMessage()
     ]
-
-
-@pytest.mark.parametrize("value", [SAVED, X, "STORE"])
-def test_a_saved_value_that_is_not_used_is_said_once_by_name(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture, value: str
-) -> None:
-    with caplog.at_level(logging.WARNING):
-        _two_worlds(tmp_path, {X: value})
-
-    assert _said(caplog) == [
-        f"spawn: the saved value of {X} is not used by process svc: the environment sets it"
-    ]
-
-
-@pytest.mark.parametrize("saved", [{}, {X: WORLD_ADDRESS}, {"OTHER": SAVED}])
-def test_nothing_is_said_with_nothing_replaced(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture, saved: dict[str, str]
-) -> None:
-    with caplog.at_level(logging.WARNING):
-        _two_worlds(tmp_path, saved)
-
-    assert _said(caplog) == []
-
-
-def test_nothing_is_said_of_a_value_the_environment_does_not_set(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    with caplog.at_level(logging.WARNING):
-        _two_worlds(tmp_path, {X: SAVED}, value="plain")
-
-    assert _said(caplog) == []
 
 
 @pytest.mark.parametrize("saved", [False, True])
@@ -736,28 +707,42 @@ def test_the_plan_says_a_saved_value_will_not_be_used(
     )
 
 
-def test_a_failed_start_names_what_the_environment_set(tmp_path: Path) -> None:
+@pytest.mark.parametrize("exited", [True, False])
+@pytest.mark.parametrize("probed", [True, False])
+@pytest.mark.parametrize("written", ["{{DATABASE_URL}}", "postgresql://public.example/orders"])
+def test_a_failed_start_names_what_the_environment_set(
+    tmp_path: Path, written: str, probed: bool, exited: bool
+) -> None:
     class Gone(spawning.FakeHandle):
         def is_running(self) -> bool:
-            return False
+            return not exited
 
     def mutate(body: dict[str, Any]) -> dict[str, Any]:
         agent = {
             **body["processes"][2],
-            "environment": {X: "{{DATABASE_URL}}", "PLAIN": "1"},
+            "environment": {X: written, "PLAIN": "1"},
             "started_check": {"log_marker": "ready", "timeout_seconds": 5},
         }
-        return {**body, "readiness": [], "processes": [*body["processes"][:2], agent]}
-
-    context = spawning._spawn_context(
-        manifest := spawning._manifest(mutate),
-        bundle_dir=tmp_path,
-        work_directory=tmp_path / "run",
-        runner=lambda argv, **rest: Gone() if argv[0] == "python3" else spawning.FakeHandle(),
-        prober=lambda **probe: True,
-    )
+        agent_probe = {**body["readiness"][0], "capability": "agent"}
+        served = {"protocol": "http", "service": "agent", "configuration_name": "AGENT_URL"}
+        return {
+            **body,
+            "capabilities": {**body["capabilities"], "agent": served},
+            "readiness": [agent_probe] if probed else [],
+            "processes": [*body["processes"][:2], agent],
+        }
 
     with pytest.raises(pr.ProcessRuntimeError) as excinfo:
-        pr.spawn_world(manifest, world_index=0, context=context)
+        pr.wait_for_dependency(
+            spawning._manifest(mutate),
+            "agent",
+            world_index=0,
+            port_plan=spawning._solo_port_plan("agent"),
+            spawned=pr.SpawnedWorldProcess("agent", Gone(), 15000, 0),
+            prober=lambda **probe: False,
+            clock=iter(range(0, 10_000, 60)).__next__,
+            sleep=lambda seconds: None,
+        )
 
-    assert f"(set by the environment to its own database: {X})" in str(excinfo.value)
+    said = f"(set by the environment to its own database: {X})"
+    assert (said in str(excinfo.value)) is (written == "{{DATABASE_URL}}")

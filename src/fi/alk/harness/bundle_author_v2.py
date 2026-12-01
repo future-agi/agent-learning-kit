@@ -92,8 +92,8 @@ from .generated_runtime import (
     supplemental_requirements_command,
     validate_local_install_extras,
 )
-from .credentials import assess_configuration, discover_credentials, KNOWN_PROVIDER_NAMES
-from .secrets import controller_name_reserved, process_secret_environment_names
+from .credentials import assess_configuration, discover_credentials
+from .secrets import CONTROLLER_CONNECTION_NAMES, controller_name_reserved, process_secret_environment_names
 from .runtime_selection import (
     COMPOSE_FILE_NAMES,
     ComposeSelection,
@@ -3169,7 +3169,7 @@ def _reading_database_variable(data_store: Any, kept: set[str]) -> str:
         return ""
     if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
         return ""
-    if controller_name_reserved(name) or name in KNOWN_PROVIDER_NAMES | kept:
+    if controller_name_reserved(name) or name in CONTROLLER_CONNECTION_NAMES | kept:
         logger.warning("plan: %s is not set to the environment's database: the name is kept for another use", name)
         return ""
     return name
