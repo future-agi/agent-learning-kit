@@ -1,6 +1,7 @@
 """Seal the ready environments a release ships, one archive each, with the list naming them.
 
     python -m fi.alk.environments.ready --out DIR --postgres-dsn DSN [--world NAME ...]
+    python -m fi.alk.environments.ready --write-splits [--world NAME ...]
 
 The ready environments are the vertical environments of this package's README; the MCP
 capabilities and the `appointment_booking` reference are not customer-facing. Each world is built
@@ -8,6 +9,10 @@ and sealed as its own `build` would, with the suite proved on PostgreSQL, then p
 `ready-environment-<name>.tar.gz` holding `environment/` and `suite/`. `ready-environments.json` lists each
 archive with its SHA-256 and both release digests. The release workflow attaches all of them to a
 GitHub release, and the platform registers what the list names on every deploy.
+
+Each ready suite commits the train/test split its seal decides, `suite/splits.json`; sealing reads
+it back, so a release never moves a split. `--write-splits` seals each world (on SQLite) and writes
+that file back into its source after scenarios are added or removed.
 
 Archives are reproducible: the same source seals to the same digests and packs to the same bytes,
 so a world that did not change between releases is not registered again.
@@ -29,7 +34,7 @@ from pathlib import Path
 from typing import Any
 
 from fi.alk.environments.designed import build_environment, build_suite
-from fi.alk.harness.releases import ReleaseError
+from fi.alk.harness.releases import SPLITS, ReleaseError
 
 SCHEMA = "futureagi.ready-environments.v1"
 MANIFEST = "ready-environments.json"
@@ -84,13 +89,28 @@ def pack(sealed: Path) -> bytes:
     return gzip.compress(raw.getvalue(), mtime=0)
 
 
+def _source(world: str) -> Path:
+    return Path(importlib.import_module(f"fi.alk.environments.{world}").__file__).parent
+
+
+def write_splits(world: str) -> Path:
+    """Seal `world`'s suite and write the split it decides into its source `suite/splits.json`."""
+    here = _source(world)
+    with tempfile.TemporaryDirectory(prefix=f"splits-{world}-") as scratch:
+        sealed = Path(scratch)
+        build_environment(here, sealed / "environment")
+        build_suite(here, sealed / "suite", sealed / "environment")
+        (here / "suite" / SPLITS).write_bytes((sealed / "suite" / SPLITS).read_bytes())
+    return here / "suite" / SPLITS
+
+
 def seal(world: str, out: Path, *, postgres_dsn: str) -> dict[str, Any]:
     """Build and seal one ready world, write its archive into `out` and return its list entry."""
     if world not in READY_ENVIRONMENTS:
         raise ReleaseError(
             "ready_environment_unknown", f"{world} is not a ready environment"
         )
-    here = Path(importlib.import_module(f"fi.alk.environments.{world}").__file__).parent
+    here = _source(world)
     with tempfile.TemporaryDirectory(prefix=f"ready-{world}-") as scratch:
         sealed = Path(scratch)
         environment = build_environment(here, sealed / "environment")
@@ -146,8 +166,11 @@ def publish(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m fi.alk.environments.ready")
+    parser.add_argument("--out", type=Path, help="empty or missing directory")
     parser.add_argument(
-        "--out", required=True, type=Path, help="empty or missing directory"
+        "--write-splits",
+        action="store_true",
+        help="write each world's sealed suite/splits.json back into its source, and nothing else",
     )
     parser.add_argument(
         "--postgres-dsn",
@@ -165,13 +188,24 @@ def main(argv: list[str] | None = None) -> int:
         help="seal only this world (repeatable); default: every ready world",
     )
     args = parser.parse_args(argv)
+    worlds = tuple(args.world or READY_ENVIRONMENTS)
+    if args.write_splits:
+        try:
+            for world in worlds:
+                print(write_splits(world))
+        except ReleaseError as exc:
+            print(json.dumps({"error": exc.code, "detail": exc.detail}), file=sys.stderr)
+            return 1
+        return 0
+    if args.out is None:
+        parser.error("--out is required")
     try:
         manifest = publish(
             args.out,
             postgres_dsn=args.postgres_dsn or "",
             version=args.version,
             revision=args.revision,
-            worlds=tuple(args.world or READY_ENVIRONMENTS),
+            worlds=worlds,
         )
     except ReleaseError as exc:
         print(json.dumps({"error": exc.code, "detail": exc.detail}), file=sys.stderr)
