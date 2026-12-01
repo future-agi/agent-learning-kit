@@ -467,3 +467,29 @@ def test_injected_client_works_without_platform_extra(source, tmp_path, monkeypa
     fake = Fake()
     assert run(source, tmp_path, fake) == 0
     assert fake.options.idempotency_key
+
+
+@pytest.mark.parametrize('status, keep, interactive', [
+    ('unchanged', False, False), ('different', True, False), ('different', False, True),
+])
+def test_no_upload_message_when_secrets_are_kept(source, tmp_path, capsys, monkeypatch, status, keep, interactive):
+    fake = Fake(existing=True)
+    fake.comparison = {'OPENAI_API_KEY': status}
+    monkeypatch.setattr(builtins, 'input', lambda _: '')
+    assert asyncio.run(module.submit(source=source, out=tmp_path / 'out', name='agent',
+                                    count=2, interactive=interactive, client=fake,
+                                    keep_platform_secrets=keep)) == 0
+    assert 'set_secret_values' not in fake.calls
+    assert 'uploading secrets:' not in capsys.readouterr().out
+
+
+def test_upload_message_lists_only_selected_secrets(source, tmp_path, capsys):
+    with (source / '.env').open('a') as stream:
+        stream.write('NEW_KEY=private-new-value\n')
+    fake = Fake(existing=True)
+    fake.comparison = {'OPENAI_API_KEY': 'unchanged'}
+    assert run(source, tmp_path, fake) == 0
+    messages = [line for line in capsys.readouterr().out.splitlines() if line.startswith('uploading secrets:')]
+    assert len(messages) == 1
+    assert messages[0].split(';')[0] == 'uploading secrets: NEW_KEY'
+    assert set(fake.credentials) == {'NEW_KEY'}

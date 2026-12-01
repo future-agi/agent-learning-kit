@@ -37,6 +37,8 @@ def plan_secrets(source: Path, environ: Mapping[str, str]) -> SecretPlan:
 
 
 def describe(plan: SecretPlan) -> str:
+    if not plan.values and not plan.files:
+        return 'not uploaded: ' + ', '.join(sorted(plan.skipped)) if plan.skipped else 'No secrets uploaded.'
     message = 'uploading secrets: ' + (', '.join(sorted(plan.values)) or 'none')
     if plan.files:
         message += ' (files: ' + ', '.join(sorted(plan.files)) + ')'

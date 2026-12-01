@@ -17,7 +17,7 @@ import sys
 from typing import Any, Literal
 
 from fi.alk import _mode
-from .submit_secrets import describe, plan_secrets
+from .submit_secrets import SecretPlan, describe, plan_secrets
 from .source_files import source_files as _source_files
 
 
@@ -193,7 +193,6 @@ async def submit(*, source: Path, out: Path, name: str, count: int,
             raise SubmitError('download')
         _load_connection_env(source)
         plan = plan_secrets(source, os.environ)
-        print(describe(plan))
         jobs = client.simulation.jobs
         with ExitStack() as stack:
             entries = list(_source_files(source, {p.resolve() for p in plan.files.values()}))
@@ -278,6 +277,9 @@ async def submit(*, source: Path, out: Path, name: str, count: int,
                 file_refs[alias] = _json(_get(result, 'secret_ref'))
             else:
                 values[alias] = plan.values[alias]
+        uploaded_names = set(values) | set(file_refs)
+        skipped = sorted(set(plan.skipped) | ((set(plan.values) | set(plan.files)) - uploaded_names))
+        print(describe(SecretPlan(values, {alias: plan.files[alias] for alias in file_refs}, skipped)))
         if existing:
             if values or file_refs:
                 version = jobs.set_secret_values(environment_id=env_id, environment_values=values,

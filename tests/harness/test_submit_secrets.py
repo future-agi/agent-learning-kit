@@ -32,3 +32,7 @@ def test_describe_never_contains_values(tmp_path):
     assert output == 'uploading secrets: OPENAI_API_KEY (files: FILE_KEY); not uploaded: FI_API_KEY'
     assert not any(value in output for value in values.values())
     assert 'private-file-content' not in output
+
+
+def test_empty_plan_does_not_claim_to_upload_secrets(tmp_path):
+    assert 'uploading secrets:' not in describe(plan_secrets(tmp_path, {}))
