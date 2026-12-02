@@ -13,8 +13,11 @@ runtime lanes, resets it and plays on its Postgres world, with the pieces the ho
   handler child under per-user isolation), `service` tools go to the lane's `tools_api`, as in a hosted chat run (the
   tool proxy is the way in for the agent's own calls; the door keeps this trial's faults and log itself).
 * **Customer and grade.** `bundle_releases.open_customer` and `grade_trial`, the ones `BundleReleases` uses.
-* **Tasks.** Only scenarios whose build proof says they run (proved, or kept as written for a tool no proof could run)
-  and whose solution tools are all drivable. The rest are listed in `unserved` with why.
+* **Tasks.** Only scenarios whose build proof says the reference ran (`proved`), or says it could not run only because
+  the proof's lane had no endpoint for one of its tools (kept as written for `solution_assumed`: runtime-owned tools a
+  trainer's lane does run), and whose solution tools are all drivable. Every other scenario kept as written (a model's
+  judgment of the case, a case that predates a rule, controls no lane ran, a case only a judge grades, a proof left to
+  the runtime) is listed in `unserved` with why, as is every scenario not proved.
 
 A lane goes back to the pool when its episode is graded (a grade that raised keeps it), deleted or abandoned
 (`Episode.release`; `ors_routes` and the session store call it), and on every error opening an episode. A create finding
@@ -67,6 +70,7 @@ from .live_proof import fresh_world, served_by_toolbox, service_endpoints, set_u
 from .ors_adapter import OrsError
 from .process_runtime import EnvironmentRuntime, ProcessRuntimeProvider, RuntimeState, hosted_user_resolution
 from .proofs import load_shown_proofs, proof_key, proof_status
+from .prove import BlockedReason
 from .releases import ReleaseError
 from .scenario import Scenario
 from .scenario_tools import load_scenarios
@@ -491,14 +495,20 @@ def _door_tools(
 
 
 def _unplayable(proof: Mapping[str, Any] | None, scenario: Scenario, drivable: Mapping[str, str | None]) -> str:
-    """Why a scenario is not served: its build proof is neither proved nor kept as written, or its solution plays a tool
-    a trainer cannot drive. Empty when it is served.
+    """Why a scenario is not served: its build proof is not one that says its reference can run, or its solution plays a
+    tool a trainer cannot drive. Empty when it is served.
 
-    Proved means the reference ran; kept as written means it was not run only because the proof's lane could not run
-    some tool, which `drivable` says a trainer's lane can."""
+    Served is `proved` (the reference ran), or kept as written because the proof's lane had no endpoint for a tool of the
+    reference solution (`solution_assumed`: a runtime-owned tool, which `drivable` says a trainer's lane can run). Every
+    other way of being kept as written (`prove.Proof.kept_as_written`: a model's judgment of the case, a case that
+    predates a rule, controls no lane ran, a case only a judge grades, a proof left to the runtime) says nothing of the
+    reference running, so it is not a task whose reward means anything."""
     state, why = proof_status(proof)
     if state == "not proved":
         return f"{state}: {why}"
+    code = str((proof or {}).get("blocked_reason") or "")
+    if state == "kept as written" and code != str(BlockedReason.SOLUTION_ASSUMED):
+        return f"{state} for {code or 'no recorded reason'}, which does not say its reference can run: {why}"
     stuck = {
         str(step.tool): drivable.get(str(step.tool), "it is not a tool of this agent")
         for step in scenario.solution

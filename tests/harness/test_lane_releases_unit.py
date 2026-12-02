@@ -5,6 +5,8 @@ from __future__ import annotations
 import queue
 from types import SimpleNamespace
 
+import pytest
+
 from fi.alk.harness.contract import AgentContract
 from fi.alk.harness import live_proof
 from fi.alk.harness.lane_releases import _door_tools, _LaneCatalogue, _Lease, _unplayable
@@ -56,14 +58,14 @@ def _scenario(*tools: str) -> Scenario:
 
 def test_a_scenario_is_served_when_the_build_proved_or_kept_it_and_every_solution_tool_is_drivable():
     proved = {**unprovable_entry("x"), "proved": True}
-    kept = {**unprovable_entry("x"), "kept_as_written": True, "assumed": ["look_up"]}
+    kept = {**unprovable_entry("x"), "kept_as_written": True, "assumed": ["look_up"], "blocked_reason": "solution_assumed"}
     assert _unplayable(proved, _scenario("refund"), DRIVABLE) == ""
     assert _unplayable(kept, _scenario("look_up", "refund"), DRIVABLE) == ""
     assert _unplayable(kept, _scenario(), DRIVABLE) == ""
 
 
 def test_a_scenario_is_not_served_when_unproved_or_when_a_solution_tool_cannot_be_driven():
-    kept = {**unprovable_entry("x"), "kept_as_written": True}
+    kept = {**unprovable_entry("x"), "kept_as_written": True, "blocked_reason": "solution_assumed"}
     assert _unplayable(None, _scenario("refund"), DRIVABLE).startswith("not proved")
     assert _unplayable(unprovable_entry("broken"), _scenario("refund"), DRIVABLE).startswith("not proved")
     assert "note (its route takes a path parameter)" in _unplayable(kept, _scenario("look_up", "note"), DRIVABLE)
@@ -86,6 +88,26 @@ def test_a_lane_that_did_not_come_back_healthy_is_not_offered_again():
     lease.sound = False
     lease.release()
     assert lanes.empty()
+
+
+@pytest.mark.parametrize(
+    "reason",
+    # Each way a case is kept as written other than "the proof's lane could not run the reference's tools": a model's
+    # judgment of the case, a case that predates a rule, controls no lane ran, a case only a judge grades, a proof left to
+    # the runtime. None says the reference ran and the checks told it from a wrong run, which is what a reward rests on.
+    ["policy_conflict", "no_negative_control", "control_misses_case_goal", "control_not_run", "judged_only", "proof_deferred"],
+)
+def test_a_scenario_kept_as_written_for_any_other_reason_is_not_served(reason):
+    kept = {**unprovable_entry("a model judged it"), "kept_as_written": True, "blocked_reason": reason}
+    why = _unplayable(kept, _scenario("refund"), DRIVABLE)
+    assert reason in why and why.startswith("kept as written"), why
+    # The same scenario, kept only because its reference's tool could not run in the proof's lane, is served.
+    assumed = {**kept, "blocked_reason": "solution_assumed", "assumed": ["refund"]}
+    assert _unplayable(assumed, _scenario("refund"), DRIVABLE) == ""
+
+
+def test_a_scenario_with_no_recorded_reason_is_not_served_as_kept_as_written():
+    assert _unplayable({"kept_as_written": True}, _scenario("refund"), DRIVABLE).startswith("kept as written")
 
 
 def test_a_tool_only_an_mcp_toolbox_serves_is_not_offered_to_a_trainer(monkeypatch):
