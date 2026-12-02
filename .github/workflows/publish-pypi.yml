@@ -450,6 +450,9 @@ jobs:
       - name: Seal a ready environment on PostgreSQL, twice, as a release would
         env:
           ALK_RELEASE_POSTGRES_DSN: postgresql://postgres:postgres@localhost:5432/postgres
+          # The isolation the release's seal uses: a child process. The user namespace is what
+          # the hosted image sets up, and this runner is not that image.
+          ALK_HANDLER_ISOLATION: process
         shell: bash
         run: |
           set -euo pipefail
@@ -510,6 +513,9 @@ jobs:
       - name: Seal every ready environment
         env:
           ALK_RELEASE_POSTGRES_DSN: postgresql://postgres:postgres@localhost:5432/postgres
+          # The isolation the pull request's check seals with: a child process. The user
+          # namespace is what the hosted image sets up, and this runner is not that image.
+          ALK_HANDLER_ISOLATION: process
         shell: bash
         run: |
           set -euo pipefail

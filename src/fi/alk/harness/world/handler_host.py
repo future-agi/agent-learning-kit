@@ -4,15 +4,24 @@ A designed environment's handlers, setup, readiness and checks are written by a 
 document the person uploaded can steer that model. In process, that code can reach everything the
 calling process holds: the builder's model credentials, its platform capability, a run's provider
 secrets. A source check cannot close that (`collections._sys.modules['os']` is one of many ways
-round it), so with `ALK_HANDLER_ISOLATION` set the code runs in a child process instead:
+round it), so the code runs in a child process instead. `ALK_HANDLER_ISOLATION` says which:
 
-- `namespace` (the hosted image): the child starts in a user namespace as a uid the sandbox user
-  does not own, with an empty environment, no network, and empty mounts over `/work`, `/run`,
-  `/home` and `/tmp`. It cannot read the builder's files, its environment or its peers' `/proc`.
-  When the namespace cannot be created the call fails; it never falls back.
+- `namespace`, also what an unset or blank value means: the child starts in a user namespace as a
+  uid the sandbox user does not own, with an empty environment, no network, and empty mounts over
+  `/work`, `/run`, `/home` and `/tmp`. It cannot read the builder's files, its environment or its
+  peers' `/proc`. When the namespace cannot be created the call fails; it never falls back.
 - `process`: the same child without the namespace, for a host that has none (a laptop). It does
-  not see the caller's environment, and nothing more.
-- unset: handlers run in process, as before.
+  not see the caller's environment, and nothing more. The local `design run` command sets it when
+  nothing else is set.
+- `in-process`: the code runs in the calling process, with nothing between it and the caller.
+  Only for a host that runs nothing it did not write, such as a test suite; never the default.
+
+Any other value is refused. A world whose handlers are bound to an agent's own code, rather than
+the environment's, is not isolated and runs in process whatever the setting.
+
+The setting covers what reaches this module: an isolated world's handler calls, a release's tool
+server (`world_tools`), and the setup, readiness and checks run through `checks` and `folder`. A
+hosted run's scenario phases run in `phase_worker` instead and do not read it.
 
 The child reaches a handler's database, or setup and checks' documented world methods, only through
 requests this process answers on the real world. Messages are JSON lines (see `handler_child`);
@@ -38,6 +47,8 @@ from typing import Any
 from .handler_child import AuthoredOutcome, decode, encode
 
 MODES = ("namespace", "process")
+# The explicit opt-out: the environment's code runs in the calling process.
+IN_PROCESS = "in-process"
 # The ranges `newuidmap` lets each user map ids from; the hosted image gives one to every user that
 # runs handlers. An id from it owns nothing, so the builder's 0700 directories are closed to it.
 _SUBUID = Path("/etc/subuid")
@@ -57,6 +68,10 @@ _MOST_MESSAGE_BYTES = 32 * 1024 * 1024
 _STDERR_TAIL_BYTES = 4096
 # Idle handler children kept for the next call; one more concurrent call than this starts its own.
 _MOST_IDLE = 4
+# Said when the namespace cannot be made: the setting that runs the child without one.
+_NO_NAMESPACE_HINT = (
+    "on a host without user namespaces set ALK_HANDLER_ISOLATION=process"
+)
 
 
 class HandlerFault(Exception):
@@ -73,13 +88,17 @@ class HandlerHostError(RuntimeError):
 
 
 def isolation_mode() -> str | None:
-    """`ALK_HANDLER_ISOLATION`, checked: `namespace`, `process`, or None when unset."""
+    """`ALK_HANDLER_ISOLATION`, checked: `namespace` when unset or blank, `process`, or None for
+    the explicit `in-process` opt-out. Anything else raises rather than guess."""
     mode = os.environ.get("ALK_HANDLER_ISOLATION", "").strip()
     if not mode:
+        return "namespace"
+    if mode == IN_PROCESS:
         return None
     if mode not in MODES:
         raise HandlerHostError(
-            f"ALK_HANDLER_ISOLATION={mode!r}; use one of {', '.join(MODES)}"
+            f"ALK_HANDLER_ISOLATION={mode!r}; "
+            f"use one of {', '.join((*MODES, IN_PROCESS))}"
         )
     return mode
 
@@ -96,14 +115,17 @@ def _subordinate_id(ranges: Path) -> int:
     try:
         lines = ranges.read_text(encoding="utf-8").splitlines()
     except OSError as exc:
-        raise HandlerHostError(f"could not read {ranges}: {exc}") from exc
+        raise HandlerHostError(
+            f"could not read {ranges}: {exc}; {_NO_NAMESPACE_HINT}"
+        ) from exc
     for line in lines:
         owner, _, rest = line.strip().partition(":")
         start, _, count = rest.partition(":")
         if owner in owners and start.isdigit() and count.isdigit() and int(count) > 0:
             return int(start)
     raise HandlerHostError(
-        f"user {uid} has no range in {ranges}, so it cannot isolate handlers"
+        f"user {uid} has no range in {ranges}, so it cannot isolate handlers; "
+        f"{_NO_NAMESPACE_HINT}"
     )
 
 
@@ -148,6 +170,7 @@ class _Child:
         except OSError as exc:
             raise HandlerHostError(
                 f"could not start the isolated handler process ({mode}): {exc}"
+                + (f"; {_NO_NAMESPACE_HINT}" if mode == "namespace" else "")
             ) from exc
         self.selector = selectors.DefaultSelector()
         self.selector.register(self.process.stdout, selectors.EVENT_READ)
@@ -203,6 +226,9 @@ class _Child:
             f"the isolated handler process ({self.mode}) exited"
             + (f": {exc}" if exc else "")
             + (f"; {stderr.strip()}" if stderr.strip() else "")
+            # `unshare` starts on a host that then refuses the namespace (a restricted kernel, a
+            # container's seccomp profile) and exits; its stderr alone does not say what to set.
+            + (f"; {_NO_NAMESPACE_HINT}" if self.mode == "namespace" else "")
         )
 
     def close(self) -> None:

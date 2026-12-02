@@ -36,6 +36,25 @@ def _offline_telemetry_mode():
 
 
 @pytest.fixture(scope="session", autouse=True)
+def _handlers_in_process_by_default():
+    """Unset, ALK_HANDLER_ISOLATION means a user namespace, which a developer's machine or CI
+    runner rarely has. The suite's own handlers are its own code, so they run in process unless a
+    test (or the host, such as the hosted image) asks for more. Set via ``os.environ`` so spawned
+    processes inherit it; tests of the setting itself use ``monkeypatch``."""
+
+    prior = os.environ.get("ALK_HANDLER_ISOLATION")
+    if not (prior or "").strip():
+        os.environ["ALK_HANDLER_ISOLATION"] = "in-process"
+    try:
+        yield
+    finally:
+        if prior is None:
+            os.environ.pop("ALK_HANDLER_ISOLATION", None)
+        else:
+            os.environ["ALK_HANDLER_ISOLATION"] = prior
+
+
+@pytest.fixture(scope="session", autouse=True)
 def _isolated_run_ledger():
     if os.environ.get("AGENT_LEARNING_LEDGER_PATH"):
         yield

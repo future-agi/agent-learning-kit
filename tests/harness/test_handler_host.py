@@ -9,6 +9,7 @@ from __future__ import annotations
 import datetime
 import decimal
 import sqlite3
+import sys
 import threading
 import types
 
@@ -373,3 +374,226 @@ def test_the_hosted_image_gives_every_user_that_runs_handlers_a_range_of_its_own
         # image's one.
         handed_out = range(100000, 100000 + 65536 * (1 + image.count("useradd --uid")))
         assert not set(ranges[ProcessUser.SVC_TOOLS.value]) & set(handed_out)
+
+
+# --- which isolation an unset or odd setting gives ------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("given", "mode"),
+    [
+        (None, "namespace"),
+        ("", "namespace"),
+        ("   ", "namespace"),
+        ("\t\n", "namespace"),
+        ("namespace", "namespace"),
+        (" namespace ", "namespace"),
+        ("process", "process"),
+        ("in-process", None),
+    ],
+)
+def test_the_setting_fails_closed_to_the_namespace(monkeypatch, given, mode):
+    if given is None:
+        monkeypatch.delenv("ALK_HANDLER_ISOLATION", raising=False)
+    else:
+        monkeypatch.setenv("ALK_HANDLER_ISOLATION", given)
+
+    assert handler_host.isolation_mode() == mode
+
+
+@pytest.mark.parametrize("given", ["off", "none", "0", "false", "Namespace", "PROCESS", "inprocess"])
+def test_an_unknown_setting_is_refused_rather_than_guessed(monkeypatch, given):
+    monkeypatch.setenv("ALK_HANDLER_ISOLATION", given)
+
+    with pytest.raises(HandlerHostError, match="use one of namespace, process, in-process"):
+        handler_host.isolation_mode()
+
+
+def _captured(monkeypatch, function: str, answer) -> list[str]:
+    modes: list[str] = []
+
+    def isolated(*_args, mode, **_kwargs):
+        modes.append(mode)
+        return answer
+
+    monkeypatch.setattr(handler_host, function, isolated)
+    return modes
+
+
+def test_an_environments_handler_with_nothing_set_runs_in_the_namespace(monkeypatch):
+    monkeypatch.delenv("ALK_HANDLER_ISOLATION", raising=False)
+    modes = _captured(monkeypatch, "run_handler", {"closed": "O1"})
+    world = _world(HANDLERS, isolated=True)
+
+    call = world.call("close_order", {"order_id": "O1"})
+
+    assert call.ok, call.error
+    assert modes == ["namespace"]
+    # Nothing ran in this process: the stand-in child wrote nothing.
+    assert world.store.query("SELECT status FROM orders") == [{"status": "open"}]
+
+
+def test_a_handler_bound_to_an_agents_code_still_runs_in_process(monkeypatch):
+    monkeypatch.delenv("ALK_HANDLER_ISOLATION", raising=False)
+    modes = _captured(monkeypatch, "run_handler", None)
+    world = _world(HANDLERS, isolated=False)
+
+    call = world.call("close_order", {"order_id": "O1"})
+
+    assert call.ok, call.error
+    assert modes == []
+    assert world.store.query("SELECT status FROM orders") == [{"status": "closed"}]
+
+
+def test_the_explicit_opt_out_runs_an_environments_handler_in_process(monkeypatch):
+    monkeypatch.setenv("ALK_HANDLER_ISOLATION", "in-process")
+    modes = _captured(monkeypatch, "run_handler", None)
+    world = _world(HANDLERS, isolated=True)
+
+    call = world.call("close_order", {"order_id": "O1"})
+
+    assert call.ok, call.error
+    assert modes == []
+    assert world.store.query("SELECT status FROM orders") == [{"status": "closed"}]
+
+
+def test_an_unknown_setting_never_runs_the_handler_in_process(monkeypatch):
+    monkeypatch.setenv("ALK_HANDLER_ISOLATION", "off")
+    modes = _captured(monkeypatch, "run_handler", None)
+    world = _world(HANDLERS, isolated=True)
+
+    call = world.call("close_order", {"order_id": "O1"})
+
+    assert not call.ok
+    assert modes == []
+    assert world.store.query("SELECT status FROM orders") == [{"status": "open"}]
+
+
+@pytest.mark.parametrize("given", [None, "", "  ", "namespace"])
+def test_an_environments_checks_and_setup_with_nothing_set_run_in_the_namespace(
+    monkeypatch, given
+):
+    from fi.alk.harness.checks import run_check, run_world_check
+    from fi.alk.harness.folder import apply_setup, check_ready
+    from fi.alk.harness.scenario import Scenario
+    from fi.alk.harness.world.handler_child import AuthoredOutcome
+
+    if given is None:
+        monkeypatch.delenv("ALK_HANDLER_ISOLATION", raising=False)
+    else:
+        monkeypatch.setenv("ALK_HANDLER_ISOLATION", given)
+    modes = _captured(monkeypatch, "run_authored", AuthoredOutcome(ok=True))
+    world = _world(HANDLERS, isolated=True)
+    # Code that would show it ran here: it fails when the stand-in child is bypassed.
+    source = "def check(world, calls=None):\n    return 'ran in process'\n"
+    scenario = Scenario(
+        name="private",
+        setup_code="def setup(world):\n    return 'ran in process'\n",
+        ready_code="def ready(world):\n    return 'ran in process'\n",
+    )
+
+    assert run_check(source, world, []).held
+    assert run_world_check(source, world).held
+    assert apply_setup(scenario, world).ok
+    assert check_ready(scenario, world).ok
+    assert modes == ["namespace"] * 4
+
+
+def test_a_release_tool_server_with_nothing_set_runs_its_handlers_in_the_namespace(monkeypatch):
+    from fi.alk.harness import world_tools
+
+    monkeypatch.delenv("ALK_HANDLER_ISOLATION", raising=False)
+    modes: list[str] = []
+
+    def isolated(*_args, mode, **_kwargs):
+        modes.append(mode)
+        return {"isolated": True}
+
+    monkeypatch.setattr(world_tools, "run_handler", isolated)
+    source = "def handle(args, db):\n    return {'isolated': False}\n"
+    tools = world_tools.WorldTools(
+        {"lookup": (source, compile(source, "<handler:lookup>", "exec"))},
+        [],
+        "postgresql://nowhere/world",
+    )
+
+    assert tools._run(object(), "lookup", {}) == {"isolated": True}
+    assert modes == ["namespace"]
+
+    monkeypatch.setenv("ALK_HANDLER_ISOLATION", "in-process")
+    assert tools._run(object(), "lookup", {}) == {"isolated": False}
+    assert modes == ["namespace"]
+
+
+def test_a_namespace_that_cannot_be_made_is_refused_and_says_what_to_set(monkeypatch, tmp_path):
+    monkeypatch.setattr(handler_host, "_SUBUID", tmp_path / "missing")
+
+    with pytest.raises(HandlerHostError, match="ALK_HANDLER_ISOLATION=process"):
+        handler_host._command("namespace")
+
+
+def test_a_namespace_that_cannot_be_made_never_runs_the_code_in_the_caller(monkeypatch, tmp_path):
+    from fi.alk.harness.checks import run_check, run_world_check
+    from fi.alk.harness.folder import apply_setup, check_ready
+    from fi.alk.harness.scenario import Scenario
+
+    monkeypatch.delenv("ALK_HANDLER_ISOLATION", raising=False)
+    # No subordinate id range, as on a host that was never set up for the namespace.
+    monkeypatch.setattr(handler_host, "_SUBUID", tmp_path / "missing")
+    monkeypatch.setattr(handler_host, "_idle", [])
+    world = _world(HANDLERS, isolated=True)
+
+    call = world.call("close_order", {"order_id": "O1"})
+
+    assert not call.ok
+    assert "ALK_HANDLER_ISOLATION=process" in call.error
+    assert world.store.query("SELECT status FROM orders") == [{"status": "open"}]
+
+    # Code that passes wherever it runs: only a refusal shows it was not run in the caller.
+    source = "def check(world, calls=None):\n    return None\n"
+    scenario = Scenario(
+        name="private",
+        setup_code="def setup(world):\n    return None\n",
+        ready_code="def ready(world):\n    return None\n",
+    )
+    for run in (
+        lambda: run_check(source, world, []),
+        lambda: run_world_check(source, world),
+        lambda: apply_setup(scenario, world),
+        lambda: check_ready(scenario, world),
+    ):
+        with pytest.raises(HandlerHostError, match="ALK_HANDLER_ISOLATION=process"):
+            run()
+
+
+def _refusing_namespace(monkeypatch) -> None:
+    """A child that starts and then exits at once, as `unshare` does on a host whose kernel or
+    container profile refuses the namespace after the command itself was found."""
+    refused = [
+        sys.executable,
+        "-I",
+        "-c",
+        "import sys; sys.stderr.write('unshare: Operation not permitted'); sys.exit(1)",
+    ]
+    monkeypatch.setattr(handler_host, "_command", lambda _mode: refused)
+    # Not an idle child an earlier test put back, which would answer.
+    monkeypatch.setattr(handler_host, "_idle", [])
+
+
+def test_a_namespace_refused_after_it_started_says_what_to_set(monkeypatch):
+    _refusing_namespace(monkeypatch)
+
+    with pytest.raises(HandlerHostError) as raised:
+        run_handler(HANDLERS["get_order"], "get_order", {}, None, mode="namespace")
+
+    assert "Operation not permitted" in str(raised.value)
+    assert "ALK_HANDLER_ISOLATION=process" in str(raised.value)
+
+
+def test_a_plain_child_that_exits_is_not_told_to_drop_the_namespace(monkeypatch):
+    _refusing_namespace(monkeypatch)
+
+    with pytest.raises(HandlerHostError) as raised:
+        run_handler(HANDLERS["get_order"], "get_order", {}, None, mode="process")
+
+    assert "ALK_HANDLER_ISOLATION" not in str(raised.value)

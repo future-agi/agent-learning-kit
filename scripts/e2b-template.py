@@ -73,6 +73,7 @@ HOSTED_RUNTIME_ENV = {
     "PIP_CERT": "/etc/ssl/certs/ca-certificates.crt",
     "PYTHONDONTWRITEBYTECODE": "1",
     "XDG_RUNTIME_DIR": "/run/user/2000",
+    "ALK_HANDLER_ISOLATION": "namespace",
 }
 
 

@@ -4,6 +4,23 @@ All notable release changes for Agent Learning Kit are tracked here.
 
 ## Unreleased
 
+- An isolated world's environment-authored handlers, a release's tool server, and the setup,
+  readiness and checks run through the checks and scenario-folder code now run in a user namespace
+  when `ALK_HANDLER_ISOLATION` is unset, empty or blank, instead of in the calling process. A value
+  other than `namespace`, `process` or the new explicit `in-process` opt-out is still refused, and
+  a namespace that cannot be made still fails the call rather than fall back; the error names
+  `ALK_HANDLER_ISOLATION=process` for a host without user namespaces. The local `design run`
+  command keeps choosing `process` when nothing is set, now also for a blank value; `design hosted`
+  leaves it to the image. Worlds whose handlers are an agent's own code, rather than the
+  environment's, still run in process. A hosted run's scenario phases are unchanged: they run in
+  their own phase worker, which does not read this setting. The E2B template's environment now
+  carries `ALK_HANDLER_ISOLATION=namespace` with the other variables it repeats from the image.
+  Built-in ready environments are isolated worlds, so `python -m fi.alk.environments.ready` and
+  `python -m fi.alk.environments.<name>.build`, like any other local run of a designed or released
+  environment outside `design run` (a proof, a restored snapshot, a release's tool server), now need
+  `ALK_HANDLER_ISOLATION=process` on a host without user namespaces. The release workflow's seal
+  step and its pull-request check both set `process`. The test suite sets `in-process` unless the
+  host chose a setting.
 - The contract's `model` takes a `setting`: the environment variable the code reads the model from
   (`OPENAI_MODEL` in `os.getenv("OPENAI_MODEL", "gpt-4o")` or `process.env.OPENAI_MODEL ?? "gpt-4o"`),
   with `name` then only the default written for it. The save checks that the cited statement reads

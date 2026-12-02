@@ -370,7 +370,14 @@ def test_the_local_command_refuses_a_foreign_output_before_it_designs(
 
 
 @pytest.mark.parametrize(
-    ("given", "used"), [(None, "process"), ("", "process"), ("namespace", "namespace")]
+    ("given", "used"),
+    [
+        (None, "process"),
+        ("", "process"),
+        ("  ", "process"),
+        ("namespace", "namespace"),
+        ("process", "process"),
+    ],
 )
 def test_the_local_command_isolates_the_code_it_designs(
     tmp_path, monkeypatch, given, used
@@ -388,6 +395,26 @@ def test_the_local_command_isolates_the_code_it_designs(
 
     assert design_command.main(_run_arguments(tmp_path, tmp_path / "out")) == 0
     assert seen == [used]
+
+
+def test_the_hosted_command_leaves_the_isolation_to_the_image(tmp_path, monkeypatch) -> None:
+    from fi.alk.harness.world import handler_host
+
+    seen = []
+
+    def run_hosted(_args):
+        seen.append(
+            (os.environ.get("ALK_HANDLER_ISOLATION"), handler_host.isolation_mode())
+        )
+        return 0
+
+    monkeypatch.setattr(hosted, "run_hosted", run_hosted)
+    monkeypatch.delenv("ALK_HANDLER_ISOLATION", raising=False)
+    arguments = ["hosted", "--job", "j", "--releases", str(tmp_path), "--workspace", str(tmp_path)]
+
+    assert design_command.main(arguments) == 0
+    # Not the local command's `process`: unset, the handlers get the namespace.
+    assert seen == [(None, "namespace")]
 
 
 # --- documents -----------------------------------------------------------------------------------

@@ -548,8 +548,8 @@ class GeneratedWorld(EnvironmentAdapter):
         self.store.start()
         self.calls: list[Call] = []
         # Whether the handlers are the environment's own (a designed or released world) rather
-        # than bound to an agent's code: those run in the isolated child when
-        # ALK_HANDLER_ISOLATION is set (see `handler_host`).
+        # than bound to an agent's code: those run in the isolated child, in a user namespace
+        # unless ALK_HANDLER_ISOLATION says otherwise (see `handler_host`).
         self.isolated = False
 
     @property
