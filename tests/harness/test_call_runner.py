@@ -35,6 +35,7 @@ from fi.alk.harness.hosted_scheduler import CallAborted, CallOutcome
 from fi.alk.harness.job import (
     AgentConnection,
     ExecutionMode,
+    FailureDomain,
     HarnessJob,
     ProviderExecutionMode,
     RepositorySource,
@@ -6034,3 +6035,79 @@ def test_a_text_rehearsal_call_sends_its_mode_and_no_speed_figure(
 
     assert outcome.mode == did
     assert outcome.target_metrics == (None if run_mode else reported)
+
+
+class _UsageSeen:
+    def __init__(self) -> None:
+        self.recorded: list[dict[str, Any]] = []
+
+    def check(self, action: str) -> None:
+        pass
+
+    def record(self, **facts: Any) -> None:
+        self.recorded.append(facts)
+
+
+@pytest.mark.parametrize(
+    "code, refused",
+    [
+        ("text_rehearsal_no_reply", False),
+        ("text_rehearsal_unsupported_transport", True),
+        ("text_rehearsal_call_actors_unsupported", True),
+    ],
+)
+def test_a_text_rehearsal_ending_keeps_its_code_and_a_refused_one_places_no_call(
+    tmp_path: Path, code: str, refused: bool
+) -> None:
+    _job_obj, context = _context(tmp_path=tmp_path, config={**_ALL_CONFIG, "run_mode": "text_rehearsal"})
+    usage = _UsageSeen()
+    context = replace(context, usage_reporter=usage)
+    _write_scenario_doc(context.bundle_dir, scenario_key="k1")
+
+    async def place_call(spec):
+        return _report(
+            case_status=CaseStatus.FAILED,
+            failure=SimulationFailure(
+                stage=FailureStage.PREPARING if refused else FailureStage.RUNNING,
+                code=code,
+                message="What was seen, and what to check.",
+                details={"caller_lines_sent": "2"},
+            ),
+        )
+
+    aborted = _run_expect_abort(
+        cr.CallRunnerImpl(FakeAdapter(), context, place_call=place_call),
+        _FakeScenario("k1"),
+        _runtime(metadata={"livekit_agent_name": "agent-w0"}),
+    )
+
+    assert aborted.code == code
+    assert str(aborted) == "What was seen, and what to check."
+    assert (aborted.partial is None) is refused
+    assert [one["failure_domain"] for one in usage.recorded] == (
+        [] if refused else [FailureDomain.ENVIRONMENT]
+    )
+
+
+def test_a_caller_line_that_was_not_sent_is_our_call_failure(tmp_path: Path) -> None:
+    _job_obj, context = _context(tmp_path=tmp_path, config={**_ALL_CONFIG, "run_mode": "text_rehearsal"})
+    _write_scenario_doc(context.bundle_dir, scenario_key="k1")
+
+    async def place_call(spec):
+        return _report(
+            case_status=CaseStatus.FAILED,
+            failure=SimulationFailure(
+                stage=FailureStage.RUNNING,
+                code="text_rehearsal_line_not_sent",
+                message="A line could not be sent (caller_line:RuntimeError).",
+            ),
+        )
+
+    aborted = _run_expect_abort(
+        cr.CallRunnerImpl(FakeAdapter(), context, place_call=place_call),
+        _FakeScenario("k1"),
+        _runtime(metadata={"livekit_agent_name": "agent-w0"}),
+    )
+
+    assert aborted.code == "call_failed"
+    assert "caller_line:RuntimeError" in str(aborted)

@@ -5760,3 +5760,55 @@ def test_a_call_s_text_rehearsal_mode_is_on_its_summary() -> None:
     spoken = hs.HostedScheduler._call_summary(_call_outcome())
     assert rehearsed.mode == "text_rehearsal"
     assert spoken.mode is None
+
+
+@pytest.mark.parametrize(
+    "code, ran, attempts, domain",
+    [
+        ("text_rehearsal_no_reply", True, 1, "environment"),
+        ("text_rehearsal_unsupported_transport", False, 1, "environment"),
+        ("text_rehearsal_call_actors_unsupported", False, 1, "environment"),
+        # A line of ours that failed to send stays a call failure of ours, retried once as today.
+        ("call_failed", True, 2, "infrastructure"),
+    ],
+)
+def test_a_text_rehearsal_ending_is_not_run_again_and_a_refused_one_has_no_call(
+    code: str, ran: bool, attempts: int, domain: str
+) -> None:
+    async def scenario() -> None:
+        outbound = FakeOutbound()
+        pool, _ = _pool(2, outbound=outbound)
+        await pool.start()
+
+        class Runner:
+            def __init__(self) -> None:
+                self.attempts = 0
+
+            async def run(
+                self, scenario: FakeScenario, runtime: EnvironmentRuntime
+            ) -> hs.CallOutcome:
+                self.attempts += 1
+                raise hs.CallAborted(
+                    "words", code=code, partial=_call_outcome() if ran else None
+                )
+
+        runner = Runner()
+        scheduler = hs.HostedScheduler(
+            pool=pool,
+            world_factory=FakeWorldFactory(),
+            call_runner=runner,
+            outbound=outbound,
+            job_seed=1,
+        )
+        result = await scheduler.run(
+            [FakeScenario("s1", "id-1", sub_goals=[FakeSubGoal("g", lambda w, c: None)])]
+        )
+        receipt = result.receipts[0]
+        assert receipt.failure is not None
+        assert receipt.failure.code == code
+        assert receipt.failure.domain == domain
+        assert runner.attempts == attempts
+        assert (receipt.call is not None) is ran
+        await pool.close()
+
+    asyncio.run(scenario())

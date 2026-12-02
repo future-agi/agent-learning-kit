@@ -3,8 +3,9 @@
 The simulated caller joins the room as on a spoken call, publishes no audio and hears none.
 It sends each of its lines on the room's chat topic, which a LiveKit agent reads from the
 participant it is linked to, and reads the agent's replies from the agent's own transcription
-streams. The agent itself is not changed: if its audio output is on it still speaks each
-reply, so its speech provider still runs and its reply text arrives at speaking pace.
+streams. The agent itself is not changed. It must still publish an audio track for the call to
+start, so an agent with its audio output off cannot be rehearsed yet; it speaks each reply, so
+its speech provider still runs and its reply text arrives at speaking pace.
 
 Nothing here is a measure of speed. A text-rehearsal call sends no timings.
 """
@@ -29,7 +30,12 @@ _TIMING_KEYS = (
 )
 
 UNSUPPORTED_TRANSPORT = "text_rehearsal_unsupported_transport"
+CALL_ACTORS_REFUSED = "text_rehearsal_call_actors_unsupported"
 NO_REPLY = "text_rehearsal_no_reply"
+LINE_NOT_SENT = "text_rehearsal_line_not_sent"
+# Ended by the mode itself, not by the agent or by us: these keep their code and are not run again.
+REFUSED_BEFORE_DIAL = frozenset({UNSUPPORTED_TRANSPORT, CALL_ACTORS_REFUSED})
+ENDINGS = REFUSED_BEFORE_DIAL | {NO_REPLY}
 
 
 def asks_text_rehearsal(config: Any) -> bool:
@@ -44,10 +50,27 @@ def unsupported_transport_message(kind: str) -> str:
     )
 
 
-NO_REPLY_MESSAGE = (
-    "The agent sent no text reply in text rehearsal. It takes text only from the participant "
-    "it is linked to, with its text input on; check that the agent's room input accepts text."
+CALL_ACTORS_MESSAGE = (
+    "Someone besides the caller speaks on this scenario's call, and text rehearsal cannot send "
+    "their lines to the agent yet. Run this scenario as a spoken call."
 )
+NO_REPLY_MESSAGE = (
+    "The agent sent no text reply after the caller's lines in text rehearsal. On the agent's "
+    "side, check that its room input has text input on and that its LiveKit Agents version "
+    "reads text from the room's chat. On ours, check that our caller is the participant the "
+    "agent is linked to."
+)
+NO_AUDIO_TRACK = (
+    " In text rehearsal the agent must still publish an audio track: an agent with its audio "
+    "output off cannot be rehearsed yet."
+)
+
+
+def line_not_sent_message(errors: list[str]) -> str:
+    return (
+        f"A line of the simulated caller could not be sent to the agent's room as text "
+        f"({', '.join(errors)}); the call can be tried again."
+    )
 
 
 def without_timings(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:

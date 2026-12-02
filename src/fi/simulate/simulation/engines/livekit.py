@@ -124,13 +124,18 @@ from fi.simulate.runtime import (
 from fi.simulate.simulation.engines.base import BaseEngine
 from fi.simulate.simulation.engines.livekit_text import (
     AGENT_STATE_ATTRIBUTE,
+    CALL_ACTORS_MESSAGE,
+    CALL_ACTORS_REFUSED,
     CHAT_TOPIC,
+    LINE_NOT_SENT,
+    NO_AUDIO_TRACK,
     NO_REPLY,
     NO_REPLY_MESSAGE,
     TEXT_REHEARSAL,
     UNSUPPORTED_TRANSPORT,
     CallerLineSender,
     TargetTurnGate,
+    line_not_sent_message,
     unsupported_transport_message,
     without_timings,
 )
@@ -2134,6 +2139,13 @@ class LiveKitEngine(BaseEngine):
                 UNSUPPORTED_TRANSPORT,
                 unsupported_transport_message(transport.kind),
             )
+        if text_rehearsal and _bound_call_actor_voices():
+            return _failure_outcome(
+                TestCaseStatus.FAILED,
+                FailureStage.PREPARING,
+                CALL_ACTORS_REFUSED,
+                CALL_ACTORS_MESSAGE,
+            )
         caller_lines: CallerLineSender | None = None
         target_turn_gate: TargetTurnGate | None = None
         if text_rehearsal:
@@ -3124,7 +3136,9 @@ class LiveKitEngine(BaseEngine):
                 message = "No inbound SIP participant joined before deadline"
             elif stage == FailureStage.READINESS:
                 code = "agent_unavailable"
-                message = "Target agent did not become ready"
+                message = "Target agent did not become ready" + (
+                    NO_AUDIO_TRACK if text_rehearsal else ""
+                )
             else:
                 code = "livekit_connect_timeout"
                 message = "LiveKit setup exceeded its deadline"
@@ -3413,8 +3427,7 @@ class LiveKitEngine(BaseEngine):
         if text_rehearsal:
             if caller_lines is not None:
                 await caller_lines.settle(_cleanup_budget())
-            messages, outcome = _text_rehearsal_end(
-                messages,
+            outcome = _text_rehearsal_end(
                 outcome,
                 stop_reason=stop_reason,
                 replied=caller_lines.answered() if caller_lines else bool(captured_target_turns),
@@ -3444,7 +3457,9 @@ class LiveKitEngine(BaseEngine):
                     "LiveKit test case ended without an outcome",
                 )
         call_actor_events = call_actors.events()
-        messages = with_call_actor_turns(messages, call_actor_events)
+        messages = _final_messages(
+            messages, call_actor_events, text_rehearsal=text_rehearsal
+        )
         # Failed calls keep their evidence and original failure, too.
         outcome.messages = messages
         outcome.transcript = "\n".join(
@@ -5451,30 +5466,46 @@ _STALLED = frozenset({"conversation_stalled", "conversation_silence_timeout"})
 
 
 def _text_rehearsal_end(
-    messages: list[dict[str, Any]],
     outcome: "_CaseOutcome | None",
     *,
     stop_reason: str | None,
     replied: bool,
     caller_lines: CallerLineSender | None,
-) -> "tuple[list[dict[str, Any]], _CaseOutcome | None]":
-    """A text-rehearsal call's messages without any time, and its own failure when the agent never
-    answered a line of ours, or stalled after one of our lines was lost: that is not the agent
-    failing the scenario, and retrying cannot change it."""
-    messages = without_timings(messages)
-    lost = bool(caller_lines and caller_lines.errors) and stop_reason in _STALLED
-    if outcome is not None or (replied and not lost) or stop_reason == "user_canceled":
-        return messages, outcome
-    details = {"caller_lines_sent": str(caller_lines.sent if caller_lines else 0)}
-    if caller_lines is not None and caller_lines.errors:
-        details["caller_line_errors"] = ",".join(caller_lines.errors)
-    return messages, _failure_outcome(
+) -> "_CaseOutcome | None":
+    """A text-rehearsal call's own ending. No reply to any line of ours is not the agent failing
+    the scenario, and retrying cannot change it. A line of ours that was lost before the agent
+    answered, or before it stalled, is our failure and can be tried again."""
+    if outcome is not None or stop_reason == "user_canceled":
+        return outcome
+    sent = str(caller_lines.sent if caller_lines else 0)
+    errors = caller_lines.errors if caller_lines else []
+    if errors and (not replied or stop_reason in _STALLED):
+        return _failure_outcome(
+            TestCaseStatus.FAILED,
+            FailureStage.RUNNING,
+            LINE_NOT_SENT,
+            line_not_sent_message(errors),
+            retryable=True,
+            details={"caller_lines_sent": sent, "caller_line_errors": ",".join(errors)},
+        )
+    if replied:
+        return None
+    return _failure_outcome(
         TestCaseStatus.FAILED,
         FailureStage.RUNNING,
         NO_REPLY,
-        NO_REPLY_MESSAGE,
-        details=details,
+        f"{NO_REPLY_MESSAGE} Lines of ours sent: {sent}.",
+        details={"caller_lines_sent": sent},
     )
+
+
+def _final_messages(
+    messages: list[dict[str, Any]], events: list[dict[str, Any]], *, text_rehearsal: bool
+) -> list[dict[str, Any]]:
+    """The call's messages with each actor line placed where it was heard; then, in text
+    rehearsal, every time removed, so the actors' rows keep their place and no time."""
+    merged = with_call_actor_turns(messages, events)
+    return without_timings(merged) if text_rehearsal else merged
 
 
 def _conversation_outcome(

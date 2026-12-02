@@ -56,6 +56,8 @@ from fi.simulate.runtime import (
 )
 from fi.simulate.results.futureagi import target_provider_usage
 from fi.simulate.simulation.engines.livekit_text import (
+    ENDINGS as TEXT_REHEARSAL_ENDINGS,
+    REFUSED_BEFORE_DIAL,
     TEXT_REHEARSAL,
     asks_text_rehearsal,
 )
@@ -5549,6 +5551,7 @@ class CallRunnerImpl:
                         "operation", "exception_type", "provider_code", "http_status",
                         "sip_status_code", "stop_reason", "turn_count", "minimum_turn_count",
                         "close_reason", "error_type", "status_code",
+                        "caller_lines_sent", "caller_line_errors",
                     }
                 }
                 logger.warning(
@@ -5593,6 +5596,19 @@ class CallRunnerImpl:
                     case.failure.message,
                     partial=base,
                     code="target_agent_tool_failed",
+                )
+            if case.failure is not None and case.failure.code in TEXT_REHEARSAL_ENDINGS:
+                # Text rehearsal's own endings keep their code; one refused before any dial placed no call.
+                refused = case.failure.code in REFUSED_BEFORE_DIAL
+                if not refused:
+                    await record_voice_usage(
+                        outcome="failed",
+                        failure_domain=failure_domain_for_code(case.failure.code),
+                    )
+                raise CallAborted(
+                    case.failure.message,
+                    partial=None if refused else base,
+                    code=case.failure.code,
                 )
             await record_voice_usage(
                 outcome="failed",
