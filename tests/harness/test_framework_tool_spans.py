@@ -4883,6 +4883,21 @@ def test_a_call_that_hands_work_on_is_read_as_if_no_span_were_inside_another(tmp
     assert read == told[where][int(above)]
 
 
+def test_a_line_of_a_call_that_handed_work_on_later_leaves_none_of_its_id(tmp_path: Path) -> None:
+    # Two of CrewAI's runs, one inside the other, both ended before the worker started in the other's span.
+    body = _HANDS_ON["in the other's, after two of CrewAI's"]
+    prelude = "held = []\n"
+    runtime = _beside(tmp_path, _IN_ANOTHER + _NOTHING_KEPT + prelude + body, [])
+    lines = [json.loads(line) for line in (tmp_path / "calls.jsonl").read_text().splitlines()]
+    around = [line for line in lines if line.get("opened") and line.get("inside")]
+    (outer,) = {line["event_id"] for line in around}
+    own = {line["event_id"] for line in lines if line.get("nested")}
+
+    assert len(around) == 2 and all(set(line["inside"]["spans"]) <= own for line in around)
+    read = call_runner.collect_seam_calls(runtime, None, ())
+    assert outer not in {call.runtime_ids.get("event_id") for call in read if call.delegated_to != "W1"}
+
+
 def test_a_hand_off_that_the_list_already_names_is_said_once(tmp_path: Path) -> None:
     spans = _IN_ANOTHER + _NOTHING_KEPT + 'with bare():\n    with inner("Order 1"):\n' + textwrap.indent(_agent("billing_key"), " " * 8)
     runtime = _beside(tmp_path, spans, [_observed("look_up", "Order 1", at=time.time())])

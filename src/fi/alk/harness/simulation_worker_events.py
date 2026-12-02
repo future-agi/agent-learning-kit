@@ -925,12 +925,19 @@ class _ToolSpans:
             elif kind == "TOOL":
                 if self._hands_on(span, span_id):
                     self._keep_apart(span)
+                outer = None if span_id in self._wrapped else self._in_its_call(span)
+                if outer is not None and self._hands_on(
+                    outer, outer.get_span_context().span_id
+                ):
+                    # The other's span says already that it hands control on: written as dev writes it.
+                    self._keep_apart(span)
+                    outer = None
                 if span_id in self._wrapped:
                     # Two instrumentations wrapped this one call; the inner span was written.
                     self._wrapped.discard(span_id)
                     self._handed.pop(span_id, None)
                     self._passed.discard(span_id)
-                elif outer := self._in_its_call(span):
+                elif outer is not None:
                     self._inner_ended(span, outer)
                 else:
                     outer = self._above(span_id, ("TOOL",))
@@ -993,7 +1000,9 @@ class _ToolSpans:
         record.update(is_error=inner["is_error"], ended_at=(span.end_time or 0) / 1e9)
         _take(record, outer, inner)
         record["inside"] = _unlike(inner, record)
-        # Where one of these has a line of its own, this is none.
+        # A third use of `opened`: where the call hands work on later, `_keep_apart` writes these spans' own lines, and
+        # the reader then drops this one. Only the CrewAI spans whose record this line holds; a run beside it is a line
+        # of its own already.
         record["inside"]["spans"] = [line["event_id"] for _span, line in lines]
         worker = self._worker(span, span_id, self._above(span_id, ("AGENT",)))
         if worker:
@@ -1034,6 +1043,7 @@ class _ToolSpans:
             else []
         ):
             self._launches.remove(launch)
+        # Every held line of the call at once, so an `opened` line written for it names only lines that are now there.
         for inner, record in lines:
             record["nested"] = True
             self._launched(record, record["output"], inner, record.get("agent_key"))

@@ -3221,7 +3221,8 @@ def _join_spans(
     if _spans_into_an_empty_list(runtime):
         from_spans, _folds, _not_compared = _fold_spans(from_spans)
         if from_spans and graded_calls(calls):
-            return _lend_only(calls, from_spans, lambda _span: True)
+            # Where a call with CrewAI's span in another's handed work on, as if no span were in another.
+            return _lend_only(calls, _crewai_s_records(from_spans) if _nested_tools(from_spans) else from_spans, lambda _span: True)
     return _merge_beside_observer(calls, from_spans, written)
 
 
@@ -3982,6 +3983,9 @@ def _read_file_tool_calls(
         if not isinstance(around, _Around):
             first.setdefault(event_id, call)
         elif seen.isdisjoint(around.spans):
+            # A third use of `opened`: where a CrewAI span this line holds has a line of its own, the call handed work on
+            # after that run ended, and those lines are read as dev reads them; this one is none. The recorder writes all
+            # of them at once, so no earlier line of the id holds only spans that have none.
             # The last line of a run inside it was written knowing more.
             ran[event_id] = max(call, ran.get(event_id, call), key=_when_run)
     stands = {**ran, **first}
