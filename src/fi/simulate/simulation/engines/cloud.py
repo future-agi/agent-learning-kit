@@ -17,6 +17,36 @@ current_execution_id = contextvars.ContextVar("current_execution_id", default=No
 
 logger = logging.getLogger(__name__)
 
+# The platform keeps the conversation from its simulator's side: the simulated
+# customer speaks as "assistant" and the agent under test as "user" (the engine
+# sends the agent's replies as "user"). The agent's own history is the other way
+# round, so the two roles swap in both directions.
+_BACKEND_TO_SDK_ROLE = {"assistant": "user", "user": "assistant"}
+
+
+def _sdk_role(backend_role):
+    """A platform message role as the agent under test sees it."""
+    return _BACKEND_TO_SDK_ROLE.get(backend_role, backend_role)
+
+
+def _sdk_history(backend_messages):
+    """The platform's conversation as the agent's own history.
+
+    System and tool messages (simulator artifacts) are left out, and so are
+    empty simulator messages (tool calls with no text yet).
+    """
+    history = []
+    for msg in backend_messages:
+        backend_role = msg.get("role", "user")
+        if backend_role in ["system", "tool"]:
+            continue
+        content = msg.get("content", "")
+        if not content and backend_role == "assistant":
+            continue
+        history.append({"role": _sdk_role(backend_role), "content": content})
+    return history
+
+
 class CloudEngine(BaseEngine):
     """
     Execution engine that connects to the Future AGI backend to orchestrate simulations.
@@ -262,25 +292,7 @@ class CloudEngine(BaseEngine):
             
             # Build conversation history for SDK format
             # Convert backend "assistant" → SDK "user" (simulator messages)
-            conversation_history = []
-            for msg in message_history:
-                backend_role = msg.get("role", "user")
-                
-                # Filter out system and tool messages from backend (simulator artifacts)
-                if backend_role in ["system", "tool"]:
-                    continue
-                
-                # Filter out empty messages (often tool calls without output text yet)
-                content = msg.get("content", "")
-                if not content and backend_role == "assistant":
-                    continue
-
-                # Backend sends simulator messages as "assistant", convert to "user" for SDK
-                sdk_role = "user" if backend_role == "assistant" else backend_role
-                conversation_history.append({
-                    "role": sdk_role,
-                    "content": content
-                })
+            conversation_history = _sdk_history(message_history)
             
             # Step 2: Conversation loop
             max_turns = 50  # Safety limit
@@ -434,25 +446,7 @@ class CloudEngine(BaseEngine):
                 new_history_data = result.get("message_history") or result.get("messageHistory", [])
                 
                 if new_history_data:
-                    # Convert backend "assistant" → SDK "user" (simulator messages)
-                    conversation_history = []
-                    for msg in new_history_data:
-                        backend_role = msg.get("role", "user")
-                        
-                        # Filter out system and tool messages
-                        if backend_role in ["system", "tool"]:
-                            continue
-
-                        # Filter out empty messages
-                        content = msg.get("content", "")
-                        if not content and backend_role == "assistant":
-                            continue
-
-                        sdk_role = "user" if backend_role == "assistant" else backend_role
-                        conversation_history.append({
-                            "role": sdk_role,
-                            "content": content
-                        })
+                    conversation_history = _sdk_history(new_history_data)
                 else:
                     # Fallback: append output_message if history missing
                     output_msgs = result.get("output_message") or result.get("outputMessage")
@@ -467,7 +461,7 @@ class CloudEngine(BaseEngine):
                                 if not content and backend_role == "assistant":
                                     continue
 
-                                sdk_role = "user" if backend_role == "assistant" else backend_role
+                                sdk_role = _sdk_role(backend_role)
                                 conversation_history.append({
                                     "role": sdk_role,
                                     "content": content
@@ -477,7 +471,7 @@ class CloudEngine(BaseEngine):
                             if backend_role not in ["system", "tool"]:
                                 content = output_msgs.get("content", "")
                                 if content or backend_role != "assistant":
-                                    sdk_role = "user" if backend_role == "assistant" else backend_role
+                                    sdk_role = _sdk_role(backend_role)
                                     conversation_history.append({
                                         "role": sdk_role,
                                         "content": content
