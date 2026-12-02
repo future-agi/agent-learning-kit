@@ -1,0 +1,327 @@
+"""`LaneReleases` over a really built environment on real runtime lanes (see `lane_fixture`).
+
+A trainer plays a scenario through the ORS routes: the sealed handlers and the agent's tools service run against the
+lane's Postgres world, and the reward is the checks' and `decide`'s. Needs `ALK_TEST_POSTGRES_DSN`.
+"""
+
+from __future__ import annotations
+
+import json
+import threading
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+import lane_fixture as fixture
+from fi.alk.harness.lane_releases import LaneReleases
+from fi.alk.harness.ors_routes import ors_router
+from fi.alk.harness.releases import ReleaseError
+from fi.alk.harness.terminal_verdict import Status, reward_for
+
+pytestmark = pytest.mark.skipif(not fixture.ADMIN, reason="needs ALK_TEST_POSTGRES_DSN")
+
+ENV = "orders"
+CANCEL, REFUND, NOTE, NOT_READY = (
+    "cancel-processing-order",
+    "refund-damaged-item",
+    "annotate-order",
+    "needs-a-missing-order",
+)
+# What either lane's world holds that an episode changes: O-100's status, and the refunds issued.
+WORLD = "SELECT status FROM orders WHERE order_id = 'O-100' UNION ALL SELECT count(*)::text FROM refunds"
+
+
+class _Judge:
+    async def __call__(self, goal, world, calls, *, messages=(), scenario=None):
+        raise AssertionError("every sub-goal here is a deterministic check")
+
+
+class _Customer:
+    """A scripted person: opens with a line, answers the first thing the agent says and leaves."""
+
+    def __init__(self) -> None:
+        self.closed = 0
+
+    def opening(self):
+        return "Hi, I want to cancel an order."
+
+    def reply(self, agent_text):
+        return "Thanks, bye. [DONE]"
+
+    def close(self):
+        self.closed += 1
+
+
+@pytest.fixture(scope="module")
+def built(tmp_path_factory):
+    return fixture.build(tmp_path_factory.mktemp("built"))
+
+
+@pytest.fixture
+def lane_set(built, tmp_path, request):
+    made = fixture.LaneSet(built, getattr(request, "param", 2), tmp_path / "work")
+    yield made
+    made.close()
+
+
+def _releases(built, lane_set, **kwargs) -> LaneReleases:
+    kwargs.setdefault("judge", _Judge())
+    return LaneReleases(built.authoring, lane_set.lanes, name=ENV, source=built.source, **kwargs)
+
+
+@pytest.fixture
+def releases(built, lane_set):
+    made = _releases(built, lane_set)
+    yield made
+    made.close()
+
+
+# --- the trainer's side of the wire ---------------------------------------------------------------------------------
+
+
+def _client(releases) -> TestClient:
+    app = FastAPI()
+    app.include_router(ors_router(releases))
+    return TestClient(app)
+
+
+def _events(text: str) -> list[tuple[str, str]]:
+    parsed = []
+    for block in text.split("\n\n"):
+        if block.strip("\n"):
+            fields = dict(line.partition(": ")[::2] for line in block.split("\n"))
+            parsed.append((fields["event"], fields["data"]))
+    return parsed
+
+
+def _result(text: str) -> dict:
+    return json.loads("".join(data for name, data in _events(text) if name in ("chunk", "end")))
+
+
+def _open(client: TestClient, task: str):
+    sid = _events(client.post("/create_session").text)[0][1]
+    response = client.post("/create", json={"env_name": ENV, "task_spec": task}, headers={"X-Session-ID": sid})
+    return sid, response
+
+
+def _play(client: TestClient, sid: str, steps) -> list[dict]:
+    headers = {"X-Session-ID": sid}
+    return [
+        _result(client.post(f"/{ENV}/call", json={"name": step.tool, "input": step.arguments, "task_id": f"a{i}"}, headers=headers).text)
+        for i, step in enumerate(steps)
+    ]
+
+
+def _reward(client: TestClient, sid: str) -> dict:
+    terminal = client.get(f"/{ENV}/tools").json()["terminal_tool"]["name"]
+    return _result(client.post(f"/{ENV}/call", json={"name": terminal, "input": {}}, headers={"X-Session-ID": sid}).text)["output"]
+
+
+def _solution(releases: LaneReleases, task: str):
+    return releases._releases[ENV].scenarios[task].solution
+
+
+# --- what is served --------------------------------------------------------------------------------------------------
+
+
+def test_the_published_tools_are_the_drivable_ones_with_their_typed_schemas(releases):
+    tools = {tool.name: tool for tool in releases.tools(ENV)}
+    assert set(tools) == {"look_up_order", "cancel_order", "issue_refund"}, "add_note takes a path parameter"
+    assert tools["issue_refund"].input_schema == {
+        "type": "object",
+        "properties": {"order_id": {"type": "string"}, "amount": {"type": "number"}},
+        "required": ["order_id", "amount"],
+    }
+    client = _client(releases)
+    wire = {tool["name"]: tool["input_schema"] for tool in client.get(f"/{ENV}/tools").json()["tools"]}
+    assert wire["cancel_order"]["properties"] == {"order_id": {"type": "string"}, "reason": {"type": "string"}}
+
+
+def test_a_roster_is_the_split_and_a_mismatch_is_refused(built, lane_set):
+    made = _releases(built, lane_set, roster={CANCEL: "test", REFUND: "train"})
+    try:
+        assert made.task_handles(ENV, "test") == [CANCEL] and made.task_handles(ENV, "train") == [REFUND]
+    finally:
+        made.close()
+    with pytest.raises(ReleaseError, match="roster_mismatch"):
+        _releases(built, lane_set, roster={"no-such-scenario": "train"})
+    with pytest.raises(ReleaseError, match="roster_mismatch"):
+        _releases(built, lane_set, roster={CANCEL: "validation"})
+
+
+# --- reward: the reference scores 1, doing nothing scores 0 ---------------------------------------------------------
+
+
+@pytest.mark.parametrize("task, index", [(CANCEL, 0), (REFUND, 1)])
+def test_replaying_the_reference_solution_scores_one_and_doing_nothing_scores_zero(releases, lane_set, task, index):
+    client = _client(releases)
+    sid, opened = _open(client, task)
+    assert opened.status_code == 200, opened.text
+    steps = _solution(releases, task)
+    assert all(result["ok"] for result in _play(client, sid, steps))
+    output = _reward(client, sid)
+    assert output["reward"] == 1.0, output
+    grading = output["metadata"]["futureagi_grading"]
+    assert grading["graded"] is True
+    assert grading["provenance"]["task"] == task and grading["provenance"]["environment"]["name"] == ENV
+    # The world really changed, on whichever lane the episode leased.
+    changed = lane_set.rows(0, WORLD) + lane_set.rows(1, WORLD)
+    assert (("cancelled",) if task == CANCEL else ("1",)) in changed
+    client.post("/delete", headers={"X-Session-ID": sid})
+
+    idle, _ = _open(client, task)
+    output = _reward(client, idle)
+    assert output["reward"] == 0.0 and output["metadata"]["futureagi_grading"]["graded"] is True
+
+
+def test_a_service_tool_runs_the_agents_own_service_and_is_named_by_the_tool(releases, lane_set):
+    client = _client(releases)
+    sid, _ = _open(client, REFUND)
+    [issued] = _play(client, sid, _solution(releases, REFUND))
+    assert issued["ok"] is True and "19.5" in issued["output"]["blocks"][0]["text"]
+    refunds = [rows for i in (0, 1) if (rows := lane_set.rows(i, "SELECT order_id, amount FROM refunds"))]
+    assert refunds == [[("O-200", 19.5)]]
+    client.post("/delete", headers={"X-Session-ID": sid})
+
+
+def test_a_refused_tool_call_is_the_worlds_answer_not_a_grade(releases):
+    client = _client(releases)
+    sid, _ = _open(client, CANCEL)
+    headers = {"X-Session-ID": sid}
+    refused = _result(
+        client.post(f"/{ENV}/call", json={"name": "cancel_order", "input": {"order_id": "O-300", "reason": "x"}}, headers=headers).text
+    )
+    assert refused["ok"] is False
+    assert _reward(client, sid)["reward"] == 0.0
+
+
+def test_an_unserved_tool_or_a_task_is_not_reachable(releases):
+    client = _client(releases)
+    sid, opened = _open(client, CANCEL)
+    headers = {"X-Session-ID": sid}
+    unknown = _result(client.post(f"/{ENV}/call", json={"name": "add_note", "input": {"order_id": "O-100", "note": "x"}}, headers=headers).text)
+    assert unknown["ok"] is False and unknown["reason"] == "not_found"
+    assert _open(client, NOTE)[1].status_code == 400, "its solution plays a tool a trainer cannot drive"
+
+
+# --- a world that fails the door is never a reward ------------------------------------------------------------------
+
+
+def test_a_call_the_harness_failed_on_is_not_graded_as_the_agents_failure(releases):
+    episode = releases.open_episode(ENV, split=None, index=None, task=CANCEL)
+
+    def fell_over(call):
+        raise RuntimeError("the handler channel is gone")
+
+    episode.door.world.handle_tool_call = fell_over
+    receipt = episode.step(action_id="a", tool="look_up_order", arguments={"order_id": "O-100"})
+    assert receipt.public.ok is False
+    decision = releases.grade(episode)
+    assert reward_for(decision) is None and decision.status is not Status.FAILED
+
+
+def test_an_unreachable_tools_service_is_the_agents_world_and_is_graded(releases, lane_set):
+    episode = releases.open_episode(ENV, split=None, index=None, task=REFUND)
+    for server in lane_set.servers:
+        server.shutdown()
+        server.server_close()
+    lane_set.servers.clear()
+    receipt = episode.step(action_id="a", tool="issue_refund", arguments={"order_id": "O-200", "amount": 19.5})
+    assert receipt.public.error == "upstream_unreachable"
+    assert reward_for(releases.grade(episode)) == 0.0
+
+
+# --- the lane --------------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("lane_set", [1], indirect=True)
+def test_a_lane_is_reset_for_each_episode_and_given_back_when_graded(releases, lane_set):
+    client = _client(releases)
+    sid, _ = _open(client, CANCEL)
+    _play(client, sid, _solution(releases, CANCEL))
+    assert lane_set.rows(0, "SELECT status FROM orders WHERE order_id = 'O-100'") == [("cancelled",)]
+    assert _reward(client, sid)["reward"] == 1.0
+    # The one lane is free again, and the next episode starts from the baseline, not from what the last one left.
+    nxt, _ = _open(client, CANCEL)
+    assert lane_set.rows(0, "SELECT status FROM orders WHERE order_id = 'O-100'") == [("processing",)]
+    assert _reward(client, nxt)["reward"] == 0.0
+    assert lane_set.provider.resets == 2
+
+
+@pytest.mark.parametrize("lane_set", [1], indirect=True)
+def test_a_deleted_episode_gives_its_lane_back_and_every_error_path_does_too(built, lane_set):
+    releases = _releases(built, lane_set, lane_wait=0.2)
+    try:
+        client = _client(releases)
+        for _ in range(2):
+            sid, opened = _open(client, CANCEL)  # a second one could not open if the first still held the lane
+            assert opened.status_code == 200
+            client.post("/delete", headers={"X-Session-ID": sid})
+            assert client.post("/delete", headers={"X-Session-ID": sid}).status_code == 200, "delete is idempotent"
+        # A world that is never ready refuses the task and gives the lane back.
+        assert _open(client, NOT_READY)[1].status_code == 400
+        sid, opened = _open(client, CANCEL)
+        assert opened.status_code == 200
+        client.post("/delete", headers={"X-Session-ID": sid})
+    finally:
+        releases.close()
+
+
+@pytest.mark.parametrize("lane_set", [1], indirect=True)
+def test_with_every_lane_busy_the_caller_is_told_to_try_again(built, lane_set):
+    releases = _releases(built, lane_set, lane_wait=0.1)
+    try:
+        client = _client(releases)
+        held, _ = _open(client, CANCEL)
+        sid = _events(client.post("/create_session").text)[0][1]
+        busy = client.post("/create", json={"env_name": ENV, "task_spec": REFUND}, headers={"X-Session-ID": sid})
+        assert busy.status_code == 503
+        client.post("/delete", headers={"X-Session-ID": held})
+        assert _open(client, REFUND)[1].status_code == 200
+    finally:
+        releases.close()
+
+
+def test_episodes_play_on_different_lanes_at_once_and_resets_never_overlap(releases, lane_set):
+    client = _client(releases)
+    first, _ = _open(client, CANCEL)
+    second, _ = _open(client, CANCEL)
+    _play(client, first, _solution(releases, CANCEL))
+    assert _reward(client, first)["reward"] == 1.0
+    assert _reward(client, second)["reward"] == 0.0
+    assert lane_set.provider.most_at_once == 1
+
+
+def test_concurrent_opens_serialize_their_resets(releases, lane_set):
+    client = _client(releases)
+    results: list[int] = []
+
+    def go():
+        results.append(_open(client, CANCEL)[1].status_code)
+
+    threads = [threading.Thread(target=go) for _ in range(2)]
+    [t.start() for t in threads]
+    [t.join() for t in threads]
+    assert results == [200, 200] and lane_set.provider.most_at_once == 1
+
+
+# --- a customer ------------------------------------------------------------------------------------------------------
+
+
+def test_a_customer_opens_the_conversation_and_the_speech_tool_is_published(built, lane_set):
+    person = _Customer()
+    made = _releases(built, lane_set, customer=lambda scenario, contract, *, world_root: person)
+    try:
+        assert [tool.name for tool in made.tools(ENV)][-1] == "say"
+        client = _client(made)
+        sid, opened = _open(client, CANCEL)
+        assert opened.status_code == 200
+        headers = {"X-Session-ID": sid}
+        assert client.get(f"/{ENV}/prompt", headers=headers).json() == [{"type": "text", "text": "Hi, I want to cancel an order."}]
+        said = _result(client.post(f"/{ENV}/call", json={"name": "say", "input": {"message": "Cancelling it."}}, headers=headers).text)
+        assert said["ok"] is True and json.loads(said["output"]["blocks"][0]["text"])["conversation_ended"] is True
+        assert person.closed == 1
+        _play(client, sid, _solution(made, CANCEL))
+    finally:
+        made.close()

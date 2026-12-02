@@ -37,7 +37,7 @@ import threading
 import time
 from dataclasses import dataclass, field, replace
 from enum import Enum
-from typing import Any, Mapping, Protocol, Sequence
+from typing import Any, Callable, Mapping, Protocol, Sequence
 
 from .run.conversation import DONE, FINISHED, GAVE_UP, RAN_OUT, STUCK, Exchange, Transcript
 from .world_door import AGENT, Outcome, ToolCall, WorldDoor
@@ -212,6 +212,8 @@ class Episode:
     # they answer comes back in that action's result. Without one, nothing below changes.
     customer: Customer | None = None
     speech_tool: str = "say"
+    # What gives back what the episode holds beyond its door (a leased runtime lane): run once by `release`.
+    cleanup: Callable[[], None] | None = None
 
     _sequence: int = field(default=0, init=False)
     _closed: bool = field(default=False, init=False)
@@ -313,6 +315,17 @@ class Episode:
         with self._lock:
             self._stop(reason)
         return self.observe()
+
+    def release(self) -> None:
+        """Give back what the episode holds, once, after grading or when it is abandoned. A failed cleanup is logged,
+        never raised: like freezing, it must not undo a grade."""
+        cleanup, self.cleanup = self.cleanup, None
+        if cleanup is None:
+            return
+        try:
+            cleanup()
+        except Exception:  # noqa: BLE001 - a failed teardown leaves a grade standing
+            _log.warning("episode %s: releasing what it held failed", self.episode_id, exc_info=True)
 
     # --- internals ---------------------------------------------------------------------
 

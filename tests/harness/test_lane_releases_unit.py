@@ -1,0 +1,64 @@
+"""The parts of `LaneReleases` that need no lane: what is published, what is served, and how a lease is given back."""
+
+from __future__ import annotations
+
+import queue
+from types import SimpleNamespace
+
+from fi.alk.harness.contract import AgentContract
+from fi.alk.harness.lane_releases import _LaneCatalogue, _Lease
+
+CONTRACT = AgentContract.model_validate(
+    {
+        "agent": "orders",
+        "real_use_cases": ["refund"],
+        "tools": [
+            {"name": "look_up", "args": ["order_id"], "arg_types": {"order_id": "str"}, "description": "Find an order."},
+            {"name": "refund", "args": ["order_id", "amount"], "arg_types": {"order_id": "str", "amount": "float"}},
+            {"name": "say", "args": ["text"]},
+            {"name": "note", "args": ["order_id"]},
+        ],
+        "tool_entrypoints": [
+            {"tool": "look_up", "mode": "import", "module": "m", "callable": "look_up", "effect": "read"},
+            {"tool": "refund", "mode": "service", "endpoint": "/refunds/issue", "method": "post", "effect": "write"},
+            {"tool": "say", "mode": "import", "module": "m", "callable": "say"},
+            {"tool": "note", "mode": "service", "endpoint": "/orders/{id}/note", "method": "POST"},
+        ],
+    }
+)
+DRIVABLE = {"look_up": None, "refund": None, "say": None, "note": "its route takes a path parameter"}
+
+
+def test_the_catalogue_publishes_drivable_tools_typed_and_names_a_call_as_the_hosted_lane_does():
+    catalogue = _LaneCatalogue(CONTRACT, DRIVABLE, speaks=True)
+    published = {tool.name: tool for tool in catalogue.published()}
+    assert list(published) == ["look_up", "refund", "say", "say_"], "note is not drivable, and the speech tool moves off `say`"
+    assert catalogue.speech_tool == "say_"
+    assert published["refund"].input_schema["properties"] == {"order_id": {"type": "string"}, "amount": {"type": "number"}}
+    # A route names the call (`<service>.<action>`); a tool with none is its own name. The effect is the contract's.
+    assert (catalogue.world_action("refund"), catalogue.world_action("look_up")) == ("refunds.issue", "look_up")
+    assert (catalogue.effect("refund"), catalogue.effect("look_up"), catalogue.effect("say")) == ("write", "read", "")
+    assert catalogue.methods == {"refund": "POST"}, "the route's method, upper-cased"
+
+
+def test_without_a_customer_there_is_no_speech_tool():
+    catalogue = _LaneCatalogue(CONTRACT, DRIVABLE, speaks=False)
+    assert catalogue.speech_tool is None and "say_" not in {tool.name for tool in catalogue.published()}
+
+
+def test_a_lease_gives_its_lane_back_once_and_closes_the_handler_child_once():
+    lanes: queue.Queue = queue.Queue()
+    lease = _Lease(lanes, "lane-0")
+    closed = []
+    lease.child = SimpleNamespace(close=lambda: closed.append(1))
+    lease.release()
+    lease.release()
+    assert lanes.get_nowait() == "lane-0" and lanes.empty() and closed == [1]
+
+
+def test_a_lane_that_did_not_come_back_healthy_is_not_offered_again():
+    lanes: queue.Queue = queue.Queue()
+    lease = _Lease(lanes, "lane-0")
+    lease.sound = False
+    lease.release()
+    assert lanes.empty()

@@ -288,7 +288,8 @@ def delete_episode(store: SessionStore, sid: str | None) -> dict[str, Any]:
 
     The reference client calls this in a `finally`, and again from its dead-session teardown,
     so it must be idempotent; a refusal on a clean shutdown helps no one. It no longer carries
-    the reward, which the terminal tool returns. Freezing is a no-op on a finished episode.
+    the reward, which the terminal tool returns. Freezing is a no-op on a finished episode, and
+    what the episode holds (a leased lane) is given back here when grading did not.
     """
     if not sid:
         raise OrsError(400, "missing X-Session-ID header")
@@ -296,6 +297,7 @@ def delete_episode(store: SessionStore, sid: str | None) -> dict[str, Any]:
     if session is not None and not session.deleted:
         if session.episode is not None:
             session.episode.freeze()
+            session.episode.release()
         session.deleted = True
     return {"sid": sid}
 

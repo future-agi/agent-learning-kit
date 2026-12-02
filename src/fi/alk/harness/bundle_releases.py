@@ -28,7 +28,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Collection, Mapping, Sequence
 
 from fi.alk.splits import TEST, TRAIN
 
@@ -87,6 +87,14 @@ class TaskUnavailable(ValueError):
     """The task exists but cannot be served as a real episode here. A ValueError so the routes answer 400."""
 
 
+def speech_tool_name(taken: Collection[str]) -> str:
+    """The speech tool's name. Not a world action, so its name moves rather than shadow one of `taken`."""
+    name = SPEECH_TOOL
+    while name in taken:
+        name += "_"
+    return name
+
+
 @dataclass(frozen=True)
 class _Release:
     """One verified environment and the suite sealed against it, ready to open worlds from."""
@@ -113,13 +121,11 @@ class _Catalogue:
         runs = [one for one in tools if one.name in world.handlers and executes(world, one.name)]
         self._effects = {one.name: "write" if one.mutates_state else "read" for one in runs}
         published = [PublicTool(one.name, one.description, one.parameters) for one in runs]
-        # Not a world action, so its name moves rather than shadow one: a tool of the release, run or not.
+        # A tool of the release, run or not, keeps its name.
         taken = {one.name for one in tools} | set(world.handlers)
         self.speech_tool: str | None = None
         if speaks:
-            self.speech_tool = SPEECH_TOOL
-            while self.speech_tool in taken:
-                self.speech_tool += "_"
+            self.speech_tool = speech_tool_name(taken)
             published.append(PublicTool(self.speech_tool, _SPEECH_DESCRIPTION, _SPEECH_SCHEMA))
         self._published = tuple(published)
 
@@ -137,7 +143,9 @@ class _Catalogue:
 class _Trial:
     """One episode's world behind the hosted chat lane's door, and what grading needs about it.
 
-    It is the episode's `door`, so the trial lives and dies with the episode: no registry to leak.
+    It is the episode's `door`, so the trial lives and dies with the episode: no registry to leak. `world` is where
+    the door's calls run and are recorded; `checked` is the world the checks read, the same one unless the tools run
+    in another handle on the same state. `door` is the one given, else the chat lane's over `world`'s own handlers.
     """
 
     def __init__(
@@ -147,17 +155,21 @@ class _Trial:
         catalogue: Catalogue,
         speech_tool: str | None = None,
         provenance: Mapping[str, Any] | None = None,
+        *,
+        checked: Any = None,
+        door: Callable[[list[Any]], Any] | None = None,
     ) -> None:
         self.scenario = scenario
         # What this trial plays: the releases by digest, the task and its split. Stamped on its grade.
         self.provenance = dict(provenance or {})
         self.speech_tool = speech_tool
         self.world = world
+        self.checked = world if checked is None else checked
         self.catalogue = catalogue
         self.faults = routed_faults([one.model_dump(mode="json") for one in scenario.faults], None)
-        self.door = chat_door(world, None, {}, self.faults)
+        self.door = chat_door(world, None, {}, self.faults) if door is None else door(self.faults)
         # A check reading `world.events` reads this trial's action log, as a hosted world's does.
-        world.events = lambda actor_id=None, outcome=None: self.door.events(actor_id, outcome)
+        self.checked.events = lambda actor_id=None, outcome=None: self.door.events(actor_id, outcome)
 
     def enter(self, call: ToolCall) -> Outcome:
         if call.tool == self.speech_tool:
@@ -195,7 +207,167 @@ def _settle(judged: Any) -> Any:
         return pool.submit(asyncio.run, wait()).result()
 
 
-class BundleReleases:
+def playable(
+    task: str, scenario: Scenario, published: Collection[str], *, customer: bool
+) -> tuple[Scenario, str]:
+    """The scenario as a trainer episode plays it, and the prompt the episode opens with ("" when a customer opens
+    the conversation); TaskUnavailable when the task cannot be served as an episode here."""
+    if not actors_on(current_actors_switch()):
+        # As sealing proved it and a run plays it with actors off: no actor, pre-run, first speaker or fault.
+        scenario = without_actors(scenario)
+    if has_actors(scenario):
+        raise TaskUnavailable(f"{task}: its actors cannot act in a trainer episode yet")
+    if getattr(scenario, "starts_with", None) is not None:
+        # The hosted path invokes such an agent once with the event and plays no person; nothing delivers
+        # that event to a trainer yet, and a simulated customer here would be a person who is not there.
+        raise TaskUnavailable(f"{task}: it starts with an event, not a person, which a trainer episode cannot deliver yet")
+    # A customer opens the conversation, and its opening is the first thing the trainer reads, as it is the first
+    # thing the hosted chat agent is given: the episode adds no prompt of its own, so nothing is said twice.
+    # Without one, the persona's opening message stands in for it.
+    prompt = ""
+    if not customer:
+        prompt = (scenario.persona.initial_message if scenario.persona is not None else "").strip()
+        if not prompt:
+            raise TaskUnavailable(f"{task}: no opening message, and no simulated customer to open the conversation")
+    unrunnable = {step.tool for step in scenario.solution} - set(published)
+    if unrunnable:
+        raise TaskUnavailable(f"{task}: this world cannot run {', '.join(sorted(unrunnable))}")
+    return scenario, prompt
+
+
+def open_customer(
+    factory: CustomerFactory, task: str, scenario: Scenario, contract: AgentContract, simulator_root: Path
+) -> Customer:
+    """The simulated person of one episode, built as the hosted chat lane builds one."""
+    try:
+        return factory(scenario, contract, world_root=simulator_root)
+    except RuntimeError as exc:  # e.g. the simulator prompt asks for a slot the scenario does not supply
+        raise TaskUnavailable(f"{task}: {exc}") from exc
+
+
+def grade_trial(episode: Episode, judge: Judge) -> Decision:
+    """An episode's terminal decision, stamped with what it scored (T32), on every path: the one grading every
+    `Releases` shares, so a reward means the same whatever world the episode ran on. The episode's `door` is its
+    `_Trial`."""
+    return replace(_decision(episode, judge), provenance=episode.door.provenance)
+
+
+def _decision(episode: Episode, judge: Judge) -> Decision:
+    """Each sub-goal's check through `checks.run_check`, judged ones through `judge`, then `terminal_verdict.decide`
+    fed what the chat lane feeds it from the action log: `world_failure_notices`, `duplicate_commits` and the faults
+    that never took effect."""
+    trial = episode.door
+    episode.freeze()  # no action may land while the checks read the world
+    scenario, world = trial.scenario, trial.checked
+    if episode.observe().end_reason is EndReason.FAILED:
+        # The customer could not answer, so the conversation is half of one: a fault, never the agent's score.
+        return Decision(Status.ERRORED, "customer_failed", "the simulated customer could not answer")
+    calls = list(trial.world.calls)
+    # With a customer, the conversation as the hosted chat path hands its judge: the customer's turns and the
+    # agent's, in order. Without one, only what the agent said.
+    messages = (
+        episode.transcript.canonical_messages()
+        if episode.transcript is not None
+        else [{"role": "assistant", "content": one} for one in episode.observe().messages]
+    )
+    reference = reference_of(scenario.solution)
+    results: list[SubGoalResult] = []
+    lacking: set[str] = set()
+    for name in scenario.sub_goals:
+        goal = trial.catalogue.named(name)
+        if goal is None:
+            continue  # not in the suite's catalogue: graded by nothing, as `prove.checks_for` reads it
+        judged = bool(goal.judged.strip())
+        if goal.worker:
+            # A worker's check reads only that worker's calls, and a trainer episode has no workers.
+            results.append(
+                SubGoalResult(name, None, f"{INCONCLUSIVE}no calls of {goal.worker}", judged, subject=goal.subject)
+            )
+            continue
+        held: bool | None = None
+        why: str | None = None
+        if goal.deterministic():
+            checked = run_check(goal.check, world, calls, name=name, reference=reference)
+            if checked.broken:
+                # As the hosted scheduler: a check that raised is a broken check, never the agent's failure.
+                return Decision(Status.ERRORED, "check_broken", f"{name}: {checked.said}")
+            held, why = checked.held, checked.said or None
+        if judged and held is not False:
+            if not messages and goal.conversation_only():
+                # The agent had no way to speak in this episode, so a zero here would be ours, not its.
+                held, why = None, f"{UNMEASURED}{_NO_WORDS}"
+                lacking.add(name)
+            elif not (calls or messages):
+                held, why = None, f"{UNMEASURED}the call left no words, actions or recording to judge it from"
+            else:
+                held, why = _judged(judge, goal, world, calls, messages, scenario)
+        results.append(SubGoalResult(name, held, why, judged, subject=goal.subject))
+    log = trial.door.log.rows()
+    return decide(
+        results,
+        unmeasured=unmeasured_reasons(fault_notices(trial.faults, log, calls)) if trial.faults else (),
+        world_failures=world_failure_reasons(world_failure_notices(log)),
+        duplicates=duplicate_commits(log, scenario.solution),
+        lacking_evidence=frozenset(lacking),
+    )
+
+
+def _judged(
+    judge: Judge, goal: Any, world: GeneratedWorld, calls: list[Call], messages: list[dict[str, str]], scenario: Scenario
+) -> tuple[bool | None, str]:
+    """One judged sub-goal; a judge that raises or answers in another shape decides nothing."""
+    try:
+        held, why = _settle(judge(goal, world, calls, messages=messages, scenario=scenario))
+    except Exception:  # noqa: BLE001 - an unusable judge leaves the sub-goal undecided, never failed
+        return None, ""
+    return held, why
+
+
+class Served:
+    """What every `ors_routes.Releases` here shares: named environments (`_releases`), each with the `splits`
+    (task -> split name) it serves and the `tools` it publishes, and how a task is picked from one."""
+
+    _releases: Mapping[str, Any]
+
+    def environments(self) -> list[str]:
+        return sorted(self._releases)
+
+    def splits(self, environment: str) -> list[Split]:
+        names = sorted(set(self._release(environment).splits.values()))
+        return [Split(name, _SPLIT_TYPES.get(name, SplitType.VALIDATION)) for name in names]
+
+    def tools(self, environment: str) -> list[PublicTool]:
+        return list(self._release(environment).tools.published())
+
+    def task_handles(self, environment: str, split: str) -> list[str]:
+        splits = self._release(environment).splits
+        if split not in set(splits.values()):
+            raise ValueError(f"{environment} has no split {split!r}")
+        return sorted(key for key, name in splits.items() if name == split)
+
+    def _release(self, environment: str) -> Any:
+        try:
+            return self._releases[environment]
+        except KeyError:
+            raise KeyError(f"no environment {environment!r}") from None
+
+    def _task(self, environment: str, split: str | None, index: int | None, task: str | None) -> tuple[Any, str]:
+        """The environment and the task a caller named: a handle, or a split with an index into its handles."""
+        release = self._release(environment)
+        if (task is None) == (split is None or index is None):
+            raise ValueError("give exactly one of task, or split with index")
+        if task is None:
+            handles = self.task_handles(environment, str(split))
+            if not 0 <= int(index) < len(handles):  # type: ignore[arg-type]
+                raise IndexError(f"{split} has {len(handles)} tasks, no index {index}")
+            task = handles[int(index)]  # type: ignore[arg-type]
+        elif task not in release.splits:
+            # Only a task in a split is served: one outside it grades nothing, or the lock left it out.
+            raise KeyError(f"no task {task!r} in {environment}")
+        return release, task
+
+
+class BundleReleases(Served):
     """`ors_routes.Releases` over sealed environment and suite releases on disk.
 
     Each pair is verified on load (digests, files, and that the suite was sealed against that
@@ -278,67 +450,18 @@ class BundleReleases:
     def close(self) -> None:
         self._scratch.cleanup()
 
-    # --- discovery ---------------------------------------------------------------------
-
-    def environments(self) -> list[str]:
-        return sorted(self._releases)
-
-    def splits(self, environment: str) -> list[Split]:
-        names = sorted(set(self._release(environment).splits.values()))
-        return [Split(name, _SPLIT_TYPES.get(name, SplitType.VALIDATION)) for name in names]
-
-    def tools(self, environment: str) -> list[PublicTool]:
-        return list(self._release(environment).tools.published())
-
-    def task_handles(self, environment: str, split: str) -> list[str]:
-        splits = self._release(environment).splits
-        if split not in set(splits.values()):
-            raise ValueError(f"{environment} has no split {split!r}")
-        return sorted(key for key, name in splits.items() if name == split)
-
-    def _release(self, environment: str) -> _Release:
-        try:
-            return self._releases[environment]
-        except KeyError:
-            raise KeyError(f"no environment {environment!r}") from None
-
     # --- episodes ----------------------------------------------------------------------
 
     def open_episode(
         self, environment: str, *, split: str | None, index: int | None, task: str | None
     ) -> Episode:
-        release = self._release(environment)
-        if (task is None) == (split is None or index is None):
-            raise ValueError("give exactly one of task, or split with index")
-        if task is None:
-            handles = self.task_handles(environment, str(split))
-            if not 0 <= int(index) < len(handles):  # type: ignore[arg-type]
-                raise IndexError(f"{split} has {len(handles)} tasks, no index {index}")
-            task = handles[int(index)]  # type: ignore[arg-type]
-        elif task not in release.splits:
-            # Only a task in a split is served: one outside it grades nothing, or the lock left it out.
-            raise KeyError(f"no task {task!r} in {environment}")
-        scenario = release.scenarios[task]
-        if not actors_on(current_actors_switch()):
-            # As sealing proved it and a run plays it with actors off: no actor, pre-run, first speaker or fault.
-            scenario = without_actors(scenario)
-        if has_actors(scenario):
-            raise TaskUnavailable(f"{task}: its actors cannot act in a trainer episode yet")
-        if getattr(scenario, "starts_with", None) is not None:
-            # The hosted path invokes such an agent once with the event and plays no person; nothing delivers
-            # that event to a trainer yet, and a simulated customer here would be a person who is not there.
-            raise TaskUnavailable(f"{task}: it starts with an event, not a person, which a trainer episode cannot deliver yet")
-        # A customer opens the conversation, and its opening is the first thing the trainer reads, as it is the first
-        # thing the hosted chat agent is given: the episode adds no prompt of its own, so nothing is said twice.
-        # Without one, the persona's opening message stands in for it.
-        prompt = ""
-        if self._customer is None:
-            prompt = (scenario.persona.initial_message if scenario.persona is not None else "").strip()
-            if not prompt:
-                raise TaskUnavailable(f"{task}: no opening message, and no simulated customer to open the conversation")
-        unrunnable = {step.tool for step in scenario.solution} - {one.name for one in release.tools.published()}
-        if unrunnable:
-            raise TaskUnavailable(f"{task}: this world cannot run {', '.join(sorted(unrunnable))}")
+        release, task = self._task(environment, split, index, task)
+        scenario, prompt = playable(
+            task,
+            release.scenarios[task],
+            {one.name for one in release.tools.published()},
+            customer=self._customer is not None,
+        )
         try:
             world, applied, ready = prepared(scenario, release.world_root)
         except RuntimeError as exc:
@@ -348,12 +471,11 @@ class BundleReleases:
             raise TaskUnavailable(f"{task}: the world is not ready: {applied.said or ready.said}")
         speech = release.tools.speech_tool
         try:
-            customer = None
-            if self._customer is not None:
-                try:
-                    customer = self._customer(scenario, release.contract, world_root=release.simulator_root)
-                except RuntimeError as exc:  # e.g. the simulator prompt asks for a slot the scenario does not supply
-                    raise TaskUnavailable(f"{task}: {exc}") from exc
+            customer = (
+                None
+                if self._customer is None
+                else open_customer(self._customer, task, scenario, release.contract, release.simulator_root)
+            )
             return Episode(
                 episode_id=uuid.uuid4().hex,
                 prompt=prompt,
@@ -374,74 +496,6 @@ class BundleReleases:
 
     def grade(self, episode: Episode) -> Decision | None:
         """The episode's terminal decision, stamped with what it scored (T32), on every path."""
-        decision = self._grade(episode)
-        # `_grade` has already refused an episode these releases did not open.
-        return None if decision is None else replace(decision, provenance=episode.door.provenance)
-
-    def _grade(self, episode: Episode) -> Decision | None:
-        trial = episode.door
-        if not isinstance(trial, _Trial):
+        if not isinstance(episode.door, _Trial):
             raise ValueError(f"episode {episode.episode_id} was not opened by these releases")
-        episode.freeze()  # no action may land while the checks read the world
-        scenario, world = trial.scenario, trial.world
-        if episode.observe().end_reason is EndReason.FAILED:
-            # The customer could not answer, so the conversation is half of one: a fault, never the agent's score.
-            return Decision(Status.ERRORED, "customer_failed", "the simulated customer could not answer")
-        calls = list(world.calls)
-        # With a customer, the conversation as the hosted chat path hands its judge: the customer's turns and the
-        # agent's, in order. Without one, only what the agent said.
-        messages = (
-            episode.transcript.canonical_messages()
-            if episode.transcript is not None
-            else [{"role": "assistant", "content": one} for one in episode.observe().messages]
-        )
-        reference = reference_of(scenario.solution)
-        results: list[SubGoalResult] = []
-        lacking: set[str] = set()
-        for name in scenario.sub_goals:
-            goal = trial.catalogue.named(name)
-            if goal is None:
-                continue  # not in the suite's catalogue: graded by nothing, as `prove.checks_for` reads it
-            judged = bool(goal.judged.strip())
-            if goal.worker:
-                # A worker's check reads only that worker's calls, and a trainer episode has no workers.
-                results.append(
-                    SubGoalResult(name, None, f"{INCONCLUSIVE}no calls of {goal.worker}", judged, subject=goal.subject)
-                )
-                continue
-            held: bool | None = None
-            why: str | None = None
-            if goal.deterministic():
-                checked = run_check(goal.check, world, calls, name=name, reference=reference)
-                if checked.broken:
-                    # As the hosted scheduler: a check that raised is a broken check, never the agent's failure.
-                    return Decision(Status.ERRORED, "check_broken", f"{name}: {checked.said}")
-                held, why = checked.held, checked.said or None
-            if judged and held is not False:
-                if not messages and goal.conversation_only():
-                    # The agent had no way to speak in this episode, so a zero here would be ours, not its.
-                    held, why = None, f"{UNMEASURED}{_NO_WORDS}"
-                    lacking.add(name)
-                elif not (calls or messages):
-                    held, why = None, f"{UNMEASURED}the call left no words, actions or recording to judge it from"
-                else:
-                    held, why = self._judged(goal, world, calls, messages, scenario)
-            results.append(SubGoalResult(name, held, why, judged, subject=goal.subject))
-        log = trial.door.log.rows()
-        return decide(
-            results,
-            unmeasured=unmeasured_reasons(fault_notices(trial.faults, log, calls)) if trial.faults else (),
-            world_failures=world_failure_reasons(world_failure_notices(log)),
-            duplicates=duplicate_commits(log, scenario.solution),
-            lacking_evidence=frozenset(lacking),
-        )
-
-    def _judged(
-        self, goal: Any, world: GeneratedWorld, calls: list[Call], messages: list[dict[str, str]], scenario: Scenario
-    ) -> tuple[bool | None, str]:
-        """One judged sub-goal; a judge that raises or answers in another shape decides nothing."""
-        try:
-            held, why = _settle(self._judge(goal, world, calls, messages=messages, scenario=scenario))
-        except Exception:  # noqa: BLE001 - an unusable judge leaves the sub-goal undecided, never failed
-            return None, ""
-        return held, why
+        return grade_trial(episode, self._judge)

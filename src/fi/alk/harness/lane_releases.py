@@ -1,0 +1,334 @@
+"""A built environment, served to an external trainer one episode at a time (RL path A for what a user's agent builds).
+
+`ors_routes.Releases` over what a build produced: the sealed bundle v2 (`environment-bundle/`: the contract and the
+sealed `handlers/<tool>.py` bindings) and the authoring tree around it (scenarios, sub-goal catalogue, simulator prompt,
+proofs). `BundleReleases` opens an in-memory copy of a world per episode; here each episode leases one of the bundle's
+runtime lanes, resets it and plays on its Postgres world, with the pieces the hosted chat lane and a live proof use:
+
+* **Tools.** Those a trainer can drive without the agent (`tool_certification.drivable_tools`), typed as the hosted chat
+  lane types them for its agent (`chat_call_runner._tools`), plus the speech tool when it serves customers.
+* **World.** `live_proof.fresh_world` and `set_up`, as a live proof opens a case: reset, a hosted world with the lane's
+  tools bound, the scenario's setup and readiness. Its refusals refuse the task.
+* **Door.** `chat_call_runner.chat_door` over `tool_world`: sealed handlers run against the lane's database (in the
+  handler child under per-user isolation), `service` tools go to the lane's tools service, as in a hosted chat run.
+* **Customer and grade.** `bundle_releases.open_customer` and `grade_trial`, the ones `BundleReleases` uses.
+* **Tasks.** Every scenario of the suite. One whose solution plays a tool a trainer cannot drive is refused when opened.
+
+The lane goes back to the pool when the episode is graded or deleted (`Episode.release`), on every path.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import queue
+import threading
+import uuid
+from concurrent.futures import Future
+from dataclasses import dataclass, replace
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+
+from fi.alk.splits import TEST, TRAIN, Task, category, plan
+
+from .authoring_runtime_validation import _authoring_digest
+from .bundle_releases import (
+    SPEECH_TOOL,
+    CustomerFactory,
+    Judge,
+    Served,
+    TaskUnavailable,
+    _SPEECH_DESCRIPTION,
+    _SPEECH_SCHEMA,
+    _Trial,
+    grade_trial,
+    open_customer,
+    playable,
+    speech_tool_name,
+)
+from .bundle_v2 import load_bundle_v2
+from .catalogue import Catalogue, load_catalogue
+from .certification import GenericHarnessArtifactStore
+from .chat_call_runner import _tools, chat_door, handler_child_at, service_actions, tool_world
+from .contract import AgentContract
+from .episode_driver import Episode, PublicTool
+from .handler_child import HandlerChannel, HandlerChild
+from .judge import judge_sub_goal
+from .live_proof import fresh_world, set_up
+from .ors_adapter import OrsError
+from .process_runtime import EnvironmentRuntime, ProcessRuntimeProvider, RuntimeState
+from .proofs import proof_key
+from .releases import ReleaseError
+from .scenario import Scenario
+from .scenario_tools import load_scenarios
+from .terminal_verdict import Decision
+from .tool_certification import drivable_tools
+from .world_door import ToolCall, world_action
+
+BUNDLE = "environment-bundle"
+CERTIFICATIONS = "generic-harness"
+# How long an episode waits for a free lane before the caller is told to try again.
+LANE_WAIT_SECONDS = 30.0
+
+
+@dataclass(frozen=True)
+class Lanes:
+    """One provisioned bundle's runtime lanes, as `process_runtime` hands them (the four a live proof takes), and the
+    sealed bundle directory they were provisioned from."""
+
+    provider: ProcessRuntimeProvider
+    runtimes: Sequence[EnvironmentRuntime]
+    factory: Any
+    work: Path
+    bundle: Path
+
+
+class _LaneCatalogue:
+    """The tools an episode publishes: those a trainer can drive, plus the speech tool when it serves customers."""
+
+    def __init__(self, contract: AgentContract, drivable: Mapping[str, str | None], *, speaks: bool) -> None:
+        typed = {one["name"]: one for one in _tools(contract)}
+        names = [name for name in typed if drivable.get(name, "") is None]
+        entries = {name: contract.entry_for(name) for name in names}
+        published = [PublicTool(name, typed[name]["description"], typed[name]["parameters"]) for name in names]
+        # A route is often named otherwise than its tool (`<tool>` -> `<resource>.get`): the door names a call by it.
+        self._actions = {
+            name: world_action(entry.endpoint) for name, entry in entries.items() if entry and entry.endpoint.strip("/")
+        }
+        self._effects = {name: entry.effect for name, entry in entries.items() if entry}
+        # What a service tool's route is called with: the door forwards it as it came.
+        self.methods = {name: entry.method.upper() for name, entry in entries.items() if entry and entry.mode == "service"}
+        self.speech_tool: str | None = None
+        if speaks:
+            self.speech_tool = speech_tool_name(contract.tool_names())
+            published.append(PublicTool(self.speech_tool, _SPEECH_DESCRIPTION, _SPEECH_SCHEMA))
+        self._published = tuple(published)
+
+    def published(self) -> Sequence[PublicTool]:
+        return self._published
+
+    def world_action(self, tool: str) -> str:
+        return self._actions.get(tool, tool)
+
+    def effect(self, tool: str) -> str:
+        return self._effects.get(tool, "")
+
+
+@dataclass(frozen=True)
+class _BuiltEnvironment:
+    """One built environment, verified on load and ready to open episodes from."""
+
+    name: str
+    contract: AgentContract
+    tools: _LaneCatalogue
+    catalogue: Catalogue
+    # The folder with the suite's `simulator_prompt.md`: the authoring tree.
+    simulator_root: Path
+    scenarios: Mapping[str, Scenario]
+    # Scenario key -> split name: every task that is served, and no other.
+    splits: Mapping[str, str]
+    # The bundle and the suite by name and digest, stamped on every grade.
+    identity: Mapping[str, Any]
+
+
+class _Lease:
+    """What one episode holds: a lane and the handler child that runs its sealed handlers. Given back once."""
+
+    def __init__(self, lanes: queue.Queue[EnvironmentRuntime], lane: EnvironmentRuntime) -> None:
+        self.lane = lane
+        self.child: HandlerChild | None = None
+        self.sound = True
+        self._lanes = lanes
+        self._lock = threading.Lock()
+        self._held = True
+
+    def release(self) -> None:
+        with self._lock:
+            if not self._held:
+                return
+            self._held = False
+        try:
+            if self.child is not None:
+                self.child.close()
+        finally:
+            # A lane that did not come back from its reset healthy is not offered again.
+            if self.sound:
+                self._lanes.put(self.lane)
+
+
+class _LaneTrial(_Trial):
+    """An episode's door over the lane's world: the tools run in `world`, the checks read the hosted world."""
+
+    def __init__(self, *args: Any, methods: Mapping[str, str], **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._methods = methods
+
+    def enter(self, call: ToolCall) -> Any:
+        # The call as the hosted chat lane makes it: named by the agent's own tool, with the route's own method.
+        return super().enter(replace(call, name=call.tool or call.name, method=self._methods.get(call.tool, call.method)))
+
+
+class LaneReleases(Served):
+    """`ors_routes.Releases` over a built bundle and its runtime lanes.
+
+    `bundle_root` is the authoring tree with the sealed bundle in `environment-bundle/`; `lanes` are that bundle's
+    provisioned runtime lanes; `source` is the agent's source, which the sealed handlers import from. The environment is
+    named `name`: the trainer's `env_name`.
+
+    `roster` is a locked roster (scenario key -> split name) that Platform hands the sandbox; with one, it is the split.
+    Without one the split is `fi.alk.splits.plan` over every scenario of the suite.
+    """
+
+    def __init__(
+        self,
+        bundle_root: str | Path,
+        lanes: Lanes,
+        *,
+        name: str,
+        source: str | Path | None = None,
+        roster: Mapping[str, str] | None = None,
+        judge: Judge = judge_sub_goal,
+        customer: CustomerFactory | None = None,
+        lane_wait: float = LANE_WAIT_SECONDS,
+    ) -> None:
+        self._judge = judge
+        self._customer = customer
+        self._lanes = lanes
+        self._source = None if source is None else Path(source)
+        self._lane_wait = lane_wait
+        self._pool: queue.Queue[EnvironmentRuntime] = queue.Queue()
+        for lane in lanes.runtimes:
+            self._pool.put(lane)
+        # The provider's own calls are one at a time (`ProcessRuntimeProvider` is not reentrant) and run on one loop.
+        self._loop = asyncio.new_event_loop()
+        self._thread = threading.Thread(target=self._loop.run_forever, name="lane-releases", daemon=True)
+        self._thread.start()
+        self._provider_turn = asyncio.Lock()
+        try:
+            self._releases = {name: self._load(Path(bundle_root), name, roster)}
+        except BaseException:
+            self.close()
+            raise
+
+    def _load(self, root: Path, name: str, roster: Mapping[str, str] | None) -> _BuiltEnvironment:
+        manifest = load_bundle_v2(root / BUNDLE)
+        contract = AgentContract.model_validate_json((root / BUNDLE / "contract.json").read_text(encoding="utf-8"))
+        report = GenericHarnessArtifactStore(root / CERTIFICATIONS).read_tool_certification()
+        drivable = drivable_tools(contract, report, self._lanes.runtimes[0].endpoints)
+        scenarios = {proof_key(one): one for one in load_scenarios(root)}
+        if roster is None:
+            split = plan([Task(key, category(one.use_case)) for key, one in scenarios.items()], {}, seed=name).splits
+        else:
+            # A roster that disagrees with the suite is a Platform/sandbox mismatch, never served around.
+            if unknown := sorted(set(roster) - set(scenarios)):
+                raise ReleaseError("roster_mismatch", f"roster names scenarios not in the suite: {unknown}")
+            if bad := sorted({one for one in roster.values() if one not in (TRAIN, TEST)}):
+                raise ReleaseError("roster_mismatch", f"roster names unknown splits: {bad}")
+            split = roster
+        return _BuiltEnvironment(
+            name=name,
+            contract=contract,
+            tools=_LaneCatalogue(contract, drivable, speaks=self._customer is not None),
+            catalogue=load_catalogue(root),
+            simulator_root=root,
+            scenarios=scenarios,
+            splits=dict(split),
+            identity={
+                "environment": {"name": name, "digest": manifest.digest},
+                "suite": {"name": name, "digest": _authoring_digest(root)},
+            },
+        )
+
+    def close(self) -> None:
+        """Stop the loop the provider's calls run on. The lanes belong to whoever provisioned them."""
+        if self._loop.is_closed():
+            return
+        self._loop.call_soon_threadsafe(self._loop.stop)
+        self._thread.join(timeout=5)
+        if not self._thread.is_alive():
+            self._loop.close()
+
+    # --- episodes ----------------------------------------------------------------------
+
+    def open_episode(self, environment: str, *, split: str | None, index: int | None, task: str | None) -> Episode:
+        built, task = self._task(environment, split, index, task)
+        scenario, prompt = playable(
+            task, built.scenarios[task], {one.name for one in built.tools.published()}, customer=self._customer is not None
+        )
+        lease = self._lease()
+        try:
+            return self._open(built, task, scenario, prompt, lease)
+        except BaseException:
+            lease.release()
+            raise
+
+    def _lease(self) -> _Lease:
+        try:
+            return _Lease(self._pool, self._pool.get(timeout=self._lane_wait))
+        except queue.Empty:
+            raise OrsError(503, "every runtime lane is busy; try again") from None
+
+    def _open(self, built: _BuiltEnvironment, task: str, scenario: Scenario, prompt: str, lease: _Lease) -> Episode:
+        lane, lanes = lease.lane, self._lanes
+        world = self._run(self._fresh(lane, built.contract))
+        if lane.state is not RuntimeState.READY:
+            lease.sound = False
+            raise RuntimeError(f"{task}: the runtime lane did not come back from its reset healthy")
+        try:
+            set_up(scenario, world)
+        except RuntimeError as exc:
+            raise TaskUnavailable(f"{task}: {exc}") from exc
+        # Under per-user isolation the handlers, and the agent code they import, run in a child of their own.
+        lease.child = handler_child_at(lanes.bundle, self._source, lanes.work, lane)
+        tools = tool_world(
+            lanes.bundle, built.contract, lane, self._source, None if lease.child is None else HandlerChannel(lease.child.sock)
+        )
+        service = lane.endpoints.get("tools_api")
+        speech = built.tools.speech_tool
+        trial = _LaneTrial(
+            scenario,
+            tools,
+            built.catalogue,
+            speech,
+            {**built.identity, "task": task, "split": built.splits[task]},
+            checked=world,
+            door=lambda faults: chat_door(
+                tools,
+                None,
+                {},
+                faults,
+                tools_url=None if service is None else service.address,
+                service_actions=service_actions(built.contract),
+            ),
+            methods=built.tools.methods,
+        )
+        customer = (
+            None
+            if self._customer is None
+            else open_customer(self._customer, task, scenario, built.contract, built.simulator_root)
+        )
+        return Episode(
+            episode_id=uuid.uuid4().hex,
+            prompt=prompt,
+            door=trial,  # type: ignore[arg-type]  # door-shaped, plus the trial
+            catalogue=built.tools,
+            customer=customer,
+            speech_tool=speech or SPEECH_TOOL,
+            cleanup=lease.release,
+        )
+
+    async def _fresh(self, lane: EnvironmentRuntime, contract: AgentContract) -> Any:
+        async with self._provider_turn:
+            return await fresh_world(self._lanes.provider, self._lanes.factory, lane, contract, self._lanes.work)
+
+    def _run(self, work: Any) -> Any:
+        future: Future = asyncio.run_coroutine_threadsafe(work, self._loop)
+        return future.result()
+
+    def grade(self, episode: Episode) -> Decision:
+        """The episode's terminal decision, stamped with what it scored, and its lane given back on every path."""
+        if not isinstance(episode.door, _LaneTrial):
+            raise ValueError(f"episode {episode.episode_id} was not opened by these releases")
+        try:
+            return grade_trial(episode, self._judge)
+        finally:
+            episode.release()

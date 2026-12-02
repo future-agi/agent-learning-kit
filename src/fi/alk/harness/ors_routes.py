@@ -175,10 +175,11 @@ def ors_router(
             raise _refuse(exc) from exc
 
     @router.post("/create")
-    async def create(
+    def create(
         body: _CreateBody,
         x_session_id: str | None = Header(default=None, alias="X-Session-ID"),
     ) -> dict[str, Any]:
+        # A plain def, so it runs off the loop: opening an episode may wait for a runtime lane and reset it.
         session = _session(x_session_id)
         try:
             ors_adapter.check_unopened(session)
@@ -202,6 +203,9 @@ def ors_router(
                 index=body.index,
                 task=str(body.task_spec) if has_task else None,
             )
+        except OrsError as exc:
+            # E.g. every runtime lane is busy: the caller may try again.
+            raise _refuse(exc) from exc
         except (KeyError, ValueError, IndexError) as exc:
             # A handle or index that resolves to nothing is the caller's error, not a fault.
             detail = f"unknown task: {exc}" if has_task else "Invalid index"
