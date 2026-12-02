@@ -924,6 +924,27 @@ def test_an_audio_document_is_recorded_without_parts(tmp_path):
     assert record.error
 
 
+def test_the_brief_names_attached_audio_files(tmp_path, monkeypatch):
+    from fi.alk.harness.design.workspace import DocumentRecord
+
+    monkeypatch.setenv("ALK_HARNESS_MODEL", "test-model")
+    uploads, private, _, receipt = _snapshot(tmp_path)
+    calls = DocumentRecord(name="calls.wav", file="calls.wav", sha256="0" * 64, size=1)
+    workspace = tmp_path / "workspace"
+    open_design(
+        workspace,
+        name="refunds",
+        documents=[*document_manifest(uploads), calls],
+        reviewed_snapshot=private,
+        source_review_receipt=receipt,
+    )
+    _, tools = _stage(workspace)
+    try:
+        assert "Audio files attached: calls.wav." in tools.brief()
+    finally:
+        tools.world.close()
+
+
 def test_revealed_policy_answer_is_corrected_before_first_design_approval(tmp_path, monkeypatch):
     monkeypatch.setenv("ALK_HARNESS_MODEL", "test-model")
     open_design(tmp_path, name="returns")

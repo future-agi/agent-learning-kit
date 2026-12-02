@@ -29,6 +29,7 @@ from ..releases import ReleaseError
 from ..scenario import SOURCE_FIXTURE
 from ..source_grounding import INDEPENDENT_SCENARIO_GUIDANCE, unassigned_source_fact, bind_source_case, source_case_refusal, validate_bound_scenario
 from ..tools import schema
+from .documents import AUDIO_SUFFIXES
 from .workspace import Design, DocumentRecord, ReviewedSourcePin
 
 EVIDENCE = "reviewed-source-evidence.json"
@@ -234,7 +235,9 @@ def bind_reviewed_sources(
                 "source_snapshot_changed",
                 "Start a new design to replace unreviewed source changes.",
             )
-        _validate_receipt(receipt, reviewed, design.documents)
+        # Audio is never a reviewed source: the platform hands it over by name only.
+        reviewable = [doc for doc in design.documents if not doc.name.lower().endswith(AUDIO_SUFFIXES)]
+        _validate_receipt(receipt, reviewed, reviewable)
         evidence = project_evidence(
             reviewed,
             task=design.requirements.strip() or f"Design {design.name}",

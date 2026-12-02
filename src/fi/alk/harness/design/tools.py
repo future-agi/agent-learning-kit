@@ -51,6 +51,7 @@ from ..world.runtime import GeneratedWorld
 from ..world.snapshot import DATABASE, HANDLERS, read_manifest, save, saved
 from ..world.tools import DRAFT
 from .contract import write_contract
+from .documents import AUDIO_SUFFIXES
 from .handlers import ALLOWED_IMPORTS, behaviour_problems, source_problems
 from .proof import ViewProof
 from ..source_grounding import INDEPENDENT_SCENARIO_GUIDANCE, SOURCE_OUTCOME_GUIDANCE, action_code_guidance, record_role_problem, reveals_source_answer
@@ -302,6 +303,9 @@ class DesignTools:
             )
         else:
             lines.append("Built from scratch: there is no template.")
+        # Reviewed sources leave audio out, so its names are the only cue that the agent takes calls.
+        if audio := [one.name for one in design.documents if one.name.lower().endswith(AUDIO_SUFFIXES)]:
+            lines.append("Audio files attached: " + ", ".join(audio) + ".")
         if design.inherited_schema:
             lines.append(
                 "Inherited schema that PostgreSQL runs do not enforce (the handlers do): "
