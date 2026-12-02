@@ -5598,21 +5598,32 @@ def test_a_skill_only_names_tools_its_stage_actually_has():
         | {"import", "construct", "unreachable", "auto", "http", "auth", "def", "agents"}
     )
 
-    for stage, tools in surface.items():
-        text = (SKILLS_ROOT / stage / "SKILL.md").read_text(encoding="utf-8")
+    def unknown_names(path, stage):
+        text = path.read_text(encoding="utf-8")
         text = re.sub(r"```.*?```", "", text, flags=re.S)
         text = "\n".join(
             line for line in text.splitlines() if not line.lstrip().startswith(">")
         )
         # `name` or `name(` — the way a skill refers to a tool it wants called.
         mentioned = set(re.findall(r"`([a-z_][a-z0-9_]*)\(?`", text))
-        unknown = {
+        return {
             name
-            for name in mentioned - tools - ignore - stage_fields[stage]
+            for name in mentioned - surface[stage] - ignore - stage_fields[stage]
             if name not in {"route_to_stage", "AskUserQuestion", READER}
         }
+
+    for stage in surface:
+        unknown = unknown_names(SKILLS_ROOT / stage / "SKILL.md", stage)
         assert not unknown, (
             f"{stage}/SKILL.md names tools that do not exist: {sorted(unknown)}"
+        )
+    # Sections moved out of the scenario skill into modules a writer is handed: they
+    # name the same tools, so a rename must reach them too.
+    for module in ("tool-failures", "workers", "conversation-only", "outbound"):
+        path = SKILLS_ROOT / "modules" / f"{module}.md"
+        unknown = unknown_names(path, "write-scenarios")
+        assert not unknown, (
+            f"modules/{module}.md names tools that do not exist: {sorted(unknown)}"
         )
 
 
