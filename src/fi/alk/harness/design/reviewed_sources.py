@@ -29,7 +29,6 @@ from ..releases import ReleaseError
 from ..scenario import SOURCE_FIXTURE
 from ..source_grounding import INDEPENDENT_SCENARIO_GUIDANCE, unassigned_source_fact, bind_source_case, source_case_refusal, validate_bound_scenario
 from ..tools import schema
-from .documents import AUDIO_SUFFIXES
 from .workspace import Design, DocumentRecord, ReviewedSourcePin
 
 EVIDENCE = "reviewed-source-evidence.json"
@@ -229,15 +228,13 @@ def bind_reviewed_sources(
                 "The resumed design has a different approved snapshot.",
             )
         if design.reviewed_source is None and (
-            design.provenance or (design.documents and design.stage != "interview")
+            design.provenance or (design.reviewable_documents and design.stage != "interview")
         ):
             raise ReleaseError(
                 "source_snapshot_changed",
                 "Start a new design to replace unreviewed source changes.",
             )
-        # Audio is never a reviewed source: the platform hands it over by name only.
-        reviewable = [doc for doc in design.documents if not doc.name.lower().endswith(AUDIO_SUFFIXES)]
-        _validate_receipt(receipt, reviewed, reviewable)
+        _validate_receipt(receipt, reviewed, design.reviewable_documents)
         evidence = project_evidence(
             reviewed,
             task=design.requirements.strip() or f"Design {design.name}",
@@ -275,7 +272,7 @@ def bind_reviewed_sources(
 
 def load_evidence(workspace: Path, design: Design) -> dict[str, Any]:
     if design.reviewed_source is None:
-        if design.documents:
+        if design.reviewable_documents:
             raise ReleaseError("source_review_required", REVIEW_REQUIRED)
         return {}
     try:

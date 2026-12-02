@@ -51,7 +51,6 @@ from ..world.runtime import GeneratedWorld
 from ..world.snapshot import DATABASE, HANDLERS, read_manifest, save, saved
 from ..world.tools import DRAFT
 from .contract import write_contract
-from .documents import AUDIO_SUFFIXES
 from .handlers import ALLOWED_IMPORTS, behaviour_problems, source_problems
 from .proof import ViewProof
 from ..source_grounding import INDEPENDENT_SCENARIO_GUIDANCE, SOURCE_OUTCOME_GUIDANCE, action_code_guidance, record_role_problem, reveals_source_answer
@@ -229,7 +228,7 @@ class DesignTools:
         if (self.workspace / PENDING_QUESTION).is_file():
             return PARKED
         design = self.design()
-        if design.documents and design.reviewed_source is None:
+        if design.reviewable_documents and design.reviewed_source is None:
             return REVIEW_REQUIRED
         if design.stage == "interview":
             return (
@@ -304,7 +303,7 @@ class DesignTools:
         else:
             lines.append("Built from scratch: there is no template.")
         # Reviewed sources leave audio out, so its names are the only cue that the agent takes calls.
-        if audio := [one.name for one in design.documents if one.name.lower().endswith(AUDIO_SUFFIXES)]:
+        if audio := [one.name for one in design.documents if one.is_audio]:
             lines.append("Audio files attached: " + ", ".join(audio) + ".")
         if design.inherited_schema:
             lines.append(
@@ -352,7 +351,7 @@ class DesignTools:
 
     async def propose_design(self, args: dict[str, Any]) -> dict[str, Any]:
         design = self.design()
-        if design.documents and design.reviewed_source is None:
+        if design.reviewable_documents and design.reviewed_source is None:
             return _err(REVIEW_REQUIRED)
         try:
             proposal = Proposal.model_validate(args)
@@ -684,7 +683,7 @@ class DesignTools:
         if (self.workspace / PENDING_QUESTION).is_file():
             return PARKED
         design = self.design()
-        if design.documents and design.reviewed_source is None:
+        if design.reviewable_documents and design.reviewed_source is None:
             return REVIEW_REQUIRED
         stage = design.stage
         if stage != "suite":

@@ -914,16 +914,6 @@ def test_the_builder_is_told_to_ask_when_no_agent_type_is_set(tmp_path, monkeypa
         tools.world.close()
 
 
-def test_an_audio_document_is_recorded_without_parts(tmp_path):
-    from fi.alk.harness.design.documents import parse_documents
-
-    (tmp_path / "docs").mkdir()
-    (tmp_path / "docs" / "call.wav").write_bytes(b"RIFF....WAVE")
-    (record,) = parse_documents(tmp_path / "docs", tmp_path / "out")
-    assert (record.file, record.kind, record.parts) == ("call.wav", "audio", [])
-    assert record.error
-
-
 def test_the_brief_names_attached_audio_files(tmp_path, monkeypatch):
     from fi.alk.harness.design.workspace import DocumentRecord
 
@@ -941,6 +931,24 @@ def test_the_brief_names_attached_audio_files(tmp_path, monkeypatch):
     _, tools = _stage(workspace)
     try:
         assert "Audio files attached: calls.wav." in tools.brief()
+    finally:
+        tools.world.close()
+
+
+def test_an_audio_only_design_needs_no_review_but_other_documents_do(tmp_path, monkeypatch):
+    from fi.alk.harness.design.workspace import DocumentRecord
+
+    monkeypatch.setenv("ALK_HARNESS_MODEL", "test-model")
+    proposal = {"one_liner": "Take calls", "summary": "Answer", "use_cases": ["Refund"], "modality": "voice"}
+    audio = DocumentRecord(name="calls", file="calls.wav", sha256="0" * 64, size=1)
+    text = DocumentRecord(name="policy", file="policy.pdf", sha256="1" * 64, size=1)
+    with pytest.raises(ReleaseError, match="source_review_required"):
+        open_design(tmp_path / "refused", name="refunds", documents=[audio, text])
+    open_design(tmp_path / "audio", name="refunds", documents=[audio])
+    stage, tools = _stage(tmp_path / "audio")
+    try:
+        assert not _tool(stage, "design", "propose_design", proposal).get("is_error")
+        assert "Audio files attached: calls." in tools.brief()
     finally:
         tools.world.close()
 

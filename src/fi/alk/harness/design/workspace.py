@@ -103,6 +103,10 @@ class Proposal(BaseModel):
     use_cases: list[str] = Field(min_length=1)
 
 
+# Heard by the person, not read by the builder: audio proposes a voice agent and is never reviewed.
+AUDIO_SUFFIXES = (".wav", ".mp3", ".m4a")
+
+
 class DocumentRecord(BaseModel):
     """One uploaded document as it was parsed: its parts (text or table) are under the parsed
     documents' folder, named `name`."""
@@ -118,6 +122,10 @@ class DocumentRecord(BaseModel):
     parts: list[dict[str, JsonValue]] = Field(default_factory=list)
     # Why it could not be read; a document with an error has no parts.
     error: str = ""
+
+    @property
+    def is_audio(self) -> bool:
+        return Path(self.file).suffix.lower() in AUDIO_SUFFIXES
 
 
 class Provenance(BaseModel):
@@ -175,6 +183,11 @@ class Design(BaseModel):
     provenance: list[Provenance] = Field(default_factory=list)
     scenario_count: int = Field(default=10, ge=1, le=1000)
     reviewed_source: ReviewedSourcePin | None = None
+
+    @property
+    def reviewable_documents(self) -> list[DocumentRecord]:
+        """The documents a person reviews before the design goes on; audio is not read."""
+        return [one for one in self.documents if not one.is_audio]
 
 
 def load_design(workspace: str | Path) -> Design:

@@ -104,9 +104,6 @@ def document_text(path: Path) -> str | None:
         )
 
 
-AUDIO_SUFFIXES = (".wav", ".mp3", ".m4a")
-
-
 def parse_documents(source: Path, out: Path) -> list[DocumentRecord]:
     """Parse every file in `source` into `out/<name>/`, one sandboxed child each. A document
     already parsed from the same bytes is kept as it is."""
@@ -126,19 +123,6 @@ def parse_documents(source: Path, out: Path) -> list[DocumentRecord]:
         sha256 = hashlib.sha256(body).hexdigest()
         target = out / name
         error = ""
-        if path.suffix.lower() in AUDIO_SUFFIXES:
-            # Heard by the person, not read here: it only proposes a voice agent.
-            records.append(
-                DocumentRecord(
-                    name=name,
-                    file=path.name,
-                    sha256=sha256,
-                    size=len(body),
-                    kind="audio",
-                    error="audio is not read",
-                )
-            )
-            continue
         if not (
             (target / "parts.json").is_file()
             and (target / _SHA).is_file()
