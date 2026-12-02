@@ -68,7 +68,16 @@ from .bundle_v2 import (
     load_bundle_v2,
     seal_bundle_v2,
 )
-from .contract import _CHANNEL_WORKER_ID, AgentContract, DataStore, Runtime, RuntimeConfigFile, RuntimeToolService, ToolEntry, runtime_public_environment
+from .contract import (
+    _CHANNEL_WORKER_ID,
+    AgentContract,
+    DataStore,
+    Runtime,
+    RuntimeConfigFile,
+    RuntimeToolService,
+    ToolEntry,
+    runtime_public_environment,
+)
 from .framework_servers import (
     server_app,
     server_command,
@@ -93,7 +102,11 @@ from .generated_runtime import (
     validate_local_install_extras,
 )
 from .credentials import assess_configuration, discover_credentials
-from .secrets import CONTROLLER_CONNECTION_NAMES, controller_name_reserved, process_secret_environment_names
+from .secrets import (
+    CONTROLLER_CONNECTION_NAMES,
+    controller_name_reserved,
+    process_secret_environment_names,
+)
 from .runtime_selection import (
     COMPOSE_FILE_NAMES,
     ComposeSelection,
@@ -3158,7 +3171,10 @@ def _agent_scope(
         raise BundleAuthorError(str(exc)) from exc
 
 
-_WORLD_DATABASE, _KIT_SWITCHES = "{{WORLD_DATABASE_URL}}", {"OPENAI_AGENTS_DISABLE_TRACING", "READ_ACTIONS"}
+_WORLD_DATABASE, _KIT_SWITCHES = (
+    "{{WORLD_DATABASE_URL}}",
+    {"OPENAI_AGENTS_DISABLE_TRACING", "READ_ACTIONS"},
+)
 
 
 def _reading_database_variable(data_store: Any, kept: set[str]) -> str:
@@ -3169,18 +3185,30 @@ def _reading_database_variable(data_store: Any, kept: set[str]) -> str:
         return ""
     if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
         return ""
-    if controller_name_reserved(name) or name in CONTROLLER_CONNECTION_NAMES | kept | _KIT_SWITCHES:
-        logger.warning("plan: %s is not set to the environment's database: the name is kept for another use", name)
+    if (
+        controller_name_reserved(name)
+        or name in CONTROLLER_CONNECTION_NAMES | kept | _KIT_SWITCHES
+    ):
+        logger.warning(
+            "plan: %s is not set to the environment's database: the name is kept for another use",
+            name,
+        )
         return ""
     return name
 
 
-def _config_file_on_the_world(resource: RuntimeConfigFile, name: str) -> RuntimeConfigFile:
+def _config_file_on_the_world(
+    resource: RuntimeConfigFile, name: str
+) -> RuntimeConfigFile:
     """The config file with the world's database under the key of that name, and under each key its value fills."""
-    keys = {name} & {*resource.values} | {k for k, alias in resource.secret_aliases.items() if name in (k, alias)}
+    keys = {name} & {*resource.values} | {
+        k for k, alias in resource.secret_aliases.items() if name in (k, alias)
+    }
     return RuntimeConfigFile(
         values={**resource.values, **dict.fromkeys(keys, _WORLD_DATABASE)},
-        secret_aliases={k: alias for k, alias in resource.secret_aliases.items() if k not in keys},
+        secret_aliases={
+            k: alias for k, alias in resource.secret_aliases.items() if k not in keys
+        },
     )
 
 
@@ -3189,13 +3217,30 @@ def _on_the_world(process: SourceProcess, name: str) -> SourceProcess:
     plan already filled stays, and so do the config files then."""
     if "{{" in process.environment.get(name, ""):
         return process
-    files = {path: _config_file_on_the_world(file, name) for path, file in process.config_files.items()}
-    names = {name, *(key for file in files.values() for key, value in file.values.items() if value == _WORLD_DATABASE)}
+    files = {
+        path: _config_file_on_the_world(file, name)
+        for path, file in process.config_files.items()
+    }
+    names = {
+        name,
+        *(
+            key
+            for file in files.values()
+            for key, value in file.values.items()
+            if value == _WORLD_DATABASE
+        ),
+    }
     return process.model_copy(
         update={
             "config_files": files,
-            "environment": {**process.environment, **dict.fromkeys(names, _WORLD_DATABASE)},
-            "depends_on": [*process.depends_on, *({"world-db"} - {*process.depends_on})],
+            "environment": {
+                **process.environment,
+                **dict.fromkeys(names, _WORLD_DATABASE),
+            },
+            "depends_on": [
+                *process.depends_on,
+                *({"world-db"} - {*process.depends_on}),
+            ],
         }
     )
 
@@ -3352,7 +3397,10 @@ def resolve_environment_plan(
         except ValueError as exc:
             raise BundleAuthorError(str(exc)) from exc
     database = _reading_database_variable(
-        data_store, {local_auth.server_environment, local_auth.template_variable} if local_auth else set()
+        data_store,
+        {local_auth.server_environment, local_auth.template_variable}
+        if local_auth
+        else set(),
     )
     if not compose and runtime_model.dockerfile:
         raise BundleAuthorError(
@@ -4109,20 +4157,37 @@ def resolve_environment_plan(
         listed = {
             process.name
             for process in processes
-            if isinstance(process, SourceProcess) and process.source_origin != "bundle"
+            if isinstance(process, SourceProcess)
+            and process.source_origin != "bundle"
             and (
                 database in runtime_model.required_environment.get(process.name, ())
-                or database in {str(item).partition("=")[0] for item in services.get(process.name, {}).get("environment") or ()}
+                or database
+                in {
+                    str(item).partition("=")[0]
+                    for item in services.get(process.name, {}).get("environment") or ()
+                }
                 or "{{" not in process.environment.get(database, "{{")
-                or any(database in {*f.values, *f.secret_aliases, *f.secret_aliases.values()} for f in process.config_files.values())
+                or any(
+                    database
+                    in {*f.values, *f.secret_aliases, *f.secret_aliases.values()}
+                    for f in process.config_files.values()
+                )
             )
         } or {control_name}
         processes = [
-            _on_the_world(process, database) if isinstance(process, SourceProcess) and process.name in listed else process
+            _on_the_world(process, database)
+            if isinstance(process, SourceProcess) and process.name in listed
+            else process
             for process in processes
         ]
-        if database in job.agent.secret_refs and any(_WORLD_DATABASE == getattr(p, "environment", {}).get(database) for p in processes):
-            logger.warning("plan: the saved value of %s is not used: the environment sets it to its own database", database)
+        if database in job.agent.secret_refs and any(
+            _WORLD_DATABASE == getattr(p, "environment", {}).get(database)
+            for p in processes
+        ):
+            logger.warning(
+                "plan: the saved value of %s is not used: the environment sets it to its own database",
+                database,
+            )
     bindings: dict[str, set[str]] = {}
     normalized_processes: list[ManagedProcess | SourceProcess] = []
     for process in processes:

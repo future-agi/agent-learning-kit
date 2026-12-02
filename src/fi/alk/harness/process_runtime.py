@@ -2831,7 +2831,11 @@ def spawn_source_process(
 
     try:
         config_environment = materialize_config_resources(
-            runtime_dir, process.config_files, process.directories, injected, authoritative_endpoints
+            runtime_dir,
+            process.config_files,
+            process.directories,
+            injected,
+            authoritative_endpoints,
         )
         if resolved_user is not None and (process.config_files or process.directories):
             user_files.own_tree(
@@ -3263,13 +3267,17 @@ def wait_for_dependency(
     # Only the control service is the agent: a helper service (tools-api, a generated proxy)
     # that crashes or stalls is no `agent_*` cause, so it reads unknown.
     is_agent = dependency_name == manifest.runtime.control_service
-    environment = dependency.environment if isinstance(dependency, SourceProcess) else {}
+    environment = (
+        dependency.environment if isinstance(dependency, SourceProcess) else {}
+    )
     databases = {
         f"{{{{{capability.configuration_name}}}}}"
         for capability in manifest.capabilities.values()
         if capability.protocol is CapabilityProtocol.POSTGRES
     }
-    own = ", ".join(sorted(name for name, value in environment.items() if value in databases))
+    own = ", ".join(
+        sorted(name for name, value in environment.items() if value in databases)
+    )
     given = f" (set by the environment to its own database: {own})" if own else ""
     probes = _readiness_probes_for_process(manifest, dependency_name)
     if probes:
