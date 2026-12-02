@@ -1375,8 +1375,8 @@ def _characters(line: str) -> list[int]:
 
 
 def _named_elsewhere(lines: list[str], heads: list[range], shown) -> set[str]:
-    """The names on the lines of ``heads`` that don't stand where a call shows them, and every
-    credential's name: a credential's default is never a model, shown or not."""
+    """The names on the lines of ``heads`` that don't stand where a call shows them, and those
+    names_a_credential takes wherever they stand."""
     numbers = sorted({number for head in heads for number in head if number <= len(lines)})
     return {
         found.group()
