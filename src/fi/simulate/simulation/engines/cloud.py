@@ -80,22 +80,6 @@ def _agent_turn(content, tool_calls, tool_responses):
     ]
 
 
-def _echoes_reply(history, reply):
-    """Whether the history's last message is the agent's reply sent back.
-
-    With no output, the history ends with the agent's reply as the engine sent
-    it, after the customer message it answered. A last message with the reply's
-    words that comes right after that copy is the customer saying the same thing
-    ("Okay." after "Okay."), so it is not an echo.
-    """
-    if not history or not isinstance(history[-1], dict):
-        return False
-    if history[-1].get("content") != reply:
-        return False
-    before = history[-2] if len(history) > 1 else None
-    return not (isinstance(before, dict) and before.get("content") == reply)
-
-
 class CloudEngine(BaseEngine):
     """
     Execution engine that connects to the Future AGI backend to orchestrate simulations.
@@ -354,15 +338,24 @@ class CloudEngine(BaseEngine):
                     break
 
                 # The agent answers the customer, so call it only when the customer
-                # spoke last. A turn that added no customer message (no output, and
-                # the history ends with the agent's own reply or a tool message)
-                # ends the conversation rather than handing the agent its own reply.
-                if not conversation_history:
-                    break
-                if conversation_history[-1].get("role") != "user":
+                # spoke last. A turn with no output added no customer message: the
+                # conversation ends rather than handing the agent its own reply.
+                if not conversation_history or conversation_history[-1].get("role") != "user":
                     logger.warning(
                         f"No customer message to answer for {call_execution_id}; ending the conversation"
                     )
+                    # End the call with a status, as a failed agent call does, so it
+                    # is not left ongoing; turns already taken can still be graded.
+                    status = "completed" if turn_count > 0 else "failed"
+                    try:
+                        await self.api.update_call_execution_status(
+                            call_execution_id,
+                            status,
+                            ended_reason="The simulated customer did not reply",
+                        )
+                    except Exception as status_error:
+                        logger.warning(f"Failed to update call execution status for {call_execution_id}: {status_error}")
+                    agent_call_failed = True
                     break
 
                 last_msg = conversation_history[-1]
@@ -502,13 +495,8 @@ class CloudEngine(BaseEngine):
                 customer = _customer_messages(
                     result.get("output_message") or result.get("outputMessage")
                 )
-                if not customer:
-                    # No output: the history's last message is the customer's reply,
-                    # unless it is the agent's own reply sent back.
-                    history = result.get("message_history") or result.get("messageHistory") or []
-                    customer = _customer_messages(history[-1:])
-                    if customer and _echoes_reply(history, response_content):
-                        customer = []
+                # No output is no customer message: the history the platform returns
+                # then ends with the engine's own input, never a new customer turn.
                 conversation_history.extend(customer)
 
                 turn_count += 1

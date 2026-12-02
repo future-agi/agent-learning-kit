@@ -18,8 +18,10 @@ came back with the reply: the next customer message follows directly, and
 OpenAI-format endpoints reject an unanswered tool call or an orphan tool message.
 The platform still gets every tool call and tool response.
 
-The agent is called only when the customer spoke last: a turn that adds no customer
-message ends the conversation.
+The agent is called only when the customer spoke last. A turn with no output adds no
+customer message: the platform's history then ends with the engine's own input, so it
+holds no new customer turn. The conversation ends with a status, "completed" when the
+agent already answered and "failed" when it never could, never left ongoing.
 
 These tests drive CloudEngine._handle_single_execution_inner with a fake API that
 replays those response shapes, and check what the agent receives on every turn.
@@ -115,8 +117,11 @@ class RecordingAgent(AgentWrapper):
         return reply(len(self.calls))["content"]
 
 
+NO_REPLY = "The simulated customer did not reply"
+
+
 def run_conversation(
-    results: list[dict], responses: list | None = None
+    results: list[dict], responses: list | None = None, statuses: list[tuple] = ()
 ) -> tuple[list[dict], FakeApi]:
     engine = CloudEngine(api_key="test-key", secret_key="test-secret")
     engine._using_simulator_attributes = None
@@ -127,7 +132,7 @@ def run_conversation(
 
     # The engine catches its own errors and reports them as a status update; a test
     # whose conversation broke must not pass on whatever was recorded before that.
-    assert engine.api.statuses == []
+    assert engine.api.statuses == list(statuses)
     assert engine.api._results == []
     return agent.calls, engine.api
 
@@ -258,62 +263,37 @@ def test_the_vapi_conversation_alternates_customer_and_agent():
 
 
 @pytest.mark.parametrize(
-    "history",
-    [
-        [customer(1), reply(1), customer(2)],
-        [customer(1, "assistant"), reply(1), customer(2, "assistant")],
-    ],
-    ids=["futureagi", "vapi"],
-)
-def test_without_an_output_the_last_history_message_is_the_customers(history):
-    calls, _ = run_conversation(
-        [
-            initiate(),
-            {"message_history": history},
-            {"chat_ended": True, "message_history": history + [reply(2), customer(3)]},
-        ]
-    )
-
-    assert calls == THREE_TURNS[:2]
-
-
-@pytest.mark.parametrize(
     "result",
     [
-        # The history ends with the agent's reply as the engine sent it.
+        # The platform's shape: the transcript, then the agent's reply as the engine sent it.
         {"message_history": [customer(1), reply(1)]},
+        # The reply sent back has the same words as the customer's last message.
+        {"message_history": [customer(1), {"role": "user", "content": "agent reply 1"}]},
+        # A history ending with a customer-looking message is still not an output.
+        {"message_history": [customer(1), reply(1), customer(2)]},
+        {"message_history": [customer(1, "assistant"), reply(1), customer(2, "assistant")]},
         {"message_history": [customer(1), reply(1), {"role": "tool", "content": "lookup result"}]},
         {"message_history": [customer(1), reply(1), {"role": "user", "content": ""}]},
         {"chat_ended": False},
     ],
-    ids=["echoed-reply", "tool-last", "empty-last", "no-history"],
+    ids=["echoed-reply", "same-words", "futureagi-tail", "vapi-tail", "tool-last", "empty-last", "no-history"],
 )
-def test_without_a_customer_message_the_agent_is_not_called_again(result):
-    calls, api = run_conversation([initiate(), result])
+def test_without_an_output_the_agent_is_not_called_again(result):
+    calls, api = run_conversation([initiate(), result], statuses=[(CALL_ID, "completed", NO_REPLY)])
 
     # The agent was not handed its own reply (or anything else) as the new message:
-    # with nothing from the customer, the conversation ends.
+    # with nothing from the customer, the conversation ends with a status.
     assert calls == [turn(1, U(1))]
     assert [call["messages"] for call in api.sent] == [None, [reply(1)]]
 
 
-def test_without_an_output_a_customer_repeating_the_reply_is_added():
+def test_an_opening_with_no_customer_message_fails_the_call_instead_of_leaving_it_ongoing():
     calls, _ = run_conversation(
-        [
-            initiate(),
-            # The agent's reply as sent, then the customer saying the same words.
-            {"message_history": [customer(1), reply(1), {"role": "user", "content": "agent reply 1"}]},
-            {"chat_ended": True, "output_message": [customer(3)]},
-        ]
+        [{"message_history": [{"role": "system", "content": "simulator note"}]}],
+        statuses=[(CALL_ID, "failed", NO_REPLY)],
     )
 
-    assert calls == [
-        turn(1, U(1)),
-        {
-            "messages": [U(1), A(1), {"role": "user", "content": "agent reply 1"}],
-            "new_message": {"role": "user", "content": "agent reply 1"},
-        },
-    ]
+    assert calls == []
 
 
 LOOKUP = {"id": "call_1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}
