@@ -78,7 +78,9 @@ def materialize_config_resources(root, config_files, directories, secrets, addre
             raise OSError("runtime config would overwrite a source file")
     for relative, resource in config_files.items():
         values = {
-            name: addresses.get(name, value) if value == "{{WORLD_DATABASE_URL}}" else value
+            name: addresses.get(name, value)
+            if value == "{{WORLD_DATABASE_URL}}"
+            else value
             for name, value in resource.values.items()
         }
         for name, alias in resource.secret_aliases.items():

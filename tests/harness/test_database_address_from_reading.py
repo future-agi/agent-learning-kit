@@ -34,7 +34,9 @@ def _store(name: Any = X, kind: Any = "postgres") -> dict[str, Any]:
 
 
 def _job(*saved: str):
-    return authoring._job(connector="auto", with_secrets=bool(saved), secret_aliases=saved)
+    return authoring._job(
+        connector="auto", with_secrets=bool(saved), secret_aliases=saved
+    )
 
 
 def _native_source(tmp_path: Path) -> Path:
@@ -94,27 +96,43 @@ def test_a_native_agents_database_variable_is_the_worlds(
     agent = _process(plan)
     assert agent.environment[name] == WORLD
     assert plan.deferred_agent_settings == ()
-    assert spawning._spawned_environment(agent, tmp_path / "run", values)[name] == WORLD_ADDRESS
+    assert (
+        spawning._spawned_environment(agent, tmp_path / "run", values)[name]
+        == WORLD_ADDRESS
+    )
 
 
 def test_a_public_value_for_the_name_gives_way(tmp_path: Path) -> None:
     source = _native_source(tmp_path)
     (source / "alk.yaml").write_text(
-        f"runtime:\n  environment:\n    {X}: postgresql://public.example/orders\n", encoding="utf-8"
+        f"runtime:\n  environment:\n    {X}: postgresql://public.example/orders\n",
+        encoding="utf-8",
     )
 
-    assert _process(_plan(source, _native_runtime(), data_store=_store())).environment[X] == WORLD
+    assert (
+        _process(_plan(source, _native_runtime(), data_store=_store())).environment[X]
+        == WORLD
+    )
 
 
 @pytest.mark.parametrize("door", [False, True])
-def test_the_agent_waits_for_the_worlds_database_once(tmp_path: Path, door: bool) -> None:
+def test_the_agent_waits_for_the_worlds_database_once(
+    tmp_path: Path, door: bool
+) -> None:
     plan = _plan(_native_source(tmp_path), _native_runtime(), data_store=_store())
     if door:
         from fi.alk.harness.bundle_author_v2 import with_in_process_door
 
         plan = with_in_process_door(
             plan,
-            [{"tool": "lookup", "mode": "import", "module": "agent", "symbol": "lookup"}],
+            [
+                {
+                    "tool": "lookup",
+                    "mode": "import",
+                    "module": "agent",
+                    "symbol": "lookup",
+                }
+            ],
             "python",
         )
 
@@ -139,7 +157,11 @@ def test_each_worlds_database_is_asked_before_its_agent_starts(tmp_path: Path) -
             **body,
             "readiness": [
                 *body["readiness"],
-                {"capability": "database", "timeout_seconds": 5, "interval_seconds": 0.01},
+                {
+                    "capability": "database",
+                    "timeout_seconds": 5,
+                    "interval_seconds": 0.01,
+                },
             ],
             "processes": [
                 *body["processes"][:2],
@@ -152,7 +174,11 @@ def test_each_worlds_database_is_asked_before_its_agent_starts(tmp_path: Path) -
         }
     )
     context = spawning._spawn_context(
-        manifest, bundle_dir=tmp_path, work_directory=tmp_path / "run", runner=runner, prober=prober
+        manifest,
+        bundle_dir=tmp_path,
+        work_directory=tmp_path / "run",
+        runner=runner,
+        prober=prober,
     )
     for world in (0, 1):
         order.clear()
@@ -165,7 +191,13 @@ def test_a_livekit_agents_variable_is_set(tmp_path: Path) -> None:
     source = tmp_path / "source"
     source.mkdir()
     (source / "agent.py").write_text("print('ready')\n", encoding="utf-8")
-    plan = _plan(source, {"language": "python"}, modality="voice", interface="", data_store=_store())
+    plan = _plan(
+        source,
+        {"language": "python"},
+        modality="voice",
+        interface="",
+        data_store=_store(),
+    )
 
     assert _process(plan).environment[X] == WORLD
 
@@ -198,7 +230,10 @@ def test_a_langgraph_agents_variable_is_set(tmp_path: Path) -> None:
     (source / "langgraph.json").write_text(
         json.dumps({"graphs": {"Example": "./graph.py:graph"}}), encoding="utf-8"
     )
-    runtime = {"language": "python", "interface": {"kind": "callable", "protocol": "fi.alk"}}
+    runtime = {
+        "language": "python",
+        "interface": {"kind": "callable", "protocol": "fi.alk"},
+    }
 
     plan = _plan(source, runtime, interface="callable", data_store=_store())
 
@@ -326,8 +361,13 @@ def _compose_source(
         lines = [f"  {name}:", "    build: .", '    command: ["python","agent.py"]']
         if values:
             lines.append("    environment:")
-            lines += [f"      {key}: {json.dumps(value)}" for key, value in values.items()]
-        needs = [*(["postgres"] if database else []), *([also] if also and name == "agent" else [])]
+            lines += [
+                f"      {key}: {json.dumps(value)}" for key, value in values.items()
+            ]
+        needs = [
+            *(["postgres"] if database else []),
+            *([also] if also and name == "agent" else []),
+        ]
         if needs:
             lines.append(f"    depends_on: [{', '.join(needs)}]")
         return "\n".join(lines) + "\n"
@@ -380,12 +420,17 @@ def test_a_compose_agents_database_variable_is_the_worlds(
     values = {name: SAVED} if saved else {}
     source = _compose_source(tmp_path, {name: written.replace("NAME", name)})
 
-    plan = _plan(source, _compose_runtime(agent=[name]), *values, data_store=_store(name))
+    plan = _plan(
+        source, _compose_runtime(agent=[name]), *values, data_store=_store(name)
+    )
 
     agent = _process(plan)
     assert agent.environment[name] == WORLD
     assert agent.depends_on.count("world-db") == 1
-    assert spawning._spawned_environment(agent, tmp_path / "run", values)[name] == WORLD_ADDRESS
+    assert (
+        spawning._spawned_environment(agent, tmp_path / "run", values)[name]
+        == WORLD_ADDRESS
+    )
 
 
 @pytest.mark.parametrize("saved", [False, True])
@@ -395,7 +440,9 @@ def test_a_name_the_compose_file_does_not_list(
 ) -> None:
     source = _compose_source(tmp_path, {"PLAIN": "1"}, also="worker")
 
-    plan = _plan(source, _compose_runtime(**named), *([X] if saved else []), data_store=_store())
+    plan = _plan(
+        source, _compose_runtime(**named), *([X] if saved else []), data_store=_store()
+    )
 
     assert _process(plan, on).environment[X] == WORLD
     other = "agent" if on == "worker" else "worker"
@@ -412,14 +459,18 @@ def test_every_service_that_lists_the_name_is_set(tmp_path: Path) -> None:
         assert _process(plan, name).depends_on.count("world-db") == 1
 
 
-@pytest.mark.parametrize("passed_through", ["      - NAME\n", "      NAME:\n"], ids=["list", "mapping"])
+@pytest.mark.parametrize(
+    "passed_through", ["      - NAME\n", "      NAME:\n"], ids=["list", "mapping"]
+)
 def test_a_service_that_lists_the_name_with_no_value_is_the_one_set(
     tmp_path: Path, passed_through: str
 ) -> None:
     source = _compose_source(tmp_path, {}, also="worker")
     compose = source / "compose.yaml"
     compose.write_text(
-        compose.read_text(encoding="utf-8") + "    environment:\n" + passed_through.replace("NAME", X),
+        compose.read_text(encoding="utf-8")
+        + "    environment:\n"
+        + passed_through.replace("NAME", X),
         encoding="utf-8",
     )
 
@@ -429,7 +480,9 @@ def test_a_service_that_lists_the_name_with_no_value_is_the_one_set(
     assert X not in _process(plan).environment
 
 
-def test_the_tools_servers_own_database_does_not_stand_in_for_the_agents(tmp_path: Path) -> None:
+def test_the_tools_servers_own_database_does_not_stand_in_for_the_agents(
+    tmp_path: Path,
+) -> None:
     # The plan gives a tools server the world's database by itself: the file lists the name nowhere.
     source = _compose_source(tmp_path, {"PLAIN": "1"}, also="tools-api")
 
@@ -448,7 +501,9 @@ def test_a_compose_file_with_no_database_of_its_own(tmp_path: Path) -> None:
     assert agent.depends_on == ["world-db"]
 
 
-def test_a_variable_of_another_name_set_from_the_file_is_not_the_readings(tmp_path: Path) -> None:
+def test_a_variable_of_another_name_set_from_the_file_is_not_the_readings(
+    tmp_path: Path,
+) -> None:
     source = _compose_source(tmp_path, {"OTHER": _OWN, X: _OUTSIDE})
 
     agent = _process(_plan(source, _compose_runtime(), data_store=_store()))
@@ -461,7 +516,9 @@ def test_a_variable_of_another_name_set_from_the_file_is_not_the_readings(tmp_pa
     "written", ["${OTHER}", "${OTHER:?set it}", "${OTHER:-fallback}", "fixed"]
 )
 @pytest.mark.parametrize("saved", [False, True])
-def test_every_other_variable_is_as_it_was(tmp_path: Path, written: str, saved: bool) -> None:
+def test_every_other_variable_is_as_it_was(
+    tmp_path: Path, written: str, saved: bool
+) -> None:
     source = _compose_source(tmp_path, {"OTHER": written})
     values = ["OTHER"] if saved else []
 
@@ -495,7 +552,9 @@ def test_another_name_that_takes_its_value_from_the_name_is_as_it_was(
 
 
 @pytest.mark.parametrize("saved", [(), ("OTHER",), (X,), ("OTHER", X)])
-@pytest.mark.parametrize("written", ["${OTHER}", "${OTHER:-fallback}", "${OTHER:?set it}"])
+@pytest.mark.parametrize(
+    "written", ["${OTHER}", "${OTHER:-fallback}", "${OTHER:?set it}"]
+)
 def test_the_names_own_entry_written_as_another_name(
     tmp_path: Path, written: str, saved: tuple[str, ...]
 ) -> None:
@@ -518,7 +577,9 @@ def test_the_names_own_entry_written_as_another_name(
 # C. Nothing is set.
 
 
-def _is_as_before(tmp_path: Path, store: Any, runtime: dict[str, Any] | None = None) -> None:
+def _is_as_before(
+    tmp_path: Path, store: Any, runtime: dict[str, Any] | None = None
+) -> None:
     tmp_path.mkdir(exist_ok=True)
     source = _native_source(tmp_path)
     runtime = runtime or _native_runtime()
@@ -533,8 +594,23 @@ def _is_as_before(tmp_path: Path, store: Any, runtime: dict[str, Any] | None = N
 @pytest.mark.parametrize(
     "kind",
     [
-        "mysql", "mariadb", "mongodb", "redis", "clickhouse", "sqlite", "in memory", "", "  ",
-        "timescaledb", "supabase", "cockroachdb", "pgvector", "aurora postgresql", "postgresqlite", None, 5,
+        "mysql",
+        "mariadb",
+        "mongodb",
+        "redis",
+        "clickhouse",
+        "sqlite",
+        "in memory",
+        "",
+        "  ",
+        "timescaledb",
+        "supabase",
+        "cockroachdb",
+        "pgvector",
+        "aurora postgresql",
+        "postgresqlite",
+        None,
+        5,
     ],
 )
 def test_another_kind_of_store_sets_nothing(tmp_path: Path, kind: Any) -> None:
@@ -542,16 +618,38 @@ def test_another_kind_of_store_sets_nothing(tmp_path: Path, kind: Any) -> None:
 
 
 @pytest.mark.parametrize(
-    "kind", ["postgres", "postgresql", "PostgreSQL 15", "postgres-16", " Postgres ", "POSTGRES"]
+    "kind",
+    [
+        "postgres",
+        "postgresql",
+        "PostgreSQL 15",
+        "postgres-16",
+        " Postgres ",
+        "POSTGRES",
+    ],
 )
 def test_the_spellings_of_postgres(tmp_path: Path, kind: str) -> None:
-    plan = _plan(_native_source(tmp_path), _native_runtime(), data_store=_store(kind=kind))
+    plan = _plan(
+        _native_source(tmp_path), _native_runtime(), data_store=_store(kind=kind)
+    )
 
     assert _process(plan).environment[X] == WORLD
 
 
 @pytest.mark.parametrize(
-    "name", ["", "  ", "settings.db.url", "get_db()", "DB-URL", f"{X}, OTHER", f"{X} OTHER", "1URL", None, 5]
+    "name",
+    [
+        "",
+        "  ",
+        "settings.db.url",
+        "get_db()",
+        "DB-URL",
+        f"{X}, OTHER",
+        f"{X} OTHER",
+        "1URL",
+        None,
+        5,
+    ],
 )
 def test_what_is_not_one_variable_name_sets_nothing(tmp_path: Path, name: Any) -> None:
     _is_as_before(tmp_path, _store(name))
@@ -565,13 +663,29 @@ def test_no_store_in_the_reading_sets_nothing(tmp_path: Path, store: Any) -> Non
 _KEY_NAMES = sorted(
     CONTROLLER_CONNECTION_NAMES
     | {name for names in credentials._CONNECTOR_REQUIREMENTS.values() for name in names}
-    | {name for names in credentials._LIVEKIT_PROVIDER_CREDENTIALS.values() for name in names}
-    | {name for names in credentials._LIVEKIT_UNREADABLE_KEY_EXTRA.values() for name in names}
+    | {
+        name
+        for names in credentials._LIVEKIT_PROVIDER_CREDENTIALS.values()
+        for name in names
+    }
+    | {
+        name
+        for names in credentials._LIVEKIT_UNREADABLE_KEY_EXTRA.values()
+        for name in names
+    }
 )
 
 
 @pytest.mark.parametrize(
-    "name", ["FI_API_KEY", "PATH", "PYTHONPATH", "ALK_ANYTHING", "HARNESS_PLATFORM_URL", *_KEY_NAMES]
+    "name",
+    [
+        "FI_API_KEY",
+        "PATH",
+        "PYTHONPATH",
+        "ALK_ANYTHING",
+        "HARNESS_PLATFORM_URL",
+        *_KEY_NAMES,
+    ],
 )
 def test_a_name_of_the_environments_own_or_a_providers_key_is_not_set_and_is_said(
     tmp_path: Path, name: str, caplog: pytest.LogCaptureFixture
@@ -582,28 +696,40 @@ def test_a_name_of_the_environments_own_or_a_providers_key_is_not_set_and_is_sai
     assert [name in record.getMessage() for record in caplog.records] == [True]
 
 
-def test_every_name_discovery_itself_knows_is_refused_by_one_guard_or_the_other() -> None:
+def test_every_name_discovery_itself_knows_is_refused_by_one_guard_or_the_other() -> (
+    None
+):
     for name in _KEY_NAMES:
         assert name in CONTROLLER_CONNECTION_NAMES or controller_name_reserved(name)
     for name in ("DATABASE_URL", X):
-        assert name not in CONTROLLER_CONNECTION_NAMES and not controller_name_reserved(name)
+        assert name not in CONTROLLER_CONNECTION_NAMES and not controller_name_reserved(
+            name
+        )
 
 
 @pytest.mark.parametrize("side", ["server_environment", "template_variable"])
 def test_the_local_login_name_is_not_set_and_is_said(
     tmp_path: Path, side: str, caplog: pytest.LogCaptureFixture
 ) -> None:
-    login = {"server_environment": "SERVER_KEY", "template_variable": "CALLER_KEY", side: X}
+    login = {
+        "server_environment": "SERVER_KEY",
+        "template_variable": "CALLER_KEY",
+        side: X,
+    }
     runtime = _native_runtime()
     runtime["interface"] = {
         **runtime["interface"],
         "local_auth": login,
-        "headers_template": {"Authorization": "Bearer {{" + login["template_variable"] + "}}"},
+        "headers_template": {
+            "Authorization": "Bearer {{" + login["template_variable"] + "}}"
+        },
     }
     source = _native_source(tmp_path)
 
     with caplog.at_level(logging.WARNING):
-        assert _body(_plan(source, runtime, data_store=_store())) == _body(_plan(source, runtime))
+        assert _body(_plan(source, runtime, data_store=_store())) == _body(
+            _plan(source, runtime)
+        )
 
     assert [X in record.getMessage() for record in caplog.records] == [True]
 
@@ -611,12 +737,16 @@ def test_the_local_login_name_is_not_set_and_is_said(
 def test_what_the_plan_sets_itself_stays(tmp_path: Path) -> None:
     _is_as_before(tmp_path / "port", _store("PORT"))
     _is_as_before(
-        tmp_path / "tools", _store("LEDGER_URL"), _native_runtime(tool_service=_TOOL_SERVICE)
+        tmp_path / "tools",
+        _store("LEDGER_URL"),
+        _native_runtime(tool_service=_TOOL_SERVICE),
     )
 
 
 # Each runs on what the reading names alone: with no store in it a plan is today's.
-def test_a_compose_file_that_writes_everything_out_gives_the_same_plan(tmp_path: Path) -> None:
+def test_a_compose_file_that_writes_everything_out_gives_the_same_plan(
+    tmp_path: Path,
+) -> None:
     source = _compose_source(tmp_path, {X: _OWN})
 
     assert _body(_plan(source, _compose_runtime(), data_store=_store())) == _body(
@@ -638,21 +768,36 @@ def _with_file(values: dict[str, str], aliases: dict[str, str]) -> dict[str, Any
     "values, aliases, key",
     [
         pytest.param({}, {X: X}, X, id="from-the-saved-value"),
-        pytest.param({}, {"STORE_DSN": X}, "STORE_DSN", id="another-key-from-the-saved-value"),
-        pytest.param({X: "postgresql://public.example/orders"}, {}, X, id="from-the-reading"),
+        pytest.param(
+            {}, {"STORE_DSN": X}, "STORE_DSN", id="another-key-from-the-saved-value"
+        ),
+        pytest.param(
+            {X: "postgresql://public.example/orders"}, {}, X, id="from-the-reading"
+        ),
     ],
 )
 def test_the_config_file_holds_the_worlds_address(
-    tmp_path: Path, values: dict[str, str], aliases: dict[str, str], key: str, saved: bool
+    tmp_path: Path,
+    values: dict[str, str],
+    aliases: dict[str, str],
+    key: str,
+    saved: bool,
 ) -> None:
     kept = {X: SAVED} if saved else {}
-    plan = _plan(_native_source(tmp_path), _with_file({**values, "MODE": "test"}, aliases), *kept, data_store=_store())
+    plan = _plan(
+        _native_source(tmp_path),
+        _with_file({**values, "MODE": "test"}, aliases),
+        *kept,
+        data_store=_store(),
+    )
 
     agent = _process(plan)
     (tmp_path / "run" / "build").mkdir(parents=True)
     environment = spawning._spawned_environment(agent, tmp_path / "run", kept)
 
-    written = (tmp_path / "run" / "world" / "runtime" / "settings.env").read_text(encoding="utf-8")
+    written = (tmp_path / "run" / "world" / "runtime" / "settings.env").read_text(
+        encoding="utf-8"
+    )
     assert dict(line.split("=", 1) for line in written.splitlines()) == {
         key: json.dumps(WORLD_ADDRESS),
         "MODE": '"test"',
@@ -664,7 +809,11 @@ def test_the_config_file_holds_the_worlds_address(
 
 def test_every_other_key_of_the_config_file_is_as_it_was(tmp_path: Path) -> None:
     plan = _plan(
-        _native_source(tmp_path), _with_file({}, {X: X, "TOKEN": "KEY"}), "KEY", X, data_store=_store()
+        _native_source(tmp_path),
+        _with_file({}, {X: X, "TOKEN": "KEY"}),
+        "KEY",
+        X,
+        data_store=_store(),
     )
 
     assert _process(plan).config_files["settings.env"] == RuntimeConfigFile(
@@ -673,8 +822,14 @@ def test_every_other_key_of_the_config_file_is_as_it_was(tmp_path: Path) -> None
 
 
 def test_another_key_with_nothing_saved_is_still_refused(tmp_path: Path) -> None:
-    with pytest.raises(BundleAuthorError, match="runtime_config_target_reference_required"):
-        _plan(_native_source(tmp_path), _with_file({}, {"TOKEN": "KEY"}), data_store=_store())
+    with pytest.raises(
+        BundleAuthorError, match="runtime_config_target_reference_required"
+    ):
+        _plan(
+            _native_source(tmp_path),
+            _with_file({}, {"TOKEN": "KEY"}),
+            data_store=_store(),
+        )
 
 
 # D. What is said.
@@ -695,13 +850,18 @@ def test_the_plan_says_a_saved_value_will_not_be_used(
     with caplog.at_level(logging.WARNING):
         _plan(
             _native_source(tmp_path),
-            _native_runtime(tool_service=_TOOL_SERVICE, required_environment={"tools-api": [X], "agent": [X]}),
+            _native_runtime(
+                tool_service=_TOOL_SERVICE,
+                required_environment={"tools-api": [X], "agent": [X]},
+            ),
             *([X] if saved else []),
             data_store=_store(),
         )
 
     assert _said(caplog) == (
-        [f"plan: the saved value of {X} is not used: the environment sets it to its own database"]
+        [
+            f"plan: the saved value of {X} is not used: the environment sets it to its own database"
+        ]
         if saved
         else []
     )
@@ -709,7 +869,9 @@ def test_the_plan_says_a_saved_value_will_not_be_used(
 
 @pytest.mark.parametrize("exited", [True, False])
 @pytest.mark.parametrize("probed", [True, False])
-@pytest.mark.parametrize("written", ["{{DATABASE_URL}}", "postgresql://public.example/orders"])
+@pytest.mark.parametrize(
+    "written", ["{{DATABASE_URL}}", "postgresql://public.example/orders"]
+)
 def test_a_failed_start_names_what_the_environment_set(
     tmp_path: Path, written: str, probed: bool, exited: bool
 ) -> None:
@@ -724,7 +886,11 @@ def test_a_failed_start_names_what_the_environment_set(
             "started_check": {"log_marker": "ready", "timeout_seconds": 5},
         }
         agent_probe = {**body["readiness"][0], "capability": "agent"}
-        served = {"protocol": "http", "service": "agent", "configuration_name": "AGENT_URL"}
+        served = {
+            "protocol": "http",
+            "service": "agent",
+            "configuration_name": "AGENT_URL",
+        }
         return {
             **body,
             "capabilities": {**body["capabilities"], "agent": served},
