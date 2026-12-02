@@ -7162,16 +7162,18 @@ _DEEPEST = 9000 if _ON_312 else 500
     ],
 )
 def test_a_crafted_python_file_at_the_size_read_is_checked_in_time(root, text):
+    """Measured against the parse of the same text, as the next row is. No commit has been seen
+    failing the ratio: it guards what the parse costs from growing in the check."""
     (root / "crafted.py").write_text(text, encoding="utf-8")
+    model = {"name": "gpt-4o", "setting": "OPENAI_MODEL", "path": "crafted.py", "line": 1}
 
-    problems, _, took = checked(
-        root, {"name": "gpt-4o", "setting": "OPENAI_MODEL", "path": "crafted.py", "line": 1}
-    )
+    parse = min(_took(lambda: parsed(text)) for _ in range(3))
+    check = min(checked(root, model)[2] for _ in range(3))
 
     assert len(text.encode()) <= LARGEST_PARSED_MODULE
-    # Read with the parser, not refused before it: the time is the parse's.
-    assert problems == [not_looked_up("OPENAI_MODEL", 1, "crafted.py")]
-    assert took < BLOCK_SCAN_SECONDS
+    # Read with the parser, not refused before it: the answer is the parse's.
+    assert checked(root, model)[0] == [not_looked_up("OPENAI_MODEL", 1, "crafted.py")]
+    assert check < 20 * parse
 
 
 def test_a_line_of_shown_words_costs_about_what_its_parse_does(root):
