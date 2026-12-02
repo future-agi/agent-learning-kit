@@ -507,7 +507,9 @@ def episode(
         raise TrainerError("give exactly one of index= or task=")
 
     base = _root(base_url)
-    headers = _headers(api_key, secret_key)
+    # A session plays one environment, named when it opens: `/create_session` has no path to carry the name, so Platform
+    # reads it from `X-Deployment`.
+    headers = {**_headers(api_key, secret_key), "X-Deployment": environment}
     client = _Patient(transport or RequestsTransport())
 
     # /create_session is SSE; the session id is the `task_id` event's data.

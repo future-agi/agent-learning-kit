@@ -353,6 +353,16 @@ def test_the_session_header_is_sent_on_every_call() -> None:
     assert created and created[0]["split"] == "train" and created[0]["index"] == 0
 
 
+def test_opening_a_session_names_the_environment_it_will_play() -> None:
+    """`/create_session` has no environment in its path: Platform binds the session by `X-Deployment`."""
+    transport = _Transport()
+    with _open(transport) as open_episode:
+        open_episode.prompt()
+    opening = [h for url, h in zip(transport.urls, transport.headers) if url.endswith("/create_session")]
+    assert opening and opening[0].get("X-Deployment") == "retail-returns"
+    assert all(h.get("X-Deployment") == "retail-returns" for h in transport.headers)
+
+
 def test_tasks_returns_opaque_handles() -> None:
     transport = _Transport()
     handles = tasks(
