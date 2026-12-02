@@ -4148,5 +4148,5 @@ def test_a_receipt_carries_a_text_rehearsal_mode_and_one_without_it_is_unchanged
     assert {k: v for k, v in receipt["call"].items() if k != "mode"} == plain["call"]
     assert receipt["digest"] == whole_object_digest({k: v for k, v in receipt.items() if k != "digest"})
     ResultReceiptDraft.model_validate(receipt)
-    with pytest.raises(Exception):
+    with pytest.raises(ValidationError):
         _passed_receipt(call={**plain["call"], "mode": "audio"})

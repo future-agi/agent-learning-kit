@@ -5986,6 +5986,30 @@ def test_the_end_of_a_text_rehearsal_strips_times_and_names_a_missing_reply() ->
     assert kept is earlier
 
 
+@pytest.mark.parametrize("asked", [False, True])
+def test_the_voice_run_hands_text_rehearsal_to_the_engine(monkeypatch, asked) -> None:
+    import fi.simulate.simulation.engines as engines
+    from fi.simulate.voice import run_voice_simulation
+
+    seen: dict = {}
+
+    class _Engine:
+        async def run(self, **kwargs):
+            seen.update(kwargs)
+            return "report"
+
+    monkeypatch.setattr(engines, "LiveKitEngine", _Engine)
+
+    report = asyncio.run(
+        run_voice_simulation(
+            agent_definition=_agent(), scenario=_scenario(), text_rehearsal=asked
+        )
+    )
+
+    assert report == "report"
+    assert seen["text_rehearsal"] is asked
+
+
 @pytest.mark.parametrize("stop_reason", ["conversation_stalled", "conversation_silence_timeout"])
 def test_a_stall_after_a_lost_caller_line_is_no_reply_not_the_agents(stop_reason) -> None:
     from fi.simulate.simulation.engines.livekit_text import CallerLineSender

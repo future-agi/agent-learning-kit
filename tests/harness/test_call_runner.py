@@ -6005,9 +6005,12 @@ def test_a_job_asking_for_text_rehearsal_reaches_the_call_and_no_other_job_chang
     assert _filter_hosted_voice_params(rehearsed, run_voice_simulation)["text_rehearsal"] is True
 
 
-@pytest.mark.parametrize("run_mode", [None, "text_rehearsal"])
+@pytest.mark.parametrize(
+    "run_mode, did",
+    [(None, None), ("text_rehearsal", "text_rehearsal"), ("text_rehearsal", None)],
+)
 def test_a_text_rehearsal_call_sends_its_mode_and_no_speed_figure(
-    tmp_path: Path, monkeypatch, run_mode
+    tmp_path: Path, monkeypatch, run_mode, did
 ) -> None:
     config = dict(_ALL_CONFIG)
     if run_mode:
@@ -6018,7 +6021,10 @@ def test_a_text_rehearsal_call_sends_its_mode_and_no_speed_figure(
     monkeypatch.setattr(cr, "_target_metrics", lambda _case: dict(reported))
 
     async def place_call(spec):
-        return _report(result_metadata={"stop_reason": "simulator_end_call"})
+        # The engine says the mode only when the call ran in it (not when refused before dialling).
+        return _report(
+            result_metadata={"stop_reason": "simulator_end_call", **({"mode": did} if did else {})}
+        )
 
     outcome = _run(
         cr.CallRunnerImpl(FakeAdapter(), context, place_call=place_call),
@@ -6026,9 +6032,5 @@ def test_a_text_rehearsal_call_sends_its_mode_and_no_speed_figure(
         _runtime(metadata={"livekit_agent_name": "agent-w0"}),
     )
 
-    if run_mode:
-        assert outcome.mode == "text_rehearsal"
-        assert outcome.target_metrics is None
-    else:
-        assert outcome.mode is None
-        assert outcome.target_metrics == reported
+    assert outcome.mode == did
+    assert outcome.target_metrics == (None if run_mode else reported)

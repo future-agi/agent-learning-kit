@@ -5445,7 +5445,14 @@ class CallRunnerImpl:
             ),
             # A text-rehearsal call sends no speed figure of any kind, the provider's included.
             target_metrics=None if text_rehearsal else _target_metrics(case),
-            mode=TEXT_REHEARSAL if text_rehearsal else None,
+            # What the call did: the engine says the mode only when it ran in it.
+            mode=(
+                TEXT_REHEARSAL
+                if case is not None
+                and case.result is not None
+                and case.result.metadata.get("mode") == TEXT_REHEARSAL
+                else None
+            ),
             evidence_collected=collected,
             world_actions=tuple(acted),
             duplicates=tuple(duplicates),
