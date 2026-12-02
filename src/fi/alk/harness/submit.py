@@ -318,7 +318,8 @@ async def submit(*, source: Path, out: Path, name: str, count: int,
             if _get(checked, 'preflight_status') != 'passed':
                 raise SubmitError(step)
         step = 'create_job'
-        if existing:
+
+        async def start_run(env_id, version_id):
             def run_environment():
                 try:
                     return environments.run(env_id, agent_version_id=version_id,
@@ -339,9 +340,12 @@ async def submit(*, source: Path, out: Path, name: str, count: int,
                 # A new agent version is checked with the environment before it can run.
                 print(f'Waiting for the platform to check this agent version with the environment (job {check}).')
                 if await _until_terminal(jobs, check) is None:
-                    raise SubmitError(step)
+                    raise SubmitError('create_job')
                 created = run_environment()
-            job_id = _component(_get(created, 'job_id'))
+            return _component(_get(created, 'job_id'))
+
+        if existing:
+            job_id = await start_run(env_id, version_id)
         else:
             payload = dict(agent={'connector': 'auto', 'secret_refs': file_refs},
                            artifacts={'level': 'full'}, source=job_source,
@@ -373,6 +377,24 @@ async def submit(*, source: Path, out: Path, name: str, count: int,
             raise SubmitError(step)
         if document['status']['state'] != 'completed':
             raise SubmitError(step)
+        if not existing and not document.get('receipts') and document.get('scenarios'):
+            # A new environment's first job only sets it up and registers its scenarios; they
+            # run as a second job on that environment, exactly as a rerun does.
+            print(f'Environment "{name}" is set up; its scenarios are now running.')
+            step = 'create_job'
+            created_env = next((env for env in environments.list() if _get(env, 'name') == name), None)
+            if created_env is None:
+                raise SubmitError(step)
+            env_id = _get(created_env, 'id')
+            versions = environments.versions.list(env_id)
+            default = next((v for v in _get(versions, 'agent') or [] if _get(v, 'is_default')), None)
+            if default is None:
+                raise SubmitError(step)
+            job_id = await start_run(env_id, _get(default, 'id'))
+            step = 'wait'
+            document = await _until_terminal(jobs, job_id)
+            if document is None or document['status']['state'] != 'completed':
+                raise SubmitError(step)
         if not document.get('receipts'):
             raise SubmitError(step, 'the platform job completed without running any scenarios')
         step = 'download'

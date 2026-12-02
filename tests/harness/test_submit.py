@@ -578,3 +578,91 @@ def test_rerun_explains_environment_still_building(source, tmp_path, capsys, sta
     assert 'private-provider-key' not in output.out + output.err
     assert 'create' not in fake.calls and 'get' not in fake.calls
     assert not (tmp_path / 'out').exists()
+
+
+class NewEnvironmentFake(Fake):
+    """The platform's first job on a new environment sets it up and registers its scenarios
+    without running them; the run is a second job on that environment."""
+
+    def __init__(self, *, run_receipts=None):
+        super().__init__()
+        self.created = False
+        self.checked_version = 'old'
+        self.run_receipts = run_receipts if run_receipts is not None else [
+            {'scenario_key': 'case-1', 'status': 'passed'},
+            {'scenario_key': 'case-2', 'status': 'failed'},
+        ]
+
+    def environments(self):
+        return [NS(id='env-1', name='agent')] if self.created else []
+
+    def create(self, **kwargs):
+        super().create(**kwargs)
+        self.created = True
+        return {'job': {'job_id': 'setup-1'}}
+
+    def run_environment(self, id, *, agent_version_id, idempotency_key):
+        super().run_environment(id, agent_version_id=agent_version_id, idempotency_key=idempotency_key)
+        return NS(job_id='job-1', environment_id=id)
+
+    def get(self, id):
+        self.calls.append(f'get:{id}')
+        if id == 'setup-1':
+            return {'job': {'job_id': id, 'run_id': 'setup-run', 'test_execution_id': None},
+                    'status': {'state': 'completed', 'failed_scenarios': 0},
+                    'scenarios': [{'scenario_key': 'case-1', 'status': 'registered'},
+                                  {'scenario_key': 'case-2', 'status': 'registered'}],
+                    'receipts': []}
+        assert id == 'job-1'
+        failed = sum(r['status'] != 'passed' for r in self.run_receipts)
+        return {'job': {'job_id': id, 'run_id': 'run-1', 'test_execution_id': 'execution-1'},
+                'status': {'state': 'completed', 'failed_scenarios': failed},
+                'receipts': self.run_receipts}
+
+
+def test_new_environment_sets_up_then_runs_and_downloads_the_run(source, tmp_path, capsys):
+    fake = NewEnvironmentFake()
+
+    assert run(source, tmp_path, fake) == 2
+
+    assert fake.calls == ['upload_sources', 'create', 'get:setup-1', 'run', 'get:job-1', 'download']
+    assert fake.run_version == 'old'
+    assert 'is set up; its scenarios are now running' in capsys.readouterr().out
+    out = tmp_path / 'out'
+    assert json.loads((out / 'job.json').read_text())['job_id'] == 'job-1'
+    assert [r['scenario_key'] for r in json.loads((out / 'runs.json').read_text())] == ['case-1', 'case-2']
+    assert (out / 'runs/run-1/case-2/result.json').is_file()
+
+
+def test_count_sets_up_the_suite_the_run_executes(source, tmp_path):
+    fake = NewEnvironmentFake()
+
+    async def bounded():
+        return await asyncio.wait_for(module.submit(
+            source=source, out=tmp_path / 'out', name='agent', count=5,
+            interactive=False, client=fake), timeout=1)
+
+    asyncio.run(bounded())
+
+    assert fake.payload['scenario_count'] == 5
+    assert 'run' in fake.calls
+
+
+def test_a_run_job_that_ran_nothing_is_still_an_error(source, tmp_path, capsys):
+    fake = NewEnvironmentFake(run_receipts=[])
+
+    assert run(source, tmp_path, fake) == 1
+
+    assert 'completed without running any scenarios' in capsys.readouterr().err
+    assert fake.calls.count('run') == 1
+    assert not (tmp_path / 'out').exists()
+
+
+def test_existing_environment_still_takes_one_job(source, tmp_path):
+    fake = Fake(existing=True)
+    fake.checked_version = None
+
+    assert run(source, tmp_path, fake) in (0, 2)
+
+    assert fake.calls.count('run') == 1
+    assert 'create' not in fake.calls
