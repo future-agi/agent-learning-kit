@@ -7191,6 +7191,28 @@ def _took(work):
     return time.perf_counter() - started
 
 
+def test_a_save_parses_the_cited_python_file_once(tmp_path, root, monkeypatch):
+    # In this process, so the parses can be counted; the model is checked twice in this save.
+    (root / "llm.py").write_text(_CALL + "\n", encoding="utf-8")
+    server = contract_tools(tmp_path / "out", source_root=root, save_checks="thread")
+    tool = next(one for one in server.tools if one.name == "submit_contract")
+    model = {**WITH_OPENAI, "path": "llm.py", "line": 1}
+
+    def submit():
+        return asyncio.run(
+            tool.handler(payload(hard_constraints=["Be polite."], model=model))
+        )
+
+    assert submit().get("is_error")
+    parses = []
+    parse = model_citation.parsed
+    monkeypatch.setattr(model_citation, "parsed", lambda text: parses.append(1) or parse(text))
+    submit()
+
+    assert saved(tmp_path / "out").get("model") is None
+    assert len(parses) == 1
+
+
 def test_a_real_file_at_the_size_read_is_saved_in_time(tmp_path, root):
     source = Path(model_citation.__file__).read_text(encoding="utf-8")
     lines = source.split("\n")

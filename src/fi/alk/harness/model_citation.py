@@ -1737,6 +1737,7 @@ def model_problems(
     *,
     beside: str = "",
     resolved_paths: dict[str, Path | None] | None = None,
+    trees: dict[bytes, ast.Module | None] | None = None,
 ) -> list[str]:
     """Problems with contract.model, checked against the cited line. On success, strips name,
     provider and setting and stores path as the resolved file relative to the root, in POSIX
@@ -1752,7 +1753,8 @@ def model_problems(
     (model="gpt-4o") is read beside the model, not as it, and is refused. ``beside`` is a name
     refused with the setting: when the statement writes it as a value, the setting is refused
     too. ``resolved_paths`` keeps where each path resolved, so a second check in the same save
-    resolves nothing again."""
+    resolves nothing again, and ``trees`` keeps the syntax tree of each Python file's bytes, so it
+    parses nothing again."""
     model = contract.model
     if model is None:
         return []
@@ -1923,7 +1925,10 @@ def model_problems(
         enclosing = _enclosing_statement(
             lines, model.line - 1, block_open_before(lines, first, **opens), scan
         )
-        tree = _python_tree(raw) if suffix in (".py", ".pyi", ".pyw") else None
+        tree = None
+        if suffix in (".py", ".pyi", ".pyw"):
+            trees = {} if trees is None else trees
+            tree = trees[raw] = trees[raw] if raw in trees else _python_tree(raw)
         places = tree and _shown_places(tree, lines, model.line)
         if places:
             shown, heads = places
