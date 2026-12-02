@@ -16,9 +16,12 @@ raw contracts:
 ``ToolEntry.mode`` is NOT the signal. An ``import`` tool is certified once its handler is
 compiled into the bundle, so mode alone says nothing about whether a trainer can drive it.
 
-``ToolCertificationReport.serves_external_driver`` is the authority; this script only walks
-a tree of reports and prints the verdicts. Use it to pick pilot candidates before paying
-for a live sweep, and see ``external_driver_blockers`` for the per-tool reasons.
+``ToolCertificationReport.serves_external_driver`` is the authority for a bundle's sealed
+handlers; this script only walks a tree of reports and prints the verdicts. Use it to pick pilot
+candidates before paying for a live sweep, and see ``external_driver_blockers`` for the per-tool
+reasons. ``drivable_tools`` widens that rule per tool once a runtime's endpoints are known: a
+``service`` tool behind the tool proxy and an MCP Toolbox tool are drivable too. The self-check
+pins both.
 
 Usage:
     python scripts/audit_rl_tool_reachability.py <path-or-dir>...
@@ -175,7 +178,56 @@ def self_check() -> None:
     assert not ToolCertificationReport.create([]).serves_external_driver
     assert not ToolCertificationReport.create([]).external_driver_blockers
 
+    drivable_check()
     print("self-check: all assertions passed")
+
+
+def drivable_check() -> None:
+    """One case per class of tool: what `drivable_tools` says a trainer can play, and why not otherwise."""
+    import tempfile
+
+    from fi.alk.harness.contract import AgentContract
+    from fi.alk.harness.process_runtime import RuntimeEndpoint
+    from fi.alk.harness.tool_certification import certify_tool_inventory, drivable_tools
+
+    def entry(tool: str, mode: str, **fields: str) -> dict[str, str]:
+        return {"tool": tool, "mode": mode, "module": "agent", "callable": tool, **fields}
+
+    entries = [
+        entry("sealed", "import"),
+        entry("unsealed", "import"),
+        entry("route", "service", endpoint="/route", method="POST"),
+    ]
+    contract = AgentContract.model_validate(
+        {
+            "agent": "audit",
+            "real_use_cases": ["audit"],
+            "tools": [{"name": one["tool"]} for one in entries],
+            "tool_entrypoints": entries,
+        }
+    )
+    proxy = {"tool_proxy": RuntimeEndpoint(capability="tool_proxy", protocol="http", address="http://127.0.0.1:1")}
+    with tempfile.TemporaryDirectory() as root:
+        (Path(root) / "handlers").mkdir()
+        (Path(root) / "handlers" / "sealed.py").write_text("pass\n")
+        sealed = certify_tool_inventory(contract, Path(root), external_provider=False)
+        provider = certify_tool_inventory(contract, Path(root), external_provider=True)
+        native = certify_tool_inventory(contract, Path(root), external_provider=False, native_observation=True)
+
+    built = drivable_tools(contract, sealed, proxy)
+    assert built["sealed"] is None, "a compiled handler runs in the world we own"
+    assert built["route"] is None, "a service route behind the tool proxy is served"
+    assert "handler is absent" in built["unsealed"], "an import with no handler runs only in the agent"
+    assert "no tool proxy" in drivable_tools(contract, sealed, {})["route"], "no proxy, nothing serves the route"
+    # A provider job's backend route is the backend's, not the provider agent's; its other tools are the provider's.
+    owned = drivable_tools(contract, provider, proxy)
+    assert owned["route"] is None and "provider agent" in owned["sealed"]
+    # Compose native observation executes nothing here.
+    assert all(
+        "observed only in agent responses" in why
+        for name, why in drivable_tools(contract, native, {}).items()
+        if name != "route"
+    )
 
 
 def main() -> int:

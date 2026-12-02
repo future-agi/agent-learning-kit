@@ -13,12 +13,15 @@ import re
 from enum import Enum
 from pathlib import Path
 from collections.abc import Mapping
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .contract import AgentContract, runtime_owns_tools
 from .world_door import READ_METHODS
+
+if TYPE_CHECKING:
+    from .process_runtime import RuntimeEndpoint
 
 TOOL_CERTIFICATION_SCHEMA_VERSION = "futureagi.tool-certification.v1"
 
@@ -217,6 +220,16 @@ def _library_the_app_depends_on(source: Path, package: str, found: list[Path]) -
     return False
 
 
+def _http_seam(matches: list[Any]) -> bool:
+    """Whether a tool's one entrypoint is an HTTP route of the repository's own backend: the provider calls that route,
+    but the backend serves it, so the provider agent does not own the tool."""
+    return (
+        len(matches) == 1
+        and matches[0].mode == "service"
+        and bool((matches[0].endpoint or matches[0].service) and matches[0].method)
+    )
+
+
 def certify_tool_inventory(
     contract: AgentContract,
     bundle_dir: Path,
@@ -239,7 +252,7 @@ def certify_tool_inventory(
     results: list[ToolCertification] = []
     for tool in contract.tools:
         matches = entries.get(tool.name, [])
-        if external_provider:
+        if external_provider and not _http_seam(matches):
             results.append(
                 ToolCertification(
                     tool=tool.name,
@@ -405,6 +418,38 @@ def certify_tool_inventory(
 
 
 
+def drivable_tools(
+    contract: AgentContract, certification: ToolCertificationReport, endpoints: Mapping[str, RuntimeEndpoint]
+) -> dict[str, str | None]:
+    """Each contract tool, mapped to None when a driver outside the agent can play it and otherwise to why not.
+
+    Drivable: a tool whose sealed handler runs in a world we own (`serves_external_driver`'s own rule), a `service` tool
+    whose route the runtime's tool proxy fronts, and a tool the runtime's MCP Toolbox serves (`service_endpoints`, the
+    rule a live proof plays by). Everything else runs inside the agent's own process or the provider's: playing it
+    would be acknowledged with nothing changed in the world."""
+    from .live_proof import service_endpoints, served_by_toolbox
+
+    rows = {row.tool: row for row in certification.tools}
+    blocked = {row.tool for row in certification.external_driver_blockers}
+    routes = service_endpoints(contract, endpoints, served_by_toolbox(endpoints))
+    verdicts: dict[str, str | None] = {}
+    for name in sorted(contract.tool_names()):
+        row = rows.get(name)
+        if row is None:
+            verdicts[name] = "the tool certification has no row for it"
+        elif name not in blocked:
+            verdicts[name] = None
+        elif row.availability is ToolAvailability.REJECTED:
+            verdicts[name] = row.reason
+        elif name not in routes:
+            verdicts[name] = f"{row.reason}; no tool proxy or MCP Toolbox in the runtime serves it"
+        elif "{" in routes[name]:
+            verdicts[name] = f"its route {routes[name]} takes a path parameter, which only a handler could fill"
+        else:
+            verdicts[name] = None
+    return verdicts
+
+
 def compare_declared_tables(
     report: ToolCertificationReport, contract: AgentContract, proofs: Mapping[str, Any]
 ) -> tuple[ToolCertificationReport, list[str]]:
@@ -452,4 +497,5 @@ __all__ = [
     "ToolProbeMode",
     "certify_tool_inventory",
     "compare_declared_tables",
+    "drivable_tools",
 ]
