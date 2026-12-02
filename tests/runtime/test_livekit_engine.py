@@ -5854,7 +5854,9 @@ def test_text_rehearsal_of_a_phone_agent_is_refused_before_any_dial(monkeypatch)
     assert not [call for call in calls if call[0] in {"sip_dial", "create_room", "dispatch"}]
 
 
-def test_a_text_rehearsal_with_no_reply_ends_with_its_own_reason(monkeypatch) -> None:
+def test_a_text_rehearsal_our_caller_ended_before_any_line_keeps_the_usual_ending(
+    monkeypatch,
+) -> None:
     calls: list = []
     engine = _install_engine_fakes(monkeypatch, calls)
 
@@ -5872,13 +5874,11 @@ def test_a_text_rehearsal_with_no_reply_ends_with_its_own_reason(monkeypatch) ->
         )
     )
 
+    # No line of ours went out, so a missing reply explains nothing: the ending is a spoken call's.
     result = report.results[0]
-    failure = result.metadata["failure"]
-    assert result.metadata["status"] == CaseStatus.FAILED.value
-    assert failure["code"] == "text_rehearsal_no_reply"
-    assert failure["stage"] == FailureStage.RUNNING.value
-    assert failure["retryable"] is False
-    assert failure["details"]["caller_lines_sent"] == "0"
+    assert result.metadata["stop_reason"] == "simulator_end_call"
+    assert result.metadata["status"] == CaseStatus.COMPLETED.value
+    assert "failure" not in result.metadata
     assert result.metadata["mode"] == "text_rehearsal"
 
 
@@ -5952,7 +5952,7 @@ def test_the_end_of_a_text_rehearsal_names_a_missing_reply_and_a_lost_line() -> 
     lines.sent = 2
 
     outcome = livekit._text_rehearsal_end(
-        None, stop_reason="max_duration", replied=False, caller_lines=lines
+        None, stop_reason="timeout", replied=False, caller_lines=lines
     )
     assert outcome is not None and outcome.failure is not None
     assert outcome.status == CaseStatus.FAILED
@@ -5967,7 +5967,7 @@ def test_the_end_of_a_text_rehearsal_names_a_missing_reply_and_a_lost_line() -> 
 
     lines.errors.append("caller_line:RuntimeError")
     lost = livekit._text_rehearsal_end(
-        None, stop_reason="max_duration", replied=False, caller_lines=lines
+        None, stop_reason="timeout", replied=False, caller_lines=lines
     )
     assert lost is not None and lost.failure is not None
     assert lost.failure.code == "text_rehearsal_line_not_sent"
@@ -5977,7 +5977,7 @@ def test_the_end_of_a_text_rehearsal_names_a_missing_reply_and_a_lost_line() -> 
     }
 
     # A reply came, or the person stopped the call: the usual ending decides.
-    for stop_reason, replied in (("max_duration", True), ("user_canceled", False)):
+    for stop_reason, replied in (("timeout", True), ("user_canceled", False)):
         kept = livekit._text_rehearsal_end(
             None, stop_reason=stop_reason, replied=replied, caller_lines=lines
         )
@@ -6138,6 +6138,52 @@ def test_a_greeting_alone_is_not_a_reply_to_the_caller() -> None:
     assert outcome is not None and outcome.failure is not None
     assert outcome.failure.code == "text_rehearsal_no_reply"
     assert outcome.failure.details == {"caller_lines_sent": "1"}
+
+
+@pytest.mark.parametrize(
+    "stop_reason",
+    [
+        "room_disconnected",
+        "target_disconnected",
+        "session_closed",
+        "monitor_failed",
+        "simulator_end_call",
+    ],
+)
+def test_a_call_that_ends_for_another_reason_keeps_its_usual_ending(
+    stop_reason,
+) -> None:
+    from fi.simulate.simulation.engines.livekit_text import CallerLineSender
+
+    lines = CallerLineSender(lambda _text: asyncio.sleep(0))
+    lines.sent = 2
+
+    kept = livekit._text_rehearsal_end(
+        None, stop_reason=stop_reason, replied=False, caller_lines=lines
+    )
+    assert kept is None
+
+    lines.errors.append("caller_line:RuntimeError")
+    kept = livekit._text_rehearsal_end(
+        None, stop_reason=stop_reason, replied=False, caller_lines=lines
+    )
+    assert kept is None
+
+
+@pytest.mark.parametrize("stop_reason", ["conversation_stalled", "timeout"])
+def test_no_line_of_ours_sent_is_not_a_missing_reply(stop_reason) -> None:
+    from fi.simulate.simulation.engines.livekit_text import CallerLineSender
+
+    captured = [{"content": "Hello, thanks for calling."}]
+    lines = CallerLineSender(lambda _text: asyncio.sleep(0), heard=lambda: len(captured))
+
+    kept = livekit._text_rehearsal_end(
+        None, stop_reason=stop_reason, replied=lines.answered(), caller_lines=lines
+    )
+    assert kept is None
+    assert livekit._text_rehearsal_end(
+        None, stop_reason=stop_reason, replied=False, caller_lines=None
+    ) is None
 
 
 def test_a_segment_that_never_reaches_the_gate_strands_no_reply() -> None:

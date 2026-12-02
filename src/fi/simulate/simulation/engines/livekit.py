@@ -5463,6 +5463,8 @@ _TARGET_ENDED_STOP_REASONS = frozenset(
 
 
 _STALLED = frozenset({"conversation_stalled", "conversation_silence_timeout"})
+# The only endings a missing reply explains: the call stalled or ran out of time.
+_UNANSWERED = _STALLED | {"timeout"}
 
 
 def _text_rehearsal_end(
@@ -5474,11 +5476,14 @@ def _text_rehearsal_end(
 ) -> "_CaseOutcome | None":
     """A text-rehearsal call's own ending. No reply to any line of ours is not the agent failing
     the scenario, and retrying cannot change it. A line of ours that was lost before the agent
-    answered, or before it stalled, is our failure and can be tried again."""
-    if outcome is not None or stop_reason == "user_canceled":
+    answered, or before it stalled, is our failure and can be tried again. Any other ending, and
+    a call where no line of ours went out, keeps the usual ending, as on a spoken call."""
+    if outcome is not None or stop_reason not in _UNANSWERED:
         return outcome
-    sent = str(caller_lines.sent if caller_lines else 0)
-    errors = caller_lines.errors if caller_lines else []
+    if not caller_lines or not (caller_lines.sent or caller_lines.errors):
+        return outcome
+    sent = str(caller_lines.sent)
+    errors = caller_lines.errors
     if errors and (not replied or stop_reason in _STALLED):
         return _failure_outcome(
             TestCaseStatus.FAILED,
