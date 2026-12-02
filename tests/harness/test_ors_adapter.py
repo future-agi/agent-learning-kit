@@ -304,6 +304,55 @@ def test_an_undeclared_argument_is_input_validation() -> None:
     assert door.calls == []
 
 
+class _TypedCatalogue(_Catalogue):
+    """A release whose tool declares its argument types and which ones it requires."""
+
+    def published(self):
+        schema = {
+            "type": "object",
+            "properties": {"category": {"type": "string", "description": "Footwear or Apparel"},
+                           "limit": {"type": "integer"}},
+            "required": ["category"],
+        }
+        return [PublicTool("get_return_policy", "The policy for a category", ("category", "limit"), schema)]
+
+
+def _typed_episode(door: _Door) -> Episode:
+    return Episode(episode_id="ep-1", prompt="Help.", door=door, catalogue=_TypedCatalogue())  # type: ignore[arg-type]
+
+
+def test_published_tools_carry_the_releases_own_argument_schema() -> None:
+    body = tools_response(_typed_episode(_Door()).observe().tools)["tools"][0]
+    assert body["input_schema"]["required"] == ["category"]
+    assert body["input_schema"]["properties"]["category"]["type"] == "string"
+
+
+def test_a_missing_required_argument_is_named_and_nothing_runs() -> None:
+    door = _Door()
+    session = _new(SessionStore())
+    create_episode(session, _typed_episode(door))
+    body = _result(_call(session, name="get_return_policy", arguments={}, task_id="t1"))
+    assert body == {"ok": False, "error": "'get_return_policy' needs the argument category", "reason": "input_validation"}
+    assert door.calls == []
+
+
+def test_a_wrongly_typed_argument_is_named_and_nothing_runs() -> None:
+    door = _Door()
+    session = _new(SessionStore())
+    create_episode(session, _typed_episode(door))
+    body = _result(_call(session, name="get_return_policy", arguments={"category": 31}, task_id="t1"))
+    assert body["reason"] == "input_validation"
+    assert body["error"] == "'get_return_policy' argument category must be a string"
+    assert door.calls == []
+
+
+def test_a_finished_episode_says_how_it_ended() -> None:
+    session = _new(SessionStore())
+    create_episode(session, _episode())
+    body = _result(_terminal(session))
+    assert body["output"]["metadata"]["futureagi_grading"]["ended"] == "completed"
+
+
 def test_a_refused_action_reports_a_code_and_no_output() -> None:
     door = _Door(Outcome(outcome="refused", status=403, refusal_code="not_permitted"))
     store = SessionStore()

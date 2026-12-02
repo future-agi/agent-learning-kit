@@ -93,6 +93,37 @@ class PublicTool:
     name: str
     description: str = ""
     arguments: tuple[str, ...] = ()
+    # The release's own JSON schema for the arguments (types, descriptions, which are required).
+    # None when the release declares only names.
+    schema: Mapping[str, Any] | None = None
+
+
+_JSON_TYPES: dict[str, tuple[type, ...]] = {
+    "string": (str,),
+    "integer": (int,),
+    "number": (int, float),
+    "boolean": (bool,),
+    "array": (list, tuple),
+    "object": (dict,),
+}
+
+
+def argument_problem(tool: PublicTool, arguments: Mapping[str, Any]) -> str | None:
+    """What is wrong with the arguments against the tool's published schema, in words a model can
+    act on, or None. Only the shape the release itself publishes is checked, never world state."""
+    schema = tool.schema or {}
+    missing = [name for name in schema.get("required") or () if name not in arguments]
+    if missing:
+        return f"{tool.name!r} needs the argument {', '.join(missing)}"
+    for name, value in arguments.items():
+        wanted = str(((schema.get("properties") or {}).get(name) or {}).get("type") or "")
+        kinds = _JSON_TYPES.get(wanted)
+        # A bool is an int in Python; it is not one in JSON.
+        if kinds and (not isinstance(value, kinds) or (isinstance(value, bool) and wanted != "boolean")):
+            if value is None:
+                continue
+            return f"{tool.name!r} argument {name} must be {'an' if wanted[0] in 'aeiou' else 'a'} {wanted}"
+    return None
 
 
 @dataclass(frozen=True)
@@ -399,6 +430,9 @@ class Episode:
                 raise ToolNotPermitted(
                     f"{tool!r} does not declare the argument(s) {', '.join(unknown)}"
                 )
+        problem = argument_problem(declared, arguments)
+        if problem:
+            raise ToolNotPermitted(problem)
 
     def _call_for(self, tool: str, arguments: Mapping[str, Any], action_id: str) -> ToolCall:
         """The world call for one action, with identity this layer vouches for.

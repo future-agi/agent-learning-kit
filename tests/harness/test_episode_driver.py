@@ -202,9 +202,10 @@ def test_a_refused_message_is_not_recorded_as_said() -> None:
 
 
 def test_the_observation_exposes_no_routes_or_effects() -> None:
-    """A published tool is a name, a description and argument names. Nothing operational."""
+    """A published tool is a name, a description, argument names and their schema (types,
+    descriptions, which are required). Nothing operational: no route, service or effect."""
     fields = set(PublicTool.__dataclass_fields__)
-    assert fields == {"name", "description", "arguments"}
+    assert fields == {"name", "description", "arguments", "schema"}
     observation = _episode().observe()
     assert {tool.name for tool in observation.tools} == {"look_up_order", "refund", "say"}
 

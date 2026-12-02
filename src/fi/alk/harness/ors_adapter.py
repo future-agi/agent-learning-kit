@@ -192,6 +192,25 @@ def terminal_tool_name(published: Iterable[str]) -> str:
     return name
 
 
+def _input_schema(tool: PublicTool) -> dict[str, Any]:
+    """The tool's arguments as the release declares them: types, descriptions and which are
+    required, so a trainer's model can call it right first time. Names only when the release
+    declares nothing more."""
+    schema = tool.schema or {}
+    properties = schema.get("properties") or {}
+    out: dict[str, Any] = {
+        "type": "object",
+        "properties": {
+            name: {k: v for k, v in dict(properties.get(name) or {}).items() if k in ("type", "description", "enum", "items")}
+            for name in tool.arguments
+        },
+    }
+    required = [name for name in schema.get("required") or () if name in tool.arguments]
+    if required:
+        out["required"] = required
+    return out
+
+
 def tools_response(tools: Sequence[PublicTool]) -> dict[str, Any]:
     """`ListToolsOutput`: the published tools and the terminal tool.
 
@@ -206,10 +225,7 @@ def tools_response(tools: Sequence[PublicTool]) -> dict[str, Any]:
             {
                 "name": tool.name,
                 "description": tool.description,
-                "input_schema": {
-                    "type": "object",
-                    "properties": {name: {} for name in tool.arguments},
-                },
+                "input_schema": _input_schema(tool),
             }
             for tool in tools
         ],
@@ -353,7 +369,9 @@ def run_tool_error(error: str, reason: str | None = None) -> dict[str, Any]:
     return {"ok": False, "error": error, "reason": reason}
 
 
-def terminal_output(decision: Decision, blocks: Sequence[Mapping[str, Any]] = ()) -> dict[str, Any]:
+def terminal_output(
+    decision: Decision, blocks: Sequence[Mapping[str, Any]] = (), *, ended: str | None = None
+) -> dict[str, Any]:
     """The terminal tool's result: the reward, `finished`, and what the reward means.
 
     `reward` is null for an ungraded trial. A client reading only the standard's fields sees
@@ -362,7 +380,8 @@ def terminal_output(decision: Decision, blocks: Sequence[Mapping[str, Any]] = ()
     """
     return run_tool_success(
         [dict(block) for block in blocks],
-        metadata={GRADING_FIELD: grading_status(decision)},
+        # How the episode stopped (completed, step_limit, customer_done, ...), apart from its verdict.
+        metadata={GRADING_FIELD: {**grading_status(decision), **({"ended": ended} if ended else {})}},
         reward=reward_for(decision),
         finished=True,
     )
@@ -460,10 +479,10 @@ def _finish(
     Freeze before grading so nothing lands between the two, and mark finished only once grading
     returned: a grader that raised leaves the episode gradable through the terminal tool.
     """
-    episode.freeze()
+    ended = episode.freeze().end_reason
     decision = grade(episode) or _UNGRADED
     session.finished = True
-    return terminal_output(decision, blocks)
+    return terminal_output(decision, blocks, ended=getattr(ended, "value", ended))
 
 
 def _emit(encoded: str) -> Iterator[str]:

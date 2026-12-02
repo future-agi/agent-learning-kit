@@ -106,7 +106,24 @@ class BackendStarting(TrainerError):
         self.retry_after = retry_after
 
 
+class CapacityFull(BackendStarting):
+    """The front door said 429 with a Retry-After: every sandbox the organization may hold is in use.
+
+    The session was refused, not queued, and nothing ran; waiting and asking again is the whole
+    remedy, so it is waited out exactly as a booting sandbox is.
+    """
+
+    def __init__(self, retry_after: float = _DEFAULT_RETRY_AFTER) -> None:
+        super().__init__(retry_after)
+        self.args = ("no capacity right now; retrying after Retry-After",)
+
+
 def _starting(status: int, headers: Mapping[str, str]) -> BackendStarting | None:
+    if status == 429 and headers.get("Retry-After"):
+        try:
+            return CapacityFull(float(headers["Retry-After"]))
+        except ValueError:
+            return CapacityFull()
     if status != 503 or headers.get("X-Backend-State", "").lower() != "starting":
         return None
     try:
@@ -123,6 +140,9 @@ class ToolResult:
     ok: bool
     output: Any = None
     error: str | None = None
+    # Why it was refused when the service says: "input_validation" (fix the call), "not_found"
+    # (no such tool), "episode_finished"; None for a refusal by the world's own rules.
+    reason: str | None = None
     # The episode ended on this action (the simulated person left the conversation). Its
     # reward is already decided: call `finish()` to collect it.
     finished: bool = False
@@ -143,6 +163,8 @@ class EpisodeResult:
     # Each sub-goal's outcome (True, False, or None when undecided), to shape your own signal from. Not the reward:
     # the reward is ``reward``, and these never change it.
     sub_goals: Mapping[str, bool | None] | None = None
+    # How the episode stopped, apart from its verdict: "completed", "step_limit", "customer_done", ...
+    ended: str | None = None
 
     @property
     def usable(self) -> bool:
@@ -412,7 +434,12 @@ class Episode:
         """A `RunToolOutput` as the participant sees it. The tool's own result rides in a text
         block as JSON, so it is decoded back to the value the tool returned."""
         if not payload.get("ok"):
-            return ToolResult(tool=tool, ok=False, error=str(payload.get("error") or "refused"))
+            return ToolResult(
+                tool=tool,
+                ok=False,
+                error=str(payload.get("error") or "refused"),
+                reason=payload.get("reason"),
+            )
         body = payload.get("output") or {}
         blocks = body.get("blocks") or []
         text = "\n".join(str(b.get("text") or "") for b in blocks if b.get("type") == "text")
@@ -477,6 +504,7 @@ class Episode:
             reward_definition=grading.get("reward_definition"),
             provenance=grading.get("provenance"),
             sub_goals=(grading.get("observations") or {}).get("sub_goals"),
+            ended=grading.get("ended"),
         )
 
     def _close_quietly(self) -> None:

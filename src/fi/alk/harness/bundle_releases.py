@@ -117,7 +117,12 @@ class _Catalogue:
         self.hollow_writes = sorted({one.name for one in tools if one.mutates_state} - {one.name for one in runs})
         self._effects = {one.name: "write" if one.mutates_state else "read" for one in runs}
         published = [
-            PublicTool(one.name, one.description, tuple((one.parameters.get("properties") or {}).keys()))
+            PublicTool(
+                one.name,
+                one.description,
+                tuple((one.parameters.get("properties") or {}).keys()),
+                one.parameters or None,
+            )
             for one in runs
         ]
         # Not a world action, so its name moves rather than shadow one: a tool of the release, run or not.
@@ -127,7 +132,18 @@ class _Catalogue:
             self.speech_tool = SPEECH_TOOL
             while self.speech_tool in taken:
                 self.speech_tool += "_"
-            published.append(PublicTool(self.speech_tool, _SPEECH_DESCRIPTION, ("message",)))
+            published.append(
+                PublicTool(
+                    self.speech_tool,
+                    _SPEECH_DESCRIPTION,
+                    ("message",),
+                    {
+                        "type": "object",
+                        "properties": {"message": {"type": "string", "description": "What to say to the customer."}},
+                        "required": ["message"],
+                    },
+                )
+            )
         self._published = tuple(published)
 
     def published(self) -> Sequence[PublicTool]:
