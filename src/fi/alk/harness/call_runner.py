@@ -4846,7 +4846,12 @@ def _framework_message(result: Any) -> bool:
     )
 
 
-@functools.lru_cache(maxsize=4096)
+# A message longer than the recorder keeps a value (`simulation_worker_events._PAYLOAD_MAX`) is read each time and
+# not cached: only a line past that bound is this long, and kept for the process's life such texts grow without end.
+_MESSAGE_CACHED_CHARS = 4096
+
+
+@functools.lru_cache(maxsize=1024)
 def _message_text(written: str) -> tuple[bool, Any]:
     """Whether a framework's message has one whole quoted text, with another field or nothing after it, and that text
     as a result is read. Python's own tokenizer and literal reader find it; anything else is no text."""
@@ -4869,11 +4874,12 @@ def _message_text(written: str) -> tuple[bool, Any]:
 
 
 def _read_message(call: Call) -> tuple[bool, Any]:
-    return (
-        _message_text(call.result["output"])
-        if _framework_message(call.result)
-        else (False, None)
-    )
+    if not _framework_message(call.result):
+        return False, None
+    written = call.result["output"]
+    if len(written) > _MESSAGE_CACHED_CHARS:
+        return _message_text.__wrapped__(written)
+    return _message_text(written)
 
 
 def _is_its_text(message: Call, other: Call) -> bool:
