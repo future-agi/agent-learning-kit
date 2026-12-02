@@ -2,9 +2,21 @@
 
 from __future__ import annotations
 
+import random
+import threading
+from dataclasses import dataclass, field
+from datetime import date
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from fi.alk.harness import hosted_scheduler as hs
 from fi.alk.harness.catalogue import Catalogue, SubGoal
+from fi.alk.harness.process_runtime import EnvironmentRuntime, RuntimeState
 from fi.alk.harness.run.grade import Result, ungraded_sub_goals
 from fi.alk.harness.scenario import Scenario
+from fi.alk.harness.world.errors import WorldReadOnly, WorldUnavailable, WorldUsageError
 
 
 def _scenario() -> Scenario:
@@ -615,3 +627,465 @@ def test_a_scenario_writer_and_an_editor_can_set_a_worker_budget(tmp_path):
         shapes = tools[name].input_schema["properties"]["worker_budget_seconds"]["anyOf"]
         # One number for all workers, or a number per named worker.
         assert [shape["type"] for shape in shapes] == ["integer", "object"]
+
+
+# --- a scenario whose fixed dates the run's date has passed -------------------------------------
+#
+# These drive `hosted_scheduler.HostedScheduler` against in-memory fakes, copied in minimal form from
+# `test_hosted_scheduler.py` (this file does not import from other test modules).
+
+
+def _runtime(index: int, state: RuntimeState = RuntimeState.READY) -> EnvironmentRuntime:
+    return EnvironmentRuntime(
+        runtime_id=f"digest:w{index}",
+        world_index=index,
+        bundle_digest="digest",
+        state=state,
+    )
+
+
+class FakeProvisioner:
+    """The provider's async shape: provisions, resets clean to READY, reports health, closes."""
+
+    def __init__(self, instances: int) -> None:
+        self.instances = instances
+        self._runtimes = {i: _runtime(i) for i in range(instances)}
+
+    async def provision(
+        self,
+        bundle: Any,
+        *,
+        source: Path,
+        bundle_dir: Path,
+        work_directory: Path,
+        contract: Any | None = None,
+        instances: int = 1,
+    ) -> list[EnvironmentRuntime]:
+        for index in range(instances):
+            if index not in self._runtimes or self._runtimes[index].state in (
+                RuntimeState.STOPPED,
+                RuntimeState.UNHEALTHY,
+            ):
+                self._runtimes[index] = _runtime(index, RuntimeState.READY)
+        return [self._runtimes[index] for index in range(instances) if index in self._runtimes]
+
+    async def reset(self, runtime: EnvironmentRuntime, *, work_directory: Path) -> None:
+        runtime.state = RuntimeState.READY
+
+    async def healthy(self, runtime: EnvironmentRuntime, *, work_directory: Path) -> bool:
+        return runtime.state is RuntimeState.READY
+
+    async def close(self, *, work_directory: Path) -> None:
+        return None
+
+
+class InMemoryWorld:
+    """The six-verb surface, backed by a plain dict instead of postgres."""
+
+    def __init__(self, world_index: int, rng: random.Random, *, read_only: bool = False) -> None:
+        self.world_index = world_index
+        self.rng = rng
+        self._read_only = read_only
+        self.rows: dict[str, list[dict[str, Any]]] = {}
+
+    def state(self, table: str | None = None) -> dict[str, list[dict[str, Any]]]:
+        return dict(self.rows) if table is None else {table: list(self.rows.get(table, []))}
+
+    def put(self, collection: str, record: dict[str, Any], *, key: str = "") -> dict[str, Any]:
+        if self._read_only:
+            raise WorldReadOnly("read-only world")
+        self.rows.setdefault(collection, []).append(record)
+        return record
+
+    def change(self, collection: str, key: str, changes: dict[str, Any], *, by: str = "") -> int:
+        if self._read_only:
+            raise WorldReadOnly("read-only world")
+        return 0
+
+    def drop(self, collection: str, key: str = "", *, by: str = "") -> int:
+        if self._read_only:
+            raise WorldReadOnly("read-only world")
+        return 0
+
+    def call(self, name: str, arguments: dict[str, Any] | None = None) -> hs.Call:
+        if self._read_only:
+            raise WorldReadOnly("read-only world")
+        raise NotImplementedError
+
+    def query(self, sql: str, params: Any = ()) -> list[dict[str, Any]]:
+        return []
+
+    def read_only(self) -> "InMemoryWorld":
+        return InMemoryWorld(self.world_index, self.rng, read_only=True)
+
+
+@dataclass
+class FakeSubGoal:
+    name: str
+    fn: Any
+    judged: str = ""
+    both: bool = False
+    actor: str = ""
+
+    def check(self, world: Any, calls: Any) -> object:
+        return self.fn(world, calls)
+
+
+@dataclass
+class FakeScenario:
+    scenario_key: str
+    scenario_id: str
+    sub_goals: list[FakeSubGoal] = field(default_factory=list)
+    setup_fn: Any = lambda world: None
+    ready_fn: Any = lambda world: None
+    requires_tool_evidence: bool = True
+    call_execution_id: str | None = None
+
+    def setup(self, world: Any) -> object:
+        return self.setup_fn(world)
+
+    def ready(self, world: Any) -> object:
+        return self.ready_fn(world)
+
+
+class FakeCallRunner:
+    def __init__(self, outcomes: dict[str, Any]) -> None:
+        self.outcomes = outcomes
+        self.calls: list[tuple[str, int]] = []
+
+    async def run(self, scenario: FakeScenario, runtime: EnvironmentRuntime) -> hs.CallOutcome:
+        self.calls.append((scenario.scenario_key, runtime.world_index))
+        outcome = self.outcomes[scenario.scenario_key]
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+
+class FakeOutbound:
+    def __init__(self) -> None:
+        self.events: list[tuple[str, dict[str, Any]]] = []
+        self.receipts: list[hs.ResultReceipt] = []
+
+    async def scenario_started(self, *, scenario_key: str, world_index: int, scenario_attempt: int) -> None:
+        self.events.append(
+            (
+                "scenario_started",
+                {"scenario_key": scenario_key, "world_index": world_index, "scenario_attempt": scenario_attempt},
+            )
+        )
+
+    async def scenario_retried(self, *, scenario_key: str, from_world: int, to_world: int, cause: str = "") -> None:
+        self.events.append(
+            (
+                "scenario_retried",
+                {"scenario_key": scenario_key, "from_world": from_world, "to_world": to_world, "cause": cause},
+            )
+        )
+
+    async def world_unhealthy(self, *, world_index: int, cause: str) -> None:
+        self.events.append(("world_unhealthy", {"world_index": world_index, "cause": cause}))
+
+    async def log(self, *, level: str, message: str) -> None:
+        self.events.append(("log", {"level": level, "message": message}))
+
+    async def receipt(self, receipt: hs.ResultReceipt) -> None:
+        self.receipts.append(receipt)
+
+
+def _call_outcome(turns: int = 1, calls: tuple[hs.Call, ...] = ()) -> hs.CallOutcome:
+    return hs.CallOutcome(
+        calls=calls,
+        turns=turns,
+        messages=tuple({"role": "user", "content": "hello"} for _ in range(turns)),
+        started_at="2026-08-25T00:00:00.000Z",
+        ended_at="2026-08-25T00:00:05.000Z",
+        duration_ms=5000,
+    )
+
+
+def _pool(instances: int, *, outbound: Any | None = None) -> tuple[hs.WorldPool, FakeProvisioner]:
+    fake = FakeProvisioner(instances)
+    pool = hs.WorldPool(
+        fake,
+        bundle=object(),
+        source=Path("/work/source"),
+        bundle_dir=Path("/work/bundle"),
+        work_directory=Path("/work"),
+        instances=instances,
+        outbound=outbound,
+    )
+    return pool, fake
+
+
+def _spy_world_outcomes(pool: hs.WorldPool) -> list[tuple[str, int]]:
+    """Records each `release` and `mark_unhealthy` the scheduler makes, so a test reads how a world was handed back
+    rather than the pool's state after the background reconcile may already have recovered it."""
+    seen: list[tuple[str, int]] = []
+    release, mark_unhealthy = pool.release, pool.mark_unhealthy
+
+    async def spy_release(world_index: int, *args: Any, **kwargs: Any) -> None:
+        seen.append(("release", world_index))
+        await release(world_index, *args, **kwargs)
+
+    async def spy_mark_unhealthy(world_index: int, *args: Any, **kwargs: Any) -> None:
+        seen.append(("mark_unhealthy", world_index))
+        await mark_unhealthy(world_index, *args, **kwargs)
+
+    pool.release = spy_release  # type: ignore[method-assign]
+    pool.mark_unhealthy = spy_mark_unhealthy  # type: ignore[method-assign]
+    return seen
+
+
+# The run's date every test below injects: never the wall clock.
+_RUN_DATE = date(2026, 11, 12)
+
+
+class _ClockWorld(InMemoryWorld):
+    """A world whose `clock` table reads the same from its read-only handle, or whose read raises."""
+
+    def __init__(self, world_index: int, rng: random.Random, clock: Any, *, read_only: bool = False) -> None:
+        super().__init__(world_index, rng, read_only=read_only)
+        self._clock = clock
+
+    def state(self, table: str | None = None) -> dict[str, list[dict[str, Any]]]:
+        if table == "clock":
+            if isinstance(self._clock, BaseException):
+                raise self._clock
+            if callable(self._clock):
+                # A read that takes as long as the callable does.
+                return {"clock": list(self._clock())}
+            return {"clock": list(self._clock)}
+        return super().state(table)
+
+    def read_only(self) -> "_ClockWorld":
+        return _ClockWorld(self.world_index, self.rng, self._clock, read_only=True)
+
+
+class _ClockWorldFactory:
+    def __init__(self, clock: Any) -> None:
+        self._clock = clock
+
+    async def create(self, runtime: EnvironmentRuntime, *, rng: random.Random) -> _ClockWorld:
+        return _ClockWorld(runtime.world_index, rng, self._clock)
+
+
+@dataclass
+class _DatedScenario(FakeScenario):
+    solution: list[dict[str, Any]] = field(default_factory=list)
+
+
+def _booking(day: str) -> list[dict[str, Any]]:
+    return [
+        {
+            "tool": "book_appointment",
+            "arguments": {"date": day, "time": "10:00"},
+            "fixed": {"date": "caller", "time": "caller"},
+        }
+    ]
+
+
+def _run_dated(
+    *,
+    clock: Any,
+    day: str = "",
+    solution: Any = None,
+    pinned_clock: bool = False,
+    stop_when_ready: bool = False,
+) -> tuple[hs.ResultReceipt, FakeCallRunner, FakeOutbound, list[tuple[str, int]]]:
+    import asyncio
+
+    async def scenario() -> tuple[hs.ResultReceipt, FakeCallRunner, FakeOutbound, list[tuple[str, int]]]:
+        outbound = FakeOutbound()
+        pool, _ = _pool(1, outbound=outbound)
+        await pool.start()
+        seen = _spy_world_outcomes(pool)
+        runner = FakeCallRunner({"s1": _call_outcome(calls=(hs.Call(name="book_appointment", arguments={}, ok=True),))})
+        # A stop that lands once the world is ready: after the lease, before the call.
+        stop = threading.Event()
+
+        def ready(world: Any) -> None:
+            if stop_when_ready:
+                stop.set()
+
+        scheduler = hs.HostedScheduler(
+            pool=pool,
+            world_factory=_ClockWorldFactory(clock),
+            call_runner=runner,
+            outbound=outbound,
+            job_seed=1,
+            cancel_requested=stop.is_set,
+            pinned_clock=pinned_clock,
+            today=lambda: _RUN_DATE,
+        )
+        scenarios = [
+            _DatedScenario(
+                "s1",
+                "id-1",
+                sub_goals=[FakeSubGoal("booked", lambda w, c: None), FakeSubGoal("on_the_day", lambda w, c: None)],
+                ready_fn=ready,
+                solution=_booking(day) if solution is None else solution,
+            )
+        ]
+        result = await asyncio.wait_for(scheduler.run(scenarios), timeout=5.0)
+        await pool.close()
+        return result.receipts[0], runner, outbound, seen
+
+    return asyncio.run(scenario())
+
+
+def test_a_fixed_date_the_run_has_passed_holds_the_trial_without_a_call() -> None:
+    receipt, runner, outbound, seen = _run_dated(clock=[{"now": "2026-11-01T09:00:00"}], day="2026-11-06")
+
+    assert receipt.status == "errored"
+    assert receipt.failure is not None
+    assert receipt.failure.code == hs.SCENARIO_DATES_PASSED == "scenario_dates_passed"
+    # Simulator, never the agent: Fix my agent and the platform's evals leave it out.
+    assert receipt.failure.domain == "simulator"
+    assert receipt.failure.message.startswith("inconclusive: scenario problem, not the agent's: ")
+    assert "2026-11-06" in receipt.failure.message
+    assert [(goal.name, goal.held) for goal in receipt.sub_goals] == [("booked", None), ("on_the_day", None)]
+    assert receipt.call is None
+    assert receipt.scenario_attempt == 1
+    assert runner.calls == []
+    assert "scenario_retried" not in {event for event, _ in outbound.events}
+    # A clean hold, not a broken world: the world goes back to the pool.
+    assert ("release", 0) in seen and ("mark_unhealthy", 0) not in seen
+
+
+def test_a_world_composed_from_sealed_releases_is_never_held_for_its_dates() -> None:
+    # A prebuilt environment runs at the clock it was sealed with, so its absolute dates stay consistent.
+    receipt, runner, _, _ = _run_dated(
+        clock=[{"now": "2026-11-01T09:00:00"}], day="2026-11-06", pinned_clock=True
+    )
+
+    assert runner.calls == [("s1", 0)]
+    assert receipt.status == "passed"
+    assert receipt.failure is None
+
+
+@pytest.mark.parametrize("clock", [[], [{"now": "not a date"}], [{"now": None}]], ids=["no_row", "unreadable", "null"])
+def test_a_world_that_records_no_clock_is_never_held_for_its_dates(clock: Any) -> None:
+    receipt, runner, _, _ = _run_dated(clock=clock, day="2026-11-06")
+
+    assert runner.calls == [("s1", 0)]
+    assert receipt.status == "passed"
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        WorldUsageError("'clock' is not a table in this world"),
+        WorldUnavailable("world database is gone"),
+        RuntimeError("anything else"),
+    ],
+    ids=["no_table", "unavailable", "other"],
+)
+def test_a_clock_that_cannot_be_read_runs_the_trial_and_keeps_its_world(error: BaseException) -> None:
+    receipt, runner, outbound, seen = _run_dated(clock=error, day="2026-11-06")
+
+    assert runner.calls == [("s1", 0)]
+    assert receipt.status == "passed"
+    assert ("release", 0) in seen and ("mark_unhealthy", 0) not in seen
+    assert "world_unhealthy" not in {event for event, _ in outbound.events}
+
+
+def test_a_date_already_before_the_world_s_clock_is_a_deliberate_past_date_and_runs() -> None:
+    receipt, runner, _, _ = _run_dated(clock=[{"now": "2026-11-01T09:00:00"}], day="2026-10-20")
+
+    assert runner.calls == [("s1", 0)]
+    assert receipt.status == "passed"
+
+
+def test_a_date_one_day_behind_the_run_s_date_is_not_held() -> None:
+    # The agent's own day may be a day behind the run's UTC date.
+    receipt, runner, _, _ = _run_dated(clock=[{"now": "2026-11-01T09:00:00"}], day="2026-11-11")
+
+    assert runner.calls == [("s1", 0)]
+    assert receipt.status == "passed"
+
+
+def test_a_scheduler_not_told_whether_its_clock_is_pinned_never_holds() -> None:
+    # A caller that does not wire `pinned_clock` errs toward running, never toward holding a prebuilt world.
+    import asyncio
+
+    async def scenario() -> tuple[hs.ResultReceipt, FakeCallRunner]:
+        outbound = FakeOutbound()
+        pool, _ = _pool(1, outbound=outbound)
+        await pool.start()
+        runner = FakeCallRunner({"s1": _call_outcome(calls=(hs.Call(name="book_appointment", arguments={}, ok=True),))})
+        scheduler = hs.HostedScheduler(
+            pool=pool,
+            world_factory=_ClockWorldFactory([{"now": "2026-11-01T09:00:00"}]),
+            call_runner=runner,
+            outbound=outbound,
+            job_seed=1,
+            today=lambda: _RUN_DATE,
+        )
+        scenarios = [
+            _DatedScenario(
+                "s1", "id-1", sub_goals=[FakeSubGoal("booked", lambda w, c: None)], solution=_booking("2026-11-06")
+            )
+        ]
+        result = await asyncio.wait_for(scheduler.run(scenarios), timeout=5.0)
+        await pool.close()
+        return result.receipts[0], runner
+
+    receipt, runner = asyncio.run(scenario())
+
+    assert runner.calls == [("s1", 0)]
+    assert receipt.failure is None
+
+
+def test_the_prebuilt_appointment_suite_runs_at_its_sealed_clock_and_is_never_held() -> None:
+    # appointment_booking seals its clock at 2026-03-02 (its world.sql) and its references fix March 2026 dates, all
+    # behind this run's date: the detector alone would hold them, so the release exemption is what keeps them running.
+    from fi.alk.environments.appointment_booking import suite
+    from fi.alk.harness.scenario_dates import passed_dates
+
+    clock = [{"now": "2026-03-02T09:00:00"}]
+    solutions = [[step.model_dump() for step in case.solution or ()] for case in suite.scenarios()]
+    stale = [one for one in solutions if passed_dates(one, run_date=_RUN_DATE, world_now=date(2026, 3, 2))]
+    assert stale
+
+    for solution in stale:
+        receipt, runner, _, _ = _run_dated(clock=clock, solution=solution, pinned_clock=True)
+        assert runner.calls == [("s1", 0)]
+        assert receipt.failure is None
+
+    held, runner, _, _ = _run_dated(clock=clock, solution=stale[0], pinned_clock=False)
+    assert held.failure is not None
+    assert held.failure.code == hs.SCENARIO_DATES_PASSED
+    assert runner.calls == []
+
+
+def test_a_stop_before_the_call_reads_as_cancelled_not_as_a_date_hold() -> None:
+    receipt, runner, _, _ = _run_dated(
+        clock=[{"now": "2026-11-01T09:00:00"}], day="2026-11-06", stop_when_ready=True
+    )
+
+    assert receipt.failure is not None
+    assert receipt.failure.code == hs.USER_CANCELED
+    assert receipt.call is None
+    assert runner.calls == []
+
+
+def test_a_clock_read_that_overruns_runs_the_trial_and_discards_its_world(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(hs, "CLOCK_READ_TIMEOUT_SECONDS", 0.5)
+    unblock = threading.Event()
+
+    def slow_clock() -> list[dict[str, Any]]:
+        unblock.wait(timeout=5.0)
+        return [{"now": "2026-11-01T09:00:00"}]
+
+    try:
+        receipt, runner, outbound, seen = _run_dated(clock=slow_clock, day="2026-11-06")
+    finally:
+        unblock.set()
+
+    # An unread clock checks nothing: the call runs and is graded.
+    assert runner.calls == [("s1", 0)]
+    assert receipt.failure is None
+    # The read's thread was left running on the world, so the world is discarded, never reused (M13).
+    assert ("mark_unhealthy", 0) in seen
+    causes = [body["cause"] for event, body in outbound.events if event == "world_unhealthy"]
+    assert any("clock read overran" in cause for cause in causes)
