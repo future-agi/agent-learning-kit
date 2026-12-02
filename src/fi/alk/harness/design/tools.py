@@ -134,7 +134,8 @@ def settle_proposal(workspace: Path, answer: str, edits: dict[str, Any] | None =
         proposal is not None and not proposal.dependencies and chosen_option(answer, APPROVAL_OPTIONS) == APPROVE
     )
     if approved and proposal is not None and edits is not None:
-        proposal = apply_edits(proposal, edits)
+        evidence = load_evidence(workspace, design) if design.reviewed_source else None
+        proposal = apply_edits(proposal, edits, evidence)
     update: dict[str, Any] = {"pending_proposal": None}
     if approved:
         update.update(

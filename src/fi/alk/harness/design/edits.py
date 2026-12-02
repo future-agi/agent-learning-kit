@@ -13,6 +13,7 @@ import json
 from dataclasses import dataclass
 from typing import Any
 
+from .reviewed_sources import source_backed
 from .workspace import Proposal
 
 SECTIONS = ("records", "tools", "rules", "people", "use_cases")
@@ -105,9 +106,20 @@ def _checked(proposal: Proposal, sent: Any) -> list[dict[str, Any]]:
     return edits
 
 
-def apply_edits(proposal: Proposal, sent: Any) -> Proposal:
+def apply_edits(
+    proposal: Proposal, sent: Any, evidence: dict[str, Any] | None = None
+) -> Proposal:
     """The proposal with the person's changes, or DesignEditError with what was wrong."""
     edits = _checked(proposal, sent)
+    locked = source_backed(proposal, evidence) if evidence else set()
+    for edit in edits:
+        if (edit["section"], edit["index"]) in locked:
+            item = getattr(proposal, edit["section"])[edit["index"]]
+            raise DesignEditError(
+                "design_edit_source_locked",
+                f'The {edit["section"][:-1]} "{item}" backs an approved source case. '
+                "Change it in the source review instead.",
+            )
     sections = {section: list(getattr(proposal, section)) for section in SECTIONS}
     removed = {
         (edit["section"], edit["index"]) for edit in edits if edit["op"] == "remove"

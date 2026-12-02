@@ -29,7 +29,7 @@ from ..releases import ReleaseError
 from ..scenario import SOURCE_FIXTURE
 from ..source_grounding import INDEPENDENT_SCENARIO_GUIDANCE, unassigned_source_fact, bind_source_case, source_case_refusal, validate_bound_scenario
 from ..tools import schema
-from .workspace import Design, DocumentRecord, ReviewedSourcePin
+from .workspace import Design, DocumentRecord, Proposal, ReviewedSourcePin
 
 EVIDENCE = "reviewed-source-evidence.json"
 REVIEW_REQUIRED = "Approve the environment documents before building this design."
@@ -320,13 +320,57 @@ def proposal_rule_sources(rules: list[str], evidence: dict[str, Any]) -> list[di
     # original item, preserving sentence order and the page boundary.
     for document in evidence.get("documents", []):
         page = document.get("metadata", {}).get("page")
-        for item in re.split(r"\n[ \t]*\n|\n(?=[ \t]*\d+[.)][ \t]+)", document.get("content", "")):
-            if re.match(r"^\s*\d+[.)]\s+", item):
-                link_passage(item, document.get("source"), page)
+        for item in _numbered_items(document.get("content", "")):
+            link_passage(item, document.get("source"), page)
     return [
         {"rule_index": index, "source_id": source, "page": page}
         for index, source, page in sorted(links)
     ]
+
+
+def _numbered_items(content: str) -> list[str]:
+    return [
+        item
+        for item in re.split(r"\n[ \t]*\n|\n(?=[ \t]*\d+[.)][ \t]+)", content)
+        if re.match(r"^\s*\d+[.)]\s+", item)
+    ]
+
+
+def _flat(text: Any) -> str:
+    return " ".join(str(text or "").split()).casefold()
+
+
+def _name(text: str) -> str:
+    return re.sub(r"[^0-9a-z]+", "_", text.casefold()).strip("_")
+
+
+def source_backed(proposal: Proposal, evidence: dict[str, Any]) -> set[tuple[str, int]]:
+    cases = [case for case in evidence.get("cases") or [] if isinstance(case, dict)]
+    clauses = [clause for case in cases if (clause := _flat(case.get("policy_reference")))]
+    documents = [
+        {**document, "content": item}
+        for document in evidence.get("documents") or []
+        for item in _numbered_items(str(document.get("content") or ""))
+        if any(clause in _flat(item) for clause in clauses)
+    ]
+    backed = {
+        ("rules", link["rule_index"])
+        for link in proposal_rule_sources(
+            proposal.rules, {"cases": cases, "documents": documents}
+        )
+    }
+    sources = {
+        name
+        for case in cases
+        for fact in case.get("starting_facts") or []
+        if isinstance(fact, dict)
+        and (name := _name(Path(str(fact.get("source_id") or "")).stem))
+    }
+    for index, record in enumerate(proposal.records):
+        named = f"_{_name(re.split(r'[(:]', record, maxsplit=1)[0])}_"
+        if any(f"_{source}_" in named for source in sources):
+            backed.add(("records", index))
+    return backed
 
 
 def source_server(evidence: dict[str, Any]) -> ToolServer:

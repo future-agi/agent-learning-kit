@@ -146,6 +146,117 @@ def test_changes_that_do_not_fit_the_proposal_are_refused(sent, code):
     assert refused.value.code == code
 
 
+CASE = {
+    "id": "source-case-cancel",
+    "policy_reference": "Only confirmed bookings can be cancelled.",
+    "starting_facts": [
+        {
+            "source_id": "bookings",
+            "record_id": "b1",
+            "field": "status",
+            "value": "confirmed",
+        }
+    ],
+    "citations": [{"source_id": "booking-policy", "page": 1, "row": None}],
+}
+EVIDENCE = {"cases": [CASE], "documents": [], "records": []}
+
+
+@pytest.mark.parametrize(
+    "edit",
+    [
+        {"op": "remove", "section": "rules", "index": 0},
+        {
+            "op": "edit",
+            "section": "rules",
+            "index": 0,
+            "text": "Cancel only confirmed bookings.",
+        },
+        {"op": "remove", "section": "records", "index": 1},
+    ],
+)
+def test_an_item_backing_an_approved_source_case_is_locked(edit):
+    with pytest.raises(DesignEditError) as refused:
+        apply_edits(PROPOSAL, _sent(edit), EVIDENCE)
+    assert refused.value.code == "design_edit_source_locked"
+    assert "source review" in refused.value.message
+
+
+def test_items_no_source_case_rests_on_are_still_removable():
+    edited = apply_edits(
+        PROPOSAL,
+        _sent(
+            {"op": "remove", "section": "rules", "index": 1},
+            {"op": "remove", "section": "records", "index": 0},
+            {"op": "remove", "section": "tools", "index": 1},
+        ),
+        EVIDENCE,
+    )
+    assert edited.rules == ["Only confirmed bookings can be cancelled."]
+    assert edited.records == ["bookings (id TEXT PK)"]
+
+
+def test_a_rule_restating_the_numbered_item_a_case_comes_from_is_locked():
+    item = "1. Only confirmed bookings can be cancelled. Refunds take five days."
+    proposal = PROPOSAL.model_copy(
+        update={"rules": [item[3:], "Quote rates in euros."]}
+    )
+    evidence = {
+        "cases": [{**CASE, "citations": []}],
+        "documents": [
+            {
+                "source": "booking-policy",
+                "metadata": {"page": 2},
+                "content": f"Bookings\n\n{item}\n2. Quote rates in euros.",
+            }
+        ],
+    }
+    sent = {
+        "proposal_digest": proposal_digest(proposal),
+        "edits": [{"op": "remove", "section": "rules", "index": 0}],
+    }
+    with pytest.raises(DesignEditError) as refused:
+        apply_edits(proposal, sent, evidence)
+    assert refused.value.code == "design_edit_source_locked"
+    sent["edits"] = [{"op": "remove", "section": "rules", "index": 1}]
+    assert apply_edits(proposal, sent, evidence).rules == [item[3:]]
+
+
+def test_a_design_from_reviewed_sources_refuses_a_locked_edit_and_stays_pending(
+    tmp_path,
+):
+    import hashlib
+    import json
+
+    from fi.alk.harness.design.reviewed_sources import EVIDENCE as EVIDENCE_FILE
+    from fi.alk.harness.design.workspace import ReviewedSourcePin
+
+    body = json.dumps(EVIDENCE).encode()
+    (tmp_path / EVIDENCE_FILE).write_bytes(body)
+    design = open_design(tmp_path, name="desk")
+    pin = ReviewedSourcePin(
+        id="snap", digest="d", evidence_digest=hashlib.sha256(body).hexdigest()
+    )
+    save_design(
+        tmp_path,
+        design.model_copy(
+            update={"pending_proposal": PROPOSAL, "reviewed_source": pin}
+        ),
+    )
+    with pytest.raises(DesignEditError) as refused:
+        settle_proposal(
+            tmp_path, APPROVE, _sent({"op": "remove", "section": "rules", "index": 0})
+        )
+    assert refused.value.code == "design_edit_source_locked"
+    assert load_design(tmp_path).pending_proposal == PROPOSAL
+    assert settle_proposal(
+        tmp_path, APPROVE, _sent({"op": "remove", "section": "rules", "index": 1})
+    )
+    assert load_design(tmp_path).proposal.rules == [
+        "Only confirmed bookings can be cancelled."
+    ]
+
+
 def test_a_rule_of_exactly_the_limit_is_kept():
     text = "y" * MOST_RULE_CHARS
     edited = apply_edits(
