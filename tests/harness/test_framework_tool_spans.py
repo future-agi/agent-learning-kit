@@ -4123,20 +4123,22 @@ def test_a_job_s_repeat_in_the_list_is_the_observer_s_line_of_that_call(tmp_path
 
 
 @pytest.mark.parametrize(
-    ("sent", "back", "at", "count"),
+    ("sent", "back", "at"),
     [
         # It ran at another time than the observer's call of that tool, and nothing the two recorded is the same.
-        ({"kwargs": {"o": "A2"}}, "", 5.0, 2),
-        ({"kwargs": {"o": "A2"}}, "failed", 5.0, 2),
-        # At the same time, or with something the same, it may be that call.
-        ({"kwargs": {"o": "A2"}}, "", 1.2, 1),
-        ({"o": "A1"}, "", 5.0, 1),
-        ({"kwargs": {"o": "A2"}}, "Order 1", 5.0, 1),
+        ({"kwargs": {"o": "A2"}}, "", 5.0),
+        ({"kwargs": {"o": "A2"}}, "failed", 5.0),
+        # At the same time, or with something the same.
+        ({"kwargs": {"o": "A2"}}, "", 1.2),
+        ({"o": "A1"}, "", 5.0),
+        ({"kwargs": {"o": "A2"}}, "Order 1", 5.0),
     ],
 )
-def test_another_tracer_s_span_of_another_time_is_a_call_of_its_own(
-    tmp_path: Path, sent: dict, back: str, at: float, count: int
+def test_another_tracer_s_span_of_the_observer_s_tool_is_read_as_before(
+    tmp_path: Path, sent: dict, back: str, at: float
 ) -> None:
+    # A reply beside the observer with another tracer's span is read as before this change: that span is a call of
+    # its own, whenever it ran and whatever it recorded.
     runtime = _beside(tmp_path, "pass", [_observed("look", "Order 1", {"o": "A1"})])
     _add(runtime,
          {"name": "look", "arguments": '{"o": "A1"}', "output": "Order 1", "source": "otel", "scope": "traceai_crewai",
@@ -4144,11 +4146,13 @@ def test_another_tracer_s_span_of_another_time_is_a_call_of_its_own(
          {"name": "look", "arguments": json.dumps(sent), "output": back, "source": "otel", "scope": "other",
           "is_error": back == "failed", "at": at, "ended_at": at + 0.5, "event_id": "o1"})
 
-    assert len(_graded(runtime)) == count
+    assert len(_graded(runtime)) == 2
 
 
 @pytest.mark.parametrize("listed", [False, True], ids=["own file", "reply list"])
 def test_the_order_of_the_lines_changes_nothing_beside_the_observer(tmp_path: Path, listed: bool) -> None:
+    # Beside the reply's list it is read as before this change, and before it which of the other tracer's spans is
+    # joined with the listed call depends on the file's order: two readings.
     runtime = _beside(tmp_path, "pass", [])
     lines = [_observed("look", "done", {"o": f"A{at}"}, at=1.0 + at / 10) for at in (1, 2)]
     lines += [{"name": "look", "arguments": sent, "output": back, "source": "otel", "scope": scope, "event_id": f"{scope}{at}",
@@ -4162,7 +4166,7 @@ def test_the_order_of_the_lines_changes_nothing_beside_the_observer(tmp_path: Pa
         calls = _graded(runtime, [Call(name=name, arguments=dict(sent), result=back, at=1.0) for name, sent, back in told])
         read.add(str([(call.arguments, call.at, call.ended_at, call.runtime_ids.get("event_id")) for call in calls]))
 
-    assert len(read) == 1
+    assert len(read) == (2 if listed else 1)
 
 
 @pytest.mark.parametrize(
@@ -4220,15 +4224,15 @@ def test_a_bounded_reading_leaves_the_process_s_own_alarm_running() -> None:
 @pytest.mark.parametrize("marks", [{}, {"delegated_to": "Billing", "parent_event_id": "b0"}], ids=["plain", "marked"])
 @pytest.mark.parametrize("observed", [1, 2, 3])
 @pytest.mark.parametrize(
-    ("sent", "back", "told"),
-    [({"id": "B-1"}, "other", False), ({"order_id": "A-0"}, "other", True), ({"id": "B-1"}, "Order 0", True)],
+    ("sent", "back"),
+    [({"id": "B-1"}, "other"), ({"order_id": "A-0"}, "other"), ({"id": "B-1"}, "Order 0")],
     ids=["its own shape", "its arguments say which", "its result says which"],
 )
-def test_a_call_that_another_tracer_s_lone_span_could_be_is_not_added_beside_the_list(
-    tmp_path: Path, observed: int, sent: dict, back: str, told: bool, marks: dict
+def test_beside_the_list_a_reply_with_another_tracer_s_lone_span_is_read_as_before(
+    tmp_path: Path, observed: int, sent: dict, back: str, marks: dict
 ) -> None:
-    # The list leaves the observer's calls out. One of them may be the other tracer's: it stays that tracer's, as it
-    # was, and the calls it cannot be are added. Where nothing says which one it is, none is.
+    # The list leaves the observer's calls out. With another tracer's span in the reply it is read as before this
+    # change: that span is the tool's one call, as it was, and none of the observer's calls is added.
     spans = """
     with agent():
         for at in range(%d):
@@ -4245,7 +4249,7 @@ def test_a_call_that_another_tracer_s_lone_span_could_be_is_not_added_beside_the
     with _ended_within(20):
         listed = _graded(runtime, [Call(name="check", arguments={}, result="ok", at=1.0)])
 
-    assert sorted(call.name for call in listed) == ["check", *["look"] * (observed if told else 1)]
+    assert sorted(call.name for call in listed) == ["check", "look"]
     theirs = [call for call in listed if call.arguments == sent]
     assert [call.delegated_to for call in theirs] == [marks.get("delegated_to", "")]
 
@@ -4284,7 +4288,8 @@ for at in range(%d):
 
 @pytest.mark.parametrize("calls", [1, 3])
 @pytest.mark.parametrize("listed", [False, True], ids=["own file", "reply list"])
-def test_a_call_that_a_tracer_of_the_app_s_own_saw_too_is_one_call(tmp_path: Path, calls: int, listed: bool) -> None:
+def test_a_call_that_a_tracer_of_the_app_s_own_saw_too_is_read_as_before(tmp_path: Path, calls: int, listed: bool) -> None:
+    # A reply with a span of the app's own tracer is read as before this change: the call is read once from each.
     runtime = _beside(
         tmp_path,
         _listened(calls),
@@ -4293,7 +4298,7 @@ def test_a_call_that_a_tracer_of_the_app_s_own_saw_too_is_one_call(tmp_path: Pat
     _noting(runtime, ("crewai", "on"))
     told = [Call(name="look", arguments={"order_id": f"A-{at}"}, result=f"Order {at}", at=1.0) for at in range(calls)]
 
-    assert len(_graded(runtime, told if listed else ())) == calls
+    assert len(_graded(runtime, told if listed else ())) == calls * 2
     notices = call_runner.tool_span_notices(runtime, _graded(runtime))
     assert call_runner.TOOL_SPANS_LEFT_OUT not in {one["code"] for one in notices}
 

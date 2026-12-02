@@ -3521,15 +3521,14 @@ def _one_call(span: Call, other: Call, values: Mapping[int, tuple[dict[str, Any]
 def _merge_beside_observer(calls: list[Call], from_spans: list[Call], written: list[Call]) -> tuple[Call, ...]:
     """The calls joined with the spans. Where the kit's own CrewAI observer recorded a graded call it says what the
     model called, and CrewAI's spans describe those calls: they lend, and add none but a call the observer recorded
-    that a list from elsewhere leaves out."""
+    that a list from elsewhere leaves out. A reply with a span of another tracer is read as before this change."""
     if _observed_by_crewai(written):
-        if _nested_tools(from_spans):
-            # A call with CrewAI's span in another framework's span of the same tool: read as before this change.
+        if _as_before(from_spans):
             return _lend_only(calls, from_spans, _lends_beside_observer)
         # As each ended, so that what a span is joined with does not depend on the file's order.
         from_spans = sorted(from_spans, key=_when_ended)
-        joined, spans = _others_first(sorted(calls, key=_when_ended) if calls is written else calls, from_spans)
-        return _lend_only(joined, spans, _lends_beside_observer, _unlisted(joined, written))
+        calls = sorted(calls, key=_when_ended) if calls is written else calls
+        return _lend_only(calls, from_spans, _lends_beside_observer, _unlisted(calls, written))
     return _merge_span_calls(calls, from_spans)
 
 
@@ -3541,6 +3540,12 @@ class _Older(_Nested):
     """The name of CrewAI's tracer, on a line an older recorder wrote, which does not say whether it is nested."""
 
 
+def _as_before(from_spans: list[Call]) -> bool:
+    """Whether a reply beside CrewAI's observer holds a span of a tracer other than the kit's CrewAI one, or a line of
+    CrewAI's that another framework's span of the tool is around or that does not say whether one is."""
+    return any(span.trace_mark != CREWAI_SCOPE or isinstance(span.trace_mark, _Nested) for span in from_spans)
+
+
 def _nested_tools(from_spans: list[Call]) -> set[str]:
     return {_tool_key(span.name) for span in from_spans if isinstance(span.trace_mark, _Nested)}
 
@@ -3548,61 +3553,6 @@ def _nested_tools(from_spans: list[Call]) -> set[str]:
 def _when_ended(call: Call) -> tuple[float, float, str]:
     # Those with no time stay as they are written.
     return call.ended_at or call.at, call.at, str(call.runtime_ids.get("event_id") or "") if call.at else ""
-
-
-def _others_first(calls: list[Call], from_spans: list[Call]) -> tuple[list[Call], list[Call]]:
-    """The calls joined with every other tracer's spans, as where the observer recorded nothing, and CrewAI's spans,
-    still to be joined: none of those takes the place of another's. A hand-off mark or a parent that another's span
-    lent takes no call out of the graded list. A call that it adds can still take out one whose mark and parent are its
-    own, as it does with no observer."""
-    others = [span for span in from_spans if not _lends_beside_observer(span)]
-    graded = {id(call) for call in graded_calls(calls)}
-    before = {id(call): _where(call) for call in calls}
-    later = [span for span in from_spans if _lends_beside_observer(span)]
-    joined = list(_merged([*calls, *_of_another_call(calls, from_spans)], others, later))
-    # Once is enough: what is put back makes no other call a job (`_lend_only`).
-    still = {id(call) for call in graded_calls(joined)}
-    for call in joined:
-        if id(call) in graded and id(call) not in still:
-            delegated, parent, _parent_span_id, _relationship = before[id(call)]
-            if not delegated:
-                call.delegated_to = ""
-            elif not parent:
-                call.runtime_ids = {key: value for key, value in call.runtime_ids.items() if key != "parent_event_id"}
-    return joined, later
-
-
-def _of_another_call(calls: list[Call], from_spans: list[Call]) -> list[Call]:
-    """Other tracers' spans that none of the calls can be, by the time they ran (one process, one clock): each call of
-    the tool has a CrewAI span that ran at another time, and nothing they recorded is the same."""
-    crewai = [span for span in from_spans if _lends_beside_observer(span)]
-    theirs = _of_lines(crewai, calls) if crewai and calls else set()
-    ran: dict[str, list[Call]] = {}
-    for span in crewai:
-        if id(span) in theirs:
-            ran.setdefault(_tool_key(span.name), []).append(span)
-    of_tool: dict[str, list[Call]] = {}
-    for call in calls:
-        of_tool.setdefault(_tool_key(call.name), []).append(call)
-    return [
-        span
-        for span in from_spans
-        if not _lends_beside_observer(span)
-        and (one := ran.get(_tool_key(span.name)))
-        and len(one) == len(of_tool[_tool_key(span.name)])
-        and not any(
-            span.at < (other.ended_at or span.at + 1) and other.at < (span.ended_at or other.at + 1) for other in one
-        )
-        and not any(_the_same_recorded(span, call) for call in of_tool[_tool_key(span.name)])
-    ]
-
-
-def _the_same_recorded(span: Call, call: Call) -> bool:
-    mine, theirs = _argument_values(span), _argument_values(call)
-    return bool(
-        (mine and theirs and any(not _unlike(mine[key], theirs[key]) for key in mine.keys() & theirs.keys()))
-        or (_kept_result(span) and _kept_result(call) and _same_result(span, call))
-    )
 
 
 def _where(call: Call) -> tuple[str, str | None, str, str]:
@@ -3739,7 +3689,7 @@ def _lend_only(
             call.delegated_to = delegated
             call.runtime_ids = {key: value for key, value in call.runtime_ids.items() if key != "parent_event_id"}
             # With a mark and a parent of its own it is lost to an added call, which changes no other's reading.
-            if parent and not delegated:
+            if parent and not (delegated and added):
                 call.runtime_ids["parent_event_id"] = parent
     return _without_tracers(kept)
 
@@ -4107,7 +4057,7 @@ def _left_out(calls: Sequence[Call], written: list[Call], from_spans: list[Call]
             [dataclasses.replace(call, runtime_ids=dict(call.runtime_ids)) for call in some]
             for some in (of, sorted(from_spans, key=_when_ended))
         )
-        merged = _merged(*((ours, spans) if _nested_tools(spans) else _others_first(ours, spans)))
+        merged = _merged(ours, spans)
         return sum(_lends_beside_observer(call) for call in merged)
 
     # The spans of a line that a list from elsewhere may name match a call CrewAI reported, though no call is theirs.
@@ -4184,18 +4134,17 @@ def _tool_key(name: str) -> str:
     return "".join(ch for ch in name.lower() if ch.isalnum())
 
 
-def _keep_recorded_parents(from_spans: list[Call], recorded: list[Call]) -> None:
+def _keep_recorded_parents(from_spans: list[Call]) -> None:
     """A span's parent stands only when it is a hand-off the spans recorded; a call of an agent run the framework
-    records as handed control sits in that control pass, on that record alone (`parent_event_id` and `passed`).
-    ``recorded`` are all the trace's spans."""
+    records as handed control sits in that control pass, on that record alone (`parent_event_id` and `passed`)."""
     handed = {
         span.runtime_ids.get("event_id")
-        for span in recorded
+        for span in from_spans
         if span.delegated_to or span.transferred
     } - {None}
     passed = {
         span.runtime_ids.get("event_id")
-        for span in recorded
+        for span in from_spans
         if span.transferred and span.handoff
     } - {None}
     for span in from_spans:
@@ -4243,16 +4192,14 @@ def _merge_span_calls(calls: list[Call], from_spans: list[Call]) -> tuple[Call, 
     return _without_tracers(_merged(calls, from_spans))
 
 
-def _merged(calls: list[Call], from_spans: list[Call], later: Sequence[Call] = ()) -> tuple[Call, ...]:
-    """Count a call a framework span and another tracer both report once, with the span's agent, hand-off and times.
-    ``later`` are the spans that are joined after these: what they launched or handed work to is theirs already."""
+def _merged(calls: list[Call], from_spans: list[Call]) -> tuple[Call, ...]:
+    """Count a call a framework span and another tracer both report once, with the span's agent, hand-off and times."""
     from_spans = _without_started_jobs(from_spans)
-    recorded = [*from_spans, *later]
-    _keep_recorded_parents(from_spans, recorded)
+    _keep_recorded_parents(from_spans)
     if not calls:
         # A span is written when it ends, so a hand-off lands after the calls it led to.
         return tuple(sorted(from_spans, key=lambda call: call.at))
-    launched = {span.runtime_ids.get("event_id"): span.name for span in recorded}
+    launched = {span.runtime_ids.get("event_id"): span.name for span in from_spans}
     merged = list(calls)
     waiting: list[Call] = []
     for span in from_spans:
