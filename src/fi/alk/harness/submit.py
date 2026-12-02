@@ -101,7 +101,7 @@ def _upload_bundle(jobs: Any, bundle: LocalBundle, authoring: Path) -> Any:
     with tempfile.TemporaryFile(suffix='.tar.gz') as stream:
         with tarfile.open(fileobj=stream, mode='w:gz') as archive:
             for root, target in [(authoring / name, name) for name in
-                                 ('contract.json', 'source-data-invariants.json', 'scenarios', 'handlers', 'schema.sql')] + [
+                                 ('contract.json', 'scenarios', 'handlers', 'schema.sql')] + [
                                      (bundle.path, 'environment-bundle')]:
                 if not root.exists():
                     continue
