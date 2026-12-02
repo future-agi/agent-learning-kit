@@ -57,10 +57,10 @@ from .config import current_config, get_api_key, get_secret_key
 # Our own field on a terminal result, carrying what the standard cannot express.
 GRADING_FIELD = "futureagi_grading"
 _DEFAULT_TIMEOUT = 60.0
-# A create waits for the server's lane reset, which may take up to the sandbox's lane timeout (300s by default, longer for
-# a slow-probing agent) and a re-provision beside it: its own timeout is past that, so the SDK never gives up on an episode
-# the server is still opening.
-_DEFAULT_CREATE_TIMEOUT = 420.0
+# A create can wait for two lane jobs: the one ahead of it (a reset that outlived the sandbox's lane timeout, 300s by
+# default, longer for a slow-probing agent) and its own. Its timeout is past both, plus a margin, so the SDK never gives up
+# on an episode the server is still opening.
+_DEFAULT_CREATE_TIMEOUT = 2 * 300.0 + 60.0
 
 # Platform's RL front door. The default address is the configured API URL plus this prefix; a
 # `base_url` you pass yourself is the whole root and is used exactly as given.
@@ -424,9 +424,10 @@ class Episode:
     def _release(self) -> tuple[int, Any]:
         """Tear the episode down (`/delete`, whose answer is returned) and close the session, which is what frees its sandbox
         at once instead of at its idle expiry. The session close never masks anything: a server without it does not matter."""
-        reply = self._transport.request("POST", f"{self._base}/delete", headers=self._headers)
-        _delete_session(self._transport, self._base, self._headers)
-        return reply
+        try:
+            return self._transport.request("POST", f"{self._base}/delete", headers=self._headers)
+        finally:
+            _delete_session(self._transport, self._base, self._headers)
 
     def _close_quietly(self) -> None:
         """Release the world on the way out of a block that never finished, without masking an error.
@@ -552,10 +553,10 @@ def episode(
 
     Needs ``FI_API_KEY`` and ``FI_SECRET_KEY`` (or ``api_key=`` and ``secret_key=``). With no
     ``base_url`` it talks to the configured Future AGI address; pass one only to point at your
-    own sandbox. A sandbox that is still booting is waited for, up to ten minutes. Opening a world can take as long as
-    the sandbox's lane timeout (300s by default), so ``create_timeout`` (default 420s) is how long ``/create`` is waited
-    for; keep it above the sandbox's ``ALK_RL_LANE_TIMEOUT_SECONDS`` plus a margin. A create that fails or times out
-    closes its session.
+    own sandbox. A sandbox that is still booting is waited for, up to ten minutes. Opening a world can take two of the
+    sandbox's lane timeouts (300s by default: the job ahead of it, then its own), so ``create_timeout`` (default 660s) is
+    how long ``/create`` is waited for; keep it above twice the sandbox's ``ALK_RL_LANE_TIMEOUT_SECONDS`` plus a margin.
+    A create that fails or times out closes its session.
     """
     if (index is None) == (task is None):
         raise TrainerError("give exactly one of index= or task=")

@@ -669,7 +669,23 @@ def test_a_refused_create_closes_its_session_too() -> None:
     assert _sent(transport) == ["create", "delete_session"]
 
 
-def test_the_wire_waits_for_a_create_longer_than_the_servers_lane_timeout_and_for_other_calls_less() -> None:
+def test_a_delete_that_raises_still_closes_the_session() -> None:
+    class _Broken(_Transport):
+        def request(self, method, url, *, headers, json_body=None):
+            if url.endswith("/delete"):
+                self.requests.append((method, url, json_body))
+                raise ConnectionError("the sandbox went away")
+            return super().request(method, url, headers=headers, json_body=json_body)
+
+    transport = _Broken()
+    with pytest.raises(ConnectionError):
+        with _open(transport) as open_episode:
+            open_episode.finish()
+    assert _sent(transport)[-2:] == ["delete", "delete_session"]
+
+
+def test_the_wire_waits_for_a_create_through_two_lane_timeouts_and_for_other_calls_less() -> None:
+    """A create can wait for the lane job ahead of it and then its own, each up to the lane timeout."""
     from fi.alk.harness.lane_releases import LANE_TIMEOUT_MARGIN_SECONDS, LANE_TIMEOUT_SECONDS
 
     seen: list[tuple[str, float]] = []
@@ -684,7 +700,7 @@ def test_the_wire_waits_for_a_create_longer_than_the_servers_lane_timeout_and_fo
     for path in ("create", "create_session", "delete", "retail/call"):
         wire.request("POST", f"https://x.invalid/{path}", headers={})
     timeouts = dict(seen)
-    assert timeouts["create"] == timeouts["create_session"] > LANE_TIMEOUT_SECONDS + LANE_TIMEOUT_MARGIN_SECONDS
+    assert timeouts["create"] == timeouts["create_session"] >= 2 * LANE_TIMEOUT_SECONDS + LANE_TIMEOUT_MARGIN_SECONDS
     assert timeouts["delete"] == timeouts["call"] == 60.0
     configured = RequestsTransport(create_timeout=900)
     assert configured._timeout_for("https://x.invalid/create") == 900
