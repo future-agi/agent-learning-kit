@@ -9344,19 +9344,6 @@ def test_the_system_prompt_stays_within_budget(tmp_path, monkeypatch):
     assert loop <= STAGE_BUDGET, measured
 
 
-def test_a_writer_reads_the_refusal_table_when_it_needs_it_instead_of_carrying_it():
-    """The table is looked up after a refusal, so carrying it costs every writer that is never
-    refused. What replaces it has to be a path Read can open from any working directory."""
-    from fi.alk.harness.config import load_skill
-
-    row = "| `no sub_goals` |"
-    carried = load_skill("write-scenarios", preamble=False)
-    fetched = load_skill("write-scenarios", preamble=False, look_up=("refusals.md",))
-    assert row in carried and row not in fetched
-    named = fetched.split("Read it with the Read tool at ", 1)[1].split(" when you need it", 1)[0]
-    assert Path(named).is_absolute() and row in Path(named).read_text(encoding="utf-8")
-
-
 def test_a_sub_goal_defined_after_the_fact_reaches_the_folders_already_written(
     tmp_path,
 ):

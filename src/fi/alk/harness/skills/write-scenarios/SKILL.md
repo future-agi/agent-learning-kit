@@ -860,10 +860,9 @@ Validation runs before the gates, and every problem is reported at once, so fix 
 You decide what to write; code decides whether it holds. When a tool refuses something, read what it
 says and fix the thing it named. Never look for another way to get the same scenario past it.
 
-**`references/refusals.md` lists every refusal, its cause and its fix.** It follows these
-instructions, either in full or as the path to read it from. A refusal names what is wrong, and most
-are fixed from that alone; read the table when one comes back whose fix is not plain from what it
-said, or that you do not recognise. Several of its entries are mistakes that look correct on the page.
+**`references/refusals.md` lists every refusal, its cause and its fix.** Read it before your
+first submission rather than after a refusal: most of what it names is cheaper to avoid than to
+correct, and several entries are mistakes that look correct on the page.
 
 The ones worth knowing before you write anything:
 

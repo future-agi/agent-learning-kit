@@ -61,9 +61,6 @@ logger = logging.getLogger(__name__)
 
 SKILL = "write-scenarios"
 PLAN_SKILL = "plan-suite"
-# Reference files a briefed writer reads when it needs them instead of carrying them in. Only that
-# writer holds the Read tool, so the planning loop and the slice writers still carry them.
-LOOKED_UP = ("refusals.md",)
 
 
 def contract_flags(contract: AgentContract) -> dict[str, str]:
@@ -147,7 +144,7 @@ def writer_worker(
                 f"\n\n## Its world\n\n{world_summary(destination)}"
                 # A writer gets the method alone. The harness opening is written for the session
                 # that talks to the person; the one line a writer needs from it is in the method.
-                f"\n\n{load_skill(SKILL, preamble=False, look_up=LOOKED_UP)}"
+                f"\n\n{load_skill(SKILL, preamble=False)}"
                 + discovered_skills(
                     modality=contract.modality,
                     voicemail="on" if voicemail_enabled() else "off",
