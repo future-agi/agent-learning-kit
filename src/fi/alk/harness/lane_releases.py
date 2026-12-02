@@ -22,8 +22,13 @@ runtime lanes, resets it and plays on its Postgres world, with the pieces the ho
 A lane goes back to the pool when its episode is graded (a grade that raised keeps it), deleted or abandoned
 (`Episode.release`; `ors_routes` and the session store call it), and on every error opening an episode. A create finding
 no free lane is refused at once (`lanes_busy`, with `Retry-After`) and never waits. A lane whose reset fails, hangs or comes
-back unhealthy is marked unsound and re-provisioned once; the create answers `environment_failed`, and a sandbox with no
-sound lane left answers `lanes_unavailable`. A lane failing is ours, never a trainer's reward (`grade`).
+back unhealthy is marked unsound and re-provisioned once; the create answers `environment_failed` (with `Retry-After`), and
+a sandbox with no sound lane left answers `lanes_unavailable`. A lane failing is ours, never a trainer's reward (`grade`).
+
+The provider runs one job at a time, always. Its jobs run in worker threads that a timeout cannot stop, so a job that
+outlives the lane timeout keeps the provider's turn until it has really ended: the create is answered and the lane marked
+failed, but no other reset or re-provision starts beside it. The lane is judged when that job ends (`_mend`, on the next
+lease): back in the pool when it ended ready and healthy.
 """
 
 from __future__ import annotations
@@ -35,10 +40,10 @@ import queue
 import shutil
 import threading
 import uuid
-from concurrent.futures import Future
+from concurrent.futures import Future, TimeoutError as FutureTimeout
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Awaitable, Callable, Mapping, Sequence
 
 from fi.alk.splits import TEST, TRAIN, Task, category, plan
 
@@ -89,9 +94,12 @@ ENVIRONMENT_FAILED = "environment_failed"
 LANES_UNAVAILABLE = "lanes_unavailable"
 # What `Retry-After` tells a trainer whose create found every lane held; a lane frees when an episode is graded or ends.
 RETRY_AFTER_SECONDS = 5
-# The longest a lane's reset, or its re-provision, may take before it counts as failed. `LANE_TIMEOUT_ENV` overrides it.
+# The longest a lane's reset, or its re-provision, may take before it counts as failed: at least `LANE_TIMEOUT_SECONDS`,
+# and past the longest readiness probe of the bundle by `LANE_TIMEOUT_MARGIN_SECONDS` (a healthy slow lane is still being
+# probed for that long). `LANE_TIMEOUT_ENV` overrides it.
 LANE_TIMEOUT_ENV = "ALK_RL_LANE_TIMEOUT_SECONDS"
-LANE_TIMEOUT_SECONDS = 120.0
+LANE_TIMEOUT_SECONDS = 300.0
+LANE_TIMEOUT_MARGIN_SECONDS = 60.0
 
 
 @dataclass(frozen=True)
@@ -104,6 +112,12 @@ class Lanes:
     factory: Any
     work: Path
     bundle: Path
+
+
+def default_lane_timeout(manifest: Any) -> float:
+    """The lane timeout of a bundle: its slowest readiness probe, and a margin, but never under `LANE_TIMEOUT_SECONDS`."""
+    slowest = max((float(probe.timeout_seconds) for probe in manifest.readiness), default=0.0)
+    return max(LANE_TIMEOUT_SECONDS, slowest + LANE_TIMEOUT_MARGIN_SECONDS)
 
 
 async def provision_lanes(bundle_root: Path, source: Path, work: Path, *, instances: int) -> Lanes:
@@ -244,12 +258,17 @@ class LaneReleases(Served):
         self._customer = customer
         self._lanes = lanes
         self._source = None if source is None else Path(source)
-        self._timeout = float(os.environ.get(LANE_TIMEOUT_ENV, LANE_TIMEOUT_SECONDS)) if lane_timeout is None else lane_timeout
+        # None until the bundle is read (`_load`): its readiness probes set the default.
+        override = os.environ.get(LANE_TIMEOUT_ENV) if lane_timeout is None else lane_timeout
+        self._timeout: float | None = None if override is None else float(override)
         self._pool: queue.Queue[EnvironmentRuntime] = queue.Queue()
         for lane in lanes.runtimes:
             self._pool.put(lane)
         # The lanes (by `world_index`) that failed and were not brought back; `_recover` takes turns over it and the pool.
         self._failed: set[int] = set()
+        # Of those, the lanes whose reset outlived the timeout: the provider's job on them was left running, and the lane is
+        # judged when it ends.
+        self._late: set[int] = set()
         self._settle_lock = threading.Lock()
         # The provider's own calls are one at a time (`ProcessRuntimeProvider` is not reentrant) and run on one loop.
         self._loop = asyncio.new_event_loop()
@@ -269,6 +288,8 @@ class LaneReleases(Served):
             report = GenericHarnessArtifactStore(root / CERTIFICATIONS).read_tool_certification()
         except (BundleV2Error, OSError, ValueError) as exc:
             raise ReleaseError("bundle_unreadable", f"{type(exc).__name__}: {exc}"[:500]) from exc
+        if self._timeout is None:
+            self._timeout = default_lane_timeout(manifest)
         endpoints = self._lanes.runtimes[0].endpoints
         drivable = drivable_tools(contract, report, endpoints)
         scenarios = {proof_key(one): one for one in load_scenarios(root)}
@@ -342,7 +363,14 @@ class LaneReleases(Served):
             return _Lease(self._pool, self._pool.get_nowait())
         except queue.Empty:
             pass
-        if len(self._failed) >= self.lane_count:
+        if self._failed:
+            self._mend()
+            try:
+                return _Lease(self._pool, self._pool.get_nowait())
+            except queue.Empty:
+                pass
+        # A provider job still running (a reset that outlived its timeout) may yet give its lane back: not lost.
+        if len(self._failed) >= self.lane_count and not self._provider_turn.locked():
             raise OrsError(503, "no runtime lane of this sandbox is usable", code=LANES_UNAVAILABLE)
         raise OrsError(
             503, "every runtime lane is busy; try again", code=LANES_BUSY, headers={"Retry-After": str(RETRY_AFTER_SECONDS)}
@@ -351,10 +379,12 @@ class LaneReleases(Served):
     def _open(self, built: _BuiltEnvironment, task: str, scenario: Scenario, prompt: str, lease: _Lease) -> Episode:
         lane, lanes = lease.lane, self._lanes
         try:
-            world = self._run(self._fresh(lane, built.contract))
+            world = self._run(lambda: self._fresh(lane, built.contract))
             healthy = lane.state is RuntimeState.READY
-        except Exception:  # noqa: BLE001 - a reset that raised or hung, or a world that would not open on the lane
+        except Exception as exc:  # noqa: BLE001 - a reset that raised or hung, or a world that would not open on the lane
             logger.warning("runtime lane %s: reset failed", lane.runtime_id, exc_info=True)
+            if isinstance(exc, FutureTimeout):
+                self._late.add(lane.world_index)
             healthy = False
         if not healthy:
             lease.sound = False
@@ -405,39 +435,80 @@ class LaneReleases(Served):
 
     def _recover(self, lane: EnvironmentRuntime) -> None:
         """One re-provision of a lane that did not come back from its reset. Brought back (ready again), it is offered
-        again; otherwise it is dropped for good, and so is any other failed lane the same reconcile did not mend."""
-        # The provider rebuilds only a world it believes unhealthy, and a reset that raised left the state as it was.
-        lane.state = RuntimeState.UNHEALTHY
-        try:
-            self._run(self._reprovision())
-        except Exception:  # noqa: BLE001 - a lane that cannot be rebuilt stays dropped
-            logger.warning("runtime lane %s: re-provision failed", lane.runtime_id, exc_info=True)
+        again; otherwise it is dropped for good, and so is any other failed lane the same reconcile did not mend. A lane
+        whose reset is still running is left to it: `_mend` judges the lane once that job ends."""
+        if lane.world_index not in self._late:
+            try:
+                self._run(lambda: self._reprovision(lane))
+            except Exception:  # noqa: BLE001 - a lane that cannot be rebuilt stays dropped
+                logger.warning("runtime lane %s: re-provision failed", lane.runtime_id, exc_info=True)
         with self._settle_lock:
             self._failed.add(lane.world_index)
-            for one in self._lanes.runtimes:
-                if one.world_index in self._failed and one.state is RuntimeState.READY:
-                    self._failed.discard(one.world_index)
-                    self._pool.put(one)
+        for one in self._lanes.runtimes:
+            if one.world_index in self._failed and one.state is RuntimeState.READY and one.world_index not in self._late:
+                self._restore(one)
 
-    async def _reprovision(self) -> None:
-        async with self._provider_turn:
-            lanes = self._lanes
-            await lanes.provider.provision(
-                load_bundle_v2(lanes.bundle),
-                source=self._source,
-                bundle_dir=lanes.bundle,
-                work_directory=lanes.work,
-                instances=self.lane_count,
-            )
+    def _restore(self, lane: EnvironmentRuntime) -> None:
+        """A failed lane that is sound again goes back to the pool, once."""
+        with self._settle_lock:
+            if lane.world_index in self._failed:
+                self._failed.discard(lane.world_index)
+                self._late.discard(lane.world_index)
+                self._pool.put(lane)
+
+    def _mend(self) -> None:
+        """Judge the failed lanes whose provider job has ended, as a lease finds the pool empty: a lane that is ready and
+        healthy again goes back to the pool, and one whose late reset left it unhealthy gets the one re-provision a failed
+        lane gets. Nothing while a job is running: its lane's state is not settled until it ends."""
+        if self._provider_turn.locked():
+            return
+        lanes = self._lanes
+        for lane in lanes.runtimes:
+            if lane.world_index not in self._failed:
+                continue
+            if lane.state is not RuntimeState.READY:
+                if lane.world_index in self._late:
+                    self._late.discard(lane.world_index)
+                    self._recover(lane)
+                continue
+            try:
+                sound = self._run(lambda: lanes.provider.healthy(lane, work_directory=lanes.work))
+            except Exception:  # noqa: BLE001 - a lane that cannot be probed stays out
+                logger.warning("runtime lane %s: health check failed", lane.runtime_id, exc_info=True)
+                sound = False
+            if sound:
+                self._restore(lane)
+
+    async def _reprovision(self, lane: EnvironmentRuntime) -> None:
+        # The provider rebuilds only a world it believes unhealthy, and a reset that raised left the state as it was.
+        lane.state = RuntimeState.UNHEALTHY
+        lanes = self._lanes
+        await lanes.provider.provision(
+            load_bundle_v2(lanes.bundle),
+            source=self._source,
+            bundle_dir=lanes.bundle,
+            work_directory=lanes.work,
+            instances=self.lane_count,
+        )
 
     async def _fresh(self, lane: EnvironmentRuntime, contract: AgentContract) -> Any:
-        async with self._provider_turn:
-            return await fresh_world(self._lanes.provider, self._lanes.factory, lane, contract, self._lanes.work)
+        return await fresh_world(self._lanes.provider, self._lanes.factory, lane, contract, self._lanes.work)
 
-    def _run(self, work: Any) -> Any:
-        """`work` on the provider's loop, cut off after the lane timeout: a hung provider call would otherwise hold every
-        create behind `_provider_turn`."""
-        future: Future = asyncio.run_coroutine_threadsafe(work, self._loop)
+    async def _turn(self, work: Callable[[], Awaitable[Any]]) -> Any:
+        """`work()` on the provider's turn. The provider's jobs run in worker threads that a cancel cannot stop, so a
+        cancelled job keeps the turn until it has really ended: the provider never runs two at once."""
+        async with self._provider_turn:
+            job = asyncio.ensure_future(work())
+            try:
+                return await asyncio.shield(job)
+            except asyncio.CancelledError:
+                await asyncio.gather(job, return_exceptions=True)
+                raise
+
+    def _run(self, work: Callable[[], Awaitable[Any]]) -> Any:
+        """`work()` on the provider's loop, given up on after the lane timeout: a hung provider call would otherwise hold
+        every create behind `_provider_turn`. Giving up answers the caller; it does not stop the job (see `_turn`)."""
+        future: Future = asyncio.run_coroutine_threadsafe(self._turn(work), self._loop)
         try:
             return future.result(timeout=self._timeout)
         except BaseException:

@@ -6,6 +6,8 @@ lane's Postgres world, and the reward is the checks' and `decide`'s. Needs `ALK_
 
 from __future__ import annotations
 
+import asyncio
+import dataclasses
 import json
 import threading
 import time
@@ -18,6 +20,7 @@ import lane_fixture as fixture
 from fi.alk.harness.certification import GenericHarnessArtifactStore
 from fi.alk.harness import lane_releases
 from fi.alk.harness.lane_releases import CERTIFICATIONS, LaneReleases
+from fi.alk.harness.process_runtime import RuntimeState
 from fi.alk.harness.ors_routes import ors_router
 from fi.alk.harness.proofs import load_shown_proofs, proof_counts
 from fi.alk.harness.releases import ReleaseError
@@ -382,6 +385,16 @@ def _attempt(client, task=CANCEL):
     return client.post("/create", json={"env_name": ENV, "task_spec": task}, headers={"X-Session-ID": sid})
 
 
+def _retry_while_busy(client, task=CANCEL, seconds=5.0):
+    """A create as a trainer retries it: again after `lanes_busy`, until `seconds` pass."""
+    deadline = time.monotonic() + seconds
+    while True:
+        response = _attempt(client, task)
+        if response.status_code != 503 or not response.json()["detail"].startswith("lanes_busy") or time.monotonic() > deadline:
+            return response
+        time.sleep(0.1)
+
+
 @pytest.mark.parametrize("failure", ["fail_resets", "unhealthy_resets"])
 @pytest.mark.parametrize("lane_set", [1], indirect=True)
 def test_a_lane_that_fails_its_reset_is_reprovisioned_and_the_create_is_refused_as_retryable(releases, lane_set, failure):
@@ -419,15 +432,105 @@ def test_a_reset_that_hangs_is_cut_off_and_the_lane_treated_as_failed(built, lan
     made = _releases(built, lane_set, lane_timeout=0.3)
     try:
         client = _client(made)
-        lane_set.provider.hang = 30.0
+        lane_set.provider.hang = 1.5
         started = time.monotonic()
         refused = _attempt(client)
-        assert time.monotonic() - started < 5
+        assert time.monotonic() - started < 1.2, "answered at the timeout, not when the reset ended"
         assert refused.status_code == 503 and refused.json()["detail"].startswith("environment_failed")
+        # The provider keeps its turn until the hung reset ends; the lane serves again after that.
+        time.sleep(1.5)
         lane_set.provider.hang = 0.0
-        assert _attempt(client).status_code == 200, "the lane was re-provisioned and the provider is free again"
+        assert _retry_while_busy(client).status_code == 200
     finally:
         made.close()
+
+
+class _ThreadedProvider(fixture.FakeProvider):
+    """A provider whose jobs run in worker threads, as `ProcessRuntimeProvider`'s do: cancelling the await leaves the thread
+    going. `most_in_flight` counts the jobs inside the provider at once (reset, provision and health alike)."""
+
+    def __init__(self, base: fixture.FakeProvider) -> None:
+        super().__init__(base._baseline, base._databases)
+        self.runtimes = base.runtimes
+        self.slow_reset = 0.0
+        self.slow_provision = 0.0
+        self.in_flight = 0
+        self.most_in_flight = 0
+        self.late_reset_ended = threading.Event()
+        self._guard = threading.Lock()
+
+    def _job(self, seconds: float, work=lambda: None) -> None:
+        with self._guard:
+            self.in_flight += 1
+            self.most_in_flight = max(self.most_in_flight, self.in_flight)
+        try:
+            time.sleep(seconds)
+            work()
+        finally:
+            with self._guard:
+                self.in_flight -= 1
+
+    async def reset(self, lane, *, work_directory, keep_processes=False):
+        seconds, self.slow_reset = self.slow_reset, 0.0
+
+        def restore():
+            database = self._databases[lane.world_index]
+            fixture._admin(f'DROP DATABASE IF EXISTS "{database}" WITH (FORCE)')
+            fixture._admin(f'CREATE DATABASE "{database}" TEMPLATE "{self._baseline}"')
+            self.resets += 1
+            lane.state = RuntimeState.READY  # as the real reset ends: ready once the lane is probed healthy
+            if seconds:
+                self.late_reset_ended.set()
+
+        await asyncio.to_thread(self._job, seconds, restore)
+
+    async def provision(self, manifest, **kwargs):
+        seconds, self.slow_provision = self.slow_provision, 0.0
+        await asyncio.to_thread(self._job, seconds)
+        return await super().provision(manifest, **kwargs)
+
+    async def healthy(self, lane, *, work_directory):
+        await asyncio.to_thread(self._job, 0.0)
+        return await super().healthy(lane, work_directory=work_directory)
+
+
+@pytest.fixture
+def slow_lane(built, lane_set):
+    """One lane whose next reset (and the re-provision after it) outlives the lane timeout, on a provider that runs its
+    jobs in threads."""
+    provider = _ThreadedProvider(lane_set.provider)
+    lanes = dataclasses.replace(lane_set.lanes, provider=provider)
+    made = LaneReleases(built.authoring, lanes, name=ENV, source=built.source, judge=_Judge(), lane_timeout=0.8)
+    yield made, provider
+    made.close()
+    provider.late_reset_ended.wait(5)
+
+
+@pytest.mark.parametrize("lane_set", [1], indirect=True)
+def test_a_reset_that_outlives_its_timeout_never_runs_beside_another_provider_job(slow_lane, lane_set):
+    made, provider = slow_lane
+    client = _client(made)
+    provider.slow_reset, provider.slow_provision = 2.0, 1.2
+    refused = _attempt(client)
+    assert refused.status_code == 503 and refused.json()["detail"].startswith("environment_failed")
+    assert provider.late_reset_ended.wait(5)
+    served = _retry_while_busy(client)
+    assert served.status_code == 200, served.text
+    assert provider.most_in_flight == 1, "the lane's re-provision started while its reset's thread was still going"
+
+
+@pytest.mark.parametrize("lane_set", [1], indirect=True)
+def test_a_lane_whose_late_reset_ends_ready_is_given_back_to_the_pool(slow_lane, lane_set):
+    made, provider = slow_lane
+    client = _client(made)
+    provider.slow_reset, provider.slow_provision = 2.0, 1.2
+    assert _attempt(client).json()["detail"].startswith("environment_failed")
+    # The reset is still running: the lane is neither lost nor free.
+    still = _attempt(client)
+    assert still.status_code == 503 and still.json()["detail"].startswith("lanes_busy") and still.headers["Retry-After"]
+    assert provider.late_reset_ended.wait(5)
+    served = _retry_while_busy(client)
+    assert served.status_code == 200, f"its reset ended ready, so the lane serves again: {served.text}"
 
 
 # --- grading gives the lane back, once, and only after a grade -----------------------------------------------------------

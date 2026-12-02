@@ -303,6 +303,9 @@ class FakeProvider:
                 lane.state = RuntimeState.READY
         return list(self.runtimes)
 
+    async def healthy(self, lane: EnvironmentRuntime, *, work_directory: Path) -> bool:
+        return lane.state is RuntimeState.READY
+
 
 class LaneSet:
     """Lanes over real Postgres databases, and what to tear down after them."""

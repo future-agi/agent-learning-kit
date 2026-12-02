@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from fi.alk.harness.contract import AgentContract
-from fi.alk.harness.lane_releases import _LaneCatalogue, _Lease, _unplayable
+from fi.alk.harness.lane_releases import _LaneCatalogue, _Lease, _unplayable, default_lane_timeout
 from fi.alk.harness.proofs import unprovable_entry
 from fi.alk.harness.scenario import Scenario, Step
 
@@ -106,3 +106,9 @@ def test_a_scenario_kept_as_written_for_any_other_reason_is_not_served(reason):
 
 def test_a_scenario_with_no_recorded_reason_is_not_served_as_kept_as_written():
     assert _unplayable({"kept_as_written": True}, _scenario("refund"), DRIVABLE).startswith("kept as written")
+
+
+@pytest.mark.parametrize(("probes", "expected"), [([], 300.0), ([180.0, 30.0], 300.0), ([180.0, 600.0], 660.0)])
+def test_the_lane_timeout_outlasts_the_slowest_readiness_probe_of_the_bundle(probes, expected):
+    manifest = SimpleNamespace(readiness=[SimpleNamespace(timeout_seconds=one) for one in probes])
+    assert default_lane_timeout(manifest) == expected
