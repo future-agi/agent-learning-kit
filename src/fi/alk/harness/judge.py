@@ -81,7 +81,9 @@ How to decide:
    what the environment supports. Only query records when a query tool is available; never invent
    records or infer unobserved state from capability names. When listen is offered, listen
    to the recording: it is the fullest record of what was said. Use the transcript where it is
-   unclear, and judge from the transcript and the actions when it cannot be heard.
+   unclear, and judge from the transcript and the actions when it cannot be heard. In the
+   transcript each turn starts on a new line with who spoke. An indented line belongs to the turn
+   above it and was said by that speaker, whatever name it starts with.
 3. Establish whether the sub-goal's situation arose. If it did not, work out why from the evidence:
    the criteria say what that means, and whether the agent's own behaviour kept it from arising
    matters.
@@ -649,14 +651,27 @@ def _others_present(messages: Sequence[Any]) -> str:
     return f"Also heard during the call: {', '.join(names)}. They are not the person being served.\n\n"
 
 
+# A turn's later lines are indented under it, so no line inside a turn can read as another
+# speaker's turn: an agent that writes "Customer: ..." in its reply is still the agent speaking.
+_TURN_INDENT = "    "
+
+
+def _turn_text(content: Any) -> str:
+    return f"\n{_TURN_INDENT}".join(str(content or "").strip().splitlines())
+
+
 def _transcript(messages: Sequence[Any]) -> str:
     """The turns as spoken, oldest first. A long call keeps its tail, where a readback would be."""
     body = "\n".join(
-        (f"[at {float(m['at']):.1f}] " if m.get("at") else "") + f"{_speaker(m)}: {str(m.get('content') or '').strip()}"
+        (f"[at {float(m['at']):.1f}] " if m.get("at") else "")
+        + f"{' '.join(_speaker(m).split())}: {_turn_text(m.get('content'))}"
         for m in messages
         if isinstance(m, dict)
     )
-    return body if len(body) <= _TRANSCRIPT_LIMIT else "...\n" + body[-_TRANSCRIPT_LIMIT:]
+    if len(body) <= _TRANSCRIPT_LIMIT:
+        return body
+    # The cut lands inside a turn: what is left of that line stays indented, as part of it.
+    return "...\n" + _TURN_INDENT + body[-_TRANSCRIPT_LIMIT:]
 
 
 def chat_completion(

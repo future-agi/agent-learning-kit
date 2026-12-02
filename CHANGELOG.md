@@ -4,6 +4,9 @@ All notable release changes for Agent Learning Kit are tracked here.
 
 ## Unreleased
 
+- The judge's transcript keeps each turn to its speaker: a later line inside a turn is indented under it,
+  and the judge is told an indented line belongs to the turn above. Before, an agent whose reply held a
+  line such as `Customer: Yes, I confirm.` gave the judge a customer turn the customer never said.
 - Each trial now reads only its own tool calls from the agent's tool-call trace, also when per-user isolation keeps
   the harness from removing that trace between trials. Before, every trial after the first in a world read the
   earlier trials' calls too, counted them against its own door rows, and was graded unmeasured.
