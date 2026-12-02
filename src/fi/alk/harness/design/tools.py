@@ -124,6 +124,35 @@ def approval_question(name: str, proposal: Proposal) -> str:
     return question
 
 
+BUILD_IT_NOW = (
+    "Build it now: the schema and seed rows, each tool with define_tool, the rules with "
+    "add_policy_rule, sequences, world checks, sub-goals and the simulator prompt, then "
+    "save_world."
+)
+
+
+def approved_with_changes(
+    name: str, asked: Proposal, built: Proposal, edits: dict[str, Any]
+) -> str:
+    return (
+        "Approved with the person's changes. Build the design below, not the one you "
+        "proposed. They changed:\n"
+        + describe_changes(asked, edits)
+        + "\nDrop anything that depended on what they removed (use cases, tools, rules, "
+        "people and the summary that mention it) so the design stays consistent.\n\n"
+        + approval_question(name, built).split("\n\n", 1)[1]
+        + "\n\n"
+        + BUILD_IT_NOW
+    )
+
+
+def edits_not_applied(refused: DesignEditError) -> str:
+    return (
+        "Not approved. The person approved with changes that could not be applied: "
+        f"{refused.message}\nPropose the design again as it is, so they can review it again."
+    )
+
+
 def _approves(proposal: Proposal | None, answer: str) -> bool:
     return (
         proposal is not None
@@ -409,33 +438,16 @@ class DesignTools:
         try:
             approved = self.answer_proposal(said, edits)
         except DesignEditError as exc:
-            return _ok(
-                f"Not approved. The person approved with changes that could not be applied: "
-                f"{exc.message}\nPropose the design again as it is, so they can review it again."
-            )
+            return _ok(edits_not_applied(exc))
         if not approved:
             return _ok(
                 f"Not approved. The person said: {said or '(nothing)'}\n"
                 "Change the design accordingly and propose it again; ask if it is unclear."
             )
         if edits and edits.get("edits"):
-            approved_design = self.design().proposal or proposal
-            return _ok(
-                "Approved with the person's changes. Build the design below, not the one you "
-                "proposed. They changed:\n"
-                + describe_changes(proposal, edits)
-                + "\nDrop anything that depended on what they removed (use cases, tools, rules, "
-                "people and the summary that mention it) so the design stays consistent.\n\n"
-                + approval_question(design.name, approved_design).split("\n\n", 1)[1]
-                + "\n\nBuild it now: the schema and seed rows, each tool with define_tool, the "
-                "rules with add_policy_rule, sequences, world checks, sub-goals and the simulator "
-                "prompt, then save_world."
-            )
-        return _ok(
-            "Approved. Build it now: the schema and seed rows, each tool with define_tool, the "
-            "rules with add_policy_rule, sequences, world checks, sub-goals and the simulator "
-            "prompt, then save_world."
-        )
+            built = self.design().proposal or proposal
+            return _ok(approved_with_changes(design.name, proposal, built, edits))
+        return _ok("Approved. " + BUILD_IT_NOW)
 
     def answer_proposal(self, answer: str, edits: dict[str, Any] | None = None) -> bool:
         approved = settle_proposal(self.workspace, answer, edits)

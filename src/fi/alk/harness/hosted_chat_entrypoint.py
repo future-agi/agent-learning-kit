@@ -2512,9 +2512,13 @@ class HostedChatRuntime:
     async def _resume_question(self) -> str:
         """The question a design parked on, asked again under its own message id; what to tell
         the session about the answer, or nothing when it parks again."""
-        from .design.tools import PARKED, settle_proposal
-
-        from .design.edits import DesignEditError, describe_changes
+        from .design.edits import DesignEditError
+        from .design.tools import (
+            PARKED,
+            approved_with_changes,
+            edits_not_applied,
+            settle_proposal,
+        )
         from .design.workspace import load_design
 
         pending = json.loads((self.workspace / _PENDING_QUESTION).read_text(encoding="utf-8"))
@@ -2531,25 +2535,21 @@ class HostedChatRuntime:
         if said == PARKED or (self.workspace / _PENDING_QUESTION).is_file():
             return ""
         edits = _sent_edits(answer)
-        asked = load_design(self.workspace).pending_proposal
+        design = load_design(self.workspace)
+        asked = design.pending_proposal
         try:
             approved = settle_proposal(self.workspace, said, edits)
         except DesignEditError as exc:
             return (
                 f"[Resumed from the checkpoint. You had asked:\n{pending.get('question')}\n"
-                f"The person approved with changes that could not be applied: {exc.message}\n"
-                "Propose the design again as it is, so they can review it again.]"
+                + edits_not_applied(exc)
+                + "]"
             )
         approved_line = "\nThe design is approved: build it." if approved else ""
-        if approved and edits and edits.get("edits"):
-            built = load_design(self.workspace).proposal
-            changed = describe_changes(asked, edits) if asked else ""
-            approved_line = (
-                "\nThe design is approved with the person's changes. They changed:\n"
-                + changed
-                + "\nBuild this design, and drop anything that depended on what they removed "
-                "(use cases, tools, rules, people and the summary that mention it):\n"
-                + (json.dumps(built.model_dump(), indent=1) if built else "")
+        built = load_design(self.workspace).proposal
+        if approved and asked and built and edits and edits.get("edits"):
+            approved_line = "\n" + approved_with_changes(
+                design.name, asked, built, edits
             )
         return (
             f"[Resumed from the checkpoint. You had asked:\n{pending.get('question')}\n"

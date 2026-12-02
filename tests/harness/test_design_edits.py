@@ -492,6 +492,33 @@ def test_a_plain_answer_still_approves_as_before(tmp_path):
     assert load_design(tmp_path).proposal == PROPOSAL
 
 
+def test_the_tool_and_the_resumed_question_send_one_approved_message(tmp_path):
+    import json
+
+    from fi.alk.harness.design.tools import PENDING_QUESTION, approved_with_changes
+
+    edits = _sent({"op": "remove", "section": "tools", "index": 1})
+    built = PROPOSAL.model_copy(update={"tools": ["search_hotels(city)"]})
+    expected = approved_with_changes("desk", PROPOSAL, built, edits)
+
+    text, _failed = _proposed(tmp_path / "tool", Answer("approve", edits))
+    assert text == expected
+
+    resumed = tmp_path / "resumed"
+    _pending(resumed)
+    (resumed / PENDING_QUESTION).write_text(
+        json.dumps(
+            {
+                "message_id": "m1",
+                "question": "Approve?",
+                "options": ["Build this: Approve"],
+            }
+        )
+    )
+    said = asyncio.run(_runtime(resumed, EditingClient(edits))._resume_question())
+    assert said.endswith("\n" + expected + "]")
+
+
 def _rule_changes(*changes):
     proposal = PROPOSAL.model_copy(
         update={
