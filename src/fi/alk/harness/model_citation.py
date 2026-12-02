@@ -1294,6 +1294,9 @@ def _whose_default(
 # metavar="MODEL". In a Python file it is read with Python's own parser, in the statements the
 # cited line belongs to, and only their heads: a function's body is not its decorators' text.
 _HEAD_SKIPPED = frozenset({"body", "orelse", "finalbody", "handlers", "cases"})
+# The keyword and its word as Python reads them, written plainly: a one-line string, no
+# bracket, no comment or backslash between.
+_PLAIN = re.compile(r"metavar[ \t]*=[ \t]*[rRuU]{0,2}([\"'])([^\"'\\\n]*)\1")
 
 
 def _python_tree(raw: bytes) -> ast.Module | None:
@@ -1325,6 +1328,7 @@ def _shown_places(
     heads hold the cited line, and those heads' lines; None where no statement's head does."""
     shown: set[tuple[int, int]] = set()
     heads: list[range] = []
+    turned: dict[int, list[int]] = {}
     for node in ast.walk(tree):
         if not isinstance(node, ast.stmt):
             continue
@@ -1335,15 +1339,23 @@ def _shown_places(
             continue
         heads.append(range(min(starts), max(ends) + 1))
         for one in found:
-            value = getattr(one, "value", None)
-            if (
-                isinstance(one, ast.keyword)
-                and one.arg == "metavar"
-                and isinstance(value, ast.Constant)
-                and isinstance(value.value, str)
-            ):
-                shown.add((value.lineno, value.col_offset + 1))
+            if not (isinstance(one, ast.keyword) and one.arg == "metavar"):
+                continue
+            number = one.lineno
+            if number == one.value.end_lineno <= len(lines):
+                # The parser counts columns in UTF-8 bytes: each line is turned to characters
+                # once. _PLAIN leaves out every word but a plain one-line string's.
+                line = lines[number - 1]
+                turn = turned.get(number) or turned.setdefault(number, _characters(line))
+                plain = _PLAIN.fullmatch(line, turn[one.col_offset], turn[one.value.end_col_offset])
+                if plain:
+                    shown.add((number, plain.start(2)))
     return (shown, heads) if heads else None
+
+
+def _characters(line: str) -> list[int]:
+    """The character each UTF-8 byte of ``line`` falls in, and its length after them."""
+    return [at for at, char in enumerate(line) for _ in char.encode()] + [len(line)]
 
 
 def _named_elsewhere(lines: list[str], heads: list[range], shown) -> set[str]:
@@ -1898,9 +1910,8 @@ def model_problems(
         places = tree and _shown_places(tree, lines, model.line)
         if places:
             shown, heads = places
-            heads.append(range(model.line, model.line + text.count("\n") + 1))
-            if enclosing:
-                outer, _, shift = enclosing
+            # And the lines the check reads by hand, the statement and the one around it.
+            for outer, _, shift in filter(None, [(text, spans, 0), enclosing]):
                 start = model.line - outer[:shift].count("\n")
                 heads.append(range(start, start + outer.count("\n") + 1))
             elsewhere = _named_elsewhere(lines, heads, shown)
