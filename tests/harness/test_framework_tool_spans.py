@@ -4488,17 +4488,6 @@ def bare(name="look_up", **kept):
 def inner(back="from CrewAI", at="A-1", **more):
     return tool("look_up", back, order_id=at, **more)
 """
-_OF_CREWAI = ({"order_id": "A-1"}, "from CrewAI", True)
-
-
-_LONG = "x" * 5000
-
-
-_HELD_BACK = """
-kept = {KIND: "TOOL", "gen_ai.tool.name": "look_up", "input.value": %r, "output.value": %r}
-with bare(**%r):
-    with crewai.start_as_current_span("look_up", attributes=kept): pass
-"""
 
 
 @pytest.mark.parametrize("ends", [True, False], ids=["ended", "never ended"])
