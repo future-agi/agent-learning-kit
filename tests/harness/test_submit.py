@@ -601,8 +601,13 @@ class NewEnvironmentFake(Fake):
         self.created = True
         return {'job': {'job_id': 'setup-1'}}
 
-    def run_environment(self, id, *, agent_version_id, idempotency_key):
-        super().run_environment(id, agent_version_id=agent_version_id, idempotency_key=idempotency_key)
+    def run_environment(self, id, *, idempotency_key, **picks):
+        # A just-set-up environment runs its defaults: the platform refuses picks on an
+        # environment that has no pinned versions (an uploaded bundle's).
+        assert id == 'env-1' and idempotency_key
+        assert picks == {}
+        self.calls.append('run')
+        self.run_version = None
         return NS(job_id='job-1', environment_id=id)
 
     def get(self, id):
@@ -626,7 +631,7 @@ def test_new_environment_sets_up_then_runs_and_downloads_the_run(source, tmp_pat
     assert run(source, tmp_path, fake) == 2
 
     assert fake.calls == ['upload_sources', 'create', 'get:setup-1', 'run', 'get:job-1', 'download']
-    assert fake.run_version == 'old'
+    assert fake.run_version is None
     assert 'is set up; its scenarios are now running' in capsys.readouterr().out
     out = tmp_path / 'out'
     assert json.loads((out / 'job.json').read_text())['job_id'] == 'job-1'

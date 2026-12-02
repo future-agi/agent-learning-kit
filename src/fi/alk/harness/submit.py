@@ -319,11 +319,13 @@ async def submit(*, source: Path, out: Path, name: str, count: int,
                 raise SubmitError(step)
         step = 'create_job'
 
-        async def start_run(env_id, version_id):
+        async def start_run(env_id, version_id=None):
+            # Without a version the environment runs its defaults.
+            picks = {'agent_version_id': version_id} if version_id else {}
+
             def run_environment():
                 try:
-                    return environments.run(env_id, agent_version_id=version_id,
-                                            idempotency_key=uuid.uuid4().hex)
+                    return environments.run(env_id, idempotency_key=uuid.uuid4().hex, **picks)
                 except Exception as exc:
                     if (getattr(exc, 'status_code', None) == 422
                             and getattr(exc, 'code', None) == 'version_not_pickable'):
@@ -385,12 +387,9 @@ async def submit(*, source: Path, out: Path, name: str, count: int,
             created_env = next((env for env in environments.list() if _get(env, 'name') == name), None)
             if created_env is None:
                 raise SubmitError(step)
-            env_id = _get(created_env, 'id')
-            versions = environments.versions.list(env_id)
-            default = next((v for v in _get(versions, 'agent') or [] if _get(v, 'is_default')), None)
-            if default is None:
-                raise SubmitError(step)
-            job_id = await start_run(env_id, _get(default, 'id'))
+            # Its defaults are what was just set up; an uploaded bundle's environment has no
+            # pinned versions, so the platform refuses any pick on it.
+            job_id = await start_run(_get(created_env, 'id'))
             step = 'wait'
             document = await _until_terminal(jobs, job_id)
             if document is None or document['status']['state'] != 'completed':
