@@ -654,3 +654,76 @@ def episode(
         else:
             if status >= 400:
                 warnings.warn(f"the session could not be closed: {status}", stacklevel=2)
+
+
+# --- "train my model": we run your agent, your model answers its calls -------------------------
+
+
+def start_run(
+    environment: str,
+    *,
+    policy_base_url: str,
+    policy_api_key: str,
+    tasks: list[str] | None = None,
+    trials: int = 1,
+    idempotency_key: str | None = None,
+    base_url: str | None = None,
+    api_key: str | None = None,
+    secret_key: str | None = None,
+    transport: Transport | None = None,
+) -> dict[str, Any]:
+    """Start a train-split run of the environment's own agent, whose model calls go to your
+    OpenAI-compatible endpoint. Returns the run (``run_id``, ``state``, ``episodes``). The model
+    key is sent once and never returned. Pass ``idempotency_key`` to make a retry safe."""
+    base = _root(base_url)
+    headers = _headers(api_key, secret_key)
+    if idempotency_key:
+        headers["Idempotency-Key"] = idempotency_key
+    body: dict[str, Any] = {
+        "env_name": environment,
+        "trials": trials,
+        "policy": {"base_url": policy_base_url, "api_key": policy_api_key},
+    }
+    if tasks is not None:
+        body["task_specs"] = list(tasks)
+    client = _Patient(transport or RequestsTransport())
+    status, answer = client.request("POST", f"{base}/runs", headers=headers, json_body=body)
+    Episode._raise_for(status, answer)
+    return dict(answer or {})
+
+
+def run_episodes(
+    run_id: str,
+    *,
+    base_url: str | None = None,
+    api_key: str | None = None,
+    secret_key: str | None = None,
+    transport: Transport | None = None,
+) -> dict[str, Any]:
+    """A run and its episodes so far: each with its task, ``reward`` (1, 0 or None) and grading."""
+    base = _root(base_url)
+    client = _Patient(transport or RequestsTransport())
+    status, answer = client.request(
+        "GET", f"{base}/runs/{run_id}/episodes", headers=_headers(api_key, secret_key)
+    )
+    Episode._raise_for(status, answer)
+    return dict(answer or {})
+
+
+def session_record(
+    session_id: str,
+    *,
+    base_url: str | None = None,
+    api_key: str | None = None,
+    secret_key: str | None = None,
+    transport: Transport | None = None,
+) -> dict[str, Any]:
+    """One finished or running session's record: task, split, release, reward version, status,
+    reward and moves. Readable after the session closed."""
+    base = _root(base_url)
+    client = _Patient(transport or RequestsTransport())
+    status, answer = client.request(
+        "GET", f"{base}/sessions/{session_id}", headers=_headers(api_key, secret_key)
+    )
+    Episode._raise_for(status, answer)
+    return dict(answer or {})
