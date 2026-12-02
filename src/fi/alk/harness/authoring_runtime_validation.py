@@ -162,10 +162,16 @@ def _state_invalid_error(failure, where: str) -> "RuntimeValidationError | None"
     """The environment-owned failure when a setup or ready phase stopped because a collection the world carries from
     the agent's own frozen state could not be read back in its authored shape, or was written (`WorldStateInvalid`);
     None for any other phase failure. Typed with the code the message starts with (`adopted_state_invalid` or
-    `adopted_state_write_unsupported`), so no scenario repair runs."""
+    `adopted_state_write_unsupported`), so no scenario repair runs. A refused write is a phase failure of its own
+    code (`hosted_scheduler.WRITE_UNSUPPORTED`); an unreadable collection is a `world_unavailable` one."""
     from . import adopted_state
 
-    code = state_invalid_code(failure.message) if failure.code == "world_unavailable" else None
+    if failure.code == adopted_state.WRITE_UNSUPPORTED:
+        code = adopted_state.WRITE_UNSUPPORTED
+    elif failure.code == "world_unavailable":
+        code = state_invalid_code(failure.message)
+    else:
+        code = None
     if code is None:
         return None
     return _adopted_state_error(adopted_state.AdoptedStateError(f"{where}: {failure.message}", code))
@@ -199,11 +205,12 @@ def _adopted_exclusions(bundle: Path, authoring: Path, scenarios) -> tuple[list,
     Fails with the environment-owned `adopted_state_not_hosted` when no scenario is left: nothing about the scenarios
     can be repaired, so no scenario repair runs."""
     from . import adopted_state
+    from .bundle_author_v2 import _mark_exclusions
 
-    held = authoring / "generic-harness" / adopted_state.EXCLUDED_FILE
     if not adopted_state.is_adopted(authoring):
-        # A marker left by an earlier build must not speak for a world that no longer has the state.
-        held.unlink(missing_ok=True)
+        # A marker left by an earlier build must not speak for a world that no longer has the state: the record is
+        # removed and the scenario index written again without its marks.
+        _mark_exclusions(authoring, None)
         return list(scenarios), None
     try:
         excluded = adopted_state.read_excluded(bundle, required=True)
@@ -218,8 +225,6 @@ def _adopted_exclusions(bundle: Path, authoring: Path, scenarios) -> tuple[list,
                 adopted_state.not_hosted_message(excluded), adopted_state.NOT_HOSTED
             )
         )
-    from .bundle_author_v2 import _mark_exclusions
-
     _mark_exclusions(authoring, excluded)
     return gradable, excluded
 

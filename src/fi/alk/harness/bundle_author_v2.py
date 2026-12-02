@@ -527,8 +527,8 @@ def _seed_literal(value: Any, sql_type: str) -> str:
     """One SQLite cell as the SQL literal a PostgreSQL column of ``sql_type`` is seeded with.
 
     A JSON object or array is quoted JSON text, as it always was. Any other JSON value in a jsonb column (a number,
-    string or boolean, such as a plain value carried from the agent's own state) is quoted JSON text too: a bare
-    number, string or boolean is not a jsonb literal. Any other cell (a blob) is written as it always was."""
+    string or boolean) is quoted JSON text too: a bare number, string or boolean is not a jsonb literal. Any other
+    cell (a blob) is written as it always was."""
     value = _sqlite_value(value, sql_type)
     if sql_type == "jsonb" and isinstance(value, (str, int, float, bool)):
         return _sql_literal(json.dumps(value, sort_keys=True))
@@ -1214,6 +1214,12 @@ def _adopted_rows(authoring: Path) -> dict[str, tuple[list[tuple[str | None, Any
                 )
             if key is not None:
                 _clean_text(key, "key")
+                # The key is the carried table's primary key: one past what its index holds would fail the hosted seed.
+                if len(key.encode("utf-8")) > adopted_state.MAX_KEY_BYTES:
+                    raise AdoptedStateRejected(
+                        f"state.json collection {name[:40]!r} has a key {key[:40]!r} longer than "
+                        f"{adopted_state.MAX_KEY_BYTES} bytes"
+                    )
             _clean_value(value)
         held[name] = (entries, shape)
     if len({name.lower() for name in held}) != len(held):
@@ -1222,8 +1228,9 @@ def _adopted_rows(authoring: Path) -> dict[str, tuple[list[tuple[str | None, Any
 
 
 def _carried_doc(value: Any) -> str:
-    """One carried record or value as the JSON text its ``doc`` cell holds: whatever it is, exactly as written."""
-    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    """One carried record or value as the JSON text its ``doc`` cell holds: whatever it is, exactly as written, its
+    fields in the order written too (never sorted), as the authoring world gives them back."""
+    return json.dumps(value, separators=(",", ":"), allow_nan=False)
 
 
 def _adopted_world(
@@ -1236,8 +1243,10 @@ def _adopted_world(
     A table the database already holds wins over a collection of the same name, as the authoring world's own
     ``state()`` has it. Each added table holds one row per record or value: its key (``_id``, text, the primary key
     of a keyed collection), its position as written (``_ord``, the primary key of any other), and the record or value
-    itself (``doc``, declared JSONB), so a hosted world reads back the same types, fields and order whatever the
-    records hold. Stored as TEXT in SQLite, whose JSONB declaration would turn ``"5"`` into a number."""
+    itself as the JSON text it was written as (``doc``, declared TEXT), so a hosted world reads back the same types,
+    fields and order whatever the records hold. Never JSONB: PostgreSQL keeps a jsonb number as a numeric, so a float
+    written as ``1e+16`` would read back as an integer, and SQLite's JSONB declaration would turn ``"5"`` into a
+    number. `adopted_state.read_back` parses the text."""
     if not (authoring / adopted_state.STATE_FILE).is_file():
         return None
     collections = _adopted_rows(authoring)
@@ -1294,7 +1303,8 @@ def _adopted_world(
                         f"INSERT INTO {table} ({order}, {doc}) VALUES (?, ?)",
                         [(position, _carried_doc(value)) for position, (_key, value) in enumerate(entries)],
                     )
-                declared[(name, adopted_state.DOC_COLUMN)] = "JSONB"
+                # Text, declared so: never sniffed as JSON (`_sqlite_json_type`) and never parsed by the database.
+                declared[(name, adopted_state.DOC_COLUMN)] = "TEXT"
                 held[name.lower()] = name
                 created.append(name)
                 # Only the tables made here: a collection a table of the world shadows reads back as that table.
@@ -6136,7 +6146,15 @@ def _carried_world(authoring: Path, staging: Path) -> set[str]:
             if built is None:
                 return set()
             rebuilt, created, declared, shapes = built
-            if _sealed_shapes(staging / "seed") != shapes:
+            sealed_shapes = _sealed_shapes(staging / "seed")
+            if sealed_shapes is None and (staging / "seed" / adopted_state.SHAPES_FILE).is_file():
+                # The record is there but cannot be read: most likely sealed with an earlier encoding of the carried
+                # collections (`adopted_state.SHAPES_VERSION`), whose seed a hosted world reads back differently.
+                raise AdoptedStateRejected(
+                    "this bundle was sealed with an older adopted-state encoding, or its record of the carried "
+                    "collections cannot be read; build the environment again to carry state.json"
+                )
+            if sealed_shapes != shapes:
                 # Which tables a hosted world gives back keyed by id is sealed with the bundle; rows alone cannot show
                 # it changed, and a reseal does not rewrite it.
                 raise AdoptedStateRejected(

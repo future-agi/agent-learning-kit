@@ -75,6 +75,7 @@ from .world.errors import (
     WorldReservedName,
     WorldStateInvalid,
     WorldStateTooLarge,
+    WorldStateWriteUnsupported,
     WorldUnavailable,
     WorldUsageError,
     state_invalid_code,
@@ -494,6 +495,12 @@ class OutboundPort(Protocol):
 # (domain infrastructure).
 
 WORKER_LIMITS_NOT_ENFORCED = "worker_limits_not_enforced"
+# `WorldStateWriteUnsupported`'s own code. Checked before any `WorldUnavailable`, of which it is a kind: as that it
+# would be retried on another world and demote both, for a refusal every world gives alike.
+WRITE_UNSUPPORTED = WorldStateWriteUnsupported.code
+# `WorldStateInvalid`'s own code, for a world that cannot be made because the sealed record of its carried collections
+# cannot be read. A phase that reads a carried collection back wrong still reports `world_unavailable`.
+STATE_INVALID = WorldStateInvalid.code
 
 _CODE_DOMAIN: dict[str, FailureDomain] = {
     "setup_crashed": FailureDomain.SIMULATOR,
@@ -513,6 +520,11 @@ _CODE_DOMAIN: dict[str, FailureDomain] = {
     "worker_limits_not_enforced": FailureDomain.ENVIRONMENT,
     "world_usage": FailureDomain.SIMULATOR,
     "world_unavailable": FailureDomain.ENVIRONMENT,
+    # A write to a collection the world carries from the agent's own frozen state: refused before it reaches the
+    # database, the same on every world, so never retried and never a world-health problem (`_NEVER_RETRIED_CODES`).
+    WRITE_UNSUPPORTED: FailureDomain.ENVIRONMENT,
+    # The bundle's record of its carried collections cannot be read: the same on every world (`_NEVER_RETRIED_CODES`).
+    STATE_INVALID: FailureDomain.ENVIRONMENT,
     "state_too_large": FailureDomain.SIMULATOR,
     "call_failed": FailureDomain.INFRASTRUCTURE,
     # C3 §4.5 step 4: the engine's dispatch-ack ladder exhausting at +60s. Domain infrastructure,
@@ -534,6 +546,8 @@ _CODE_DOMAIN: dict[str, FailureDomain] = {
 _RETRYABLE_CODES = frozenset(
     {"evidence_missing", "target_agent_stalled", "simulator_stalled"}
 )
+# Codes of a domain that otherwise retries which would fail the same way on any world.
+_NEVER_RETRIED_CODES = frozenset({WRITE_UNSUPPORTED, STATE_INVALID})
 
 # C3 §4.5 step 5: unknown codes must never KeyError inside the `CallAborted` handler (that would
 # mask the real failure), and the seam must be safe if the map-add and the catch-branch land out
@@ -611,7 +625,9 @@ _FATAL_OUTBOUND: tuple[type[Exception], ...] = (
 # M13: an exception/overrun outcome leaves the world half-applied — world-handle-interface.md's
 # return-conventions rule is "the world is discarded and re-provisioned (a half-applied world is
 # never reused)." `ready_not_ready` is deliberately excluded: a precondition failing on the shared
-# sealed baseline is a clean verdict, not an exception, so the world itself is still fine.
+# sealed baseline is a clean verdict, not an exception, so the world itself is still fine. `WRITE_UNSUPPORTED` is left
+# out too: the refused write never reached the database, and `WorldPool.lease()` resets a released world before it
+# is handed to another scenario, so whatever the phase wrote before it is undone without a re-provision.
 _DISCARD_ON_ERROR_CODES = frozenset(
     {
         "setup_crashed",
@@ -639,6 +655,8 @@ _USERINFO_PATTERN = re.compile(r"://[^@/]+@")
 def _is_retryable(code: str) -> bool:
     # C3 §4.5 step 5: `.get(...)`-with-default so an unmapped code defaults to
     # infrastructure (retryable) instead of KeyError inside the `CallAborted` handler.
+    if code in _NEVER_RETRIED_CODES:
+        return False
     return _domain_for(code) in (
         FailureDomain.ENVIRONMENT,
         FailureDomain.INFRASTRUCTURE,
@@ -775,6 +793,14 @@ class _PhaseEvidenceUnavailable(Exception):
 
 
 class _PhaseCrashed(Exception):
+    def __init__(self, phase: str, cause: BaseException) -> None:
+        super().__init__(f"{phase}: {cause}")
+        self.cause = cause
+
+
+class _PhaseWriteUnsupported(Exception):
+    """A phase wrote a collection the world carries from the agent's own frozen state (`WorldStateWriteUnsupported`)."""
+
     def __init__(self, phase: str, cause: BaseException) -> None:
         super().__init__(f"{phase}: {cause}")
         self.cause = cause
@@ -921,6 +947,9 @@ async def _invoke(
         raise _PhaseTimeout(phase) from exc
     except EvidenceUnavailable as exc:
         raise _PhaseEvidenceUnavailable(phase, exc) from exc
+    except WorldStateWriteUnsupported as exc:
+        # Before WorldUnavailable, of which it is a kind: the world is fine, the write was refused before it reached it.
+        raise _PhaseWriteUnsupported(phase, exc) from exc
     except WorldUnavailable as exc:
         raise _PhaseWorldGone(phase, exc) from exc
     except WorldStateTooLarge as exc:
@@ -996,6 +1025,8 @@ async def _run_phase(
         )
     except _PhaseEvidenceUnavailable as exc:
         return _PhaseResult(None, None, unmeasured=str(exc.cause))
+    except _PhaseWriteUnsupported as exc:
+        return _PhaseResult(None, _failure(WRITE_UNSUPPORTED, str(exc.cause)))
     except _PhaseWorldGone as exc:
         return _PhaseResult(None, _failure("world_unavailable", str(exc.cause)))
     except _PhaseMisuse as exc:
@@ -2318,6 +2349,18 @@ class HostedScheduler:
             try:
                 try:
                     world = await self._world_factory.create(runtime, rng=rng)
+                except WorldStateInvalid as exc:
+                    # The sealed record of the collections carried from the agent's own state cannot be read: the
+                    # same bundle on every world, so neither retried nor a reason to demote this one.
+                    outcome = self._fault(
+                        scenario,
+                        world_index,
+                        attempt,
+                        _failure(exc.code, str(exc)),
+                        sub_goals=_unjudged(scenario.sub_goals),
+                        call=None,
+                        retry=False,
+                    )
                 except Exception as exc:  # noqa: BLE001
                     # B3: `world_factory.create()` failing (e.g. a PostgresStore connect failure) is
                     # the same shape as a mid-scenario `WorldUnavailable` — the world is unusable, not
@@ -2582,6 +2625,19 @@ class HostedScheduler:
                 _failure(USER_CANCELED, USER_CANCELED_MESSAGE),
                 sub_goals=_unjudged(scenario.sub_goals),
                 call=self._call_summary(exc.partial),
+                retry=False,
+            )
+        except WorldStateWriteUnsupported as exc:
+            # Before WorldUnavailable, of which it is a kind: refused alike on every world, so neither retried nor a
+            # reason to demote this one. Defensive: the chat runner's tools write through their own store, never the
+            # world handle, so only a call runner that writes through the handle raises it here.
+            return self._fault(
+                scenario,
+                world_index,
+                attempt,
+                _failure(WRITE_UNSUPPORTED, str(exc)),
+                sub_goals=_unjudged(scenario.sub_goals),
+                call=None,
                 retry=False,
             )
         except WorldUnavailable as exc:

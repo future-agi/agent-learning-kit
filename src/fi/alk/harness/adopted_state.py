@@ -31,11 +31,14 @@ EXCLUDED_FILE = "excluded-scenarios.json"
 # How each collection the frozen state carried into the hosted seed reads back, in the bundle's
 # ``seed`` folder beside the seed it describes. A file of the bundle, so the bundle's digest covers
 # it: which tables a hosted world gives back keyed by id cannot change without changing the bundle.
-# Version 2 is the one-row-per-record encoding below; a record of any other version is refused.
+# Version 3 is the one-row-per-record encoding below, each record held as the JSON text it was
+# written as; a record of any other version is refused (version 2 held it as jsonb, which reads a
+# float such as 1e+16 back as an integer).
 SHAPES_FILE = "adopted-state-shapes.json"
-SHAPES_VERSION = 2
+SHAPES_VERSION = 3
 # A carried table's columns: the key of a keyed collection's record (`InProcessStore.ID`), the
-# position the record or value was written at, and the record or value itself, as JSON.
+# position the record or value was written at, and the record or value itself, as JSON text
+# exactly as written: a text column, never jsonb, so the database cannot rewrite a number.
 KEY_COLUMN = "_id"
 ORDER_COLUMN = "_ord"
 DOC_COLUMN = "doc"
@@ -67,6 +70,9 @@ MAX_COLUMNS = 128
 # so a carried collection past it would read in authoring and be missing on hosted. Kept equal to that cap.
 MAX_COLLECTION_ROWS = 5000
 MAX_DEPTH = 64
+# The longest key of a keyed collection, in UTF-8 bytes. The key is the carried table's primary key, and a
+# PostgreSQL btree index entry past about 2.7kB fails the hosted seed; refused at build well short of that.
+MAX_KEY_BYTES = 1024
 
 # The world handle's verbs that write a collection, named first by setup code.
 _WRITE_VERBS = frozenset({"put", "change", "drop"})
@@ -390,15 +396,16 @@ def read_shapes(seed: Path) -> dict[str, dict[str, str]] | None:
 def read_back(table: str, rows: Sequence[Mapping[str, Any]], shape: Mapping[str, str]) -> Any:
     """One carried collection as the authoring world gives it, from the rows the hosted database holds.
 
-    Each row holds one record or value in ``DOC_COLUMN``, exactly as written, at its position in
+    Each row holds one record or value in ``DOC_COLUMN``, as the JSON text it was written as, at its position in
     ``ORDER_COLUMN``; the rows are read in that order, whatever order the database gives them in. A keyed
     collection is ``{key: record}`` with the key from ``KEY_COLUMN``, a list is its records or values, and one
-    value is that value. A row with no key, position or record, or two rows under one key or at one position, is
-    an error rather than one of them silently winning; so is more than one row for one value."""
+    value is that value. A row with no key, position or record, a record that is not JSON text, or two rows under
+    one key or at one position, is an error rather than one of them silently winning; so is more than one row for
+    one value."""
     kind = shape["kind"]
     keyed = kind in (KEYED, KEYED_VALUES)
     keys: set[Any] = set()
-    placed: dict[int, Mapping[str, Any]] = {}
+    placed: dict[int, tuple[Mapping[str, Any], Any]] = {}
     for row in rows:
         if keyed:
             key = row.get(KEY_COLUMN)
@@ -418,17 +425,37 @@ def read_back(table: str, rows: Sequence[Mapping[str, Any]], shape: Mapping[str,
             )
         if DOC_COLUMN not in row:
             raise AdoptedStateError(f"{table[:40]!r} holds each record in {DOC_COLUMN}, but a row has none")
-        placed[position] = row
+        placed[position] = (row, _decoded(table, row[DOC_COLUMN]))
     ordered = [placed[position] for position in sorted(placed)]
     if kind == SCALAR:
         if len(ordered) > 1:
             raise AdoptedStateError(
                 f"{table[:40]!r} holds one value, but the database holds {len(ordered)} rows for it"
             )
-        return ordered[0][DOC_COLUMN] if ordered else None
+        return ordered[0][1] if ordered else None
     if keyed:
-        return {row[KEY_COLUMN]: row[DOC_COLUMN] for row in ordered}
-    return [row[DOC_COLUMN] for row in ordered]
+        return {row[KEY_COLUMN]: value for row, value in ordered}
+    return [value for _row, value in ordered]
+
+
+def _no_constant(name: str) -> Any:
+    raise ValueError(f"non-finite number {name}")
+
+
+def _decoded(table: str, doc: Any) -> Any:
+    """One carried record or value from the JSON text its ``DOC_COLUMN`` cell holds, exactly as written: a float
+    stays a float and a string that reads as a number stays a string. Anything else in the cell is an error."""
+    if not isinstance(doc, str):
+        raise AdoptedStateError(
+            f"{table[:40]!r} holds each record in {DOC_COLUMN} as JSON text, but a row holds {type(doc).__name__}"
+        )
+    try:
+        return json.loads(doc, parse_constant=_no_constant)
+    except (ValueError, RecursionError) as exc:
+        raise AdoptedStateError(
+            f"{table[:40]!r} holds each record in {DOC_COLUMN} as JSON text, but a row's cannot be read "
+            f"({type(exc).__name__})"
+        ) from None
 
 
 def not_hosted_message(excluded: Sequence[Exclusion]) -> str:

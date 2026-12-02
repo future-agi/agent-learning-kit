@@ -5919,10 +5919,10 @@ def test_a_bundle_built_from_an_adopted_state_folder_carries_the_state_and_leave
     assert adopted_state.read_shapes(bundle / "seed") == {"orders": {"kind": "keyed"}, "tags": {"kind": "values"}}
     seed = (bundle / "seed" / "world.sql").read_text(encoding="utf-8")
     assert (
-        'CREATE TABLE IF NOT EXISTS "orders" ("_id" text PRIMARY KEY, "_ord" bigint NOT NULL, "doc" jsonb);'
+        'CREATE TABLE IF NOT EXISTS "orders" ("_id" text PRIMARY KEY, "_ord" bigint NOT NULL, "doc" text);'
         in seed
     )
-    assert """INSERT INTO "orders" ("_id", "_ord", "doc") VALUES ('NW-5003', 0, '{"total": 1}');""" in seed
+    assert """INSERT INTO "orders" ("_id", "_ord", "doc") VALUES ('NW-5003', 0, '{"total":1}');""" in seed
     assert """INSERT INTO "tags" ("_ord", "doc") VALUES (0, '"vip"');""" in seed
     assert """INSERT INTO "tags" ("_ord", "doc") VALUES (1, '3');""" in seed
     assert seed.index('CREATE TABLE IF NOT EXISTS "meta"') < seed.index('CREATE TABLE IF NOT EXISTS "orders"')
@@ -6880,6 +6880,93 @@ def test_source_transport_reseals_generated_scenarios_in_current_archive(
     manifest_path.write_text(json.dumps(tampered_manifest), encoding="utf-8")
     tampered = reseal(snapshot, _workspace_archive(authoring))
     assert tampered["error"]["code"] == "source_bundle_invalid"
+
+
+def test_source_transport_keeps_the_exclusion_record_a_reseal_writes_for_a_generated_scenario(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A world that keeps its data in the agent's own state says which scenarios it leaves out on every reseal; that
+    # record is not one of the bundle files a Studio reseal must leave as sealed.
+    from test_genuine_agent_source_scenarios import _reviewed_order_knowledge
+
+    from fi.alk.harness import adopted_state, source_grounding
+    from fi.alk.harness import bundle_author_v2 as authored_bundle
+    from fi.alk.harness.bundle_author_v2 import _files
+    from fi.alk.harness.catalogue import Catalogue
+    from fi.alk.harness.folder import read_folder, write_folder
+    from fi.alk.harness.hosted_conversation import _workspace_archive
+    from fi.alk.harness.scenario import Scenario
+    from fi.alk.studio import serialize_environment_snapshot
+
+    monkeypatch.setattr(source_grounding, "_harness_source_judge", lambda *_: (True, True, ""))
+    reviewed = _reviewed_order_knowledge("Tuesday", infer_schema=True)
+    snapshot = json.loads(serialize_environment_snapshot(reviewed))
+    generated = source_transport.execute_request(
+        json.dumps(
+            {
+                "version": source_transport.REQUEST_VERSION,
+                "operation": "generate_scenarios",
+                "snapshot": snapshot,
+                "requested_count": 3,
+                "environment_requirements": {"task": "Track an order"},
+            }
+        ).encode()
+    )["result"]
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "agent.py").write_text("print('ready')\n", encoding="utf-8")
+    authoring = _authoring(tmp_path)
+    inherited = read_folder(authoring, "one")
+    assert inherited is not None
+    write_folder(inherited, Catalogue(), authoring)
+    bundle = authoring / "environment-bundle"
+    author_bundle_v2(source=source, job=_job(connector="auto"), authoring=authoring, output=bundle)
+    assert not (bundle / adopted_state.EXCLUDED_FILE).exists()
+    natives = [Scenario.model_validate(item["native"]) for item in generated["scenarios"]]
+    for native in natives:
+        write_folder(native, Catalogue(), authoring)
+        (authoring / "scenarios" / native.name / "setup.py").unlink()
+        (authoring / "scenarios" / native.name / "ready.py").unlink()
+    left_out = adopted_state.Exclusion(
+        scenario_key=natives[0].scenario_key, name=natives[0].name, checks=(), writes=("orders",)
+    )
+    real_reseal = authored_bundle.reseal_scenarios
+
+    def reseal_leaving_one_out(root: Path, **options: object) -> str | None:
+        # What a reseal of such a world seals: the record of the generated scenario it leaves out, in the bundle.
+        real_reseal(root, **options)
+        sealed = root / "environment-bundle"
+        adopted_state.write_excluded(sealed, [left_out])
+        manifest = load_bundle_v2(sealed)
+        manifest = manifest.model_copy(update={"files": _files(sealed)})
+        manifest = manifest.model_copy(update={"digest": seal_bundle_v2(manifest)})
+        (sealed / "manifest.json").write_text(
+            json.dumps(manifest.model_dump(mode="json"), indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        )
+        return manifest.digest
+
+    monkeypatch.setattr(authored_bundle, "reseal_scenarios", reseal_leaving_one_out)
+
+    response = source_transport.execute_request(
+        json.dumps(
+            {
+                "version": source_transport.REQUEST_VERSION,
+                "operation": "reseal_scenarios",
+                "snapshot": snapshot,
+                "authoring_archive_base64": base64.b64encode(_workspace_archive(authoring)).decode(),
+                "mode": "existing_environment",
+                "generated_scenario_keys": [item.scenario_key for item in natives],
+            }
+        ).encode()
+    )
+
+    assert response["ok"], response
+    sealed = base64.b64decode(response["result"]["authoring_archive_base64"], validate=True)
+    with tarfile.open(fileobj=io.BytesIO(sealed), mode="r:gz") as contents:
+        record = json.load(contents.extractfile(f"environment-bundle/{adopted_state.EXCLUDED_FILE}"))
+        manifest = json.load(contents.extractfile("environment-bundle/manifest.json"))
+    assert record == {"scenarios": [left_out.document()]}
+    assert manifest["digest"] == response["result"]["bundle_digest"]
 
 
 def test_source_transport_reseals_strict_reviewed_build_archive(tmp_path: Path) -> None:
