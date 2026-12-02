@@ -3174,16 +3174,45 @@ def _tool_trace_file(runtime: EnvironmentRuntime) -> Path | None:
     return Path(raw) if isinstance(raw, str) and raw.strip() else None
 
 
+# Where this trial's lines start in the agent's tool-call trace, when the trace could not be removed between trials.
+_TRACE_FROM = "tool_trace_from"
+
+
 def _clear_file_tool_calls(runtime: EnvironmentRuntime) -> None:
+    """Start a trial with no earlier trial's calls. The trace is removed; where it cannot be (under per-user isolation
+    the agent's own user owns its world directory, which the harness may pass through but not change), the trial reads
+    only what is written after this point."""
     path = _tool_trace_file(runtime)
+    runtime.metadata.pop(_TRACE_FROM, None)
     if path is None:
         return
     try:
         path.unlink(missing_ok=True)
-    except OSError:
-        logger.debug(
-            "file tool_trace clear failed; continuing without blocking the call"
+        return
+    except OSError as exc:
+        reason = type(exc).__name__
+    try:
+        # Counted in characters, as the trial's reader reads the text.
+        runtime.metadata[_TRACE_FROM] = len(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        # This trial then reads the whole trace, earlier trials' calls included.
+        logger.warning(
+            "file tool_trace kept between trials could not be read; this trial reads all of it: path=%s error=%s",
+            path,
+            type(exc).__name__,
         )
+        return
+    logger.info("file tool_trace kept between trials; reading this trial's lines only: %s", reason)
+
+
+def _trial_trace_text(runtime: EnvironmentRuntime, path: Path) -> str:
+    """The trace's text written during this trial. A trace now shorter than where the trial started was replaced, so
+    all of it is this trial's."""
+    text = path.read_text(encoding="utf-8")
+    start = runtime.metadata.get(_TRACE_FROM)
+    if isinstance(start, int) and not isinstance(start, bool) and 0 < start <= len(text):
+        return text[start:]
+    return text
 
 
 # Marks lines written by livekit_tool_trace_bootstrap._record. That module is copied into the
@@ -3773,7 +3802,7 @@ def _read_file_tool_calls(
     # Hand-offs written when the worker started: kept only for a tool call that never wrote its own line.
     opened: list[Call] = []
     try:
-        lines = path.read_text(encoding="utf-8").splitlines()
+        lines = _trial_trace_text(runtime, path).splitlines()
     except OSError as exc:
         if strict:
             raise ToolCaptureFailed(
@@ -4128,7 +4157,7 @@ def hand_off_notices(runtime: Any) -> list[dict[str, Any]]:
     if path is None or not path.is_file():
         return []
     try:
-        lines = path.read_text(encoding="utf-8").splitlines()
+        lines = _trial_trace_text(runtime, path).splitlines()
     except OSError:
         return [
             {
