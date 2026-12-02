@@ -83,6 +83,8 @@ def materialize_config_resources(root, config_files, directories, secrets, addre
             else value
             for name, value in resource.values.items()
         }
+        if "{{WORLD_DATABASE_URL}}" in values.values():
+            raise OSError("runtime config database address missing")
         for name, alias in resource.secret_aliases.items():
             value = secrets.get(alias)
             if (

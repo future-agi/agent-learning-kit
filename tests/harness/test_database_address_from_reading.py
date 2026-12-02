@@ -187,6 +187,49 @@ def test_each_worlds_database_is_asked_before_its_agent_starts(tmp_path: Path) -
         assert order[started] in order[:started]
 
 
+def test_an_authored_agent_starts_after_its_worlds_database_is_asked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(pr, "_tcp_probe", lambda host, port: True)
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "agent.py").write_text("print('ready')\n", encoding="utf-8")
+    written = authoring._authoring(tmp_path)
+    (written / "contract.json").write_text(
+        json.dumps({"modality": "voice", "data_store": _store()}), encoding="utf-8"
+    )
+    bundle = author_bundle_v2(
+        source=source,
+        job=_job("LIVEKIT_API_KEY"),
+        authoring=written,
+        output=tmp_path / "bundle",
+    )
+    started = _process(bundle).started_check
+    order: list[str] = []
+
+    def prober(**probe: Any) -> bool:
+        if probe.get("dbname"):
+            order.append("asked")
+        return True
+
+    def runner(argv, *, env, **rest):
+        if X in env:
+            order.append(env[X])
+        return spawning.FakeHandle(started.log_marker or "" if started else "")
+
+    context = spawning._spawn_context(
+        bundle,
+        bundle_dir=tmp_path / "bundle",
+        work_directory=tmp_path / "run",
+        runner=runner,
+        prober=prober,
+    )
+    pr.spawn_world(bundle, world_index=0, context=context)
+
+    assert order[-1].startswith("postgresql://")
+    assert "asked" in order[:-1]
+
+
 def test_a_livekit_agents_variable_is_set(tmp_path: Path) -> None:
     source = tmp_path / "source"
     source.mkdir()
@@ -673,6 +716,7 @@ _KEY_NAMES = sorted(
         for names in credentials._LIVEKIT_UNREADABLE_KEY_EXTRA.values()
         for name in names
     }
+    | set(credentials._GOOGLE_CREDENTIALS)
 )
 
 
@@ -741,6 +785,99 @@ def test_what_the_plan_sets_itself_stays(tmp_path: Path) -> None:
         _store("LEDGER_URL"),
         _native_runtime(tool_service=_TOOL_SERVICE),
     )
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "HARNESS_MODE",
+        "OPENAI_AGENTS_DISABLE_TRACING",
+        "ALK_SDK_TRACING_OFF_BY_KIT",
+        "READ_ACTIONS",
+    ],
+)
+def test_a_name_the_kit_sets_is_not_the_readings(tmp_path: Path, name: str) -> None:
+    _is_as_before(tmp_path, _store(name))
+
+
+@pytest.mark.parametrize(
+    "name", ["OPENAI_AGENTS_DISABLE_TRACING", "ALK_SDK_TRACING_OFF_BY_KIT"]
+)
+def test_the_kits_tracing_switch_stays_on_a_gateway_agent(
+    tmp_path: Path, name: str
+) -> None:
+    source = _compose_source(tmp_path, {"PLAIN": "1"})
+
+    def plan(store: Any) -> EnvironmentPlanV2:
+        return resolve_environment_plan(
+            source,
+            authoring._gateway_job("vertex_ai/gemini-3.7-flash"),
+            contract_modality="chat",
+            contract_interface_kind="http",
+            contract_runtime=_compose_runtime(),
+            data_store=store,
+        )
+
+    assert _process(plan(None)).environment[name] == "1"
+    assert _body(plan(_store(name))) == _body(plan(None))
+
+
+def test_a_config_key_from_a_name_the_plan_fills_keeps_its_saved_value(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    runtime = _native_runtime(
+        tool_service=_TOOL_SERVICE,
+        config_files={
+            "settings.env": {
+                "values": {"MODE": "x"},
+                "secret_aliases": {"LEDGER": "LEDGER_URL"},
+            }
+        },
+    )
+
+    with caplog.at_level(logging.WARNING):
+        _is_as_before(tmp_path, _store("LEDGER_URL"), runtime)
+
+    assert _said(caplog) == []
+
+
+def test_a_provider_hosted_agent_with_a_store_is_as_before(tmp_path: Path) -> None:
+    source = tmp_path / "provider-target"
+    source.mkdir()
+    job = authoring.HarnessJob.model_validate(
+        {
+            "job_id": "provider-only-job",
+            "run_id": "provider-only-run",
+            "execution": "hosted",
+            "source": {"kind": "provider", "visibility": "public"},
+            "agent": {
+                "connector": "retell",
+                "mode": authoring.ProviderExecutionMode.CONNECT_ONLY.value,
+                "config": {"agent_id": "agent_existing"},
+                "secret_refs": {
+                    X: {
+                        "manager": "platform-vault",
+                        "key": "orders-store",
+                        "purpose": "target_provider",
+                    }
+                },
+            },
+            "scenario_count": 1,
+            "runtime": {
+                "isolation": "dedicated_vm",
+                "cpu_units": 2,
+                "memory_mb": 4096,
+                "parallelism": 1,
+            },
+        }
+    )
+
+    def plan(**store: Any) -> str:
+        return _body(
+            resolve_environment_plan(source, job, contract_modality="voice", **store)
+        )
+
+    assert plan(data_store=_store()) == plan()
 
 
 # Each runs on what the reading names alone: with no store in it a plan is today's.
@@ -830,6 +967,23 @@ def test_another_key_with_nothing_saved_is_still_refused(tmp_path: Path) -> None
             _with_file({}, {"TOKEN": "KEY"}),
             data_store=_store(),
         )
+
+
+def test_a_config_file_with_no_address_for_the_worlds_database_is_not_written(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness.runtime_files import materialize_config_resources
+
+    with pytest.raises(OSError, match="address"):
+        materialize_config_resources(
+            tmp_path,
+            {"settings.env": RuntimeConfigFile(values={X: WORLD}, secret_aliases={})},
+            [],
+            {},
+            {},
+        )
+
+    assert not (tmp_path / "settings.env").exists()
 
 
 # D. What is said.

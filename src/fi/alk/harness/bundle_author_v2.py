@@ -3158,7 +3158,7 @@ def _agent_scope(
         raise BundleAuthorError(str(exc)) from exc
 
 
-_WORLD_DATABASE = "{{WORLD_DATABASE_URL}}"
+_WORLD_DATABASE, _KIT_SWITCHES = "{{WORLD_DATABASE_URL}}", {"OPENAI_AGENTS_DISABLE_TRACING", "READ_ACTIONS"}
 
 
 def _reading_database_variable(data_store: Any, kept: set[str]) -> str:
@@ -3169,7 +3169,7 @@ def _reading_database_variable(data_store: Any, kept: set[str]) -> str:
         return ""
     if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
         return ""
-    if controller_name_reserved(name) or name in CONTROLLER_CONNECTION_NAMES | kept:
+    if controller_name_reserved(name) or name in CONTROLLER_CONNECTION_NAMES | kept | _KIT_SWITCHES:
         logger.warning("plan: %s is not set to the environment's database: the name is kept for another use", name)
         return ""
     return name
@@ -3186,13 +3186,14 @@ def _config_file_on_the_world(resource: RuntimeConfigFile, name: str) -> Runtime
 
 def _on_the_world(process: SourceProcess, name: str) -> SourceProcess:
     """The process with the name, and each key its config files fill from it, set to the world's database. A value the
-    plan already filled stays."""
-    files = (pair for file in process.config_files.values() for pair in file.values.items())
-    names = {name, *(key for key, value in files if value == _WORLD_DATABASE)}
+    plan already filled stays, and so do the config files then."""
     if "{{" in process.environment.get(name, ""):
         return process
+    files = {path: _config_file_on_the_world(file, name) for path, file in process.config_files.items()}
+    names = {name, *(key for file in files.values() for key, value in file.values.items() if value == _WORLD_DATABASE)}
     return process.model_copy(
         update={
+            "config_files": files,
             "environment": {**process.environment, **dict.fromkeys(names, _WORLD_DATABASE)},
             "depends_on": [*process.depends_on, *({"world-db"} - {*process.depends_on})],
         }
@@ -3995,9 +3996,8 @@ def resolve_environment_plan(
                 raise BundleAuthorError(
                     "runtime_config_outside_process_source"
                 ) from exc
-            resource = _config_file_on_the_world(resource, database)
-            for alias in resource.secret_aliases.values():
-                if alias not in target_names:
+            for key, alias in resource.secret_aliases.items():
+                if alias not in target_names and database not in (key, alias):
                     raise BundleAuthorError("runtime_config_target_reference_required")
             resources[relative] = resource
         for path in runtime_model.directories:
@@ -4109,19 +4109,19 @@ def resolve_environment_plan(
         listed = {
             process.name
             for process in processes
-            if isinstance(process, SourceProcess)
+            if isinstance(process, SourceProcess) and process.source_origin != "bundle"
             and (
                 database in runtime_model.required_environment.get(process.name, ())
                 or database in {str(item).partition("=")[0] for item in services.get(process.name, {}).get("environment") or ()}
                 or "{{" not in process.environment.get(database, "{{")
-                or any(_WORLD_DATABASE in file.values.values() for file in process.config_files.values())
+                or any(database in {*f.values, *f.secret_aliases, *f.secret_aliases.values()} for f in process.config_files.values())
             )
         } or {control_name}
         processes = [
             _on_the_world(process, database) if isinstance(process, SourceProcess) and process.name in listed else process
             for process in processes
         ]
-        if database in job.agent.secret_refs:
+        if database in job.agent.secret_refs and any(_WORLD_DATABASE == getattr(p, "environment", {}).get(database) for p in processes):
             logger.warning("plan: the saved value of %s is not used: the environment sets it to its own database", database)
     bindings: dict[str, set[str]] = {}
     normalized_processes: list[ManagedProcess | SourceProcess] = []
