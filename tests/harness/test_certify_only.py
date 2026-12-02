@@ -1828,3 +1828,138 @@ def test_a_kept_rejected_certification_is_cut_to_the_kept_size_without_splitting
     kept = (tmp_path / "tool-certification-rejected.log").read_bytes()
     assert 0 < len(kept) <= _KEPT_LOG_BYTES
     kept.decode("utf-8")
+
+
+def _in_memory_environment(tmp_path: Path) -> tuple[Path, Path]:
+    """An in-memory agent's built environment: no source schema, its world in world.sqlite."""
+    import sqlite3
+
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "agent.py").write_text("ORDERS = {}\n", encoding="utf-8")
+    authoring = tmp_path / "built"
+    authoring.mkdir()
+    (authoring / "contract.json").write_text(
+        json.dumps({"modality": "chat", "tools": [], "data_store": {"kind": "in_process"}}),
+        encoding="utf-8",
+    )
+    (authoring / "sub_goals.json").write_text(
+        Catalogue(sub_goals=[SubGoal(name="works", check=_CHECK)]).model_dump_json(),
+        encoding="utf-8",
+    )
+    (authoring / "actors.json").write_text('{"actors": []}\n', encoding="utf-8")
+    artifact_root = authoring / "generic-harness"
+    artifact_root.mkdir()
+    source_model = SourceModel.create(
+        source_digest="sha256:" + source_fingerprint(source), engine="postgres"
+    )
+    world = WorldIR.create(source_model_fingerprint=source_model.fingerprint, tables=())
+    (artifact_root / "source-model.json").write_text(
+        source_model.model_dump_json(indent=2) + "\n", encoding="utf-8"
+    )
+    (artifact_root / "world-ir.json").write_text(
+        world.model_dump_json(indent=2) + "\n", encoding="utf-8"
+    )
+    sqlite3.connect(authoring / "world.sqlite").close()
+    _scenario(authoring, "one", ["works"])
+    return source, authoring
+
+
+def _uploaded(tmp_path: Path, authoring: Path, sealed: Path, digest: str) -> tuple[Path, Path]:
+    """What the platform stages for an uploaded bundle: the client's authoring inputs plus the
+    sealed bundle, and a certify job flagged as a provided bundle."""
+    uploaded = tmp_path / "uploaded"
+    uploaded.mkdir()
+    shutil.copy2(authoring / "contract.json", uploaded / "contract.json")
+    shutil.copytree(authoring / "scenarios", uploaded / "scenarios")
+    shutil.copytree(sealed, uploaded / "environment-bundle")
+    job = _job(1).model_dump(mode="json")
+    job["metadata"].update({"provided_bundle": True, "bundle_digest": digest})
+    job_path = tmp_path / "provided-job.json"
+    job_path.write_text(json.dumps(job), encoding="utf-8")
+    return uploaded, job_path
+
+
+def _sealed_in_memory_bundle(
+    tmp_path: Path, monkeypatch, calls: list[str]
+) -> tuple[Path, Path, Path, str]:
+    """Seal an in-memory environment as a local build does; ``calls`` then records only later
+    validations (one validator stays installed for the whole test)."""
+    source, authoring = _in_memory_environment(tmp_path)
+    job_path = tmp_path / "built-job.json"
+    job_path.write_text(_job(1).model_dump_json(), encoding="utf-8")
+    sealed = tmp_path / "sealed"
+    _use_validator(monkeypatch, _certifying_validate(calls))
+    assert _hosted(tmp_path, monkeypatch, _argv(source, authoring, job_path, sealed)) == 0
+    calls.clear()
+    return source, authoring, sealed, load_bundle_v2(sealed).digest
+
+
+def test_provided_in_memory_bundle_certifies_from_its_own_seed(tmp_path, monkeypatch) -> None:
+    calls: list[str] = []
+    source, authoring, sealed, digest = _sealed_in_memory_bundle(tmp_path, monkeypatch, calls)
+    assert load_bundle_v2(sealed).seed.stores[0].seed_files == ["seed/world-ir.json"]
+    uploaded, job_path = _uploaded(tmp_path, authoring, sealed, digest)
+    assert not (uploaded / "world.sqlite").exists()
+    assert not (uploaded / "generic-harness").exists()
+    assert not (uploaded / "sub_goals.json").exists()
+    opened = _forbid_models(monkeypatch)
+    recertified = tmp_path / "recertified"
+
+    assert _hosted(tmp_path, monkeypatch, _argv(source, uploaded, job_path, recertified)) == 0
+
+    assert calls == ["validate"]
+    # Re-certifying reproduces the uploaded bundle byte for byte.
+    assert load_bundle_v2(recertified).digest == digest
+    # Nothing of the seeded world is created beside the bundle.
+    assert not (uploaded / "world.sqlite").exists()
+    assert opened == []
+
+
+def test_provided_bundle_with_an_edited_seed_fails_before_certification(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    calls: list[str] = []
+    source, authoring, sealed, digest = _sealed_in_memory_bundle(tmp_path, monkeypatch, calls)
+    uploaded, job_path = _uploaded(tmp_path, authoring, sealed, digest)
+    world = uploaded / "environment-bundle" / "seed" / "world-ir.json"
+    world.write_text(world.read_text(encoding="utf-8").replace("[]", '[ ]', 1), encoding="utf-8")
+
+    code = _hosted(tmp_path, monkeypatch, _argv(source, uploaded, job_path, tmp_path / "out"))
+
+    assert code == 78
+    assert calls == []
+    assert "bundle_file_changed" in capsys.readouterr().err
+    assert not (uploaded / "generic-harness" / "world-ir.json").exists()
+
+
+def test_provided_bundle_must_be_the_digest_the_platform_recorded(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    calls: list[str] = []
+    source, authoring, sealed, _digest = _sealed_in_memory_bundle(tmp_path, monkeypatch, calls)
+    uploaded, job_path = _uploaded(tmp_path, authoring, sealed, "sha256:" + "0" * 64)
+
+    code = _hosted(tmp_path, monkeypatch, _argv(source, uploaded, job_path, tmp_path / "out"))
+
+    assert code == 78
+    assert calls == []
+    assert "uploaded bundle" in capsys.readouterr().err
+
+
+def test_platform_build_never_reads_inputs_from_its_environment_bundle(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    calls: list[str] = []
+    source, authoring, sealed, digest = _sealed_in_memory_bundle(tmp_path, monkeypatch, calls)
+    uploaded, job_path = _uploaded(tmp_path, authoring, sealed, digest)
+    job = json.loads(job_path.read_text(encoding="utf-8"))
+    job["metadata"].pop("provided_bundle")
+    job_path.write_text(json.dumps(job), encoding="utf-8")
+
+    code = _hosted(tmp_path, monkeypatch, _argv(source, uploaded, job_path, tmp_path / "out"))
+
+    assert code == 78
+    assert calls == []
+    assert "sub_goals.json is missing" in capsys.readouterr().err
+    assert not (uploaded / "generic-harness").exists()

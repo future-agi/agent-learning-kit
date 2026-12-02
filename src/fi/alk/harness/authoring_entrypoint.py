@@ -90,6 +90,60 @@ def _one_line(exc: BaseException) -> str:
     return " ".join(f"{type(exc).__name__}: {exc}".split())
 
 
+# Authoring inputs a bundle seals under another name; every other adopted file keeps its path.
+_SEALED_AS = {
+    "generic-harness/world-ir.json": "seed/world-ir.json",
+    "generic-harness/source-model.json": "seed/source-model.json",
+    "world.sqlite": "seed/world.sqlite",
+}
+
+
+def _adopt_provided_bundle(job: HarnessJob, output: Path) -> None:
+    """Re-certify an uploaded bundle from its own sealed files, never from separate uploads.
+
+    The bundle must match its manifest and the digest the platform recorded. The authoring
+    inputs it adopted (catalogue, actors, World IR, source model, ...) are restored from it, and
+    its sealed table definitions are kept for the compile, so nothing beyond the bundle is sent.
+    """
+    if job.metadata.get("provided_bundle") is not True:
+        return
+    from .authoring_runtime_validation import RuntimeValidationError
+    from .bundle_author_v2 import PROVIDED_SOURCE_SCHEMA
+    from .bundle_v2 import load_bundle_v2
+    from .process_preflight import _verify_digest
+
+    bundle = output / "environment-bundle"
+    try:
+        manifest = load_bundle_v2(bundle)
+        _verify_digest(bundle, manifest)
+    except Exception as exc:
+        raise RuntimeValidationError(
+            "bundle",
+            f"Certify-only: the uploaded bundle does not match its manifest: {_one_line(exc)}",
+        ) from exc
+    if manifest.digest != job.metadata.get("bundle_digest"):
+        raise RuntimeValidationError(
+            "bundle", "Certify-only: the uploaded bundle is not the digest the platform recorded"
+        )
+    for adopted in manifest.provenance.adopted_files:
+        relative = adopted.rstrip("/")
+        if relative.startswith(("generated/", "source/")):
+            continue
+        sealed = bundle / _SEALED_AS.get(relative, relative)
+        target = output / relative
+        if target.exists() or not sealed.exists():
+            continue
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if sealed.is_dir():
+            shutil.copytree(sealed, target)
+        else:
+            shutil.copy2(sealed, target)
+    schema = bundle / "seed" / "source-schema.sql"
+    if schema.is_file():
+        (output / PROVIDED_SOURCE_SCHEMA).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(schema, output / PROVIDED_SOURCE_SCHEMA)
+
+
 def _prune_suite_to_catalogue(output: Path) -> tuple[list[str], dict[str, object]]:
     """Grade each scenario only on sub_goals the environment defines; drop ones left with none.
 
@@ -432,6 +486,7 @@ def _certify_only(args: argparse.Namespace) -> int:
             "environment", "Certify-only requires a generic_harness_v1 job"
         )
     try:
+        _adopt_provided_bundle(job, output)
         notes, report = _prune_suite_to_catalogue(output)
         _persist_authored_scenario_count(args.job, job, output)
         runtime_job = HarnessJob.model_validate_json(

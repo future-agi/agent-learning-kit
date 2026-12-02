@@ -1143,6 +1143,10 @@ def _adopted_seed_sql(
     return "", []
 
 
+# Written only when certify-only re-certifies an uploaded bundle (authoring_entrypoint).
+PROVIDED_SOURCE_SCHEMA = "generic-harness/provided-source-schema.sql"
+
+
 def _generic_postgres_seed_artifacts(
     authoring: Path,
     staging: Path,
@@ -1192,8 +1196,12 @@ def _generic_postgres_seed_artifacts(
         )
     seed = staging / "seed"
     schema_path = seed / "source-schema.sql"
+    provided_schema = authoring / PROVIDED_SOURCE_SCHEMA
     if source_schemas:
         schema_sql = _postgres_schema_sql(source_schemas, contract=contract)
+    elif not legacy_world.is_file() and provided_schema.is_file():
+        # Re-certifying an uploaded bundle: its sealed table definitions, already prefixed.
+        schema_sql = None
     else:
         # A data-free/in-process source has no repository-owned database schema to adopt.
         # During the compatibility window SQLite may carry that harness-owned schema. Canonical
@@ -1208,7 +1216,10 @@ def _generic_postgres_seed_artifacts(
             contract_declarations=_contract_column_declarations(contract),
             include_rows=False,
         )
-    schema_path.write_text(prefix + schema_sql, encoding="utf-8")
+    schema_path.write_text(
+        provided_schema.read_text(encoding="utf-8") if schema_sql is None else prefix + schema_sql,
+        encoding="utf-8",
+    )
     if canonical_world.is_file() and (
         not legacy_world.is_file() or world_ir_is_imported(authoring)
     ):
