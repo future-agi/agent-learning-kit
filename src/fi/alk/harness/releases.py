@@ -63,6 +63,8 @@ PROOFS = "proofs.json"
 # The platform creates a suite's scenario records from this, exactly as the guest's provision
 # request would describe them (`scenario_source._presented`), without re-deriving the mapping.
 PROVISION = "provision.json"
+# The suite's train/test split, decided once at the suite root (`suite_splits`).
+SPLITS = "splits.json"
 SCENARIOS = "scenarios"
 SUB_GOALS = "sub_goals.json"
 
@@ -1689,7 +1691,9 @@ def seal_suite_release(
     metadata: Mapping[str, JsonValue] | None = None,
     postgres_dsn: str | None = None,
 ) -> SuiteReleaseV1:
-    """Prove every scenario against the environment, then write `proofs.json` and `suite.json`.
+    """Prove every scenario against the environment, then write `proofs.json`, `splits.json` and
+    `suite.json`. A re-seal keeps every split `splits.json` already holds; a derived suite (with
+    `parent_root`) carries its parent's unchanged (`suite_splits.sealed_splits`).
 
     `scenarios` defaults to every folder under `scenarios/`, keyed by its own `scenario_key`, all
     with `origin`. A derived suite passes its entries explicitly. With `postgres_dsn` (a role that
@@ -1751,6 +1755,9 @@ def seal_suite_release(
         raise ReleaseError("suite_check_files_invalid", "; ".join(drift))
     _check_rule_coverage(root, profile, loaded)
     _check_simulator_prompt(root)
+    from .suite_splits import sealed_splits
+
+    splits = sealed_splits(root, name, loaded, parent[0] if parent else None)
     (root / PROOFS).unlink(missing_ok=True)
     proofs = _prove_all(root, environment_root, policy, profile, loaded)
     if not postgres_dsn and any(
@@ -1782,6 +1789,8 @@ def seal_suite_release(
     )
     from .scenario_source import _presented
 
+    if splits is not None:
+        (root / SPLITS).write_bytes(splits)
     (root / PROVISION).write_text(
         json.dumps(
             {
@@ -1842,6 +1851,11 @@ def load_suite_release(root: str | Path) -> SuiteReleaseV1:
     _verify_files(root, SUITE_MANIFEST, suite.files)
     _check_digest(suite, "suite_digest_mismatch")
     _check_suite_contents(root, suite.scenarios, parent=None)
+    from .suite_splits import read_splits
+
+    # The split may name scenarios the suite no longer has: a split is kept once decided. A
+    # release sealed before splits has no file and still loads.
+    read_splits(root)
     proofs = _read_json(root / PROOFS, "suite_release_invalid")
     if proofs.get("environment") != suite.environment.digest or set(
         proofs.get("scenarios") or {}

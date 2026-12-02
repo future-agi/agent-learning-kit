@@ -161,6 +161,14 @@ def test_only_a_ready_environment_is_sealed(tmp_path):
     assert refused.value.code == "ready_environment_unknown"
 
 
+@pytest.mark.parametrize("world", ["appointment_booking", "nowhere"])
+def test_only_a_ready_environment_has_its_splits_written(world):
+    with pytest.raises(ReleaseError) as refused:
+        ready.write_splits(world)
+
+    assert refused.value.code == "ready_environment_unknown"
+
+
 def test_the_command_line_refuses_an_unknown_world(tmp_path, capsys):
     with pytest.raises(SystemExit):
         ready.main(["--out", str(tmp_path), "--world", "nowhere"])
