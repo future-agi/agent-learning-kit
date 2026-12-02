@@ -90,10 +90,6 @@ _TOOL_RESULT_KEYS = (
     "claude_agent.tool.output",
     "pydantic_ai.tool.result",
 )
-_PAYLOADS = (
-    ("arguments", _TOOL_ARGUMENT_KEYS, "input_omitted"),
-    ("output", _TOOL_RESULT_KEYS, "output_omitted"),
-)
 # traceAI's CrewAI instrumentor puts a tool's arguments in an object that also names the tool, writes the result as
 # JSON, and puts one of these where it withheld a value.
 CREWAI_SCOPE = "traceai_crewai"
@@ -105,12 +101,6 @@ _CREWAI_WITHHELD = (
     "[omitted oversized structured data]",
     "[omitted unparseable structured data]",
 )
-_NOT_KEPT = {
-    "arguments": "",
-    "output": "",
-    "input_omitted": True,
-    "output_omitted": True,
-}
 _LIVE_SPANS_MAX = 4096
 _TRACE_LINE_MAX = 65536
 _PAYLOAD_MAX = 4096
@@ -237,60 +227,6 @@ def _payload(record, key, span, keys, flag) -> None:
     _bounded(record, key, value, flag)
 
 
-def _failed(span) -> bool:
-    status = getattr(getattr(span, "status", None), "status_code", None)
-    return getattr(status, "name", "") == "ERROR"
-
-
-def _take(record, span, inner) -> None:
-    """Put in the line of ``span`` what a span of the same call inside it recorded and it did not, or not whole. A value
-    that was withheld stays so, and arguments that neither has are said to be left out. A result only where both say the
-    same of whether the call failed."""
-    for key, keys, flag in _PAYLOADS:
-        own = _first(span.attributes or {}, keys)
-        lacks = not any(
-            isinstance((span.attributes or {}).get(name), str) for name in keys
-        )
-        cut = (
-            own
-            and record.get(flag)
-            and not inner.get(flag)
-            and not _disagree(own, inner[key])
-        )
-        if (
-            (lacks or cut)
-            and inner[key]
-            and (key == "arguments" or record["is_error"] == inner["is_error"])
-        ):
-            record[key] = inner[key]
-            record.pop(flag, None)
-            if inner.get(flag):
-                record[flag] = True
-        elif key == "arguments":
-            nothing, none = record[key] in ("", "null"), record[key] == "{}"
-            if (nothing and inner[key] != "{}") or (
-                none and inner[key] not in ("", "null", "{}")
-            ):
-                record[flag] = True
-
-
-def _unlike(inner, record) -> dict:
-    """What differs in CrewAI's own record of a call from the call's line: CrewAI's observer saw that one."""
-    inner = {"input_omitted": False, "output_omitted": False, **inner}
-    return {key: one for key, one in inner.items() if record.get(key, False) != one}
-
-
-def _disagree(own, inner) -> bool:
-    """Whether a value withheld some of itself, or says something else than the one inside it under a name of both."""
-    said = {}
-    for name, leaf in _leaves(own):
-        said.setdefault(name, set()).add(leaf)
-    said.pop(None, None)
-    return crewai_withheld(own) or any(
-        leaf not in said.get(name, (leaf,)) for name, leaf in _leaves(inner)
-    )
-
-
 def _crewai_payload(value, arguments):
     """The arguments out of the object that names the tool, and text out of its JSON; anything else as it came."""
     try:
@@ -307,29 +243,22 @@ def _crewai_payload(value, arguments):
 
 def crewai_withheld(value) -> bool:
     """Whether the instrumentor withheld ``value`` or any value in it, in text that holds JSON too."""
-    return any(
-        leaf in _CREWAI_WITHHELD
-        for _name, leaf in _leaves(value)
-        if isinstance(leaf, str)
-    )
-
-
-def _leaves(value):
-    """Every value in ``value`` that holds no other, under the name nearest above it; in text that holds JSON too."""
-    ahead = [(None, value)]
+    ahead = [value]
     while ahead:
-        name, one = ahead.pop()
+        one = ahead.pop()
         if isinstance(one, dict):
-            ahead.extend(one.items())
+            ahead.extend(one.values())
         elif isinstance(one, list):
-            ahead.extend((name, each) for each in one)
-        else:
-            yield name, one
-            if isinstance(one, str) and one.lstrip()[:1] in ("{", "[", '"'):
+            ahead.extend(one)
+        elif isinstance(one, str):
+            if one in _CREWAI_WITHHELD:
+                return True
+            if one.lstrip()[:1] in ("{", "[", '"'):
                 try:
-                    ahead.append((name, json.loads(one)))
+                    ahead.append(json.loads(one))
                 except (ValueError, RecursionError):
                     pass
+    return False
 
 
 def _transfer_target(attributes):
@@ -410,16 +339,11 @@ class _ToolSpans:
         # Tool calls whose hand-off was written when the worker they ran started, so one still out when the process
         # stops (the OpenAI Agents SDK ends a hand-off's span only when the worker returns) still has its hand-off.
         self._opened_hand_offs = collections.OrderedDict()
-        # Of a tool's span, the CrewAI span that is inside it and of its call: the first. Then what that one recorded,
-        # for the line of the call where it has not got it.
-        self._inside = {}
-        self._inner = {}
-        # The lines that those spans have where the call hands work on, each with its span, and the spans around them
-        # that then have none. And the spans of such calls.
-        self._own_lines = {}
-        self._apart = set()
         # Spans that ended, so a parent never seen can be told from one that already closed.
         self._closed = collections.OrderedDict()
+        # CrewAI's spans inside another framework's span of the same tool, known when they started: the outer may end
+        # first.
+        self._nested_spans = set()
         self._appended = False
         self._lost_marked = False
         # Spans start and end on the process's own threads.
@@ -434,17 +358,14 @@ class _ToolSpans:
                 # reads as closed, so what ran under it is unknown rather than the top of the app's work.
                 evicted = next(iter(self._live))
                 self._live.pop(evicted)
-                self._inside.pop(evicted, None)
-                self._own_lines.pop(evicted, None)
-                self._apart.discard(evicted)
-                if self._inner.pop(evicted, None) is not None:
-                    # Its line was written when the one inside it ended, and what that one recorded is kept no longer.
-                    self._wrapped.add(evicted)
                 self._closed[evicted] = None
+                self._nested_spans.discard(evicted)
             self._live[context.span_id] = (
                 span,
                 parent.span_id if parent is not None else None,
             )
+            if self._is_nested(span):
+                self._nested_spans.add(context.span_id)
             above = self._live.get(parent.span_id) if parent is not None else None
             if above is not None and parent.span_id not in self._opened_hand_offs:
                 # Its attributes are set just after it starts, so a self-handing run is known by its first span.
@@ -506,8 +427,6 @@ class _ToolSpans:
         never one named after the tool that ran it."""
         name = _first(span.attributes or {}, _AGENT_NAME_KEYS) or _named_at_start(span)
         handing = self._above(span_id, ("TOOL",))
-        if handing is not None:
-            self._keep_apart(handing)
         if not name or handing is None:
             return
         tool_id = handing.get_span_context().span_id
@@ -518,36 +437,31 @@ class _ToolSpans:
         self._opened_hand_offs[tool_id] = None
         if len(self._opened_hand_offs) > _LAUNCHES_MAX:
             self._opened_hand_offs.popitem(last=False)
-        record = self._opened_line(handing, tool_id, tool)
-        record["delegated_to"] = name[:256]
-        self._nested(record, handing)
-        self._forget_cleared_call()
-        _append(self._path, record)
-        self._appended = True
-
-    def _opened_line(self, span, span_id, name) -> dict:
-        """The line of a tool call that has not ended."""
-        parent_span_id, relationship = self._delegation(span_id)
+        parent_span_id, relationship = self._delegation(tool_id)
         record = {
-            "name": name[:256],
+            "name": tool[:256],
             "output": "",
             "is_error": False,
-            "at": (span.start_time or 0) / 1e9,
+            "at": (handing.start_time or 0) / 1e9,
             "source": "otel",
-            **_scope(span),
-            "event_id": _hex(span_id),
+            **_scope(handing),
+            "event_id": _hex(tool_id),
             "parent_span_id": parent_span_id,
             "relationship": relationship,
+            "delegated_to": name[:256],
             "opened": True,
         }
-        _payload(record, "arguments", span, _TOOL_ARGUMENT_KEYS, "input_omitted")
-        holder = self._above(span_id, ("AGENT",))
+        self._nested(record, handing, tool_id)
+        _payload(record, "arguments", handing, _TOOL_ARGUMENT_KEYS, "input_omitted")
+        holder = self._above(tool_id, ("AGENT",))
         if holder is not None:
             record["parent_event_id"] = _hex(holder.get_span_context().span_id)
             holder_name = self._agent_name(holder)
             if holder_name:
                 record.update(agent_key=holder_name[:256], agent_role=holder_name[:256])
-        return record
+        self._forget_cleared_call()
+        _append(self._path, record)
+        self._appended = True
 
     def _lost(self) -> None:
         """A hand-off or its return could not be written: say so once in the trace, so the call reads its hand-offs as
@@ -654,31 +568,23 @@ class _ToolSpans:
             parent = above[1]
         return None
 
-    def _in_its_call(self, span):
-        """Another framework's span of the call that a CrewAI span is inside of: that one is the call's line. A tracer
-        named after CrewAI is no other framework's, and another run of the tool in the same span is another call. A
-        call that handed work or control on is none: each of its spans has a line of its own."""
-        links, outer = {}, span
+    def _is_nested(self, span) -> bool:
+        """Whether a CrewAI span is inside another framework's span of the same tool, through CrewAI's spans of it. A
+        tracer named after CrewAI is no other framework's."""
+        outer = span
         while _scope(outer).get("scope") == CREWAI_SCOPE:
-            inner_id = outer.get_span_context().span_id
-            outer = self._above(inner_id, ("TOOL",))
-            outer_id = outer.get_span_context().span_id if outer is not None else None
-            if outer is None or outer_id in links or not _same_tool(outer, span):
-                return None
-            links[outer_id] = inner_id
-        # Each of them is the first in the one above it, once it is known that they are all of one call.
-        if (
-            not links
-            or "crewai" in _scope(outer).get("scope", "").lower()
-            or any(one in self._apart for one in links)
-            or any(
-                self._inside.get(above, inner) != inner
-                for above, inner in links.items()
-            )
-        ):
-            return None
-        self._inside.update(links)
-        return outer
+            outer = self._above(outer.get_span_context().span_id, ("TOOL",))
+            if outer is None or not _same_tool(outer, span):
+                return False
+        return (
+            outer is not span and "crewai" not in _scope(outer).get("scope", "").lower()
+        )
+
+    def _nested(self, record, span, span_id) -> None:
+        """Say so on a line of CrewAI's inside another framework's span of the same tool: it is written as before, and
+        the reader reads a reply that has one as before too."""
+        if span_id in self._nested_spans or self._is_nested(span):
+            record["nested"] = True
 
     def _root(self, span_id):
         """The run with no parent that ``span_id`` sits in, if it is still open."""
@@ -904,8 +810,6 @@ class _ToolSpans:
                 name = self._agent_name(span)
                 if name:
                     self._confirm_above(span_id, name)
-                if handing is not None:
-                    self._keep_apart(handing)
                 if handing is not None and name:
                     self._handed[handing.get_span_context().span_id] = name
                 handed_from = _first(span.attributes or {}, _HANDED_FROM_KEYS)
@@ -923,29 +827,15 @@ class _ToolSpans:
                 if name and name != self._named_above(entry[1]):
                     self._handed[entry[1]] = name
             elif kind == "TOOL":
-                if self._hands_on(span, span_id):
-                    self._keep_apart(span)
-                outer = None if span_id in self._wrapped else self._in_its_call(span)
-                if outer is not None and self._hands_on(
-                    outer, outer.get_span_context().span_id
-                ):
-                    # The other's span says already that it hands control on: written as dev writes it.
-                    self._keep_apart(span)
-                    outer = None
                 if span_id in self._wrapped:
                     # Two instrumentations wrapped this one call; the inner span was written.
                     self._wrapped.discard(span_id)
                     self._handed.pop(span_id, None)
                     self._passed.discard(span_id)
-                elif outer is not None:
-                    self._inner_ended(span, outer)
                 else:
                     outer = self._above(span_id, ("TOOL",))
                     if outer is not None and _same_tool(outer, span):
-                        outer_id = outer.get_span_context().span_id
-                        # One that has its own CrewAI span inside is the line of another call than this.
-                        if outer_id not in self._inside or outer_id in self._apart:
-                            self._wrapped.add(outer_id)
+                        self._wrapped.add(outer.get_span_context().span_id)
                     self._write(span, span_id)
         finally:
             above = entry[1] if entry is not None else None
@@ -971,82 +861,8 @@ class _ToolSpans:
             ):
                 one.pop(span_id, None)
             self._jobs.discard(span_id)
-            self._inside.pop(span_id, None)
-            self._inner.pop(span_id, None)
-            self._own_lines.pop(span_id, None)
-            self._apart.discard(span_id)
+            self._nested_spans.discard(span_id)
             self._live.pop(span_id, None)
-
-    def _inner_ended(self, span, outer) -> None:
-        """Keep what a CrewAI span recorded for the line of the call it is inside of, and write that line already: it
-        stands where the call's own span never ends. `opened` then is of that span: the run inside it ended."""
-        outer_id, span_id = (one.get_span_context().span_id for one in (outer, span))
-        self._forget_cleared_call()
-        inner = {"is_error": _failed(span)}
-        for key, keys, flag in _PAYLOADS:
-            _payload(inner, key, span, keys, flag)
-        if outer_id in self._inner:
-            # One inside this one may have kept what it did not.
-            _take(inner, span, self._inner[outer_id])
-        self._inner[outer_id] = inner
-        lines, wrapped = self._own_lines.setdefault(outer_id, ([], set()))
-        if span_id in wrapped:
-            wrapped.discard(span_id)
-        else:
-            lines.append((span, self._line(span, span_id)))
-            wrapped.add(self._above(span_id, ("TOOL",)).get_span_context().span_id)
-        name = _first(outer.attributes or {}, _TOOL_NAME_KEYS) or outer.name
-        record = self._opened_line(outer, outer_id, name)
-        record.update(is_error=inner["is_error"], ended_at=(span.end_time or 0) / 1e9)
-        _take(record, outer, inner)
-        record["inside"] = _unlike(inner, record)
-        # A third use of `opened`: where the call hands work on later, `_keep_apart` writes these spans' own lines, and
-        # the reader then drops this one. Only the CrewAI spans whose record this line holds; a run beside it is a line
-        # of its own already.
-        record["inside"]["spans"] = [line["event_id"] for _span, line in lines]
-        worker = self._worker(span, span_id, self._above(span_id, ("AGENT",)))
-        if worker:
-            self._made_by(record, span_id, worker)
-        self._launched(record, inner["output"], span, worker)
-
-    def _hands_on(self, span, span_id) -> bool:
-        """Whether a tool's span that ended handed work to a worker, or control to another agent."""
-        attributes = span.attributes or {}
-        return bool(
-            span_id in self._handed
-            or span_id in self._passed
-            or _transfer_target(attributes)
-            or attributes.get("gen_ai.tool.type") in _TRANSFER_TOOL_TYPES
-            or _builtin_transfer_target(
-                attributes, _first(attributes, _TOOL_NAME_KEYS) or span.name
-            )
-        )
-
-    def _keep_apart(self, span) -> None:
-        """Write the spans of a call that hands work or control on as if no span of it were inside another's: the hand-off
-        and what ran in it are then where the tree has them."""
-        outer = self._in_its_call(span) or span
-        outer_id = outer.get_span_context().span_id
-        self._forget_cleared_call()
-        above = span
-        while above is not outer:
-            # Those between them, each around the next.
-            above = self._above(above.get_span_context().span_id, ("TOOL",))
-            self._apart.add(above.get_span_context().span_id)
-        self._apart.add(outer_id)
-        self._inner.pop(outer_id, None)
-        lines, wrapped = self._own_lines.pop(outer_id, ([], set()))
-        self._wrapped |= wrapped & self._live.keys()
-        for launch in (
-            [one for one in self._launches if one["event_id"] == _hex(outer_id)]
-            if lines
-            else []
-        ):
-            self._launches.remove(launch)
-        # Every held line of the call at once, so an `opened` line written for it names only lines that are now there.
-        for inner, record in lines:
-            record["nested"] = True
-            self._launched(record, record["output"], inner, record.get("agent_key"))
 
     def _forget_cleared_call(self) -> None:
         """Forget an earlier call's launches once the harness removes the trace, as it does between calls."""
@@ -1054,8 +870,6 @@ class _ToolSpans:
             self._launches.clear()
             self._waiting.clear()
             self._jobs.clear()
-            for lines, _wrapped in self._own_lines.values():
-                lines.clear()
             self._appended = False
 
     def _job_record(self, span, span_id, *, ended: bool, attributes=None) -> bool:
@@ -1142,10 +956,44 @@ class _ToolSpans:
         if not name:
             return
         agent = self._above(span_id, ("AGENT",))
-        record = self._line(span, span_id)
-        if span_id in self._inner:
-            _take(record, span, self._inner[span_id])
-            record["inside"] = _unlike(self._inner[span_id], record)
+        status = getattr(getattr(span, "status", None), "status_code", None)
+        parent_span_id, relationship = self._delegation(span_id)
+        record = {
+            "name": name[:256],
+            "is_error": getattr(status, "name", "") == "ERROR",
+            "at": (span.start_time or 0) / 1e9,
+            "ended_at": (span.end_time or 0) / 1e9,
+            "source": "otel",
+            **_scope(span),
+            "event_id": _hex(span_id),
+            "parent_span_id": parent_span_id,
+            "relationship": relationship,
+        }
+        self._nested(record, span, span_id)
+        _payload(record, "arguments", span, _TOOL_ARGUMENT_KEYS, "input_omitted")
+        _payload(record, "output", span, _TOOL_RESULT_KEYS, "output_omitted")
+        worker = (
+            _graph_worker(attributes)
+            or _first(attributes, ("gen_ai.agent.name",))
+            or (self._agent_name(agent) if agent is not None else None)
+            # No agent span above it: the agent the span itself names, as a job running in its own run does.
+            or _first(attributes, _AGENT_NAME_KEYS)
+            # Nothing names it, in a served conversation's run: the run's own name, which a graph server sets to the
+            # graph it runs and a launch from this run already takes as its agent.
+            or (
+                self._run_name(span_id)
+                if _first(attributes, _CONVERSATION_KEYS)
+                else None
+            )
+        )
+        if worker:
+            record.update(agent_key=worker[:256], agent_role=worker[:256])
+            handed_in = self._run_transfers.get(self._root(span_id), {}).get(worker)
+            if relationship == "unknown" and handed_in:
+                parent_span_id, relationship = handed_in, "observed"
+                record.update(parent_span_id=parent_span_id, relationship=relationship)
+        if agent is not None:
+            record["parent_event_id"] = _hex(agent.get_span_context().span_id)
         delegated = self._handed.pop(span_id, None)
         if delegated:
             record["delegated_to"] = delegated[:256]
@@ -1193,93 +1041,20 @@ class _ToolSpans:
                     # A control pass unless a later line says the agent that made it ran again after its worker.
                     record["opened"] = True
                     pending.append([record, source, False])
-        # What the run inside gave was kept when that ended.
-        output = "" if span_id in self._inner else record["output"]
-        self._launched(record, output, span, record.get("agent_key"))
-
-    def _worker(self, span, span_id, agent):
-        """The agent a tool span's call is of, ``agent`` the agent span above it."""
-        attributes = span.attributes or {}
-        return (
-            _graph_worker(attributes)
-            or _first(attributes, ("gen_ai.agent.name",))
-            or (self._agent_name(agent) if agent is not None else None)
-            # No agent span above it: the agent the span itself names, as a job running in its own run does.
-            or _first(attributes, _AGENT_NAME_KEYS)
-            # Nothing names it, in a served conversation's run: the run's own name, which a graph server sets to the
-            # graph it runs and a launch from this run already takes as its agent.
-            or (
-                self._run_name(span_id)
-                if _first(attributes, _CONVERSATION_KEYS)
-                else None
-            )
-        )
-
-    def _line(self, span, span_id) -> dict:
-        """The line of a tool call that ended, with no hand-off."""
-        name = _first(span.attributes or {}, _TOOL_NAME_KEYS) or span.name
-        agent = self._above(span_id, ("AGENT",))
-        parent_span_id, relationship = self._delegation(span_id)
-        record = {
-            "name": name[:256],
-            "is_error": _failed(span),
-            "at": (span.start_time or 0) / 1e9,
-            "ended_at": (span.end_time or 0) / 1e9,
-            "source": "otel",
-            **_scope(span),
-            "event_id": _hex(span_id),
-            "parent_span_id": parent_span_id,
-            "relationship": relationship,
-        }
-        for key, keys, flag in _PAYLOADS:
-            _payload(record, key, span, keys, flag)
-        worker = self._worker(span, span_id, agent)
-        if worker:
-            self._made_by(record, span_id, worker)
-        if agent is not None:
-            record["parent_event_id"] = _hex(agent.get_span_context().span_id)
-        self._nested(record, span)
-        return record
-
-    def _nested(self, record, span) -> None:
-        """Say of a line of CrewAI's that its span is inside another framework's of a call that handed work or control
-        on: only there has each of them a line."""
-        outer = span
-        while outer is not None and _scope(outer).get("scope") == CREWAI_SCOPE:
-            outer = self._above(outer.get_span_context().span_id, ("TOOL",))
-            if outer is None or not _same_tool(outer, span):
-                return
-        if (
-            outer is not span
-            and outer.get_span_context().span_id in self._apart
-            and "crewai" not in _scope(outer).get("scope", "").lower()
-        ):
-            record["nested"] = True
-
-    def _made_by(self, record, span_id, worker) -> None:
-        """Say which agent made the call, and the transfer that started it where the tree does not say the place."""
-        record.update(agent_key=worker[:256], agent_role=worker[:256])
-        handed_in = self._run_transfers.get(self._root(span_id), {}).get(worker)
-        if record["relationship"] == "unknown" and handed_in:
-            record.update(parent_span_id=handed_in, relationship="observed")
-
-    def _launched(self, record, output, span, worker) -> None:
-        """Write the line of a call that gave ``output``, and any run already open that it started as a job."""
         self._forget_cleared_call()
-        if output:
+        if record["output"]:
             self._launches.append(
                 {
-                    "output": output,
+                    "output": record["output"],
                     "name": record["name"],
                     "arguments": record["arguments"],
                     "event_id": record["event_id"],
-                    "parent_span_id": record["parent_span_id"],
-                    "relationship": record["relationship"],
+                    "parent_span_id": parent_span_id,
+                    "relationship": relationship,
                     "input_omitted": record.get("input_omitted", False),
                     # No agent names the launching call: the run it sits in, which a graph server names by the graph.
-                    "agent": (worker or "")[:256]
-                    or self._run_name(span.get_span_context().span_id),
-                    "conversation": _first(span.attributes or {}, _CONVERSATION_KEYS),
+                    "agent": record.get("agent_key") or self._run_name(span_id),
+                    "conversation": _first(attributes, _CONVERSATION_KEYS),
                 }
             )
         with self._lock:
@@ -1291,13 +1066,6 @@ class _ToolSpans:
 
 def _append(path, record) -> None:
     line = json.dumps(record, sort_keys=True, default=str)
-    if len(line) > _TRACE_LINE_MAX and "inside" in record:
-        record["inside"] = {
-            "is_error": record["is_error"],
-            **record["inside"],
-            **_NOT_KEPT,
-        }
-        line = json.dumps(record, sort_keys=True, default=str)
     if len(line) > _TRACE_LINE_MAX:
         record.update(
             arguments="<truncated>",

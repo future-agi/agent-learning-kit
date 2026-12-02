@@ -4450,18 +4450,18 @@ def _lines_of(tmp_path: Path, spans: str) -> list[tuple]:
 @pytest.mark.parametrize(
     ("spans", "written"),
     [
+        # As before this change: CrewAI's span in another's of the call is the line, and the other's is not written.
         ('with outer():\n    with tool("look_up", "from CrewAI", order_id="A-1"): pass',
-         [("look_up", "traceai_langchain", "from the other", "")]),
-        # CrewAI's own two spans of a call in the other's: still the other's line alone.
+         [("look_up", "traceai_crewai", "from CrewAI", "")]),
+        # CrewAI's own two spans of a call in the other's: the inner one is written, and the other's.
         ('with outer():\n    with tool("look_up", "x", order_id="A-1"):\n        with tool("look_up", "y", order_id="A-1"): pass',
-         [("look_up", "traceai_langchain", "from the other", "")]),
+         [("look_up", "traceai_crewai", "y", ""), ("look_up", "traceai_langchain", "from the other", "")]),
         # Any other pair is as it was: the inner span is the line.
         ('with tool("look_up", "from CrewAI", order_id="A-1"):\n    with outer(): pass',
          [("look_up", "traceai_langchain", "from the other", "")]),
         ('with tool("look_up", "x", order_id="A-1"):\n    with tool("look_up", "y", order_id="A-1"): pass',
          [("look_up", "traceai_crewai", "y", "")]),
         ('with outer(back="1"):\n    with outer(back="2"): pass', [("look_up", "traceai_langchain", "2", "")]),
-        # A tracer named after CrewAI is no other framework's: the app's own.
         ('with trace.get_tracer("App.CrewAI").start_as_current_span("look_up", attributes={'
          'KIND: "TOOL", "gen_ai.tool.name": "look_up"}):\n    with tool("look_up", "y", order_id="A-1"): pass',
          [("look_up", "traceai_crewai", "y", "")]),
@@ -4474,7 +4474,7 @@ def _lines_of(tmp_path: Path, spans: str) -> list[tuple]:
     ids=["CrewAI's in another's", "two of CrewAI's in another's", "another's in CrewAI's", "both CrewAI's",
          "both another's", "in a tracer's named after CrewAI", "another tool", "an agent between"],
 )
-def test_a_crewai_span_inside_another_framework_s_span_of_the_call_is_not_its_line(
+def test_a_crewai_span_inside_another_framework_s_span_of_the_call_is_written_as_before(
     tmp_path: Path, spans: str, written: list
 ) -> None:
     assert _lines_of(tmp_path, spans) == written
@@ -4491,91 +4491,7 @@ def inner(back="from CrewAI", at="A-1", **more):
 _OF_CREWAI = ({"order_id": "A-1"}, "from CrewAI", True)
 
 
-@pytest.mark.parametrize(
-    ("spans", "calls"),
-    [
-        ("with bare():\n    with inner(): pass", [_OF_CREWAI]),
-        ("with bare(input_value='{\"x\": 1}'):\n    with inner(): pass", [({"x": 1}, "from CrewAI", True)]),
-        ("with bare(output_value='mine'):\n    with inner(): pass", [({"order_id": "A-1"}, "mine", True)]),
-        # What the other kept is its own, in its own shape.
-        ("with bare(input_value='{\"x\": 1}', output_value='mine'):\n    with inner(): pass", [({"x": 1}, "mine", True)]),
-        # One of them failed and the other did not: the words of one are no result of the other's.
-        ("with bare():\n    with inner(fails=True): pass", [({"order_id": "A-1"}, None, True)]),
-        ("with bare() as one:\n    with inner(): pass\n    one.set_status(StatusCode.ERROR)",
-         [({"order_id": "A-1"}, None, False)]),
-        # Another run of the tool in it is another call.
-        ("with bare():\n    with inner('1', 'A-1'): pass\n    with inner('2', 'A-2'): pass\n"
-         "    with inner('3', 'A-3'): pass",
-         [({"order_id": f"A-{at}"}, float(at), True) for at in (1, 2, 3)]),
-        ("with bare(input_value='{\"x\": 1}', output_value='mine'):\n    with inner('1', 'A-1'): pass\n"
-         "    with inner('2', 'A-2'): pass", [({"x": 1}, "mine", True), ({"order_id": "A-2"}, 2.0, True)]),
-        # The other's span never ended: CrewAI's is the call.
-        ("held = bare()\nheld.__enter__()\nwith inner(): pass", [_OF_CREWAI]),
-        ("held = bare()\nheld.__enter__()\nwith inner():\n    with inner(): pass", [_OF_CREWAI]),
-        # Nor did either end: nothing was recorded of it.
-        ("held = bare(), inner()\nfor one in held: one.__enter__()", []),
-    ],
-)
-def test_the_line_of_a_call_keeps_what_crewai_s_span_inside_it_recorded(tmp_path: Path, spans: str, calls: list) -> None:
-    runtime = _beside(tmp_path, _IN_ANOTHER + _NOTHING_KEPT + spans + "\nimport os\nos._exit(0)\n", [])
-
-    read = [(call.arguments, call_runner._loose(call.result or None), call.ok) for call in _graded(runtime)]
-
-    assert sorted(read, key=repr) == sorted(calls, key=repr)
-    assert not any(call.input_omitted for call in _graded(runtime))
-
-
 _LONG = "x" * 5000
-
-
-@pytest.mark.parametrize(
-    ("kept", "of_crewai", "whole"),
-    [
-        ({"input_value": json.dumps({"x": "x"})}, False, True),
-        ({"input_value": json.dumps({"x": _LONG})}, True, True),
-        ({"input_value": json.dumps({"x": _LONG, "order_id": "A-1"})}, True, True),
-        ({"input_value": json.dumps({"x": _LONG, "input": json.dumps({"order_id": "A-1"})})}, True, True),
-        # It says something else of the same argument, or not all of it was to be kept.
-        ({"input_value": json.dumps({"x": _LONG, "order_id": "A-9"})}, False, False),
-        ({"input_value": json.dumps({"x": _LONG, "y": "[omitted]"})}, False, False),
-        ({"input_value": json.dumps({"x": _LONG, "y": json.dumps({"z": "__REDACTED__"})})}, False, False),
-        ({"input_value": "__REDACTED__"}, False, True),
-        # What is no text is never read.
-        ({"input_value": 7}, True, True),
-        ({"input_value": ["a", "b"]}, True, True),
-        # An attribute that is there and empty is what was recorded.
-        ({"input_value": ""}, False, False),
-        ({"input_value": "{}"}, False, False),
-    ],
-)
-def test_the_line_takes_the_arguments_of_crewai_s_span_where_its_own_are_missing_or_cut(
-    tmp_path: Path, kept: dict, of_crewai: bool, whole: bool
-) -> None:
-    spans = _IN_ANOTHER + _NOTHING_KEPT + "with bare(**%r):\n    with inner(): pass" % kept
-    (call,) = _graded(_beside(tmp_path, spans, []))
-
-    assert (call.arguments == {"order_id": "A-1"}, call.input_omitted) == (of_crewai, not whole)
-
-
-@pytest.mark.parametrize(
-    ("kept", "result"),
-    [
-        ({}, "from CrewAI"),
-        ({"output_value": "x" * 5000}, "from CrewAI"),
-        ({"output_value": 42}, "from CrewAI"),
-        ({"output_value": True}, "from CrewAI"),
-        ({"output_value": ""}, ""),
-        ({"output_value": "__REDACTED__"}, "__REDACTED__"),
-        ({"output_value": json.dumps([_LONG, "[omitted]"])}, None),
-    ],
-)
-def test_the_line_takes_the_result_of_crewai_s_span_where_its_own_is_missing_or_cut(
-    tmp_path: Path, kept: dict, result: str | None
-) -> None:
-    spans = _IN_ANOTHER + _NOTHING_KEPT + "with bare(**%r):\n    with inner(): pass" % kept
-    (call,) = _graded(_beside(tmp_path, spans, []))
-
-    assert call_runner._loose(call.result) == result if result is not None else "CrewAI" not in str(call.result)
 
 
 _HELD_BACK = """
@@ -4583,46 +4499,6 @@ kept = {KIND: "TOOL", "gen_ai.tool.name": "look_up", "input.value": %r, "output.
 with bare(**%r):
     with crewai.start_as_current_span("look_up", attributes=kept): pass
 """
-
-
-@pytest.mark.parametrize(
-    ("sent", "kept", "arguments", "omitted"),
-    [
-        # What is taken is told as it would be of a line of its own.
-        ('{"tool_name": "look_up", "tool_args": {"order_id": "A-1", "key": "[omitted]"}}', {},
-         {"order_id": "A-1", "key": "[omitted]"}, True),
-        # Neither has the arguments: no call with none.
-        ("", {}, {}, True),
-        # The other recorded that there are none, and CrewAI's span nothing.
-        ("", {"input_value": "{}"}, {}, False),
-        ('{"tool_name": "look_up", "tool_args": null}', {"input_value": "{}"}, {}, False),
-        # A tool that takes no arguments.
-        ('{"tool_name": "look_up", "tool_args": {}}', {}, {}, False),
-        ('{"tool_name": "look_up", "tool_args": {}}', {"input_value": "{}"}, {}, False),
-    ],
-)
-def test_arguments_that_neither_span_has_are_said_to_be_left_out(
-    tmp_path: Path, sent: str, kept: dict, arguments: dict, omitted: bool
-) -> None:
-    spans = _IN_ANOTHER + _NOTHING_KEPT + _HELD_BACK % (sent, "done", kept)
-    (call,) = _graded(_beside(tmp_path, spans, []))
-
-    assert (call.arguments, call.input_omitted) == (arguments, omitted)
-
-
-@pytest.mark.parametrize("beside", [False, True], ids=["alone", "beside another call's line"])
-@pytest.mark.parametrize("under", ["", "with agent():\n"], ids=["no agent", "an agent's"])
-def test_the_call_of_a_span_that_never_ends_is_read(tmp_path: Path, beside: bool, under: str) -> None:
-    body = "held = bare()\nheld.__enter__()\nwith inner(): pass\nimport os\nos._exit(0)\n"
-    if under:
-        body = under + textwrap.indent(body, "    ")
-    lines = [_observed("check", "ok", at=1.0)] if beside else []
-    runtime = _beside(tmp_path, _IN_ANOTHER + _NOTHING_KEPT + body, lines)
-    records = [json.loads(line) for line in (tmp_path / "calls.jsonl").read_text().splitlines()]
-
-    (standing,) = [one for one in records if one["name"] == "look_up"]
-    assert (standing["scope"], standing["opened"]) == ("traceai_langchain", True)
-    assert [call.name for call in _graded(runtime)] == ["check"] * beside + ["look_up"]
 
 
 @pytest.mark.parametrize("ends", [True, False], ids=["ended", "never ended"])
@@ -4840,6 +4716,21 @@ _HANDS_ON = {
         _within("bare()", _within('inner("Order 1")', _agent("W1"))) + _within("bare()", 'with inner("Order 2", "A-2"): pass\n'),
     "beside a call of the other's own": _within("bare()", _within('inner("Order 1")', _agent("W1")))
         + 'with bare(input_value=\'{"order_id": "A-2"}\', output_value="Order 2"): pass\n',
+    # Calls that hand nothing on, beside or alone.
+    "nothing handed on": _within("bare()", _RUN),
+    "the other's kept its own": _within("bare(input_value='{\"x\": 1}', output_value='mine')", _RUN),
+    "three of CrewAI's in one": _within("bare()", 'with inner("1", "A-1"): pass\nwith inner("2", "A-2"): pass\n'
+                                        'with inner("3", "A-3"): pass\n'),
+    "the other's never ends": _held("bare()", _RUN),
+    "the other's failed": _within("bare() as one", _RUN + "one.set_status(StatusCode.ERROR)\n"),
+    "CrewAI's failed": _within("bare()", 'with inner(fails=True): pass\n'),
+    "two of CrewAI's, one in the other": _within("bare()", _within('inner("Order 1")', 'with inner("Order 2"): pass\n')),
+    # Shaped as two of the random traces the comparison drew.
+    "a lone span that kept nothing, beside": _within('bare("ask")', 'with tool("ask", "R1", o="B"): pass\n')
+        + "with bare(): pass\n" + _within('bare("ask")', _within('tool("ask", "R2", o="C")', _agent("W1")))
+        + _held("bare()", _RUN),
+    "a lone span that kept nothing, and a pass": 'with bare("ask"): pass\n' + _within("bare()", _within('inner("Order 1")', _PASS))
+        + _within("bare()", 'with inner("Order 2", "A-2"): pass\n') + _held('bare("ask")', 'with tool("ask", "R0", o="A"): pass\n'),
     "a worker named when it ends": _within("bare()", _RUN + _within(
         "other.start_as_current_span('run', attributes={KIND: 'AGENT'}) as one", "one.set_attribute('gen_ai.agent.name', 'W1')\n")),
 }
@@ -4849,13 +4740,13 @@ def _stand(path: Path) -> list[dict]:
     """The lines that are read: one written before its call ended only where no line of it came after."""
     lines = [json.loads(line) for line in path.read_text().splitlines()]
     ended = {line["event_id"] for line in lines if not line.get("opened")}
-    stand = {line["event_id"]: line for line in reversed(lines) if line.get("opened") and not line.get("inside")}
+    stand = {line["event_id"]: line for line in reversed(lines) if line.get("opened")}
     return [line for line in lines if not line.get("opened") or line is stand.get(line["event_id"]) and line["event_id"] not in ended]
 
 
 @pytest.mark.parametrize("above", [False, True], ids=["no agent", "an agent's"])
 @pytest.mark.parametrize("where", _HANDS_ON)
-def test_a_call_that_hands_work_on_is_read_as_if_no_span_were_inside_another(tmp_path: Path, where: str, above: bool) -> None:
+def test_a_call_with_crewai_s_span_in_another_s_is_written_and_read_as_before(tmp_path: Path, where: str, above: bool) -> None:
     body = _HANDS_ON[where]
     prelude = "held = []\ndef _agent_of(name): return other.start_as_current_span('run', attributes={KIND: 'AGENT', 'gen_ai.agent.name': name})\n"
     spans = prelude + (_agent("Support agent", body) if above else body) + "import os\nos._exit(0)\n"
@@ -4868,7 +4759,8 @@ def test_a_call_that_hands_work_on_is_read_as_if_no_span_were_inside_another(tmp
     read = {"lines": ", ".join(lines)}
     written, seen = path.read_text(), [Call(name="look_up", arguments={"order_id": "A-1"}, result="Order 1", at=1.0)]
     for how, observed, told in (("alone", [], []), ("observed", [_observed("look_up", "Order 1", at=time.time())], []),
-                                ("listed", [_observed("look_up", "Order 1", at=time.time())], seen), ("joined", [], []), ("joined list", [], seen)):
+                                ("listed", [_observed("look_up", "Order 1", at=time.time())], seen), ("joined", [], []), ("joined list", [], seen),
+                                ("joined observed", [_observed("look_up", "Order 1", at=time.time())], [])):
         path.write_text(written + "".join(json.dumps(line) + "\n" for line in observed))
         runtime.metadata["tool_spans_join"] = call_runner.SPANS_INTO_AN_EMPTY_LIST if "joined" in how else ""
         calls = call_runner.collect_seam_calls(runtime, None, [dataclasses.replace(call) for call in told])
@@ -4879,23 +4771,8 @@ def test_a_call_that_hands_work_on_is_read_as_if_no_span_were_inside_another(tmp
 
     told = json.loads((Path(__file__).parent / "fixtures" / "calls_that_hand_on.json").read_text())
 
-    # As the last recorder and reader that knew no span inside another wrote and read it.
+    # As the last recorder and reader before this change wrote and read it: CrewAI's line is the call's.
     assert read == told[where][int(above)]
-
-
-def test_a_line_of_a_call_that_handed_work_on_later_leaves_none_of_its_id(tmp_path: Path) -> None:
-    # Two of CrewAI's runs, one inside the other, both ended before the worker started in the other's span.
-    body = _HANDS_ON["in the other's, after two of CrewAI's"]
-    prelude = "held = []\n"
-    runtime = _beside(tmp_path, _IN_ANOTHER + _NOTHING_KEPT + prelude + body, [])
-    lines = [json.loads(line) for line in (tmp_path / "calls.jsonl").read_text().splitlines()]
-    around = [line for line in lines if line.get("opened") and line.get("inside")]
-    (outer,) = {line["event_id"] for line in around}
-    own = {line["event_id"] for line in lines if line.get("nested")}
-
-    assert len(around) == 2 and all(set(line["inside"]["spans"]) <= own for line in around)
-    read = call_runner.collect_seam_calls(runtime, None, ())
-    assert outer not in {call.runtime_ids.get("event_id") for call in read if call.delegated_to != "W1"}
 
 
 def test_a_hand_off_that_the_list_already_names_is_said_once(tmp_path: Path) -> None:
@@ -5026,26 +4903,6 @@ def test_a_hand_off_s_first_line_stays_where_neither_that_stands_for_it_has_an_e
     assert (call.delegated_to, call.transferred) == ("Billing", False)
 
 
-def test_a_span_that_gave_way_to_newer_ones_leaves_nothing_behind(tmp_path: Path) -> None:
-    _run(tmp_path, _CREWAI_SPANS + _IN_ANOTHER + _NOTHING_KEPT + textwrap.dedent("""
-        import gc, simulation_worker_events
-        simulation_worker_events._LIVE_SPANS_MAX = 5
-        held = [bare() for _ in range(40)]
-        for at in range(40):
-            one = bare(); one.__enter__()
-            with inner(): pass
-            held.append(one)
-        (kept,) = [one for one in gc.get_objects() if isinstance(one, simulation_worker_events._ToolSpans)]
-        with open(%r, "w") as out:
-            out.write(f"{len(kept._inside)} {len(kept._inner)} {len(kept._live)}")
-        import os
-        os._exit(0)
-    """) % str(tmp_path / "sizes"))
-    inside, inner, live = map(int, (tmp_path / "sizes").read_text().split())
-
-    assert inside <= live and inner <= live
-
-
 def test_crewai_s_tools_inside_one_another_are_each_written_however_many(tmp_path: Path) -> None:
     records = _run(tmp_path, _CREWAI_SPANS + textwrap.dedent("""
         from opentelemetry.trace import set_span_in_context
@@ -5121,8 +4978,10 @@ def test_many_crewai_spans_in_another_framework_s_span_of_the_call_are_read_in_t
         for one in spans: one.__enter__()
         for one in reversed(spans): one.__exit__(None, None, None)
     """
-    # `_run` stops the process after a minute.
-    assert _lines_of(tmp_path, deep) == [("look_up", "traceai_langchain", "from the other", "")]
+    # `_run` stops the process after a minute. As before this change: of CrewAI's spans in one another every other one
+    # is written, and the other's.
+    assert _lines_of(tmp_path, deep) == [("look_up", "traceai_crewai", str(at), "") for at in range(39, 0, -2)] + [
+        ("look_up", "traceai_langchain", "from the other", "")]
 
 
 def test_what_ran_in_a_crewai_span_that_is_no_line_sits_in_the_line_of_the_call(tmp_path: Path) -> None:
@@ -5144,11 +5003,12 @@ def test_what_ran_in_a_crewai_span_that_is_no_line_sits_in_the_line_of_the_call(
     assert ask["scope"] == "traceai_crewai" and opened["delegated_to"] == ask["delegated_to"] == "Billing"
 
 
-def test_a_call_of_another_framework_s_agent_is_counted_though_a_crewai_tool_is_inside_it(tmp_path: Path) -> None:
+def test_a_call_of_another_framework_s_agent_with_a_crewai_tool_inside_it_reads_as_before(tmp_path: Path) -> None:
     spans = _IN_ANOTHER + 'with outer():\n    with tool("look_up", "x", order_id="A-1"): pass\n'
     runtime = _beside(tmp_path, spans, [_observed("check", "ok", {"n": 1})])
 
-    assert sorted(call.name for call in _graded(runtime)) == ["check", "look_up"]
+    # As before this change: beside the observer CrewAI's line of that call lends and adds nothing.
+    assert sorted(call.name for call in _graded(runtime)) == ["check"]
 
 
 def _add(runtime: EnvironmentRuntime, *lines: dict) -> EnvironmentRuntime:
