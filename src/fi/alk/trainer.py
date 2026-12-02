@@ -601,19 +601,25 @@ def episode(
     else:
         opening["split"] = split
         opening["index"] = index
-    status, body = client.request(
-        "POST", f"{base}/create", headers={**headers, "X-Session-ID": session_id}, json_body=opening
-    )
-    Episode._raise_for(status, body)
-
-    open_episode = Episode(
-        base_url=base,
-        environment=environment,
-        session_id=session_id,
-        headers=headers,
-        transport=client,
-    )
+    in_session = {**headers, "X-Session-ID": session_id}
     try:
-        yield open_episode
+        status, body = client.request("POST", f"{base}/create", headers=in_session, json_body=opening)
+        Episode._raise_for(status, body)
+
+        open_episode = Episode(
+            base_url=base,
+            environment=environment,
+            session_id=session_id,
+            headers=headers,
+            transport=client,
+        )
+        try:
+            yield open_episode
+        finally:
+            open_episode._close_quietly()
     finally:
-        open_episode._close_quietly()
+        # The session holds a sandbox until it closes; left open, it idles until it expires.
+        try:
+            client.request("POST", f"{base}/delete_session", headers=in_session)
+        except Exception:  # noqa: BLE001 - the episode's own outcome matters more than this
+            pass
