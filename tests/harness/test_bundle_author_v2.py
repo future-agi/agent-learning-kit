@@ -3177,7 +3177,16 @@ def test_a_generic_build_seals_the_recorded_source_model_without_the_carried_tab
 ) -> None:
     from fi.alk.harness.catalogue import Catalogue, SubGoal, save_catalogue
     from fi.alk.harness.process_preflight import _verify_digest
-    from fi.alk.harness.source_model import LogicalType, SourceColumn, SourceTable
+    from fi.alk.harness.source_model import (
+        LogicalType,
+        SourceAction,
+        SourceColumn,
+        SourceEvidence,
+        SourceInterface,
+        SourceProcess,
+        SourceTable,
+        UnsupportedSourceConstruct,
+    )
 
     source = tmp_path / "source"
     (source / "db").mkdir(parents=True)
@@ -3223,6 +3232,24 @@ def test_a_generic_build_seals_the_recorded_source_model_without_the_carried_tab
                 primary_key=("id",),
             ),
         ),
+        # The code facts recorded beside the tables, which the seal leaves as they are.
+        processes=(SourceProcess(name="agent", kind="python", entrypoint="agent.py", ports=(8000,)),),
+        interfaces=(
+            SourceInterface(name="chat", kind="http", protocol="http", process="agent", endpoint="/chat", port=8000),
+        ),
+        actions=(
+            SourceAction(
+                name="refund_order",
+                input_schema={"type": "object", "properties": {"order_id": {"type": "string"}}},
+                implementation_kind="python",
+                implementation_ref="agent.py:refund_order",
+                interface="chat",
+                effect="mutating",
+            ),
+        ),
+        configuration_names=("APPLICATION_MODE",),
+        evidence=(SourceEvidence(path="agent.py", digest="sha256:" + "a" * 64, kind="code"),),
+        unsupported=(UnsupportedSourceConstruct(code="dynamic_sql", component="agent", location="agent.py"),),
     )
     (artifact_root / "source-model.json").write_text(
         recorded.model_dump_json(), encoding="utf-8"
@@ -3243,6 +3270,11 @@ def test_a_generic_build_seals_the_recorded_source_model_without_the_carried_tab
     # The carried table is left to this build's schema; every other recorded table is sealed as it was.
     assert [table.name for table in sealed.tables] == ["users"]
     assert sealed.tables == tuple(table for table in recorded.tables if table.name == "users")
+    # Every fact but the tables is sealed as recorded: the processes, interfaces and actions are not rebuilt away.
+    assert sealed.processes and sealed.interfaces and sealed.actions
+    assert sealed.model_dump(mode="json", exclude={"tables", "fingerprint"}) == recorded.model_dump(
+        mode="json", exclude={"tables", "fingerprint"}
+    )
     assert sealed_bytes != held
     assert (
         'CREATE TABLE IF NOT EXISTS "orders" ("_id" text PRIMARY KEY, "_ord" bigint NOT NULL, "doc" text);'

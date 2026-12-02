@@ -1485,11 +1485,66 @@ def test_a_rebuild_still_refuses_a_recorded_table_of_the_world_that_conflicts_wi
     ).read_bytes()
 
 
+def _raw_record(authoring: Path, body: str) -> bytes:
+    """Write ``body`` as the authoring folder's recorded source model, as given (never through the store, which writes
+    indented JSON ending in a newline), and return its bytes."""
+    record = authoring / "generic-harness" / "source-model.json"
+    record.parent.mkdir(parents=True, exist_ok=True)
+    record.write_text(body, encoding="utf-8")
+    return record.read_bytes()
+
+
+def test_a_build_with_carried_state_seals_a_recorded_model_naming_no_carried_table_byte_for_byte(
+    tmp_path: Path,
+) -> None:
+    authoring = _authoring(tmp_path)
+    first = _build(tmp_path, authoring, "first")
+    world_only = tuple(table for table in _live(first).tables if table.name not in CARRIED)
+    assert [table.name for table in world_only] == ["meta"]
+    recorded = SourceModel.create(source_digest="sha256:" + "e" * 64, engine="postgres", tables=world_only)
+    # Compact, with no closing newline: the same facts written again by the store would be other bytes.
+    held = _raw_record(authoring, recorded.model_dump_json())
+    assert not held.endswith(b"\n")
+
+    seed = _build(tmp_path, authoring, "rebuilt")
+
+    # The state is carried in this build, so the record is read and filtered; none of it is a carried table.
+    assert set(adopted_state.read_shapes(seed)) == set(CARRIED)
+    schema = (seed / "source-schema.sql").read_text(encoding="utf-8")
+    assert KEYED_DDL.format(name="orders") in schema and LISTED_DDL.format(name="verified") in schema
+    assert (seed / "source-model.json").read_bytes() == held
+    assert (authoring / "generic-harness" / "source-model.json").read_bytes() == held
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        '{"schema_version": "futureagi.source-model.v2", "tables": [',
+        '{"tables": []}',
+    ],
+    ids=["truncated-json", "json-that-is-not-a-source-model"],
+)
+def test_a_build_with_carried_state_seals_a_recorded_model_it_cannot_read_byte_for_byte(
+    tmp_path: Path, body: str
+) -> None:
+    authoring = _authoring(tmp_path)
+    held = _raw_record(authoring, body)
+
+    # Returning at all is the no-exception assertion: an unreadable record is left to the seed to report.
+    seed = _build(tmp_path, authoring, "build")
+
+    assert set(adopted_state.read_shapes(seed)) == set(CARRIED)
+    assert KEYED_DDL.format(name="orders") in (seed / "source-schema.sql").read_text(encoding="utf-8")
+    assert (seed / "source-model.json").read_bytes() == held
+    assert (authoring / "generic-harness" / "source-model.json").read_bytes() == held
+
+
 # -- a live carried table that is not the one the build declares is still refused at seed --------------------------
 #
 # The sealed source model no longer names the carried tables, and the build creates each with CREATE TABLE IF NOT
 # EXISTS: a migration that made a table of that name first, in another shape, is left in place. Each case is the live
-# schema with one carried table so made: ``orders`` holds a record, ``approvals`` none.
+# schema with one carried table so made: ``orders`` holds a record, ``approvals`` none; ``tags``, ``limits`` and
+# ``version`` (built from ``EVERY_SHAPE``) hold plain values.
 
 _ORDERS = KEYED_DDL.format(name="orders")
 _APPROVALS = KEYED_DDL.format(name="approvals")
@@ -1527,6 +1582,25 @@ DRIFTED = {
         '"tenant" text NOT NULL);',
     ),
     "approvals-missing": (_APPROVALS, None),
+    # A collection of plain values, in a list, under keys, or one value alone, with its doc held as jsonb.
+    "tags-values-doc-jsonb": (
+        LISTED_DDL.format(name="tags"),
+        'CREATE TABLE IF NOT EXISTS "tags" ("_ord" bigint PRIMARY KEY, "doc" jsonb);',
+    ),
+    "limits-keyed-values-doc-jsonb": (
+        KEYED_DDL.format(name="limits"),
+        'CREATE TABLE IF NOT EXISTS "limits" ("_id" text PRIMARY KEY, "_ord" bigint NOT NULL, "doc" jsonb);',
+    ),
+    "version-scalar-doc-jsonb": (
+        LISTED_DDL.format(name="version"),
+        'CREATE TABLE IF NOT EXISTS "version" ("_ord" bigint PRIMARY KEY, "doc" jsonb);',
+    ),
+}
+# The state each case is built from, when not ``STATE``; with the shape its drifted table is sealed as.
+DRIFTED_STATE = {
+    "tags-values-doc-jsonb": (EVERY_SHAPE, adopted_state.VALUES),
+    "limits-keyed-values-doc-jsonb": (EVERY_SHAPE, adopted_state.KEYED_VALUES),
+    "version-scalar-doc-jsonb": (EVERY_SHAPE, adopted_state.SCALAR),
 }
 
 
@@ -1534,7 +1608,7 @@ def _drifted_rebuild(tmp_path: Path, case: str) -> tuple[Path, Path, SourceModel
     """A rebuild over what an earlier build's seed recorded, and the live schema of its seed with the carried table
     ``case`` names made otherwise than the build declares it: the authoring folder, the seed, the recorded model and
     the live one."""
-    authoring = _authoring(tmp_path)
+    authoring = _authoring(tmp_path, state=DRIFTED_STATE.get(case, (STATE, None))[0])
     first = _build(tmp_path, authoring, "first")
     recorded = _live(first)
     _recorded_by_seed(authoring, recorded)
@@ -1594,6 +1668,9 @@ def _seed_into(
         ("empty-approvals-doc-jsonb", "approvals", "doc"),
         ("empty-approvals-extra-required-column", "approvals", "tenant"),
         ("approvals-missing", "approvals", None),
+        ("tags-values-doc-jsonb", "tags", "doc"),
+        ("limits-keyed-values-doc-jsonb", "limits", "doc"),
+        ("version-scalar-doc-jsonb", "version", "doc"),
     ],
 )
 def test_a_live_carried_table_the_build_does_not_declare_is_refused_at_seed_before_a_row_is_imported(
@@ -1601,6 +1678,9 @@ def test_a_live_carried_table_the_build_does_not_declare_is_refused_at_seed_befo
 ) -> None:
     authoring, seed, recorded, live = _drifted_rebuild(tmp_path, case)
     applied: list[Any] = []
+    if case in DRIFTED_STATE:
+        # Sealed as a collection of plain values: the check holds every shape, not records alone.
+        assert adopted_state.read_shapes(seed)[table] == {"kind": DRIFTED_STATE[case][1]}
 
     # The step: `process_runtime._refuse_carried_table_drift`, run by `_compose_seed_source_model` on the inspected
     # schema, compares each table the sealed shapes record names with `adopted_state.declared_table`.
