@@ -51,6 +51,7 @@ from ..world.runtime import GeneratedWorld
 from ..world.snapshot import DATABASE, HANDLERS, read_manifest, save, saved
 from ..world.tools import DRAFT
 from .contract import write_contract
+from .edits import Answer, DesignEditError, apply_edits
 from .handlers import ALLOWED_IMPORTS, behaviour_problems, source_problems
 from .proof import ViewProof
 from ..source_grounding import INDEPENDENT_SCENARIO_GUIDANCE, SOURCE_OUTCOME_GUIDANCE, action_code_guidance, record_role_problem, reveals_source_answer
@@ -93,7 +94,7 @@ APPROVAL_OPTIONS = [
     },
 ]
 
-Approve = Callable[[str, list[dict[str, str]]], Awaitable[str]]
+Approve = Callable[[str, list[dict[str, str]]], Awaitable[str | Answer]]
 
 
 def chosen_option(answer: str, options: list[dict[str, str]]) -> str | None:
@@ -123,13 +124,17 @@ def approval_question(name: str, proposal: Proposal) -> str:
     return question
 
 
-def settle_proposal(workspace: Path, answer: str) -> bool:
-    """Settle the pending proposal with the person's answer; whether they approved it."""
+def settle_proposal(workspace: Path, answer: str, edits: dict[str, Any] | None = None) -> bool:
+    """Settle the pending proposal with the person's answer; whether they approved it. Changes
+    sent with an approval are applied first; changes that do not apply raise DesignEditError
+    and leave the proposal pending."""
     design = load_design(workspace)
     proposal = design.pending_proposal
     approved = (
         proposal is not None and not proposal.dependencies and chosen_option(answer, APPROVAL_OPTIONS) == APPROVE
     )
+    if approved and proposal is not None and edits is not None:
+        proposal = apply_edits(proposal, edits)
     update: dict[str, Any] = {"pending_proposal": None}
     if approved:
         update.update(
@@ -373,10 +378,28 @@ class DesignTools:
         )
         if (self.workspace / PENDING_QUESTION).is_file():
             return _err(PARKED)
-        if not self.answer_proposal(answer):
+        said, edits = (answer.text, answer.edits) if isinstance(answer, Answer) else (answer, None)
+        try:
+            approved = self.answer_proposal(said, edits)
+        except DesignEditError as exc:
             return _ok(
-                f"Not approved. The person said: {answer or '(nothing)'}\n"
+                f"Not approved. The person approved with changes that could not be applied: "
+                f"{exc.message}\nPropose the design again as it is, so they can review it again."
+            )
+        if not approved:
+            return _ok(
+                f"Not approved. The person said: {said or '(nothing)'}\n"
                 "Change the design accordingly and propose it again; ask if it is unclear."
+            )
+        if edits and edits.get("edits"):
+            approved_design = self.design().proposal or proposal
+            return _ok(
+                "Approved with the person's changes: they removed or reworded items, so build "
+                "exactly this design, not the one you proposed.\n\n"
+                + approval_question(design.name, approved_design).split("\n\n", 1)[1]
+                + "\n\nBuild it now: the schema and seed rows, each tool with define_tool, the "
+                "rules with add_policy_rule, sequences, world checks, sub-goals and the simulator "
+                "prompt, then save_world."
             )
         return _ok(
             "Approved. Build it now: the schema and seed rows, each tool with define_tool, the "
@@ -384,8 +407,8 @@ class DesignTools:
             "prompt, then save_world."
         )
 
-    def answer_proposal(self, answer: str) -> bool:
-        approved = settle_proposal(self.workspace, answer)
+    def answer_proposal(self, answer: str, edits: dict[str, Any] | None = None) -> bool:
+        approved = settle_proposal(self.workspace, answer, edits)
         if approved:
             self.refresh_contract()
         return approved

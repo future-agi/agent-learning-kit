@@ -1,0 +1,250 @@
+"""Changes the person made to a design proposal on the review page, sent with the approval."""
+
+from __future__ import annotations
+
+import asyncio
+from types import SimpleNamespace
+
+import pytest
+
+from fi.alk.harness.design.edits import (
+    MOST_RULE_CHARS,
+    Answer,
+    DesignEditError,
+    apply_edits,
+    offer,
+    proposal_digest,
+)
+from fi.alk.harness.design.tools import APPROVE, DesignTools, settle_proposal
+from fi.alk.harness.design.workspace import Proposal, load_design, open_design, save_design
+from fi.alk.harness.hosted_chat_entrypoint import HostedChatRuntime
+from fi.alk.harness.chat_policy import load_chat_policy
+
+from test_hosted_conversation import QuestionClient
+
+PROPOSAL = Proposal(
+    one_liner="Hotel desk",
+    summary="Guests book and cancel.",
+    records=["hotels (id TEXT PK)", "bookings (id TEXT PK)"],
+    tools=["search_hotels(city)", "cancel_booking(id)"],
+    rules=["Only confirmed bookings can be cancelled.", "Quote rates in euros."],
+    people=["Hotel guest", "Prospective guest"],
+    use_cases=["Search hotels", "Cancel a booking"],
+)
+
+
+def _sent(*edits, digest=None):
+    return {"proposal_digest": digest or proposal_digest(PROPOSAL), "edits": list(edits)}
+
+
+def _pending(workspace):
+    design = open_design(workspace, name="desk")
+    save_design(workspace, design.model_copy(update={"pending_proposal": PROPOSAL}))
+
+
+def test_removals_and_a_reworded_rule_apply_exactly():
+    edited = apply_edits(
+        PROPOSAL,
+        _sent(
+            {"op": "remove", "section": "tools", "index": 1},
+            {"op": "remove", "section": "records", "index": 0},
+            {"op": "remove", "section": "people", "index": 1},
+            {"op": "remove", "section": "use_cases", "index": 0},
+            {"op": "edit", "section": "rules", "index": 1, "text": "  Quote rates in euros, with the sign.  "},
+            {"op": "remove", "section": "rules", "index": 0},
+        ),
+    )
+    assert edited.tools == ["search_hotels(city)"]
+    assert edited.records == ["bookings (id TEXT PK)"]
+    assert edited.people == ["Hotel guest"]
+    assert edited.use_cases == ["Cancel a booking"]
+    assert edited.rules == ["Quote rates in euros, with the sign."]
+    assert edited.one_liner == PROPOSAL.one_liner
+
+
+def test_no_edits_leave_the_proposal_as_it_was():
+    assert apply_edits(PROPOSAL, _sent()) == PROPOSAL
+
+
+@pytest.mark.parametrize(
+    ("sent", "code"),
+    [
+        (_sent(digest="sha256:other"), "design_edits_stale"),
+        (_sent({"op": "remove", "section": "tools", "index": 5}), "design_edit_unknown"),
+        (_sent({"op": "remove", "section": "tools", "index": -1}), "design_edit_unknown"),
+        (_sent({"op": "remove", "section": "tools", "index": True}), "design_edit_unknown"),
+        (_sent({"op": "remove", "section": "summary", "index": 0}), "design_edits_invalid"),
+        (_sent({"op": "edit", "section": "tools", "index": 0, "text": "x"}), "design_edits_invalid"),
+        (_sent({"op": "edit", "section": "rules", "index": 0, "text": "  "}), "design_edits_invalid"),
+        (
+            _sent({"op": "edit", "section": "rules", "index": 0, "text": "x" * (MOST_RULE_CHARS + 1)}),
+            "design_edits_invalid",
+        ),
+        (
+            _sent(
+                {"op": "remove", "section": "rules", "index": 0},
+                {"op": "remove", "section": "rules", "index": 0},
+            ),
+            "design_edits_invalid",
+        ),
+        (
+            _sent(
+                {"op": "remove", "section": "use_cases", "index": 0},
+                {"op": "remove", "section": "use_cases", "index": 1},
+            ),
+            "design_keep_one_use_case",
+        ),
+        ({"proposal_digest": proposal_digest(PROPOSAL), "edits": "all"}, "design_edits_invalid"),
+        ("remove everything", "design_edits_invalid"),
+    ],
+)
+def test_changes_that_do_not_fit_the_proposal_are_refused(sent, code):
+    with pytest.raises(DesignEditError) as refused:
+        apply_edits(PROPOSAL, sent)
+    assert refused.value.code == code
+
+
+def test_a_rule_of_exactly_the_limit_is_kept():
+    text = "y" * MOST_RULE_CHARS
+    edited = apply_edits(PROPOSAL, _sent({"op": "edit", "section": "rules", "index": 0, "text": text}))
+    assert edited.rules[0] == text
+
+
+def test_approving_with_edits_approves_the_edited_proposal(tmp_path):
+    _pending(tmp_path)
+    assert settle_proposal(tmp_path, APPROVE, _sent({"op": "remove", "section": "tools", "index": 0}))
+    design = load_design(tmp_path)
+    assert design.pending_proposal is None
+    assert design.proposal is not None
+    assert design.proposal.tools == ["cancel_booking(id)"]
+    assert design.stage == "world"
+
+
+def test_refused_edits_leave_the_proposal_pending(tmp_path):
+    _pending(tmp_path)
+    with pytest.raises(DesignEditError):
+        settle_proposal(tmp_path, APPROVE, _sent(digest="sha256:other"))
+    design = load_design(tmp_path)
+    assert design.pending_proposal == PROPOSAL
+    assert design.proposal is None
+
+
+def test_an_approval_without_edits_still_approves_the_proposal_as_proposed(tmp_path):
+    _pending(tmp_path)
+    assert settle_proposal(tmp_path, "Build this")
+    assert load_design(tmp_path).proposal == PROPOSAL
+
+
+def test_edits_sent_with_a_change_request_change_nothing(tmp_path):
+    _pending(tmp_path)
+    assert not settle_proposal(tmp_path, "Change something", _sent({"op": "remove", "section": "tools", "index": 0}))
+    assert load_design(tmp_path).proposal is None
+
+
+class EditingClient(QuestionClient):
+    def __init__(self, edits):
+        super().__init__(reply="approve")
+        self.edits = edits
+
+    async def commands(self):
+        commands = await super().commands()
+        commands[0]["payload"]["design_edits"] = self.edits
+        return commands
+
+
+def _runtime(tmp_path, client):
+    policy_path = tmp_path / "policy.yaml"
+    policy_path.write_text(
+        "schema_version: 1\nharness_chat:\n  enabled: true\n  lifecycle:\n    request_user_input: true\n"
+    )
+    return HostedChatRuntime(
+        client=client,
+        policy=load_chat_policy(policy_path),
+        workspace=tmp_path,
+        source=tmp_path,
+        job={"metadata": {"design": {}}},
+    )
+
+
+def test_the_question_offers_edits_and_the_reply_brings_them_back(tmp_path):
+    _pending(tmp_path)
+    edits = _sent({"op": "remove", "section": "people", "index": 0})
+    client = EditingClient(edits)
+    answer = asyncio.run(
+        _runtime(tmp_path, client)._approve_design("Approve?", [{"id": "approve", "label": "Build this"}])
+    )
+    question = next(event for event in client.events if event["kind"] == "question_requested")
+    assert question["payload"]["design_edits"] == offer(PROPOSAL)
+    assert question["payload"]["design_edits"]["proposal_digest"] == proposal_digest(PROPOSAL)
+    assert answer == Answer("approve", edits)
+
+
+def test_a_reply_without_edits_reads_as_before(tmp_path):
+    _pending(tmp_path)
+    client = QuestionClient(reply="Build this")
+    answer = asyncio.run(
+        _runtime(tmp_path, client)._approve_design("Approve?", [{"id": "approve", "label": "Build this"}])
+    )
+    assert answer == Answer("Build this", None)
+
+
+def test_a_resumed_question_offers_edits_and_applies_them(tmp_path):
+    import json
+
+    from fi.alk.harness.design.tools import PENDING_QUESTION
+
+    _pending(tmp_path)
+    (tmp_path / PENDING_QUESTION).write_text(
+        json.dumps({"message_id": "m1", "question": "Approve?", "options": ["Build this: Approve"]})
+    )
+    client = EditingClient(_sent({"op": "remove", "section": "use_cases", "index": 1}))
+    said = asyncio.run(_runtime(tmp_path, client)._resume_question())
+    question = next(event for event in client.events if event["kind"] == "question_requested")
+    assert question["payload"]["design_proposal"] == PROPOSAL.model_dump()
+    assert question["payload"]["design_edits"]["proposal_digest"] == proposal_digest(PROPOSAL)
+    assert "approved with the person's changes" in said
+    assert load_design(tmp_path).proposal.use_cases == ["Search hotels"]
+
+
+def _tools(workspace, answer):
+    async def approve(_question, _options):
+        return answer
+
+    return DesignTools(
+        workspace,
+        None,
+        SimpleNamespace(),
+        approve=approve,
+        postgres_dsn=lambda: "",
+        output=workspace / "out",
+        view_proof=None,
+    )
+
+
+def _proposed(workspace, answer):
+    open_design(workspace, name="desk")
+    result = asyncio.run(_tools(workspace, answer).propose_design(PROPOSAL.model_dump()))
+    return result["content"][0]["text"], result.get("is_error")
+
+
+def test_the_builder_is_told_to_build_the_edited_design(tmp_path):
+    text, failed = _proposed(
+        tmp_path, Answer("approve", _sent({"op": "remove", "section": "tools", "index": 1}))
+    )
+    assert not failed
+    assert text.startswith("Approved with the person's changes")
+    assert "search_hotels(city)" in text
+    assert "cancel_booking(id)" not in text
+    assert load_design(tmp_path).proposal.tools == ["search_hotels(city)"]
+
+
+def test_the_builder_proposes_again_when_the_edits_do_not_apply(tmp_path):
+    text, _failed = _proposed(tmp_path, Answer("approve", _sent(digest="sha256:other")))
+    assert text.startswith("Not approved. The person approved with changes that could not be applied")
+    assert load_design(tmp_path).proposal is None
+
+
+def test_a_plain_answer_still_approves_as_before(tmp_path):
+    text, _failed = _proposed(tmp_path, "Build this")
+    assert text.startswith("Approved. Build it now")
+    assert load_design(tmp_path).proposal == PROPOSAL

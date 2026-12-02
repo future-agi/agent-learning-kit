@@ -728,6 +728,18 @@ ANSWERED_BY = "answered_by"
 TYPED = "typed"
 # The questions code asks and reads the answer of itself, not the model.
 _CODE_ASKED = frozenset({"finish_adaptation", "propose_design"})
+# The questions that show the pending design proposal: asked, and asked again on resume.
+_PROPOSAL_ASKED = frozenset({"propose_design", "resume"})
+
+
+def _answer_text(answer: Any) -> str:
+    content = answer.get("content") if isinstance(answer, dict) else None
+    return "\n".join(str(part.get("text") or "") for part in content or [])
+
+
+def _sent_edits(answer: Any) -> dict[str, Any] | None:
+    edits = answer.get("design_edits") if isinstance(answer, dict) else None
+    return edits if isinstance(edits, dict) else None
 
 
 def _framed_answer(answer: str, reply: dict[str, Any], payload: dict[str, Any], asked: list[dict[str, Any]]) -> str:
@@ -1096,22 +1108,28 @@ class HostedChatRuntime:
         return self._design_dsn
 
     async def _approve_design(self, question: str, options: list[dict[str, str]]) -> str:
-        from .design.workspace import load_design
+        from .design.edits import Answer
 
+        payload: dict[str, Any] = {"question": question, "options": options, **self._proposal_shown()}
+        answer = await self._ask("propose_design", payload, None)
+        return Answer(_answer_text(answer), _sent_edits(answer))
+
+    def _proposal_shown(self) -> dict[str, Any]:
+        """The pending proposal as the platform's review page shows it, and the edits it takes."""
+        from .design.edits import offer
         from .design.reviewed_sources import load_evidence, proposal_rule_sources
+        from .design.workspace import load_design
 
         design = load_design(self.workspace)
         proposal = design.pending_proposal
-        payload: dict[str, Any] = {"question": question, "options": options}
-        if proposal:
-            payload["design_proposal"] = proposal.model_dump()
-            if design.reviewed_source:
-                links = proposal_rule_sources(proposal.rules, load_evidence(self.workspace, design))
-                if links:
-                    payload["design_proposal"]["rule_sources"] = links
-        answer = await self._ask("propose_design", payload, None)
-        content = answer.get("content") if isinstance(answer, dict) else None
-        return "\n".join(str(part.get("text") or "") for part in content or [])
+        if not proposal:
+            return {}
+        shown: dict[str, Any] = {"design_proposal": proposal.model_dump(), "design_edits": offer(proposal)}
+        if design.reviewed_source:
+            links = proposal_rule_sources(proposal.rules, load_evidence(self.workspace, design))
+            if links:
+                shown["design_proposal"]["rule_sources"] = links
+        return shown
 
     def _composing(self) -> bool:
         """A composition's chat: the suite of a prebuilt environment bound to the person's agent."""
@@ -2485,22 +2503,41 @@ class HostedChatRuntime:
         the session about the answer, or nothing when it parks again."""
         from .design.tools import PARKED, settle_proposal
 
+        from .design.edits import DesignEditError
+        from .design.workspace import load_design
+
         pending = json.loads((self.workspace / _PENDING_QUESTION).read_text(encoding="utf-8"))
         answer = await self._ask(
             "resume",
-            {"question": pending.get("question"), "options": pending.get("options") or []},
+            {
+                "question": pending.get("question"),
+                "options": pending.get("options") or [],
+                **self._proposal_shown(),
+            },
             None,
         )
-        content = answer.get("content") if isinstance(answer, dict) else None
-        said = "\n".join(str(part.get("text") or "") for part in content or [])
+        said = _answer_text(answer)
         if said == PARKED or (self.workspace / _PENDING_QUESTION).is_file():
             return ""
-        approved = settle_proposal(self.workspace, said)
+        edits = _sent_edits(answer)
+        try:
+            approved = settle_proposal(self.workspace, said, edits)
+        except DesignEditError as exc:
+            return (
+                f"[Resumed from the checkpoint. You had asked:\n{pending.get('question')}\n"
+                f"The person approved with changes that could not be applied: {exc.message}\n"
+                "Propose the design again as it is, so they can review it again.]"
+            )
+        approved_line = "\nThe design is approved: build it." if approved else ""
+        if approved and edits and edits.get("edits"):
+            built = load_design(self.workspace).proposal
+            approved_line = (
+                "\nThe design is approved with the person's changes; build exactly this design:\n"
+                + (json.dumps(built.model_dump(), indent=1) if built else "")
+            )
         return (
             f"[Resumed from the checkpoint. You had asked:\n{pending.get('question')}\n"
-            f"The person answered: {said}"
-            + ("\nThe design is approved: build it." if approved else "")
-            + "]"
+            f"The person answered: {said}" + approved_line + "]"
         )
 
     def _after_saved(self, *, world_changed: bool = False) -> None:
@@ -3413,7 +3450,12 @@ class HostedChatRuntime:
                 "options": shown_options,
                 **(
                     {"design_proposal": _redact(payload["design_proposal"])}
-                    if tool_name == "propose_design" and "design_proposal" in payload
+                    if tool_name in _PROPOSAL_ASKED and "design_proposal" in payload
+                    else {}
+                ),
+                **(
+                    {"design_edits": payload["design_edits"]}
+                    if tool_name in _PROPOSAL_ASKED and isinstance(payload.get("design_edits"), dict)
                     else {}
                 ),
                 **({"options_only": True} if payload.get("options_only") else {}),
@@ -3496,7 +3538,10 @@ class HostedChatRuntime:
                                 },
                             }
                         )
-                    return self._ask_reply(answered, is_error=not bool(answer), from_the_cli=False)
+                    reply = self._ask_reply(answered, is_error=not bool(answer), from_the_cli=False)
+                    if isinstance(command_payload.get("design_edits"), dict):
+                        reply["design_edits"] = command_payload["design_edits"]
+                    return reply
                 await asyncio.sleep(0.5)
         return self._ask_reply(
             "The conversation was stopped.", is_error=True, from_the_cli=bool(asked)
