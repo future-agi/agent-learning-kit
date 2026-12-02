@@ -373,6 +373,8 @@ async def submit(*, source: Path, out: Path, name: str, count: int,
             raise SubmitError(step)
         if document['status']['state'] != 'completed':
             raise SubmitError(step)
+        if not document.get('receipts'):
+            raise SubmitError(step, 'the platform job completed without running any scenarios')
         if any(r.get('status') == 'errored' for r in document.get('receipts', [])):
             raise SubmitError(step)
         step = 'download'

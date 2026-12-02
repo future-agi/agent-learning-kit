@@ -362,6 +362,18 @@ def test_missing_results_is_not_success(source, tmp_path):
     assert not (tmp_path / 'out').exists()
 
 
+def test_completed_job_without_scenarios_says_so(source, tmp_path, capsys):
+    # A job can finish its build and report completed without running any scenario.
+    fake = Fake()
+    fake.get = lambda id: {'job': {'job_id': id, 'run_id': 'run-1', 'test_execution_id': None},
+                           'status': {'state': 'completed'}, 'receipts': []}
+    assert run(source, tmp_path, fake) == 1
+    err = capsys.readouterr().err
+    assert 'completed without running any scenarios' in err
+    assert 'failed at download' not in err
+    assert not (tmp_path / 'out').exists()
+
+
 def test_new_source_gets_new_credentials_before_its_check(source, tmp_path):
     with (source / '.env').open('a') as stream:
         stream.write('NEW_KEY=private-new-value\n')
