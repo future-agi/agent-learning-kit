@@ -1590,6 +1590,24 @@ def test_a_message_s_text_is_read_once_however_many_calls_ran_at_once(tmp_path) 
     assert call_runner._message_text.cache_info().misses == 1
 
 
+def test_a_message_longer_than_the_recorder_keeps_a_value_is_read_but_not_kept(
+    tmp_path,
+) -> None:
+    # Only a line past the recorder's own bound is this long: kept for the process's life, such texts would grow
+    # its memory without end, so they are read each time and the cache keeps short ones, and few of them.
+    call_runner._message_text.cache_clear()
+    lines = _at_once(
+        [{"output": _message(repr("x" * 5000))}, {"output": _message(repr("short"))}],
+        [{"output": "another"}, {"output": "other"}],
+    )
+
+    _callback(tmp_path, [], lines)
+
+    info = call_runner._message_text.cache_info()
+    # Both messages were read beside the other records; only the short one is kept.
+    assert (info.currsize, info.maxsize) == (1, 1024)
+
+
 def test_a_failed_call_s_message_stays_as_the_framework_wrote_it(tmp_path) -> None:
     ours = {**_OURS, "output": _message(repr(_TEXT)), "is_error": True}
     (call,) = _callback(tmp_path, [], [ours, {**_THEIRS, "output": _TEXT}])
