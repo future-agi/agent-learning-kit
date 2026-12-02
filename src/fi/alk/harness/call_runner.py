@@ -31,16 +31,19 @@ from __future__ import annotations
 import ast
 import atexit
 import asyncio
+import bisect
 import contextlib
 import dataclasses
 import functools
 import gc
 import inspect
 import io
+import itertools
 import json
 import random
 import time
 import logging
+import math
 import os
 import re
 import stat
@@ -3219,7 +3222,7 @@ def _join_spans(
     """The one place span lines join the calls, for every runner (`collect_seam_calls`). Where the build switched
     spans on with ``SPANS_INTO_AN_EMPTY_LIST``, a span is a call only when no other source recorded a graded call."""
     if _spans_into_an_empty_list(runtime):
-        from_spans, _folds = _fold_spans(from_spans)
+        from_spans, _folds, _not_compared = _fold_spans(from_spans)
         if from_spans and graded_calls(calls):
             return _lend_only(calls, from_spans, lambda _span: True)
     return _merge_beside_observer(calls, from_spans, written)
@@ -3229,64 +3232,103 @@ def _spans_into_an_empty_list(runtime: EnvironmentRuntime) -> bool:
     return (getattr(runtime, "metadata", None) or {}).get("tool_spans_join") == SPANS_INTO_AN_EMPTY_LIST
 
 
-def _fold_spans(from_spans: list[Call]) -> tuple[list[Call], dict[tuple[str, str], int]]:
-    """The spans with each call two tracers recorded kept once, and how many calls each two tracers both recorded. A
-    line that names no tracer is never folded, nor two lines of one tracer. A line is only folded where all a check
-    reads on it stays (`_stays_on`); where one cannot be, nothing linked to it is folded (`_linked`)."""
+def _fold_spans(from_spans: list[Call]) -> tuple[list[Call], dict[tuple[str, str], int], int]:
+    """The spans with each call two tracers recorded kept once, how many calls each two tracers both recorded, and how
+    many lines were too many at once to compare. A line that names no tracer is never folded, nor two lines of one
+    tracer. A line is only folded where all a check reads on it stays (`_stays_on`); where one cannot be, nothing linked
+    to it is folded (`_linked`). No fold takes a call out of the graded list or brings another in."""
     from_spans = _without_started_jobs(from_spans)
     named = {span.runtime_ids["event_id"]: span.name for span in from_spans if span.runtime_ids.get("event_id")}
     jobs = {id(span) for span in from_spans if _is_job(span, named)}
     # The spans of one call, by tracer.
     groups: list[dict[str, Call]] = []
+    # What each span recorded, read once: a value can be a long text that holds JSON.
+    values: dict[int, tuple[dict[str, Any] | None, Any]] = {}
+    links, not_compared = _links(from_spans, jobs, values)
+    group_of: dict[int, int] = {}
     tracers = {span.trace_mark for span in from_spans} - {""}
     for tracer in sorted(tracers):
         spans = [span for span in from_spans if span.trace_mark == tracer]
-        near = sorted(
-            (abs(span.at - next(iter(group.values())).at), at, into)
-            for at, span in enumerate(spans)
-            for into, group in enumerate(groups)
-            if all(_one_call(span, one) and (id(span) in jobs) == (id(one) in jobs) for one in group.values())
-        )
-        taken: dict[int, int] = {}
-        for _apart, at, into in near:
-            if at not in taken and into not in taken.values():
-                taken[at] = into
+        near = []
         for at, span in enumerate(spans):
-            groups[taken[at]].update({tracer: span}) if at in taken else groups.append({tracer: span})
+            could_be = {id(other) for other in links.get(id(span), ())}
+            for into in {group_of[one] for one in could_be if one in group_of}:
+                if all(id(one) in could_be for one in groups[into].values()):
+                    first = next(iter(groups[into].values()))
+                    # By when each started and, of those together, when it ended. A control pass, or a call cut off, has
+                    # no end: it is nearest another with none, and after every line that ended.
+                    ends = _ends_apart(span, first)
+                    starts = abs(span.at - first.at)
+                    near.append((span.ok != first.ok, round(starts, 1), ends, starts, at, into))
+        taken: dict[int, int] = {}
+        filled: set[int] = set()
+        for *_how_near, at, into in sorted(near):
+            if at not in taken and into not in filled:
+                taken[at] = into
+                filled.add(into)
+        for at, span in enumerate(spans):
+            if at not in taken:
+                groups.append({})
+            group_of[id(span)] = taken.get(at, len(groups) - 1)
+            groups[group_of[id(span)]][tracer] = span
     folds: dict[tuple[str, str], int] = {}
     kept_as: dict[str, str] = {}
-    dropped: set[int] = set()
     # The kit's own tracer's record of the call, else one that kept its arguments.
     survivors = [
         min(
             group.values(),
-            key=lambda span: (not span.trace_mark.startswith(_OWN_TRACERS), _argument_values(span) is None),
+            key=lambda span: (not span.trace_mark.startswith(_OWN_TRACERS), values.get(id(span), (None,))[0] is None),
         )
         for group in groups
     ]
     # Worked out before anything is lent below: what a line could be is read from what its own tracer recorded.
     known: dict[tuple[str, int], tuple[dict[str, Any] | None, bool]] = {}
-    told = {id(kept): _told(kept, group, from_spans, jobs, known) for kept, group in zip(survivors, groups)}
+    told = {id(kept): _told(kept, group, links, known) for kept, group in zip(survivors, groups)}
     apart = _linked(
         [
             span
             for kept, group in zip(survivors, groups)
             for span in group.values()
             if span is not kept
-            and not _stays_on(kept, told[id(kept)], span, _beside(kept, span.trace_mark, from_spans, jobs, known)[1])
+            and not _stays_on(kept, told[id(kept)], span, _beside(kept, span.trace_mark, links, known)[1], values)
         ],
-        from_spans,
-        jobs,
+        links,
     )
-    unfolded = {id(span) for span in apart}
-    for kept, group in zip(survivors, groups):
-        if id(kept) in unfolded:
-            continue
+    # A tool with a call that CrewAI's span and another's around it recorded reads as it did; so does a reply an older
+    # recorder wrote.
+    nested, older = _nested_tools(from_spans), any(isinstance(span.trace_mark, _Older) for span in from_spans)
+    unfolded = {id(span) for span in [*apart, *(span for span in from_spans if older or _tool_key(span.name) in nested)]}
+    graded = {id(span) for span in graded_calls(from_spans)}
+    for turn in itertools.count(1):
+        folded = [
+            (kept, group) for kept, group in zip(survivors, groups) if id(kept) not in unfolded and len(group) > 1
+        ]
+        dropped = {id(span) for kept, group in folded for span in group.values() if span is not kept}
+        left = [span for span in from_spans if id(span) not in dropped]
+        still = {id(span) for span in graded_calls(left)}
+        # A graded call is never folded into a line that is not graded, and a fold brings no other line into the graded
+        # list: the line it folds was the only one of its name with no mark. Each turn leaves one fold or more out.
+        members = {id(kept): {id(one) for one in group.values()} for kept, group in folded}
+        gained = {span.name for span in left if id(span) in still and not graded & members.get(id(span), {id(span)})}
+        lost = [
+            kept
+            for kept, group in folded
+            if (id(kept) not in still and graded & members[id(kept)])
+            or (kept.delegated_to and any(one.name in gained and not one.delegated_to for one in group.values()))
+        ]
+        if not lost:
+            break
+        if turn >= _MOST_TURNS:
+            # One name's line after another's: the whole tool is left as it is, so this ends.
+            tools = {_tool_key(kept.name) for kept in lost}
+            lost = [kept for kept, _group in folded if _tool_key(kept.name) in tools]
+        unfolded.update(id(span) for span in _linked(lost, links))
+    marks = {id(kept): kept.delegated_to for kept, _group in folded}
+    for kept, group in folded:
         for span in group.values():
             if span is kept:
                 continue
             _lend_shared([span], [kept])
-            dropped.add(id(span))
             if span.runtime_ids.get("event_id"):
                 kept_as[span.runtime_ids["event_id"]] = kept.runtime_ids.get("event_id", "")
             pair = (kept.trace_mark, span.trace_mark)
@@ -3296,29 +3338,85 @@ def _fold_spans(from_spans: list[Call]) -> tuple[list[Call], dict[tuple[str, str
         if told.get(id(kept)):
             # As the other tracer wrote them, and nothing else of its record.
             kept.arguments, kept.input_omitted = told[id(kept)], False
-    left = [span for span in from_spans if id(span) not in dropped]
+    # A lent hand-off mark takes no call out of the graded list and brings none in.
+    changed = still ^ {id(span) for span in graded_calls(left)}
+    names = {span.name for span in left if id(span) in changed}
+    for kept, _group in folded:
+        if kept.name in names:
+            kept.delegated_to = marks[id(kept)]
     for span in left:
         span.parent_span_id = kept_as.get(span.parent_span_id, span.parent_span_id)
         parent = span.runtime_ids.get("parent_event_id")
         if parent in kept_as:
             span.runtime_ids["parent_event_id"] = kept_as[parent]
-    return left, folds
+    return left, folds, not_compared
 
 
-def _linked(spans: list[Call], from_spans: list[Call], jobs: set[int]) -> list[Call]:
-    """The spans and every span linked to them: two are linked when two tracers wrote them, they can be one call
-    (`_one_call`) and both or neither are a job's, and so is whatever is linked to either."""
+# The most pairs of lines that are compared in a reading: no line of a tool past it is folded. The time is taken from
+# the loop that all trials share, and how many calls run at once is the agent's to say.
+_PAIRS_COMPARED = 200_000
+_MOST_TURNS = 8
+
+
+def _links(
+    from_spans: list[Call], jobs: set[int], values: dict[int, tuple[dict[str, Any] | None, Any]]
+) -> tuple[dict[int, list[Call]], int]:
+    """Of each span, the spans linked to it: two are linked when two tracers wrote them, they can be one call
+    (`_one_call`) and both or neither are a job's. And how many lines are of a tool with too many pairs to compare.
+    ``values`` takes up what those that are compared recorded."""
+    by_tool: dict[str, list[Call]] = {}
+    for span in sorted(from_spans, key=lambda span: span.at):
+        if span.trace_mark and span.at > 0:
+            by_tool.setdefault(_tool_key(span.name), []).append(span)
+    # A tool only one tracer recorded has nothing to compare.
+    by_tool = {key: spans for key, spans in by_tool.items() if len({span.trace_mark for span in spans}) > 1}
+    links: dict[int, list[Call]] = {}
+    pairs_left, not_compared = _PAIRS_COMPARED, 0
+    # The tools with the fewest pairs first, so most of them are compared.
+    for pairs, _key, spans in sorted(
+        ((_pairs_at_one_time(spans), key, spans) for key, spans in by_tool.items()), key=lambda one: one[:2]
+    ):
+        if pairs > pairs_left:
+            not_compared += len(spans)
+            continue
+        pairs_left -= pairs
+        values.update((id(span), (_argument_values(span), _loose(span.result))) for span in spans if pairs)
+        for one, other in _at_one_time(spans):
+            if (id(one) in jobs) == (id(other) in jobs) and _one_call(one, other, values):
+                links.setdefault(id(one), []).append(other)
+                links.setdefault(id(other), []).append(one)
+    return links, not_compared
+
+
+def _ends_apart(one: Call, other: Call) -> float:
+    if one.ended_at and other.ended_at:
+        return abs(one.ended_at - other.ended_at)
+    return math.inf if one.ended_at or other.ended_at else 0.0
+
+
+def _pairs_at_one_time(in_order: list[Call]) -> int:
+    """How many pairs of one tool's lines, in the order they started, ran at one time."""
+    starts = [span.at for span in in_order]
+    return sum(max(bisect.bisect_left(starts, span.ended_at) - at - 1, 0) for at, span in enumerate(in_order))
+
+
+def _at_one_time(in_order: list[Call]) -> Iterable[tuple[Call, Call]]:
+    """The pairs of two tracers' spans of one tool that ran at one time (one process, one clock)."""
+    for at, one in enumerate(in_order):
+        for other in itertools.islice(in_order, at + 1, None):
+            if other.at >= (one.ended_at or one.at):
+                break
+            if other.trace_mark != one.trace_mark and one.at < (other.ended_at or other.at):
+                yield one, other
+
+
+def _linked(spans: list[Call], links: dict[int, list[Call]], tracers: Collection[str] = ()) -> list[Call]:
+    """The spans and every span linked to them, and whatever is linked to either; of these ``tracers`` alone, if any."""
     linked = list(spans)
     seen = {id(span) for span in linked}
     for one in linked:
-        for other in from_spans:
-            if (
-                id(other) not in seen
-                and other.trace_mark
-                and other.trace_mark != one.trace_mark
-                and (id(other) in jobs) == (id(one) in jobs)
-                and _one_call(other, one)
-            ):
+        for other in links.get(id(one), ()):
+            if id(other) not in seen and (not tracers or other.trace_mark in tracers):
                 linked.append(other)
                 seen.add(id(other))
     return linked
@@ -3327,15 +3425,14 @@ def _linked(spans: list[Call], from_spans: list[Call], jobs: set[int]) -> list[C
 def _beside(
     kept: Call,
     tracer: str,
-    from_spans: list[Call],
-    jobs: set[int],
+    links: dict[int, list[Call]],
     known: dict[tuple[str, int], tuple[dict[str, Any] | None, bool]],
 ) -> tuple[dict[str, Any] | None, bool]:
     """Of all the lines of ``kept``'s tracer and the other that are linked to it: the arguments the other kept whole in
     every line of its own, if they are the same and it has a line for each of ``kept``'s tracer; and whether it has no
     line more. ``known`` holds both for every line of a set already worked out."""
     if (tracer, id(kept)) not in known:
-        linked = _linked([kept], [one for one in from_spans if one.trace_mark in (tracer, kept.trace_mark)], jobs)
+        linked = _linked([kept], links, (tracer, kept.trace_mark))
         theirs = [one for one in linked if one.trace_mark == tracer]
         same = len(linked) <= 2 * len(theirs) and all(
             not one.input_omitted and _alike(one.arguments, theirs[0].arguments) for one in theirs
@@ -3348,26 +3445,60 @@ def _beside(
 def _told(
     kept: Call,
     group: dict[str, Call],
-    from_spans: list[Call],
-    jobs: set[int],
+    links: dict[int, list[Call]],
     known: dict[tuple[str, int], tuple[dict[str, Any] | None, bool]],
 ) -> dict[str, Any] | None:
     """The arguments another tracer kept whole that are certainly ``kept``'s, where ``kept`` has none or a part."""
     if kept.arguments and not kept.input_omitted:
         return None
-    others = (_beside(kept, tracer, from_spans, jobs, known)[0] for tracer in sorted(group.keys() - {kept.trace_mark}))
-    return next((arguments for arguments in others if arguments), None)
+    others = (_beside(kept, tracer, links, known)[0] for tracer in sorted(group.keys() - {kept.trace_mark}))
+    part = _part(kept.arguments)
+    return next((arguments for arguments in others if arguments and not _contradict(part, arguments)), None)
 
 
-def _stays_on(kept: Call, told: dict[str, Any] | None, other: Call, no_more: bool) -> bool:
+def _part(arguments: dict[str, Any]) -> dict[str, Any]:
+    """The arguments that stand whole at the start of a text that was cut short."""
+    text = arguments["raw"] if set(arguments) == {"raw"} and isinstance(arguments["raw"], str) else ""
+    found: dict[str, Any] = {}
+    read = json.JSONDecoder().raw_decode
+
+    def ahead(at: int) -> int:
+        return len(text) - len(text[at:].lstrip())
+
+    at = ahead(0)
+    try:
+        while text[at] in "{,":
+            key, at = read(text, ahead(at + 1))
+            value, at = read(text, ahead(ahead(at) + 1))
+            at = ahead(at)
+            # Whole only where something follows it.
+            if not isinstance(key, str) or text[at] not in ",}":
+                break
+            found[key] = value
+    except (ValueError, IndexError, RecursionError):
+        pass
+    return found
+
+
+def _contradict(part: dict[str, Any], arguments: dict[str, Any]) -> bool:
+    return any(_unlike(_loose(part[key]), _loose(arguments[key])) for key in part.keys() & arguments.keys())
+
+
+def _stays_on(
+    kept: Call,
+    told: dict[str, Any] | None,
+    other: Call,
+    no_more: bool,
+    values: Mapping[int, tuple[dict[str, Any] | None, Any]],
+) -> bool:
     """Whether what a check reads on ``other`` is still read once only ``kept`` stays: its arguments, and the answer. In
     another shape, or where ``other`` cut its answer short, they count only where ``other``'s tracer has ``no_more``
     lines that could be the call. Two cut short count only where ``kept``'s begins with the other. Where both failed and
     their words differ, ``kept``'s stand. Where they differ on whether it failed, only a failure of the kit's does."""
-    mine, theirs = _argument_values(kept), _argument_values(other)
+    (mine, _result), (theirs, _other_result) = values[id(kept)], values[id(other)]
     arguments = (
         not other.arguments
-        or told
+        or (told and (no_more or _alike(other.arguments, told)))
         or _alike(other.arguments, kept.arguments)
         or (mine and _alike(mine, theirs))
         or (kept.arguments and not kept.input_omitted and no_more)
@@ -3382,7 +3513,7 @@ def _stays_on(kept: Call, told: dict[str, Any] | None, other: Call, no_more: boo
         or (_kept_result(kept) and (no_more or not other.output_omitted))
         or (other.ok and other.output_omitted and _begins_with(kept.result, other.result))
         or _is_its_text(kept, other)
-        or (not kept.ok and (kept.error or other.ok))
+        or (not kept.ok and (kept.error or other.ok) and no_more)
     )
     outcome = kept.ok == other.ok or (not kept.ok and kept.trace_mark.startswith(_OWN_TRACERS))
     return bool(arguments and answer and outcome)
@@ -3393,38 +3524,62 @@ def _begins_with(kept: Any, other: Any) -> bool:
     return _alike(kept, other) or (isinstance(kept, str) and isinstance(other, str) and kept.startswith(other))
 
 
-def _one_call(span: Call, other: Call) -> bool:
-    """Whether two tracers' spans can be one call: the same tool, at one time (one process, one clock), and nothing
-    both recorded differs. Arguments count only where both kept them whole in one shape: each tracer may wrap them."""
-    if not (
-        0 < span.at < (other.ended_at or other.at)
-        and 0 < other.at < (span.ended_at or span.at)
-        and _tool_key(span.name) == _tool_key(other.name)
-        and not _recorded_differently(span, other)
-        and not _is_other_text(span, other)
-        and not _is_other_text(other, span)
-    ):
-        return False
-    mine, theirs = _argument_values(span), _argument_values(other)
-    return not (mine and theirs and mine.keys() == theirs.keys() and _unlike(mine, theirs))
+def _one_call(span: Call, other: Call, values: Mapping[int, tuple[dict[str, Any] | None, Any]]) -> bool:
+    """Whether two tracers' spans of one tool at one time can be one call: nothing both recorded differs. Arguments
+    count only where both kept them whole in one shape: each tracer may wrap them. ``values`` is what they hold."""
+    (mine, result), (theirs, other_result) = values[id(span)], values[id(other)]
+    return not (
+        _recorded_differently(span, other, same_result=lambda *_spans: not _unlike(result, other_result))
+        or _is_other_text(span, other)
+        or _is_other_text(other, span)
+        or (mine and theirs and mine.keys() == theirs.keys() and _unlike(mine, theirs))
+    )
 
 
 def _merge_beside_observer(calls: list[Call], from_spans: list[Call], written: list[Call]) -> tuple[Call, ...]:
     """The calls joined with the spans. Where the kit's own CrewAI observer recorded a graded call it says what the
     model called, and CrewAI's spans describe those calls: they lend, and add none but a call the observer recorded
-    that a list from elsewhere leaves out."""
+    that a list from elsewhere leaves out. A reply with a span of another tracer is read as before this change."""
     if _observed_by_crewai(written):
-        joined, spans = _others_first(calls, from_spans)
-        return _lend_only(joined, spans, _lends_beside_observer, _unlisted(joined, written))
+        if _as_before(from_spans):
+            return _lend_only(calls, from_spans, _lends_beside_observer)
+        # As each ended, so that what a span is joined with does not depend on the file's order.
+        from_spans = sorted(from_spans, key=_when_ended)
+        calls = sorted(calls, key=_when_ended) if calls is written else calls
+        unlisted = _unlisted(calls, written)
+        left_out = {id(line) for line in unlisted}
+        listed = [
+            call for call in graded_calls(written) if call.trace_mark == _CREWAI_OBSERVER and id(call) not in left_out
+        ]
+        return _lend_only(calls, from_spans, _lends_beside_observer, unlisted, listed)
     return _merge_span_calls(calls, from_spans)
 
 
-def _others_first(calls: list[Call], from_spans: list[Call]) -> tuple[list[Call], list[Call]]:
-    """The calls joined with every other tracer's spans, as where the observer recorded nothing, and CrewAI's spans,
-    still to be joined: none of those takes the place of another's. A call they add can take one that has a hand-off
-    mark and a parent of its own out of the graded list, as it does with no observer: only a lend is put back."""
-    others = [span for span in from_spans if not _lends_beside_observer(span)]
-    return list(_merged(calls, others)), [span for span in from_spans if _lends_beside_observer(span)]
+class _Nested(str):
+    """The name of CrewAI's tracer, on its line of a call that another framework's span of the same tool is around."""
+
+
+class _Older(_Nested):
+    """The name of CrewAI's tracer, on a line an older recorder wrote, which does not say whether it is nested."""
+
+
+def _as_before(from_spans: list[Call]) -> bool:
+    """Whether a reply beside CrewAI's observer holds a span of a tracer other than the kit's CrewAI one, or a line of
+    CrewAI's that another framework's span of the tool is around or that does not say whether one is."""
+    return any(span.trace_mark != CREWAI_SCOPE or isinstance(span.trace_mark, _Nested) for span in from_spans)
+
+
+def _nested_tools(from_spans: list[Call]) -> set[str]:
+    return {_tool_key(span.name) for span in from_spans if isinstance(span.trace_mark, _Nested)}
+
+
+def _when_ended(call: Call) -> tuple[float, float, str]:
+    # Those with no time stay as they are written.
+    return call.ended_at or call.at, call.at, str(call.runtime_ids.get("event_id") or "") if call.at else ""
+
+
+def _where(call: Call) -> tuple[str, str | None, str, str]:
+    return call.delegated_to, call.runtime_ids.get("parent_event_id"), call.parent_span_id, call.relationship
 
 
 def _observed_by_crewai(written: list[Call]) -> bool:
@@ -3437,33 +3592,110 @@ def _lends_beside_observer(span: Call) -> bool:
 
 def _unlisted(calls: list[Call], written: list[Call]) -> list[Call]:
     """The calls the CrewAI observer recorded that ``calls`` leaves out. A call of theirs is one of the observer's of
-    that tool, with the same arguments where there is one: each may write them in a shape of its own."""
-    listed = {id(call) for call in calls}
-    recorded = {id(call) for call in written}
-    lines = [call for call in graded_calls(written) if call.trace_mark == _CREWAI_OBSERVER and id(call) not in listed]
-    theirs = [call for call in graded_calls(calls) if id(call) not in recorded]
-    for exactly in (True, False):
-        for call in list(theirs):
-            one = next(
-                (
-                    line
-                    for line in lines
-                    if _tool_key(line.name) == _tool_key(call.name)
-                    and not (exactly and _unlike(_argument_values(line), _argument_values(call)))
-                ),
-                None,
-            )
-            if one is not None:
-                lines = [line for line in lines if line is not one]
-                theirs = [other for other in theirs if other is not call]
-    return lines
+    that tool, though each may write it in a shape of its own, and one that the list names otherwise may be any. Where
+    nothing says which of several it is, each of them may be the one listed, and none of them is a call left out."""
+    listed, recorded = {id(call) for call in calls}, {id(call) for call in written}
+    # A line written twice is one call: the first of an event id stands for it.
+    observed: list[Call] = []
+    seen: set[str] = set()
+    for call in graded_calls(written):
+        event = call.runtime_ids.get("event_id")
+        if call.trace_mark == _CREWAI_OBSERVER and not (event and event in seen):
+            observed.append(call)
+            seen.add(event)
+    tools = {_tool_key(line.name) for line in observed}
+    # A job's repeat too: what makes it one can be gone once the rest is joined.
+    theirs = [call for call in calls if not call.handoff and id(call) not in recorded]
+    unplaced = [call for call in theirs if _tool_key(call.name) not in tools and call.source != evidence.SPAN]
+    found: list[Call] = []
+    for tool in sorted(tools):
+        lines = [line for line in observed if _tool_key(line.name) == tool and id(line) not in listed]
+        left = _left_of(lines, [call for call in theirs if _tool_key(call.name) == tool])
+        found.extend(line for line in left if not any(_could_be(call, line) for call in unplaced))
+    return found
 
 
-def _of_lines(spans: list[Call], lines: list[Call]) -> set[int]:
-    """The spans, by id, that are one of ``lines``: never more of a tool than it has lines. Nothing of either changes."""
+def _left_of(lines: list[Call], theirs: list[Call]) -> list[Call]:
+    """The observer's lines of a tool that none of their calls can be. A call takes the line its id, then its whole
+    arguments, then its result says it is; of lines that are the same in all but time, any."""
+    lines, theirs = sorted(lines, key=lambda line: line.at), list(theirs)
+    if len(theirs) >= len(lines):
+        return []
+    values = {id(call): (_argument_values(call), _loose(call.result)) for call in (*lines, *theirs)}
+
+    def strength(call: Call, line: Call) -> tuple[bool, bool, bool] | None:
+        (mine, result), (others, line_result) = values[id(call)], values[id(line)]
+        same_id = bool(_call_id(call)) and _call_id(call) == _call_id(line)
+        shared = mine.keys() & others.keys() if mine and others else set()
+        if not same_id and any(_unlike(mine[key], others[key]) for key in shared):
+            return None
+        same_result = _kept_result(call) and _kept_result(line) and not _unlike(result, line_result)
+        return same_id, bool(shared), same_result
+
+    fits = {id(call): [(one, line) for line in lines if (one := strength(call, line)) is not None] for call in theirs}
+    said = {id(call): _digest_of(call, values) for call in (*lines, *theirs)}
+    taken: set[int] = set()
+    while True:
+        claims = []
+        for call in theirs:
+            free = [(one, line) for one, line in fits[id(call)] if id(line) not in taken]
+            best = max((one for one, _line in free), default=(False,))
+            top = [line for one, line in free if one == best]
+            if any(best) and len({said[id(line)] for line in top}) == 1:
+                claims.append((best, said[id(call)], id(call), top))
+        # The strongest claims first; what is left is asked again.
+        strongest = max((claim[0] for claim in claims), default=None)
+        for _best, _said, by, top in sorted(claims, key=lambda claim: claim[1]):
+            line = next((line for line in top if _best == strongest and id(line) not in taken), None)
+            if line is not None:
+                taken.add(id(line))
+                theirs = [call for call in theirs if id(call) != by]
+        if not claims:
+            break
+    lines = [line for line in lines if id(line) not in taken]
+    left = list(lines)
+    for call in theirs:
+        could_be = [line for _one, line in fits[id(call)] if id(line) not in taken] or lines
+        if len({said[id(line)] for line in could_be}) == 1:
+            could_be = [line for line in left if any(line is one for one in could_be)][:1]
+        left = [line for line in left if not any(line is one for one in could_be)]
+    return left
+
+
+def _digest_of(line: Call, values: Mapping[int, tuple[dict[str, Any] | None, Any]]) -> str:
+    """What a line says of its call, its time aside: its arguments, its result and how it ended. A value nested too
+    deeply to write out says nothing: the line is like no other, so nothing is taken as known of it."""
+    try:
+        return json.dumps([*values[id(line)], line.arguments, line.ok, line.error], sort_keys=True, default=repr)
+    except RecursionError:
+        return f"nested too deeply {id(line)}"
+
+
+def _could_be(call: Call, line: Call) -> bool:
+    """Whether a call under another name can be the line's: no argument both kept differs."""
+    mine, others = _argument_values(call), _argument_values(line)
+    return not (mine and others and any(_unlike(mine[key], others[key]) for key in mine.keys() & others.keys()))
+
+
+def _of_lines(spans: list[Call], lines: list[Call], others: Sequence[Call] = ()) -> set[int]:
+    """The spans, by id, that are one of ``lines``: never more of a tool than it has lines. Nothing of either changes.
+    A span whose arguments say nothing of its call is one of them only where its result is that of one of ``lines``
+    and of none of ``others``, the lines of the tool that are not to be added."""
     found: set[int] = set()
     for tool in {_tool_key(line.name) for line in lines}:
-        ours = [span for span in spans if _tool_key(span.name) == tool]
+        mine = [line for line in lines if _tool_key(line.name) == tool]
+        rest = [line for line in others if _tool_key(line.name) == tool]
+        ours = [
+            span
+            for span in spans
+            if _tool_key(span.name) == tool
+            and (
+                not span.input_omitted
+                or _argument_values(span) is not None
+                or (any(_same_kept_result(span, line) for line in mine)
+                    and not any(_same_kept_result(span, line) for line in rest))
+            )
+        ]
         copies = [dataclasses.replace(span, runtime_ids=dict(span.runtime_ids)) for span in ours]
         theirs = [
             dataclasses.replace(line, runtime_ids=dict(line.runtime_ids)) for line in lines if _tool_key(line.name) == tool
@@ -3476,22 +3708,22 @@ def _of_lines(spans: list[Call], lines: list[Call]) -> set[int]:
 
 
 def _lend_only(
-    calls: list[Call], from_spans: list[Call], lends_only: Callable[[Call], bool], unlisted: Sequence[Call] = ()
+    calls: list[Call],
+    from_spans: list[Call],
+    lends_only: Callable[[Call], bool],
+    unlisted: Sequence[Call] = (),
+    listed: Sequence[Call] = (),
 ) -> tuple[Call, ...]:
     """The calls with what their spans lend, and no call that only a span of those that ``lends_only`` saw, unless it
-    is one of ``unlisted``. A lend never takes a call out of the graded list."""
+    is one of ``unlisted`` (and not of ``listed``). A lend never takes a call out of the graded list."""
     graded = {id(call) for call in graded_calls(calls)}
-    before = {
-        id(call): (call.delegated_to, call.runtime_ids.get("parent_event_id"), call.parent_span_id, call.relationship)
-        for call in calls
-    }
+    before = {id(call): _where(call) for call in calls}
     ours = {id(call) for call in calls if call.source != evidence.SPAN}
-    merged = _merged(calls, from_spans)
-    kept = [call for call in merged if id(call) in before or not lends_only(call)]
-    if unlisted:
-        stays = {id(call) for call in kept}
-        added = _of_lines([call for call in merged if id(call) not in stays], list(unlisted))
-        kept = [call for call in merged if id(call) in stays or id(call) in added]
+    # Chosen before any span is joined: a call that could be several takes none that is another's.
+    lines = _of_lines([span for span in from_spans if lends_only(span)], list(unlisted), listed) if unlisted else set()
+    added = [span for span in from_spans if id(span) in lines]
+    merged = _merged([*calls, *added], from_spans)
+    kept = [call for call in merged if id(call) in before or id(call) in lines or not lends_only(call)]
     stays = {id(call) for call in kept}
     left_out = {call.runtime_ids.get("event_id") for call in merged if id(call) not in stays} - {None}
     for call in kept:
@@ -3509,7 +3741,7 @@ def _lend_only(
             call.delegated_to = delegated
             call.runtime_ids = {key: value for key, value in call.runtime_ids.items() if key != "parent_event_id"}
             # With a mark and a parent of its own it is lost to an added call, which changes no other's reading.
-            if parent and not delegated:
+            if parent and not (delegated and added):
                 call.runtime_ids["parent_event_id"] = parent
     return _without_tracers(kept)
 
@@ -3615,6 +3847,8 @@ def _read_file_tool_calls(
         if call.source == evidence.SPAN and isinstance(scope, str) and _TRACER_NAME.fullmatch(scope):
             # Until the spans are joined (`_merged`).
             call.trace_mark = scope
+        if call.source == evidence.SPAN and call.trace_mark == CREWAI_SCOPE and record.get("nested") is not False:
+            call.trace_mark = (_Nested if "nested" in record else _Older)(CREWAI_SCOPE)
         if record.get("source") == _SPAN_SOURCE:
             if _framework_message(call.result):
                 # Only the framework's message object around the answer: nothing to hold against the call's own.
@@ -3666,8 +3900,8 @@ def _read_file_tool_calls(
             not (_call_id(extra) and _call_id(one))
             and _tool_key(extra.name) in {_tool_key(one.name), _tool_key(as_written)}
             and extra.ok == one.ok
-            and same_json(extra.arguments, one.arguments)
-            and same_json(_loose(extra.result), _loose(one.result))
+            and _alike(extra.arguments, one.arguments)
+            and _alike(_loose(extra.result), _loose(one.result))
             for one, as_written in timed
         ):
             calls.remove(extra)
@@ -3735,8 +3969,10 @@ TOOL_SPANS_NOT_INSTALLED = "tool_spans_not_installed"
 TOOL_SPANS_NOT_ON = "tool_spans_not_on"
 TOOL_SPANS_SILENT = "tool_spans_silent"
 TOOL_SPANS_LEFT_OUT = "tool_spans_left_out"
-# Where the build switched the spans on, two tracers recorded the same calls and each was counted once.
+# Where the build switched the spans on, two tracers recorded the same calls and each was counted once, and where too
+# many ran at once for the two tracers' records to be compared.
 TOOL_SPANS_FOLDED = "tool_spans_folded"
+TOOL_SPANS_NOT_COMPARED = "tool_spans_not_compared"
 # What the mark hook can note: the frameworks it instruments, each with the package that does
 # (`simulation_mark_bootstrap._INSTRUMENTORS`, which can't be imported here, as importing it installs the hook), and its
 # four states. The note is written by the agent's own process, so a pair outside these is dropped rather than repeated
@@ -3800,15 +4036,27 @@ def tool_span_notices(
     A voice trial says nothing of silence (``silent=False``): its LiveKit worker writes a tracer line for every tool it
     runs, while its framework's spans are read for hand-offs, so a framework with no tool span is no sign of a fault."""
     notices = []
+    written, from_spans = _read_file_tool_calls(runtime)
     if _spans_into_an_empty_list(runtime):
-        for (kept, also), count in sorted(_fold_spans(_read_file_tool_calls(runtime)[1])[1].items()):
+        _left, folds, not_compared = _fold_spans(from_spans)
+        for (kept, also), count in sorted(folds.items()):
             notices.append(
                 {
                     "code": TOOL_SPANS_FOLDED,
                     "message": f"{count} tool {'call was' if count == 1 else 'calls were'} recorded by two tracers, "
-                    f"{kept} and {also}; each is counted once.",
+                    f"{kept} and {also}; each is read once.",
                 }
             )
+        if not_compared:
+            said = f"{not_compared} tool call records are of tools called too many times at once for two tracers' "
+            said += "records to be compared: a call that both recorded is counted twice."
+            notices.append({"code": TOOL_SPANS_NOT_COMPARED, "message": said})
+    elif _observed_by_crewai(written):
+        if left_out := _left_out(calls, written, from_spans):
+            said = f"{left_out} CrewAI tool run(s) match no call CrewAI reported and are not counted: tools the app or "
+            said += "another tool ran, or calls whose report was lost."
+            notices.append({"code": TOOL_SPANS_LEFT_OUT, "message": said})
+    from_spans = _read_file_tool_calls(runtime)[1]
     noted = _observing(runtime)
     if noted is None:
         return notices
@@ -3816,7 +4064,6 @@ def tool_span_notices(
     live = sorted({framework for framework, state in noted if state == "on"})
     missing = sorted({framework for framework, state in noted if state == "not_installed"})
     # Tool spans only: a hand-off span says nothing of whether the source recorded the tools.
-    written, from_spans = _read_file_tool_calls(runtime)
     tool_spans = [span for span in from_spans if not span.handoff]
     wrote = {span.trace_mark for span in tool_spans}
     # One that turned on after all, in another process or at the process's own asking, is not said to have stayed off.
@@ -3851,12 +4098,23 @@ def tool_span_notices(
                 "agent ran; the calls are the other sources' records.",
             }
         )
-    if not _spans_into_an_empty_list(runtime) and _observed_by_crewai(written):
-        if left_out := sum(map(_lends_beside_observer, _merged(*_others_first(written, from_spans)))):
-            said = f"{left_out} CrewAI tool run(s) match no call CrewAI reported and are not counted: tools the app or "
-            said += "another tool ran, or calls whose report was lost."
-            notices.append({"code": TOOL_SPANS_LEFT_OUT, "message": said})
     return notices
+
+
+def _left_out(calls: Sequence[Call], written: list[Call], from_spans: list[Call]) -> int:
+    """How many of CrewAI's spans are none of the trial's calls. Nothing of the calls changes."""
+
+    def left(of: Sequence[Call]) -> int:
+        ours, spans = (
+            [dataclasses.replace(call, runtime_ids=dict(call.runtime_ids)) for call in some]
+            for some in (of, sorted(from_spans, key=_when_ended))
+        )
+        merged = _merged(ours, spans)
+        return sum(_lends_beside_observer(call) for call in merged)
+
+    # The spans of a line that a list from elsewhere may name match a call CrewAI reported, though no call is theirs.
+    count = left(sorted(written, key=_when_ended))
+    return min(count, left(calls)) if count and calls else count
 
 
 # Written by the agent's observer (`simulation_worker_events.HAND_OFF_UNRECORDED`) when a hand-off could not be kept.
@@ -4181,6 +4439,10 @@ def _kept_result(call: Call) -> bool:
     return call.result not in (None, "") and not call.output_omitted
 
 
+def _same_kept_result(one: Call, other: Call) -> bool:
+    return _kept_result(one) and _kept_result(other) and not _unlike(_loose(one.result), _loose(other.result))
+
+
 def _both_crewai(span: Call, call: Call) -> bool:
     """A CrewAI span holds what the tool returned, and the kit's CrewAI observer the text CrewAI gave the model in its
     place (its own format, the app's hooks): neither is held against the other."""
@@ -4207,14 +4469,16 @@ def _alike(one: Any, other: Any) -> bool:
         return False
 
 
-def _recorded_differently(span: Call, call: Call) -> bool:
+def _recorded_differently(
+    span: Call, call: Call, *, same_result: Callable[[Call, Call], bool] = _same_result
+) -> bool:
     """Whether a span and a call each recorded something about the call that the other contradicts: its result (not for
     a door row), the worker that made it, the worker it handed work to, or whether it was a worker's run. Event ids are
     not compared here: each tracer may number events in its own way, and a shared id is matched before any of this."""
     return (
         # A door row keeps the world's answer, the span the tool's own output: a tool may reshape what the world said,
         # so a door row is never told apart from its span by the answer alone.
-        (_kept_result(span) and _kept_result(call) and call.channel is None and not _same_result(span, call))
+        (_kept_result(span) and _kept_result(call) and call.channel is None and not same_result(span, call))
         or _other_worker(span, call)
         or bool(
             span.delegated_to
@@ -5885,6 +6149,7 @@ class CallRunnerImpl:
                     if key in {
                         "operation", "exception_type", "provider_code", "http_status",
                         "sip_status_code", "stop_reason", "turn_count", "minimum_turn_count",
+                        "close_reason", "error_type", "status_code",
                     }
                 }
                 logger.warning(

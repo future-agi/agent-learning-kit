@@ -8,6 +8,7 @@ import time
 import wave
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -23,7 +24,7 @@ from fi.simulate.recording.room_recorder import (
     mix_recordings,
     mix_recordings_stereo,
 )
-from fi.simulate.runtime import TestCaseStatus as CaseStatus
+from fi.simulate.runtime import FailureStage, TestCaseStatus as CaseStatus
 from fi.simulate.simulation import bridge as _bridge
 from fi.simulate.simulation.engines import livekit
 from fi.simulate.simulation.engines.livekit import (
@@ -4594,7 +4595,7 @@ def test_agent_first_silence_ignores_inflight_speech() -> None:
     asyncio.run(run())
 
 
-def _order_probe_engine(monkeypatch, calls, *, dispatch_error=None):
+def _order_probe_engine(monkeypatch, calls, *, dispatch_error=None, session_close=None):
     audio_kind = livekit.rtc.TrackKind.KIND_AUDIO
 
     class FakeRoom:
@@ -4667,10 +4668,25 @@ def _order_probe_engine(monkeypatch, calls, *, dispatch_error=None):
         def shutdown(self, *, drain=True):
             pass
 
+        @property
+        def room_io(self):
+            # As livekit-agents does once a session has closed: it drops its RoomIO,
+            # and reading it raises RuntimeError, not AttributeError.
+            if session_close is not None:
+                raise RuntimeError(
+                    "Cannot access room_io: the AgentSession was not started with a room."
+                )
+            return SimpleNamespace(
+                set_participant=lambda identity: calls.append(
+                    ("set_participant", identity)
+                )
+            )
+
     class FakeCustomerAgent:
         def __init__(self):
             self.end_requested = asyncio.Event()
             self.end_requested.set()
+            self.session_close = session_close
 
         def end_of_call(self):
             pass
@@ -4720,6 +4736,9 @@ def test_managed_dispatch_waits_for_session_and_buffer_handler(monkeypatch) -> N
     assert calls.index("connect") < calls.index("register_text_handler")
     assert calls.index("register_text_handler") < calls.index("dispatch")
     assert calls.index("start_session") < calls.index("dispatch")
+    # RoomIO links to whoever joined first, so the simulator hears the target only once
+    # it is pointed at it.
+    assert calls.index("dispatch") < calls.index(("set_participant", "target-agent"))
 
 
 def test_dispatch_failure_is_typed_preparing_failure(monkeypatch) -> None:
@@ -4748,6 +4767,333 @@ def test_dispatch_failure_is_typed_preparing_failure(monkeypatch) -> None:
     assert metadata["failure"]["code"] == "livekit_dispatch_failed"
     assert metadata["failure"]["stage"] == "preparing"
     assert "delete_room" in calls
+
+
+def _session_error(kind="stt", *, cause=None):
+    from livekit.agents import APIStatusError
+    from livekit.agents.llm import LLMError
+    from livekit.agents.stt import STTError
+    from livekit.agents.tts import TTSError
+
+    error_class, plugin = {
+        "stt": (STTError, "deepgram.stt.STT"),
+        "tts": (TTSError, "deepgram.tts.TTS"),
+        "llm": (LLMError, "google.llm.LLM"),
+    }[kind]
+    return error_class(
+        timestamp=0.0,
+        # As livekit-agents labels a plugin: its module and class.
+        label=f"livekit.plugins.{plugin}",
+        error=cause or APIStatusError("sk-should-never-show", status_code=401),
+        recoverable=False,
+    )
+
+
+def _closed_session(kind="stt", *, cause=None):
+    from livekit.agents.voice.events import CloseEvent, CloseReason
+
+    return CloseEvent(error=_session_error(kind, cause=cause), reason=CloseReason.ERROR)
+
+
+def _session_without_room_io():
+    # A real session takes the running loop when it is built.
+    async def build():
+        return livekit.AgentSession()
+
+    return asyncio.run(build())
+
+
+def test_a_closed_sessions_room_io_raises_past_getattrs_default() -> None:
+    # Why the case can't read room_io with getattr's default: livekit raises RuntimeError.
+    session = _session_without_room_io()
+    with pytest.raises(RuntimeError, match="not started with a room"):
+        getattr(session, "room_io", None)
+
+
+@pytest.mark.parametrize("interrupts", [False, True])
+def test_a_simulator_session_that_closed_reports_what_closed_it(
+    monkeypatch, caplog, interrupts
+) -> None:
+    # The simulator's own session closed on an STT error before the target spoke. The
+    # case used to report its room_io RuntimeError as "LiveKit test case failed". A
+    # caller chosen to interrupt reads room_io earlier, before the target is dispatched.
+    calls: list = []
+    engine = _order_probe_engine(monkeypatch, calls, session_close=_closed_session())
+    if interrupts:
+        monkeypatch.setenv("HARNESS_CALLER_BARGE_IN_RATE", "1")
+        create = engine._create_customer_agent
+
+        async def create_with_models(*args, **kwargs):
+            agent, _ = await create(*args, **kwargs)
+            return agent, SimpleNamespace(llm=None, tts=None)
+
+        monkeypatch.setattr(engine, "_create_customer_agent", create_with_models)
+
+    caplog.set_level(logging.DEBUG)
+    report = asyncio.run(
+        engine.run(
+            agent_definition=_agent(
+                room_mode="managed",
+                agent_name="registered-agent",
+                target_participant_identity="target-agent",
+            ),
+            scenario=_scenario(),
+            run_id="run_session_closed",
+            min_turn_messages=2,
+        )
+    )
+
+    metadata = report.results[0].metadata
+    assert metadata["status"] == CaseStatus.FAILED.value
+    failure = metadata["failure"]
+    assert failure["code"] == "livekit_simulator_session_closed"
+    assert failure["stage"] == FailureStage.RUNNING.value
+    assert failure["retryable"] is False
+    assert failure["message"] == (
+        "The simulator's voice session closed before the conversation began: its "
+        "speech-to-text failed"
+    )
+    assert failure["details"] == {
+        "close_reason": "error",
+        "error_type": "stt_error",
+        "status_code": "401",
+    }
+    # Neither the plugin nor the cause's class is in anything the customer is given.
+    given = report.model_dump_json()
+    for kept_out in ("deepgram", "STT", "APIStatusError", "sk-should-never-show"):
+        assert kept_out not in given
+    # The log has both, in the message: the hosted log prints nothing else of a record.
+    [line] = [
+        record.getMessage()
+        for record in caplog.records
+        if record.msg.startswith("simulator voice session closed")
+    ]
+    ids = f"run=run_session_closed case={metadata['test_case_id']} details="
+    assert line.startswith(f"simulator voice session closed {ids}")
+    assert json.loads(line.partition("details=")[2]) == {
+        **failure["details"],
+        "error_label": "livekit.plugins.deepgram.stt.STT",
+        "cause": "APIStatusError",
+    }
+    # The provider's text is in no record's message, fields or traceback.
+    everything_logged = "".join(
+        f"{record.__dict__}{logging.Formatter().format(record)}"
+        for record in caplog.records
+    )
+    assert "run_session_closed" in everything_logged
+    assert "sk-should-never-show" not in everything_logged
+    assert ("dispatch" in calls) is not interrupts
+    assert "delete_room" in calls
+
+
+@pytest.mark.parametrize(
+    ("kind", "part", "plugin"),
+    [
+        ("stt", "speech-to-text", "deepgram.stt.STT"),
+        ("tts", "text-to-speech", "deepgram.tts.TTS"),
+        ("llm", "language model", "google.llm.LLM"),
+    ],
+)
+def test_a_closed_session_names_only_the_part_that_failed(kind, part, plugin) -> None:
+    closed = livekit._SimulatorSessionClosed(_closed_session(kind))
+
+    assert (
+        closed.message
+        == str(closed)
+        == (
+            "The simulator's voice session closed before the conversation began: its "
+            f"{part} failed"
+        )
+    )
+    assert closed.details == {
+        "close_reason": "error",
+        "error_type": f"{kind}_error",
+        "status_code": "401",
+    }
+    assert closed.log_details == {
+        **closed.details,
+        "error_label": f"livekit.plugins.{plugin}",
+        "cause": "APIStatusError",
+    }
+
+
+@pytest.mark.parametrize("error_type", ["acme_turn_error", ""])
+def test_a_closed_session_does_not_show_an_error_type_it_does_not_know(
+    error_type,
+) -> None:
+    class AcmeTurnError:
+        type = error_type
+        label = "livekit.plugins.acme.Turn"
+        error = None
+
+    closed = livekit._SimulatorSessionClosed(
+        SimpleNamespace(reason="error", error=AcmeTurnError())
+    )
+
+    assert closed.message == (
+        "The simulator's voice session closed before the conversation began on an error"
+    )
+    assert closed.details == {"close_reason": "error"}
+    assert closed.log_details == {
+        "close_reason": "error",
+        "error_type": error_type or "AcmeTurnError",
+        "error_label": "livekit.plugins.acme.Turn",
+    }
+
+
+@pytest.mark.parametrize(
+    ("status", "kept"),
+    [
+        (503, {"status_code": "503"}),
+        # A websocket's close code, which plugins put where the HTTP status goes.
+        (1006, {"status_code": "1006"}),
+        # No response at all: livekit-agents says -1, and 0 is no status either.
+        (-1, {}),
+        (0, {}),
+    ],
+)
+def test_a_closed_session_keeps_only_a_status_there_was(status, kept) -> None:
+    from livekit.agents import APIStatusError
+
+    closed = livekit._SimulatorSessionClosed(
+        _closed_session(cause=APIStatusError("gone", status_code=status))
+    )
+
+    assert str(status) not in closed.message
+    assert closed.details == {
+        "close_reason": "error",
+        "error_type": "stt_error",
+        **kept,
+    }
+    assert {"status_code": closed.log_details.get("status_code")} == (
+        kept or {"status_code": None}
+    )
+
+
+def test_a_session_closed_without_an_error_says_why() -> None:
+    from livekit.agents.voice.events import CloseEvent, CloseReason
+
+    closed = livekit._SimulatorSessionClosed(
+        CloseEvent(error=None, reason=CloseReason.JOB_SHUTDOWN)
+    )
+
+    assert closed.message == (
+        "The simulator's voice session closed before the conversation began "
+        "(reason: job_shutdown)"
+    )
+    assert closed.details == {"close_reason": "job_shutdown"}
+
+
+def test_room_io_is_read_only_from_an_open_session() -> None:
+    open_session = SimpleNamespace(room_io="room-io")
+    assert livekit._session_room_io(open_session, None) == "room-io"
+
+    with pytest.raises(livekit._SimulatorSessionClosed):
+        livekit._session_room_io(open_session, _closed_session())
+
+
+def test_a_session_with_no_room_io_and_no_close_still_fails() -> None:
+    # Nothing closed it, so there is no error to report instead: the case must not go
+    # on with a simulator that can't be pointed at the target.
+    with pytest.raises(RuntimeError, match="not started with a room"):
+        livekit._session_room_io(_session_without_room_io(), None)
+
+
+def test_the_simulator_agent_keeps_the_event_that_closed_its_session(
+    monkeypatch,
+) -> None:
+    handlers: dict = {}
+
+    class FakeSession:
+        def __init__(self, **_kwargs):
+            pass
+
+        def on(self, event, callback):
+            handlers.setdefault(event, []).append(callback)
+
+        async def start(self, *_args, **_kwargs):
+            pass
+
+    monkeypatch.setattr(livekit, "AgentSession", FakeSession)
+    monkeypatch.delenv("HARNESS_BACKGROUND_NOISE", raising=False)
+    agent = livekit._TestRunnerAgent(_scenario().dataset[0], instructions="Call.")
+    assert agent.session_close is None
+
+    asyncio.run(agent.start_session(object()))
+    closed = _closed_session()
+    for callback in handlers["close"]:
+        callback(closed)
+
+    assert agent.session_close is closed
+
+    # A session started after it has not closed.
+    asyncio.run(agent.start_session(object()))
+    assert agent.session_close is None
+
+
+def test_a_real_session_that_closes_is_reported_by_what_closed_it(monkeypatch) -> None:
+    # livekit-agents' own session and close, with the kit's own agent: only the room's
+    # side (RoomIO and the session host) is replaced.
+    from livekit.agents.voice import agent_session as livekit_session
+
+    class FakeRoomIO:
+        subscribed_fut = linked_participant = None
+        room = SimpleNamespace(local_participant=SimpleNamespace(identity="simulator"))
+
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        async def start(self, **_kwargs):
+            pass
+
+        def register_text_input(self, *_args):
+            pass
+
+        async def aclose(self):
+            pass
+
+    class FakeHost:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        def register_session(self, *_args):
+            pass
+
+        async def start(self):
+            pass
+
+        async def aclose(self):
+            pass
+
+    monkeypatch.setattr(livekit_session.room_io, "RoomIO", FakeRoomIO)
+    monkeypatch.setattr(livekit_session, "SessionHost", FakeHost)
+    monkeypatch.delenv("HARNESS_BACKGROUND_NOISE", raising=False)
+
+    async def run():
+        agent = livekit._TestRunnerAgent(_scenario().dataset[0], instructions="Call.")
+        session = await agent.start_session(Mock())
+        assert isinstance(
+            livekit._session_room_io(session, agent.session_close), FakeRoomIO
+        )
+        for _ in range(session.conn_options.max_unrecoverable_errors + 1):
+            session._on_error(_session_error())
+        await asyncio.wait_for(session._closing_task, timeout=5)
+
+        with pytest.raises(RuntimeError, match="not started with a room"):
+            getattr(session, "room_io", None)
+        with pytest.raises(livekit._SimulatorSessionClosed) as closed:
+            livekit._session_room_io(session, agent.session_close)
+        return closed.value
+
+    closed = asyncio.run(run())
+    assert closed.log_details == {
+        "close_reason": "error",
+        "error_type": "stt_error",
+        "error_label": "livekit.plugins.deepgram.stt.STT",
+        "cause": "APIStatusError",
+        "status_code": "401",
+    }
+    assert closed.__cause__ is None and closed.__context__ is None
 
 
 @pytest.mark.parametrize(

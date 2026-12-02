@@ -21,6 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import adaptation_fixtures as fixtures
 
 from fi.alk.harness.adaptation.__main__ import main
+from fi.alk.harness.releases import ReleaseError
 
 VERTICALS = (
     "banking",
@@ -483,6 +484,211 @@ def test_an_explicit_agent_id_is_the_one_compose_finds(tmp_path):
         binding_proof_path=paths["proof"],
     )
     assert bundle.metadata["release"]["binding"] == binding.digest
+
+_CODE_AGENT_RUNTIME = {
+    "language": "python",
+    "command": ["python", "app.py"],
+    "requirements_files": ["requirements.txt"],
+    "interface": {
+        "kind": "http",
+        "path": "/chat",
+        "port": 8000,
+        "protocol": "json_template",
+        "request_template": {"message": "{{new_message_content}}", "session_id": "{{thread_id}}"},
+        "response_path": "reply",
+        "health_path": "/health",
+    },
+}
+
+
+@needs_release_files
+def test_a_code_agent_is_started_beside_the_world_with_its_tools_routed_to_it(tmp_path):
+    """A declared agent whose job carries its code: compose plans the customer's own process as its
+    agent-first environment would, and puts the world's door in front of each in-process tool in
+    route mode, so every call is answered by the world's MCP endpoint through the binding."""
+    from fi.alk.harness.adaptation.declared import MCP_CLIENT
+    from fi.alk.harness.adaptation.profile import profile_from_job, seal_binding
+    from fi.alk.harness.binding_proof import BindingProofV1, proof_digest
+    from fi.alk.harness.job import HarnessJob
+    from fi.alk.harness.releases import (
+        RELEASES_SUITE,
+        BindingMode,
+        compose_bundle,
+        environment_directory,
+        load_environment_release,
+        load_suite_release,
+        seal_run_manifest,
+    )
+
+    release = Path(RELEASES) / "banking"
+    profile, mapping = fixtures.declared_agent(
+        release / "environment",
+        name="CardGuard",
+        instructions=fixtures.CARDGUARD_INSTRUCTIONS,
+        renames=fixtures.CARDGUARD_RENAMES,
+        unsupported=fixtures.CARDGUARD_UNSUPPORTED,
+    )
+    config = {key: value for key, value in profile.items() if key != "provider"}
+    agent_tools = [tool["name"] for tool in config["tools"]]
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "requirements.txt").write_text("fastapi\nuvicorn\n", encoding="utf-8")
+    (source / "app.py").write_text("import tools\n", encoding="utf-8")
+    (source / "tools.py").write_text(
+        "".join(f"async def {name}(args):\n    raise RuntimeError('backend')\n" for name in agent_tools),
+        encoding="utf-8",
+    )
+    digest = "sha256:" + "ab" * 32
+    job = HarnessJob(
+        job_id="job-cardguard-code",
+        run_id="run-cardguard-code",
+        execution="hosted",
+        runtime={"isolation": "dedicated_vm"},
+        source={"kind": "archive", "archive_artifact_id": "source-id"},
+        agent={"connector": MCP_CLIENT, "config": config},
+        metadata={
+            "adaptation": {
+                "agent": {
+                    "agent_definition_id": "cardguard",
+                    "agent_version_id": "cardguard-v3",
+                    "configuration_digest": digest,
+                    "agent_config_digest": digest,
+                    "connector": MCP_CLIENT,
+                }
+            },
+            "code_agent": {
+                "framework": "claude_agent_sdk",
+                "runtime": _CODE_AGENT_RUNTIME,
+                "tool_entrypoints": [
+                    {"mode": "import", "tool": name, "module": "tools", "callable": name}
+                    for name in agent_tools
+                ],
+            },
+        },
+    )
+    binding = seal_binding(
+        profile_from_job(job, credentials={}),
+        BindingMode.TOOL_ROUTED,
+        mapping,
+        environment_root=release / "environment",
+    )
+    releases = tmp_path / "releases"
+    environment = load_environment_release(release / "environment")
+    environment_directory(releases, environment.digest).parent.mkdir(parents=True)
+    environment_directory(releases, environment.digest).symlink_to(release / "environment")
+    (releases / RELEASES_SUITE).symlink_to(release / "suite")
+    suite = load_suite_release(release / "suite")
+    proof = BindingProofV1(
+        binding={"digest": binding.digest},
+        suite={"digest": suite.digest},
+        environment={"digest": environment.digest},
+        scenarios={suite.scenarios[0].key: {"status": "proved", "reason": ""}},
+        passed=True,
+    )
+    manifest = seal_run_manifest(
+        {
+            "environment": [{"digest": environment.digest, "name": environment.name}],
+            "suite": {"digest": suite.digest},
+            "binding": {"digest": binding.digest},
+            "binding_proof": {"digest": proof_digest(proof)},
+            "agent": binding.agent.model_dump(mode="json"),
+            "selection": {"scenario_keys": [suite.scenarios[0].key], "trials": 1},
+            "simulator": {"llm": {"provider": "openai", "model": "gpt-4.1-mini"}},
+            "scorer": {"alk_version": "test"},
+            "runtime": {"provider": "e2b", "image_name": "alk", "image_digest": digest},
+        }
+    )
+    paths = {}
+    for name, body in (
+        ("binding", binding.model_dump(mode="json", by_alias=True)),
+        ("manifest", manifest.model_dump(mode="json", by_alias=True)),
+        ("job", job.model_dump(mode="json")),
+        ("proof", proof.model_dump(mode="json")),
+    ):
+        paths[name] = tmp_path / f"{name}.json"
+        paths[name].write_text(json.dumps(body), encoding="utf-8")
+    compose = {
+        "binding_path": paths["binding"],
+        "manifest_path": paths["manifest"],
+        "job_path": paths["job"],
+        "binding_proof_path": paths["proof"],
+    }
+    with pytest.raises(ReleaseError, match="pass --source"):
+        compose_bundle(releases, output=tmp_path / "unsourced", **compose)
+
+    bundle = compose_bundle(releases, output=tmp_path / "bundle", source=source, **compose)
+
+    processes = {process.name: process for process in bundle.processes}
+    assert set(processes) == {"world-db", "world-mcp", "agent"}
+    agent = processes["agent"]
+    assert agent.source_origin == "repository" and agent.depends_on == ["world-mcp"]
+    assert agent.environment["ALK_WORLD_DOOR_URL"] == "{{WORLD_MCP_URL}}"
+    assert agent.environment["ALK_WORLD_DOOR_ROUTE"] == "mcp"
+    assert agent.environment["ALK_WORLD_DOOR_FRAMEWORK"] == "claude_agent_sdk"
+    bound = json.loads(agent.environment["ALK_WORLD_DOOR_BINDINGS"])
+    assert sorted(item["name"] for item in bound) == sorted(agent_tools)
+    assert "target_http" in bundle.capabilities and "world_mcp" in bundle.capabilities
+    contract = json.loads((tmp_path / "bundle" / "contract.json").read_text(encoding="utf-8"))
+    assert contract["runtime"]["interface"]["path"] == "/chat"
+    assert sorted(tool["name"] for tool in contract["tools"]) == sorted(agent_tools)
+
+
+def test_a_code_agent_with_a_tool_the_door_cant_route_is_not_composed(tmp_path):
+    """Every tool the binding gives the agent must be routed: one the door can't stand in front
+    of would run its own body against the customer's systems, so compose names it and refuses."""
+    from fi.alk.harness.job import HarnessJob
+    from fi.alk.harness.releases import _code_agent_process
+
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "requirements.txt").write_text("fastapi\n", encoding="utf-8")
+    (source / "app.py").write_text("", encoding="utf-8")
+    (source / "tools.py").write_text("async def lookup_order(args):\n    pass\n", encoding="utf-8")
+    job = HarnessJob(
+        job_id="j",
+        run_id="r",
+        execution="hosted",
+        runtime={"isolation": "dedicated_vm"},
+        source={"kind": "archive", "archive_artifact_id": "source-id"},
+        agent={"connector": "mcp_client", "config": {"name": "n"}},
+    )
+    code_agent = {
+        "runtime": _CODE_AGENT_RUNTIME,
+        "tool_entrypoints": [
+            {"mode": "import", "tool": "lookup_order", "module": "tools", "callable": "lookup_order"},
+            {"mode": "service", "tool": "start_return", "service": "returns-api"},
+        ],
+    }
+    with pytest.raises(ReleaseError) as refused:
+        _code_agent_process(source, job, code_agent, ["lookup_order", "start_return"])
+    assert refused.value.code == "compose_agent_tools_unbound"
+    assert "start_return" in refused.value.detail and "lookup_order" not in refused.value.detail
+
+    process, _, _ = _code_agent_process(source, job, code_agent, ["lookup_order"])
+    assert process.environment["ALK_WORLD_DOOR_ROUTE"] == "mcp"
+
+
+def test_a_code_agent_whose_tools_run_nowhere_in_its_process_is_not_composed(tmp_path):
+    """Routing needs a tool the agent runs in its own process: an agent whose tools are all served
+    elsewhere has nothing the door can answer, and compose says so instead of running its backend."""
+    from fi.alk.harness.job import HarnessJob
+    from fi.alk.harness.releases import _code_agent_process
+
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "requirements.txt").write_text("fastapi\n", encoding="utf-8")
+    (source / "app.py").write_text("", encoding="utf-8")
+    job = HarnessJob(
+        job_id="j",
+        run_id="r",
+        execution="hosted",
+        runtime={"isolation": "dedicated_vm"},
+        source={"kind": "archive", "archive_artifact_id": "source-id"},
+        agent={"connector": "mcp_client", "config": {"name": "n"}},
+    )
+    with pytest.raises(ReleaseError) as refused:
+        _code_agent_process(source, job, {"runtime": _CODE_AGENT_RUNTIME, "tool_entrypoints": []})
+    assert refused.value.code == "compose_agent_tools_unbound"
 
 
 @needs_releases

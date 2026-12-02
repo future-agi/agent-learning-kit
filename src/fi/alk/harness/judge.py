@@ -38,6 +38,8 @@ logger = logging.getLogger(__name__)
 
 JUDGE_MODEL_ALIAS = "ALK_JUDGE_MODEL"
 _LIMIT = 600
+# Past this many levels a value is said to go on, not shown: JSON is written by recursion.
+_DEEPEST = 60
 _STEPS = 20
 _TRANSCRIPT_LIMIT = 200_000
 _UNPLAYABLE = "The recording could not be played. Judge from the transcript and the actions."
@@ -189,13 +191,15 @@ def judge_reachable(timeout: float = _REACHABLE_TIMEOUT_SECONDS) -> str:
     return "passed"
 
 
-def _short(value: object) -> object:
+def _short(value: object, depth: int = 0) -> object:
+    if depth > _DEEPEST and isinstance(value, (dict, list)):
+        return "... [nested deeper]"
     if isinstance(value, str) and len(value) > _LIMIT:
         return value[:_LIMIT] + f"... [{len(value)} chars]"
     if isinstance(value, dict):
-        return {key: _short(item) for key, item in value.items()}
+        return {key: _short(item, depth + 1) for key, item in value.items()}
     if isinstance(value, list):
-        return [_short(item) for item in value[:20]]
+        return [_short(item, depth + 1) for item in value[:20]]
     return value
 
 

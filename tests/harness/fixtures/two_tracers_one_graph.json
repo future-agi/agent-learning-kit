@@ -149,7 +149,7 @@
     "source": "otel"
    }
   ],
-  "a_failed_call_the_second_tracer_called_a_success": [
+  "another_call_that_failed": [
    {
     "agent_key": "Support",
     "agent_role": "Support",
@@ -326,7 +326,7 @@
    }
   ]
  },
- "how": "A small graph with a made-up model, its tools run for real, under traceai-langchain and LangSmith's OpenTelemetry mode at once, with the network shut. The lines are as the recorder wrote them.",
+ "how": "A small graph with a made-up model, its tools run for real, under traceai-langchain and LangSmith at once, with the network shut. The lines are as the recorder wrote them.",
  "recorded_with": {
   "langchain-core": "0.3.86",
   "langgraph": "1.0.1",

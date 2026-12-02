@@ -341,6 +341,9 @@ class _ToolSpans:
         self._opened_hand_offs = collections.OrderedDict()
         # Spans that ended, so a parent never seen can be told from one that already closed.
         self._closed = collections.OrderedDict()
+        # CrewAI's spans inside another framework's span of the same tool, known when they started: the outer may end
+        # first.
+        self._nested_spans = set()
         self._appended = False
         self._lost_marked = False
         # Spans start and end on the process's own threads.
@@ -356,10 +359,13 @@ class _ToolSpans:
                 evicted = next(iter(self._live))
                 self._live.pop(evicted)
                 self._closed[evicted] = None
+                self._nested_spans.discard(evicted)
             self._live[context.span_id] = (
                 span,
                 parent.span_id if parent is not None else None,
             )
+            if self._is_nested(span):
+                self._nested_spans.add(context.span_id)
             above = self._live.get(parent.span_id) if parent is not None else None
             if above is not None and parent.span_id not in self._opened_hand_offs:
                 # Its attributes are set just after it starts, so a self-handing run is known by its first span.
@@ -445,6 +451,7 @@ class _ToolSpans:
             "delegated_to": name[:256],
             "opened": True,
         }
+        self._nested(record, handing, tool_id)
         _payload(record, "arguments", handing, _TOOL_ARGUMENT_KEYS, "input_omitted")
         holder = self._above(tool_id, ("AGENT",))
         if holder is not None:
@@ -545,9 +552,8 @@ class _ToolSpans:
         _append(self._path, record)
         self._appended = True
 
-    def _above(self, span_id, kinds, *, its_call=True):
-        """The nearest open ancestor of one of ``kinds``, stopping at an agent span. A tool's span that is inside
-        another's of its call is passed over, unless ``its_call`` is false."""
+    def _above(self, span_id, kinds):
+        """The nearest open ancestor of one of ``kinds``, stopping at an agent span."""
         entry = self._live.get(span_id)
         parent = entry[1] if entry else None
         while parent is not None:
@@ -555,24 +561,30 @@ class _ToolSpans:
             if above is None:
                 return None
             kind = _kind(above[0])
-            if kind in kinds and not (its_call and kind == "TOOL" and self._in_its_call(above[0])):
+            if kind in kinds:
                 return above[0]
             if kind == "AGENT":
                 return None
             parent = above[1]
         return None
 
-    def _in_its_call(self, span):
-        """Another framework's span of the call that a CrewAI span is inside of: that one is the call's line. A tracer
-        named after CrewAI is no other framework's."""
-        if _scope(span).get("scope") != CREWAI_SCOPE:
-            return None
-        outer = self._above(span.get_span_context().span_id, ("TOOL",), its_call=False)
-        if outer is not None and _scope(outer).get("scope") == CREWAI_SCOPE:
-            # Asked of each span above once: its answer is this one's.
-            outer = self._in_its_call(outer)
-        other = outer is not None and "crewai" not in _scope(outer).get("scope", "").lower()
-        return outer if other and _same_tool(outer, span) else None
+    def _is_nested(self, span) -> bool:
+        """Whether a CrewAI span is inside another framework's span of the same tool, through CrewAI's spans of it. A
+        tracer named after CrewAI is no other framework's."""
+        outer = span
+        while _scope(outer).get("scope") == CREWAI_SCOPE:
+            outer = self._above(outer.get_span_context().span_id, ("TOOL",))
+            if outer is None or not _same_tool(outer, span):
+                return False
+        return (
+            outer is not span and "crewai" not in _scope(outer).get("scope", "").lower()
+        )
+
+    def _nested(self, record, span, span_id) -> None:
+        """Say on every line of CrewAI's whether it is inside another framework's span of the same tool: one that is is
+        written as before, and the reader reads a reply that has one, or a line that does not say, as before too."""
+        if record.get("scope") == CREWAI_SCOPE:
+            record["nested"] = span_id in self._nested_spans or self._is_nested(span)
 
     def _root(self, span_id):
         """The run with no parent that ``span_id`` sits in, if it is still open."""
@@ -659,8 +671,7 @@ class _ToolSpans:
                     return (handed, "observed") if handed else ("", "unknown")
                 agent = parent
             elif kind == "TOOL" and agent is not None:
-                outer = self._in_its_call(above[0])
-                return _hex(outer.get_span_context().span_id if outer else parent), "observed"
+                return _hex(parent), "observed"
             elif kind != "TOOL" and above[1] in self._live:
                 name = _first(above[0].attributes or {}, ("lc_agent_name",))
                 handing = self._live[above[1]][0]
@@ -821,10 +832,6 @@ class _ToolSpans:
                     self._wrapped.discard(span_id)
                     self._handed.pop(span_id, None)
                     self._passed.discard(span_id)
-                elif outer := self._in_its_call(span):
-                    handed = self._handed.pop(span_id, None)
-                    if handed:
-                        self._handed[outer.get_span_context().span_id] = handed
                 else:
                     outer = self._above(span_id, ("TOOL",))
                     if outer is not None and _same_tool(outer, span):
@@ -854,6 +861,7 @@ class _ToolSpans:
             ):
                 one.pop(span_id, None)
             self._jobs.discard(span_id)
+            self._nested_spans.discard(span_id)
             self._live.pop(span_id, None)
 
     def _forget_cleared_call(self) -> None:
@@ -961,6 +969,7 @@ class _ToolSpans:
             "parent_span_id": parent_span_id,
             "relationship": relationship,
         }
+        self._nested(record, span, span_id)
         _payload(record, "arguments", span, _TOOL_ARGUMENT_KEYS, "input_omitted")
         _payload(record, "output", span, _TOOL_RESULT_KEYS, "output_omitted")
         worker = (

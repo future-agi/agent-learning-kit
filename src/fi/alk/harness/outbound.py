@@ -311,6 +311,37 @@ def redact_outbound_text(value: str, extra_secret_values: tuple[str, ...] = ()) 
     return _USERINFO_PATTERN.sub(_mask_userinfo, cleaned)
 
 
+# Text the platform's database cannot store: U+0000, and a surrogate, which is not UTF-8 either.
+_UNSTORABLE_TEXT = re.compile("[\x00\ud800-\udfff]")
+
+
+def _storable(value: Any) -> Any:
+    """``value`` with each character the platform cannot store as U+FFFD, in every string at any
+    depth, keys included. One character for one, so no length limit is crossed."""
+    if isinstance(value, str):
+        return (
+            _UNSTORABLE_TEXT.sub("\ufffd", value)
+            if _UNSTORABLE_TEXT.search(value)
+            else value
+        )
+    if isinstance(value, dict):
+        return {_storable(key): _storable(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_storable(item) for item in value]
+    return value
+
+
+def _masked(text: str, extra_secret_values: tuple[str, ...]) -> str:
+    """``text`` masked as it is and, where that finds something, as it reads without the
+    characters `_storable` replaces."""
+    masked = redact_outbound_text(text, extra_secret_values)
+    if not _UNSTORABLE_TEXT.search(masked):
+        return masked
+    plain = _UNSTORABLE_TEXT.sub("", masked)
+    plain_masked = redact_outbound_text(plain, extra_secret_values)
+    return masked if plain_masked == plain else plain_masked
+
+
 # =================================================================================================
 # Capabilities -- `/run/futureagi/capabilities.json`, "Authentication" section.
 # =================================================================================================
@@ -926,38 +957,39 @@ def build_event_record(
     contract's `code` vocabularies are closed in prose, but nothing enforces that here), and
     `baseline_ref` is likewise a free `str` that plausibly carries an OCI/registry reference in the
     same `https://<token>@registry/...` shape `redact_outbound_text` already scrubs.
+
+    Every string of the payload then has the characters the platform cannot store replaced
+    (`_storable`). The platform refuses a whole batch for one of them, and a refused batch is
+    never dropped, so one such event would hold back every event after it.
     """
     payload = dict(payload)
     if type is OutboundEventType.LOG:
         level, message = payload.get("level"), payload.get("message")
         if isinstance(message, str):
-            message = redact_outbound_text(message, extra_secret_values)
+            message = _storable(_masked(message, extra_secret_values))
             if isinstance(level, str):
                 message = truncate_log_message(level, message)
             payload["message"] = message
     elif type is OutboundEventType.WORLD_UNHEALTHY:
         cause = payload.get("cause")
         if isinstance(cause, str):
-            payload["cause"] = redact_outbound_text(cause, extra_secret_values)
+            payload["cause"] = _masked(cause, extra_secret_values)
     elif type is OutboundEventType.BASELINE_FROZEN:
         baseline_ref = payload.get("baseline_ref")
         if isinstance(baseline_ref, str):
-            payload["baseline_ref"] = redact_outbound_text(
-                baseline_ref, extra_secret_values
-            )
+            payload["baseline_ref"] = _masked(baseline_ref, extra_secret_values)
     elif type is OutboundEventType.TERMINAL:
         failure = payload.get("failure")
         if isinstance(failure, dict):
             redacted_failure = dict(failure)
             if isinstance(failure.get("code"), str):
-                redacted_failure["code"] = redact_outbound_text(
-                    failure["code"], extra_secret_values
-                )
+                redacted_failure["code"] = _masked(failure["code"], extra_secret_values)
             if isinstance(failure.get("message"), str):
-                redacted_failure["message"] = redact_outbound_text(
+                redacted_failure["message"] = _masked(
                     failure["message"], extra_secret_values
                 )
             payload["failure"] = redacted_failure
+    payload = _storable(payload)
     digest = event_payload_digest(payload)
     draft = HostedEventDraft(
         event_id=event_id,
