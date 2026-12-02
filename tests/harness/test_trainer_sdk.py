@@ -366,9 +366,10 @@ def test_every_call_names_the_environment_it_plays() -> None:
 
 
 def _session_closes(transport: _Transport) -> list[Mapping[str, str]]:
+    # urls and headers grow together on every request and stream; requests skips streams.
     return [
         headers
-        for (_, url, _), headers in zip(transport.requests, transport.headers)
+        for url, headers in zip(transport.urls, transport.headers)
         if url.endswith("/delete_session")
     ]
 
