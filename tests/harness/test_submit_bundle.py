@@ -22,7 +22,7 @@ def bundle(source, tmp_path):
                 'digest': 'sha256:' + 'a' * 64,
                 'provenance': {'source_digest': source_fingerprint(source), 'generator_version': '2'}}
     (frozen / 'manifest.json').write_text(json.dumps(manifest))
-    for relative in ['contract.json', 'sub_goals.json', 'scenarios/case/scenario.json', 'handlers/tool.py', 'schema.sql',
+    for relative in ['contract.json', 'scenarios/case/scenario.json', 'handlers/tool.py', 'schema.sql',
                      'runs/local/run.json', 'runtime-validation.json',
                      'generic-harness/private.json', 'handlers/runtime-validation.json',
                      'generic-harness/certified-bundle/runtime-validation.json']:
@@ -55,8 +55,7 @@ def test_existing_bundle_uploaded_by_default_non_interactive(source, tmp_path, b
     fake = BundleFake()
     assert run(source, tmp_path, fake) == 0
     assert fake.payload['source'] == {'kind': 'bundle', 'bundle_artifact_id': 'bundle-1', 'archive_artifact_id': 'source-1'}
-    # Certify-only reads the sub_goal catalogue from the authoring root, not from the bundle.
-    assert set(fake.bundle_files) == {'contract.json', 'sub_goals.json', 'scenarios/case/scenario.json', 'handlers/tool.py',
+    assert set(fake.bundle_files) == {'contract.json', 'scenarios/case/scenario.json', 'handlers/tool.py',
                                      'schema.sql', 'environment-bundle/manifest.json'}
     assert (bundle / 'runs/local/run.json').read_text() == '{}'
     assert (bundle / 'platform-runs/job-1/runs.json').exists()
