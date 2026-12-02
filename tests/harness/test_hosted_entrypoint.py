@@ -6189,7 +6189,9 @@ def test_a_receipt_s_duplicate_commits_reach_the_platform_as_a_field() -> None:
     assert "duplicate_commits" not in asyncio.run(sent(0))["call"]
 
 
-def test_a_receipt_s_text_rehearsal_mode_reaches_the_platform_and_a_spoken_call_sends_none() -> None:
+def test_a_receipt_s_text_rehearsal_mode_reaches_the_platform_and_a_spoken_call_sends_none() -> (
+    None
+):
     from fi.alk.harness.hosted_scheduler import CallSummary
 
     async def sent(mode: str | None) -> dict[str, Any]:
@@ -6203,8 +6205,15 @@ def test_a_receipt_s_text_rehearsal_mode_reaches_the_platform_and_a_spoken_call_
             mode=mode,
         )
         receipt = ResultReceipt(
-            scenario_key="s1", scenario_id="platform-s1", scenario_attempt=1, world_index=0, status="failed",
-            sub_goals=(), evaluations=(), call=call, failure=None,
+            scenario_key="s1",
+            scenario_id="platform-s1",
+            scenario_attempt=1,
+            world_index=0,
+            status="failed",
+            sub_goals=(),
+            evaluations=(),
+            call=call,
+            failure=None,
         )
         await asyncio.wait_for(adapter.receipt(receipt), timeout=5)
         return transport.receipts[("job-1", "s1")]

@@ -4140,13 +4140,17 @@ def test_a_worker_s_sub_goal_names_its_subject_and_a_task_sub_goal_is_unchanged(
     ResultReceiptDraft.model_validate(receipt)
 
 
-def test_a_receipt_carries_a_text_rehearsal_mode_and_one_without_it_is_unchanged() -> None:
+def test_a_receipt_carries_a_text_rehearsal_mode_and_one_without_it_is_unchanged() -> (
+    None
+):
     plain = _passed_receipt()
     assert "mode" not in plain["call"]
     receipt = _passed_receipt(call={**plain["call"], "mode": "text_rehearsal"})
     assert receipt["call"]["mode"] == "text_rehearsal"
     assert {k: v for k, v in receipt["call"].items() if k != "mode"} == plain["call"]
-    assert receipt["digest"] == whole_object_digest({k: v for k, v in receipt.items() if k != "digest"})
+    assert receipt["digest"] == whole_object_digest(
+        {k: v for k, v in receipt.items() if k != "digest"}
+    )
     ResultReceiptDraft.model_validate(receipt)
     with pytest.raises(ValidationError):
         _passed_receipt(call={**plain["call"], "mode": "audio"})

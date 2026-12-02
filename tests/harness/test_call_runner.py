@@ -5978,7 +5978,10 @@ def _voice_params(tmp_path: Path, simulator_config: dict[str, Any]) -> dict[str,
         run_id="r1",
         room_name="room",
         agent_name="agent-w0",
-        doc={"instruction": "Book a ride.", "persona": {"name": "Noor", "gender": "female"}},
+        doc={
+            "instruction": "Book a ride.",
+            "persona": {"name": "Noor", "gender": "female"},
+        },
         livekit_url="wss://example.livekit.cloud",
         call_timeout_seconds=60.0,
         run_seconds=60.0,
@@ -6003,7 +6006,10 @@ def test_a_job_asking_for_text_rehearsal_reaches_the_call_and_no_other_job_chang
     assert other == spoken
     assert rehearsed == {**spoken, "record_audio": False, "text_rehearsal": True}
     # The voice environment keeps only what the voice run takes; this one must get through.
-    assert _filter_hosted_voice_params(rehearsed, run_voice_simulation)["text_rehearsal"] is True
+    assert (
+        _filter_hosted_voice_params(rehearsed, run_voice_simulation)["text_rehearsal"]
+        is True
+    )
 
 
 @pytest.mark.parametrize(
@@ -6017,14 +6023,19 @@ def test_a_text_rehearsal_call_sends_its_mode_and_no_speed_figure(
     if run_mode:
         config["run_mode"] = run_mode
     _job_obj, context = _context(tmp_path=tmp_path, config=config)
-    _write_scenario_doc(context.bundle_dir, scenario_key="k1", instruction="Book a table.")
+    _write_scenario_doc(
+        context.bundle_dir, scenario_key="k1", instruction="Book a table."
+    )
     reported = {"provider": "livekit", "latency": {"e2e_ms": 900}}
     monkeypatch.setattr(cr, "_target_metrics", lambda _case: dict(reported))
 
     async def place_call(spec):
         # The engine says the mode only when the call ran in it (not when refused before dialling).
         return _report(
-            result_metadata={"stop_reason": "simulator_end_call", **({"mode": did} if did else {})}
+            result_metadata={
+                "stop_reason": "simulator_end_call",
+                **({"mode": did} if did else {}),
+            }
         )
 
     outcome = _run(
@@ -6059,7 +6070,9 @@ class _UsageSeen:
 def test_a_text_rehearsal_ending_keeps_its_code_and_a_refused_one_places_no_call(
     tmp_path: Path, code: str, refused: bool
 ) -> None:
-    _job_obj, context = _context(tmp_path=tmp_path, config={**_ALL_CONFIG, "run_mode": "text_rehearsal"})
+    _job_obj, context = _context(
+        tmp_path=tmp_path, config={**_ALL_CONFIG, "run_mode": "text_rehearsal"}
+    )
     usage = _UsageSeen()
     context = replace(context, usage_reporter=usage)
     _write_scenario_doc(context.bundle_dir, scenario_key="k1")
@@ -6090,7 +6103,9 @@ def test_a_text_rehearsal_ending_keeps_its_code_and_a_refused_one_places_no_call
 
 
 def test_a_caller_line_that_was_not_sent_is_our_call_failure(tmp_path: Path) -> None:
-    _job_obj, context = _context(tmp_path=tmp_path, config={**_ALL_CONFIG, "run_mode": "text_rehearsal"})
+    _job_obj, context = _context(
+        tmp_path=tmp_path, config={**_ALL_CONFIG, "run_mode": "text_rehearsal"}
+    )
     _write_scenario_doc(context.bundle_dir, scenario_key="k1")
 
     async def place_call(spec):

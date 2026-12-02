@@ -3441,7 +3441,9 @@ class LiveKitEngine(BaseEngine):
             outcome = _text_rehearsal_end(
                 outcome,
                 stop_reason=stop_reason,
-                replied=caller_lines.answered() if caller_lines else bool(captured_target_turns),
+                replied=caller_lines.answered()
+                if caller_lines
+                else bool(captured_target_turns),
                 caller_lines=caller_lines,
             )
         if outcome is None:
@@ -5536,7 +5538,10 @@ def _note_target_state(
 
 
 def _final_messages(
-    messages: list[dict[str, Any]], events: list[dict[str, Any]], *, text_rehearsal: bool
+    messages: list[dict[str, Any]],
+    events: list[dict[str, Any]],
+    *,
+    text_rehearsal: bool,
 ) -> list[dict[str, Any]]:
     """The call's messages with each actor line placed where it was heard; then, in text
     rehearsal, every time removed, so the actors' rows keep their place and no time."""
