@@ -935,6 +935,20 @@ def test_the_brief_names_attached_audio_files(tmp_path, monkeypatch):
         tools.world.close()
 
 
+def test_approving_voice_from_an_undecided_design_reopens_the_session_as_voice(tmp_path, monkeypatch):
+    monkeypatch.setenv("ALK_HARNESS_MODEL", "test-model")
+    open_design(tmp_path, name="returns")
+    stage, tools = _stage(tmp_path)
+    try:
+        assert tools.contract.modality == "chat" and not tools.reopen
+        proposal = {"one_liner": "Take calls", "summary": "Answer", "use_cases": ["Refund"], "modality": "voice"}
+        assert not _tool(stage, "design", "propose_design", proposal).get("is_error")
+        assert load_design(tmp_path).modality == "voice"
+        assert tools.contract.modality == "voice" and tools.reopen
+    finally:
+        tools.world.close()
+
+
 def test_an_audio_only_design_needs_no_review_but_other_documents_do(tmp_path, monkeypatch):
     from fi.alk.harness.design.workspace import DocumentRecord
 

@@ -251,7 +251,10 @@ class DesignTools:
         """The contract the session's tools hold, rebuilt from the design view in place, and
         written to `contract.json`."""
         fresh = write_contract(self.workspace, self.design())
-        for field in ("one_liner", "tools", "hard_constraints", "real_use_cases"):
+        # The channels the world's tools offer come from the modality when the session opens.
+        if fresh.modality != self.contract.modality:
+            self.reopen = True
+        for field in ("modality", "one_liner", "tools", "hard_constraints", "real_use_cases"):
             setattr(self.contract, field, getattr(fresh, field))
 
     def snapshot(self) -> None:
