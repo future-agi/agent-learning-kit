@@ -235,7 +235,7 @@ def test_an_unserved_tool_or_a_task_is_not_reachable(releases):
     assert _open(client, UNPROVED)[1].status_code == 400
 
 
-# --- a world that fails the door is never a reward ------------------------------------------------------------------
+# --- our lane failing is never a reward ---------------------------------------------------------------------------------
 
 
 def test_a_call_the_harness_failed_on_is_not_graded_as_the_agents_failure(releases):
@@ -248,10 +248,13 @@ def test_a_call_the_harness_failed_on_is_not_graded_as_the_agents_failure(releas
     receipt = episode.step(action_id="a", tool="look_up_order", arguments={"order_id": "O-100"})
     assert receipt.public.ok is False
     decision = releases.grade(episode)
-    assert reward_for(decision) is None and decision.status is not Status.FAILED
+    assert reward_for(decision) is None and decision.status is Status.ERRORED
+    assert decision.failure_code == "environment_failed"
 
 
-def test_an_unreachable_tools_service_is_the_agents_world_and_is_graded(releases, lane_set):
+def test_an_unreachable_tools_service_is_our_failure_and_leaves_the_trial_ungraded(releases, lane_set):
+    """On a trainer's lane the tools service is part of our environment: the agent under test is the trainer's model, so
+    a service that does not answer is no behaviour of its to score."""
     episode = releases.open_episode(ENV, split=None, index=None, task=REFUND)
     for server in lane_set.servers:
         server.shutdown()
@@ -259,7 +262,10 @@ def test_an_unreachable_tools_service_is_the_agents_world_and_is_graded(releases
     lane_set.servers.clear()
     receipt = episode.step(action_id="a", tool="issue_refund", arguments={"order_id": "O-200", "amount": 19.5})
     assert receipt.public.error == "upstream_unreachable"
-    assert reward_for(releases.grade(episode)) == 0.0
+    decision = releases.grade(episode)
+    assert reward_for(decision) is None and decision.status is Status.ERRORED
+    assert decision.failure_code == "environment_failed" and "issue_refund" in decision.failure_detail
+    assert decision.provenance["task"] == REFUND, "an ungraded trial still says what it played"
 
 
 # --- the lane --------------------------------------------------------------------------------------------------------
@@ -422,6 +428,41 @@ def test_a_reset_that_hangs_is_cut_off_and_the_lane_treated_as_failed(built, lan
         assert _attempt(client).status_code == 200, "the lane was re-provisioned and the provider is free again"
     finally:
         made.close()
+
+
+# --- grading gives the lane back, once, and only after a grade -----------------------------------------------------------
+
+
+@pytest.mark.parametrize("lane_set", [1], indirect=True)
+def test_a_grader_that_raises_keeps_the_lane_held_and_a_retry_grades_the_same_episode(releases, lane_set, monkeypatch):
+    client = _client(releases)
+    sid, _ = _open(client, CANCEL)
+    _play(client, sid, _solution(releases, CANCEL))
+    real, raised = lane_releases.grade_trial, []
+
+    def flaky(episode, judge):
+        if not raised:
+            raised.append(1)
+            raise RuntimeError("the judge is down")
+        return real(episode, judge)
+
+    monkeypatch.setattr(lane_releases, "grade_trial", flaky)
+    terminal = client.get(f"/{ENV}/tools").json()["terminal_tool"]["name"]
+    failed = client.post(f"/{ENV}/call", json={"name": terminal, "input": {}}, headers={"X-Session-ID": sid})
+    assert ("error", "RuntimeError: the judge is down") in _events(failed.text)
+    # The lane is still this episode's: another session cannot have it, so nothing can reset it under the retry.
+    assert _attempt(client).json()["detail"].startswith("lanes_busy")
+    assert _reward(client, sid)["reward"] == 1.0, "the retry graded this episode's own world"
+    assert _attempt(client).status_code == 200, "graded, so its lane is free"
+
+
+@pytest.mark.parametrize("lane_set", [1], indirect=True)
+def test_an_episode_whose_lane_was_given_back_is_never_graded(releases, lane_set, monkeypatch):
+    episode = releases.open_episode(ENV, split=None, index=None, task=CANCEL)
+    episode.release()
+    monkeypatch.setattr(lane_releases, "grade_trial", lambda *args: pytest.fail("graded a lane it does not hold"))
+    with pytest.raises(RuntimeError, match="released"):
+        releases.grade(episode)
 
 
 def test_episodes_play_on_different_lanes_at_once_and_resets_never_overlap(releases, lane_set):

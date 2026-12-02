@@ -16,11 +16,11 @@ runtime lanes, resets it and plays on its Postgres world, with the pieces the ho
 * **Tasks.** Only scenarios whose build proof says they run (proved, or kept as written for a tool no proof could run)
   and whose solution tools are all drivable. The rest are listed in `unserved` with why.
 
-A lane goes back to the pool when its episode is graded, deleted or abandoned
+A lane goes back to the pool when its episode is graded (a grade that raised keeps it), deleted or abandoned
 (`Episode.release`; `ors_routes` and the session store call it), and on every error opening an episode. A create finding
 no free lane is refused at once (`lanes_busy`, with `Retry-After`) and never waits. A lane whose reset fails, hangs or comes
 back unhealthy is marked unsound and re-provisioned once; the create answers `environment_failed`, and a sandbox with no
-sound lane left answers `lanes_unavailable`.
+sound lane left answers `lanes_unavailable`. A lane failing is ours, never a trainer's reward (`grade`).
 """
 
 from __future__ import annotations
@@ -70,10 +70,10 @@ from .proofs import load_shown_proofs, proof_key, proof_status
 from .releases import ReleaseError
 from .scenario import Scenario
 from .scenario_tools import load_scenarios
-from .terminal_verdict import Decision
+from .terminal_verdict import Decision, Status
 from .tool_certification import drivable_tools
 from .world.handle import MCP_ROUTE
-from .world_door import ToolCall, world_action
+from .world_door import AGENT, UPSTREAM_UNREACHABLE, ToolCall, world_action, world_failed
 
 logger = logging.getLogger(__name__)
 
@@ -183,6 +183,10 @@ class _Lease:
         self._lock = threading.Lock()
         self._held = True
 
+    @property
+    def held(self) -> bool:
+        return self._held
+
     def release(self) -> None:
         with self._lock:
             if not self._held:
@@ -200,9 +204,11 @@ class _Lease:
 class _LaneTrial(_Trial):
     """An episode's door over the lane's world: the tools run in `world`, the checks read the hosted world."""
 
-    def __init__(self, *args: Any, methods: Mapping[str, str], **kwargs: Any) -> None:
+    def __init__(self, *args: Any, methods: Mapping[str, str], lease: _Lease, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self._methods = methods
+        # The lane this trial's world is on: grading reads it only while it is still this episode's.
+        self.lease = lease
 
     def enter(self, call: ToolCall) -> Any:
         # The call as the hosted chat lane makes it: named by the agent's own tool, with the route's own method.
@@ -378,6 +384,7 @@ class LaneReleases(Served):
                 service_actions=service_actions(built.contract),
             ),
             methods=built.tools.methods,
+            lease=lease,
         )
         customer = (
             None
@@ -436,13 +443,39 @@ class LaneReleases(Served):
             raise
 
     def grade(self, episode: Episode) -> Decision:
-        """The episode's terminal decision, stamped with what it scored, and its lane given back on every path."""
-        if not isinstance(episode.door, _LaneTrial):
+        """The episode's terminal decision, stamped with what it scored. Its lane goes back only once it is graded: a
+        grader that raised leaves the episode held and gradable again (until `/delete` or expiry), and an episode whose
+        lane is no longer its own is refused, never graded off a lane another episode may be playing on."""
+        trial = episode.door
+        if not isinstance(trial, _LaneTrial):
             raise ValueError(f"episode {episode.episode_id} was not opened by these releases")
-        try:
-            return grade_trial(episode, self._judge)
-        finally:
-            episode.release()
+        if not trial.lease.held:
+            raise RuntimeError(f"episode {episode.episode_id} was released: its lane is not its own to grade")
+        episode.freeze()  # no action may land while the log is read
+        if failed := _our_failures(trial):
+            # A trainer's model is the agent here, so the tools service and the door are ours: an answer they did not give
+            # is no behaviour of the model's to score. (`grade_trial` keeps passing `decide` its `world_failures`, as every
+            # grader must; the tools service not answering is the one failure it counts as the agent's own world.)
+            decision = Decision(Status.ERRORED, ENVIRONMENT_FAILED, "; ".join(failed), trial.provenance)
+        else:
+            decision = grade_trial(episode, self._judge)
+        episode.release()
+        return decision
+
+
+def _our_failures(trial: _LaneTrial) -> list[str]:
+    """Why the trial's lane failed the agent's calls, from the action log: the door failing on one (`world_failed`), or
+    the lane's tools service not answering it. Empty when none did."""
+    return [
+        f"our lane failed on the agent's {row.get('name') or row.get('action')} call, so this trial cannot be graded"
+        for row in trial.door.log.rows()
+        if world_failed(row)
+        or (
+            (row.get("actor_id") or AGENT) == AGENT
+            and row.get("outcome") == "faulted"
+            and row.get("refusal_code") == UPSTREAM_UNREACHABLE
+        )
+    ]
 
 
 def _door_tools(
