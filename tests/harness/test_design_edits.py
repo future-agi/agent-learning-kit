@@ -385,6 +385,68 @@ def test_a_resumed_question_offers_edits_and_applies_them(tmp_path):
     assert load_design(tmp_path).proposal.use_cases == ["Search hotels"]
 
 
+def _answered(client):
+    return next(
+        event["payload"]
+        for event in client.events
+        if event["kind"] == "question_answered"
+    )
+
+
+def test_refused_edits_reach_the_platform_with_their_code(tmp_path):
+    _pending(tmp_path)
+    client = EditingClient(_sent(digest="sha256:other"))
+    asyncio.run(
+        _runtime(tmp_path, client)._approve_design(
+            "Approve?", [{"id": "approve", "label": "Build this"}]
+        )
+    )
+    assert _answered(client)["design_edits_refused"] == {
+        "code": "design_edits_stale",
+        "message": "The changes were made to a different version of the design.",
+    }
+
+
+def test_edits_that_apply_answer_the_question_without_a_refusal(tmp_path):
+    _pending(tmp_path)
+    client = EditingClient(_sent({"op": "remove", "section": "people", "index": 0}))
+    asyncio.run(
+        _runtime(tmp_path, client)._approve_design(
+            "Approve?", [{"id": "approve", "label": "Build this"}]
+        )
+    )
+    assert "design_edits_refused" not in _answered(client)
+
+
+def test_a_resumed_question_reports_refused_edits_with_their_code(tmp_path):
+    import json
+
+    from fi.alk.harness.design.tools import PENDING_QUESTION
+
+    _pending(tmp_path)
+    (tmp_path / PENDING_QUESTION).write_text(
+        json.dumps(
+            {
+                "message_id": "m1",
+                "question": "Approve?",
+                "options": ["Build this: Approve"],
+            }
+        )
+    )
+    client = EditingClient(
+        _sent(
+            {"op": "remove", "section": "use_cases", "index": 0},
+            {"op": "remove", "section": "use_cases", "index": 1},
+        )
+    )
+    said = asyncio.run(_runtime(tmp_path, client)._resume_question())
+    assert _answered(client)["design_edits_refused"]["code"] == (
+        "design_keep_one_use_case"
+    )
+    assert "could not be applied" in said
+    assert load_design(tmp_path).pending_proposal == PROPOSAL
+
+
 def _tools(workspace, answer):
     async def approve(_question, _options):
         return answer

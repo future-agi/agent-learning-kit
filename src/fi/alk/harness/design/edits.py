@@ -34,6 +34,9 @@ class DesignEditError(ValueError):
         self.code = code
         self.message = message
 
+    def refusal(self) -> dict[str, str]:
+        return {"code": self.code, "message": self.message}
+
 
 def proposal_digest(proposal: Proposal) -> str:
     body = json.dumps(proposal.model_dump(), sort_keys=True, separators=(",", ":"))

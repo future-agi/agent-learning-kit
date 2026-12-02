@@ -124,18 +124,44 @@ def approval_question(name: str, proposal: Proposal) -> str:
     return question
 
 
+def _approves(proposal: Proposal | None, answer: str) -> bool:
+    return (
+        proposal is not None
+        and not proposal.dependencies
+        and chosen_option(answer, APPROVAL_OPTIONS) == APPROVE
+    )
+
+
+def _edited(
+    workspace: Path, design: Design, proposal: Proposal, edits: dict[str, Any]
+) -> Proposal:
+    evidence = load_evidence(workspace, design) if design.reviewed_source else None
+    return apply_edits(proposal, edits, evidence)
+
+
+def edits_refusal(
+    workspace: Path, answer: str, edits: dict[str, Any]
+) -> DesignEditError | None:
+    design = load_design(workspace)
+    proposal = design.pending_proposal
+    if proposal is None or not _approves(proposal, answer):
+        return None
+    try:
+        _edited(workspace, design, proposal, edits)
+    except DesignEditError as exc:
+        return exc
+    return None
+
+
 def settle_proposal(workspace: Path, answer: str, edits: dict[str, Any] | None = None) -> bool:
     """Settle the pending proposal with the person's answer; whether they approved it. Changes
     sent with an approval are applied first; changes that do not apply raise DesignEditError
     and leave the proposal pending."""
     design = load_design(workspace)
     proposal = design.pending_proposal
-    approved = (
-        proposal is not None and not proposal.dependencies and chosen_option(answer, APPROVAL_OPTIONS) == APPROVE
-    )
+    approved = _approves(proposal, answer)
     if approved and proposal is not None and edits is not None:
-        evidence = load_evidence(workspace, design) if design.reviewed_source else None
-        proposal = apply_edits(proposal, edits, evidence)
+        proposal = _edited(workspace, design, proposal, edits)
     update: dict[str, Any] = {"pending_proposal": None}
     if approved:
         update.update(

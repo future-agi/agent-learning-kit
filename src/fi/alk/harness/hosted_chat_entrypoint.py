@@ -1131,6 +1131,17 @@ class HostedChatRuntime:
                 shown["design_proposal"]["rule_sources"] = links
         return shown
 
+    def _edits_refused(self, said: str, edits: Any) -> dict[str, str] | None:
+        if not isinstance(edits, dict) or not self._designing():
+            return None
+        from .design.tools import edits_refusal
+
+        try:
+            refused = edits_refusal(self.workspace, said, edits)
+        except ReleaseError:
+            return None
+        return refused.refusal() if refused else None
+
     def _composing(self) -> bool:
         """A composition's chat: the suite of a prebuilt environment bound to the person's agent."""
         from .composition_edit import is_composition
@@ -3519,12 +3530,20 @@ class HostedChatRuntime:
                         )
                     # The turn carries on after the answer (a design builds for an hour), so the
                     # platform settles the question now rather than at turn_completed.
+                    refused = self._edits_refused(
+                        answered, command_payload.get("design_edits")
+                    )
                     try:
                         await self.client.emit(
                             "question_answered",
                             message_id=message_id,
                             stage=self.conversation.stage_name,
-                            payload={"reply_message_id": str(command["message_id"])},
+                            payload={
+                                "reply_message_id": str(command["message_id"]),
+                                **(
+                                    {"design_edits_refused": refused} if refused else {}
+                                ),
+                            },
                         )
                     except ConversationTransportError as exc:
                         # A platform without this event refuses it; turn_completed settles the
