@@ -39,6 +39,7 @@ import signal
 import socket
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -245,6 +246,18 @@ class EnvironmentRuntime(BaseModel):
     state: RuntimeState
     endpoints: dict[str, RuntimeEndpoint] = Field(default_factory=dict)
     metadata: dict[str, JsonValue] = Field(default_factory=dict)
+
+
+# The interpreter a bundle's harness-owned servers run on, sealed as the hosted image's path so
+# a bundle sealed on any host re-seals to the same digest.
+HARNESS_PYTHON = "/opt/alk-venv/bin/python"
+
+
+def harness_interpreter(command: list[str]) -> list[str]:
+    """Run the sealed harness interpreter, or this process's own where a host has no such path."""
+    if command and command[0] == HARNESS_PYTHON and not Path(HARNESS_PYTHON).exists():
+        return [sys.executable, *command[1:]]
+    return command
 
 
 def new_runtime_id(bundle_digest: str, world_index: int) -> str:
@@ -2936,7 +2949,7 @@ def spawn_source_process(
         )
     if resolved_user is not None:
         env["HOME"] = _declared_home(resolved_user, process)
-    command = list(process.run_command)
+    command = harness_interpreter(list(process.run_command))
     if (
         port_plan.effective_instances > 1
         or process.workspaces

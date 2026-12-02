@@ -1771,7 +1771,7 @@ def test_six_supported_shapes_produce_preflight_clean_bundle(
         proxy = next(
             process for process in plan.processes if process.name == "tool-proxy"
         )
-        assert proxy.run_command == [sys.executable, "proxy.py"]
+        assert proxy.run_command == ["/opt/alk-venv/bin/python", "proxy.py"]
     output = tmp_path / "bundle"
     first = author_bundle_v2(
         source=source, job=job, authoring=_authoring(tmp_path), output=output

@@ -2085,3 +2085,27 @@ def test_platform_build_still_requires_the_source_data_review(
     assert reviewed == [True]
     assert "invariants must be authored again" in output.err
     assert _SKIP_LINE not in output.out + output.err
+
+
+def test_a_re_seal_is_stable_across_hosts_with_different_interpreters(
+    tmp_path, monkeypatch
+) -> None:
+    """A bundle sealed on a laptop re-seals to the same digest in the Linux sandbox, whose
+    harness interpreter lives elsewhere: no host interpreter path is sealed."""
+    import sys
+
+    calls: list[str] = []
+    with pytest.MonkeyPatch.context() as laptop:
+        laptop.setattr(sys, "executable", "/Users/someone/project/.venv/bin/python")
+        source, authoring, sealed, digest = _sealed_in_memory_bundle(tmp_path, laptop, calls)
+    manifest = load_bundle_v2(sealed)
+    assert all("/Users/" not in part for process in manifest.processes
+               for part in getattr(process, "run_command", None) or [])
+    uploaded, job_path = _uploaded(tmp_path, authoring, sealed, digest)
+    monkeypatch.setattr(sys, "executable", "/opt/alk-venv/bin/python3.12")
+    _use_validator(monkeypatch, _certifying_validate(calls))
+    recertified = tmp_path / "recertified"
+
+    assert _hosted(tmp_path, monkeypatch, _argv(source, uploaded, job_path, recertified)) == 0
+
+    assert load_bundle_v2(recertified).digest == digest

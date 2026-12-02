@@ -11875,3 +11875,25 @@ def test_missing_managed_engine_binary_fails_before_provision(tmp_path, monkeypa
     assert diagnostic.code == error.code
     assert diagnostic.domain is FailureDomain.INFRASTRUCTURE
     assert not diagnostic.retryable
+
+
+def test_the_sealed_harness_interpreter_falls_back_to_this_process_only_where_missing(
+    tmp_path, monkeypatch
+) -> None:
+    import sys
+
+    from fi.alk.harness import process_runtime as runtime
+
+    command = [runtime.HARNESS_PYTHON, "server.py"]
+    monkeypatch.setattr(runtime, "HARNESS_PYTHON", str(tmp_path / "missing" / "python"))
+    assert runtime.harness_interpreter([runtime.HARNESS_PYTHON, "server.py"]) == [
+        sys.executable,
+        "server.py",
+    ]
+    present = tmp_path / "python"
+    present.write_text("", encoding="utf-8")
+    monkeypatch.setattr(runtime, "HARNESS_PYTHON", str(present))
+    assert runtime.harness_interpreter([str(present), "server.py"]) == [str(present), "server.py"]
+    # Any other command is left exactly as sealed.
+    assert runtime.harness_interpreter(command[1:]) == ["server.py"]
+    assert runtime.harness_interpreter(["node", "x.js"]) == ["node", "x.js"]

@@ -79,6 +79,7 @@ from .framework_servers import (
     serves_port_option,
 )
 from .process_runtime import NODE_TOOLCHAIN_PROBE as _NODE_TOOLCHAIN_PROBE
+from .process_runtime import HARNESS_PYTHON
 from .generated_runtime import (
     GeneratedRuntimeError,
     _python_install,
@@ -2489,7 +2490,7 @@ def _tool_proxy_process(read_actions: list[str] | None = None) -> SourceProcess:
         source_origin="bundle",
         # The ALK interpreter carries the proxy's dependencies in both local and
         # hosted runtimes; its path is not necessarily /opt/alk-venv.
-        run_command=[sys.executable, "proxy.py"],
+        run_command=[HARNESS_PYTHON, "proxy.py"],
         environment=environment,
         started_check=StartedCheck(port=True, timeout_seconds=180),
         user=ProcessUser.SVC_DOOR,
@@ -2845,7 +2846,7 @@ def _world_door_process(read_tools: list[str]) -> SourceProcess:
         name=WORLD_DOOR_PROCESS,
         working_directory="generated/world-door",
         source_origin="bundle",
-        run_command=[sys.executable, "server.py"],
+        run_command=[HARNESS_PYTHON, "server.py"],
         environment=environment,
         started_check=StartedCheck(port=True, timeout_seconds=180),
         user=ProcessUser.SVC_DOOR,
@@ -2970,7 +2971,7 @@ def _mcp_toolbox_process() -> SourceProcess:
         name="mcp-toolbox",
         working_directory="generated/mcp-toolbox",
         source_origin="bundle",
-        run_command=[sys.executable, "server.py"],
+        run_command=[HARNESS_PYTHON, "server.py"],
         environment={
             "PORT": "{{PORT_mcp-toolbox}}",
             "DATABASE_URL": "{{WORLD_DOOR_DATABASE_URL}}",
