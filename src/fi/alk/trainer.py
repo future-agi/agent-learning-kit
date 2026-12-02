@@ -620,6 +620,9 @@ def episode(
     finally:
         # The session holds a sandbox until it closes; left open, it idles until it expires.
         try:
-            client.request("POST", f"{base}/delete_session", headers=in_session)
-        except Exception:  # noqa: BLE001 - the episode's own outcome matters more than this
-            pass
+            status, _ = client.request("POST", f"{base}/delete_session", headers=in_session)
+        except Exception as exc:  # noqa: BLE001 - the episode's own outcome matters more
+            warnings.warn(f"the session could not be closed: {exc}", stacklevel=2)
+        else:
+            if status >= 400:
+                warnings.warn(f"the session could not be closed: {status}", stacklevel=2)
