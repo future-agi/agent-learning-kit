@@ -150,10 +150,11 @@ def keyed_emit(
     (``"deferred"``) — never propagates into the caller's run (R§3.5).
     """
 
-    from ._sync import sync_enabled
+    from ._contract import kill_switch_on
 
-    if not sync_enabled():
-        return {"status": "local", "trace_id": None, "reason": "reporting disabled or keys unavailable"}
+    # Callers own the key decision (they hand the keys in); only the off switch is final here.
+    if kill_switch_on():
+        return {"status": "local", "trace_id": None, "reason": "telemetry off"}
 
     try:
         provider, recorder = _build_provider(project_name, headers)

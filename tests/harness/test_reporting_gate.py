@@ -83,13 +83,31 @@ def test_invalid_mode_kill_switch_falls_back(monkeypatch, legacy, expected):
     assert _contract.kill_switch_on() is expected
 
 
-def test_repo_keys_never_build_keyed_exporter(tmp_path, monkeypatch):
-    from fi.alk.telemetry import _emit, _sync
+def _finalize_calls(tmp_path, monkeypatch):
+    from fi.alk.telemetry import _emit
+    from fi.alk.telemetry._run import run_telemetry
 
-    (tmp_path / ".env").write_text("FI_API_KEY=test-key\nFI_SECRET_KEY=test-secret\n")
-    cli._load_connection_env(tmp_path)
+    monkeypatch.setenv("ALK_TELEMETRY", "auto")  # the suite conftest queues sync locally
+    monkeypatch.setenv("AGENT_LEARNING_LEDGER_PATH", str(tmp_path / "ledger"))
     calls = []
-    monkeypatch.setattr(_emit, "_build_provider", lambda *args: calls.append(True))
-    assert not _sync.sync_enabled()
-    _emit.keyed_emit(span_name="test", root_attrs={}, project_name="test", headers={})
-    assert calls == []
+    monkeypatch.setattr(_emit, "keyed_emit", lambda **kw: calls.append(kw) or {"status": "local", "trace_id": None})
+    with run_telemetry(kind="simulate", name="gate"):
+        pass
+    return calls
+
+
+def test_repo_keys_never_reach_the_run_exporter(tmp_path, monkeypatch):
+    monkeypatch.delenv("FI_API_KEY", raising=False)
+    monkeypatch.delenv("FI_SECRET_KEY", raising=False)
+    source = tmp_path / "agent"
+    source.mkdir()
+    (source / ".env").write_text("FI_API_KEY=test-key\nFI_SECRET_KEY=test-secret\n")
+    cli._load_connection_env(source)
+    assert _finalize_calls(tmp_path, monkeypatch) == []
+
+
+def test_shell_keys_reach_the_run_exporter(tmp_path, monkeypatch):
+    monkeypatch.setenv("FI_API_KEY", "shell-key")
+    monkeypatch.setenv("FI_SECRET_KEY", "shell-secret")
+    monkeypatch.delenv("ALK_REPOSITORY_ENV_NAMES", raising=False)
+    assert len(_finalize_calls(tmp_path, monkeypatch)) == 1
