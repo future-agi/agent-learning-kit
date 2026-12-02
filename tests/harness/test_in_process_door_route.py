@@ -4,11 +4,16 @@ the agent runs on an environment it was not built for and its own backend is not
 from __future__ import annotations
 
 import asyncio
+import importlib.machinery
 import json
 import socket
+import subprocess
+import sys
 import threading
 import time
+import types
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -154,3 +159,103 @@ def test_a_streaming_tool_is_refused_in_route_mode_and_its_body_never_runs(monke
     with pytest.raises(bootstrap.ToolRefused, match="streams its answer"):
         asyncio.run(drain())
     assert ran == []
+
+
+@pytest.mark.parametrize(("route", "ran"), [("mcp", False), ("", True)])
+def test_a_door_that_cannot_install_stops_a_routed_agent_before_its_tool_runs(
+    tmp_path, route, ran
+):
+    """Under route mode a hook that cannot put the door in place stops the process, so
+    the tool's own body never runs; without route mode the agent runs as before."""
+    hook = tmp_path / "hook"
+    hook.mkdir()
+    harness = Path(bootstrap.__file__).parent
+    (hook / "sitecustomize.py").write_bytes(
+        (harness / "livekit_tool_trace_bootstrap.py").read_bytes()
+    )
+    (hook / "in_process_door_bootstrap.py").write_text(
+        "def install():\n    raise RuntimeError('no door')\n"
+    )
+    app = tmp_path / "app"
+    app.mkdir()
+    (app / "agent.py").write_text(
+        "def lookup_order(order_id):\n    print('body ran')\n    return order_id\n\n"
+        "if __name__ == '__main__':\n    lookup_order('W1')\n"
+    )
+    bound = [{"name": "lookup_order", "module": "agent", "callable": "lookup_order"}]
+    env = {
+        "PATH": "/usr/bin:/bin",
+        "PYTHONPATH": str(hook),
+        "ALK_WORLD_DOOR_URL": "http://127.0.0.1:1",
+        "ALK_WORLD_DOOR_ROUTE": route,
+        "ALK_WORLD_DOOR_BINDINGS": json.dumps(bound),
+    }
+    done = subprocess.run(
+        [sys.executable, "-m", "agent"],
+        cwd=app,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert ("body ran" in done.stdout) is ran, done.stderr
+    assert (done.returncode == 0) is ran, done.stderr
+
+
+class _Sourceless:
+    """A loader that has the module's code but not its source."""
+
+    def get_source(self, name: str) -> str | None:
+        return None
+
+    def get_code(self, name: str) -> str:
+        return "the module's own code"
+
+    def get_filename(self, name: str) -> str:
+        return f"{name}.py"
+
+
+class _OneToolMadeByAFactory(_Sourceless):
+    def get_source(self, name: str) -> str | None:
+        return (
+            "def lookup_order(order_id):\n    return order_id\n\n"
+            "start_return = (lambda: lambda order_id: order_id)()\n"
+        )
+
+
+def test_a_module_run_as_main_with_a_tool_the_door_misses_is_not_run_in_route_mode(
+    monkeypatch,
+):
+    """Run as `__main__`, a tool the door's decorator cannot reach is never wrapped:
+    under route mode the module is not run; without it, the module runs as before."""
+    targets = {"lookup_order": "lookup_order"}
+    monkeypatch.setattr(bootstrap, "ROUTE", "mcp")
+    with pytest.raises(ImportError, match="lookup_order"):
+        bootstrap._DoorLoader(_Sourceless(), targets).get_code("agent")
+    both = {**targets, "start_return": "start_return"}
+    with pytest.raises(ImportError, match="start_return"):
+        bootstrap._DoorLoader(_OneToolMadeByAFactory(), both).get_code("agent")
+
+    monkeypatch.setattr(bootstrap, "ROUTE", "")
+    loader = bootstrap._DoorLoader(_Sourceless(), targets)
+    assert loader.get_code("agent") == "the module's own code"
+
+
+def test_a_bound_module_the_door_cannot_read_is_not_loaded_in_route_mode(monkeypatch):
+    """A module whose loader cannot give its source would load without the door:
+    under route mode it is not loaded, and without it it loads as before."""
+    spec = importlib.machinery.ModuleSpec("agent", object())
+    path_finder = types.SimpleNamespace(find_spec=lambda name, path=None: spec)
+    monkeypatch.setattr(
+        bootstrap,
+        "importlib",
+        types.SimpleNamespace(machinery=types.SimpleNamespace(PathFinder=path_finder)),
+    )
+    finder = bootstrap._DoorFinder({"agent": {"lookup_order": "lookup_order"}})
+
+    monkeypatch.setattr(bootstrap, "ROUTE", "mcp")
+    with pytest.raises(ImportError, match="agent"):
+        finder.find_spec("agent")
+
+    monkeypatch.setattr(bootstrap, "ROUTE", "")
+    assert finder.find_spec("agent") is spec

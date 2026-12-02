@@ -2162,8 +2162,12 @@ def _code_agent_process(
     the agent's own backend, which is not in this world, is never called. Every one of the
     binding's `agent_tools` must be one the door stands in front of: a tool it cannot route would
     run its own body against the customer's systems, so the agent is refused instead."""
+    from types import SimpleNamespace
+
     from .bundle_author_v2 import (
+        WORLD_DOOR_PROCESS,
         BundleAuthorError,
+        door_unreached_tools,
         in_process_door_bindings,
         resolve_environment_plan,
         run_bound_script_as_module,
@@ -2220,6 +2224,28 @@ def _code_agent_process(
             "these tools of the agent can't be routed to the world, so they would run their own "
             f"code against your systems: {', '.join(unrouted)}",
         )
+    run_command = run_bound_script_as_module(
+        control.run_command, bound, control.environment
+    )
+    # A module the command still starts by its file path runs as `__main__`, out of
+    # the door's reach. The door stands inside the agent's process here, so the plan
+    # has no door process of its own: one is named for the check.
+    unreached = door_unreached_tools(
+        [
+            control.model_copy(update={"run_command": run_command}),
+            SimpleNamespace(name=WORLD_DOOR_PROCESS),
+        ],
+        control.name,
+        entrypoints,
+        language,
+    )
+    if unreached:
+        raise ReleaseError(
+            "compose_agent_tools_unbound",
+            "these tools of the agent are defined in the file it is started from, so "
+            "they can't be routed to the world and would run their own code against "
+            f"your systems: {', '.join(sorted(unreached))}",
+        )
     environment = {
         **control.environment,
         "ALK_WORLD_DOOR_URL": f"{{{{{WORLD_MCP_CAPABILITY.upper()}_URL}}}}",
@@ -2232,9 +2258,7 @@ def _code_agent_process(
     control = control.model_copy(
         update={
             "environment": environment,
-            "run_command": run_bound_script_as_module(
-                control.run_command, bound, control.environment
-            ),
+            "run_command": run_command,
             "depends_on": [WORLD_MCP],
         }
     )

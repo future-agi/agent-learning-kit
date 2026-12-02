@@ -668,6 +668,102 @@ def test_a_code_agent_with_a_tool_the_door_cant_route_is_not_composed(tmp_path):
     assert process.environment["ALK_WORLD_DOOR_ROUTE"] == "mcp"
 
 
+@pytest.mark.parametrize(
+    ("command", "module", "safe_path"),
+    [
+        (["python", "./app.py"], "app", False),
+        (["python", "src/app.py"], "src.app", False),
+        # The working directory kept off the path: not started as a module.
+        (["python", "app.py"], "app", True),
+        # A shell given the command in a cluster of short options.
+        (["bash", "-lc", "python ./app.py"], "app", False),
+        (["sh", "-ec", "python src/app.py"], "src.app", False),
+    ],
+)
+def test_a_code_agent_whose_tools_are_in_the_file_it_starts_is_not_composed(
+    tmp_path, command, module, safe_path
+):
+    """A file started by its path runs as `__main__`, where the door never reaches the
+    tools it defines: they would run their own bodies, so compose names them and
+    refuses."""
+    from fi.alk.harness.job import HarnessJob
+    from fi.alk.harness.releases import _code_agent_process
+
+    source = tmp_path / "source"
+    script = source / command[-1].split()[-1]
+    script.parent.mkdir(parents=True)
+    (source / "requirements.txt").write_text("fastapi\n", encoding="utf-8")
+    script.write_text("async def lookup_order(args):\n    pass\n", encoding="utf-8")
+    if safe_path:
+        (source / "alk.yaml").write_text(
+            'runtime:\n  environment:\n    PYTHONSAFEPATH: "1"\n', encoding="utf-8"
+        )
+    job = HarnessJob(
+        job_id="j",
+        run_id="r",
+        execution="hosted",
+        runtime={"isolation": "dedicated_vm"},
+        source={"kind": "archive", "archive_artifact_id": "source-id"},
+        agent={"connector": "mcp_client", "config": {"name": "n"}},
+    )
+    code_agent = {
+        "runtime": {**_CODE_AGENT_RUNTIME, "command": command},
+        "tool_entrypoints": [
+            {
+                "mode": "import",
+                "tool": "lookup_order",
+                "module": module,
+                "callable": "lookup_order",
+            },
+        ],
+    }
+    with pytest.raises(ReleaseError) as refused:
+        _code_agent_process(source, job, code_agent, ["lookup_order"])
+    assert refused.value.code == "compose_agent_tools_unbound"
+    assert "lookup_order" in refused.value.detail
+
+
+@pytest.mark.parametrize(
+    "command",
+    [["python", "app.py"], ["bash", "-lc", "python app.py"]],
+)
+def test_a_code_agent_started_as_a_module_from_a_bare_script_is_still_composed(
+    tmp_path, command
+):
+    """`python app.py` with its tools in `app` starts as `python -m app`, which the
+    door reaches, so the agent is composed."""
+    from fi.alk.harness.job import HarnessJob
+    from fi.alk.harness.releases import _code_agent_process
+
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "requirements.txt").write_text("fastapi\n", encoding="utf-8")
+    (source / "app.py").write_text(
+        "async def lookup_order(args):\n    pass\n", encoding="utf-8"
+    )
+    job = HarnessJob(
+        job_id="j",
+        run_id="r",
+        execution="hosted",
+        runtime={"isolation": "dedicated_vm"},
+        source={"kind": "archive", "archive_artifact_id": "source-id"},
+        agent={"connector": "mcp_client", "config": {"name": "n"}},
+    )
+    code_agent = {
+        "runtime": {**_CODE_AGENT_RUNTIME, "command": command},
+        "tool_entrypoints": [
+            {
+                "mode": "import",
+                "tool": "lookup_order",
+                "module": "app",
+                "callable": "lookup_order",
+            },
+        ],
+    }
+    process, _, _ = _code_agent_process(source, job, code_agent, ["lookup_order"])
+    assert not any("app.py" in part for part in process.run_command)
+
+
 def test_a_code_agent_whose_tools_run_nowhere_in_its_process_is_not_composed(tmp_path):
     """Routing needs a tool the agent runs in its own process: an agent whose tools are all served
     elsewhere has nothing the door can answer, and compose says so instead of running its backend."""

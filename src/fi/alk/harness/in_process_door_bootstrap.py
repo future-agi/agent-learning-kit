@@ -393,11 +393,21 @@ class _DoorLoader(importlib.abc.Loader):
     def get_code(self, name: str) -> Any:
         """The module's code with the door on its tools, for `python -m <module>`: runpy runs the code itself, in
         `__main__`, so the decorator is found among the builtins."""
+        decorated: set[str] = set()
         try:
             source = self.original.get_source(name)
-            tree = decorate_source(source, self.targets) if source else None
+            if source:
+                tree, decorated = _decorate(source, self.targets)
+            else:
+                tree = None
         except Exception:  # noqa: BLE001 - unreadable or unparseable: the module runs as without a door
             tree = None
+        if ROUTE == "mcp" and decorated != set(self.targets):
+            # Run as `__main__`, a tool the decorator missed is never wrapped by
+            # attribute, and under route mode its body would call the agent's own
+            # backend: the module is not run.
+            missed = ", ".join(sorted(set(self.targets) - decorated))
+            raise ImportError(f"the world's door cannot reach {missed}", name=name)
         if tree is None:
             return self.original.get_code(name)
         setattr(builtins, DECORATOR, door)
@@ -415,7 +425,15 @@ class _DoorFinder(importlib.abc.MetaPathFinder):
         if not targets:
             return None
         spec = importlib.machinery.PathFinder.find_spec(fullname, path)
-        if spec is None or spec.loader is None or not hasattr(spec.loader, "get_source"):
+        if spec is None or spec.loader is None:
+            return spec
+        if not hasattr(spec.loader, "get_source"):
+            if ROUTE == "mcp":
+                # Loaded as it is, under route mode its tools would call the agent's
+                # own backend: it is not loaded.
+                raise ImportError(
+                    f"the world's door cannot read {fullname}", name=fullname
+                )
             return spec
         spec.loader = _DoorLoader(spec.loader, targets)
         return spec

@@ -2724,6 +2724,15 @@ def in_process_door_bindings(
 _SCRIPT_RUN = r"(?<![^\s'\"])((?:\S*/)?python[0-9.]*)\s+({stem})\.py(?=[\s'\"]|$)"
 
 
+def _runs_shell_command(command: Sequence[str]) -> bool:
+    """`sh -c "..."` or `bash -lc "..."`: a shell given its command as the next arg,
+    by `-c` alone or in a cluster of short options."""
+    if len(command) < 3 or Path(command[0]).name not in {"sh", "bash"}:
+        return False
+    flag = command[1]
+    return flag.startswith("-") and not flag.startswith("--") and "c" in flag[1:]
+
+
 def run_bound_script_as_module(
     command: list[str], bound: list[dict[str, str]], environment: dict[str, str] | None = None
 ) -> list[str]:
@@ -2741,7 +2750,7 @@ def run_bound_script_as_module(
         script = command[index + 1]
         if Path(part).name.startswith("python") and script.endswith(".py") and script[:-3] in stems:
             return [*command[: index + 1], "-m", script[:-3], *command[index + 2 :]]
-    if len(command) >= 3 and Path(command[0]).name in {"sh", "bash"} and command[1] == "-c":
+    if _runs_shell_command(command):
         for stem in sorted(stems):
             shelled = re.sub(_SCRIPT_RUN.format(stem=re.escape(stem)), rf"\1 -m {stem}", command[2])
             if shelled != command[2]:
@@ -2756,7 +2765,7 @@ def _modules_started_as_scripts(command: Sequence[str], bound: list[dict[str, st
     """The bound modules the command starts by their file path: run as `__main__`, never imported, out of the door's
     reach."""
     parts = list(command)
-    if len(parts) >= 3 and Path(parts[0]).name in {"sh", "bash"} and parts[1] == "-c":
+    if _runs_shell_command(parts):
         try:
             parts = [*parts[:2], *shlex.split(parts[2])]
         except ValueError:

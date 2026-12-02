@@ -419,6 +419,9 @@ def test_a_script_started_by_its_path_is_started_as_a_module_so_the_door_reaches
     assert run_bound_script_as_module(["sh", "-c", "PORT=$PORT_x exec python agent.py"], bound) == [
         "sh", "-c", "PORT=$PORT_x exec python -m agent",
     ]
+    assert run_bound_script_as_module(["bash", "-lc", "python agent.py"], bound) == [
+        "bash", "-lc", "python -m agent",
+    ]
     # Nothing bound in the script, a script in a folder, or a server that imports the module: left as they are.
     assert run_bound_script_as_module(["python", "server.py"], bound) == ["python", "server.py"]
     assert run_bound_script_as_module(["python", "src/agent.py"], bound) == ["python", "src/agent.py"]
