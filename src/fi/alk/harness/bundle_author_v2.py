@@ -4182,7 +4182,11 @@ def resolve_environment_plan(
         # spans are read too, in every job process the worker starts, for the hand-offs between its agents. A tool call
         # both report is counted once (`collect_seam_calls`).
         trace_environment = {"ALK_OBSERVE_FRAMEWORKS": "1"}
-    elif (is_callback or is_graph) and not voice and runtime_model.language.lower() in {"", "python", "py"}:
+    elif (
+        (is_callback or is_graph)
+        and not voice
+        and runtime_model.language.lower() in {"", "python", "py"}
+    ):
         # A callback or `langgraph.json` agent with no runtime command: its framework spans are switched on here. The
         # marker tells the reader that a span is a call only where no other source recorded one, and keeps the
         # tracer's bindings.
