@@ -5723,50 +5723,50 @@ def test_the_same_word_outside_a_python_call_stays_a_setting(
 @pytest.mark.parametrize(
     "text, line",
     [
-        pytest.param('p.a("--x", metavar="PASSWORD", default="hunter2")\n', 1, id="1"),
-        pytest.param('p.a("--x", metavar="KEY", default="hunter2")\n', 1, id="2"),
-        pytest.param('p.a("--x", metavar="DB_URL", default="hunter2")\n', 1, id="3"),
-        pytest.param('p.a("--x", metavar="API_TOKEN", default="hunter2")\n', 1, id="4"),
-        pytest.param('p.a("--x", metavar=r"PASSWORD", default="hunter2")\n', 1, id="5"),
+        pytest.param('p.a("--x", metavar="PASSWORD", default="value-9")\n', 1, id="1"),
+        pytest.param('p.a("--x", metavar="KEY", default="value-9")\n', 1, id="2"),
+        pytest.param('p.a("--x", metavar="DB_URL", default="value-9")\n', 1, id="3"),
+        pytest.param('p.a("--x", metavar="API_TOKEN", default="value-9")\n', 1, id="4"),
+        pytest.param('p.a("--x", metavar=r"PASSWORD", default="value-9")\n', 1, id="5"),
         pytest.param(
-            'p.a(\n    "--x",\n    metavar="PASSWORD", default="hunter2",\n)\n',
+            'p.a(\n    "--x",\n    metavar="PASSWORD", default="value-9",\n)\n',
             3,
             id="6",
         ),
         pytest.param(
-            'p.a("--x", type=lambda s: s, metavar="PASSWORD", default="hunter2")\n',
+            'p.a("--x", type=lambda s: s, metavar="PASSWORD", default="value-9")\n',
             1,
             id="7",
         ),
         pytest.param(
-            'p.a("--x", metavar="PASSWORD", default="hunter2", help="a\\tb")\n', 1, id="8"
+            'p.a("--x", metavar="PASSWORD", default="value-9", help="a\\tb")\n', 1, id="8"
         ),
         pytest.param(
-            'p.a("--x", metavar="PASSWORD", default="hunter2", help="""a b""")\n',
+            'p.a("--x", metavar="PASSWORD", default="value-9", help="""a b""")\n',
             1,
             id="9",
         ),
         pytest.param(
-            'p.a("--x", metavar="PASSWORD", default="hunter2", help="a # b")\n', 1, id="10"
+            'p.a("--x", metavar="PASSWORD", default="value-9", help="a # b")\n', 1, id="10"
         ),
         pytest.param(
-            'p.a("--x", metavar="PASSWORD", default="hunter2", help=f"{a} b")\n',
+            'p.a("--x", metavar="PASSWORD", default="value-9", help=f"{a} b")\n',
             1,
             id="11",
         ),
         pytest.param(
-            'typer.Option[str]("--x", metavar="PASSWORD", default="hunter2")\n', 1, id="12"
+            'typer.Option[str]("--x", metavar="PASSWORD", default="value-9")\n', 1, id="12"
         ),
     ],
 )
 def test_no_model_is_saved_beside_these_words(request, tmp_path, root, text, line):
     assert_parses(request, text)
     model, told = submitted(
-        tmp_path, root, text, {"name": "hunter2"}, {"name": "hunter2"}, line=line
+        tmp_path, root, text, {"name": "value-9"}, {"name": "value-9"}, line=line
     )
 
     assert model is None
-    assert all("hunter2" not in one for one in told)
+    assert all("value-9" not in one for one in told)
 
 
 def _on_and_off(monkeypatch, root, text, line):
@@ -7161,31 +7161,30 @@ _DEEPEST = 9000 if _ON_312 else 500
         ),
     ],
 )
-def test_a_crafted_python_file_at_the_size_read_is_checked_in_time(root, text):
+def test_a_large_python_file_at_the_size_read_is_checked_in_time(root, text):
     """Measured against the parse of the same text, as the next row is. No commit has been seen
     failing the ratio: it guards what the parse costs from growing in the check."""
-    (root / "crafted.py").write_text(text, encoding="utf-8")
-    model = {"name": "gpt-4o", "setting": "OPENAI_MODEL", "path": "crafted.py", "line": 1}
+    (root / "large.py").write_text(text, encoding="utf-8")
+    model = {"name": "gpt-4o", "setting": "OPENAI_MODEL", "path": "large.py", "line": 1}
 
     parse = min(_took(lambda: parsed(text)) for _ in range(3))
     check = min(checked(root, model)[2] for _ in range(3))
 
     assert len(text.encode()) <= LARGEST_PARSED_MODULE
     # Read with the parser, not refused before it: the answer is the parse's.
-    assert checked(root, model)[0] == [not_looked_up("OPENAI_MODEL", 1, "crafted.py")]
+    assert checked(root, model)[0] == [not_looked_up("OPENAI_MODEL", 1, "large.py")]
     assert check < 20 * parse
 
 
 def test_a_line_of_shown_words_costs_about_what_its_parse_does(root):
-    # Measured against the parse of the same text, so a slower machine moves both alike.
     text = _up_to_the_size("import os\nx = [", 'f(metavar="É"), ', f" {_CALL}]\n")
-    (root / "crafted.py").write_text(text, encoding="utf-8")
-    model = {"name": "gpt-4o", "setting": "OPENAI_MODEL", "path": "crafted.py", "line": 2}
+    (root / "large.py").write_text(text, encoding="utf-8")
+    model = {"name": "gpt-4o", "setting": "OPENAI_MODEL", "path": "large.py", "line": 2}
 
     parse = min(_took(lambda: parsed(text)) for _ in range(3))
     check = min(checked(root, model)[2] for _ in range(3))
 
-    assert checked(root, model)[0] == [not_looked_up("OPENAI_MODEL", 2, "crafted.py")]
+    assert checked(root, model)[0] == [not_looked_up("OPENAI_MODEL", 2, "large.py")]
     assert check < 10 * parse
 
 
