@@ -7164,11 +7164,13 @@ _DEEPEST = 9000 if _ON_312 else 500
 def test_a_crafted_python_file_at_the_size_read_is_checked_in_time(root, text):
     (root / "crafted.py").write_text(text, encoding="utf-8")
 
-    _, _, took = checked(
+    problems, _, took = checked(
         root, {"name": "gpt-4o", "setting": "OPENAI_MODEL", "path": "crafted.py", "line": 1}
     )
 
     assert len(text.encode()) <= LARGEST_PARSED_MODULE
+    # Read with the parser, not refused before it: the time is the parse's.
+    assert problems == [not_looked_up("OPENAI_MODEL", 1, "crafted.py")]
     assert took < BLOCK_SCAN_SECONDS
 
 
