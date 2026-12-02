@@ -83,43 +83,111 @@ def test_a_line_that_cannot_be_sent_is_named_not_raised() -> None:
     assert lines.errors == ["caller_line:RuntimeError"]
 
 
-def test_only_a_reply_after_the_callers_first_line_counts() -> None:
-    heard = {"turns": 1}  # the agent's greeting, before any line of ours
+def _send_lines(lines: CallerLineSender, *texts: str, between=None) -> CallerLineSender:
+    """Delivers each line in turn; ``between`` runs after each delivery."""
 
-    async def send(_text: str) -> None:
-        pass
+    async def exercise() -> None:
+        for text in texts:
+            lines.on_item_added(_item_added("assistant", text))
+            await asyncio.gather(*lines.tasks)
+            if between is not None:
+                between(lines)
 
-    async def exercise() -> CallerLineSender:
-        lines = CallerLineSender(send, heard=lambda: heard["turns"])
-        assert lines.answered() is False
-        lines.on_item_added(_item_added("assistant", "Hi, I'd like a table."))
-        await asyncio.gather(*lines.tasks)
-        return lines
+    asyncio.run(exercise())
+    return lines
 
-    lines = asyncio.run(exercise())
 
+async def _sent(_text: str) -> None:
+    pass
+
+
+def _clock(*times: float):
+    return iter(times).__next__
+
+
+def test_only_a_turn_begun_after_the_callers_first_line_answers_it() -> None:
+    opened = [5.0]  # the agent's greeting began before our first line, at 10
+    lines = CallerLineSender(_sent, opened=lambda: opened, clock=_clock(10.0))
     assert lines.answered() is False
-    heard["turns"] = 2
+
+    _send_lines(lines, "Hi, I'd like a table.")
+    assert lines.answered() is False and lines.answered_once() is False
+
+    opened.append(12.0)
     assert lines.answered() is True
 
 
 def test_a_line_that_was_never_sent_hears_no_reply() -> None:
-    heard = {"turns": 0}
-
     async def send(_text: str) -> None:
-        heard["turns"] += 1
         raise RuntimeError("room closed")
 
-    async def exercise() -> CallerLineSender:
-        lines = CallerLineSender(send, heard=lambda: heard["turns"])
-        lines.on_item_added(_item_added("assistant", "Hello?"))
-        await asyncio.gather(*lines.tasks)
-        return lines
+    lines = _send_lines(
+        CallerLineSender(send, opened=lambda: [1.0, 2.0, 3.0]), "Hello?"
+    )
 
-    lines = asyncio.run(exercise())
-    heard["turns"] = 3
+    assert lines.delivered == [] and lines.answered() is False
+    assert lines.errors == ["caller_line:RuntimeError"]
 
+
+def test_a_greeting_after_our_first_line_and_nothing_after_the_next_is_in_doubt() -> (
+    None
+):
+    for state in (lambda: "listening", lambda: None):
+        lines = CallerLineSender(
+            _sent, opened=lambda: [12.0], state=state, clock=_clock(10.0, 20.0)
+        )
+        _send_lines(lines, "Hello?", "I'd like a table for two.")
+        assert lines.answered() is False and lines.answered_once() is True
+
+
+def test_a_greeting_in_two_pieces_answers_one_line_once() -> None:
+    lines = CallerLineSender(
+        _sent,
+        opened=lambda: [12.0, 14.0],
+        state=lambda: "listening",
+        clock=_clock(10.0, 20.0),
+    )
+    _send_lines(lines, "Hello?", "I'd like a table for two.")
+    assert lines.answered() is False and lines.answered_once() is True
+
+
+def test_one_answer_then_the_state_leaving_listening_takes_our_line() -> None:
+    lines = CallerLineSender(
+        _sent,
+        opened=lambda: [12.0],
+        state=lambda: "listening",
+        clock=_clock(10.0, 20.0),
+    )
+    # The agent was speaking between our lines: that does not say it took the second one.
+    _send_lines(lines, "Hello?", between=lambda one: one.note_state("speaking"))
+    _send_lines(lines, "I'd like a table for two.")
     assert lines.answered() is False
+
+    lines.note_state("thinking")
+    assert lines.answered() is True and lines.answered_once() is False
+
+
+def test_a_state_not_listening_when_our_line_went_proves_nothing() -> None:
+    lines = CallerLineSender(
+        _sent, opened=lambda: [12.0], state=lambda: "speaking", clock=_clock(10.0, 20.0)
+    )
+    _send_lines(lines, "Hello?", "I'd like a table for two.")
+    lines.note_state("thinking")
+    assert lines.answered() is False and lines.answered_once() is True
+
+
+def test_two_lines_answered_take_text_whatever_follows() -> None:
+    lines = CallerLineSender(
+        _sent, opened=lambda: [12.0, 22.0], clock=_clock(10.0, 20.0, 30.0)
+    )
+    _send_lines(lines, "Hello?", "A table for two.", "Tonight at seven?")
+    assert lines.answered() is True
+
+
+def test_one_line_answered_with_the_agent_speaking_last_takes_text() -> None:
+    lines = CallerLineSender(_sent, opened=lambda: [22.0], clock=_clock(10.0, 20.0))
+    _send_lines(lines, "Hello?", "A table for two.")
+    assert lines.answered() is True
 
 
 def test_a_line_still_being_sent_at_the_end_is_cancelled_and_named() -> None:

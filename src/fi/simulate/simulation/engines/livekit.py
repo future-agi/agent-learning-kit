@@ -131,6 +131,7 @@ from fi.simulate.simulation.engines.livekit_text import (
     NO_AUDIO_TRACK,
     NO_REPLY,
     NO_REPLY_MESSAGE,
+    ONE_ANSWER_MESSAGE,
     TEXT_REHEARSAL,
     UNSUPPORTED_TRANSPORT,
     CallerLineSender,
@@ -2068,6 +2069,8 @@ class LiveKitEngine(BaseEngine):
         # chat context. These are merged into the report so the trailing target
         # turn is never lost.
         captured_target_turns: list[dict[str, Any]] = []
+        # Text rehearsal: when each captured agent turn began, to tell a reply from a greeting.
+        target_turns_opened: list[float] = []
         # Bridged targets reach the simulator only through its STT. A segment that
         # turns final while the session closes is never committed to its history,
         # so the final segments are kept here to restore that trailing text.
@@ -2465,9 +2468,16 @@ class LiveKitEngine(BaseEngine):
                     lambda text: room.local_participant.send_text(
                         text, topic=CHAT_TOPIC
                     ),
-                    heard=lambda: len(captured_target_turns),
+                    opened=lambda: target_turns_opened,
+                    state=target_agent_state,
                 )
                 session.on("conversation_item_added", caller_lines.on_item_added)
+                room.on(
+                    "participant_attributes_changed",
+                    lambda changed, one: _note_target_state(
+                        caller_lines, target, changed, one
+                    ),
+                )
             if barge_in_selected:
                 caller_barge_in = CallerBargeIn(
                     session=session,
@@ -2942,6 +2952,7 @@ class LiveKitEngine(BaseEngine):
                         session,
                         conversation_ended=conversation_ended,
                         captured_target_turns=captured_target_turns,
+                        turns_opened=target_turns_opened if text_rehearsal else None,
                         transcription_errors=transcription_errors,
                         opening_turn=(
                             opening_turn and conversation_direction == "agent_first"
@@ -3846,6 +3857,7 @@ async def _forward_target_transcription(
     *,
     conversation_ended: "asyncio.Event | None" = None,
     captured_target_turns: list[dict[str, Any]] | None = None,
+    turns_opened: list[float] | None = None,
     transcription_errors: list[str] | None = None,
     opening_turn: bool = False,
     opening_preamble_detected: asyncio.Event | None = None,
@@ -3887,6 +3899,8 @@ async def _forward_target_transcription(
         # paused"), so a closing delivered after the simulator is done never
         # reaches the chat context. This list is merged into the report so the
         # trailing target turn survives regardless of session state.
+        if turns_opened is not None:
+            turns_opened.append(started_at)
         if captured_target_turns is not None:
             captured_target_turns.append(
                 {"content": transcript}
@@ -5495,13 +5509,23 @@ def _text_rehearsal_end(
         )
     if replied:
         return None
+    words = ONE_ANSWER_MESSAGE if caller_lines.answered_once() else NO_REPLY_MESSAGE
     return _failure_outcome(
         TestCaseStatus.FAILED,
         FailureStage.RUNNING,
         NO_REPLY,
-        f"{NO_REPLY_MESSAGE} Lines of ours sent: {sent}.",
+        f"{words} Lines of ours sent: {sent}.",
         details={"caller_lines_sent": sent},
     )
+
+
+def _note_target_state(
+    caller_lines: CallerLineSender, target: Any, changed, participant
+) -> None:
+    """Passes each change of the agent's published state to our caller's lines (heard by event)."""
+    if target is not None and participant.identity == target.identity:
+        if AGENT_STATE_ATTRIBUTE in changed:
+            caller_lines.note_state(changed[AGENT_STATE_ATTRIBUTE])
 
 
 def _final_messages(

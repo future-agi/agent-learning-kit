@@ -60,6 +60,12 @@ NO_REPLY_MESSAGE = (
     "reads text from the room's chat. On ours, check that our caller is the participant the "
     "agent is linked to."
 )
+ONE_ANSWER_MESSAGE = (
+    "In text rehearsal one reply came from the agent, then nothing after the caller's next line. "
+    "The agent may not take text, and that reply may have been its own greeting; or it may have "
+    "stopped answering. On the agent's side, check that its room input has text input on and "
+    "that its LiveKit Agents version reads text from the room's chat."
+)
 NO_AUDIO_TRACK = (
     " In text rehearsal the agent must still publish an audio track: an agent with its audio "
     "output off cannot be rehearsed yet."
@@ -84,25 +90,58 @@ def without_timings(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
 class CallerLineSender:
     """Sends each finished line of the simulated caller to the room's chat topic.
 
-    ``heard`` counts the agent's turns so far: only a turn after our first line that reached the
-    room is a reply to us (a greeting is not).
+    A line is delivered when its send returns. ``opened`` gives the times the agent's turns began
+    (their transcription streams opened), on the same clock. A line is answered when an agent turn
+    began after it was delivered and before our next line was: pieces of one turn answer it once,
+    and a turn begun before our first line (a greeting) answers nothing. ``state`` reads the
+    agent's published state; ``note_state`` hears each change of it.
     """
 
     def __init__(
         self,
         send: Callable[[str], Awaitable[Any]],
-        heard: Callable[[], int] = lambda: 0,
+        opened: Callable[[], list[float]] = list,
+        state: Callable[[], str | None] = lambda: None,
+        clock: Callable[[], float] = time.time,
     ) -> None:
         self._send = send
-        self._heard = heard
-        self._heard_before_first_line: int | None = None
+        self._opened = opened
+        self._state = state
+        self._clock = clock
+        self._left_listening = 0
+        self._last_line: tuple[bool, int] = (False, 0)
+        self.delivered: list[float] = []
         self.tasks: set[asyncio.Task[Any]] = set()
         self.errors: list[str] = []
         self.sent = 0
 
+    def note_state(self, state: str | None) -> None:
+        if state != "listening":
+            self._left_listening += 1
+
+    def _answers(self) -> tuple[int, bool]:
+        opened = self._opened()
+        ends = [*self.delivered[1:], float("inf")]
+        answered = sum(
+            any(at < o < end for o in opened) for at, end in zip(self.delivered, ends)
+        )
+        return answered, bool(self.delivered) and any(
+            o > self.delivered[-1] for o in opened
+        )
+
     def answered(self) -> bool:
-        first = self._heard_before_first_line
-        return first is not None and self._heard() > first
+        """The agent took our text: two lines answered, or one and the agent spoke last, or one
+        and its state left listening after our last line, having been listening when it went."""
+        answered, spoke_last = self._answers()
+        listening, left = self._last_line
+        return answered > 1 or (
+            answered == 1
+            and (spoke_last or (listening and self._left_listening > left))
+        )
+
+    def answered_once(self) -> bool:
+        """One line answered, and nothing shows the agent took our text."""
+        return self._answers()[0] == 1 and not self.answered()
 
     async def settle(self, timeout: float) -> None:
         """Waits for lines still being sent; one not sent by then is cancelled and named."""
@@ -124,12 +163,13 @@ class CallerLineSender:
         task.add_done_callback(self.tasks.discard)
 
     async def _deliver(self, text: str) -> None:
-        heard = self._heard()
+        # The state is read as the send starts, so a change while it is under way counts.
+        listening, left = self._state() == "listening", self._left_listening
         try:
             await self._send(text)
             self.sent += 1
-            if self._heard_before_first_line is None:
-                self._heard_before_first_line = heard
+            self.delivered.append(self._clock())
+            self._last_line = (listening, left)
         except Exception as exc:  # noqa: BLE001 - a lost line ends as no reply, with its cause here
             self.errors.append(f"caller_line:{type(exc).__name__}")
 
