@@ -1363,13 +1363,14 @@ def _characters(line: str) -> list[int]:
 
 
 def _named_elsewhere(lines: list[str], heads: list[range], shown) -> set[str]:
-    """The names on the lines of ``heads`` that don't stand where a call shows them."""
+    """The names on the lines of ``heads`` that don't stand where a call shows them, and every
+    credential's name: a credential's default is never a model, shown or not."""
     numbers = sorted({number for head in heads for number in head if number <= len(lines)})
     return {
         found.group()
         for number in numbers
         for found in _ANY_CASE_NAME.finditer(lines[number - 1])
-        if (number, found.start()) not in shown
+        if (number, found.start()) not in shown or names_a_credential(found.group())
     }
 
 
@@ -1919,6 +1920,8 @@ def model_problems(
                 start = model.line - outer[:shift].count("\n")
                 heads.append(range(start, start + outer.count("\n") + 1))
             elsewhere = _named_elsewhere(lines, heads, shown)
+            if any(map(names_a_credential, elsewhere)):
+                elsewhere = None
     if setting:
         # Any language, any helper: the setting is read where the statement writes it.
         reads = _reads(text, spans, setting)
