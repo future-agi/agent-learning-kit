@@ -22,8 +22,10 @@ runtime lanes, resets it and plays on its Postgres world, with the pieces the ho
 A lane goes back to the pool when its episode is graded (a grade that raised keeps it), deleted or abandoned
 (`Episode.release`; `ors_routes` and the session store call it), and on every error opening an episode. A create finding
 no free lane is refused at once (`lanes_busy`, with `Retry-After`) and never waits. A lane whose reset fails, hangs or comes
-back unhealthy is marked unsound and re-provisioned once; the create answers `environment_failed` (with `Retry-After`), and
-a sandbox with no sound lane left answers `lanes_unavailable`. A lane failing is ours, never a trainer's reward (`grade`).
+back unhealthy is marked unsound and owed one re-provision, which the next create's mend runs (never the failing create
+itself: a create runs two lane jobs at most, its own reset and one other, so the SDK's 660s covers it); the failing
+create answers `environment_failed` (with `Retry-After`), and a sandbox with every lane dead answers `lanes_unavailable`.
+A lane failing is ours, never a trainer's reward (`grade`).
 
 The provider runs one job at a time, always. Its jobs run in worker threads that a timeout cannot stop, so a job that
 outlives the lane timeout (timed from when it got the turn, not from when its create asked) keeps the provider's turn until
@@ -136,18 +138,21 @@ class _Lane(enum.Enum):
     CHECK = "check"  # a late job on it ended: probed when it reads ready, re-provisioned when it does not
     OWED = "owed"  # owed its one re-provision, whatever its state reads
     REPAIRING = "repairing"  # claimed by the one re-provision or probe on it: nothing else moves it until that returns
-    DEAD = "dead"  # its re-provision did not bring it back: free again only once it reads ready (and probes healthy)
+    DEAD = "dead"  # its re-provision did not bring it back: free again only once it reads ready and probes healthy
 
 
 _MOVES: Mapping[_Lane, frozenset[_Lane]] = {
     _Lane.FREE: frozenset({_Lane.LEASED}),
-    _Lane.LEASED: frozenset({_Lane.FREE, _Lane.REPAIRING, _Lane.LATE}),
+    _Lane.LEASED: frozenset({_Lane.FREE, _Lane.OWED, _Lane.LATE}),
     _Lane.LATE: frozenset({_Lane.CHECK, _Lane.DEAD}),
     _Lane.CHECK: frozenset({_Lane.REPAIRING}),
     _Lane.OWED: frozenset({_Lane.REPAIRING}),
-    _Lane.DEAD: frozenset({_Lane.REPAIRING, _Lane.FREE}),
+    _Lane.DEAD: frozenset({_Lane.REPAIRING}),
     _Lane.REPAIRING: frozenset({_Lane.FREE, _Lane.OWED, _Lane.CHECK, _Lane.DEAD, _Lane.LATE}),
 }
+# Which mendable lane a mend takes first: a lane owed its re-provision, then one left by a late job, then a dead one that
+# reads ready again (whose probe may keep failing, so it must never be what keeps the others waiting).
+_MEND_ORDER = {_Lane.OWED: 0, _Lane.CHECK: 1, _Lane.DEAD: 2}
 
 
 @dataclass(frozen=True)
@@ -367,6 +372,8 @@ class LaneReleases(Served):
         self._state = {lane.world_index: _Lane.FREE for lane in lanes.runtimes}
         self._busy = False
         self._changed = threading.Condition()
+        # Where the next mend starts looking, so a lane whose mend keeps failing is not the one every mend takes.
+        self._next = 0
         # The provider's own calls are one at a time (`ProcessRuntimeProvider` is not reentrant) and run on one loop.
         self._loop = asyncio.new_event_loop()
         self._thread = threading.Thread(target=self._loop.run_forever, name="lane-releases", daemon=True)
@@ -501,9 +508,8 @@ class LaneReleases(Served):
             late, healthy = isinstance(exc, _JobTimedOut), False
         if not healthy:
             lease.sound = False
-            if not late:  # a late lane is judged once its job ends
-                self._move(lane, _Lane.LEASED, _Lane.REPAIRING)
-                self._repair(lane, wait=wait)
+            if not late:  # a late lane is judged once its job ends; this one is re-provisioned by the next mend
+                self._move(lane, _Lane.LEASED, _Lane.OWED)
             raise OrsError(
                 503,
                 f"{task}: its runtime lane could not be reset",
@@ -562,48 +568,51 @@ class LaneReleases(Served):
                 headers={"Retry-After": str(RETRY_AFTER_SECONDS)},
             ) from exc
 
-    def _repair(self, lane: EnvironmentRuntime, *, wait: bool = True) -> None:
+    def _repair(self, lane: EnvironmentRuntime) -> bool:
         """The one re-provision of a lane claimed for it (`REPAIRING`): free when it reads ready after, dead when not,
-        owed again when it could not start. A dead lane the same reconcile brought back is free again too."""
+        owed again when it could not start. Whether a job ran."""
         try:
-            self._run(lane, lambda: self._reprovision(lane), then=_Lane.DEAD, wait=wait)
+            self._run(lane, lambda: self._reprovision(lane), then=_Lane.DEAD, wait=False)
         except _TurnRefused:
             self._move(lane, _Lane.REPAIRING, _Lane.OWED)
-            return
+            return False
         except Exception as exc:  # noqa: BLE001 - a lane that cannot be rebuilt stays dead
             logger.warning("runtime lane %s: re-provision failed\n%s", lane.runtime_id, self._failure())
             if isinstance(exc, _JobTimedOut):
-                return
-        with self._changed:
-            self._move(lane, _Lane.REPAIRING, _Lane.FREE if lane.state is RuntimeState.READY else _Lane.DEAD)
-            for one in self._lanes.runtimes:
-                if self._state[one.world_index] is _Lane.DEAD and one.state is RuntimeState.READY:
-                    self._move(one, _Lane.DEAD, _Lane.FREE)
+                return True
+        self._move(lane, _Lane.REPAIRING, _Lane.FREE if lane.state is RuntimeState.READY else _Lane.DEAD)
+        return True
 
     def _mend(self) -> bool:
         """One failed lane judged, as a lease finds none free: a lane owed its re-provision, or left by a late job and not
         reading ready, gets it; a lane left by a late job that reads ready, or a dead one that reads ready again, is
-        probed, and free when healthy. Nothing while a provider job holds the turn (its lane is not settled, and a mend
-        never waits) or another lane is being repaired. One lane only, so a create holds at most this job and its own
-        reset; the next lease takes the next lane. Whether a job ran."""
+        probed, and free when healthy. Owed lanes first, then late ones, then dead ones, and within a class the lane after
+        the one the last mend took, so a lane whose probe keeps failing never keeps the others from theirs. Nothing while
+        a provider job holds the turn (its lane is not settled, and a mend never waits) or another lane is being repaired.
+        One lane only, so a create holds at most this job and its own reset; the next lease takes the next lane. Whether
+        a job ran."""
         with self._changed:
             if self._busy or _Lane.REPAIRING in self._state.values():
                 return False
-            lane = next((one for one in self._lanes.runtimes if self._mendable(one)), None)
-            if lane is None:
+            runtimes = self._lanes.runtimes
+            mendable = [(at, one) for at, one in enumerate(runtimes) if self._mendable(one)]
+            if not mendable:
                 return False
+            at, lane = min(
+                mendable, key=lambda pair: (_MEND_ORDER[self._state[pair[1].world_index]], (pair[0] - self._next) % len(runtimes))
+            )
+            self._next = at + 1
             was = self._state[lane.world_index]
             self._move(lane, was, _Lane.REPAIRING)
             reprovision = was is _Lane.OWED or lane.state is not RuntimeState.READY
         if reprovision:
-            self._repair(lane, wait=False)
-            return True
+            return self._repair(lane)
         lanes = self._lanes
         try:
             sound = self._run(lane, lambda: lanes.provider.healthy(lane, work_directory=lanes.work), then=was, wait=False)
         except _TurnRefused:
             self._move(lane, _Lane.REPAIRING, was)
-            return True
+            return False
         except Exception as exc:  # noqa: BLE001 - a lane that cannot be probed stays out
             logger.warning("runtime lane %s: health check failed\n%s", lane.runtime_id, self._failure())
             if isinstance(exc, _JobTimedOut):
@@ -648,26 +657,33 @@ class LaneReleases(Served):
                     raise _TurnRefused
                 self._changed.wait()
             self._busy = True
+        settled = []
+
+        def ended(_: Any = None) -> None:
+            """The job has ended: the turn is free, and a lane it had left late is judged. Once, by whichever of the job's
+            done callback and this call (on seeing it done) comes first."""
+            with self._changed:
+                if settled:
+                    return
+                settled.append(True)
+                self._busy = False
+                if self._state[lane.world_index] is _Lane.LATE:
+                    self._move(lane, _Lane.LATE, then)
+                self._changed.notify_all()
+
         try:
             job = asyncio.run_coroutine_threadsafe(work(), self._loop)
         except BaseException:  # a job that cannot start never holds the turn
-            self._ended(lane, then)
+            ended()
             raise
-        job.add_done_callback(lambda _: self._ended(lane, then))
+        job.add_done_callback(ended)
         concurrent.futures.wait([job], timeout=self._timeout)
         with self._changed:
-            if not job.done():  # checked under the lock `_ended` takes, so the lane is late only while its job runs
+            if not job.done():  # checked under the lock `ended` takes, so the lane is late only while its job runs
                 self._move(lane, self._state[lane.world_index], _Lane.LATE)
                 raise _JobTimedOut
+            ended()  # not left to the callback, which may run after this returns: the turn is free as the caller goes on
         return job.result()
-
-    def _ended(self, lane: EnvironmentRuntime, then: _Lane) -> None:
-        """A job has ended: the turn is free, and a lane its job had left late is judged."""
-        with self._changed:
-            self._busy = False
-            if self._state[lane.world_index] is _Lane.LATE:
-                self._move(lane, _Lane.LATE, then)
-            self._changed.notify_all()
 
     def grade(self, episode: Episode) -> Decision:
         """The episode's terminal decision, stamped with what it scored. Its lane goes back only once it is graded: a

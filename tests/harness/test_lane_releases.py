@@ -20,6 +20,7 @@ import lane_fixture as fixture
 from fi.alk.harness.certification import GenericHarnessArtifactStore
 from fi.alk.harness import lane_releases
 from fi.alk.harness.lane_releases import CERTIFICATIONS, LaneReleases, _Lane
+from fi.alk.harness.ors_adapter import OrsError
 from fi.alk.harness.process_runtime import RuntimeState
 from fi.alk.harness.ors_routes import ors_router
 from fi.alk.harness.proofs import load_shown_proofs, proof_counts
@@ -403,9 +404,10 @@ def test_a_lane_that_fails_its_reset_is_reprovisioned_and_the_create_is_refused_
     refused = _attempt(client)
     assert refused.status_code == 503 and refused.json()["detail"].startswith("environment_failed")
     assert refused.headers["Retry-After"], "a failed lane is worth retrying"
-    assert lane_set.provider.provisions == 1, "one re-provision of the failed lane"
-    # The lane came back, so the retry plays.
+    assert lane_set.provider.provisions == 0, "the failing create runs its own reset only: the re-provision is the next mend's"
+    # The retry's mend re-provisions the lane once, and the lane it brought back plays.
     assert _attempt(client).status_code == 200
+    assert lane_set.provider.provisions == 1, "one re-provision of the failed lane"
 
 
 @pytest.mark.parametrize("lane_set", [1], indirect=True)
@@ -413,9 +415,9 @@ def test_a_lane_that_cannot_be_brought_back_is_dropped_and_later_creates_say_no_
     client = _client(releases)
     lane_set.provider.unhealthy_resets, lane_set.provider.heals = 1, False
     assert _attempt(client).json()["detail"].startswith("environment_failed")
-    assert lane_set.provider.provisions == 1, "one attempt, not a loop"
-    gone = _attempt(client)
+    gone = _attempt(client)  # its mend re-provisions the owed lane, which does not heal
     assert gone.status_code == 503 and gone.json()["detail"].startswith("lanes_unavailable")
+    assert lane_set.provider.provisions == 1, "one attempt, not a loop"
     assert "Retry-After" not in gone.headers, "busy is worth retrying; a sandbox with no lane is not"
 
 
@@ -598,8 +600,8 @@ def test_a_lane_owed_a_reprovision_gets_it_even_though_its_state_still_reads_rea
     try:
         with pytest.raises(lane_releases._JobTimedOut):  # the other lane's reset outlives the 0.8s lane timeout
             made._run(other, lambda: provider.reset(other, work_directory=made._lanes.work), then=_Lane.CHECK)
-        made._move(mine, _Lane.LEASED, _Lane.REPAIRING)  # mine's reset raised
-        made._repair(mine)  # its re-provision cannot start behind the late job
+        made._move(mine, _Lane.LEASED, _Lane.OWED)  # mine's reset raised
+        assert not made._mend()  # its re-provision cannot start behind the late job
         assert made._state[mine.world_index] is _Lane.OWED and mine.state is RuntimeState.READY
     finally:
         _let_the_late_job_end(made, provider, ends)
@@ -626,23 +628,24 @@ def test_a_lane_under_repair_is_offered_once_and_never_while_its_repair_is_on_it
     made._timeout = 30
     owed, other = made._lanes.runtimes
     made._state.update({owed.world_index: _Lane.OWED, other.world_index: _Lane.LEASED})  # other: a create resetting it
-    other.state = RuntimeState.UNHEALTHY  # and its reset is about to fail
     real_run, inside = made._run, []
 
     def run(lane, work, **kwargs):
         if lane is owed and not inside:
             # The mend has claimed the owed lane and its re-provision has not started: everything else happens now.
             inside.append(made._state[owed.world_index])
-            made._move(other, _Lane.LEASED, _Lane.REPAIRING)  # the other create's reset failed
-            made._repair(other)  # its re-provision heals it, and frees every dead lane that reads ready
-            inside.append(made.open_episode(ENV, split=None, index=None, task=CANCEL))
+            made._move(other, _Lane.LEASED, _Lane.OWED)  # the other create's reset failed
+            with pytest.raises(OrsError) as busy:  # nothing is free, and no other mend starts beside this one
+                made.open_episode(ENV, split=None, index=None, task=CANCEL)
+            inside.append(busy.value.code)
         return real_run(lane, work, **kwargs)
 
     made._run = run
     mended = made.open_episode(ENV, split=None, index=None, task=CANCEL)
-    claimed, meanwhile = inside
-    assert claimed is _Lane.REPAIRING
-    playing = sorted(one.door.lease.lane.world_index for one in (mended, meanwhile))
+    claimed, refused = inside
+    assert claimed is _Lane.REPAIRING and refused == lane_releases.LANES_BUSY
+    later = made.open_episode(ENV, split=None, index=None, task=CANCEL)  # its mend re-provisions the other lane
+    playing = sorted(one.door.lease.lane.world_index for one in (mended, later))
     assert playing == sorted([owed.world_index, other.world_index]), "two episodes on one lane"
     assert set(made._state.values()) == {_Lane.LEASED} and provider.provisions == 2, "one re-provision for each failure"
 
@@ -671,6 +674,26 @@ def test_a_job_that_cannot_start_leaves_the_provider_turn_free(releases):
 
 
 @pytest.mark.parametrize("lane_set", [1], indirect=True)
+def test_the_turn_is_free_the_moment_a_job_returns_not_when_its_callback_runs(releases, monkeypatch):
+    """`concurrent.futures.wait` returns before the job's done callback runs: a caller that went straight on saw the turn
+    held. Here the callback never runs, so only the caller's own return can free the turn."""
+    lane = releases._lanes.runtimes[0]
+    real = asyncio.run_coroutine_threadsafe
+
+    def without_callbacks(coro, loop):
+        job = real(coro, loop)
+        job.add_done_callback = lambda fn: None
+        return job
+
+    async def nothing():
+        return None
+
+    monkeypatch.setattr(lane_releases.asyncio, "run_coroutine_threadsafe", without_callbacks)
+    releases._run(lane, nothing, then=_Lane.CHECK)
+    assert not releases._busy
+
+
+@pytest.mark.parametrize("lane_set", [1], indirect=True)
 def test_a_timeout_error_raised_inside_the_reset_is_a_failed_reset_not_a_late_one(built, lane_set, monkeypatch):
     """Python 3.12's `concurrent.futures.TimeoutError` is the builtin one: a job's own `TimeoutError` (a database that
     would not answer) must not be read as the lane timeout, which leaves the lane waiting on a job that is not running."""
@@ -684,7 +707,7 @@ def test_a_timeout_error_raised_inside_the_reset_is_a_failed_reset_not_a_late_on
         refused = _attempt(_client(made))
         assert refused.status_code == 503 and refused.json()["detail"].startswith("environment_failed")
         assert _Lane.LATE not in made._state.values(), "no job outlived the timeout"
-        assert lane_set.provider.provisions == 1, "the failed lane was re-provisioned at once"
+        assert made._state[lane_set.lanes.runtimes[0].world_index] is _Lane.OWED, "the failed lane is owed its re-provision"
     finally:
         made.close()
 

@@ -554,10 +554,10 @@ def episode(
 
     Needs ``FI_API_KEY`` and ``FI_SECRET_KEY`` (or ``api_key=`` and ``secret_key=``). With no
     ``base_url`` it talks to the configured Future AGI address; pass one only to point at your
-    own sandbox. A sandbox that is still booting is waited for, up to ten minutes. Opening a world can take two of the
-    sandbox's lane timeouts (300s by default: the job ahead of it, or the one failed lane it repairs, then its own reset),
-    so ``create_timeout`` (default 660s) is how long ``/create`` is waited for; keep it above twice the sandbox's
-    ``ALK_RL_LANE_TIMEOUT_SECONDS`` plus a margin.
+    own sandbox. A sandbox that is still booting is waited for, up to ten minutes. Opening a world runs at most two of the
+    sandbox's lane jobs, each cut off at its lane timeout (300s by default): the job ahead of it, or the one failed lane
+    it re-provisions, then its own reset. So ``create_timeout`` (default 660s) is how long ``/create`` is waited for; keep
+    it above twice the sandbox's ``ALK_RL_LANE_TIMEOUT_SECONDS`` plus a margin.
     A create that fails or times out closes its session.
     """
     if (index is None) == (task is None):
