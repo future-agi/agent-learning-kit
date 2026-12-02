@@ -6198,13 +6198,13 @@ def test_a_spaced_default_is_not_saved_beside_these_words(tmp_path, root):
     model, told = submitted(
         tmp_path,
         root,
-        'env("DB_PASS", default = "hunter2")\n',
-        {"name": "hunter2"},
-        {"name": "hunter2"},
+        'env("DB_PASS", default = "value-9")\n',
+        {"name": "value-9"},
+        {"name": "value-9"},
     )
 
     assert model is None
-    assert all("hunter2" not in one for one in told)
+    assert all("value-9" not in one for one in told)
 
 
 @pytest.mark.parametrize("argument", ["default_model=", "default: ", "fallback="])
