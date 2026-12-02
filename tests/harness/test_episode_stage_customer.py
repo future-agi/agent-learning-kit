@@ -215,3 +215,46 @@ def test_an_episode_that_fails_releases_the_customers_thread() -> None:
     assert episode.observe().end_reason is EndReason.FAILED
     assert len(_loop_threads()) == before
     assert stage.exited == 1
+
+
+def test_a_customer_that_never_answers_ends_the_episode_as_failed_and_frees_the_bridge() -> None:
+    """A hung reply must not hold the session's lock for good: it times out, and the episode is refused grading."""
+    import time
+
+    from fi.alk.harness.episode_driver import EndReason, Episode, PublicTool
+    from fi.alk.harness.world_door import Outcome
+
+    class _Hung(_Stage):
+        async def say(self, message: str):
+            if self.heard:
+                await asyncio.sleep(60)
+            return await super().say(message)
+
+    class _Catalogue:
+        def published(self):
+            return [PublicTool("say", "Speak", {"type": "object", "properties": {"message": {"type": "string"}}})]
+
+        def world_action(self, tool):
+            return f"orders.{tool}"
+
+        def effect(self, tool):
+            return "read"
+
+    class _Door:
+        def enter(self, call):
+            return Outcome(outcome="committed", status=200, result={})
+
+    before = len(_loop_threads())
+    episode = Episode(
+        episode_id="ep",
+        prompt="p",
+        door=_Door(),
+        catalogue=_Catalogue(),
+        customer=StageCustomer(_Hung("Hi."), INSTRUCTION, timeout=0.3),
+    )
+    started = time.monotonic()
+    with pytest.raises(TimeoutError):
+        episode.step(action_id="a1", tool="say", arguments={"message": "hello"})
+    assert time.monotonic() - started < 5
+    assert episode.observe().end_reason is EndReason.FAILED
+    assert len(_loop_threads()) == before

@@ -14,12 +14,21 @@ copied, so a trainer's episode and a hosted run cannot drift into different peop
 from __future__ import annotations
 
 import asyncio
+import os
 import threading
+from concurrent.futures import TimeoutError as FutureTimeout
 from typing import Any
 
 from .contract import AgentContract
 from .run.conversation import after_unwritten_opening, customer_opens, customer_stage
 from .scenario import Scenario
+
+
+# The longest one customer turn may take (the opening, a reply, the close) before the episode counts the person as failed:
+# a turn runs under the session's lock, so a hung one would block `/delete` and the lane's release for good.
+# `CUSTOMER_TIMEOUT_ENV` overrides it.
+CUSTOMER_TIMEOUT_ENV = "ALK_RL_CUSTOMER_TIMEOUT_SECONDS"
+CUSTOMER_TIMEOUT_SECONDS = 120.0
 
 
 class StageCustomer:
@@ -28,9 +37,10 @@ class StageCustomer:
     Not thread-safe by itself: the ``Episode`` calls it under its own lock.
     """
 
-    def __init__(self, stage: Any, instruction: str) -> None:
+    def __init__(self, stage: Any, instruction: str, *, timeout: float | None = None) -> None:
         self._stage = stage
         self._instruction = instruction
+        self._timeout = float(os.environ.get(CUSTOMER_TIMEOUT_ENV, CUSTOMER_TIMEOUT_SECONDS)) if timeout is None else timeout
         self._loop: asyncio.AbstractEventLoop | None = None
         self._thread: threading.Thread | None = None
         self._entered = False
@@ -96,13 +106,20 @@ class StageCustomer:
 
     def _run(self, coroutine: Any) -> Any:
         assert self._loop is not None
-        return asyncio.run_coroutine_threadsafe(coroutine, self._loop).result()
+        future = asyncio.run_coroutine_threadsafe(coroutine, self._loop)
+        try:
+            return future.result(timeout=self._timeout)
+        except FutureTimeout:
+            future.cancel()
+            raise TimeoutError(f"the customer did not answer within {self._timeout:g}s") from None
 
     def _stop_loop(self) -> None:
         loop, thread = self._loop, self._thread
         if loop is None or thread is None:
             return
         loop.call_soon_threadsafe(loop.stop)
-        thread.join()
-        loop.close()
+        # A turn that never yields leaves the loop unable to stop: the daemon thread is abandoned, never waited on.
+        thread.join(timeout=self._timeout)
+        if not thread.is_alive():
+            loop.close()
         self._loop = self._thread = None
