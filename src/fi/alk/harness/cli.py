@@ -1106,6 +1106,7 @@ async def _auto_stages(
     job: Any,
 ) -> int:
     """Run the stages within the caller's tracing lifetime."""
+    reviewed = getattr(args, "reviewed", None)
     from fi.simulate.runtime.events import CanonicalEvent
 
     from .events import BufferedEventSink, EventOutbox
