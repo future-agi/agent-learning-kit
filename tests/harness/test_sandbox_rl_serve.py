@@ -121,3 +121,171 @@ def test_a_served_environment_has_a_customer_to_talk_to(client, sandbox_root, ro
     assert _serve(client, sandbox_root, roster).status_code == 200
     names = {tool["name"] for tool in client.get("/retail/tools", headers=AUTH).json()["tools"]}
     assert "say" in names
+
+
+# --- a built environment: the authoring tree with `environment-bundle/` and `source/` ----------------------------------
+
+
+@pytest.fixture(scope="module")
+def staged_built(tmp_path_factory):
+    """An orders agent built as a hosted build seals it, staged inside a sandbox root as Platform stages it."""
+    import lane_fixture
+
+    root = tmp_path_factory.mktemp("sandbox-built")
+    return root, lane_fixture.build(root / "staged")
+
+
+def _built_roster(built) -> dict[str, str]:
+    import lane_fixture
+
+    return {scenario["name"]: ("test" if index == 1 else "train") for index, scenario in enumerate(lane_fixture.SCENARIOS)}
+
+
+class _Provider:
+    def __init__(self) -> None:
+        self.closed = 0
+
+    async def close(self, *, work_directory) -> None:
+        self.closed += 1
+
+
+def _lanes(built, provider=None):
+    from fi.alk.harness.lane_releases import Lanes
+    from fi.alk.harness.process_runtime import EnvironmentRuntime, RuntimeEndpoint, RuntimeState
+
+    endpoint = RuntimeEndpoint(capability="tool_proxy", protocol="http", address="http://127.0.0.1:9")
+    lane = EnvironmentRuntime(
+        runtime_id="lane-0", world_index=0, bundle_digest="sha256:" + "0" * 64, state=RuntimeState.READY,
+        endpoints={"tool_proxy": endpoint, "tools_api": endpoint},
+    )
+    return Lanes(provider or _Provider(), [lane], None, built.root, built.bundle)
+
+
+@pytest.fixture
+def built_client(staged_built, monkeypatch):
+    from fi.alk.harness import lane_releases
+
+    root, built = staged_built
+    provider = _Provider()
+    asked: dict = {}
+
+    async def provision(bundle_root, source, work, *, instances):
+        asked.update(bundle_root=bundle_root, source=source, instances=instances)
+        return _lanes(built, provider)
+
+    monkeypatch.setattr(lane_releases, "provision_lanes", provision)
+    monkeypatch.setenv("ALK_SANDBOX_TOKEN", TOKEN)
+    client = TestClient(create_app(root=root, serve_rl=True))
+    client.provider, client.asked, client.built, client.root = provider, asked, built, root
+    return client
+
+
+def _serve_built(client, **overrides):
+    body = {
+        "environment": "orders",
+        "bundle_root": str(client.built.authoring),
+        "roster": _built_roster(client.built),
+        **overrides,
+    }
+    return client.post("/rl/serve", json=body, headers=AUTH)
+
+
+def test_a_built_environment_is_served_with_the_scenarios_that_can_be_played(built_client):
+    served = _serve_built(built_client, lanes=3)
+    assert served.status_code == 200, served.text
+    body = served.json()
+    assert (body["environment"], body["tasks"], body["lanes"]) == ("orders", 3, 1)
+    assert set(body["unserved"]) == {"annotate-order", "unfixable-case"}
+    # The lane count asked for, and the staged source, reach the runtime that starts the lanes.
+    assert built_client.asked["instances"] == 3 and built_client.asked["source"] == built_client.built.source
+    assert built_client.get("/list_environments", headers=AUTH).json() == ["orders"]
+    tools = {tool["name"] for tool in built_client.get("/orders/tools", headers=AUTH).json()["tools"]}
+    assert tools == {"look_up_order", "cancel_order", "issue_refund", "say"}
+
+
+def test_a_built_environment_without_its_source_is_refused_and_nothing_is_served(staged_built, built_client):
+    import shutil
+
+    source = built_client.built.source
+    moved = source.with_name("source-away")
+    shutil.move(source, moved)
+    try:
+        refused = _serve_built(built_client)
+    finally:
+        shutil.move(moved, source)
+    assert refused.status_code == 400 and "source_missing" in refused.json()["detail"]
+    assert built_client.get("/list_environments", headers=AUTH).json() == []
+
+
+def test_lanes_a_refused_build_started_are_stopped(built_client):
+    refused = _serve_built(built_client, roster={"no-such-scenario": "train"})
+    assert refused.status_code == 400 and "roster_mismatch" in refused.json()["detail"]
+    assert built_client.provider.closed == 1, "nothing serves those lanes, so nothing else would stop them"
+    assert built_client.get("/list_environments", headers=AUTH).json() == []
+
+
+def test_lanes_that_cannot_be_started_are_a_bad_gateway_and_nothing_is_served(built_client, monkeypatch):
+    from fi.alk.harness import lane_releases
+    from fi.alk.harness.process_runtime import ProcessRuntimeError
+
+    async def refuse(*args, **kwargs):
+        raise ProcessRuntimeError("spawn", "spawn_failed", "the world database did not start")
+
+    monkeypatch.setattr(lane_releases, "provision_lanes", refuse)
+    refused = _serve_built(built_client)
+    assert refused.status_code == 502 and "did not start" in refused.json()["detail"]
+    assert built_client.get("/list_environments", headers=AUTH).json() == []
+
+
+def test_a_compose_bundle_is_refused_before_any_lane_starts(staged_built, tmp_path, monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+
+    from fi.alk.harness import lane_releases
+    from fi.alk.harness.bundle_v2 import RuntimeKindV2
+    from fi.alk.harness.releases import ReleaseError
+
+    _, built = staged_built
+    monkeypatch.setattr(lane_releases, "load_bundle_v2", lambda path: SimpleNamespace(runtime=SimpleNamespace(kind=RuntimeKindV2.COMPOSE)))
+    with pytest.raises(ReleaseError, match="bundle_compose"):
+        asyncio.run(lane_releases.provision_lanes(built.authoring, built.source, tmp_path / "work", instances=1))
+    assert not (tmp_path / "work" / "bundle").exists(), "no copy of the bundle, no provider"
+
+
+def test_a_directory_with_neither_kind_of_bundle_is_refused(client, sandbox_root, tmp_path_factory):
+    empty = sandbox_root / "empty"
+    empty.mkdir(exist_ok=True)
+    body = {"environment": "retail", "bundle_root": str(empty), "roster": {}}
+    refused = client.post("/rl/serve", json=body, headers=AUTH)
+    assert refused.status_code == 400 and "environment-bundle" in refused.json()["detail"]
+
+
+def test_a_served_built_environment_is_played_to_a_reward_through_the_sandbox_app(built_client, tmp_path, monkeypatch):
+    """The whole path Platform proxies: `/rl/serve`, then a session on real runtime lanes, scored by the checks."""
+    import lane_fixture
+
+    if not lane_fixture.ADMIN:
+        pytest.skip("needs ALK_TEST_POSTGRES_DSN")
+    from fi.alk.harness import lane_releases
+
+    lane_set = lane_fixture.LaneSet(built_client.built, 1, tmp_path / "work")
+
+    async def provision(*args, **kwargs):
+        return lane_set.lanes
+
+    monkeypatch.setattr(lane_releases, "provision_lanes", provision)
+    try:
+        assert _serve_built(built_client).status_code == 200
+        sid = built_client.post("/create_session", headers=AUTH).text.split("data: ")[1].split("\n")[0]
+        headers = {**AUTH, "X-Session-ID": sid}
+        created = built_client.post("/create", json={"env_name": "orders", "task_spec": "refund-damaged-item"}, headers=headers)
+        assert created.status_code == 200, created.text
+        called = built_client.post(
+            "/orders/call", json={"name": "issue_refund", "input": {"order_id": "O-200", "amount": 19.5}}, headers=headers
+        )
+        assert '"ok":true' in called.text.replace(" ", "")
+        terminal = built_client.get("/orders/tools", headers=AUTH).json()["terminal_tool"]["name"]
+        finished = built_client.post("/orders/call", json={"name": terminal, "input": {}}, headers=headers)
+        assert '"reward":1.0' in finished.text.replace(" ", "")
+    finally:
+        lane_set.close()

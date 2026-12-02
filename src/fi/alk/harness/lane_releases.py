@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import queue
+import shutil
 import threading
 import uuid
 from concurrent.futures import Future
@@ -46,17 +47,18 @@ from .bundle_releases import (
     playable,
     speech_tool_name,
 )
-from .bundle_v2 import load_bundle_v2
+from .bundle_v2 import BundleV2Error, RuntimeKindV2, load_bundle_v2
 from .catalogue import Catalogue, load_catalogue
 from .certification import GenericHarnessArtifactStore
 from .chat_call_runner import _tools, chat_door, handler_child_at, service_actions, tool_world
 from .contract import AgentContract
 from .episode_driver import Episode, PublicTool
 from .handler_child import HandlerChannel, HandlerChild
+from .hosted_entrypoint import ProcessWorldFactory
 from .judge import judge_sub_goal
 from .live_proof import fresh_world, set_up
 from .ors_adapter import OrsError
-from .process_runtime import EnvironmentRuntime, ProcessRuntimeProvider, RuntimeState
+from .process_runtime import EnvironmentRuntime, ProcessRuntimeProvider, RuntimeState, hosted_user_resolution
 from .proofs import load_shown_proofs, proof_key, proof_status
 from .releases import ReleaseError
 from .scenario import Scenario
@@ -81,6 +83,24 @@ class Lanes:
     factory: Any
     work: Path
     bundle: Path
+
+
+async def provision_lanes(bundle_root: Path, source: Path, work: Path, *, instances: int) -> Lanes:
+    """Start the built bundle's runtime and return its lanes, as `authoring_runtime_validation.prove_on_sealed_runtime`
+    starts it for a live proof, without certifying it again. Up to `instances` lanes: provisioning admits only what the
+    sandbox's CPU and memory fit, and one when the agent holds a fixed port. The caller closes `provider` when done."""
+    try:
+        manifest = load_bundle_v2(bundle_root / BUNDLE)
+    except BundleV2Error as exc:
+        raise ReleaseError("bundle_unreadable", str(exc)) from exc
+    if manifest.runtime.kind is RuntimeKindV2.COMPOSE:
+        raise ReleaseError("bundle_compose", "a compose app has no world a trainer could play on")
+    # Inside the runtime's own work directory, as certification lays it: per-user isolation lets declared users pass
+    # through that directory only.
+    bundle = Path(shutil.copytree(bundle_root / BUNDLE, work / "bundle", symlinks=True))
+    provider = ProcessRuntimeProvider(secret_purpose_map={}, **hosted_user_resolution())
+    runtimes = await provider.provision(manifest, source=source, bundle_dir=bundle, work_directory=work, instances=instances)
+    return Lanes(provider, runtimes, ProcessWorldFactory(work, bundle), work, bundle)
 
 
 class _LaneCatalogue:
@@ -213,9 +233,12 @@ class LaneReleases(Served):
             raise
 
     def _load(self, root: Path, name: str, roster: Mapping[str, str] | None) -> _BuiltEnvironment:
-        manifest = load_bundle_v2(root / BUNDLE)
-        contract = AgentContract.model_validate_json((root / BUNDLE / "contract.json").read_text(encoding="utf-8"))
-        report = GenericHarnessArtifactStore(root / CERTIFICATIONS).read_tool_certification()
+        try:
+            manifest = load_bundle_v2(root / BUNDLE)
+            contract = AgentContract.model_validate_json((root / BUNDLE / "contract.json").read_text(encoding="utf-8"))
+            report = GenericHarnessArtifactStore(root / CERTIFICATIONS).read_tool_certification()
+        except (BundleV2Error, OSError, ValueError) as exc:
+            raise ReleaseError("bundle_unreadable", f"{type(exc).__name__}: {exc}"[:500]) from exc
         drivable = drivable_tools(contract, report, self._lanes.runtimes[0].endpoints)
         scenarios = {proof_key(one): one for one in load_scenarios(root)}
         proofs = load_shown_proofs(root)
@@ -256,6 +279,10 @@ class LaneReleases(Served):
         self._thread.join(timeout=5)
         if not self._thread.is_alive():
             self._loop.close()
+
+    @property
+    def lane_count(self) -> int:
+        return len(self._lanes.runtimes)
 
     def unserved(self, environment: str) -> dict[str, str]:
         """Each scenario of the build that is not served, with why."""

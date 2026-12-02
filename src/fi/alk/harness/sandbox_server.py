@@ -2745,8 +2745,12 @@ def create_app(
 class ServeRequest(BaseModel):
     """What Platform tells an RL sandbox to serve: one locked environment, staged on disk.
 
-    ``bundle_root`` holds the sealed releases as ``environment/`` and ``suite/``; ``roster`` is
-    the lock's split, scenario key to split name, which is authoritative over any computed one.
+    ``bundle_root`` holds the sealed releases as ``environment/`` and ``suite/``, or a built
+    environment: the authoring tree with the sealed bundle in ``environment-bundle/`` and the
+    agent's source in ``source/``. ``roster`` is the lock's split, scenario key to split name,
+    which is authoritative over any computed one. ``lanes`` is how many runtime lanes a built
+    environment is started on, so how many episodes it plays at once; the sandbox starts as many
+    as it has room for.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -2754,6 +2758,7 @@ class ServeRequest(BaseModel):
     environment: str = Field(min_length=1)
     bundle_root: str = Field(min_length=1)
     roster: dict[str, str]
+    lanes: int = Field(default=1, ge=1)
 
 
 class _ServedReleases:
@@ -2768,29 +2773,23 @@ class _ServedReleases:
         self._lock = threading.Lock()
 
     def serve(self, root: Path, request: ServeRequest) -> dict[str, Any]:
-        from .bundle_releases import BundleReleases
-        from .episode_customer import StageCustomer
+        from .lane_releases import BUNDLE
         from .releases import ReleaseError
 
         bundle = Path(request.bundle_root).resolve()
         # Platform names a path inside this sandbox; nothing outside the sandbox root is loadable.
         if not bundle.is_relative_to(Path(root).resolve()):
             raise HTTPException(status_code=400, detail="bundle_root is outside the sandbox root")
-        environment_root, suite_root = bundle / "environment", bundle / "suite"
-        if not (environment_root.is_dir() and suite_root.is_dir()):
-            raise HTTPException(status_code=400, detail="bundle_root needs environment/ and suite/")
+        built = (bundle / BUNDLE).is_dir()
+        if not built and not ((bundle / "environment").is_dir() and (bundle / "suite").is_dir()):
+            raise HTTPException(status_code=400, detail=f"bundle_root needs environment/ and suite/, or {BUNDLE}/")
         with self._lock:
             # One locked environment per sandbox, fixed once served, so a session cannot be
             # repointed at another release halfway through.
             if self._loaded is not None:
                 raise HTTPException(status_code=409, detail="this sandbox is already serving")
             try:
-                loaded = BundleReleases(
-                    [(environment_root, suite_root)],
-                    rosters={request.environment: request.roster},
-                    # The trainer's model is the agent; the person it serves is the hosted chat customer.
-                    customer=StageCustomer.for_scenario,
-                )
+                loaded = self._lane_releases(bundle, request) if built else self._bundle_releases(bundle, request)
             except ReleaseError as exc:
                 raise HTTPException(status_code=400, detail=f"{exc.code}: {exc.detail}") from exc
             if loaded.environments() != [request.environment]:
@@ -2803,7 +2802,54 @@ class _ServedReleases:
             len(loaded.task_handles(request.environment, split.name))
             for split in loaded.splits(request.environment)
         )
-        return {"environment": request.environment, "tasks": tasks}
+        served = {"environment": request.environment, "tasks": tasks}
+        if built:
+            served |= {"lanes": loaded.lane_count, "unserved": loaded.unserved(request.environment)}
+        return served
+
+    @staticmethod
+    def _bundle_releases(bundle: Path, request: ServeRequest) -> Any:
+        from .bundle_releases import BundleReleases
+        from .episode_customer import StageCustomer
+
+        return BundleReleases(
+            [(bundle / "environment", bundle / "suite")],
+            rosters={request.environment: request.roster},
+            # The trainer's model is the agent; the person it serves is the hosted chat customer.
+            customer=StageCustomer.for_scenario,
+        )
+
+    @staticmethod
+    def _lane_releases(bundle: Path, request: ServeRequest) -> Any:
+        import asyncio
+        import tempfile
+
+        from .episode_customer import StageCustomer
+        from .lane_releases import LaneReleases, provision_lanes
+        from .process_runtime import ProcessRuntimeError
+        from .releases import ReleaseError
+
+        source = bundle / "source"
+        if not source.is_dir():
+            raise ReleaseError("source_missing", "a built environment needs the agent's source in source/")
+        work = Path(tempfile.mkdtemp(prefix="rl-lanes-", dir=bundle.parent))
+        try:
+            lanes = asyncio.run(provision_lanes(bundle, source, work, instances=request.lanes))
+        except ProcessRuntimeError as exc:
+            raise HTTPException(status_code=502, detail=f"the runtime lanes could not be started: {exc}") from exc
+        try:
+            return LaneReleases(
+                bundle,
+                lanes,
+                name=request.environment,
+                source=source,
+                roster=request.roster,
+                customer=StageCustomer.for_scenario,
+            )
+        except BaseException:
+            # Nothing serves these lanes, so nothing else will stop what the runtime started.
+            asyncio.run(lanes.provider.close(work_directory=work))
+            raise
 
     def _served(self) -> Any:
         if self._loaded is None:

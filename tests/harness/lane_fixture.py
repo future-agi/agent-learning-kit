@@ -23,7 +23,6 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-import psycopg
 from urllib.parse import urlsplit, urlunsplit
 
 from fi.alk.harness.bundle_author_v2 import author_bundle_v2
@@ -185,7 +184,10 @@ def build(root: Path) -> Built:
     """The sealed bundle, authoring tree and source of the orders agent, built as a hosted build seals them."""
     from test_bundle_author_v2 import _job
 
-    source, authoring = root / "source", root / "authoring"
+    # The layout `/rl/serve` takes: the authoring tree with the sealed bundle in `environment-bundle/` and the agent's
+    # source in `source/`.
+    authoring = root / "authoring"
+    source = authoring / "source"
     source.mkdir(parents=True)
     (source / "agent.py").write_text("print('agent')\n", encoding="utf-8")
     (source / "order_tools.py").write_text(
@@ -218,8 +220,14 @@ def _address(database: str) -> str:
     return urlunsplit(urlsplit(ADMIN)._replace(path=f"/{database}"))
 
 
+def _connect(dsn: str) -> Any:
+    import psycopg
+
+    return psycopg.connect(dsn, autocommit=True)
+
+
 def _admin(statement: str) -> None:
-    with psycopg.connect(ADMIN, autocommit=True) as connection:
+    with _connect(ADMIN) as connection:
         connection.execute(statement)
 
 
@@ -230,7 +238,7 @@ class _ToolsApi(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers.get("content-length") or 0)) or b"{}")
         status, answer = 404, {"error": "no such route"}
         if self.path == "/refunds/issue":
-            with psycopg.connect(self.server.dsn, autocommit=True) as connection:
+            with _connect(self.server.dsn) as connection:
                 known = connection.execute("SELECT 1 FROM orders WHERE order_id = %s", (body["order_id"],)).fetchone()
                 if known is None:
                     status, answer = 404, {"error": "no such order"}
@@ -278,7 +286,7 @@ class LaneSet:
         tag = uuid.uuid4().hex[:8]
         self.baseline = f"lane_base_{tag}"
         _admin(f'CREATE DATABASE "{self.baseline}"')
-        with psycopg.connect(_address(self.baseline), autocommit=True) as connection:
+        with _connect(_address(self.baseline)) as connection:
             connection.execute(SCHEMA)
         self.databases = {index: f"lane_{tag}_{index}" for index in range(count)}
         self.servers: list[ThreadingHTTPServer] = []
@@ -318,7 +326,7 @@ class LaneSet:
         )
 
     def rows(self, index: int, statement: str) -> list[tuple]:
-        with psycopg.connect(_address(self.databases[index]), autocommit=True) as connection:
+        with _connect(_address(self.databases[index])) as connection:
             return connection.execute(statement).fetchall()
 
     def close(self) -> None:
