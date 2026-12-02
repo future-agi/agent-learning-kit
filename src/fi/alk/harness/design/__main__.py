@@ -27,7 +27,7 @@ import json
 import os
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, get_args
 
 from ..backends import resolve
 from ..releases import ReleaseError
@@ -39,7 +39,7 @@ from .tools import (
     RESULT,
     settle_proposal,
 )
-from .workspace import load_design, open_design, output_problem
+from .workspace import Modality, load_design, open_design, output_problem
 
 _NUDGES = 3
 _ROUNDS = 6
@@ -280,7 +280,7 @@ def _parser() -> argparse.ArgumentParser:
     requirements.add_argument("--requirements-file")
     run.add_argument("--template-environment")
     run.add_argument("--template-suite")
-    run.add_argument("--modality", choices=("chat", "voice"), default=None)
+    run.add_argument("--modality", choices=get_args(Modality), default=None)
     run.add_argument("--documents", help="a folder of the person's documents")
     run.add_argument("--scenario-count", type=int, default=10)
     run.add_argument(

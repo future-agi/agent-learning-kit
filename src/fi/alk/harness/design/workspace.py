@@ -97,11 +97,13 @@ class Proposal(BaseModel):
     people: list[str] = Field(default_factory=list, max_length=100)
     dependencies: list[str] = Field(default_factory=list, max_length=100)
     # How people reach the agent; None until the builder has settled it with the person.
-    modality: Literal["chat", "voice"] | None = None
+    modality: Modality | None = None
     modality_reason: str = ""
     # Each scenario's `use_case` is one of these, and each has a scenario.
     use_cases: list[str] = Field(min_length=1)
 
+
+Modality = Literal["chat", "voice"]
 
 # Heard by the person, not read by the builder: audio proposes a voice agent and is never reviewed.
 AUDIO_SUFFIXES = (".wav", ".mp3", ".m4a")
@@ -163,7 +165,7 @@ class Design(BaseModel):
     name: str = Field(pattern=_SLUG_PATTERN)
     requirements: str = ""
     # None: not decided yet; approving the proposal sets it.
-    modality: Literal["chat", "voice"] | None = None
+    modality: Modality | None = None
     template: DesignTemplate | None = None
     policy_profile: PolicyProfile = Field(default_factory=PolicyProfile)
     # The template world's schema that PostgreSQL seeds do not enforce; listed, not refused.

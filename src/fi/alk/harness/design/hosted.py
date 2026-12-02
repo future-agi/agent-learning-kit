@@ -20,7 +20,6 @@ import os
 import shutil
 import time
 from pathlib import Path
-from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
@@ -33,7 +32,7 @@ from ..releases import (
 )
 from .reviewed_sources import document_manifest
 from .tools import FINISHED_MARKER, RESULT
-from .workspace import DocumentRecord, marker_matches, open_design
+from .workspace import DocumentRecord, Modality, marker_matches, open_design
 
 OUTPUT = "design-output"
 
@@ -86,7 +85,7 @@ class DesignJob(BaseModel):
     attempt_id: str = Field(min_length=1)
     name: str = Field(pattern=_SLUG_PATTERN)
     requirements: str = ""
-    modality: Literal["chat", "voice"] | None = None
+    modality: Modality | None = None
     template: DesignTemplateRef | None = None
     resume_from: str | None = None
     documents: list[DesignDocumentRef] = Field(default_factory=list)
