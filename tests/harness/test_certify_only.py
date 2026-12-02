@@ -2020,3 +2020,62 @@ def test_a_consistently_resealed_tampered_bundle_is_refused_before_certification
     assert "not the digest the platform recorded" in capsys.readouterr().err
     assert not (tmp_path / "out").exists()
     assert not (uploaded / "generic-harness" / "world-ir.json").exists()
+
+
+_SKIP_LINE = "source-data invariants: skipped for an uploaded bundle (seed is digest-verified)"
+
+
+def _recording_review(monkeypatch) -> list[bool]:
+    """Record each invariant review the real runtime gate asks for, keeping its behaviour."""
+    from fi.alk.harness import source_data_invariants
+
+    reviewed: list[bool] = []
+    real = source_data_invariants.author_invariants
+
+    async def recording(*args, **kwargs):
+        reviewed.append(True)
+        return await real(*args, **kwargs)
+
+    monkeypatch.setattr(source_data_invariants, "author_invariants", recording)
+    return reviewed
+
+
+def test_provided_bundle_skips_the_source_data_review(tmp_path, monkeypatch, capsys) -> None:
+    with pytest.MonkeyPatch.context() as sealing:
+        source, authoring, sealed, digest = _sealed_in_memory_bundle(tmp_path, sealing, [])
+    uploaded, job_path = _uploaded(tmp_path, authoring, sealed, digest)
+    assert not (uploaded / ARTIFACT).exists()
+    opened = _forbid_models(monkeypatch)
+    reviewed = _recording_review(monkeypatch)
+    # A live world with business tables and no saved review: a build would have to author one.
+    _real_runtime(tmp_path, monkeypatch, state={"orders": [{"id": "A1"}]}, authoring=uploaded)
+
+    code = _hosted(tmp_path, monkeypatch, _argv(source, uploaded, job_path, tmp_path / "out"))
+
+    output = capsys.readouterr()
+    assert code == 0, output.err
+    assert reviewed == []
+    assert _SKIP_LINE in output.out + output.err
+    assert not (uploaded / ARTIFACT).exists()
+    assert opened == []
+    # The certificate says the check did not run, never that it passed.
+    evidence = GenericHarnessArtifactStore(uploaded / "generic-harness").read_runtime_evidence()
+    assert evidence.checks.source_invariants is CheckStatus.NOT_APPLICABLE
+    assert any("uploaded bundle" in item for item in evidence.limitations)
+
+
+def test_platform_build_still_requires_the_source_data_review(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    source, authoring, job_path = _assembled(tmp_path, {"one": ["works"]})
+    _forbid_models(monkeypatch)
+    reviewed = _recording_review(monkeypatch)
+    _real_runtime(tmp_path, monkeypatch, state={"users": [{"id": "u1"}]}, authoring=authoring)
+
+    code = _hosted(tmp_path, monkeypatch, _argv(source, authoring, job_path, tmp_path / "out"))
+
+    output = capsys.readouterr()
+    assert code == 78
+    assert reviewed == [True]
+    assert "invariants must be authored again" in output.err
+    assert _SKIP_LINE not in output.out + output.err

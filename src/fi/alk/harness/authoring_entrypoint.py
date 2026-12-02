@@ -508,7 +508,9 @@ def _certify_only(args: argparse.Namespace) -> int:
         runtime_job = HarnessJob.model_validate_json(
             args.job.read_text(encoding="utf-8")
         )
-        stale = _drop_stale_invariants(source, output)
+        # The review only guards authoring; an uploaded bundle's seed is digest-verified.
+        provided = job.metadata.get("provided_bundle") is True
+        stale = [] if provided else _drop_stale_invariants(source, output)
         notes += [
             f"source-data invariant {name} dropped, it quotes a line this agent "
             "version's source no longer has"
@@ -516,7 +518,8 @@ def _certify_only(args: argparse.Namespace) -> int:
         ]
         if stale:
             report["stale_invariants"] = stale
-        notes += _prepare_source_data_invariants(runtime_job, output)
+        if not provided:
+            notes += _prepare_source_data_invariants(runtime_job, output)
         notes += _refresh_source_facts(runtime_job, source, output)
     except RuntimeValidationError:
         raise
@@ -536,7 +539,9 @@ def _certify_only(args: argparse.Namespace) -> int:
                 runtime_job,
                 source,
                 output,
-                validate=partial(validate_once, reuse_invariants_only=True),
+                validate=partial(
+                    validate_once, reuse_invariants_only=True, skip_invariants=provided
+                ),
                 repair=refuse_repair,
                 controller=RepairController(
                     RepairBudgets(
