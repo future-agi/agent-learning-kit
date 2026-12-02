@@ -1324,7 +1324,9 @@ def _head(node: ast.AST) -> list[ast.AST]:
     """Every node under a statement's fields but its body's, not inside an f-string. A list
     stands for recursion: a tree the parser takes can be thousands of nodes deep."""
     found: list[ast.AST] = []
-    waiting = [value for field, value in ast.iter_fields(node) if field not in _HEAD_SKIPPED]
+    waiting = [
+        value for field, value in ast.iter_fields(node) if field not in _HEAD_SKIPPED
+    ]
     while waiting:
         item = waiting.pop()
         if isinstance(item, list):
@@ -1354,7 +1356,12 @@ def _shown_places(
             continue
         heads.append(range(min(starts), max(ends) + 1))
         # A call's own keywords: a class's are not shown to anyone.
-        for one in (word for call in found if isinstance(call, ast.Call) for word in call.keywords):
+        for one in (
+            word
+            for call in found
+            if isinstance(call, ast.Call)
+            for word in call.keywords
+        ):
             if one.arg != "metavar":
                 continue
             number = one.lineno
@@ -1362,8 +1369,12 @@ def _shown_places(
                 # The parser counts columns in UTF-8 bytes: each line is turned to characters
                 # once. _PLAIN leaves out every word but a plain one-line string's.
                 line = lines[number - 1]
-                turn = turned.get(number) or turned.setdefault(number, _characters(line))
-                plain = _PLAIN.fullmatch(line, turn[one.col_offset], turn[one.value.end_col_offset])
+                turn = turned.get(number) or turned.setdefault(
+                    number, _characters(line)
+                )
+                plain = _PLAIN.fullmatch(
+                    line, turn[one.col_offset], turn[one.value.end_col_offset]
+                )
                 if plain:
                     shown.add((number, plain.start(2)))
     return (shown, heads) if heads else None
@@ -1377,7 +1388,9 @@ def _characters(line: str) -> list[int]:
 def _named_elsewhere(lines: list[str], heads: list[range], shown) -> set[str]:
     """The names on the lines of ``heads`` that don't stand where a call shows them, and the names
     the check refuses as a setting, wherever they stand."""
-    numbers = sorted({number for head in heads for number in head if number <= len(lines)})
+    numbers = sorted(
+        {number for head in heads for number in head if number <= len(lines)}
+    )
     return {
         found.group()
         for number in numbers
