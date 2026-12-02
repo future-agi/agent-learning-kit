@@ -17,7 +17,7 @@ from fi.alk.splits import RULE, TEST, TRAIN, Task, category, plan
 
 from .catalogue import load_catalogue
 from .folder import read_folder
-from .releases import SPLITS, ReleaseError, SuiteReleaseV1, SuiteScenario, load_suite_release
+from .releases import SPLITS, ReleaseError, SuiteScenario, load_suite_release
 from .scenario import Scenario
 
 
@@ -78,7 +78,7 @@ def sealed_splits(
     root: Path,
     name: str,
     loaded: Sequence[tuple[SuiteScenario, Scenario]],
-    parent: tuple[Path, SuiteReleaseV1] | None,
+    parent_root: Path | None,
 ) -> bytes | None:
     """The `splits.json` a seal of `root` writes, or None when it writes none.
 
@@ -91,8 +91,7 @@ def sealed_splits(
     splits has no split to carry (a split is decided only when a root suite is sealed), so the
     child gets no file either and Platform seats it.
     """
-    if parent is not None:
-        parent_root, _parent_release = parent
+    if parent_root is not None:
         carried = (
             (parent_root / SPLITS).read_bytes() if (parent_root / SPLITS).is_file() else None
         )

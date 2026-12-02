@@ -330,7 +330,7 @@ def test_a_copy_sealed_before_splits_has_no_split_and_its_child_gets_none(built,
     _remanifest(child)
     load_suite_release(child)
     with pytest.raises(ReleaseError) as refused:
-        split_suite(child)  # the rule over the copy's roster is not its root's split
+        split_suite(child)  # no file: a split is decided only at seal time
     assert refused.value.code == "suite_splits_unknown"
     grandchild, entries = _child(built, tmp_path / "b", child, custom=False)
     _reseal(built, grandchild, scenarios=entries, parent_root=child)
