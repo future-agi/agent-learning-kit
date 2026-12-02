@@ -1143,6 +1143,18 @@ def _adopted_seed_sql(
     return "", []
 
 
+def _source_provenance(job: HarnessJob) -> dict[str, Any]:
+    """Where the source came from; a re-certified upload keeps what its bundle sealed."""
+    sealed = job.metadata.get("sealed_provenance")
+    if job.metadata.get("provided_bundle") is True and isinstance(sealed, dict):
+        return {key: sealed.get(key) for key in ("source_kind", "repository", "commit")}
+    return {
+        "source_kind": job.source.kind.value,
+        "repository": job.source.repository,
+        "commit": job.source.commit_sha,
+    }
+
+
 # Written only when certify-only re-certifies an uploaded bundle (authoring_entrypoint).
 PROVIDED_SOURCE_SCHEMA = "generic-harness/provided-source-schema.sql"
 
@@ -5150,9 +5162,7 @@ def author_bundle_v2(
             provenance=BundleProvenanceV2(
                 public_material_admissions=[],
                 public_test_fixture_admissions=[],
-                source_kind=job.source.kind.value,
-                repository=job.source.repository,
-                commit=job.source.commit_sha,
+                **_source_provenance(job),
                 source_digest=source_fingerprint(source_root),
                 generator="fi.alk.harness.bundle_author_v2",
                 generator_version="2",

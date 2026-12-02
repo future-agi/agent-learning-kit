@@ -153,9 +153,15 @@ def _adopt_provided_bundle(job: HarnessJob, output: Path, job_path: Path) -> Non
     if schema.is_file():
         (output / PROVIDED_SOURCE_SCHEMA).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(schema, output / PROVIDED_SOURCE_SCHEMA)
-    # The bundle is named after the folder it was built from; the sandbox's folder is another.
+    # The bundle is named after the folder it was built from, and records where its source came
+    # from; the sandbox holds the same source as an uploaded archive in another folder.
     document = json.loads(job_path.read_text(encoding="utf-8"))
     document.setdefault("metadata", {}).setdefault("name", manifest.name)
+    document["metadata"]["sealed_provenance"] = {
+        "source_kind": manifest.provenance.source_kind,
+        "repository": manifest.provenance.repository,
+        "commit": manifest.provenance.commit,
+    }
     job_path.write_text(json.dumps(document, indent=2), encoding="utf-8")
 
 

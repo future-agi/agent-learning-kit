@@ -1901,7 +1901,12 @@ def _sealed_in_memory_bundle(
     validations (one validator stays installed for the whole test)."""
     source, authoring = _in_memory_environment(tmp_path)
     job_path = tmp_path / "built-job.json"
-    job_path.write_text(_job(1).model_dump_json(), encoding="utf-8")
+    # A local build: the platform later re-certifies it from an uploaded archive instead.
+    built = _job(1).model_dump(mode="json")
+    built.update(
+        execution="local", source={"kind": "local_repository", "local_path": str(source)}
+    )
+    job_path.write_text(json.dumps(built), encoding="utf-8")
     sealed = tmp_path / "sealed"
     _use_validator(monkeypatch, _certifying_validate(calls))
     assert _hosted(tmp_path, monkeypatch, _argv(source, authoring, job_path, sealed)) == 0
@@ -1930,6 +1935,7 @@ def test_provided_in_memory_bundle_certifies_from_its_own_seed(tmp_path, monkeyp
     assert calls == ["validate"]
     # Re-certifying reproduces the uploaded bundle byte for byte.
     assert "handlers/look_up.py" in load_bundle_v2(sealed).provenance.adopted_files
+    assert load_bundle_v2(sealed).provenance.source_kind == "local_repository"
     assert load_bundle_v2(recertified).digest == digest
     # Nothing of the seeded world is created beside the bundle.
     assert not (uploaded / "world.sqlite").exists()
