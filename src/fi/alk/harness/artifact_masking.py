@@ -327,7 +327,7 @@ def _trace(text: str, secrets: tuple[str, ...], hits: _Hits) -> str:
     if walked is parsed:
         return text
     ending = text[len(text.rstrip()) :]
-    return json.dumps(walked, ensure_ascii=False) + ending
+    return json.dumps(walked, sort_keys=True, default=str) + ending
 
 
 _HANDLERS: dict[ArtifactKind, Callable[[str, tuple[str, ...], _Hits], str]] = {

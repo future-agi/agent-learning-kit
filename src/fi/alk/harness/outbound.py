@@ -311,6 +311,8 @@ def redact_outbound_text(
     for secret in extra_secret_values:
         if len(secret) >= _SHORTEST_REDACTABLE_SECRET:
             redacted = redacted.replace(secret, "***")
+    if hits is not None and redacted != value:
+        hits.append("declared value")
     refused: list[str] = []
     found: list[str] = []
     cleaned = _redact_text(redacted, refused, found)

@@ -236,6 +236,28 @@ def test_masking_masked_bytes_changes_nothing() -> None:
     assert mask_artifact(once, ArtifactKind.TOOL_TRACE, (DECLARED,)) == once
 
 
+def test_an_artifact_logs_one_line_for_what_it_masked_and_never_the_text(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    lines = [
+        _line(result="got " + KEY, arguments={"password": "plainpass1"})
+        for _ in range(3)
+    ]
+
+    with caplog.at_level("WARNING"):
+        mask_artifact(_trace(*lines), ArtifactKind.TOOL_TRACE, (DECLARED,))
+
+    said = [
+        record.getMessage()
+        for record in caplog.records
+        if "redacted" in record.getMessage()
+    ]
+    assert len(said) == 1
+    assert (
+        "named value" in said[0] and KEY not in said[0] and "plainpass1" not in said[0]
+    )
+
+
 def test_masking_leaves_the_calls_it_is_given_as_they_were() -> None:
     arguments = {"password": "plainpass1", "nested": {"key": KEY}}
     before = json.loads(json.dumps(arguments))
