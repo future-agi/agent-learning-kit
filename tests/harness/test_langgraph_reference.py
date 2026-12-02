@@ -776,7 +776,8 @@ def test_on_the_pinned_libraries_a_turn_s_spans_are_its_calls_and_no_turn_reads_
     for module in (simulation_mark_bootstrap, simulation_worker_events):
         shutil.copy2(module.__file__, hook)
     (hook / "sitecustomize.py").write_text(
-        "import simulation_mark_bootstrap\nsimulation_mark_bootstrap.install()\n", encoding="utf-8"
+        "import simulation_mark_bootstrap\nsimulation_mark_bootstrap.install()\n",
+        encoding="utf-8",
     )
     trace = tmp_path / "calls.jsonl"
     server = ThreadingHTTPServer(("127.0.0.1", 0), _ChatCompletions)
@@ -803,7 +804,9 @@ def test_on_the_pinned_libraries_a_turn_s_spans_are_its_calls_and_no_turn_reads_
         server.shutdown()
         server.server_close()
 
-    lines = [json.loads(line) for line in trace.read_text(encoding="utf-8").splitlines()]
+    lines = [
+        json.loads(line) for line in trace.read_text(encoding="utf-8").splitlines()
+    ]
     ended = [line for line in lines if not line.get("opened")]
     assert [line["name"] for line in ended] == ["start_return", "look_up_order"] * 2
     for line in ended:

@@ -4824,32 +4824,49 @@ def _message_text(written: str) -> tuple[bool, Any]:
     content = written.removeprefix("content=")
     try:
         first = next(tokenize.generate_tokens(io.StringIO(content).readline))
-        rest = content[len(first.string):]
-        if first.type != tokenize.STRING or (rest and not re.match(r" [A-Za-z_]+=", rest)):
+        rest = content[len(first.string) :]
+        if first.type != tokenize.STRING or (
+            rest and not re.match(r" [A-Za-z_]+=", rest)
+        ):
             return False, None
         text = _structured(ast.literal_eval(first.string))
         # A text as long as the cut may be one cut off, on either side.
-        whole = isinstance(text, (dict, list)) or (isinstance(text, str) and len(text) < _RESULT_TRUNCATE_CHARS)
+        whole = isinstance(text, (dict, list)) or (
+            isinstance(text, str) and len(text) < _RESULT_TRUNCATE_CHARS
+        )
         return whole, text
     except (SyntaxError, ValueError, RecursionError, tokenize.TokenError):
         return False, None
 
 
 def _read_message(call: Call) -> tuple[bool, Any]:
-    return _message_text(call.result["output"]) if _framework_message(call.result) else (False, None)
+    return (
+        _message_text(call.result["output"])
+        if _framework_message(call.result)
+        else (False, None)
+    )
 
 
 def _is_its_text(message: Call, other: Call) -> bool:
     """Whether what the other recorded, whole, is the text of the first one's message."""
     readable, text = _read_message(message)
-    return bool(readable and message.ok and other.ok and _kept_result(other) and _alike(text, other.result))
+    return bool(
+        readable
+        and message.ok
+        and other.ok
+        and _kept_result(other)
+        and _alike(text, other.result)
+    )
 
 
 def _is_other_text(message: Call, other: Call) -> bool:
     """Whether what the other recorded, whole, is another text than that of the first one's message."""
     readable, text = _read_message(message)
     return bool(
-        readable and _kept_result(other) and type(text) is type(other.result) and not _alike(text, other.result)
+        readable
+        and _kept_result(other)
+        and type(text) is type(other.result)
+        and not _alike(text, other.result)
     )
 
 

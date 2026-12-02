@@ -1490,51 +1490,74 @@ def test_the_tracers_name_stays_out_of_the_calls(tmp_path) -> None:
 _TEXT = "Order A-1: shipped."
 
 
-def _message(content: str, rest: str = " name='look_up_order' tool_call_id='call-0'") -> str:
+def _message(
+    content: str, rest: str = " name='look_up_order' tool_call_id='call-0'"
+) -> str:
     return json.dumps({"output": f"content={content}{rest}"})
 
 
-@pytest.mark.parametrize("content, text, count", [
-    (repr(_TEXT), _TEXT, 1),
-    (repr("it's shipped"), "it's shipped", 1),
-    (repr("a \"b\" and 'c'"), "a \"b\" and 'c'", 1),
-    (repr("line\nnext \\ end"), "line\nnext \\ end", 1),
-    (repr("caf\u00e9 \u2713"), "caf\u00e9 \u2713", 1),
-    (repr(_TEXT), "Order A-2: shipped.", 2),
-    # A quoted text that is followed by something that looks like another field of the message.
-    (repr("x' name='y"), "x", 2),
-    (repr("x' name='y"), "x' name='y", 1),
-    ("['Order A-1: ', 'shipped.']", _TEXT, 2),
-    ("[{'type': 'text', 'text': 'Order A-1: shipped.'}]", _TEXT, 2),
-    ("None", _TEXT, 2),
-    ("5", "5", 2),
-    ("b'Order A-1: shipped.'", _TEXT, 2),
-    ("f'Order A-1: shipped.'", _TEXT, 2),
-    ("'Order A-1: ' 'shipped.'", _TEXT, 2),
-    ("''", "x", 2),
-    # A text the reading cuts is held against nothing: what follows the cut could differ.
-    pytest.param(repr("x" * 1999), "x" * 1999, 1, id="whole"),
-    pytest.param(repr("x" * 2001), "x" * 2001, 2, id="both cut"),
-    pytest.param(repr("x" * 2000), "x" * 2001, 2, id="the other one cut"),
-    # Cut before its quote closes.
-    ("'Order A-1: ship", "Order A-1: ship", 2),
-])
-def test_a_message_s_text_and_the_other_tracer_s_same_text_are_one_call(tmp_path, content, text, count) -> None:
+@pytest.mark.parametrize(
+    "content, text, count",
+    [
+        (repr(_TEXT), _TEXT, 1),
+        (repr("it's shipped"), "it's shipped", 1),
+        (repr("a \"b\" and 'c'"), "a \"b\" and 'c'", 1),
+        (repr("line\nnext \\ end"), "line\nnext \\ end", 1),
+        (repr("caf\u00e9 \u2713"), "caf\u00e9 \u2713", 1),
+        (repr(_TEXT), "Order A-2: shipped.", 2),
+        # A quoted text that is followed by something that looks like another field of the message.
+        (repr("x' name='y"), "x", 2),
+        (repr("x' name='y"), "x' name='y", 1),
+        ("['Order A-1: ', 'shipped.']", _TEXT, 2),
+        ("[{'type': 'text', 'text': 'Order A-1: shipped.'}]", _TEXT, 2),
+        ("None", _TEXT, 2),
+        ("5", "5", 2),
+        ("b'Order A-1: shipped.'", _TEXT, 2),
+        ("f'Order A-1: shipped.'", _TEXT, 2),
+        ("'Order A-1: ' 'shipped.'", _TEXT, 2),
+        ("''", "x", 2),
+        # A text the reading cuts is held against nothing: what follows the cut could differ.
+        pytest.param(repr("x" * 1999), "x" * 1999, 1, id="whole"),
+        pytest.param(repr("x" * 2001), "x" * 2001, 2, id="both cut"),
+        pytest.param(repr("x" * 2000), "x" * 2001, 2, id="the other one cut"),
+        # Cut before its quote closes.
+        ("'Order A-1: ship", "Order A-1: ship", 2),
+    ],
+)
+def test_a_message_s_text_and_the_other_tracer_s_same_text_are_one_call(
+    tmp_path, content, text, count
+) -> None:
     ours = {**_OURS, "output": _message(content)}
     calls = _callback(tmp_path, [], [ours, {**_THEIRS, "output": text}])
 
     assert len(calls) == count
     if count == 1:
         # The plain text is what a check reads, on the line that stays.
-        assert (calls[0].runtime_ids["event_id"], calls[0].result, calls[0].output_omitted) == ("ours", text, False)
+        assert (
+            calls[0].runtime_ids["event_id"],
+            calls[0].result,
+            calls[0].output_omitted,
+        ) == ("ours", text, False)
 
 
-@pytest.mark.parametrize("why, ours, theirs", [
-    ("ours was cut short", {"output": _message(repr("x" * 4096))[:4096], "output_omitted": True}, {"output": "x" * 4096}),
-    ("theirs was cut short", {}, {"output_omitted": True}),
-])
-def test_a_message_is_not_read_where_either_record_is_not_whole(tmp_path, why, ours, theirs) -> None:
-    ours, theirs = {**_OURS, "output": _message(repr(_TEXT)), **ours}, {**_THEIRS, "output": _TEXT, **theirs}
+@pytest.mark.parametrize(
+    "why, ours, theirs",
+    [
+        (
+            "ours was cut short",
+            {"output": _message(repr("x" * 4096))[:4096], "output_omitted": True},
+            {"output": "x" * 4096},
+        ),
+        ("theirs was cut short", {}, {"output_omitted": True}),
+    ],
+)
+def test_a_message_is_not_read_where_either_record_is_not_whole(
+    tmp_path, why, ours, theirs
+) -> None:
+    ours, theirs = (
+        {**_OURS, "output": _message(repr(_TEXT)), **ours},
+        {**_THEIRS, "output": _TEXT, **theirs},
+    )
 
     assert len(_callback(tmp_path, [], [ours, theirs])) == 2
 
@@ -1542,9 +1565,20 @@ def test_a_message_is_not_read_where_either_record_is_not_whole(tmp_path, why, o
 def test_a_message_whose_text_is_json_is_the_call_that_gave_that_json(tmp_path) -> None:
     ours = {**_OURS, "output": _message(repr('{"status": "shipped"}'))}
 
-    (call,) = _callback(tmp_path / "same", [], [ours, {**_THEIRS, "output": '{"status": "shipped"}'}])
+    (call,) = _callback(
+        tmp_path / "same", [], [ours, {**_THEIRS, "output": '{"status": "shipped"}'}]
+    )
     assert call.result == {"status": "shipped"}
-    assert len(_callback(tmp_path / "other", [], [ours, {**_THEIRS, "output": '{"status": "lost"}'}])) == 2
+    assert (
+        len(
+            _callback(
+                tmp_path / "other",
+                [],
+                [ours, {**_THEIRS, "output": '{"status": "lost"}'}],
+            )
+        )
+        == 2
+    )
 
 
 def test_a_message_s_text_is_read_once_however_many_calls_ran_at_once(tmp_path) -> None:
@@ -1569,23 +1603,42 @@ def test_a_message_that_is_no_other_tracer_s_stays_as_it_was(tmp_path) -> None:
     assert call.result == json.loads(_message(repr(_TEXT)))
 
 
-def test_two_calls_at_once_whose_messages_hold_each_other_s_text_are_the_two_that_match(tmp_path) -> None:
+def test_two_calls_at_once_whose_messages_hold_each_other_s_text_are_the_two_that_match(
+    tmp_path,
+) -> None:
     lines = _at_once(
-        [{"output": _message(repr(text))} for text in ("first", "second")], [{"output": "second"}, {"output": "first"}]
+        [{"output": _message(repr(text))} for text in ("first", "second")],
+        [{"output": "second"}, {"output": "first"}],
     )
 
     calls = _callback(tmp_path, [], lines)
 
-    assert {call.runtime_ids["event_id"]: call.result for call in calls} == {"ours-0": "first", "ours-1": "second"}
+    assert {call.runtime_ids["event_id"]: call.result for call in calls} == {
+        "ours-0": "first",
+        "ours-1": "second",
+    }
 
 
-def test_spans_beside_the_tracer_s_calls_give_the_evidence_and_no_call(tmp_path) -> None:
+def test_spans_beside_the_tracer_s_calls_give_the_evidence_and_no_call(
+    tmp_path,
+) -> None:
     # What the evidence check asks of the raw lines: each call is there with its arguments and its result.
-    lines = [{**line, "scope": "traceai_langchain"} for line in _TWO_TRACERS["one_call"] if line["scope"] != "langsmith"]
+    lines = [
+        {**line, "scope": "traceai_langchain"}
+        for line in _TWO_TRACERS["one_call"]
+        if line["scope"] != "langsmith"
+    ]
 
     def evidence(runtime) -> list[bool]:
         kept = call_runner._read_file_tool_calls(runtime)[1]
-        return [bool(call.arguments and not call.input_omitted and call.result not in (None, "")) for call in kept]
+        return [
+            bool(
+                call.arguments
+                and not call.input_omitted
+                and call.result not in (None, "")
+            )
+            for call in kept
+        ]
 
     on = _runtime(tmp_path / "on", [_RAN, *lines], call_runner.SPANS_INTO_AN_EMPTY_LIST)
     assert evidence(on) == [True]
