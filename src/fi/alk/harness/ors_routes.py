@@ -75,7 +75,8 @@ class Releases(Protocol):
 
 
 def _refuse(exc: OrsError) -> HTTPException:
-    return HTTPException(status_code=exc.status, detail=exc.detail)
+    detail = f"{exc.code}: {exc.detail}" if exc.code else exc.detail
+    return HTTPException(status_code=exc.status, detail=detail, headers=exc.headers or None)
 
 
 class _ListTasks(BaseModel):

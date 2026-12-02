@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 
 import pytest
 from fastapi import FastAPI
@@ -15,6 +16,7 @@ from fastapi.testclient import TestClient
 
 import lane_fixture as fixture
 from fi.alk.harness.certification import GenericHarnessArtifactStore
+from fi.alk.harness import lane_releases
 from fi.alk.harness.lane_releases import CERTIFICATIONS, LaneReleases
 from fi.alk.harness.ors_routes import ors_router
 from fi.alk.harness.proofs import load_shown_proofs, proof_counts
@@ -164,7 +166,7 @@ def test_the_published_tools_are_the_drivable_ones_with_their_typed_schemas(rele
     assert wire["cancel_order"]["properties"] == {"order_id": {"type": "string"}, "reason": {"type": "string"}}
 
 
-def test_a_roster_is_the_split_and_a_mismatch_is_refused(built, lane_set):
+def test_a_roster_is_the_split_and_a_mismatch_is_attempt(built, lane_set):
     made = _releases(built, lane_set, roster={CANCEL: "test", REFUND: "train", NOTE: "train"})
     try:
         assert made.task_handles(ENV, "test") == [CANCEL] and made.task_handles(ENV, "train") == [REFUND]
@@ -278,37 +280,148 @@ def test_a_lane_is_reset_for_each_episode_and_given_back_when_graded(releases, l
 
 
 @pytest.mark.parametrize("lane_set", [1], indirect=True)
-def test_a_deleted_episode_gives_its_lane_back_and_every_error_path_does_too(built, lane_set):
-    releases = _releases(built, lane_set, lane_wait=0.2)
-    try:
-        client = _client(releases)
-        for _ in range(2):
-            sid, opened = _open(client, CANCEL)  # a second one could not open if the first still held the lane
-            assert opened.status_code == 200
-            client.post("/delete", headers={"X-Session-ID": sid})
-            assert client.post("/delete", headers={"X-Session-ID": sid}).status_code == 200, "delete is idempotent"
-        # A world that is never ready refuses the task and gives the lane back.
-        assert _open(client, NOT_READY)[1].status_code == 400
-        sid, opened = _open(client, CANCEL)
+def test_a_deleted_episode_gives_its_lane_back_and_every_error_path_does_too(releases, lane_set):
+    client = _client(releases)
+    for _ in range(2):
+        sid, opened = _open(client, CANCEL)  # a second one could not open if the first still held the lane
         assert opened.status_code == 200
         client.post("/delete", headers={"X-Session-ID": sid})
+        assert client.post("/delete", headers={"X-Session-ID": sid}).status_code == 200, "delete is idempotent"
+    # A world that is never ready refuses the task and gives the lane back.
+    assert _open(client, NOT_READY)[1].status_code == 400
+    sid, opened = _open(client, CANCEL)
+    assert opened.status_code == 200
+    client.post("/delete", headers={"X-Session-ID": sid})
+
+
+@pytest.mark.parametrize("breakage", ["set_up", "handler_child_at", "tool_world", "open_customer"])
+@pytest.mark.parametrize("lane_set", [1], indirect=True)
+def test_every_way_an_episode_can_fail_to_open_gives_its_lane_back(built, lane_set, monkeypatch, breakage):
+    made = _releases(built, lane_set, customer=lambda scenario, contract, *, world_root: _Customer())
+    try:
+        with monkeypatch.context() as broken:
+
+            def boom(*args, **kwargs):
+                raise RuntimeError(f"{breakage} failed")
+
+            broken.setattr(lane_releases, breakage, boom)
+            with pytest.raises(Exception):
+                made.open_episode(ENV, split=None, index=None, task=CANCEL)
+        # The one lane is free: an episode opens on it, which a leaked lease would refuse as busy.
+        made.open_episode(ENV, split=None, index=None, task=CANCEL).release()
     finally:
-        releases.close()
+        made.close()
 
 
 @pytest.mark.parametrize("lane_set", [1], indirect=True)
-def test_with_every_lane_busy_the_caller_is_told_to_try_again(built, lane_set):
-    releases = _releases(built, lane_set, lane_wait=0.1)
+def test_with_every_lane_busy_the_create_is_refused_at_once_and_told_when_to_retry(releases, lane_set):
+    client = _client(releases)
+    held, _ = _open(client, CANCEL)
+    sid = _events(client.post("/create_session").text)[0][1]
+    started = time.monotonic()
+    busy = client.post("/create", json={"env_name": ENV, "task_spec": REFUND}, headers={"X-Session-ID": sid})
+    assert time.monotonic() - started < 2, "a create does not wait for a lane"
+    assert busy.status_code == 503 and busy.json()["detail"].startswith("lanes_busy")
+    assert int(busy.headers["Retry-After"]) > 0
+    client.post("/delete", headers={"X-Session-ID": held})
+    assert client.post("/create", json={"env_name": ENV, "task_spec": REFUND}, headers={"X-Session-ID": sid}).status_code == 200
+
+
+@pytest.mark.parametrize("lane_set", [1], indirect=True)
+def test_creates_that_find_no_lane_do_not_stall_the_lane_holders_call(releases, lane_set):
+    """Under uvicorn, `/create` runs in the threadpool the holder's streaming `/call` also needs: creates that waited
+    for a lane held every thread of it and the holder's call waited behind them."""
+    import socket
+
+    import httpx
+    import uvicorn
+
+    app = FastAPI()
+    app.include_router(ors_router(releases))
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error"))
+    threading.Thread(target=server.run, daemon=True).start()
+    while not server.started:
+        time.sleep(0.05)
     try:
-        client = _client(releases)
-        held, _ = _open(client, CANCEL)
-        sid = _events(client.post("/create_session").text)[0][1]
-        busy = client.post("/create", json={"env_name": ENV, "task_spec": REFUND}, headers={"X-Session-ID": sid})
-        assert busy.status_code == 503
-        client.post("/delete", headers={"X-Session-ID": held})
-        assert _open(client, REFUND)[1].status_code == 200
+        client = httpx.Client(base_url=f"http://127.0.0.1:{port}", timeout=60)
+        new_session = lambda: _events(client.post("/create_session").text)[0][1]  # noqa: E731
+        holder = new_session()
+        assert client.post("/create", json={"env_name": ENV, "task_spec": CANCEL}, headers={"X-Session-ID": holder}).status_code == 200
+        queued = [new_session() for _ in range(45)]
+        creates = [
+            threading.Thread(
+                target=lambda s=s: client.post("/create", json={"env_name": ENV, "task_spec": REFUND}, headers={"X-Session-ID": s})
+            )
+            for s in queued
+        ]
+        [thread.start() for thread in creates]
+        time.sleep(0.5)
+        started = time.monotonic()
+        step = client.post(f"/{ENV}/call", json={"name": "look_up_order", "input": {"order_id": "O-100"}}, headers={"X-Session-ID": holder})
+        took = time.monotonic() - started
+        [thread.join() for thread in creates]
+        assert step.status_code == 200 and took < 2, f"the lane holder's /call waited {took:.1f}s behind creates queued for its lane"
     finally:
-        releases.close()
+        server.should_exit = True
+
+
+# --- a lane that fails ------------------------------------------------------------------------------------------------
+
+
+def _attempt(client, task=CANCEL):
+    sid = _events(client.post("/create_session").text)[0][1]
+    return client.post("/create", json={"env_name": ENV, "task_spec": task}, headers={"X-Session-ID": sid})
+
+
+@pytest.mark.parametrize("failure", ["fail_resets", "unhealthy_resets"])
+@pytest.mark.parametrize("lane_set", [1], indirect=True)
+def test_a_lane_that_fails_its_reset_is_reprovisioned_and_the_create_is_refused_as_retryable(releases, lane_set, failure):
+    client = _client(releases)
+    setattr(lane_set.provider, failure, 1)
+    refused = _attempt(client)
+    assert refused.status_code == 503 and refused.json()["detail"].startswith("environment_failed")
+    assert lane_set.provider.provisions == 1, "one re-provision of the failed lane"
+    # The lane came back, so the retry plays.
+    assert _attempt(client).status_code == 200
+
+
+@pytest.mark.parametrize("lane_set", [1], indirect=True)
+def test_a_lane_that_cannot_be_brought_back_is_dropped_and_later_creates_say_no_lane_is_usable(releases, lane_set):
+    client = _client(releases)
+    lane_set.provider.unhealthy_resets, lane_set.provider.heals = 1, False
+    assert _attempt(client).json()["detail"].startswith("environment_failed")
+    assert lane_set.provider.provisions == 1, "one attempt, not a loop"
+    gone = _attempt(client)
+    assert gone.status_code == 503 and gone.json()["detail"].startswith("lanes_unavailable")
+    assert "Retry-After" not in gone.headers, "busy is worth retrying; a sandbox with no lane is not"
+
+
+@pytest.mark.parametrize("lane_set", [2], indirect=True)
+def test_a_dropped_lane_leaves_the_other_one_serving(releases, lane_set):
+    client = _client(releases)
+    lane_set.provider.fail_resets, lane_set.provider.heals = 1, False
+    assert _attempt(client).json()["detail"].startswith("environment_failed")
+    assert _attempt(client).status_code == 200
+    assert _attempt(client).json()["detail"].startswith("lanes_busy"), "one lane is left, and it is held"
+
+
+@pytest.mark.parametrize("lane_set", [1], indirect=True)
+def test_a_reset_that_hangs_is_cut_off_and_the_lane_treated_as_failed(built, lane_set):
+    made = _releases(built, lane_set, lane_timeout=0.3)
+    try:
+        client = _client(made)
+        lane_set.provider.hang = 30.0
+        started = time.monotonic()
+        refused = _attempt(client)
+        assert time.monotonic() - started < 5
+        assert refused.status_code == 503 and refused.json()["detail"].startswith("environment_failed")
+        lane_set.provider.hang = 0.0
+        assert _attempt(client).status_code == 200, "the lane was re-provisioned and the provider is free again"
+    finally:
+        made.close()
 
 
 def test_episodes_play_on_different_lanes_at_once_and_resets_never_overlap(releases, lane_set):

@@ -14,6 +14,7 @@ An orders agent with four tools: `look_up_order` and `cancel_order` are sealed h
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import threading
@@ -30,7 +31,7 @@ from fi.alk.harness.certification import GenericHarnessArtifactStore
 from fi.alk.harness.contract import AgentContract
 from fi.alk.harness.hosted_entrypoint import ProcessWorldFactory
 from fi.alk.harness.lane_releases import BUNDLE, CERTIFICATIONS, Lanes
-from fi.alk.harness.process_runtime import EnvironmentRuntime, RuntimeEndpoint, RuntimeState
+from fi.alk.harness.process_runtime import EnvironmentRuntime, ProcessRuntimeError, RuntimeEndpoint, RuntimeState
 from fi.alk.harness.proofs import unprovable_entry
 from fi.alk.harness.tool_certification import certify_tool_inventory
 
@@ -267,8 +268,21 @@ class FakeProvider:
         self.resets = 0
         self.working: set[int] = set()
         self.most_at_once = 0
+        # How a provider fails a lane: the next resets raise, or leave the lane unhealthy; each takes `hang` seconds first.
+        self.fail_resets = 0
+        self.unhealthy_resets = 0
+        self.hang = 0.0
+        # What a re-provision does: `provisions` of them so far, each bringing the unhealthy lanes back when `heals`.
+        self.provisions = 0
+        self.heals = True
+        self.runtimes: list[EnvironmentRuntime] = []
 
     async def reset(self, lane: EnvironmentRuntime, *, work_directory: Path, keep_processes: bool = False) -> None:
+        if self.hang:
+            await asyncio.sleep(self.hang)
+        if self.fail_resets:
+            self.fail_resets -= 1
+            raise ProcessRuntimeError("reset", "spawn_failed", "the lane's world did not start")
         # The provider is not reentrant: two resets at once would be a bug in the caller.
         self.working.add(lane.world_index)
         self.most_at_once = max(self.most_at_once, len(self.working))
@@ -277,6 +291,17 @@ class FakeProvider:
         _admin(f'CREATE DATABASE "{database}" TEMPLATE "{self._baseline}"')
         self.resets += 1
         self.working.discard(lane.world_index)
+        if self.unhealthy_resets:
+            self.unhealthy_resets -= 1
+            lane.state = RuntimeState.UNHEALTHY
+
+    async def provision(self, manifest: Any, *, source: Path, bundle_dir: Path, work_directory: Path, instances: int = 1, **_: Any) -> list[EnvironmentRuntime]:
+        """The provider's reconcile call: the worlds it believes unhealthy are rebuilt, the others are left alone."""
+        self.provisions += 1
+        for lane in self.runtimes:
+            if lane.state is not RuntimeState.READY and self.heals:
+                lane.state = RuntimeState.READY
+        return list(self.runtimes)
 
 
 class LaneSet:
@@ -317,6 +342,7 @@ class LaneSet:
             json.dumps({"stores": [{"capability": "world_db", "row_counts": BASELINE_ROWS}]}), encoding="utf-8"
         )
         self.provider = FakeProvider(self.baseline, self.databases)
+        self.provider.runtimes = runtimes
         self.lanes = Lanes(
             provider=self.provider,
             runtimes=runtimes,

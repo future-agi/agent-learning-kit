@@ -92,12 +92,17 @@ class SplitType(str, Enum):
 
 
 class OrsError(RuntimeError):
-    """A protocol-level refusal, carrying the status the spec assigns it."""
+    """A protocol-level refusal, carrying the status the spec assigns it.
 
-    def __init__(self, status: int, detail: str) -> None:
+    `code` names a refusal a client may branch on (`lanes_busy`); it leads the wire `detail` as `<code>: <detail>`.
+    `headers` go on the response (`Retry-After`)."""
+
+    def __init__(self, status: int, detail: str, *, code: str = "", headers: Mapping[str, str] | None = None) -> None:
         super().__init__(detail)
         self.status = status
         self.detail = detail
+        self.code = code
+        self.headers = dict(headers or {})
 
 
 @dataclass(frozen=True)

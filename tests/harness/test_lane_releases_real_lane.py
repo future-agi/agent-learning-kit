@@ -165,3 +165,40 @@ def test_a_built_environment_is_played_on_a_lane_the_real_provider_starts_and_re
     finally:
         releases.close()
         asyncio.run(lanes.provider.close(work_directory=work))
+
+
+def test_a_lane_whose_reset_fails_is_re_provisioned_by_the_real_provider_and_serves_again(staged, tmp_path):
+    """The provider's own reconcile call is what brings a failed lane back: it rebuilds a world it believes unhealthy, in
+    place, and leaves the sealed baseline alone."""
+    from fi.alk.harness.process_runtime import ProcessRuntimeError
+
+    authoring, source = staged
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "job.json").write_text(json.dumps({"job_id": "real-lane-recover", "runtime": {"cpu_units": 4, "memory_mb": 4096}}))
+    lanes = asyncio.run(provision_lanes(authoring, source, work, instances=1))
+    releases = LaneReleases(authoring, lanes, name=ENV, source=source)
+    real_reset, failed = lanes.provider.reset, []
+
+    async def reset(lane, **kwargs):
+        if not failed:
+            failed.append(lane.runtime_id)
+            raise ProcessRuntimeError("reset", "spawn_failed", "the lane's world did not start")
+        await real_reset(lane, **kwargs)
+
+    lanes.provider.reset = reset
+    try:
+        app = FastAPI()
+        app.include_router(ors_router(releases))
+        client = TestClient(app)
+        sid = client.post("/create_session").text.split("data: ")[1].split("\n")[0]
+        refused = client.post("/create", json={"env_name": ENV, "task_spec": TASK}, headers={"X-Session-ID": sid})
+        assert refused.status_code == 503 and refused.json()["detail"].startswith("environment_failed"), refused.text
+        # The lane was rebuilt, not dropped: the next episode plays on it, and its world is the baseline's.
+        again = _episode(client)
+        for name, arguments in (("look_up_account", {"account_id": "ACC-2048"}), ("suspend_account", {"account_id": "ACC-2048"})):
+            assert json.loads(_call(client, again, name, arguments))["ok"] is True
+        assert _reward(client, again) == 1.0
+    finally:
+        releases.close()
+        asyncio.run(lanes.provider.close(work_directory=work))

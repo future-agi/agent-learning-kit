@@ -16,12 +16,18 @@ runtime lanes, resets it and plays on its Postgres world, with the pieces the ho
 * **Tasks.** Only scenarios whose build proof says they run (proved, or kept as written for a tool no proof could run)
   and whose solution tools are all drivable. The rest are listed in `unserved` with why.
 
-The lane goes back to the pool when the episode is graded or deleted (`Episode.release`), on every path.
+A lane goes back to the pool when its episode is graded, deleted or abandoned
+(`Episode.release`; `ors_routes` and the session store call it), and on every error opening an episode. A create finding
+no free lane is refused at once (`lanes_busy`, with `Retry-After`) and never waits. A lane whose reset fails, hangs or comes
+back unhealthy is marked unsound and re-provisioned once; the create answers `environment_failed`, and a sandbox with no
+sound lane left answers `lanes_unavailable`.
 """
 
 from __future__ import annotations
 
 import asyncio
+import logging
+import os
 import queue
 import shutil
 import threading
@@ -69,11 +75,21 @@ from .tool_certification import drivable_tools
 from .world.handle import MCP_ROUTE
 from .world_door import ToolCall, world_action
 
+logger = logging.getLogger(__name__)
+
 BUNDLE = "environment-bundle"
 CERTIFICATIONS = "generic-harness"
 _TOOLBOX_NOT_CALLED = "an MCP Toolbox serves it, and a trainer's door does not call a toolbox yet"
-# How long an episode waits for a free lane before the caller is told to try again.
-LANE_WAIT_SECONDS = 30.0
+# What a create is refused with (`OrsError.code`, leading the wire `detail`): every lane held (retry), a lane that failed
+# (retry), no lane left that could ever serve (this sandbox is lost).
+LANES_BUSY = "lanes_busy"
+ENVIRONMENT_FAILED = "environment_failed"
+LANES_UNAVAILABLE = "lanes_unavailable"
+# What `Retry-After` tells a trainer whose create found every lane held; a lane frees when an episode is graded or ends.
+RETRY_AFTER_SECONDS = 5
+# The longest a lane's reset, or its re-provision, may take before it counts as failed. `LANE_TIMEOUT_ENV` overrides it.
+LANE_TIMEOUT_ENV = "ALK_RL_LANE_TIMEOUT_SECONDS"
+LANE_TIMEOUT_SECONDS = 120.0
 
 
 @dataclass(frozen=True)
@@ -214,16 +230,19 @@ class LaneReleases(Served):
         roster: Mapping[str, str] | None = None,
         judge: Judge = judge_sub_goal,
         customer: CustomerFactory | None = None,
-        lane_wait: float = LANE_WAIT_SECONDS,
+        lane_timeout: float | None = None,
     ) -> None:
         self._judge = judge
         self._customer = customer
         self._lanes = lanes
         self._source = None if source is None else Path(source)
-        self._lane_wait = lane_wait
+        self._timeout = float(os.environ.get(LANE_TIMEOUT_ENV, LANE_TIMEOUT_SECONDS)) if lane_timeout is None else lane_timeout
         self._pool: queue.Queue[EnvironmentRuntime] = queue.Queue()
         for lane in lanes.runtimes:
             self._pool.put(lane)
+        # The lanes (by `world_index`) that failed and were not brought back; `_recover` takes turns over it and the pool.
+        self._failed: set[int] = set()
+        self._settle_lock = threading.Lock()
         # The provider's own calls are one at a time (`ProcessRuntimeProvider` is not reentrant) and run on one loop.
         self._loop = asyncio.new_event_loop()
         self._thread = threading.Thread(target=self._loop.run_forever, name="lane-releases", daemon=True)
@@ -304,20 +323,34 @@ class LaneReleases(Served):
             return self._open(built, task, scenario, prompt, lease)
         except BaseException:
             lease.release()
+            if not lease.sound:
+                self._recover(lease.lane)
             raise
 
     def _lease(self) -> _Lease:
+        """A free lane, now or never: a create that waited would hold a thread of the shared pool the lane holder's own
+        calls need."""
         try:
-            return _Lease(self._pool, self._pool.get(timeout=self._lane_wait))
+            return _Lease(self._pool, self._pool.get_nowait())
         except queue.Empty:
-            raise OrsError(503, "every runtime lane is busy; try again") from None
+            pass
+        if len(self._failed) >= self.lane_count:
+            raise OrsError(503, "no runtime lane of this sandbox is usable", code=LANES_UNAVAILABLE)
+        raise OrsError(
+            503, "every runtime lane is busy; try again", code=LANES_BUSY, headers={"Retry-After": str(RETRY_AFTER_SECONDS)}
+        )
 
     def _open(self, built: _BuiltEnvironment, task: str, scenario: Scenario, prompt: str, lease: _Lease) -> Episode:
         lane, lanes = lease.lane, self._lanes
-        world = self._run(self._fresh(lane, built.contract))
-        if lane.state is not RuntimeState.READY:
+        try:
+            world = self._run(self._fresh(lane, built.contract))
+            healthy = lane.state is RuntimeState.READY
+        except Exception:  # noqa: BLE001 - a reset that raised or hung, or a world that would not open on the lane
+            logger.warning("runtime lane %s: reset failed", lane.runtime_id, exc_info=True)
+            healthy = False
+        if not healthy:
             lease.sound = False
-            raise RuntimeError(f"{task}: the runtime lane did not come back from its reset healthy")
+            raise OrsError(503, f"{task}: its runtime lane could not be reset", code=ENVIRONMENT_FAILED)
         try:
             set_up(scenario, world)
         except RuntimeError as exc:
@@ -361,13 +394,46 @@ class LaneReleases(Served):
             cleanup=lease.release,
         )
 
+    def _recover(self, lane: EnvironmentRuntime) -> None:
+        """One re-provision of a lane that did not come back from its reset. Brought back (ready again), it is offered
+        again; otherwise it is dropped for good, and so is any other failed lane the same reconcile did not mend."""
+        # The provider rebuilds only a world it believes unhealthy, and a reset that raised left the state as it was.
+        lane.state = RuntimeState.UNHEALTHY
+        try:
+            self._run(self._reprovision())
+        except Exception:  # noqa: BLE001 - a lane that cannot be rebuilt stays dropped
+            logger.warning("runtime lane %s: re-provision failed", lane.runtime_id, exc_info=True)
+        with self._settle_lock:
+            self._failed.add(lane.world_index)
+            for one in self._lanes.runtimes:
+                if one.world_index in self._failed and one.state is RuntimeState.READY:
+                    self._failed.discard(one.world_index)
+                    self._pool.put(one)
+
+    async def _reprovision(self) -> None:
+        async with self._provider_turn:
+            lanes = self._lanes
+            await lanes.provider.provision(
+                load_bundle_v2(lanes.bundle),
+                source=self._source,
+                bundle_dir=lanes.bundle,
+                work_directory=lanes.work,
+                instances=self.lane_count,
+            )
+
     async def _fresh(self, lane: EnvironmentRuntime, contract: AgentContract) -> Any:
         async with self._provider_turn:
             return await fresh_world(self._lanes.provider, self._lanes.factory, lane, contract, self._lanes.work)
 
     def _run(self, work: Any) -> Any:
+        """`work` on the provider's loop, cut off after the lane timeout: a hung provider call would otherwise hold every
+        create behind `_provider_turn`."""
         future: Future = asyncio.run_coroutine_threadsafe(work, self._loop)
-        return future.result()
+        try:
+            return future.result(timeout=self._timeout)
+        except BaseException:
+            future.cancel()
+            raise
 
     def grade(self, episode: Episode) -> Decision:
         """The episode's terminal decision, stamped with what it scored, and its lane given back on every path."""
