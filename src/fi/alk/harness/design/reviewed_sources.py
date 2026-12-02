@@ -366,9 +366,10 @@ def source_backed(proposal: Proposal, evidence: dict[str, Any]) -> set[tuple[str
         if isinstance(fact, dict)
         and (name := _name(Path(str(fact.get("source_id") or "")).stem))
     }
+    stems = {source.removesuffix("s") for source in sources}
     for index, record in enumerate(proposal.records):
-        named = f"_{_name(re.split(r'[(:]', record, maxsplit=1)[0])}_"
-        if any(f"_{source}_" in named for source in sources):
+        named = _name(re.split(r"[(:]", record, maxsplit=1)[0])
+        if named in sources or named.removesuffix("s") in stems:
             backed.add(("records", index))
     return backed
 

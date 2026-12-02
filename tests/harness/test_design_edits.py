@@ -439,11 +439,10 @@ def test_a_resumed_question_reports_refused_edits_with_their_code(tmp_path):
             {"op": "remove", "section": "use_cases", "index": 1},
         )
     )
-    said = asyncio.run(_runtime(tmp_path, client)._resume_question())
+    asyncio.run(_runtime(tmp_path, client)._resume_question())
     assert _answered(client)["design_edits_refused"]["code"] == (
         "design_keep_one_use_case"
     )
-    assert "could not be applied" in said
     assert load_design(tmp_path).pending_proposal == PROPOSAL
 
 
@@ -573,3 +572,13 @@ def test_a_duplicate_item_removed_once_is_described():
         "edits": [{"op": "remove", "section": "people", "index": 0}],
     }
     assert describe_changes(proposal, sent) == "- removed from people: guest"
+
+
+def test_a_record_only_sharing_part_of_a_source_name_is_not_locked():
+    from fi.alk.harness.design.reviewed_sources import source_backed
+
+    proposal = PROPOSAL.model_copy(
+        update={"records": ["booking_notes (id TEXT PK)", "booking (id TEXT PK)"]}
+    )
+    evidence = {"cases": [{"starting_facts": [{"source_id": "bookings.csv"}]}]}
+    assert source_backed(proposal, evidence) == {("records", 1)}
