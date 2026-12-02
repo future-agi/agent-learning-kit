@@ -32,7 +32,6 @@ import ast
 import atexit
 import asyncio
 import bisect
-import collections
 import contextlib
 import dataclasses
 import gc
@@ -3221,8 +3220,7 @@ def _join_spans(
     if _spans_into_an_empty_list(runtime):
         from_spans, _folds, _not_compared = _fold_spans(from_spans)
         if from_spans and graded_calls(calls):
-            # Where a call with CrewAI's span in another's handed work on, as if no span were in another.
-            return _lend_only(calls, _crewai_s_records(from_spans) if _nested_tools(from_spans) else from_spans, lambda _span: True)
+            return _lend_only(calls, from_spans, lambda _span: True)
     return _merge_beside_observer(calls, from_spans, written)
 
 
@@ -3525,62 +3523,22 @@ def _merge_beside_observer(calls: list[Call], from_spans: list[Call], written: l
     that a list from elsewhere leaves out."""
     if _observed_by_crewai(written):
         if _nested_tools(from_spans):
-            # A call with CrewAI's span in another's handed work on. Each span has its own line, and the reading is as if
-            # no span were in another: of a call that handed nothing on, CrewAI's record is the line.
-            return _lend_only(calls, _crewai_s_records(from_spans), _lends_beside_observer)
+            # A call with CrewAI's span in another framework's span of the same tool: read as before this change.
+            return _lend_only(calls, from_spans, _lends_beside_observer)
         # As each ended, so that what a span is joined with does not depend on the file's order.
         from_spans = sorted(from_spans, key=_when_ended)
-        joined, spans = _others_first(sorted(calls, key=_when_ended) if calls is written else calls, from_spans, written)
+        joined, spans = _others_first(sorted(calls, key=_when_ended) if calls is written else calls, from_spans)
         others = (span for span in spans if not _lends_beside_observer(span))
         return _lend_only(joined, spans, _lends_beside_observer, _unlisted([*joined, *others], written))
     return _merge_span_calls(calls, from_spans)
 
 
-class _Around(str):
-    """The name of another framework's tracer, whose span has CrewAI's of the same call in it: ``inside``, as a call."""
-
-    inside: Call
-    # The ids of CrewAI's spans in it. Where one of them has a line of its own, this is none.
-    spans: list[str]
-
-
 class _Nested(str):
-    """The name of CrewAI's tracer, on its line of a call that another framework's span of it is around, where the call
-    hands work or control on."""
-
-
-class _Inside(str):
-    """The name of CrewAI's tracer, on its record of a call that another framework's span is around."""
+    """The name of CrewAI's tracer, on its line of a call that another framework's span of the same tool is around."""
 
 
 def _nested_tools(from_spans: list[Call]) -> set[str]:
     return {_tool_key(span.name) for span in from_spans if isinstance(span.trace_mark, _Nested)}
-
-
-def _crewai_s_records(from_spans: list[Call]) -> list[Call]:
-    return [span.trace_mark.inside if isinstance(span.trace_mark, _Around) else span for span in from_spans]
-
-
-def _crewai_s_own(from_spans: list[Call], written: list[Call]) -> tuple[list[Call], set[str]]:
-    """The spans, with CrewAI's own in the place of another framework's that is around it, where the call is one the
-    observer recorded: its words are what CrewAI's span is compared with, whatever the other recorded of the call. Never
-    more of a tool than the observer has lines of it, first those that are like one. And the tools of those calls."""
-    around = [span for span in from_spans if isinstance(span.trace_mark, _Around)]
-    lines = (call for call in graded_calls(written) if call.trace_mark == _CREWAI_OBSERVER)
-    observed = sorted(lines, key=_when_ended)
-    crewai = [span for span in from_spans if _lends_beside_observer(span)]
-    inside = [span.trace_mark.inside for span in around]
-    like = _of_lines([*crewai, *inside], observed)
-    free = collections.Counter(_tool_key(line.name) for line in observed)
-    free.subtract(_tool_key(span.name) for span in [*crewai, *inside] if id(span) in like)
-    own: dict[int, Call] = {}
-    for span, ours in zip(around, inside):
-        tool = _tool_key(span.name)
-        if id(ours) not in like:
-            free[tool] -= 1
-        if id(ours) in like or free[tool] >= 0:
-            own[id(span)] = ours
-    return [own.get(id(span), span) for span in from_spans], {_tool_key(span.name) for span in own.values()}
 
 
 def _when_ended(call: Call) -> tuple[float, float, str]:
@@ -3588,16 +3546,12 @@ def _when_ended(call: Call) -> tuple[float, float, str]:
     return call.ended_at or call.at, call.at, str(call.runtime_ids.get("event_id") or "") if call.at else ""
 
 
-def _others_first(
-    calls: list[Call], from_spans: list[Call], written: list[Call]
-) -> tuple[list[Call], list[Call]]:
+def _others_first(calls: list[Call], from_spans: list[Call]) -> tuple[list[Call], list[Call]]:
     """The calls joined with every other tracer's spans, as where the observer recorded nothing, and the spans still to
-    be joined: CrewAI's, none of which takes the place of another's. A tool with CrewAI's own in the place of another's
-    (`_crewai_s_own`) is joined with all its spans together. A hand-off mark or a parent that another's span lent takes
-    no call out of the graded list. A call that it adds can still take out one whose mark and parent are its own, as it
-    does with no observer."""
-    from_spans, together = _crewai_s_own(from_spans, written)
-    last = {id(span) for span in from_spans if _lends_beside_observer(span) or _tool_key(span.name) in together}
+    be joined: CrewAI's, none of which takes the place of another's. A hand-off mark or a parent that another's span
+    lent takes no call out of the graded list. A call that it adds can still take out one whose mark and parent are its
+    own, as it does with no observer."""
+    last = {id(span) for span in from_spans if _lends_beside_observer(span)}
     others = [span for span in from_spans if id(span) not in last]
     graded = {id(call) for call in graded_calls(calls)}
     before = {id(call): _where(call) for call in calls}
@@ -3799,9 +3753,6 @@ def tool_routes(contract: Mapping[str, Any]) -> dict[str, str]:
     }
 
 
-_INSIDE = ("arguments", "output", "is_error", "input_omitted", "output_omitted")
-
-
 def _call_of(record: dict[str, Any], name: str) -> Call:
     """The call that a line of the tool trace is of."""
     arguments = record.get("arguments")
@@ -3851,22 +3802,9 @@ def _call_of(record: dict[str, Any], name: str) -> Call:
     if record.get("source") == _SPAN_SOURCE and _framework_message(call.result):
         # Only the framework's message object around the answer: nothing to hold against the call's own.
         call.output_omitted = True
-    inside = record.get("inside")
-    if isinstance(inside, dict) and call.source == evidence.SPAN:
-        around = _Around(call.trace_mark)
-        kept = {key: inside[key] for key in _INSIDE if key in inside}
-        around.inside = _call_of({**record, **kept, "scope": CREWAI_SCOPE, "inside": None}, name)
-        around.inside.trace_mark = _Inside(CREWAI_SCOPE)
-        spans = inside.get("spans")
-        around.spans = [one for one in spans if isinstance(one, str)] if isinstance(spans, list) else []
-        call.trace_mark = around
-    elif record.get("nested") is True and call.trace_mark == CREWAI_SCOPE:
+    if record.get("nested") is True and call.trace_mark == CREWAI_SCOPE:
         call.trace_mark = _Nested(CREWAI_SCOPE)
     return call
-
-
-def _when_run(call: Call) -> tuple[float, str]:
-    return call.ended_at, json.dumps([call.arguments, call.result, call.ok], sort_keys=True, default=repr)
 
 
 def _read_file_tool_calls(
@@ -3971,26 +3909,13 @@ def _read_file_tool_calls(
             for one, as_written in timed
         ):
             calls.remove(extra)
-    # A worker still out when the process stopped: its hand-off has no end and no answer, never an invented return. Or a
-    # call whose own span never ended, with what CrewAI's span inside it recorded.
+    # A worker still out when the process stopped: its hand-off has no end and no answer, never an invented return.
     seen = {span.runtime_ids.get("event_id") for span in from_spans} - {None}
-    first: dict[str | None, Call] = {}
-    ran: dict[str | None, Call] = {}
     for call in opened:
-        event_id, around = call.runtime_ids.get("event_id"), call.trace_mark
-        if event_id in seen:
-            continue
-        if not isinstance(around, _Around):
-            first.setdefault(event_id, call)
-        elif seen.isdisjoint(around.spans):
-            # A third use of `opened`: where a CrewAI span this line holds has a line of its own, the call handed work on
-            # after that run ended, and those lines are read as dev reads them; this one is none. The recorder writes all
-            # of them at once, so no earlier line of the id holds only spans that have none.
-            # The last line of a run inside it was written knowing more.
-            ran[event_id] = max(call, ran.get(event_id, call), key=_when_run)
-    stands = {**ran, **first}
-    written = dict.fromkeys(call.runtime_ids.get("event_id") for call in opened)
-    from_spans.extend(stands[event_id] for event_id in written if event_id in stands)
+        event_id = call.runtime_ids.get("event_id")
+        if event_id not in seen:
+            seen.add(event_id)
+            from_spans.append(call)
     if strict and unreadable and not calls and not from_spans:
         raise ToolCaptureFailed(
             f"tool_trace file has no readable record ({unreadable} unreadable)"
@@ -4188,10 +4113,8 @@ def _left_out(calls: Sequence[Call], written: list[Call], from_spans: list[Call]
             [dataclasses.replace(call, runtime_ids=dict(call.runtime_ids)) for call in some]
             for some in (of, sorted(from_spans, key=_when_ended))
         )
-        nested = _nested_tools(spans)
-        merged = _merged(*((ours, _crewai_s_records(spans)) if nested else _others_first(ours, spans, written)))
-        # CrewAI's record of a call that the observer recorded stands for one of its calls, joined or not.
-        return sum(_lends_beside_observer(call) and not isinstance(call.trace_mark, _Inside) for call in merged)
+        merged = _merged(*((ours, spans) if _nested_tools(spans) else _others_first(ours, spans)))
+        return sum(_lends_beside_observer(call) for call in merged)
 
     # The spans of a line that a list from elsewhere may name match a call CrewAI reported, though no call is theirs.
     count = left(sorted(written, key=_when_ended))

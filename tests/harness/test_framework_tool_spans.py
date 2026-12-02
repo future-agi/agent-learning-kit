@@ -4784,21 +4784,6 @@ def test_a_hand_off_that_the_list_already_names_is_said_once(tmp_path: Path) -> 
     assert [call.delegated_to for call in calls if call.delegated_to] == ["Billing Specialist"]
 
 
-def test_the_order_of_a_call_s_opened_lines_changes_nothing(tmp_path: Path) -> None:
-    runtime = _beside(tmp_path, "pass", [])
-    one = {"name": "look", "arguments": "", "output": "", "source": "otel", "scope": "other", "event_id": "o", "at": 10.0,
-           "opened": True}
-    lines = [{**one, "output": back, "ended_at": at, "inside": {"spans": ["c"]}} for back, at in (("inner", 11.0), ("R1", 12.0))]
-    tied = [{**line, "ended_at": 11.0} for line in lines]
-    own = {**one, "event_id": "c", "scope": "traceai_crewai", "output": "R1", "ended_at": 12.0, "delegated_to": "Billing", "opened": False}
-    for some in (lines, tied, [*lines, own], [*lines, own, {**one, "delegated_to": "Billing"}]):
-        read = set()
-        for order in itertools.permutations(some):
-            (tmp_path / "calls.jsonl").write_text("".join(json.dumps(line) + "\n" for line in order))
-            read.add(str([(call.delegated_to, call.transferred, call.result) for call in _graded(runtime)]))
-        assert len(read) == 1, some
-
-
 def test_a_transfer_tool_s_call_with_crewai_s_span_in_another_s_is_the_observer_s(tmp_path: Path) -> None:
     runtime = _beside(tmp_path, _IN_ANOTHER + _NOTHING_KEPT + textwrap.dedent("""
         sent = {"agent_name": "Billing"}
@@ -4840,20 +4825,6 @@ def test_a_turn_of_the_same_conversation_is_no_job_of_a_call_with_crewai_s_span_
     assert not any(call.delegated_to for call in call_runner.collect_seam_calls(runtime, None, ()))
 
 
-def test_the_order_of_the_lines_changes_no_call_with_crewai_s_span_in_another_s(tmp_path: Path) -> None:
-    runtime = _beside(tmp_path, "pass", [])
-    lines = [_observed("look", "Order: one", {"o": "A"}, at=11.0)]
-    lines += [{"name": "look", "arguments": "{}", "output": "mine", "source": "otel", "event_id": f"e{at}",
-               "at": 10.0 * at, "ended_at": 10.0 * at + 1, "inside": {"arguments": '{"o": "A"}', "output": "R"}, **more}
-              for at, more in ((1, {}), (2, {"delegated_to": "Billing"}))]
-    read = set()
-    for order in itertools.permutations(lines):
-        (tmp_path / "calls.jsonl").write_text("".join(json.dumps(line) + "\n" for line in order))
-        read.add(str([trace_row(call) for call in _graded(runtime)]))
-
-    assert len(read) == 1
-
-
 @pytest.mark.parametrize("own", [False, True], ids=["nothing kept", "its result kept"])
 def test_a_call_of_the_app_s_own_after_two_of_crewai_s_is_counted(tmp_path: Path, own: bool) -> None:
     spans = _IN_ANOTHER + _NOTHING_KEPT + textwrap.dedent("""
@@ -4865,20 +4836,6 @@ def test_a_call_of_the_app_s_own_after_two_of_crewai_s_is_counted(tmp_path: Path
     lines = [_observed("look_up", f"Order {at}", at=1.0 + at) for at in range(2)]
 
     assert len(_graded(_beside(tmp_path, spans, lines))) == 3
-
-
-@pytest.mark.parametrize(
-    "inside",
-    [{"at": 10**400}, {"arguments": 7, "output": []}, {"is_error": "x"}, {"inside": {}}, {"name": None, "source": 3}, [], 5],
-)
-@pytest.mark.parametrize("source", ["otel", "crewai"])
-def test_whatever_a_line_says_is_inside_it_the_others_are_read(tmp_path: Path, inside, source: str) -> None:
-    runtime = _beside(tmp_path, "pass", [_observed("check", "ok")])
-    _add(runtime, {"name": "look", "arguments": "{}", "output": "x", "source": source, "at": 5.0, "event_id": "e", "inside": inside})
-
-    calls = call_runner.collect_seam_calls(runtime, None, ())
-
-    assert [call.name for call in calls] == ["check", "look"] and {type(call.trace_mark) for call in calls} == {str}
 
 
 def test_a_hand_off_s_first_line_stays_where_neither_that_stands_for_it_has_an_end(tmp_path: Path) -> None:
