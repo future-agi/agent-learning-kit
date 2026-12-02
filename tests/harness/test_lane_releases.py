@@ -455,6 +455,8 @@ class _ThreadedProvider(fixture.FakeProvider):
         self.runtimes = base.runtimes
         self.slow_reset = 0.0
         self.slow_provision = 0.0
+        self.slow_health = 0.0
+        self.probes = 0
         self.in_flight = 0
         self.most_in_flight = 0
         self.late_reset_ended = threading.Event()
@@ -491,7 +493,8 @@ class _ThreadedProvider(fixture.FakeProvider):
         return await super().provision(manifest, **kwargs)
 
     async def healthy(self, lane, *, work_directory):
-        await asyncio.to_thread(self._job, 0.0)
+        self.probes += 1
+        await asyncio.to_thread(self._job, self.slow_health)
         return await super().healthy(lane, work_directory=work_directory)
 
 
@@ -532,6 +535,95 @@ def test_a_lane_whose_late_reset_ends_ready_is_given_back_to_the_pool(slow_lane,
     assert provider.late_reset_ended.wait(5)
     served = _retry_while_busy(client)
     assert served.status_code == 200, f"its reset ended ready, so the lane serves again: {served.text}"
+
+
+@pytest.mark.parametrize("lane_set", [2], indirect=True)
+def test_a_create_waiting_behind_a_late_job_is_refused_busy_and_its_own_lane_is_not_blamed(slow_lane, lane_set):
+    """A create on a healthy lane whose reset never ran (it only waited for another lane's job, which then outlived its
+    timeout) is told to retry, not that its lane failed; and no create waits behind a job that is already late."""
+    made, provider = slow_lane
+    client = _client(made)
+    provider.slow_reset = 3.0
+    first: dict = {}
+    holder = threading.Thread(target=lambda: first.setdefault("r", _attempt(client)))
+    holder.start()
+    time.sleep(0.3)  # the first create's reset is running and holds the provider's turn
+    second = _attempt(client)  # on the other lane, which is healthy
+    holder.join()
+    assert first["r"].json()["detail"].startswith("environment_failed"), "its own reset outlived the timeout"
+    assert second.status_code == 503 and second.json()["detail"].startswith("lanes_busy"), second.text
+    assert second.headers["Retry-After"]
+    assert len(made._failed) == 1 and len(made._late) == 1, "only the lane whose own job timed out is failed"
+    started = time.monotonic()
+    third = _attempt(client)  # the late job is still running
+    assert time.monotonic() - started < 0.5, "a create does not wait for a job that is already late"
+    assert third.json()["detail"].startswith("lanes_busy")
+    assert provider.late_reset_ended.wait(5)
+    assert provider.resets == 1, "the refused create's lane was never reset"
+    assert _retry_while_busy(client).status_code == 200
+    assert _retry_while_busy(client).status_code == 200, "both lanes serve again: the second was never lost"
+
+
+@pytest.mark.parametrize("lane_set", [1], indirect=True)
+def test_a_timeout_error_raised_inside_the_reset_is_a_failed_reset_not_a_late_one(built, lane_set, monkeypatch):
+    """Python 3.12's `concurrent.futures.TimeoutError` is the builtin one: a job's own `TimeoutError` (a database that
+    would not answer) must not be read as the lane timeout, which leaves the lane waiting on a job that is not running."""
+
+    async def slow_database(*args, **kwargs):
+        raise TimeoutError("the lane's database did not answer")
+
+    made = _releases(built, lane_set)
+    try:
+        monkeypatch.setattr(lane_releases, "fresh_world", slow_database)
+        refused = _attempt(_client(made))
+        assert refused.status_code == 503 and refused.json()["detail"].startswith("environment_failed")
+        assert made._late == set(), "no job outlived the timeout"
+        assert lane_set.provider.provisions == 1, "the failed lane was re-provisioned at once"
+    finally:
+        made.close()
+
+
+def _fail_every_lane(made):
+    """Every lane out of the pool and marked failed, as after resets that failed, though each is ready and healthy now."""
+    taken = []
+    while not made._pool.empty():
+        taken.append(made._pool.get_nowait())
+    made._failed.update(lane.world_index for lane in taken)
+
+
+@pytest.mark.parametrize("lane_set", [2], indirect=True)
+def test_one_create_is_never_held_longer_than_one_lane_timeout_by_probing_failed_lanes(slow_lane, lane_set):
+    made, provider = slow_lane
+    _fail_every_lane(made)
+    provider.slow_health = 3.0  # every probe outlives the 0.8s lane timeout
+    started = time.monotonic()
+    refused = _attempt(_client(made))
+    took = time.monotonic() - started
+    assert refused.json()["detail"].startswith("lanes_busy"), refused.text
+    assert took < 1.3, f"two probes of a lane timeout each held the create {took:.1f}s"
+    assert provider.probes == 1, "the second probe was refused at once behind the first, which is late"
+    time.sleep(3)  # the probe's thread ends before the lanes go
+
+
+@pytest.mark.parametrize("lane_set", [1], indirect=True)
+def test_creates_that_find_a_mend_under_way_do_not_repeat_its_probe_or_wait_for_it(slow_lane, lane_set):
+    made, provider = slow_lane
+    client = _client(made)
+    _fail_every_lane(made)
+    provider.slow_health = 0.5
+    answers: list[tuple[int, str]] = []
+
+    def create():
+        reply = _attempt(client)
+        answers.append((reply.status_code, reply.json().get("detail", "")[:11]))
+
+    threads = [threading.Thread(target=create) for _ in range(4)]
+    [t.start() for t in threads]
+    [t.join() for t in threads]
+    assert provider.probes == 1, f"{provider.probes} probes of one lane"
+    assert sum(code == 200 for code, _ in answers) == 1 and all(
+        detail.startswith("lanes_busy") for code, detail in answers if code != 200
+    ), answers
 
 
 # --- grading gives the lane back, once, and only after a grade -----------------------------------------------------------
