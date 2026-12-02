@@ -6,7 +6,9 @@ import queue
 from types import SimpleNamespace
 
 from fi.alk.harness.contract import AgentContract
-from fi.alk.harness.lane_releases import _LaneCatalogue, _Lease, _unplayable
+from fi.alk.harness import live_proof
+from fi.alk.harness.lane_releases import _door_tools, _LaneCatalogue, _Lease, _unplayable
+from fi.alk.harness.process_runtime import RuntimeEndpoint
 from fi.alk.harness.proofs import unprovable_entry
 from fi.alk.harness.scenario import Scenario, Step
 
@@ -84,3 +86,24 @@ def test_a_lane_that_did_not_come_back_healthy_is_not_offered_again():
     lease.sound = False
     lease.release()
     assert lanes.empty()
+
+
+def test_a_tool_only_an_mcp_toolbox_serves_is_not_offered_to_a_trainer(monkeypatch):
+    """`drivable_tools` counts a toolbox tool drivable, but the door an episode plays through never calls one."""
+    contract = AgentContract.model_validate(
+        {
+            "agent": "orders",
+            "real_use_cases": ["find"],
+            "tools": [{"name": "find_user"}, {"name": "refund"}],
+            "tool_entrypoints": [
+                {"tool": "find_user", "mode": "service", "service": "toolbox", "method": "POST"},
+                {"tool": "refund", "mode": "service", "endpoint": "/refunds/issue", "method": "POST"},
+            ],
+        }
+    )
+    monkeypatch.setattr(live_proof, "mcp_request", lambda *args, **kwargs: {"result": {"tools": [{"name": "find_user"}]}})
+    endpoints = {"mcp_toolbox": RuntimeEndpoint(capability="mcp_toolbox", protocol="http", address="http://127.0.0.1:9")}
+    offered = _door_tools(contract, {"find_user": None, "refund": "some other reason"}, endpoints)
+    assert "toolbox" in offered["find_user"] and offered["refund"] == "some other reason"
+    # With no toolbox in the lane, nothing is taken away.
+    assert _door_tools(contract, {"find_user": None, "refund": None}, {}) == {"find_user": None, "refund": None}

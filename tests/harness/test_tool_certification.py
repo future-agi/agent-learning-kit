@@ -554,8 +554,11 @@ def test_provider_tools_the_repo_backend_serves_are_drivable_and_connect_only_on
     # route, the backend serves it. A connect-only job has no backend, so nothing is served.
     served = _drivable([_service("check_status")], tmp_path, PROXY, external_provider=True)
     assert served == {"check_status": None}
-    connect_only = _drivable([], tmp_path, PROXY, external_provider=True)
-    assert connect_only == {}
+    contract = AgentContract.model_validate(
+        {"agent": "test", "real_use_cases": ["inspect status"], "tools": [{"name": "check_status"}], "tool_entrypoints": []}
+    )
+    connect_only = drivable_tools(contract, certify_tool_inventory(contract, tmp_path, external_provider=True), PROXY)
+    assert "owned by the connected provider agent" in connect_only["check_status"]
     unserved = _drivable([_import("check_status")], tmp_path, PROXY, external_provider=True)
     assert "owned by the connected provider agent" in unserved["check_status"]
 

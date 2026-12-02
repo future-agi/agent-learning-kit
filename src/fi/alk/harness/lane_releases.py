@@ -10,7 +10,8 @@ runtime lanes, resets it and plays on its Postgres world, with the pieces the ho
 * **World.** `live_proof.fresh_world` and `set_up`, as a live proof opens a case: reset, a hosted world with the lane's
   tools bound, the scenario's setup and readiness. Its refusals refuse the task.
 * **Door.** `chat_call_runner.chat_door` over `tool_world`: sealed handlers run against the lane's database (in the
-  handler child under per-user isolation), `service` tools go to the lane's tools service, as in a hosted chat run.
+  handler child under per-user isolation), `service` tools go to the lane's `tools_api`, as in a hosted chat run (the
+  tool proxy is the way in for the agent's own calls; the door keeps this trial's faults and log itself).
 * **Customer and grade.** `bundle_releases.open_customer` and `grade_trial`, the ones `BundleReleases` uses.
 * **Tasks.** Only scenarios whose build proof says they run (proved, or kept as written for a tool no proof could run)
   and whose solution tools are all drivable. The rest are listed in `unserved` with why.
@@ -56,7 +57,7 @@ from .episode_driver import Episode, PublicTool
 from .handler_child import HandlerChannel, HandlerChild
 from .hosted_entrypoint import ProcessWorldFactory
 from .judge import judge_sub_goal
-from .live_proof import fresh_world, set_up
+from .live_proof import fresh_world, served_by_toolbox, service_endpoints, set_up
 from .ors_adapter import OrsError
 from .process_runtime import EnvironmentRuntime, ProcessRuntimeProvider, RuntimeState, hosted_user_resolution
 from .proofs import load_shown_proofs, proof_key, proof_status
@@ -65,10 +66,12 @@ from .scenario import Scenario
 from .scenario_tools import load_scenarios
 from .terminal_verdict import Decision
 from .tool_certification import drivable_tools
+from .world.handle import MCP_ROUTE
 from .world_door import ToolCall, world_action
 
 BUNDLE = "environment-bundle"
 CERTIFICATIONS = "generic-harness"
+_TOOLBOX_NOT_CALLED = "an MCP Toolbox serves it, and a trainer's door does not call a toolbox yet"
 # How long an episode waits for a free lane before the caller is told to try again.
 LANE_WAIT_SECONDS = 30.0
 
@@ -147,7 +150,7 @@ class _BuiltEnvironment:
     scenarios: Mapping[str, Scenario]
     # Scenario key -> split name: every task that is served, and no other.
     splits: Mapping[str, str]
-    # Scenario key -> why it is not served, for the ones the build ran or the roster named.
+    # Scenario key -> why it is not served.
     unserved: Mapping[str, str]
     # The bundle and the suite by name and digest, stamped on every grade.
     identity: Mapping[str, Any]
@@ -239,7 +242,8 @@ class LaneReleases(Served):
             report = GenericHarnessArtifactStore(root / CERTIFICATIONS).read_tool_certification()
         except (BundleV2Error, OSError, ValueError) as exc:
             raise ReleaseError("bundle_unreadable", f"{type(exc).__name__}: {exc}"[:500]) from exc
-        drivable = drivable_tools(contract, report, self._lanes.runtimes[0].endpoints)
+        endpoints = self._lanes.runtimes[0].endpoints
+        drivable = _door_tools(contract, drivable_tools(contract, report, endpoints), endpoints)
         scenarios = {proof_key(one): one for one in load_scenarios(root)}
         proofs = load_shown_proofs(root)
         unserved: dict[str, str] = {}
@@ -373,6 +377,18 @@ class LaneReleases(Served):
             return grade_trial(episode, self._judge)
         finally:
             episode.release()
+
+
+def _door_tools(
+    contract: AgentContract, drivable: Mapping[str, str | None], endpoints: Mapping[str, Any]
+) -> dict[str, str | None]:
+    """`drivable` less the tools only an MCP Toolbox serves: the door an episode plays through is the hosted chat lane's,
+    which runs sealed handlers and the agent's tools service and never calls a toolbox."""
+    routes = service_endpoints(contract, endpoints, served_by_toolbox(endpoints))
+    return {
+        name: _TOOLBOX_NOT_CALLED if why is None and routes.get(name, "").startswith(MCP_ROUTE) else why
+        for name, why in drivable.items()
+    }
 
 
 def _unplayable(proof: Mapping[str, Any] | None, scenario: Scenario, drivable: Mapping[str, str | None]) -> str:

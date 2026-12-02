@@ -222,6 +222,11 @@ def drivable_check() -> None:
     # A provider job's backend route is the backend's, not the provider agent's; its other tools are the provider's.
     owned = drivable_tools(contract, provider, proxy)
     assert owned["route"] is None and "provider agent" in owned["sealed"]
+    # A connect-only job has no backend at all: every tool is the provider's.
+    bare = AgentContract.model_validate({"agent": "audit", "real_use_cases": ["audit"], "tools": [{"name": "route"}]})
+    with tempfile.TemporaryDirectory() as root:
+        connect_only = certify_tool_inventory(bare, Path(root), external_provider=True)
+    assert "provider agent" in drivable_tools(bare, connect_only, proxy)["route"]
     # Compose native observation executes nothing here.
     assert all(
         "observed only in agent responses" in why
