@@ -615,7 +615,7 @@ def test_the_reading_ends_and_crewai_s_spans_change_no_graded_call_of_it(tmp_pat
     try:
         theirs = [{**crewai, "scope": "another.tracer", "event_id": "x2", **lent}] if lent else []
         refunds = [{**observer, "parent_event_id": "o9"}, {**observer, "event_id": "o2", "at": 4.0}] if lent else [observer]
-        with_crewai = read("with", [*refunds, worker, plain, *theirs, crewai])
+        with_crewai = read("with", [*refunds, worker, plain, *theirs, {**crewai, "nested": False}])
         without = read("without", [*refunds, worker, plain, *theirs])
     finally:
         signal.signal(signal.SIGALRM, before)

@@ -4101,7 +4101,8 @@ def test_the_lines_of_many_calls_the_list_names_are_found_in_time(tmp_path: Path
     lines = [_observed("look", "Order", {"order_id": "A-1"}, at=1.0 + at) for at in range(250)]
     runtime = _beside(tmp_path, "pass", lines)
     _add(runtime, *({"name": "look", "arguments": '{"order_id": "A-1"}', "output": "Order", "source": "otel",
-                     "scope": "traceai_crewai", "at": 1.0 + at, "ended_at": 1.5 + at, "event_id": f"c{at}"}
+                     "scope": "traceai_crewai", "nested": False, "at": 1.0 + at, "ended_at": 1.5 + at,
+                     "event_id": f"c{at}"}
                     for at in range(250)))
     told = [Call(name="look", arguments={"order_id": "A-1"}, result="Order", at=1.0) for _ in range(200)]
 
@@ -4139,7 +4140,7 @@ def test_another_tracer_s_span_of_another_time_is_a_call_of_its_own(
     runtime = _beside(tmp_path, "pass", [_observed("look", "Order 1", {"o": "A1"})])
     _add(runtime,
          {"name": "look", "arguments": '{"o": "A1"}', "output": "Order 1", "source": "otel", "scope": "traceai_crewai",
-          "at": 1.0, "ended_at": 1.5, "event_id": "c1"},
+          "nested": False, "at": 1.0, "ended_at": 1.5, "event_id": "c1"},
          {"name": "look", "arguments": json.dumps(sent), "output": back, "source": "otel", "scope": "other",
           "is_error": back == "failed", "at": at, "ended_at": at + 0.5, "event_id": "o1"})
 
@@ -4151,7 +4152,7 @@ def test_the_order_of_the_lines_changes_nothing_beside_the_observer(tmp_path: Pa
     runtime = _beside(tmp_path, "pass", [])
     lines = [_observed("look", "done", {"o": f"A{at}"}, at=1.0 + at / 10) for at in (1, 2)]
     lines += [{"name": "look", "arguments": sent, "output": back, "source": "otel", "scope": scope, "event_id": f"{scope}{at}",
-               "at": 1.0 + at / 10, "ended_at": end}
+               "at": 1.0 + at / 10, "ended_at": end, **({"nested": False} if scope == "traceai_crewai" else {})}
               for at, end in ((1, 3.0), (2, 2.5))
               for scope, sent, back in (("traceai_crewai", json.dumps({"o": f"A{at}"}), "done"), ("other", "", ""))]
     told = [("look", {"query": "A2"}, {"found": True})] if listed else []
@@ -4478,6 +4479,24 @@ def test_a_crewai_span_inside_another_framework_s_span_of_the_call_is_written_as
     tmp_path: Path, spans: str, written: list
 ) -> None:
     assert _lines_of(tmp_path, spans) == written
+
+
+@pytest.mark.parametrize(
+    ("spans", "said"),
+    [
+        ('with outer():\n    with tool("look_up", "y", order_id="A-1"): pass', [True]),
+        ('with tool("look_up", "y", order_id="A-1"): pass', [False]),
+        ('with outer("ask"):\n    with tool("look_up", "y", order_id="A-1"): pass', [False, None]),
+    ],
+    ids=["CrewAI's in another's", "CrewAI's alone", "another tool"],
+)
+def test_every_line_of_crewai_s_says_whether_it_is_in_another_framework_s_span_of_the_call(
+    tmp_path: Path, spans: str, said: list
+) -> None:
+    # A line that does not say was written by an older recorder.
+    records = _run(tmp_path, _CREWAI_SPANS + _IN_ANOTHER + textwrap.dedent(spans))
+
+    assert [one.get("nested") for one in records] == said
 
 
 _NOTHING_KEPT = """
@@ -4991,7 +5010,8 @@ def test_the_kit_s_crewai_span_and_another_tracer_s_line_are_held_to_their_resul
 
 def test_a_call_that_stays_holds_no_place_in_a_crewai_span_that_is_no_call(tmp_path: Path) -> None:
     runtime = _beside(tmp_path, _TOOL_IN_A_TOOL, [_observed("outer", "Order A-1")])
-    of_crewai = {"source": "otel", "scope": "traceai_crewai", "output": "", "arguments": "{}", "relationship": "observed"}
+    of_crewai = {"source": "otel", "scope": "traceai_crewai", "nested": False, "output": "", "arguments": "{}",
+                "relationship": "observed"}
     _add(
         runtime,
         {**of_crewai, "name": "ask", "event_id": "b1", "delegated_to": "Worker", "at": 1.0, "ended_at": 4.0},
@@ -5007,7 +5027,7 @@ def test_a_call_that_stays_holds_no_place_in_a_crewai_span_that_is_no_call(tmp_p
 def test_a_crewai_worker_s_run_is_no_call_and_stays(tmp_path: Path) -> None:
     runtime = _beside(tmp_path, _TOOL_IN_A_TOOL, [_observed("outer", "Order A-1")])
     _add(runtime, {"source": "otel", "scope": "traceai_crewai", "name": "Worker", "kind": "handoff", "transfer": True,
-                   "delegated_to": "Worker", "arguments": "", "output": "", "event_id": "b1", "at": 1.0})
+                   "delegated_to": "Worker", "arguments": "", "output": "", "event_id": "b1", "at": 1.0, "nested": False})
 
     assert {call.name for call in call_runner.collect_seam_calls(runtime, None, ())} == {"Worker", "outer"}
     assert [call.name for call in _graded(runtime)] == ["outer"]
@@ -5147,7 +5167,7 @@ def test_a_call_added_beside_the_list_is_not_said_to_be_left_out(tmp_path: Path)
 def test_a_worker_s_run_left_beside_the_observer_is_not_said_to_be_left_out(tmp_path: Path) -> None:
     runtime = _noting(_beside(tmp_path, "pass", [_observed("outer", "Order A-1")]), ("crewai", "on"))
     _add(runtime, {"source": "otel", "scope": "traceai_crewai", "name": "Worker", "kind": "handoff", "transfer": True,
-                   "delegated_to": "Worker", "arguments": "", "output": "", "event_id": "b1", "at": 1.0})
+                   "delegated_to": "Worker", "arguments": "", "output": "", "event_id": "b1", "at": 1.0, "nested": False})
 
     codes = [notice["code"] for notice in call_runner.tool_span_notices(runtime, _graded(runtime))]
 
@@ -5286,7 +5306,7 @@ def test_a_hand_off_with_every_argument_withheld_is_the_call_that_names_whom_it_
         for name in ("Sales", "Billing")
     ]
     span = {"name": "ask", "arguments": {"session_id": _WITHHELD}, "input_omitted": True, "output": "ok", "at": 1.0,
-            "source": "otel", "scope": "traceai_crewai", "event_id": "e1", "delegated_to": "Billing"}
+            "source": "otel", "scope": "traceai_crewai", "nested": False, "event_id": "e1", "delegated_to": "Billing"}
     (tmp_path / "calls.jsonl").write_text("".join(json.dumps(line) + "\n" for line in [*calls, span]))
 
     assert [(row["arguments"]["coworker"], row.get("delegated_to", "")) for row in _sealed(tmp_path)] == [
@@ -5297,7 +5317,7 @@ def test_a_hand_off_with_every_argument_withheld_is_the_call_that_names_whom_it_
 def test_arguments_cut_short_are_not_held_against_a_call_s_argument_named_raw(tmp_path: Path) -> None:
     call = {"name": "look_up", "arguments": {"raw": "x", "order_id": "A-1"}, "output": "ok", "at": 1.0}
     span = {**call, "arguments": '{"raw": "x", "order', "input_omitted": True, "source": "otel",
-            "scope": "traceai_crewai", "event_id": "e1"}
+            "scope": "traceai_crewai", "nested": False, "event_id": "e1"}
     (tmp_path / "calls.jsonl").write_text(json.dumps(call) + "\n" + json.dumps(span) + "\n")
 
     (row,) = _sealed(tmp_path)
@@ -5358,3 +5378,86 @@ def test_the_build_installs_the_crewai_instrumentor_that_watches_an_agent_s_own_
     from fi.alk.harness.generated_runtime import FRAMEWORK_INSTRUMENTORS
 
     assert dict(FRAMEWORK_INSTRUMENTORS)["crewai"] == "traceai-crewai==0.1.11"
+
+
+def _seen(o: str, output: str, at: float) -> dict:
+    """A line of the kit's CrewAI observer, of the call with ``o``."""
+    return {"name": "ask", "arguments": {"o": o}, "output": output, "is_error": False, "at": at, "source": "crewai",
+            "event_id": f"seen {o}", "parent_event_id": "run", "started_event_id": f"started {o}", "agent_role": "S"}
+
+
+def _spanned(scope: str, o: str, output: str, at: float, ended_at: float, **more) -> dict:
+    """A span's line of the call with ``o``. Another tracer than CrewAI's keeps the arguments in a shape of its own."""
+    arguments = {"o": o} if scope == "traceai_crewai" else {"kwargs": {"o": o}}
+    return {"name": "ask", "arguments": json.dumps(arguments), "output": output, "is_error": False, "at": at,
+            "ended_at": ended_at, "source": "otel", "scope": scope, "event_id": f"{scope} {o}",
+            **({"nested": False} if scope == "traceai_crewai" else {}), **more}
+
+
+# Calls the observer lost a line of, beside another tracer's spans that recorded no result: each reads every call dev
+# reads. The reply's list, where there is one, names some of the calls in shapes of its own.
+_ALONGSIDE = {
+    "no list": ([
+        _seen("A1", "R1", 1.5), _spanned("other", "A0", "", 1.01, 2.99), _spanned("traceai_crewai", "A0", "R0", 1.0, 3.0),
+        _spanned("other", "A1", "R1", 1.51, 3.49), _spanned("traceai_crewai", "A1", "R1", 1.5, 3.5),
+        _spanned("traceai_crewai", "A2", "R2", 4.5, 4.9), {**_seen("A3", "failed", 7.5), "is_error": True},
+        {**_spanned("other", "A3", "failed", 7.51, 7.89), "is_error": True},
+    ], [], {"A0", "A1", "A3"}),
+    "a listed call in a shape of its own": ([
+        _seen("A0", "R0", 1.0), _seen("A1", "done", 1.1), _seen("A2", "R2", 1.6), _spanned("other", "A2", "R2", 1.61, 1.99),
+        _seen("A3", "R3", 2.1), _spanned("other", "A3", "", 2.11, 2.49), _spanned("traceai_crewai", "A3", "R3", 2.1, 2.5),
+        _spanned("other", "A0", "R0", 1.01, 2.99), _spanned("traceai_crewai", "A0", "R0", 1.0, 3.0),
+        _spanned("other", "A1", "", 1.11, 3.09, delegated_to="W"), _spanned("traceai_crewai", "A1", "done", 1.1, 3.1, delegated_to="W"),
+    ], [("ask", {"o": "A2"}, {"found": True}, 1.6), ("ask", {"query": {"o": "A3"}}, "R3", 2.1)], {"A0", "A1", "A2", "A3"}),
+    "a listed call that two spans could be": ([
+        _seen("A0", "done", 1.0), _spanned("other", "A0", "done", 1.01, 1.39, delegated_to="W"),
+        _spanned("traceai_crewai", "A0", "done", 1.0, 1.4, delegated_to="W"), _seen("A1", "done", 1.5),
+        _spanned("other", "A1", "done", 1.51, 3.49, delegated_to="W"),
+        _spanned("traceai_crewai", "A1", "done", 1.5, 3.5, delegated_to="W"),
+    ], [("ask", {"o": "A1", "more": 1}, "done", 1.5)], {"A0", "A1"}),
+}
+
+
+def _as_written_by(older: bool, lines: list[dict]) -> list[dict]:
+    """The lines; an older recorder's do not say whether a line of CrewAI's is nested."""
+    return [{key: value for key, value in line.items() if not (older and key == "nested")} for line in lines]
+
+
+_RECORDERS = pytest.mark.parametrize("older", [False, True], ids=["this recorder's", "an older recorder's"])
+
+
+@_RECORDERS
+@pytest.mark.parametrize("case", _ALONGSIDE)
+def test_a_call_another_tracer_s_span_alone_kept_is_read_where_dev_reads_it(
+    tmp_path: Path, case: str, older: bool
+) -> None:
+    lines, listed, read_on_dev = _ALONGSIDE[case]
+    runtime = _add(_beside(tmp_path, "pass", []), *_as_written_by(older, lines))
+    told = [Call(name=name, arguments=arguments, result=result, at=at) for name, arguments, result, at in listed]
+
+    graded = _graded(runtime, told)
+
+    assert {value for call in graded for value in ("A0", "A1", "A2", "A3") if value in json.dumps(call.arguments)} == read_on_dev
+
+
+@_RECORDERS
+def test_another_framework_s_worker_and_control_pass_are_lent_beside_the_observer(tmp_path: Path, older: bool) -> None:
+    # The observer's two calls; CrewAI's span says which is which, by its result. The other framework's span of the
+    # second, which never ended, handed control to a worker, and the worker made a call.
+    handed = {"name": "ask", "arguments": "", "output": "", "source": "otel", "scope": "another", "event_id": "theirs",
+              "at": 1.4, "delegated_to": "W7"}
+    runtime = _add(_beside(tmp_path, "pass", []), *_as_written_by(older, [
+        {"name": "ask", "arguments": "", "output": "R0", "source": "otel", "scope": "traceai_crewai", "nested": False,
+         "event_id": "ours", "at": 1.1, "ended_at": 1.2},
+        {**handed, "opened": True},
+        {"name": "sum", "arguments": '{"z": 1}', "output": "", "source": "otel", "scope": "another", "event_id": "worker's",
+         "at": 1.9, "ended_at": 2.0, "parent_span_id": "theirs", "parent_event_id": "W7 run", "agent_key": "W7",
+         "relationship": "observed"},
+        {**handed, "transfer": True},
+        _seen("A2", "R0", 1.3), _seen("A1", "R1", 1.6),
+    ]))
+
+    calls = {call.name + str(call.result or ""): call for call in call_runner.collect_seam_calls(runtime, None, ())}
+
+    assert calls["askR1"].transferred and not calls["askR1"].delegated_to
+    assert (bool(calls["sum"].parent_span_id), calls["sum"].relationship) == (True, "observed")

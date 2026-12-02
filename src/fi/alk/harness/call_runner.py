@@ -3289,9 +3289,10 @@ def _fold_spans(from_spans: list[Call]) -> tuple[list[Call], dict[tuple[str, str
         ],
         links,
     )
-    # A tool with a call that CrewAI's span and another's around it recorded reads as it did.
-    nested = _nested_tools(from_spans)
-    unfolded = {id(span) for span in [*apart, *(span for span in from_spans if _tool_key(span.name) in nested)]}
+    # A tool with a call that CrewAI's span and another's around it recorded reads as it did; so does a reply an older
+    # recorder wrote.
+    nested, older = _nested_tools(from_spans), any(isinstance(span.trace_mark, _Older) for span in from_spans)
+    unfolded = {id(span) for span in [*apart, *(span for span in from_spans if older or _tool_key(span.name) in nested)]}
     graded = {id(span) for span in graded_calls(from_spans)}
     for turn in itertools.count(1):
         folded = [
@@ -3534,6 +3535,10 @@ def _merge_beside_observer(calls: list[Call], from_spans: list[Call], written: l
 
 class _Nested(str):
     """The name of CrewAI's tracer, on its line of a call that another framework's span of the same tool is around."""
+
+
+class _Older(_Nested):
+    """The name of CrewAI's tracer, on a line an older recorder wrote, which does not say whether it is nested."""
 
 
 def _nested_tools(from_spans: list[Call]) -> set[str]:
@@ -3840,8 +3845,8 @@ def _read_file_tool_calls(
         if call.source == evidence.SPAN and isinstance(scope, str) and _TRACER_NAME.fullmatch(scope):
             # Until the spans are joined (`_merged`).
             call.trace_mark = scope
-        if record.get("nested") is True and call.trace_mark == CREWAI_SCOPE:
-            call.trace_mark = _Nested(CREWAI_SCOPE)
+        if call.source == evidence.SPAN and call.trace_mark == CREWAI_SCOPE and record.get("nested") is not False:
+            call.trace_mark = (_Nested if "nested" in record else _Older)(CREWAI_SCOPE)
         if record.get("source") == _SPAN_SOURCE:
             if _framework_message(call.result):
                 # Only the framework's message object around the answer: nothing to hold against the call's own.

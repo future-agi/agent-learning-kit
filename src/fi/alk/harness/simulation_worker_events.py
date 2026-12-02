@@ -581,10 +581,10 @@ class _ToolSpans:
         )
 
     def _nested(self, record, span, span_id) -> None:
-        """Say so on a line of CrewAI's inside another framework's span of the same tool: it is written as before, and
-        the reader reads a reply that has one as before too."""
-        if span_id in self._nested_spans or self._is_nested(span):
-            record["nested"] = True
+        """Say on every line of CrewAI's whether it is inside another framework's span of the same tool: one that is is
+        written as before, and the reader reads a reply that has one, or a line that does not say, as before too."""
+        if record.get("scope") == CREWAI_SCOPE:
+            record["nested"] = span_id in self._nested_spans or self._is_nested(span)
 
     def _root(self, span_id):
         """The run with no parent that ``span_id`` sits in, if it is still open."""
