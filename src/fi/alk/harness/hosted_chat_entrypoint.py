@@ -2532,7 +2532,7 @@ class HostedChatRuntime:
         approved_line = "\nThe design is approved: build it." if approved else ""
         if approved and edits and edits.get("edits"):
             built = load_design(self.workspace).proposal
-            changed = describe_changes(asked, built) if asked and built else ""
+            changed = describe_changes(asked, edits) if asked else ""
             approved_line = (
                 "\nThe design is approved with the person's changes. They changed:\n"
                 + changed

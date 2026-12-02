@@ -396,7 +396,7 @@ class DesignTools:
             return _ok(
                 "Approved with the person's changes. Build the design below, not the one you "
                 "proposed. They changed:\n"
-                + describe_changes(proposal, approved_design)
+                + describe_changes(proposal, edits)
                 + "\nDrop anything that depended on what they removed (use cases, tools, rules, "
                 "people and the summary that mention it) so the design stays consistent.\n\n"
                 + approval_question(design.name, approved_design).split("\n\n", 1)[1]

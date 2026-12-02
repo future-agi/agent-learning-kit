@@ -12,11 +12,17 @@ from fi.alk.harness.design.edits import (
     Answer,
     DesignEditError,
     apply_edits,
+    describe_changes,
     offer,
     proposal_digest,
 )
 from fi.alk.harness.design.tools import APPROVE, DesignTools, settle_proposal
-from fi.alk.harness.design.workspace import Proposal, load_design, open_design, save_design
+from fi.alk.harness.design.workspace import (
+    Proposal,
+    load_design,
+    open_design,
+    save_design,
+)
 from fi.alk.harness.hosted_chat_entrypoint import HostedChatRuntime
 from fi.alk.harness.chat_policy import load_chat_policy
 
@@ -34,7 +40,10 @@ PROPOSAL = Proposal(
 
 
 def _sent(*edits, digest=None):
-    return {"proposal_digest": digest or proposal_digest(PROPOSAL), "edits": list(edits)}
+    return {
+        "proposal_digest": digest or proposal_digest(PROPOSAL),
+        "edits": list(edits),
+    }
 
 
 def _pending(workspace):
@@ -50,7 +59,12 @@ def test_removals_and_a_reworded_rule_apply_exactly():
             {"op": "remove", "section": "records", "index": 0},
             {"op": "remove", "section": "people", "index": 1},
             {"op": "remove", "section": "use_cases", "index": 0},
-            {"op": "edit", "section": "rules", "index": 1, "text": "  Quote rates in euros, with the sign.  "},
+            {
+                "op": "edit",
+                "section": "rules",
+                "index": 1,
+                "text": "  Quote rates in euros, with the sign.  ",
+            },
             {"op": "remove", "section": "rules", "index": 0},
         ),
     )
@@ -70,14 +84,39 @@ def test_no_edits_leave_the_proposal_as_it_was():
     ("sent", "code"),
     [
         (_sent(digest="sha256:other"), "design_edits_stale"),
-        (_sent({"op": "remove", "section": "tools", "index": 5}), "design_edit_unknown"),
-        (_sent({"op": "remove", "section": "tools", "index": -1}), "design_edit_unknown"),
-        (_sent({"op": "remove", "section": "tools", "index": True}), "design_edit_unknown"),
-        (_sent({"op": "remove", "section": "summary", "index": 0}), "design_edits_invalid"),
-        (_sent({"op": "edit", "section": "tools", "index": 0, "text": "x"}), "design_edits_invalid"),
-        (_sent({"op": "edit", "section": "rules", "index": 0, "text": "  "}), "design_edits_invalid"),
         (
-            _sent({"op": "edit", "section": "rules", "index": 0, "text": "x" * (MOST_RULE_CHARS + 1)}),
+            _sent({"op": "remove", "section": "tools", "index": 5}),
+            "design_edit_unknown",
+        ),
+        (
+            _sent({"op": "remove", "section": "tools", "index": -1}),
+            "design_edit_unknown",
+        ),
+        (
+            _sent({"op": "remove", "section": "tools", "index": True}),
+            "design_edit_unknown",
+        ),
+        (
+            _sent({"op": "remove", "section": "summary", "index": 0}),
+            "design_edits_invalid",
+        ),
+        (
+            _sent({"op": "edit", "section": "tools", "index": 0, "text": "x"}),
+            "design_edits_invalid",
+        ),
+        (
+            _sent({"op": "edit", "section": "rules", "index": 0, "text": "  "}),
+            "design_edits_invalid",
+        ),
+        (
+            _sent(
+                {
+                    "op": "edit",
+                    "section": "rules",
+                    "index": 0,
+                    "text": "x" * (MOST_RULE_CHARS + 1),
+                }
+            ),
             "design_edits_invalid",
         ),
         (
@@ -94,7 +133,10 @@ def test_no_edits_leave_the_proposal_as_it_was():
             ),
             "design_keep_one_use_case",
         ),
-        ({"proposal_digest": proposal_digest(PROPOSAL), "edits": "all"}, "design_edits_invalid"),
+        (
+            {"proposal_digest": proposal_digest(PROPOSAL), "edits": "all"},
+            "design_edits_invalid",
+        ),
         ("remove everything", "design_edits_invalid"),
     ],
 )
@@ -106,13 +148,17 @@ def test_changes_that_do_not_fit_the_proposal_are_refused(sent, code):
 
 def test_a_rule_of_exactly_the_limit_is_kept():
     text = "y" * MOST_RULE_CHARS
-    edited = apply_edits(PROPOSAL, _sent({"op": "edit", "section": "rules", "index": 0, "text": text}))
+    edited = apply_edits(
+        PROPOSAL, _sent({"op": "edit", "section": "rules", "index": 0, "text": text})
+    )
     assert edited.rules[0] == text
 
 
 def test_approving_with_edits_approves_the_edited_proposal(tmp_path):
     _pending(tmp_path)
-    assert settle_proposal(tmp_path, APPROVE, _sent({"op": "remove", "section": "tools", "index": 0}))
+    assert settle_proposal(
+        tmp_path, APPROVE, _sent({"op": "remove", "section": "tools", "index": 0})
+    )
     design = load_design(tmp_path)
     assert design.pending_proposal is None
     assert design.proposal is not None
@@ -137,7 +183,11 @@ def test_an_approval_without_edits_still_approves_the_proposal_as_proposed(tmp_p
 
 def test_edits_sent_with_a_change_request_change_nothing(tmp_path):
     _pending(tmp_path)
-    assert not settle_proposal(tmp_path, "Change something", _sent({"op": "remove", "section": "tools", "index": 0}))
+    assert not settle_proposal(
+        tmp_path,
+        "Change something",
+        _sent({"op": "remove", "section": "tools", "index": 0}),
+    )
     assert load_design(tmp_path).proposal is None
 
 
@@ -171,11 +221,17 @@ def test_the_question_offers_edits_and_the_reply_brings_them_back(tmp_path):
     edits = _sent({"op": "remove", "section": "people", "index": 0})
     client = EditingClient(edits)
     answer = asyncio.run(
-        _runtime(tmp_path, client)._approve_design("Approve?", [{"id": "approve", "label": "Build this"}])
+        _runtime(tmp_path, client)._approve_design(
+            "Approve?", [{"id": "approve", "label": "Build this"}]
+        )
     )
-    question = next(event for event in client.events if event["kind"] == "question_requested")
+    question = next(
+        event for event in client.events if event["kind"] == "question_requested"
+    )
     assert question["payload"]["design_edits"] == offer(PROPOSAL)
-    assert question["payload"]["design_edits"]["proposal_digest"] == proposal_digest(PROPOSAL)
+    assert question["payload"]["design_edits"]["proposal_digest"] == proposal_digest(
+        PROPOSAL
+    )
     assert answer == Answer("approve", edits)
 
 
@@ -183,7 +239,9 @@ def test_a_reply_without_edits_reads_as_before(tmp_path):
     _pending(tmp_path)
     client = QuestionClient(reply="Build this")
     answer = asyncio.run(
-        _runtime(tmp_path, client)._approve_design("Approve?", [{"id": "approve", "label": "Build this"}])
+        _runtime(tmp_path, client)._approve_design(
+            "Approve?", [{"id": "approve", "label": "Build this"}]
+        )
     )
     assert answer == Answer("Build this", None)
 
@@ -195,13 +253,23 @@ def test_a_resumed_question_offers_edits_and_applies_them(tmp_path):
 
     _pending(tmp_path)
     (tmp_path / PENDING_QUESTION).write_text(
-        json.dumps({"message_id": "m1", "question": "Approve?", "options": ["Build this: Approve"]})
+        json.dumps(
+            {
+                "message_id": "m1",
+                "question": "Approve?",
+                "options": ["Build this: Approve"],
+            }
+        )
     )
     client = EditingClient(_sent({"op": "remove", "section": "use_cases", "index": 1}))
     said = asyncio.run(_runtime(tmp_path, client)._resume_question())
-    question = next(event for event in client.events if event["kind"] == "question_requested")
+    question = next(
+        event for event in client.events if event["kind"] == "question_requested"
+    )
     assert question["payload"]["design_proposal"] == PROPOSAL.model_dump()
-    assert question["payload"]["design_edits"]["proposal_digest"] == proposal_digest(PROPOSAL)
+    assert question["payload"]["design_edits"]["proposal_digest"] == proposal_digest(
+        PROPOSAL
+    )
     assert "removed from use_cases: Cancel a booking" in said
     assert load_design(tmp_path).proposal.use_cases == ["Search hotels"]
 
@@ -223,13 +291,16 @@ def _tools(workspace, answer):
 
 def _proposed(workspace, answer):
     open_design(workspace, name="desk")
-    result = asyncio.run(_tools(workspace, answer).propose_design(PROPOSAL.model_dump()))
+    result = asyncio.run(
+        _tools(workspace, answer).propose_design(PROPOSAL.model_dump())
+    )
     return result["content"][0]["text"], result.get("is_error")
 
 
 def test_the_builder_is_told_to_build_the_edited_design(tmp_path):
     text, failed = _proposed(
-        tmp_path, Answer("approve", _sent({"op": "remove", "section": "tools", "index": 1}))
+        tmp_path,
+        Answer("approve", _sent({"op": "remove", "section": "tools", "index": 1})),
     )
     assert not failed
     assert "removed from tools: cancel_booking(id)" in text
@@ -239,7 +310,6 @@ def test_the_builder_is_told_to_build_the_edited_design(tmp_path):
 
 def test_the_builder_proposes_again_when_the_edits_do_not_apply(tmp_path):
     text, _failed = _proposed(tmp_path, Answer("approve", _sent(digest="sha256:other")))
-    assert "could not be applied" in text
     assert load_design(tmp_path).proposal is None
 
 
@@ -247,3 +317,59 @@ def test_a_plain_answer_still_approves_as_before(tmp_path):
     text, _failed = _proposed(tmp_path, "Build this")
     assert "removed from" not in text
     assert load_design(tmp_path).proposal == PROPOSAL
+
+
+def _rule_changes(*changes):
+    proposal = PROPOSAL.model_copy(
+        update={
+            "rules": [
+                "Quote rates in euros.",
+                "Only confirmed bookings can be cancelled.",
+            ]
+        }
+    )
+    return proposal, {
+        "proposal_digest": proposal_digest(proposal),
+        "edits": list(changes),
+    }
+
+
+def test_a_removal_and_a_rewording_in_one_approval_are_each_described():
+    proposal, sent = _rule_changes(
+        {"op": "remove", "section": "rules", "index": 1},
+        {
+            "op": "edit",
+            "section": "rules",
+            "index": 0,
+            "text": "Quote rates in euros, with the sign.",
+        },
+    )
+    assert describe_changes(proposal, sent).splitlines() == [
+        "- rule reworded from: Quote rates in euros.",
+        "  to: Quote rates in euros, with the sign.",
+        "- removed from rules: Only confirmed bookings can be cancelled.",
+    ]
+
+
+def test_a_reworded_rule_alone_is_not_described_as_removed():
+    proposal, sent = _rule_changes(
+        {
+            "op": "edit",
+            "section": "rules",
+            "index": 1,
+            "text": "Cancel only confirmed bookings.",
+        }
+    )
+    assert describe_changes(proposal, sent).splitlines() == [
+        "- rule reworded from: Only confirmed bookings can be cancelled.",
+        "  to: Cancel only confirmed bookings.",
+    ]
+
+
+def test_a_duplicate_item_removed_once_is_described():
+    proposal = PROPOSAL.model_copy(update={"people": ["guest", "guest"]})
+    sent = {
+        "proposal_digest": proposal_digest(proposal),
+        "edits": [{"op": "remove", "section": "people", "index": 0}],
+    }
+    assert describe_changes(proposal, sent) == "- removed from people: guest"

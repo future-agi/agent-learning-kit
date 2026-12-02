@@ -59,20 +59,30 @@ def _checked(proposal: Proposal, sent: Any) -> list[dict[str, Any]]:
         )
     edits = sent.get("edits")
     if not isinstance(edits, list):
-        raise DesignEditError("design_edits_invalid", "design_edits.edits must be a list")
+        raise DesignEditError(
+            "design_edits_invalid", "design_edits.edits must be a list"
+        )
     touched: set[tuple[str, int]] = set()
     for edit in edits:
         if not isinstance(edit, dict):
-            raise DesignEditError("design_edits_invalid", "each change must be an object")
+            raise DesignEditError(
+                "design_edits_invalid", "each change must be an object"
+            )
         op, section, index = edit.get("op"), edit.get("section"), edit.get("index")
         if section not in SECTIONS:
-            raise DesignEditError("design_edits_invalid", f"unknown section {section!r}")
+            raise DesignEditError(
+                "design_edits_invalid", f"unknown section {section!r}"
+            )
         if op not in ("remove", "edit") or (op == "edit" and section != "rules"):
             raise DesignEditError(
                 "design_edits_invalid", f"{op!r} is not a change a {section} item takes"
             )
         items = getattr(proposal, section)
-        if not isinstance(index, int) or isinstance(index, bool) or not 0 <= index < len(items):
+        if (
+            not isinstance(index, int)
+            or isinstance(index, bool)
+            or not 0 <= index < len(items)
+        ):
             raise DesignEditError(
                 "design_edit_unknown", f"{section} has no item at {index!r}"
             )
@@ -84,7 +94,9 @@ def _checked(proposal: Proposal, sent: Any) -> list[dict[str, Any]]:
         if op == "edit":
             text = edit.get("text")
             if not isinstance(text, str) or not text.strip():
-                raise DesignEditError("design_edits_invalid", "a reworded rule needs its text")
+                raise DesignEditError(
+                    "design_edits_invalid", "a reworded rule needs its text"
+                )
             if len(text.strip()) > MOST_RULE_CHARS:
                 raise DesignEditError(
                     "design_edits_invalid",
@@ -97,12 +109,16 @@ def apply_edits(proposal: Proposal, sent: Any) -> Proposal:
     """The proposal with the person's changes, or DesignEditError with what was wrong."""
     edits = _checked(proposal, sent)
     sections = {section: list(getattr(proposal, section)) for section in SECTIONS}
-    removed = {(edit["section"], edit["index"]) for edit in edits if edit["op"] == "remove"}
+    removed = {
+        (edit["section"], edit["index"]) for edit in edits if edit["op"] == "remove"
+    }
     for edit in edits:
         if edit["op"] == "edit":
             sections["rules"][edit["index"]] = edit["text"].strip()
     kept = {
-        section: [item for index, item in enumerate(items) if (section, index) not in removed]
+        section: [
+            item for index, item in enumerate(items) if (section, index) not in removed
+        ]
         for section, items in sections.items()
     }
     if not kept["use_cases"]:
@@ -113,16 +129,17 @@ def apply_edits(proposal: Proposal, sent: Any) -> Proposal:
     return proposal.model_copy(update=kept)
 
 
-def describe_changes(original: Proposal, edited: Proposal) -> str:
-    """What the person removed or reworded, in words, so the builder can drop what depended on it."""
+def describe_changes(proposal: Proposal, sent: Any) -> str:
+    """What the person removed or reworded, read from their validated changes, so the builder can
+    drop what depended on a removed item and keep what depended on a reworded rule."""
     lines: list[str] = []
-    for section in SECTIONS:
-        before, after = list(getattr(original, section)), list(getattr(edited, section))
-        for item in before:
-            if item not in after and not (section == "rules" and len(before) == len(after)):
-                lines.append(f"- removed from {section}: {item}")
-        if section == "rules" and len(before) == len(after):
-            for old, new in zip(before, after):
-                if old != new:
-                    lines.append(f"- rule reworded from: {old}\n  to: {new}")
+    for edit in sorted(
+        _checked(proposal, sent),
+        key=lambda e: (SECTIONS.index(e["section"]), e["index"]),
+    ):
+        item = getattr(proposal, edit["section"])[edit["index"]]
+        if edit["op"] == "remove":
+            lines.append(f"- removed from {edit['section']}: {item}")
+        else:
+            lines.append(f"- rule reworded from: {item}\n  to: {edit['text'].strip()}")
     return "\n".join(lines)
