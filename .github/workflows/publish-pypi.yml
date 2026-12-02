@@ -469,7 +469,8 @@ jobs:
           set -euo pipefail
           uv run --frozen --python 3.12 --extra harness-stores --with pytest \
             pytest -q -rs tests/test_splits.py tests/harness/test_suite_splits.py \
-            tests/harness/test_ready_splits.py
+            tests/harness/test_ready_splits.py | tee pytest.out
+          ! grep -q "SKIPPED" pytest.out
 
   ready-environments-version:
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
