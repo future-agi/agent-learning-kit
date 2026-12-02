@@ -73,10 +73,10 @@ class _Door:
 
 class _Catalogue:
     TOOLS = (
-        PublicTool("look_up_order", "Find an order", ("order_id",)),
-        PublicTool("return_policy", "Read the refund policy", ()),
-        PublicTool("refund", "Refund an order", ("order_id",)),
-        PublicTool("say", "Speak to the customer", ("message",)),
+        PublicTool("look_up_order", "Find an order", {"type": "object", "properties": {"order_id": {"type": "string"}}}),
+        PublicTool("return_policy", "Read the refund policy"),
+        PublicTool("refund", "Refund an order", {"type": "object", "properties": {"order_id": {"type": "string"}}}),
+        PublicTool("say", "Speak to the customer", {"type": "object", "properties": {"message": {"type": "string"}}}),
     )
 
     def published(self):

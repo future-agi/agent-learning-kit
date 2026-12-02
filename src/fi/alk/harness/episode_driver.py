@@ -88,11 +88,17 @@ class ToolNotPermitted(RuntimeError):
 
 @dataclass(frozen=True)
 class PublicTool:
-    """A tool as the participant sees it. Routes, services and effects stay out."""
+    """A tool as the participant sees it: its name, description and typed JSON-schema arguments. Routes, services and
+    effects stay out."""
 
     name: str
     description: str = ""
-    arguments: tuple[str, ...] = ()
+    input_schema: Mapping[str, Any] = field(default_factory=lambda: {"type": "object", "properties": {}})
+
+    @property
+    def arguments(self) -> tuple[str, ...]:
+        """The argument names the schema declares: the only ones an action may carry."""
+        return tuple(self.input_schema.get("properties") or ())
 
 
 @dataclass(frozen=True)

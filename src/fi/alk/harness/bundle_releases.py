@@ -79,6 +79,7 @@ CustomerFactory = Callable[..., Customer]
 _SPLIT_TYPES = {"train": SplitType.TRAIN, "test": SplitType.TEST}
 SPEECH_TOOL = "say"
 _SPEECH_DESCRIPTION = "Say something to the customer you are helping. Their answer comes back as the result."
+_SPEECH_SCHEMA = {"type": "object", "properties": {"message": {"type": "string"}}, "required": ["message"]}
 _NO_WORDS = "this episode has no conversation, so what the agent said cannot be judged"
 
 
@@ -111,10 +112,7 @@ class _Catalogue:
     def __init__(self, tools: Sequence[ToolDefinition], world: GeneratedWorld, *, speaks: bool = False) -> None:
         runs = [one for one in tools if one.name in world.handlers and executes(world, one.name)]
         self._effects = {one.name: "write" if one.mutates_state else "read" for one in runs}
-        published = [
-            PublicTool(one.name, one.description, tuple((one.parameters.get("properties") or {}).keys()))
-            for one in runs
-        ]
+        published = [PublicTool(one.name, one.description, one.parameters) for one in runs]
         # Not a world action, so its name moves rather than shadow one: a tool of the release, run or not.
         taken = {one.name for one in tools} | set(world.handlers)
         self.speech_tool: str | None = None
@@ -122,7 +120,7 @@ class _Catalogue:
             self.speech_tool = SPEECH_TOOL
             while self.speech_tool in taken:
                 self.speech_tool += "_"
-            published.append(PublicTool(self.speech_tool, _SPEECH_DESCRIPTION, ("message",)))
+            published.append(PublicTool(self.speech_tool, _SPEECH_DESCRIPTION, _SPEECH_SCHEMA))
         self._published = tuple(published)
 
     def published(self) -> Sequence[PublicTool]:

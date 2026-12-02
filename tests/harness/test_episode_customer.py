@@ -28,8 +28,8 @@ from fi.alk.harness.world_door import Outcome, ToolCall
 class _Catalogue:
     def published(self):
         return [
-            PublicTool("look_up_order", "Find an order", ("order_id",)),
-            PublicTool("say", "Speak to the customer", ("message",)),
+            PublicTool("look_up_order", "Find an order", {"type": "object", "properties": {"order_id": {"type": "string"}}}),
+            PublicTool("say", "Speak to the customer", {"type": "object", "properties": {"message": {"type": "string"}}}),
         ]
 
     def world_action(self, tool: str) -> str:

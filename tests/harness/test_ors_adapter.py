@@ -40,9 +40,9 @@ from fi.alk.harness.world_door import Outcome, ToolCall
 class _Catalogue:
     def published(self):
         return [
-            PublicTool("look_up_order", "Find an order", ("order_id",)),
-            PublicTool("refund", "Refund an order", ("order_id",)),
-            PublicTool("say", "Speak to the customer", ("message",)),
+            PublicTool("look_up_order", "Find an order", {"type": "object", "properties": {"order_id": {"type": "string"}}}),
+            PublicTool("refund", "Refund an order", {"type": "object", "properties": {"order_id": {"type": "string"}}}),
+            PublicTool("say", "Speak to the customer", {"type": "object", "properties": {"message": {"type": "string"}}}),
         ]
 
     def world_action(self, tool: str) -> str:
@@ -146,12 +146,22 @@ def test_an_episode_with_no_prompt_opens_with_the_dialogue() -> None:
     assert prompt_blocks(episode.observe()) == [{"type": "text", "text": "Let me check that order."}]
 
 
-def test_published_tools_expose_names_only_no_routes() -> None:
+def test_published_tools_expose_a_typed_schema_and_no_routes() -> None:
     listing = tools_response(_episode().observe().tools)
     body = listing["tools"]
     assert [tool["name"] for tool in body] == ["look_up_order", "refund", "say"]
     assert set(body[0]["input_schema"]["properties"]) == {"order_id"}
     assert set(body[0]) == {"name", "description", "input_schema"}
+
+
+def test_a_tools_schema_is_published_as_declared() -> None:
+    schema = {
+        "type": "object",
+        "properties": {"order_id": {"type": "string"}, "amount": {"type": "number"}},
+        "required": ["order_id"],
+    }
+    [tool] = tools_response([PublicTool("refund", "Refund an order", schema)])["tools"]
+    assert tool["input_schema"] == schema
 
 
 def test_the_terminal_tool_never_collides_with_a_published_one() -> None:

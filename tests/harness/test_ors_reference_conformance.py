@@ -273,8 +273,8 @@ class _Door:
 class _Catalogue:
     def published(self):
         return [
-            PublicTool("look_up_order", "Find an order", ("order_id",)),
-            PublicTool("refund", "Refund an order", ("order_id",)),
+            PublicTool("look_up_order", "Find an order", {"type": "object", "properties": {"order_id": {"type": "string"}}}),
+            PublicTool("refund", "Refund an order", {"type": "object", "properties": {"order_id": {"type": "string"}}}),
         ]
 
     def world_action(self, tool: str) -> str:

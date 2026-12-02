@@ -32,8 +32,8 @@ class _Door:
 class _Catalogue:
     def published(self):
         return [
-            PublicTool("look_up_order", "Find an order", ("order_id",)),
-            PublicTool("refund", "Refund an order", ("order_id",)),
+            PublicTool("look_up_order", "Find an order", {"type": "object", "properties": {"order_id": {"type": "string"}}}),
+            PublicTool("refund", "Refund an order", {"type": "object", "properties": {"order_id": {"type": "string"}}}),
         ]
 
     def world_action(self, tool: str) -> str:
@@ -499,7 +499,7 @@ class _LeavingCustomer:
 
 class _SpeakingCatalogue(_Catalogue):
     def published(self):
-        return [*super().published(), PublicTool("say", "Speak to the customer", ("message",))]
+        return [*super().published(), PublicTool("say", "Speak to the customer", {"type": "object", "properties": {"message": {"type": "string"}}})]
 
     def effect(self, tool: str) -> str:
         return "read" if tool == "say" else super().effect(tool)

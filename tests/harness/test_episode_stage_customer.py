@@ -185,7 +185,7 @@ def test_an_episode_that_fails_releases_the_customers_thread() -> None:
 
     class _Catalogue:
         def published(self):
-            return [PublicTool("say", "Speak", ("message",))]
+            return [PublicTool("say", "Speak", {"type": "object", "properties": {"message": {"type": "string"}}})]
 
         def world_action(self, tool):
             return f"orders.{tool}"

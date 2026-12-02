@@ -222,9 +222,22 @@ def test_only_tools_the_world_executes_are_published(releases, built):
     assert releases.tools(ENV) == list(episode.observe().tools)
     with pytest.raises(KeyError):
         releases.tools("no_such_environment")
+    # Typed arguments as the release's own tool definitions declare them, not bare names.
+    declared = {one.name: one.parameters for one in load_tools(built / "environment")}
+    assert all(tool.input_schema == declared[tool.name] for tool in episode.observe().tools)
+    assert any(prop.get("type") for tool in published for prop in declared[tool]["properties"].values())
     # A tool the world would only record, never run, answers with a hollow success: never published.
     world.runtime_tools = {"get_order"}
     assert "get_order" not in {t.name for t in _Catalogue(load_tools(built / "environment"), world).published()}
+
+
+def test_the_tools_route_carries_each_tools_typed_schema(releases, built):
+    app = FastAPI()
+    app.include_router(ors_router(releases))
+    wire = {tool["name"]: tool["input_schema"] for tool in TestClient(app).get(f"/{ENV}/tools").json()["tools"]}
+    declared = {one.name: one.parameters for one in load_tools(built / "environment")}
+    assert wire["get_order"] == declared["get_order"]
+    assert all("type" in prop for prop in wire["get_order"]["properties"].values())
 
 
 def test_reward_parity_with_sealing(releases, judge):
@@ -358,6 +371,7 @@ def test_a_customer_is_given_a_speech_tool_that_tools_sessionless_also_lists(spo
     assert spoken.tools(ENV) == list(tools)
     speech = tools[-1]
     assert (speech.name, speech.arguments) == (episode.speech_tool, ("message",)) == ("say", ("message",))
+    assert speech.input_schema["properties"] == {"message": {"type": "string"}} and speech.input_schema["required"] == ["message"]
     world = episode.door.world
     assert speech.name not in world.handlers and [t.name for t in tools].count(speech.name) == 1
     # The customer opens, and the episode adds no prompt of its own: nothing is said twice.

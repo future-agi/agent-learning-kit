@@ -210,9 +210,9 @@ def tools_response(tools: Sequence[PublicTool]) -> dict[str, Any]:
     """`ListToolsOutput`: the published tools and the terminal tool.
 
     Each tool is exactly `{name, description, input_schema}`, because the reference client
-    builds a `ToolSpec` from it and rejects anything else. Argument types are not carried: the
-    catalogue publishes names, and a type the environment does not actually enforce would be a
-    promise we have not made. The terminal tool takes no argument (`arg` null), which the
+    builds a `ToolSpec` from it and rejects anything else. The schema is the one the hosted chat
+    lane gives its agent for the same tool (typed arguments, `required`), so a trainer's model
+    reads what a hosted agent reads. The terminal tool takes no argument (`arg` null), which the
     standard defines as "grades from environment state, not from the message".
     """
     return {
@@ -220,10 +220,7 @@ def tools_response(tools: Sequence[PublicTool]) -> dict[str, Any]:
             {
                 "name": tool.name,
                 "description": tool.description,
-                "input_schema": {
-                    "type": "object",
-                    "properties": {name: {} for name in tool.arguments},
-                },
+                "input_schema": dict(tool.input_schema),
             }
             for tool in tools
         ],

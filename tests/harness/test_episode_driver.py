@@ -25,9 +25,9 @@ class _Catalogue:
 
     def __init__(self, tools: list[PublicTool] | None = None) -> None:
         self._tools = tools if tools is not None else [
-            PublicTool("look_up_order", "Find an order", ("order_id",)),
-            PublicTool("refund", "Refund an order", ("order_id", "amount")),
-            PublicTool("say", "Speak to the customer", ("message",)),
+            PublicTool("look_up_order", "Find an order", {"type": "object", "properties": {"order_id": {"type": "string"}}}),
+            PublicTool("refund", "Refund an order", {"type": "object", "properties": {"order_id": {"type": "string"}, "amount": {"type": "string"}}}),
+            PublicTool("say", "Speak to the customer", {"type": "object", "properties": {"message": {"type": "string"}}}),
         ]
 
     def published(self):
@@ -200,9 +200,9 @@ def test_a_refused_message_is_not_recorded_as_said() -> None:
 
 
 def test_the_observation_exposes_no_routes_or_effects() -> None:
-    """A published tool is a name, a description and argument names. Nothing operational."""
+    """A published tool is a name, a description and an argument schema. Nothing operational."""
     fields = set(PublicTool.__dataclass_fields__)
-    assert fields == {"name", "description", "arguments"}
+    assert fields == {"name", "description", "input_schema"}
     observation = _episode().observe()
     assert {tool.name for tool in observation.tools} == {"look_up_order", "refund", "say"}
 
