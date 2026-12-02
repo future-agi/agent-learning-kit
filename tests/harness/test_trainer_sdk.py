@@ -352,6 +352,16 @@ def test_the_session_header_is_sent_on_every_call() -> None:
     assert created and created[0]["split"] == "train" and created[0]["index"] == 0
 
 
+def test_every_call_names_the_environment_it_plays() -> None:
+    """Platform binds a session to one environment when it opens, by X-Deployment."""
+    transport = _Transport()
+    with _open(transport) as open_episode:
+        open_episode.prompt()
+    assert transport.headers and all(
+        h.get("X-Deployment") == "retail-returns" for h in transport.headers
+    )
+
+
 def test_tasks_returns_opaque_handles() -> None:
     transport = _Transport()
     handles = tasks(
