@@ -1,3 +1,4 @@
+# ruff: noqa: F401, F811  -- pytest fixtures are imported from sibling test modules and injected by name
 import asyncio
 import json
 from pathlib import Path

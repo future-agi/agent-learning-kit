@@ -1,4 +1,3 @@
-from pathlib import Path
 
 from fi.alk.harness.submit_secrets import describe, plan_secrets
 
