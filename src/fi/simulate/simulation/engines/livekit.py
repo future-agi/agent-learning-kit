@@ -719,6 +719,8 @@ class _TestRunnerAgent(Agent):
         self._min_turn_messages = min_turn_messages
         self._session_turn_handling = turn_handling
         self._session: AgentSession | None = None
+        # The event that closed the session, so a case can report what closed it.
+        self.session_close: Any | None = None
         self._end_requested = asyncio.Event()
         self._end_speech_handle: Any | None = None
         self._hold_check: asyncio.Task | None = None
@@ -865,6 +867,12 @@ class _TestRunnerAgent(Agent):
             turn_handling=self._session_turn_handling,
         )
         self._session = session
+        self.session_close = None
+
+        def on_close(event: Any) -> None:
+            self.session_close = event
+
+        session.on("close", on_close)
         session.on(
             "metrics_collected",
             lambda event: self._usage_collector.collect(event.metrics),
@@ -2402,7 +2410,11 @@ class LiveKitEngine(BaseEngine):
                     agent=customer_agent,
                     model=models.llm,
                     tts=models.tts,
-                    audio_output=_RoomInterjectionAudio(session.room_io.audio_output),
+                    audio_output=_RoomInterjectionAudio(
+                        _session_room_io(
+                            session, getattr(customer_agent, "session_close", None)
+                        ).audio_output
+                    ),
                     language=caller_language(persona),
                     seed=f"{run_id}:{test_case_id}",
                     propensity=(
@@ -2792,7 +2804,9 @@ class LiveKitEngine(BaseEngine):
             # RoomIO auto-links to the first participant that joined — the
             # recorder, which publishes no audio — so the simulator's STT never
             # hears the target. Re-point it at the target readiness selected.
-            target_room_io = getattr(session, "room_io", None)
+            target_room_io = _session_room_io(
+                session, getattr(customer_agent, "session_close", None)
+            )
             if target_room_io is not None:
                 target_room_io.set_participant(target.identity)
 
@@ -3083,6 +3097,21 @@ class LiveKitEngine(BaseEngine):
                 "livekit_room_wrong_caller",
                 "The participant that answered is not calling from the customer's configured number",
                 retryable=True,
+            )
+        except _SimulatorSessionClosed as closed:
+            # In the message itself: the hosted log prints nothing else of a record.
+            logger.error(
+                "simulator voice session closed run=%s case=%s details=%s",
+                run_id,
+                test_case_id,
+                json.dumps(closed.log_details, sort_keys=True),
+            )
+            outcome = _failure_outcome(
+                TestCaseStatus.FAILED,
+                FailureStage.RUNNING,
+                "livekit_simulator_session_closed",
+                closed.message,
+                details=closed.details,
             )
         except Exception as exc:
             logger.error(
@@ -5597,6 +5626,71 @@ def _web_bridge_start_failure(exc: BaseException) -> _CaseOutcome:
         retryable=bool(getattr(exc, "retryable", False)),
         details=_safe_provider_error_details(exc, operation="web_bridge_start"),
     )
+
+
+# What a closed session's error was raised by, in the words a person reads.
+_SESSION_ERROR_SOURCES = {
+    "stt_error": "speech-to-text",
+    "tts_error": "text-to-speech",
+    "llm_error": "language model",
+}
+
+
+class _SimulatorSessionClosed(Exception):
+    """The simulator's own voice session closed before the conversation began.
+
+    livekit-agents closes a session on an unrecoverable STT, TTS or LLM error and records
+    that error on its close event. The error's message is never kept: like every error
+    here, it may carry a provider's response.
+
+    ``message`` and ``details`` reach the customer, in a receipt or in the report a run
+    returns. The message names only the part that failed; the report's details also hold
+    the close reason, which part it was and the status. Which plugin it was and the
+    cause's class are in ``log_details``, for the log alone. A status is an HTTP status,
+    or the code a plugin's websocket closed with.
+    """
+
+    def __init__(self, close_event: Any) -> None:
+        reason = getattr(close_event, "reason", None)
+        details = {"close_reason": str(getattr(reason, "value", reason) or "unknown")}
+        log_details = dict(details)
+        error = getattr(close_event, "error", None)
+        message = "The simulator's voice session closed before the conversation began"
+        if error is None:
+            message += f" (reason: {details['close_reason']})"
+        else:
+            error_type = str(getattr(error, "type", "") or type(error).__name__)
+            log_details["error_type"] = error_type
+            # A type not listed is the library's own name for it: for the log only.
+            source = _SESSION_ERROR_SOURCES.get(error_type, "")
+            if source:
+                details["error_type"] = error_type
+            message += f": its {source} failed" if source else " on an error"
+            label = str(getattr(error, "label", "") or "")
+            if label:
+                log_details["error_label"] = label
+            cause = getattr(error, "error", None)
+            if cause is not None:
+                log_details["cause"] = type(cause).__name__
+                status = getattr(cause, "status_code", None)
+                if isinstance(status, int) and status > 0:
+                    details["status_code"] = log_details["status_code"] = str(status)
+        super().__init__(message)
+        self.message = message
+        self.details = details
+        self.log_details = log_details
+
+
+def _session_room_io(session: Any, close_event: Any | None) -> Any | None:
+    """The session's RoomIO, or the error that closed the session.
+
+    livekit-agents drops a session's RoomIO when it closes, and reading ``room_io`` then
+    raises RuntimeError ("not started with a room"), which ``getattr``'s default does not
+    catch. That error would be reported in place of the one that closed the session.
+    """
+    if close_event is not None:
+        raise _SimulatorSessionClosed(close_event)
+    return getattr(session, "room_io", None)
 
 
 def _failure_outcome(
