@@ -16,7 +16,7 @@ from __future__ import annotations
 import asyncio
 import os
 import threading
-from concurrent.futures import TimeoutError as FutureTimeout
+from concurrent.futures import wait
 from typing import Any
 
 from .contract import AgentContract
@@ -31,6 +31,25 @@ CUSTOMER_TIMEOUT_ENV = "ALK_RL_CUSTOMER_TIMEOUT_SECONDS"
 CUSTOMER_TIMEOUT_SECONDS = 120.0
 
 
+class CustomerTimeout(TimeoutError):
+    """The simulated customer did not answer within the turn's limit. Ours alone: a `TimeoutError` out of the Stage itself
+    is an ordinary failure of it."""
+
+
+def customer_timeout() -> float:
+    """The limit of one customer turn: `CUSTOMER_TIMEOUT_ENV` when set, which must be a positive number of seconds."""
+    raw = os.environ.get(CUSTOMER_TIMEOUT_ENV)
+    if raw is None:
+        return CUSTOMER_TIMEOUT_SECONDS
+    try:
+        seconds = float(raw)
+    except ValueError:
+        seconds = 0.0
+    if not seconds > 0 or seconds == float("inf"):
+        raise ValueError(f"{CUSTOMER_TIMEOUT_ENV} must be a positive number of seconds, got {raw!r}")
+    return seconds
+
+
 class StageCustomer:
     """A ``Customer`` backed by an async ``Stage``, driven from synchronous code.
 
@@ -40,7 +59,7 @@ class StageCustomer:
     def __init__(self, stage: Any, instruction: str, *, timeout: float | None = None) -> None:
         self._stage = stage
         self._instruction = instruction
-        self._timeout = float(os.environ.get(CUSTOMER_TIMEOUT_ENV, CUSTOMER_TIMEOUT_SECONDS)) if timeout is None else timeout
+        self._timeout = customer_timeout() if timeout is None else timeout
         self._loop: asyncio.AbstractEventLoop | None = None
         self._thread: threading.Thread | None = None
         self._entered = False
@@ -107,11 +126,10 @@ class StageCustomer:
     def _run(self, coroutine: Any) -> Any:
         assert self._loop is not None
         future = asyncio.run_coroutine_threadsafe(coroutine, self._loop)
-        try:
-            return future.result(timeout=self._timeout)
-        except FutureTimeout:
+        if not wait([future], timeout=self._timeout).done:
             future.cancel()
-            raise TimeoutError(f"the customer did not answer within {self._timeout:g}s") from None
+            raise CustomerTimeout(f"the customer did not answer within {self._timeout:g}s")
+        return future.result()
 
     def _stop_loop(self) -> None:
         loop, thread = self._loop, self._thread

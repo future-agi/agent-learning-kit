@@ -2806,6 +2806,7 @@ class _ServedReleases:
         self._lock = threading.Lock()
 
     def serve(self, root: Path, request: ServeRequest) -> dict[str, Any]:
+        from .episode_customer import customer_timeout
         from .lane_releases import BUNDLE
         from .releases import ReleaseError
 
@@ -2813,6 +2814,10 @@ class _ServedReleases:
         # Platform names a path inside this sandbox; nothing outside the sandbox root is loadable.
         if not bundle.is_relative_to(Path(root).resolve()):
             raise HTTPException(status_code=400, detail="bundle_root is outside the sandbox root")
+        try:
+            customer_timeout()  # a malformed limit fails here, not as a 400 on a trainer's first create
+        except ValueError as exc:
+            raise HTTPException(status_code=500, detail=f"sandbox misconfigured: {exc}") from exc
         built = (bundle / BUNDLE).is_dir()
         if not built and not ((bundle / "environment").is_dir() and (bundle / "suite").is_dir()):
             raise HTTPException(status_code=400, detail=f"bundle_root needs environment/ and suite/, or {BUNDLE}/")

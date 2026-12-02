@@ -258,3 +258,40 @@ def test_a_customer_that_never_answers_ends_the_episode_as_failed_and_frees_the_
     assert time.monotonic() - started < 5
     assert episode.observe().end_reason is EndReason.FAILED
     assert len(_loop_threads()) == before
+
+
+def test_a_timeout_the_stage_itself_raises_is_its_own_failure_not_the_customer_running_out_of_time() -> None:
+    from fi.alk.harness.episode_customer import CustomerTimeout
+
+    class _Broken(_Stage):
+        async def say(self, message: str):
+            if self.heard:
+                raise TimeoutError("the model's endpoint timed out")
+            return await super().say(message)
+
+    person = StageCustomer(_Broken("Hi."), INSTRUCTION, timeout=30)
+    try:
+        person.opening()
+        with pytest.raises(TimeoutError) as raised:
+            person.reply("hello")
+        assert not isinstance(raised.value, CustomerTimeout) and "endpoint" in str(raised.value)
+    finally:
+        person.close()
+
+
+@pytest.mark.parametrize("raw", ["soon", "0", "-5", "nan", "inf", ""])
+def test_a_malformed_customer_timeout_is_a_clear_error_at_once(monkeypatch, raw) -> None:
+    from fi.alk.harness.episode_customer import CUSTOMER_TIMEOUT_ENV, customer_timeout
+
+    monkeypatch.setenv(CUSTOMER_TIMEOUT_ENV, raw)
+    with pytest.raises(ValueError, match=f"{CUSTOMER_TIMEOUT_ENV} must be a positive number of seconds"):
+        customer_timeout()
+
+
+def test_the_customer_timeout_is_the_variable_when_valid_and_the_default_otherwise(monkeypatch) -> None:
+    from fi.alk.harness.episode_customer import CUSTOMER_TIMEOUT_ENV, CUSTOMER_TIMEOUT_SECONDS, customer_timeout
+
+    monkeypatch.delenv(CUSTOMER_TIMEOUT_ENV, raising=False)
+    assert customer_timeout() == CUSTOMER_TIMEOUT_SECONDS
+    monkeypatch.setenv(CUSTOMER_TIMEOUT_ENV, "7.5")
+    assert customer_timeout() == 7.5

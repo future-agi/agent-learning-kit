@@ -651,6 +651,29 @@ def test_a_secret_in_a_lane_failures_text_never_reaches_the_logs(built, lane_set
     assert secret not in caplog.text and "<redacted>" in caplog.text
 
 
+@pytest.mark.parametrize("lane_set", [1], indirect=True)
+def test_a_customer_that_does_not_open_the_conversation_in_time_is_a_retryable_failure_and_gives_the_lane_back(built, lane_set):
+    from fi.alk.harness.episode_customer import CustomerTimeout
+
+    opened = []
+
+    class _Silent(_Customer):
+        def opening(self):
+            opened.append(1)
+            raise CustomerTimeout("the customer did not answer within 0.1s")
+
+    made = _releases(built, lane_set, customer=lambda scenario, contract, *, world_root: _Silent())
+    try:
+        refused = _attempt(_client(made))
+        assert refused.status_code == 503 and refused.json()["detail"].startswith("environment_failed"), refused.text
+        assert refused.headers["Retry-After"]
+        assert opened and made._failed == set(), "the lane was not at fault"
+        made._customer = lambda scenario, contract, *, world_root: _Customer()
+        assert _attempt(_client(made)).status_code == 200, "its lane is back in the pool"
+    finally:
+        made.close()
+
+
 # --- grading gives the lane back, once, and only after a grade -----------------------------------------------------------
 
 

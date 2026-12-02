@@ -355,6 +355,14 @@ def test_a_secrets_file_that_failed_to_write_is_not_left_behind(staged_built, tm
     assert not (work / "secrets.json").exists(), "a half-written secrets file holds the agent's secret on disk"
 
 
+def test_a_malformed_customer_timeout_is_refused_at_serve_naming_the_variable_and_nothing_is_served(built_client, monkeypatch):
+    monkeypatch.setenv("ALK_RL_CUSTOMER_TIMEOUT_SECONDS", "soon")
+    refused = _serve_built(built_client)
+    assert refused.status_code == 500 and "ALK_RL_CUSTOMER_TIMEOUT_SECONDS must be a positive number" in refused.json()["detail"]
+    assert built_client.get("/list_environments", headers=AUTH).json() == []
+    assert built_client.provider.closed == 0 and not built_client.asked, "refused before any lane started"
+
+
 def test_a_directory_with_neither_kind_of_bundle_is_refused(client, sandbox_root, tmp_path_factory):
     empty = sandbox_root / "empty"
     empty.mkdir(exist_ok=True)

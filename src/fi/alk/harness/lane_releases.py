@@ -74,6 +74,7 @@ from .catalogue import Catalogue, load_catalogue
 from .certification import GenericHarnessArtifactStore
 from .chat_call_runner import _tools, chat_door, handler_child_at, service_actions, tool_world
 from .contract import AgentContract
+from .episode_customer import CustomerTimeout
 from .episode_driver import Episode, PublicTool
 from .handler_child import HandlerChannel, HandlerChild
 from .hosted_entrypoint import ProcessWorldFactory
@@ -507,15 +508,23 @@ class LaneReleases(Served):
             if self._customer is None
             else open_customer(self._customer, task, scenario, built.contract, built.simulator_root)
         )
-        return Episode(
-            episode_id=uuid.uuid4().hex,
-            prompt=prompt,
-            door=trial,  # type: ignore[arg-type]  # door-shaped, plus the trial
-            catalogue=built.tools,
-            customer=customer,
-            speech_tool=speech or SPEECH_TOOL,
-            cleanup=lease.release,
-        )
+        try:
+            return Episode(
+                episode_id=uuid.uuid4().hex,
+                prompt=prompt,
+                door=trial,  # type: ignore[arg-type]  # door-shaped, plus the trial
+                catalogue=built.tools,
+                customer=customer,
+                speech_tool=speech or SPEECH_TOOL,
+                cleanup=lease.release,
+            )
+        except CustomerTimeout as exc:  # the opening line: the lane is sound and goes back to the pool
+            raise OrsError(
+                503,
+                f"{task}: the simulated customer did not open the conversation",
+                code=ENVIRONMENT_FAILED,
+                headers={"Retry-After": str(RETRY_AFTER_SECONDS)},
+            ) from exc
 
     def _recover(self, lane: EnvironmentRuntime, timeout: float | None = None) -> None:
         """One re-provision of a lane that did not come back from its reset. Brought back (ready again), it is offered
