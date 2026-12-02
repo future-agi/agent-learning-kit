@@ -463,6 +463,9 @@ class BundleReleases:
             lacking_evidence=frozenset(lacking),
             off_script=off_script or None,
         )
+        if not decision.graded:
+            # An ungraded trial carries no label, so none of its parts may be read as one either.
+            return decision
         return replace(decision, sub_goals={result.name: result.held for result in task_results(results)})
 
     def _judged_together(
