@@ -393,6 +393,7 @@ def test_our_door_failing_leaves_the_episode_ungraded(releases):
     assert [r.public.ok for r in receipts] == [True, False, True]
     decision = releases.grade(episode)
     assert decision.failure_code == "evidence_unmeasured" and reward_for(decision) is None
+    assert decision.sub_goals is None  # no label, so no sub-goal outcomes to shape from either
 
 
 @pytest.mark.parametrize(
