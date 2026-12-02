@@ -6194,13 +6194,13 @@ def test_a_receipt_s_duplicate_commits_reach_the_platform_as_a_field() -> None:
 _MASKED_KEY = "sk-proj-" + "Ab3x9Q" * 8
 
 
-def _uploads(adapter: he.OutboundAdapter) -> list[str]:
+def _uploads(adapter: he.OutboundAdapter, monkeypatch: pytest.MonkeyPatch) -> list[str]:
     said: list[str] = []
 
     async def log(*, level: str, message: str, **_: Any) -> None:
         said.append(f"{level}: {message}")
 
-    adapter.log = log  # type: ignore[method-assign]
+    monkeypatch.setattr(adapter, "log", log)
     return said
 
 
@@ -6259,10 +6259,12 @@ def test_an_upload_with_nothing_to_mask_sends_the_bytes_it_was_handed() -> None:
     assert transport.artifacts[artifact_id.removeprefix("sha256:")] == raw
 
 
-def test_an_upload_whose_masking_fails_is_refused_and_never_sent_raw() -> None:
+def test_an_upload_whose_masking_fails_is_refused_and_never_sent_raw(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     transport = FakeTransport()
     adapter = _build_adapter(transport)
-    said = _uploads(adapter)
+    said = _uploads(adapter, monkeypatch)
     raw = b"\xff\xfe " + _MASKED_KEY.encode()
 
     assert (
@@ -6281,13 +6283,15 @@ def test_an_upload_whose_masking_fails_is_refused_and_never_sent_raw() -> None:
     assert _MASKED_KEY not in "".join(said)
 
 
-def test_a_withheld_kind_is_refused_before_it_is_masked() -> None:
+def test_a_withheld_kind_is_refused_before_it_is_masked(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     transport = FakeTransport()
     adapter = _build_adapter(transport)
     adapter.configure_artifacts(
         HarnessArtifactPolicy(level=ArtifactLevel.METADATA_ONLY)
     )
-    said = _uploads(adapter)
+    said = _uploads(adapter, monkeypatch)
 
     with mock.patch.object(he, "mask_artifact", side_effect=AssertionError("masked")):
         assert (
