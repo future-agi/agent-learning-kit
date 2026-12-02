@@ -34,6 +34,7 @@ lease): back in the pool when it ended ready and healthy.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import queue
@@ -115,6 +116,23 @@ class Lanes:
     bundle: Path
 
 
+def declare_resources(work: Path, *, meminfo: Path = Path("/proc/meminfo")) -> None:
+    """Declare this machine's size in `work/job.json`, as admission's fallback reads it, unless the work directory has one.
+
+    A sandbox VM (E2B) shows no cgroup CPU or memory limit, so admission has nothing observed and, without a declared bound
+    too, refuses every lane (`resource_capacity_unknown`). The VM's own CPUs and `MemTotal` are the bound there. Where
+    `meminfo` cannot be read nothing is declared, and admission still refuses what it cannot bound."""
+    path = work / "job.json"
+    if path.exists():
+        return
+    try:
+        total_kb = next(int(line.split()[1]) for line in meminfo.read_text(encoding="utf-8").splitlines() if line.startswith("MemTotal:"))
+    except (OSError, StopIteration, ValueError, IndexError):
+        return
+    work.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"runtime": {"cpu_units": os.cpu_count() or 1, "memory_mb": total_kb // 1024}}), encoding="utf-8")
+
+
 def default_lane_timeout(manifest: Any) -> float:
     """The lane timeout of a bundle: its slowest readiness probe, and a margin, but never under `LANE_TIMEOUT_SECONDS`."""
     slowest = max((float(probe.timeout_seconds) for probe in manifest.readiness), default=0.0)
@@ -131,6 +149,7 @@ async def provision_lanes(bundle_root: Path, source: Path, work: Path, *, instan
         raise ReleaseError("bundle_unreadable", str(exc)) from exc
     if manifest.runtime.kind is RuntimeKindV2.COMPOSE:
         raise ReleaseError("bundle_compose", "a compose app has no world a trainer could play on")
+    declare_resources(work)
     # Inside the runtime's own work directory, as certification lays it: per-user isolation lets declared users pass
     # through that directory only.
     bundle = Path(shutil.copytree(bundle_root / BUNDLE, work / "bundle", symlinks=True))

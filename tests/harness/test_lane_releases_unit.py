@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import queue
 from types import SimpleNamespace
 
 import pytest
 
 from fi.alk.harness.contract import AgentContract
-from fi.alk.harness.lane_releases import _LaneCatalogue, _Lease, _unplayable, default_lane_timeout
+from fi.alk.harness.lane_releases import _LaneCatalogue, _Lease, _unplayable, declare_resources, default_lane_timeout
 from fi.alk.harness.proofs import unprovable_entry
 from fi.alk.harness.scenario import Scenario, Step
 
@@ -112,3 +113,35 @@ def test_a_scenario_with_no_recorded_reason_is_not_served_as_kept_as_written():
 def test_the_lane_timeout_outlasts_the_slowest_readiness_probe_of_the_bundle(probes, expected):
     manifest = SimpleNamespace(readiness=[SimpleNamespace(timeout_seconds=one) for one in probes])
     assert default_lane_timeout(manifest) == expected
+
+
+def _cgroupless_admission(work, requested=2):
+    """What admission decides on a VM that shows no cgroup limit (E2B): nothing observed, only what `work/job.json` declares."""
+    from fi.alk.harness.process_runtime import ProcessRuntimeProvider, admit_parallelism
+
+    provider = ProcessRuntimeProvider(secret_purpose_map={}, cpu_observer=lambda: None, mem_observer=lambda: None)
+    cpu, mem = provider._read_declared_resources(work)
+    return admit_parallelism(requested, cpu_observed=None, mem_observed_gib=None, cpu_declared=cpu, mem_declared_gib=mem)
+
+
+def test_a_vm_with_no_cgroup_limits_declares_its_own_size_so_lanes_are_admitted(tmp_path):
+    from fi.alk.harness.process_runtime import ProcessRuntimeError
+
+    meminfo = tmp_path / "meminfo"
+    meminfo.write_text("MemTotal:       16384000 kB\nMemFree:         1000 kB\n", encoding="utf-8")
+    with pytest.raises(ProcessRuntimeError, match="unavailable"):
+        _cgroupless_admission(tmp_path)  # no job.json: the refusal E2B showed
+    declare_resources(tmp_path, meminfo=meminfo)
+    declared = json.loads((tmp_path / "job.json").read_text(encoding="utf-8"))["runtime"]
+    assert declared["memory_mb"] == 16000 and declared["cpu_units"] >= 1
+    assert _cgroupless_admission(tmp_path) >= 1
+
+
+def test_a_job_json_the_platform_wrote_is_never_replaced_and_an_unreadable_meminfo_declares_nothing(tmp_path):
+    (tmp_path / "job.json").write_text('{"runtime": {"cpu_units": 1, "memory_mb": 512}}', encoding="utf-8")
+    declare_resources(tmp_path, meminfo=tmp_path / "absent")
+    assert json.loads((tmp_path / "job.json").read_text(encoding="utf-8"))["runtime"]["memory_mb"] == 512
+    other = tmp_path / "other"
+    other.mkdir()
+    declare_resources(other, meminfo=tmp_path / "absent")
+    assert not (other / "job.json").exists()
