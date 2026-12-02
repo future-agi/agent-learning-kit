@@ -2187,14 +2187,17 @@ def _published(server):
     return asyncio.run(ask())
 
 
-def test_every_stage_publishes_exactly_the_tools_it_claims(tmp_path):
+def test_every_stage_publishes_exactly_the_tools_it_claims(tmp_path, monkeypatch):
     """A tool listed in TOOL_NAMES but left out of the server is granted, named in error
     messages, and does not exist. The model then hunts for it and works around the gate."""
     from fi.alk.harness.run import tools as runs
     from fi.alk.harness.world import tools as world
+    from fi.alk.harness.world import workspace
 
     from fi.alk.harness import scenario_tools as scenarios
 
+    # run_env_command is listed only where containers can run.
+    monkeypatch.setattr(workspace, "available", lambda: "")
     root, contract = _saved_world(tmp_path)
     for wanted in (1, 20):
         server, _kept = scenarios.scenario_tools(contract, root, root, wanted=wanted)
@@ -2499,13 +2502,16 @@ def test_a_read_only_handler_does_not_poison_every_later_probe():
     assert report.score == 1.0, report.summary()
 
 
-def test_a_row_put_in_wrong_can_be_taken_out_again(tmp_path):
+def test_a_row_put_in_wrong_can_be_taken_out_again(tmp_path, monkeypatch):
     """Seeding only inserts. Without a way to remove a row, the only way left to make a check
     pass is to change the contract, which repairs the wrong thing."""
     import asyncio
 
     from fi.alk.harness.world import tools as world_tools
+    from fi.alk.harness.world import workspace
 
+    # run_env_command is listed only where containers can run.
+    monkeypatch.setattr(workspace, "available", lambda: "")
     _root, contract = _saved_world(tmp_path)
     server, world = world_tools.world_tools(contract, tmp_path)
     assert "change_data" in world_tools.TOOL_NAMES

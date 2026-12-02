@@ -2570,6 +2570,13 @@ def world_tools(
             )
         )
 
+    # Offered only where containers can run. A command tool listed on a worker with no
+    # daemon is one the model keeps retrying, and one that a later image change makes
+    # usable would start running commands with nobody having decided it should.
+    # A native-runtime world keeps it listed: there it only explains why it refuses.
+    from .workspace import available
+
+    env_command = [run_env_command] if native_runtime or not available() else []
     server = tool_server(
         name=WORLD_SERVER,
         version="0.1.0",
@@ -2595,7 +2602,7 @@ def world_tools(
             write_store_ops,
             add_world_check,
             write_env_file,
-            run_env_command,
+            *env_command,
             check_world,
             save_world,
             *world_actor_tools(
