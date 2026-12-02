@@ -13,6 +13,7 @@ and every check of a line costs at most a few passes over it.
 
 from __future__ import annotations
 
+import ast
 import functools
 import html
 import heapq
@@ -28,6 +29,7 @@ from typing import Iterator
 from .backends.files import secret_text
 from .contract import AgentContract
 from .credentials import secret_name
+from .python_source import parsed
 from .runtime_selection import charged_path
 from .source_folder import is_within
 from ..providers.agent import LONGEST_SETTING, _redact_text, is_a_setting_name
@@ -1289,63 +1291,69 @@ def _whose_default(
 
 
 # metavar=, the argument whose word is only shown to people: nothing looks MODEL up in
-# metavar="MODEL".
-_SHOWN = re.compile(r"(?<=[(,\s])metavar[ \t]*=[ \t]*[A-Za-z]{0,2}[\"']")
-# What the scan of a line can misread, or what can make a shown word a parameter's default: a
-# lambda, a backslash, a triple quote, an f-string or a t-string, and # or <!--, which the scan
-# takes for a comment's start where Python has none (or the other way round). A quoted text
-# ending in a lone f, t, rf, fr, rt or tr ("-f") is taken for an f-string or a t-string.
-_UNSURE = re.compile(r"lambda|\\|\"{3}|'{3}|\b[rR]?[fFtT][rR]?[\"']|#|<!--")
-# What can leave a string or an f-string's field open at the end of a line above the ones read:
-# a line that ends in a backslash, or a quote with an f or t prefix.
-_OPEN_ABOVE = re.compile(r"(?m)\\$|\b[rR]?[fFtT][rR]?[\"']")
-# Just before a definition's bracket. A name too long to see past is taken for one.
-_DEFINES = re.compile(r"(?:\b(?:def|class)[\s\\]+\w+|\w{70})\Z")
+# metavar="MODEL". In a Python file it is read with Python's own parser, in the statements the
+# cited line belongs to, and only their heads: a function's body is not its decorators' text.
+_HEAD_SKIPPED = frozenset({"body", "orelse", "finalbody", "handlers", "cases"})
 
 
-def _shown_words(text: str, spans) -> set[int]:
-    """Where a word starts in the Python statement ``text`` (with its lines' ``spans``, as
-    _statement gives them) that a call only shows to people: a plain string right after
-    metavar=, straight inside a bracket that follows a name and closes in ``text``, and that is
-    not a definition's. None where ``text`` holds something that can be misread (_UNSURE). One
-    pass over the brackets and the words, so a statement costs about its length."""
-    skipped, starts = _skipped(text, spans)
-    strings = set() if _UNSURE.search(text) else set(starts)
-    quotes = (found.end() - 1 for found in _SHOWN.finditer(text))
-    words = ((quote, "") for quote in quotes if quote in strings)
-    brackets = ((at, char) for at, char, _ in _brackets(text, skipped))
-    shown: set[int] = set()
-    # The words of the brackets still open: each is shown once its own bracket closes.
-    waiting: list[int] = []
-    opened = [0]
-    for at, char in heapq.merge(brackets, words):
-        last = opened[-1]
-        if not char:
+def _python_tree(raw: bytes) -> ast.Module | None:
+    """The file's syntax tree, or None where the file has no metavar= or isn't Python."""
+    if b"metavar" not in raw:
+        return None
+    return parsed(raw.decode("utf-8", errors="replace"))
+
+
+def _head(node: ast.AST) -> list[ast.AST]:
+    """Every node under a statement's fields but its body's. A list stands for recursion: a
+    tree the parser takes can be thousands of nodes deep."""
+    found: list[ast.AST] = []
+    waiting = [value for field, value in ast.iter_fields(node) if field not in _HEAD_SKIPPED]
+    while waiting:
+        item = waiting.pop()
+        if isinstance(item, list):
+            waiting.extend(item)
+        elif isinstance(item, ast.AST):
+            found.append(item)
+            waiting.extend(ast.iter_child_nodes(item))
+    return found
+
+
+def _shown_places(
+    tree: ast.Module, lines: list[str], cited: int
+) -> tuple[set[tuple[int, int]], list[range]] | None:
+    """Where the words a call shows to people start (line, column), in the statements whose
+    heads hold the cited line, and those heads' lines; None where no statement's head does."""
+    shown: set[tuple[int, int]] = set()
+    heads: list[range] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.stmt):
+            continue
+        found = _head(node)
+        starts = [node.lineno, *(getattr(one, "lineno", node.lineno) for one in found)]
+        ends = [node.lineno, *(getattr(one, "end_lineno", None) or 0 for one in found)]
+        if not min(starts) <= cited <= max(ends):
+            continue
+        heads.append(range(min(starts), max(ends) + 1))
+        for one in found:
+            value = getattr(one, "value", None)
             if (
-                text[last] == "("
-                and text[last - 1 : last] in _NAME_CHAR
-                and not _DEFINES.search(text, max(0, last - 80), last)
+                isinstance(one, ast.keyword)
+                and one.arg == "metavar"
+                and isinstance(value, ast.Constant)
+                and isinstance(value.value, str)
             ):
-                waiting.append(at + 1)
-        elif char in "([{":
-            opened.append(at)
-        else:
-            while waiting and waiting[-1] > last:
-                shown.add(waiting.pop())
-            del opened[max(1, len(opened) - 1) :]
-    return shown
+                shown.add((value.lineno, value.col_offset + 1))
+    return (shown, heads) if heads else None
 
 
-def _named_elsewhere(places) -> set[str]:
-    """The names in ``places`` (each a statement's text, its spans and where the cited line
-    starts in it) that don't only stand where a call shows them to people. A statement and the
-    one around it are read as one text."""
-    shown = {at - to for text, spans, to in places for at in _shown_words(text, spans)}
+def _named_elsewhere(lines: list[str], heads: list[range], shown) -> set[str]:
+    """The names on the lines of ``heads`` that don't stand where a call shows them."""
+    numbers = sorted({number for head in heads for number in head if number <= len(lines)})
     return {
         found.group()
-        for text, _, shift in places
-        for found in _ANY_CASE_NAME.finditer(text)
-        if found.start() - shift not in shown or names_a_credential(found.group())
+        for number in numbers
+        for found in _ANY_CASE_NAME.finditer(lines[number - 1])
+        if (number, found.start()) not in shown
     }
 
 
@@ -1886,11 +1894,16 @@ def model_problems(
         enclosing = _enclosing_statement(
             lines, model.line - 1, block_open_before(lines, first, **opens), scan
         )
-        above = "\n".join(lines[max(0, first - 1) : model.line - 1])
-        if suffix in (".py", ".pyi", ".pyw") and not _OPEN_ABOVE.search(above):
-            elsewhere = _named_elsewhere([(text, spans, 0), *filter(None, [enclosing])])
-            if any(map(names_a_credential, elsewhere)):
-                elsewhere = None
+        tree = _python_tree(raw) if suffix in (".py", ".pyi", ".pyw") else None
+        places = tree and _shown_places(tree, lines, model.line)
+        if places:
+            shown, heads = places
+            heads.append(range(model.line, model.line + text.count("\n") + 1))
+            if enclosing:
+                outer, _, shift = enclosing
+                start = model.line - outer[:shift].count("\n")
+                heads.append(range(start, start + outer.count("\n") + 1))
+            elsewhere = _named_elsewhere(lines, heads, shown)
     if setting:
         # Any language, any helper: the setting is read where the statement writes it.
         reads = _reads(text, spans, setting)

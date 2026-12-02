@@ -5772,7 +5772,7 @@ def test_no_model_is_saved_beside_these_words(request, tmp_path, root, text, lin
 def _on_and_off(monkeypatch, root, text, line):
     """The answers with the rule and, after it, with a rule that finds no shown word."""
     with_it = answers(root, text, line=line)
-    monkeypatch.setattr(model_citation, "_shown_words", lambda text, spans: set())
+    monkeypatch.setattr(model_citation, "_shown_places", lambda tree, lines, cited: None)
     return with_it, answers(root, text, line=line)
 
 
@@ -9214,7 +9214,7 @@ def test_many_reads_inside_deep_brackets_are_checked_quickly(root, opener, befor
     ],
 )
 def test_nothing_more_is_read_for_a_name_alone(monkeypatch, root, file, text, line):
-    def called(places):
+    def called(*_):
         raise AssertionError("the names of the statement were read")
 
     monkeypatch.setattr(model_citation, "_named_elsewhere", called)
