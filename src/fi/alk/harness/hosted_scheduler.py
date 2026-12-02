@@ -255,6 +255,8 @@ class CallOutcome:
     # The agent under test's own provider-reported usage, cost and latency; `None` when its
     # provider reports none (a black-box LiveKit or phone target).
     target_metrics: dict[str, Any] | None = None
+    # "text_rehearsal" when the agent was driven with text; `None` for a spoken call.
+    mode: str | None = None
     # A local path the judge can play; the artifacts above are ids the sandbox cannot read back.
     recording: str | None = None
     # The calls came from a trace this harness wrote (the world's `_alk_tool_trace`) and reading
@@ -433,6 +435,7 @@ class CallSummary:
     target_metrics: dict[str, Any] | None = None
     # Writes the world applied twice after the agent's answer was lost: the agent's failure, whatever the checks say.
     duplicate_commits: int = 0
+    mode: str | None = None
 
 
 @dataclass(frozen=True)
@@ -3055,6 +3058,7 @@ class HostedScheduler:
             stop_reason=outcome.stop_reason,
             target_metrics=outcome.target_metrics,
             duplicate_commits=len(outcome.duplicates),
+            mode=outcome.mode,
         )
 
     def _fault(

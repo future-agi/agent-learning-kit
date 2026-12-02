@@ -5753,3 +5753,10 @@ def test_a_door_failure_leaves_the_trial_unmeasured_unless_the_world_committed_a
     twice = replace(ours, duplicates=({"action": "orders.issue_refund", "name": "issue_refund"},))
     receipt, _ = _two_judged(monkeypatch, _all, goals=passing, outcome=twice)
     assert receipt.status == "failed"
+
+
+def test_a_call_s_text_rehearsal_mode_is_on_its_summary() -> None:
+    rehearsed = hs.HostedScheduler._call_summary(replace(_call_outcome(), mode="text_rehearsal"))
+    spoken = hs.HostedScheduler._call_summary(_call_outcome())
+    assert rehearsed.mode == "text_rehearsal"
+    assert spoken.mode is None

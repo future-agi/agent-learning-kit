@@ -5967,3 +5967,68 @@ def test_a_voice_call_with_no_binding_still_falls_back_to_the_providers_calls(tm
 
     assert [call.name for call in outcome.calls] == ["find_orders"]
     assert outcome.tool_capture_failed is False
+
+
+# --- Text rehearsal: asked for by the job only --------------------------------------------------
+
+
+def _voice_params(tmp_path: Path, simulator_config: dict[str, Any]) -> dict[str, Any]:
+    spec = cr._build_spec(
+        run_id="r1",
+        room_name="room",
+        agent_name="agent-w0",
+        doc={"instruction": "Book a ride.", "persona": {"name": "Noor", "gender": "female"}},
+        livekit_url="wss://example.livekit.cloud",
+        call_timeout_seconds=60.0,
+        run_seconds=60.0,
+        recordings_root=tmp_path,
+        simulator_config=simulator_config,
+        environ={"DEEPGRAM_API_KEY": "dg"},
+    )
+    return dict(spec.environment.config["params"])
+
+
+def test_a_job_asking_for_text_rehearsal_reaches_the_call_and_no_other_job_changes(
+    tmp_path: Path,
+) -> None:
+    from fi.simulate.environments.voice import _filter_hosted_voice_params
+    from fi.simulate.voice import run_voice_simulation
+
+    spoken = _voice_params(tmp_path, {})
+    other = _voice_params(tmp_path, {"run_mode": "audio"})
+    rehearsed = _voice_params(tmp_path, {"run_mode": "text_rehearsal"})
+
+    assert "text_rehearsal" not in spoken
+    assert other == spoken
+    assert rehearsed == {**spoken, "record_audio": False, "text_rehearsal": True}
+    # The voice environment keeps only what the voice run takes; this one must get through.
+    assert _filter_hosted_voice_params(rehearsed, run_voice_simulation)["text_rehearsal"] is True
+
+
+@pytest.mark.parametrize("run_mode", [None, "text_rehearsal"])
+def test_a_text_rehearsal_call_sends_its_mode_and_no_speed_figure(
+    tmp_path: Path, monkeypatch, run_mode
+) -> None:
+    config = dict(_ALL_CONFIG)
+    if run_mode:
+        config["run_mode"] = run_mode
+    _job_obj, context = _context(tmp_path=tmp_path, config=config)
+    _write_scenario_doc(context.bundle_dir, scenario_key="k1", instruction="Book a table.")
+    reported = {"provider": "livekit", "latency": {"e2e_ms": 900}}
+    monkeypatch.setattr(cr, "_target_metrics", lambda _case: dict(reported))
+
+    async def place_call(spec):
+        return _report(result_metadata={"stop_reason": "simulator_end_call"})
+
+    outcome = _run(
+        cr.CallRunnerImpl(FakeAdapter(), context, place_call=place_call),
+        _FakeScenario("k1"),
+        _runtime(metadata={"livekit_agent_name": "agent-w0"}),
+    )
+
+    if run_mode:
+        assert outcome.mode == "text_rehearsal"
+        assert outcome.target_metrics is None
+    else:
+        assert outcome.mode is None
+        assert outcome.target_metrics == reported

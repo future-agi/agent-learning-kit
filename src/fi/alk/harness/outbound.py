@@ -2603,6 +2603,8 @@ class CallSummary(BaseModel):
     target_metrics: dict[str, Any] | None = None
     # Writes the world applied twice after the agent's answer was lost; sent only when there were some.
     duplicate_commits: int = Field(default=0, ge=0)
+    # Sent only for an agent driven with text instead of speech; such a call has no speed figures.
+    mode: Literal["text_rehearsal"] | None = None
 
     @model_validator(mode="after")
     def _validate(self) -> "CallSummary":
@@ -2648,7 +2650,9 @@ def _unset_default_fields(model: BaseModel, prefix: str = "") -> list[str]:
     return names
 
 
-_LATER_CALL_FIELDS = frozenset({"stop_reason", "target_metrics", "duplicate_commits"})
+_LATER_CALL_FIELDS = frozenset(
+    {"stop_reason", "target_metrics", "duplicate_commits", "mode"}
+)
 
 
 def _without_unsent_fields(body: dict[str, Any], draft: "ResultReceiptDraft") -> None:

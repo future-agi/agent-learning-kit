@@ -122,6 +122,18 @@ from fi.simulate.runtime import (
     new_run_id,
 )
 from fi.simulate.simulation.engines.base import BaseEngine
+from fi.simulate.simulation.engines.livekit_text import (
+    AGENT_STATE_ATTRIBUTE,
+    CHAT_TOPIC,
+    NO_REPLY,
+    NO_REPLY_MESSAGE,
+    TEXT_REHEARSAL,
+    UNSUPPORTED_TRANSPORT,
+    CallerLineSender,
+    TargetTurnGate,
+    unsupported_transport_message,
+    without_timings,
+)
 from fi.simulate.simulation.generator import ScenarioGenerator
 from fi.simulate.simulation.models import Persona, Scenario, TestCaseResult, TestReport
 from fi.simulate.simulation.call_actors import (
@@ -858,6 +870,7 @@ class _TestRunnerAgent(Agent):
         *,
         participant_kinds: list | None = None,
         participant_identity: str | None = None,
+        text_rehearsal: bool = False,
     ) -> AgentSession:
         session = AgentSession(
             stt=self.stt,
@@ -932,12 +945,18 @@ class _TestRunnerAgent(Agent):
         }
         if participant_identity:
             room_kwargs["participant_identity"] = participant_identity
+        if text_rehearsal:
+            # No audio track is published, so the agent's speech-to-text has nothing to hear and
+            # nothing to bill; the caller hears nothing and reads the agent's text instead.
+            room_kwargs["audio_input"] = False
+            room_kwargs["audio_output"] = False
         await session.start(
             self,
             room=room,
             room_options=RoomOptions(**room_kwargs),
         )
-        await self._maybe_start_background_audio(room, session)
+        if not text_rehearsal:
+            await self._maybe_start_background_audio(room, session)
         return session
 
     async def _maybe_start_background_audio(
@@ -1685,6 +1704,7 @@ class LiveKitEngine(BaseEngine):
         cleanup_timeout: float = 30.0,
         conversation_direction: str = "simulator_first",
         agent_first_silence_timeout_seconds: float = 120.0,
+        text_rehearsal: bool = False,
         recording_root: str | Path = "recordings",
         recording_case_directory: str | Path | None = None,
         run_id: str | None = None,
@@ -1849,7 +1869,7 @@ class LiveKitEngine(BaseEngine):
                         invocation_id=invocation_id,
                         room_name=room_name,
                         case_directory=case_directory,
-                        record_audio=record_audio,
+                        record_audio=record_audio and not text_rehearsal,
                         recorder_sample_rate=recorder_sample_rate,
                         recorder_join_delay=recorder_join_delay,
                         min_turn_messages=min_turn_messages,
@@ -1859,7 +1879,9 @@ class LiveKitEngine(BaseEngine):
                         cleanup_timeout=cleanup_timeout,
                         conversation_direction=conversation_direction,
                         agent_first_silence_timeout_seconds=agent_first_silence_timeout_seconds,
-                        barge_in_selected=index in selected_barge_in_cases,
+                        barge_in_selected=index in selected_barge_in_cases
+                        and not text_rehearsal,
+                        text_rehearsal=text_rehearsal,
                     )
                 except asyncio.CancelledError:
                     raise
@@ -1987,6 +2009,7 @@ class LiveKitEngine(BaseEngine):
         conversation_direction: str,
         agent_first_silence_timeout_seconds: float,
         barge_in_selected: bool = False,
+        text_rehearsal: bool = False,
     ) -> _CaseOutcome:
         # Teardown is a run of independent steps that each used to take the full
         # ``cleanup_timeout``. Ten of them at up to sixty seconds is six hundred seconds of
@@ -2104,6 +2127,26 @@ class LiveKitEngine(BaseEngine):
         sip_answer_timeout = transport.answer_timeout_seconds or max(
             connect_timeout, 60.0
         )
+        if text_rehearsal and not profile.uses_external_room:
+            return _failure_outcome(
+                TestCaseStatus.FAILED,
+                FailureStage.PREPARING,
+                UNSUPPORTED_TRANSPORT,
+                unsupported_transport_message(transport.kind),
+            )
+        caller_lines: CallerLineSender | None = None
+        target_turn_gate: TargetTurnGate | None = None
+        if text_rehearsal:
+
+            def target_agent_state() -> str | None:
+                if target is None:
+                    return None
+                one = room.remote_participants.get(target.identity)
+                return (getattr(one, "attributes", None) or {}).get(
+                    AGENT_STATE_ATTRIBUTE
+                )
+
+            target_turn_gate = TargetTurnGate(target_agent_state)
 
         def buffer_target_transcription(
             reader: "rtc.TextStreamReader",
@@ -2401,9 +2444,17 @@ class LiveKitEngine(BaseEngine):
                     room,
                     participant_kinds=session_participant_kinds,
                     participant_identity=session_participant_identity,
+                    text_rehearsal=text_rehearsal,
                 ),
                 timeout=connect_timeout,
             )
+            if text_rehearsal:
+                caller_lines = CallerLineSender(
+                    lambda text: room.local_participant.send_text(
+                        text, topic=CHAT_TOPIC
+                    )
+                )
+                session.on("conversation_item_added", caller_lines.on_item_added)
             if barge_in_selected:
                 caller_barge_in = CallerBargeIn(
                     session=session,
@@ -2890,6 +2941,11 @@ class LiveKitEngine(BaseEngine):
                         prompt_opening=prompt_opening,
                         caller_barge_in=caller_barge_in,
                         call_actor_turn=call_actors.agent_turn if call_actors else None,
+                        text_turn=(
+                            (target_turn_gate, target_turn_gate.segment_opened())
+                            if target_turn_gate is not None
+                            else None
+                        ),
                     )
                 )
                 target_transcription_tasks.add(task)
@@ -3357,6 +3413,14 @@ class LiveKitEngine(BaseEngine):
         messages = _merge_captured_target_turns(messages, captured_target_turns)
         if not target_transcription_mode:
             messages = _append_uncommitted_stt_tail(messages, target_stt_finals)
+        if text_rehearsal:
+            messages, outcome = _text_rehearsal_end(
+                messages,
+                outcome,
+                stop_reason=stop_reason,
+                replied=bool(captured_target_turns),
+                caller_lines=caller_lines,
+            )
         if outcome is None:
             if transcription_errors:
                 outcome = _failure_outcome(
@@ -3368,7 +3432,10 @@ class LiveKitEngine(BaseEngine):
                 )
             elif stop_reason is not None:
                 outcome = _conversation_outcome(
-                    stop_reason, messages, min_turn_messages=min_turn_messages
+                    stop_reason,
+                    messages,
+                    min_turn_messages=min_turn_messages,
+                    text_rehearsal=text_rehearsal,
                 )
             else:
                 outcome = _failure_outcome(
@@ -3389,6 +3456,8 @@ class LiveKitEngine(BaseEngine):
             "completed" if session_to_close is not None else "not_started"
         )
         outcome.metadata["transcript_finalization_errors"] = transcription_errors
+        if text_rehearsal:
+            outcome.metadata["mode"] = TEXT_REHEARSAL
         if recorder is not None:
             _attach_recordings(
                 outcome,
@@ -3773,6 +3842,7 @@ async def _forward_target_transcription(
     prompt_opening: PromptOpeningGate | None = None,
     caller_barge_in: CallerBargeIn | None = None,
     call_actor_turn: Any = None,
+    text_turn: "tuple[TargetTurnGate, int] | None" = None,
 ) -> None:
     # Receiver-side wall clock — same clock domain as the simulator's
     # ChatMessage.metrics, and the target's transcript IO is playback-synced
@@ -3805,7 +3875,9 @@ async def _forward_target_transcription(
         # trailing target turn survives regardless of session state.
         if captured_target_turns is not None:
             captured_target_turns.append(
-                {
+                {"content": transcript}
+                if text_turn is not None
+                else {
                     "content": transcript,
                     "started_speaking_at": started_at,
                     "stopped_speaking_at": stopped_at,
@@ -3877,6 +3949,12 @@ async def _forward_target_transcription(
         # ``session.history``, so a turn only added to the history is invisible
         # to the simulator LLM (it answers as if it heard nothing). The pipeline
         # then persists the message into both contexts once the reply schedules.
+        if text_turn is not None:
+            # Text rehearsal answers a whole reply, not each piece of it (TargetTurnGate).
+            reply = await text_turn[0].finish(text_turn[1], transcript)
+            if reply is None:
+                return
+            transcript = reply
         if conversation_ended is None or not conversation_ended.is_set():
             try:
                 session.generate_reply(user_input=transcript)
@@ -5368,11 +5446,37 @@ _TARGET_ENDED_STOP_REASONS = frozenset(
 )
 
 
+def _text_rehearsal_end(
+    messages: list[dict[str, Any]],
+    outcome: "_CaseOutcome | None",
+    *,
+    stop_reason: str | None,
+    replied: bool,
+    caller_lines: CallerLineSender | None,
+) -> "tuple[list[dict[str, Any]], _CaseOutcome | None]":
+    """A text-rehearsal call's messages without any time, and its own failure when the agent sent
+    no text at all: that is not the agent failing the scenario, and retrying cannot change it."""
+    messages = without_timings(messages)
+    if outcome is not None or replied or stop_reason == "user_canceled":
+        return messages, outcome
+    details = {"caller_lines_sent": str(caller_lines.sent if caller_lines else 0)}
+    if caller_lines is not None and caller_lines.errors:
+        details["caller_line_errors"] = ",".join(caller_lines.errors)
+    return messages, _failure_outcome(
+        TestCaseStatus.FAILED,
+        FailureStage.RUNNING,
+        NO_REPLY,
+        NO_REPLY_MESSAGE,
+        details=details,
+    )
+
+
 def _conversation_outcome(
     stop_reason: str,
     messages: list[dict[str, str]],
     *,
     min_turn_messages: int,
+    text_rehearsal: bool = False,
 ) -> _CaseOutcome:
     transcript = "\n".join(
         f"{message['role']}: {message['content']}" for message in messages
@@ -5437,7 +5541,11 @@ def _conversation_outcome(
             messages=messages,
             retryable=True,
         )
-    if stop_reason == "conversation_silence_timeout" and _caller_never_spoke(messages):
+    if (
+        stop_reason == "conversation_silence_timeout"
+        and not text_rehearsal
+        and _caller_never_spoke(messages)
+    ):
         # The target sat in real silence because nothing was ever spoken at it. Retrying cannot
         # put a voice back on the line, so fail fast and name the synthesis rather than spending
         # the attempt budget reporting the agent as stalled.
