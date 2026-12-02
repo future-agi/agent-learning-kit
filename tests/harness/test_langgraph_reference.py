@@ -749,9 +749,14 @@ def test_on_the_pinned_libraries_each_thread_has_its_own_orders_and_every_call_i
     assert not any(record["is_error"] for record in records)
 
 
+# The hook serves spans from a provider of its own and sets none globally, so the global one may be the
+# proxy, which has no flush; the hook writes a tool span's line when the span ends.
 SPANS_DRIVER = PINNED_DRIVER.replace(
     "adapter.close()",
-    "adapter.close()\nfrom opentelemetry import trace\ntrace.get_tracer_provider().force_flush()",
+    "adapter.close()\nfrom opentelemetry import trace\n"
+    "provider = trace.get_tracer_provider()\n"
+    "if hasattr(provider, 'force_flush'):\n"
+    "    provider.force_flush()",
 )
 
 
