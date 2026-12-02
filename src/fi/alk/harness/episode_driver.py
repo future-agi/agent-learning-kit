@@ -39,8 +39,14 @@ from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Any, Callable, Mapping, Protocol, Sequence
 
+from fi._diagnostics import sanitize_diagnostic
+
 from .run.conversation import DONE, FINISHED, GAVE_UP, RAN_OUT, STUCK, Exchange, Transcript
+from .world.runtime import WORLD_RULE
 from .world_door import AGENT, Outcome, ToolCall, WorldDoor
+
+# How much of a refusal's reason a trainer reads: enough for the tool's own answer, never a dump.
+_REASON_LIMIT = 1000
 
 _log = logging.getLogger(__name__)
 
@@ -116,6 +122,9 @@ class PublicResult:
     ok: bool
     output: Any = None
     error: str | None = None
+    # The tool's own answer when it said no (a `world_rule` refusal only), which the agent's model reads in a hosted run
+    # too, cleaned of anything shaped like a credential. None for every other outcome: their reasons are an operator's.
+    refusal: str | None = None
 
 
 @dataclass(frozen=True)
@@ -422,10 +431,12 @@ class Episode:
     ) -> StepReceipt:
         """Split one outcome into what the trainer reads and what grading keeps.
 
-        A refusal or fault returns its code, never ``outcome.reason``: a reason is written for
-        an operator and can quote world state a participant must not see.
+        A refusal or fault returns its code. Only a ``world_rule`` refusal also returns its reason: that one is the
+        tool's own answer, which the agent sees anyway; any other reason is written for an operator and can quote world
+        state a participant must not see.
         """
         settled = outcome.outcome in _SETTLED
+        told = outcome.outcome == "refused" and outcome.refusal_code == WORLD_RULE and outcome.reason
         return StepReceipt(
             public=PublicResult(
                 action_id=action_id,
@@ -434,6 +445,7 @@ class Episode:
                 ok=settled,
                 output=outcome.result if settled else None,
                 error=None if settled else (outcome.refusal_code or outcome.outcome),
+                refusal=sanitize_diagnostic(outcome.reason, {}, limit=_REASON_LIMIT) if told else None,
             ),
             private=PrivateEvidence(
                 action_id=action_id,

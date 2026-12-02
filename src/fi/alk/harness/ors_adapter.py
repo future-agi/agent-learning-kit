@@ -533,7 +533,7 @@ def _run_tool(
 
     public = receipt.public
     if not public.ok:
-        return run_tool_error(public.error or "refused")
+        return run_tool_error(f"{public.error}: {public.refusal}" if public.refusal else public.error or "refused")
     blocks = [{"type": "text", "text": json.dumps(public.output)}]
     if episode.observe().end_reason in _CUSTOMER_LEFT:
         # The customer ended the conversation, so this line is the episode's last: grade now and

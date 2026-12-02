@@ -326,15 +326,20 @@ class _Lease:
 class _LaneTrial(_Trial):
     """An episode's door over the lane's world: the tools run in `world`, the checks read the hosted world."""
 
-    def __init__(self, *args: Any, methods: Mapping[str, str], lease: _Lease, **kwargs: Any) -> None:
+    def __init__(
+        self, *args: Any, methods: Mapping[str, str], lease: _Lease, secrets: Mapping[str, tuple[str, str]], **kwargs: Any
+    ) -> None:
         super().__init__(*args, **kwargs)
         self._methods = methods
+        self._secrets = secrets
         # The lane this trial's world is on: grading reads it only while it is still this episode's.
         self.lease = lease
 
     def enter(self, call: ToolCall) -> Any:
         # The call as the hosted chat lane makes it: named by the agent's own tool, with the route's own method.
-        return super().enter(replace(call, name=call.tool or call.name, method=self._methods.get(call.tool, call.method)))
+        outcome = super().enter(replace(call, name=call.tool or call.name, method=self._methods.get(call.tool, call.method)))
+        # A refusal's reason reaches the trainer (`episode_driver._receipt`): never with a value the agent was started with.
+        return replace(outcome, reason=redact(outcome.reason, self._secrets)) if outcome.reason else outcome
 
 
 class LaneReleases(Served):
@@ -544,6 +549,7 @@ class LaneReleases(Served):
             ),
             methods=built.tools.methods,
             lease=lease,
+            secrets=lanes.secrets,
         )
         customer = (
             None

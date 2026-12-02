@@ -379,6 +379,10 @@ class _ServiceTools:
         return ran
 
 
+class HandlerFailed(RuntimeError):
+    """A world's handler raised something other than a refusal: the world falling over, never its answer."""
+
+
 def chat_door(
     world: Any,
     mirror_dsn: str | None,
@@ -409,9 +413,14 @@ def chat_door(
     def handle(call: Any) -> tuple[bool, Any, str] | None:
         made = len(getattr(world, "calls", []))
         result = world.handle_tool_call({"name": call.name, "arguments": call.arguments})
+        recorded = getattr(world, "calls", [])[made:]
         if call.actor != AGENT and hasattr(world, "calls"):
             # An actor's action is in the action log, never in the agent's own calls that grading reads.
             del world.calls[made:]
+        if recorded and recorded[-1].ok is False and recorded[-1].refused is False:
+            # The handler raised something other than a refusal: the world fell over (`GeneratedWorld._call`), which
+            # the door answers as its own failure, never as the world saying no. Its text stays on the world's call.
+            raise HandlerFailed(recorded[-1].error or "")
         if result is None:
             return None
         return bool(getattr(result, "success", True)), getattr(result, "result", None), str(result.content)
