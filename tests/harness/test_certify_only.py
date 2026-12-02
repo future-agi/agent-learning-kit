@@ -1983,3 +1983,40 @@ def test_platform_build_never_reads_inputs_from_its_environment_bundle(
     assert calls == []
     assert "sub_goals.json is missing" in capsys.readouterr().err
     assert not (uploaded / "generic-harness").exists()
+
+
+def test_a_consistently_resealed_tampered_bundle_is_refused_before_certification(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    """An uploader who edits a sealed seed file and re-seals the manifest so it verifies on its
+    own is still refused: the digest the platform recorded is checked before any re-seal."""
+    from fi.alk.harness.bundle_v2 import BUNDLE_V2_MANIFEST, seal_bundle_v2
+
+    calls: list[str] = []
+    source, authoring, sealed, digest = _sealed_in_memory_bundle(tmp_path, monkeypatch, calls)
+    uploaded, job_path = _uploaded(tmp_path, authoring, sealed, digest)
+    bundle = uploaded / "environment-bundle"
+    edited = "seed/world-ir.json"
+    path = bundle / edited
+    path.write_text(path.read_text(encoding="utf-8") + " ", encoding="utf-8")
+    manifest = load_bundle_v2(bundle)
+    files = [
+        record.model_copy(
+            update={"sha256": hashlib.sha256(path.read_bytes()).hexdigest(), "size": path.stat().st_size}
+        )
+        if record.path == edited
+        else record
+        for record in manifest.files
+    ]
+    resealed = manifest.model_copy(update={"files": files})
+    resealed = resealed.model_copy(update={"digest": seal_bundle_v2(resealed)})
+    (bundle / BUNDLE_V2_MANIFEST).write_text(resealed.model_dump_json(indent=2), encoding="utf-8")
+    assert load_bundle_v2(bundle).digest != digest
+
+    code = _hosted(tmp_path, monkeypatch, _argv(source, uploaded, job_path, tmp_path / "out"))
+
+    assert code == 78
+    assert calls == []
+    assert "not the digest the platform recorded" in capsys.readouterr().err
+    assert not (tmp_path / "out").exists()
+    assert not (uploaded / "generic-harness" / "world-ir.json").exists()
