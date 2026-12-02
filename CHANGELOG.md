@@ -16,6 +16,9 @@ All notable release changes for Agent Learning Kit are tracked here.
   `extension.model_source` (`setting`, `path`, `line`), so the platform can say where the model is
   set instead of showing the default as the model in use. A model with no setting is stored as
   before, with the same setup hash.
+- The model check no longer takes a plain word a Python call gives to `metavar=` for an environment
+  variable: the default of `p.add_argument("--model", metavar="MODEL", default="gpt-4o")` is recorded
+  as the model, with no setting.
 - A voice agent's built-in suite evals now send `agent_prompt` only when the contract save copied the
   agent's instructions whole (the new `system_prompt_copied`): the lines the reading named in the
   source, as written, or a provider agent's whole prompt from its own definition. The provider's
