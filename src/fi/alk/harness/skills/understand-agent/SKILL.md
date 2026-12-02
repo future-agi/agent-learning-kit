@@ -391,7 +391,10 @@ Find, in roughly this order:
     line the call starts on; when the variable's name is held in a constant (`MODEL_VAR =
     "OPENAI_MODEL"`), cite the line the constant is written on. Give as `name` the default written
     for that setting (`gpt-4o` here),
-    and no `name` when it has none; never a model named elsewhere on the line. A setting is the
+    and no `name` when it has none; never a model named elsewhere on the line. A word that a Python
+    call only shows to people, given as `metavar=`, is not a setting. For
+    `p.add_argument("--model", metavar="MODEL", default="gpt-4o")`, give `gpt-4o` as `name` and no
+    `setting`. A setting is the
     variable's name exactly as the code writes it, in capitals, digits and _, and it names a model
     (MODEL, DEPLOYMENT or LLM in it); a setting read beside the model, such as a region or a
     temperature, is not where the model comes from. Never give a credential's variable (a name
