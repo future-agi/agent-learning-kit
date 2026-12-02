@@ -6,7 +6,9 @@ import queue
 from types import SimpleNamespace
 
 from fi.alk.harness.contract import AgentContract
-from fi.alk.harness.lane_releases import _LaneCatalogue, _Lease
+from fi.alk.harness.lane_releases import _LaneCatalogue, _Lease, _unplayable
+from fi.alk.harness.proofs import unprovable_entry
+from fi.alk.harness.scenario import Scenario, Step
 
 CONTRACT = AgentContract.model_validate(
     {
@@ -44,6 +46,26 @@ def test_the_catalogue_publishes_drivable_tools_typed_and_names_a_call_as_the_ho
 def test_without_a_customer_there_is_no_speech_tool():
     catalogue = _LaneCatalogue(CONTRACT, DRIVABLE, speaks=False)
     assert catalogue.speech_tool is None and "say_" not in {tool.name for tool in catalogue.published()}
+
+
+def _scenario(*tools: str) -> Scenario:
+    return Scenario(name="s", solution=[Step(tool=tool) for tool in tools])
+
+
+def test_a_scenario_is_served_when_the_build_proved_or_kept_it_and_every_solution_tool_is_drivable():
+    proved = {**unprovable_entry("x"), "proved": True}
+    kept = {**unprovable_entry("x"), "kept_as_written": True, "assumed": ["look_up"]}
+    assert _unplayable(proved, _scenario("refund"), DRIVABLE) == ""
+    assert _unplayable(kept, _scenario("look_up", "refund"), DRIVABLE) == ""
+    assert _unplayable(kept, _scenario(), DRIVABLE) == ""
+
+
+def test_a_scenario_is_not_served_when_unproved_or_when_a_solution_tool_cannot_be_driven():
+    kept = {**unprovable_entry("x"), "kept_as_written": True}
+    assert _unplayable(None, _scenario("refund"), DRIVABLE).startswith("not proved")
+    assert _unplayable(unprovable_entry("broken"), _scenario("refund"), DRIVABLE).startswith("not proved")
+    assert "note (its route takes a path parameter)" in _unplayable(kept, _scenario("look_up", "note"), DRIVABLE)
+    assert "ghost (it is not a tool of this agent)" in _unplayable(kept, _scenario("ghost"), DRIVABLE)
 
 
 def test_a_lease_gives_its_lane_back_once_and_closes_the_handler_child_once():

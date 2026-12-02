@@ -14,20 +14,26 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 import lane_fixture as fixture
-from fi.alk.harness.lane_releases import LaneReleases
+from fi.alk.harness.certification import GenericHarnessArtifactStore
+from fi.alk.harness.lane_releases import CERTIFICATIONS, LaneReleases
 from fi.alk.harness.ors_routes import ors_router
+from fi.alk.harness.proofs import load_shown_proofs, proof_counts
 from fi.alk.harness.releases import ReleaseError
+from fi.alk.harness.scenario_tools import load_scenarios
+from fi.alk.harness.tool_certification import drivable_tools
 from fi.alk.harness.terminal_verdict import Status, reward_for
 
 pytestmark = pytest.mark.skipif(not fixture.ADMIN, reason="needs ALK_TEST_POSTGRES_DSN")
 
 ENV = "orders"
-CANCEL, REFUND, NOTE, NOT_READY = (
+CANCEL, REFUND, NOTE, UNPROVED, NOT_READY = (
     "cancel-processing-order",
     "refund-damaged-item",
     "annotate-order",
+    "unfixable-case",
     "needs-a-missing-order",
 )
+SERVED = {CANCEL, REFUND, NOT_READY}
 # What either lane's world holds that an episode changes: O-100's status, and the refunds issued.
 WORLD = "SELECT status FROM orders WHERE order_id = 'O-100' UNION ALL SELECT count(*)::text FROM refunds"
 
@@ -125,6 +131,26 @@ def _solution(releases: LaneReleases, task: str):
 # --- what is served --------------------------------------------------------------------------------------------------
 
 
+def test_only_scenarios_the_build_proved_and_a_trainer_can_play_are_served(releases):
+    served = {key for split in releases.splits(ENV) for key in releases.task_handles(ENV, split.name)}
+    assert served == SERVED
+    why = releases.unserved(ENV)
+    assert set(why) == {NOTE, UNPROVED}
+    assert "path parameter" in why[NOTE] and why[UNPROVED].startswith("not proved")
+
+
+def test_the_task_count_is_what_the_proofs_and_the_certification_mark_playable(releases, built, lane_set):
+    keys = [one.name for one in load_scenarios(built.authoring)]
+    counts = proof_counts(load_shown_proofs(built.authoring), keys)
+    contract = releases._releases[ENV].contract
+    report = GenericHarnessArtifactStore(built.authoring / CERTIFICATIONS).read_tool_certification()
+    stuck = {tool for tool, why in drivable_tools(contract, report, lane_set.lanes.runtimes[0].endpoints).items() if why}
+    proved = {key for key, entry in load_shown_proofs(built.authoring).items() if entry.get("proved") or entry.get("kept_as_written")}
+    runnable = [key for key in proved if not {step.tool for step in _solution(releases, key)} & stuck]
+    assert counts["proved"] + counts["kept_as_written"] == 4 and stuck == {"add_note"}
+    assert sum(len(releases.task_handles(ENV, split.name)) for split in releases.splits(ENV)) == len(runnable) == 3
+
+
 def test_the_published_tools_are_the_drivable_ones_with_their_typed_schemas(releases):
     tools = {tool.name: tool for tool in releases.tools(ENV)}
     assert set(tools) == {"look_up_order", "cancel_order", "issue_refund"}, "add_note takes a path parameter"
@@ -139,9 +165,10 @@ def test_the_published_tools_are_the_drivable_ones_with_their_typed_schemas(rele
 
 
 def test_a_roster_is_the_split_and_a_mismatch_is_refused(built, lane_set):
-    made = _releases(built, lane_set, roster={CANCEL: "test", REFUND: "train"})
+    made = _releases(built, lane_set, roster={CANCEL: "test", REFUND: "train", NOTE: "train"})
     try:
         assert made.task_handles(ENV, "test") == [CANCEL] and made.task_handles(ENV, "train") == [REFUND]
+        assert set(made.unserved(ENV)) == {NOTE}, "the roster did not name the other unserved case"
     finally:
         made.close()
     with pytest.raises(ReleaseError, match="roster_mismatch"):
@@ -202,7 +229,8 @@ def test_an_unserved_tool_or_a_task_is_not_reachable(releases):
     headers = {"X-Session-ID": sid}
     unknown = _result(client.post(f"/{ENV}/call", json={"name": "add_note", "input": {"order_id": "O-100", "note": "x"}}, headers=headers).text)
     assert unknown["ok"] is False and unknown["reason"] == "not_found"
-    assert _open(client, NOTE)[1].status_code == 400, "its solution plays a tool a trainer cannot drive"
+    assert _open(client, NOTE)[1].status_code == 400
+    assert _open(client, UNPROVED)[1].status_code == 400
 
 
 # --- a world that fails the door is never a reward ------------------------------------------------------------------

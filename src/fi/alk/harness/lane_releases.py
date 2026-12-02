@@ -12,7 +12,8 @@ runtime lanes, resets it and plays on its Postgres world, with the pieces the ho
 * **Door.** `chat_call_runner.chat_door` over `tool_world`: sealed handlers run against the lane's database (in the
   handler child under per-user isolation), `service` tools go to the lane's tools service, as in a hosted chat run.
 * **Customer and grade.** `bundle_releases.open_customer` and `grade_trial`, the ones `BundleReleases` uses.
-* **Tasks.** Every scenario of the suite. One whose solution plays a tool a trainer cannot drive is refused when opened.
+* **Tasks.** Only scenarios whose build proof says they run (proved, or kept as written for a tool no proof could run)
+  and whose solution tools are all drivable. The rest are listed in `unserved` with why.
 
 The lane goes back to the pool when the episode is graded or deleted (`Episode.release`), on every path.
 """
@@ -56,7 +57,7 @@ from .judge import judge_sub_goal
 from .live_proof import fresh_world, set_up
 from .ors_adapter import OrsError
 from .process_runtime import EnvironmentRuntime, ProcessRuntimeProvider, RuntimeState
-from .proofs import proof_key
+from .proofs import load_shown_proofs, proof_key, proof_status
 from .releases import ReleaseError
 from .scenario import Scenario
 from .scenario_tools import load_scenarios
@@ -126,6 +127,8 @@ class _BuiltEnvironment:
     scenarios: Mapping[str, Scenario]
     # Scenario key -> split name: every task that is served, and no other.
     splits: Mapping[str, str]
+    # Scenario key -> why it is not served, for the ones the build ran or the roster named.
+    unserved: Mapping[str, str]
     # The bundle and the suite by name and digest, stamped on every grade.
     identity: Mapping[str, Any]
 
@@ -215,6 +218,11 @@ class LaneReleases(Served):
         report = GenericHarnessArtifactStore(root / CERTIFICATIONS).read_tool_certification()
         drivable = drivable_tools(contract, report, self._lanes.runtimes[0].endpoints)
         scenarios = {proof_key(one): one for one in load_scenarios(root)}
+        proofs = load_shown_proofs(root)
+        unserved: dict[str, str] = {}
+        for key, scenario in scenarios.items():
+            if why := _unplayable(proofs.get(key), scenario, drivable):
+                unserved[key] = why
         if roster is None:
             split = plan([Task(key, category(one.use_case)) for key, one in scenarios.items()], {}, seed=name).splits
         else:
@@ -224,6 +232,7 @@ class LaneReleases(Served):
             if bad := sorted({one for one in roster.values() if one not in (TRAIN, TEST)}):
                 raise ReleaseError("roster_mismatch", f"roster names unknown splits: {bad}")
             split = roster
+            unserved = {key: why for key, why in unserved.items() if key in roster}
         return _BuiltEnvironment(
             name=name,
             contract=contract,
@@ -231,7 +240,8 @@ class LaneReleases(Served):
             catalogue=load_catalogue(root),
             simulator_root=root,
             scenarios=scenarios,
-            splits=dict(split),
+            splits={key: one for key, one in split.items() if key not in unserved},
+            unserved=unserved,
             identity={
                 "environment": {"name": name, "digest": manifest.digest},
                 "suite": {"name": name, "digest": _authoring_digest(root)},
@@ -246,6 +256,10 @@ class LaneReleases(Served):
         self._thread.join(timeout=5)
         if not self._thread.is_alive():
             self._loop.close()
+
+    def unserved(self, environment: str) -> dict[str, str]:
+        """Each scenario of the build that is not served, with why."""
+        return dict(self._release(environment).unserved)
 
     # --- episodes ----------------------------------------------------------------------
 
@@ -332,3 +346,20 @@ class LaneReleases(Served):
             return grade_trial(episode, self._judge)
         finally:
             episode.release()
+
+
+def _unplayable(proof: Mapping[str, Any] | None, scenario: Scenario, drivable: Mapping[str, str | None]) -> str:
+    """Why a scenario is not served: its build proof is neither proved nor kept as written, or its solution plays a tool
+    a trainer cannot drive. Empty when it is served.
+
+    Proved means the reference ran; kept as written means it was not run only because the proof's lane could not run
+    some tool, which `drivable` says a trainer's lane can."""
+    state, why = proof_status(proof)
+    if state == "not proved":
+        return f"{state}: {why}"
+    stuck = {
+        str(step.tool): drivable.get(str(step.tool), "it is not a tool of this agent")
+        for step in scenario.solution
+        if drivable.get(str(step.tool), "it is not a tool of this agent") is not None
+    }
+    return "its solution needs " + "; ".join(f"{tool} ({reason})" for tool, reason in sorted(stuck.items())) if stuck else ""
