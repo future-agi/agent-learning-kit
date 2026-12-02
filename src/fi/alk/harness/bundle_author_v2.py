@@ -129,6 +129,7 @@ from .world_door import (
     world_action,
 )
 from .scenario_source import declared_tool_names, deterministic_names, load_one
+from .source_data_invariants import ARTIFACT as SOURCE_DATA_REVIEW
 
 
 class BundleAuthorError(RuntimeError):
@@ -4968,6 +4969,10 @@ def author_bundle_v2(
         if include_scenarios:
             _copy_scenarios(authoring_root, temporary, count=job.scenario_count)
             adopted_catalogue = _copy_sub_goal_catalogue(authoring_root, temporary)
+            # Sealed so a re-certification checks the same source review the digest covers.
+            if (authoring_root / SOURCE_DATA_REVIEW).is_file():
+                shutil.copy2(authoring_root / SOURCE_DATA_REVIEW, temporary / SOURCE_DATA_REVIEW)
+                adopted_catalogue.append(SOURCE_DATA_REVIEW)
             if (authoring_root / ACTORS_FILE).is_file():
                 shutil.copy2(authoring_root / ACTORS_FILE, temporary / ACTORS_FILE)
                 adopted_catalogue.append(ACTORS_FILE)

@@ -1875,6 +1875,29 @@ def _in_memory_environment(tmp_path: Path) -> tuple[Path, Path]:
         world.model_dump_json(indent=2) + "\n", encoding="utf-8"
     )
     sqlite3.connect(authoring / "world.sqlite").close()
+    (authoring / ARTIFACT).write_text(
+        json.dumps(
+            {
+                "checks": [
+                    {
+                        "name": "orders_start_empty",
+                        "violations_sql": "SELECT 1 WHERE false",
+                        "evidence": [
+                            {
+                                "path": "agent.py",
+                                "quote": "return ORDERS.get(order_id)",
+                                "sha256": hashlib.sha256(
+                                    (source / "agent.py").read_bytes()
+                                ).hexdigest(),
+                            }
+                        ],
+                        "scenarios": [],
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
     _scenario(authoring, "one", ["works"])
     return source, authoring
 
@@ -1930,6 +1953,9 @@ def test_provided_in_memory_bundle_certifies_from_its_own_seed(tmp_path, monkeyp
     assert calls == ["validate"]
     # Re-certifying reproduces the uploaded bundle byte for byte.
     assert "handlers/look_up.py" in load_bundle_v2(sealed).provenance.adopted_files
+    # The source data review travels sealed in the bundle, never as a separate upload.
+    assert ARTIFACT in load_bundle_v2(sealed).provenance.adopted_files
+    assert (uploaded / ARTIFACT).read_text() == (authoring / ARTIFACT).read_text()
     assert load_bundle_v2(recertified).digest == digest
     # Nothing of the seeded world is created beside the bundle.
     assert not (uploaded / "world.sqlite").exists()
@@ -1983,3 +2009,60 @@ def test_platform_build_never_reads_inputs_from_its_environment_bundle(
     assert calls == []
     assert "sub_goals.json is missing" in capsys.readouterr().err
     assert not (uploaded / "generic-harness").exists()
+
+
+def test_provided_bundle_ignores_a_supplied_source_data_review(tmp_path, monkeypatch) -> None:
+    calls: list[str] = []
+    source, authoring, sealed, digest = _sealed_in_memory_bundle(tmp_path, monkeypatch, calls)
+    uploaded, job_path = _uploaded(tmp_path, authoring, sealed, digest)
+    # A weaker review beside the bundle: no checks at all.
+    (uploaded / ARTIFACT).write_text('{"checks": []}', encoding="utf-8")
+    seen: list[str] = []
+    real = authoring_entrypoint._prune_suite_to_catalogue
+
+    def recording(output):
+        seen.append((output / ARTIFACT).read_text(encoding="utf-8"))
+        return real(output)
+
+    monkeypatch.setattr(authoring_entrypoint, "_prune_suite_to_catalogue", recording)
+
+    assert _hosted(tmp_path, monkeypatch, _argv(source, uploaded, job_path, tmp_path / "out")) == 0
+
+    assert seen == [(authoring / ARTIFACT).read_text(encoding="utf-8")]
+    assert load_bundle_v2(tmp_path / "out").digest == digest
+
+
+@pytest.mark.parametrize("edited", ["seed/world-ir.json", ARTIFACT])
+def test_a_consistently_resealed_tampered_bundle_is_refused_before_certification(
+    tmp_path, monkeypatch, capsys, edited
+) -> None:
+    """An uploader who edits a sealed file and re-seals the manifest so it verifies on its own
+    is still refused: the platform recorded the original digest, checked before any re-seal."""
+    from fi.alk.harness.bundle_v2 import BUNDLE_V2_MANIFEST, seal_bundle_v2
+
+    calls: list[str] = []
+    source, authoring, sealed, digest = _sealed_in_memory_bundle(tmp_path, monkeypatch, calls)
+    uploaded, job_path = _uploaded(tmp_path, authoring, sealed, digest)
+    bundle = uploaded / "environment-bundle"
+    path = bundle / edited
+    path.write_text(path.read_text(encoding="utf-8") + " ", encoding="utf-8")
+    manifest = load_bundle_v2(bundle)
+    files = [
+        record.model_copy(
+            update={"sha256": hashlib.sha256(path.read_bytes()).hexdigest(), "size": path.stat().st_size}
+        )
+        if record.path == edited
+        else record
+        for record in manifest.files
+    ]
+    resealed = manifest.model_copy(update={"files": files})
+    resealed = resealed.model_copy(update={"digest": seal_bundle_v2(resealed)})
+    (bundle / BUNDLE_V2_MANIFEST).write_text(resealed.model_dump_json(indent=2), encoding="utf-8")
+    assert load_bundle_v2(bundle).digest != digest
+
+    code = _hosted(tmp_path, monkeypatch, _argv(source, uploaded, job_path, tmp_path / "out"))
+
+    assert code == 78
+    assert calls == []
+    assert "not the digest the platform recorded" in capsys.readouterr().err
+    assert not (tmp_path / "out").exists()

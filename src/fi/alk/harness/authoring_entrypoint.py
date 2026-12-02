@@ -108,7 +108,7 @@ def _adopt_provided_bundle(job: HarnessJob, output: Path, job_path: Path) -> Non
     if job.metadata.get("provided_bundle") is not True:
         return
     from .authoring_runtime_validation import RuntimeValidationError
-    from .bundle_author_v2 import PROVIDED_SOURCE_SCHEMA
+    from .bundle_author_v2 import PROVIDED_SOURCE_SCHEMA, SOURCE_DATA_REVIEW
     from .bundle_v2 import load_bundle_v2
     from .process_preflight import _verify_digest
 
@@ -136,6 +136,11 @@ def _adopt_provided_bundle(job: HarnessJob, output: Path, job_path: Path) -> Non
             continue
         sealed = bundle / _SEALED_AS.get(relative, relative)
         target = output / relative
+        # The sealed review always wins over one supplied beside the bundle, so a weaker
+        # copy can never steer which checks certification runs.
+        if relative == SOURCE_DATA_REVIEW and sealed.is_file():
+            shutil.copy2(sealed, target)
+            continue
         if target.exists() or not sealed.exists():
             continue
         target.parent.mkdir(parents=True, exist_ok=True)
