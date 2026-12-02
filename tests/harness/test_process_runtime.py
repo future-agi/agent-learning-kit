@@ -11850,3 +11850,39 @@ def test_a_span_source_note_from_an_earlier_start_is_removed_before_the_process_
 
     assert captured["env"]["HARNESS_TOOL_TRACE"] + ".observing" == str(stale)
     assert not stale.exists()
+
+
+def test_the_runner_reads_the_door_mark_where_the_routed_agent_writes_it(
+    tmp_path: Path,
+) -> None:
+    """Under route mode the runner waits for the door's mark at the path the agent's
+    process is given, rendered the same way; a mark left by an earlier start is
+    removed before the process starts."""
+    from types import SimpleNamespace
+
+    mark = "{{WORLD_DIR}}/world-door.installed"
+    agent = SimpleNamespace(
+        name="svc",
+        environment={"ALK_WORLD_DOOR_ROUTE": "mcp", "ALK_WORLD_DOOR_MARK": mark},
+    )
+    provider = object.__new__(pr.ProcessRuntimeProvider)
+    provider._manifest = SimpleNamespace(
+        processes=[agent], runtime=SimpleNamespace(control_service="svc")
+    )
+    provider._context = SimpleNamespace(
+        work_directory=tmp_path, dispatch_id="", job_id="job-1"
+    )
+    metadata = provider._control_metadata(0)
+    assert metadata["world_door_route"] == "mcp"
+
+    world_dir = tmp_path / "worlds" / "w0" / "svc"
+    world_dir.mkdir(parents=True)
+    stale = world_dir / "world-door.installed"
+    stale.write_text("1\n", encoding="utf-8")
+    captured = _spawn(
+        tmp_path, _source_process(environment={"ALK_WORLD_DOOR_MARK": mark})
+    )
+
+    assert captured["env"]["ALK_WORLD_DOOR_MARK"] == metadata["world_door_mark"]
+    assert metadata["world_door_mark"] == str(stale)
+    assert not stale.exists()

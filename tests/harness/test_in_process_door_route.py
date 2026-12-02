@@ -259,3 +259,173 @@ def test_a_bound_module_the_door_cannot_read_is_not_loaded_in_route_mode(monkeyp
 
     monkeypatch.setattr(bootstrap, "ROUTE", "")
     assert finder.find_spec("agent") is spec
+
+
+def test_a_bound_module_the_path_finder_misses_is_not_left_to_another_finder(
+    monkeypatch,
+):
+    """Another finder would load the module without the door: under route mode it is
+    not loaded, and without it the next finder is asked as before."""
+    path_finder = types.SimpleNamespace(find_spec=lambda name, path=None: None)
+    monkeypatch.setattr(
+        bootstrap,
+        "importlib",
+        types.SimpleNamespace(machinery=types.SimpleNamespace(PathFinder=path_finder)),
+    )
+    finder = bootstrap._DoorFinder({"agent": {"lookup_order": "lookup_order"}})
+
+    monkeypatch.setattr(bootstrap, "ROUTE", "mcp")
+    with pytest.raises(ImportError, match="agent"):
+        finder.find_spec("agent")
+    # A module that is not bound is never the door's to refuse.
+    assert finder.find_spec("other") is None
+
+    monkeypatch.setattr(bootstrap, "ROUTE", "")
+    assert finder.find_spec("agent") is None
+
+
+def test_a_module_with_a_tool_the_decorator_misses_is_not_imported_in_route_mode(
+    tmp_path, monkeypatch
+):
+    """A tool defined under an `if` is wrapped by attribute only after the module ran,
+    so a list built during the import keeps its own body: under route mode the module
+    is not loaded; without it, it loads as before."""
+    (tmp_path / "gated_tools_mod.py").write_text(
+        "ENABLED = True\n\ndef lookup_order(order_id):\n    return order_id\n\n"
+        "if ENABLED:\n    def issue_refund(order_id):\n        return order_id\n\n"
+        "TOOLS = [lookup_order, issue_refund]\n"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    targets = {"lookup_order": "lookup_order", "issue_refund": "issue_refund"}
+    before = list(sys.meta_path)
+    try:
+        sys.meta_path.insert(0, bootstrap._DoorFinder({"gated_tools_mod": targets}))
+        monkeypatch.setattr(bootstrap, "ROUTE", "mcp")
+        with pytest.raises(ImportError, match="issue_refund"):
+            importlib.import_module("gated_tools_mod")
+        assert "gated_tools_mod" not in sys.modules
+
+        monkeypatch.setattr(bootstrap, "ROUTE", "")
+        loaded = importlib.import_module("gated_tools_mod")
+        assert getattr(loaded.issue_refund, "__alk_world_door__", False)
+        assert not getattr(loaded.TOOLS[1], "__alk_world_door__", False)
+    finally:
+        sys.meta_path[:] = before
+        sys.modules.pop("gated_tools_mod", None)
+
+
+def test_an_imported_module_whose_source_cannot_be_read_is_not_loaded_in_route_mode(
+    monkeypatch,
+):
+    """With no source the door could only wrap the tools by attribute, after the
+    module ran: under route mode the module is not run."""
+    monkeypatch.setattr(bootstrap, "ROUTE", "mcp")
+    loader = bootstrap._DoorLoader(_Sourceless(), {"lookup_order": "lookup_order"})
+    with pytest.raises(ImportError, match="lookup_order"):
+        loader.exec_module(types.ModuleType("agent"))
+
+
+def test_a_bound_module_s_own_file_is_found_as_the_main_script(tmp_path, monkeypatch):
+    """What the route-mode stop decides on: whether the main script is the file of a
+    bound module, resolved where Python finds that module."""
+    monkeypatch.chdir(tmp_path)
+    found = bootstrap.module_started_from_file
+    assert found(["app"], "app.py", [""]) == "app"
+    assert found(["app"], "./app.py", [""]) == "app"
+    assert found(["app"], str(tmp_path / "app.py"), [""]) == "app"
+    assert found(["src.app"], "src/app.py", [""]) == "src.app"
+    # Started from its own folder, the module is found in that folder.
+    assert found(["app"], "src/app.py", ["", "src"]) == "app"
+    assert found(["app"], "src/app.py", [""]) is None
+    # Another script, a module start, code or no script: no bound module's file.
+    assert found(["app"], "server.py", [""]) is None
+    assert found(["app"], "-m", [""]) is None
+    assert found(["app"], "-c", [""]) is None
+    assert found(["app"], "", [""]) is None
+
+
+def _door_hook(tmp_path: Path) -> Path:
+    """The hook as the harness places it: the tool-trace file as `sitecustomize`, the
+    door beside it."""
+    hook = tmp_path / "hook"
+    hook.mkdir()
+    harness = Path(bootstrap.__file__).parent
+    (hook / "sitecustomize.py").write_bytes(
+        (harness / "livekit_tool_trace_bootstrap.py").read_bytes()
+    )
+    (hook / "in_process_door_bootstrap.py").write_bytes(
+        Path(bootstrap.__file__).read_bytes()
+    )
+    return hook
+
+
+@pytest.mark.parametrize(("route", "ran"), [("mcp", False), ("", True)])
+def test_a_bound_module_started_by_its_path_is_stopped_in_route_mode(
+    tmp_path, route, ran
+):
+    """Run from its file, a bound module never goes through the door's import hook:
+    under route mode the process stops before the tool's own body runs; without route
+    mode the agent runs as before."""
+    hook = _door_hook(tmp_path)
+    app = tmp_path / "app"
+    app.mkdir()
+    (app / "agent.py").write_text(
+        "def lookup_order(order_id):\n    print('body ran')\n    return order_id\n\n"
+        "if __name__ == '__main__':\n    lookup_order('W1')\n"
+    )
+    bound = [{"name": "lookup_order", "module": "agent", "callable": "lookup_order"}]
+    env = {
+        "PATH": "/usr/bin:/bin",
+        "PYTHONPATH": str(hook),
+        "ALK_WORLD_DOOR_URL": "http://127.0.0.1:1",
+        "ALK_WORLD_DOOR_ROUTE": route,
+        "ALK_WORLD_DOOR_BINDINGS": json.dumps(bound),
+    }
+    done = subprocess.run(
+        [sys.executable, "agent.py"],
+        cwd=app,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert ("body ran" in done.stdout) is ran, done.stderr
+    assert (done.returncode == 0) is ran, done.stderr
+    assert ("started from its file" in done.stderr) is not ran, done.stderr
+
+
+@pytest.mark.parametrize("route", ["mcp", ""])
+def test_a_routed_door_writes_the_mark_the_runner_waits_for(tmp_path, route):
+    """Once the door is in place under route mode it writes its mark, which the
+    runner reads from outside the agent's process; without route mode it writes
+    none."""
+    hook = _door_hook(tmp_path)
+    app = tmp_path / "app"
+    app.mkdir()
+    (app / "agent.py").write_text(
+        "def lookup_order(order_id):\n    return order_id\n\nprint('started')\n"
+    )
+    world = tmp_path / "world"
+    world.mkdir()
+    mark = world / "world-door.installed"
+    bound = [{"name": "lookup_order", "module": "agent", "callable": "lookup_order"}]
+    env = {
+        "PATH": "/usr/bin:/bin",
+        "PYTHONPATH": str(hook),
+        "ALK_WORLD_DOOR_URL": "http://127.0.0.1:1",
+        "ALK_WORLD_DOOR_ROUTE": route,
+        "ALK_WORLD_DOOR_BINDINGS": json.dumps(bound),
+        "ALK_WORLD_DOOR_MARK": str(mark),
+    }
+    done = subprocess.run(
+        [sys.executable, "-m", "agent"],
+        cwd=app,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert done.returncode == 0 and "started" in done.stdout, done.stderr
+    assert mark.is_file() is (route == "mcp"), done.stderr
+    if route == "mcp":
+        assert mark.read_text(encoding="utf-8").strip().isdigit()

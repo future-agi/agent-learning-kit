@@ -2162,14 +2162,12 @@ def _code_agent_process(
     the agent's own backend, which is not in this world, is never called. Every one of the
     binding's `agent_tools` must be one the door stands in front of: a tool it cannot route would
     run its own body against the customer's systems, so the agent is refused instead."""
-    from types import SimpleNamespace
-
     from .bundle_author_v2 import (
-        WORLD_DOOR_PROCESS,
+        ROUTE_START_FORMS,
         BundleAuthorError,
-        door_unreached_tools,
         in_process_door_bindings,
         resolve_environment_plan,
+        route_start_refusal,
         run_bound_script_as_module,
     )
 
@@ -2227,30 +2225,26 @@ def _code_agent_process(
     run_command = run_bound_script_as_module(
         control.run_command, bound, control.environment
     )
-    # A module the command still starts by its file path runs as `__main__`, out of
-    # the door's reach. The door stands inside the agent's process here, so the plan
-    # has no door process of its own: one is named for the check.
-    unreached = door_unreached_tools(
-        [
-            control.model_copy(update={"run_command": run_command}),
-            SimpleNamespace(name=WORLD_DOOR_PROCESS),
-        ],
-        control.name,
-        entrypoints,
-        language,
-    )
-    if unreached:
+    # Only a start compose reads to the end is run: a module started by its file
+    # path runs as `__main__`, out of the door's reach, and a start it can't read may
+    # do that or keep the door's hook from loading.
+    refusal = route_start_refusal(run_command, bound, control.environment)
+    if refusal:
+        names = ", ".join(sorted(item["name"] for item in bound))
         raise ReleaseError(
             "compose_agent_tools_unbound",
-            "these tools of the agent are defined in the file it is started from, so "
-            "they can't be routed to the world and would run their own code against "
-            f"your systems: {', '.join(sorted(unreached))}",
+            "these tools of the agent can't be routed to the world, because "
+            f"{refusal}, so they would run their own code against your systems: "
+            f"{names}. Start the agent with {ROUTE_START_FORMS}",
         )
     environment = {
         **control.environment,
         "ALK_WORLD_DOOR_URL": f"{{{{{WORLD_MCP_CAPABILITY.upper()}_URL}}}}",
         "ALK_WORLD_DOOR_ROUTE": "mcp",
         "ALK_WORLD_DOOR_BINDINGS": json.dumps(bound, sort_keys=True),
+        # The door writes this once it is in place; the runner waits for it before
+        # the first turn.
+        "ALK_WORLD_DOOR_MARK": "{{WORLD_DIR}}/world-door.installed",
     }
     framework = str(code_agent.get("framework") or "").strip()
     if framework:

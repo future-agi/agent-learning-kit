@@ -1507,6 +1507,15 @@ def _plan_python(
     )
 
 
+# Starts a process's command in a folder below its build root: the folder, then the command.
+_SOURCE_PROCESS_WRAPPER = (
+    "sh",
+    "-c",
+    'cd "./$1" && shift && exec "$@"',
+    "alk-source-process",
+)
+
+
 def _python_component_command(
     *, source: Path, component: Path, process: SourceProcess
 ) -> SourceProcess:
@@ -1517,10 +1526,7 @@ def _python_component_command(
     return process.model_copy(
         update={
             "run_command": [
-                "sh",
-                "-c",
-                'cd "./$1" && shift && exec "$@"',
-                "alk-source-process",
+                *_SOURCE_PROCESS_WRAPPER,
                 relative,
                 *process.run_command,
             ]
@@ -2761,24 +2767,243 @@ def run_bound_script_as_module(
 DOOR_UNREACHED_SCRIPT = "the agent is started as a script, so the world's door cannot reach the tools it defines"
 
 
+def _unwrapped_start(command: Sequence[str]) -> tuple[list[str], str]:
+    """The command the source-process wrapper starts, and the folder it starts it
+    in; any other command as it is, in its own folder (`.`)."""
+    head = len(_SOURCE_PROCESS_WRAPPER)
+    if tuple(command[:head]) == _SOURCE_PROCESS_WRAPPER and len(command) > head + 1:
+        return list(command[head + 1 :]), str(command[head])
+    return list(command), "."
+
+
+def _bound_files(
+    tokens: Sequence[str], bound: list[dict[str, str]], folder: str = "."
+) -> set[str]:
+    """The bound modules whose file is one of `tokens`: named from where the command
+    starts and, for a command started in a folder below the build root, from that
+    root too."""
+    prefix = "" if folder in {"", "."} else folder.strip("/").replace("/", ".") + "."
+    started = set()
+    for token in tokens:
+        if not token.endswith(".py"):
+            continue
+        dotted = token[:-3].lstrip("./").replace("/", ".")
+        for name in {dotted, prefix + dotted}:
+            started.update(
+                item["module"]
+                for item in bound
+                if name == item["module"] or name.endswith("." + item["module"])
+            )
+    return started
+
+
 def _modules_started_as_scripts(command: Sequence[str], bound: list[dict[str, str]]) -> set[str]:
     """The bound modules the command starts by their file path: run as `__main__`, never imported, out of the door's
     reach."""
-    parts = list(command)
+    parts, folder = _unwrapped_start(command)
     if _runs_shell_command(parts):
         try:
-            parts = [*parts[:2], *shlex.split(parts[2])]
+            split = shlex.split(parts[2])
         except ValueError:
-            parts = [*parts[:2], *parts[2].split()]
-    started = set()
-    for part in parts:
-        if not part.endswith(".py"):
+            split = parts[2].split()
+        # The shell's own arguments follow its command string: `"$@"` runs them.
+        parts = [*parts[:2], *split, *parts[3:]]
+    return _bound_files(parts, bound, folder)
+
+
+# The start commands compose reads to the end under route mode.
+ROUTE_START_FORMS = (
+    "python -m <module>, python <script>.py, uv run python ..., "
+    "uvicorn <module>:<app>, gunicorn <module>:<app> or fastapi run <file>.py, "
+    "optionally after exec or env NAME=value, alone or as the one command of "
+    "sh -c or bash -lc"
+)
+_INTERPRETER = re.compile(r"python[0-9.]*")
+_ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
+# Python options that change neither where its hook is found nor what runs first.
+_PYTHON_FLAGS = frozenset("BObPdqsuv")
+# Python options that take a value, given next or joined.
+_PYTHON_VALUE_FLAGS = ("-W", "-X")
+# Shell text that runs another command, or substitutes one into this one.
+_SHELL_PUNCTUATION = (";", "&", "|", "$(", "`", "\n")
+# Modules that run a file they are given as `__main__`.
+_SCRIPT_RUNNERS = frozenset(
+    {"runpy", "pdb", "cProfile", "profile", "trace", "coverage"}
+)
+_UV_RUN_FLAGS = frozenset({"--no-sync", "--frozen", "--locked", "--offline"})
+_SCRIPT_PATH = re.compile(r"[\w./-]+\.py")
+_PASSES_BOUND_FILE = "it passes a bound module's file on, to run outside the door"
+
+
+def _assignment_refusal(token: str) -> str:
+    variable = token.partition("=")[0]
+    if variable == "PYTHONPATH" or variable.startswith("ALK_"):
+        return f"it sets {variable} itself, which can keep the door's hook from loading"
+    return ""
+
+
+def _adapter_refusal(
+    code: str | None, bound: list[dict[str, str]], environment: dict[str, str] | None
+) -> str:
+    """`python -c` is read only when it is one of the kit's own adapters, each of
+    which imports the agent by its module name or starts the command it is given."""
+    if code in (_callback_adapter_source(), _langgraph_adapter_source()):
+        return ""
+    if code != _subprocess_adapter_source():
+        return "it runs python -c code, which compose can't read"
+    try:
+        started = json.loads((environment or {}).get("ALK_SUBPROCESS_COMMAND", ""))
+    except ValueError:
+        started = None
+    if not isinstance(started, list) or not all(
+        isinstance(part, str) for part in started
+    ):
+        return "the command its adapter starts can't be read"
+    return route_start_refusal(started, bound)
+
+
+def _python_start_refusal(
+    arguments: Sequence[str],
+    bound: list[dict[str, str]],
+    folder: str,
+    environment: dict[str, str] | None,
+) -> str:
+    """`route_start_refusal` for the arguments a Python interpreter is given."""
+    index = 0
+    while index < len(arguments) and arguments[index] not in {"", "-"}:
+        flag = arguments[index]
+        if not flag.startswith("-"):
+            break
+        if flag == "-m":
+            module = arguments[index + 1] if index + 1 < len(arguments) else ""
+            if not all(part.isidentifier() for part in module.split(".")):
+                return "it gives python -m no module name compose can read"
+            if module.split(".")[0] in _SCRIPT_RUNNERS:
+                return f"python -m {module} runs a file it is given as __main__"
+            if _bound_files(arguments[index + 2 :], bound, folder):
+                return _PASSES_BOUND_FILE
+            return ""
+        if flag == "-c":
+            if index + 2 != len(arguments):
+                return "it runs python -c code, which compose can't read"
+            return _adapter_refusal(arguments[index + 1], bound, environment)
+        if flag in _PYTHON_VALUE_FLAGS:
+            index += 2
             continue
-        dotted = part[:-3].lstrip("./").replace("/", ".")
-        started.update(
-            item["module"] for item in bound if dotted == item["module"] or dotted.endswith("." + item["module"])
+        if flag[:2] in _PYTHON_VALUE_FLAGS:
+            index += 1
+            continue
+        if flag.startswith("--") or not set(flag[1:]) <= _PYTHON_FLAGS:
+            if set(flag[1:]) & set("EIS"):
+                return (
+                    f"it gives python {flag}, which starts Python without the "
+                    "door's hook"
+                )
+            return f"it gives python the option {flag}, which compose can't read"
+        index += 1
+    if index >= len(arguments):
+        return "it starts python without a module or a script"
+    script = arguments[index]
+    if (
+        not _SCRIPT_PATH.fullmatch(script)
+        or script.startswith("/")
+        or ".." in script.split("/")
+    ):
+        return f"it starts python on {script}, which compose can't map to a module"
+    if _bound_files([script], bound, folder):
+        return (
+            "it starts a bound module from its file, where the door never reaches "
+            "its tools"
         )
-    return started
+    if _bound_files(arguments[index + 1 :], bound, folder):
+        return _PASSES_BOUND_FILE
+    return ""
+
+
+def route_start_refusal(
+    command: Sequence[str],
+    bound: list[dict[str, str]],
+    environment: dict[str, str] | None = None,
+) -> str:
+    """Why compose can't show that the world's door reaches the bound tools from
+    `command`, an agent's start under route mode; empty when it can.
+
+    Only a start read to the end is accepted: one Python interpreter or one launcher
+    that imports the app by its module name (`ROUTE_START_FORMS`). Anything else
+    (another shell, a wrapper script, more than one shell command, `python -c` code)
+    may run a bound module from its file or start Python without the door's hook, so
+    it is refused. The source-process wrapper is seen through first."""
+    argv, folder = _unwrapped_start(command)
+    shelled = False
+    while argv:
+        name = Path(argv[0]).name
+        if name in {"sh", "bash"} and not shelled:
+            # One shell, given one command string and nothing after it.
+            if len(argv) != 3 or argv[1] not in {"-c", "-lc"}:
+                return (
+                    "it starts a shell with options or arguments besides one -c "
+                    "command"
+                )
+            if any(mark in argv[2] for mark in _SHELL_PUNCTUATION):
+                return "its shell command runs or substitutes more than one command"
+            try:
+                argv = shlex.split(argv[2])
+            except ValueError:
+                return "its shell command can't be split into arguments"
+            shelled = True
+        elif shelled and argv[0] == "exec":
+            argv = argv[1:]
+        elif name == "env":
+            if len(argv) > 1 and argv[1].startswith("-"):
+                return (
+                    f"it gives env the option {argv[1]}, which can clear the "
+                    "door's environment"
+                )
+            argv = argv[1:]
+            while argv and _ASSIGNMENT.match(argv[0]):
+                if refusal := _assignment_refusal(argv[0]):
+                    return refusal
+                argv = argv[1:]
+        elif shelled and _ASSIGNMENT.match(argv[0]):
+            if refusal := _assignment_refusal(argv[0]):
+                return refusal
+            argv = argv[1:]
+        elif name == "uv" and argv[1:2] == ["run"]:
+            argv = argv[2:]
+            while argv and argv[0].startswith("-"):
+                if argv[0] not in _UV_RUN_FLAGS:
+                    return (
+                        f"it gives uv run the option {argv[0]}, which compose "
+                        "can't read"
+                    )
+                argv = argv[1:]
+        else:
+            break
+    if not argv:
+        return "it runs nothing compose can read"
+    program = Path(argv[0]).name
+    if _INTERPRETER.fullmatch(program):
+        return _python_start_refusal(argv[1:], bound, folder, environment)
+    if program in {"uvicorn", "gunicorn"}:
+        # Each imports the app by its module name, through the door's import hook.
+        if _bound_files(argv[1:], bound, folder):
+            return (
+                f"it passes a bound module's file to {program}, which takes a "
+                "module name"
+            )
+        return ""
+    if program == "fastapi" and argv[1:2] in (["run"], ["dev"]):
+        # It imports a file in the start folder by the file's name, through the door's
+        # import hook; a file in a folder below is imported under a name that depends
+        # on the packages around it, which compose can't see.
+        path = argv[2] if len(argv) > 2 else ""
+        if not re.fullmatch(r"(?:\./)?\w+\.py", path):
+            return (
+                f"it gives fastapi {argv[1]} {path or 'no file'}; give it a file "
+                "in the start folder"
+            )
+        return ""
+    return f"compose can't tell how {program} starts the agent"
 
 
 def door_unreached_tools(

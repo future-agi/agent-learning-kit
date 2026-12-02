@@ -529,6 +529,15 @@ def test_a_module_run_as_main_gets_the_door_on_its_tools_before_its_framework_de
         (["python", "src/agent.py"], "src.agent", True),
         (["sh", "-c", "exec python ./test.py --port $PORT"], "test", True),
         (["python", "server.py"], "agent", False),
+        # The shell's arguments after its command string are what `"$@"` runs.
+        (["sh", "-c", 'exec "$@"', "--", "python", "./agent.py"], "agent", True),
+        # The harness's own wrapper for a process started in a folder below its root.
+        (
+            ["sh", "-c", 'cd "./$1" && shift && exec "$@"', "alk-source-process", "a"]
+            + ["python", "./agent.py"],
+            "agent",
+            True,
+        ),
     ],
 )
 def test_the_sealed_contract_says_which_bound_tools_the_door_cannot_reach(command, module, unreached):
@@ -562,6 +571,113 @@ def test_a_mark_from_an_earlier_seal_is_cleared_when_the_door_reaches_the_tool()
 
     contract = {"tool_entrypoints": [{"tool": "issue_refund", "mode": "import", "door_unreached": "old"}]}
     assert "door_unreached" not in with_door_unreached(contract, {})["tool_entrypoints"][0]
+
+
+_ROUTE_BOUND = [{"name": "lookup_order", "module": "app", "callable": "lookup_order"}]
+_FOLDER_WRAPPER = ["sh", "-c", 'cd "./$1" && shift && exec "$@"', "alk-source-process"]
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        ["python", "-m", "app"],
+        [".venv/bin/python3.12", "-u", "-m", "app", "--port", "8000"],
+        ["uv", "run", "--no-sync", "python", "-m", "app"],
+        ["python", "server.py"],
+        ["python", "-X", "dev", "./server.py"],
+        ["sh", "-c", "exec python -m app --port $PORT"],
+        ["bash", "-lc", "PORT=8000 python -m app"],
+        ["env", "PORT=8000", "python", "-m", "app"],
+        ["uvicorn", "app:app", "--port", "8000"],
+        ["uv", "run", "--no-sync", "gunicorn", "app:app"],
+        ["fastapi", "run", "app.py"],
+        [*_FOLDER_WRAPPER, "a", "python", "-m", "app"],
+    ],
+)
+def test_a_start_compose_reads_to_the_end_is_accepted_under_route_mode(command):
+    from fi.alk.harness.bundle_author_v2 import route_start_refusal
+
+    assert route_start_refusal(command, _ROUTE_BOUND) == ""
+
+
+@pytest.mark.parametrize(
+    ("command", "reason"),
+    [
+        (["bash", "-l", "-c", "python app.py"], "shell"),
+        (["bash", "--login", "-c", "python app.py"], "shell"),
+        (["bash", "-o", "pipefail", "-c", "python app.py"], "shell"),
+        (["bash", "-euoc", "pipefail", "python ./app.py"], "shell"),
+        (["sh", "-c", 'exec "$@"', "--", "python", "./app.py"], "shell"),
+        (["bash", "start.sh"], "shell"),
+        (["zsh", "-c", "python -m app"], "zsh"),
+        (["./start.sh"], "start.sh"),
+        (["sh", "-c", "python -m app; echo done"], "more than one"),
+        (["sh", "-c", "python -m app & wait"], "more than one"),
+        (["sh", "-c", "python -m app | tee log"], "more than one"),
+        (["sh", "-c", "python -m $(echo app)"], "more than one"),
+        (["sh", "-c", "python -m `echo app`"], "more than one"),
+        (["sh", "-c", "python -m app\npython app.py"], "more than one"),
+        (["sh", "-c", "cd src && python app.py"], "more than one"),
+        (["python", "-c", "import runpy; runpy.run_path('app.py')"], "-c"),
+        (["python", "-m", "runpy", "app.py"], "runpy"),
+        (["python", "-m", "cProfile", "app.py"], "cProfile"),
+        (["python", "app.py"], "from its file"),
+        (["python", "./src/app.py"], "from its file"),
+        (["python", "/srv/app.py"], "map to a module"),
+        (["python", "../app.py"], "map to a module"),
+        (["python", "-E", "-m", "app"], "-E"),
+        (["python", "-I", "server.py"], "-I"),
+        (["python", "-S", "-m", "app"], "-S"),
+        (["python"], "without a module"),
+        (["sh", "-c", "PYTHONPATH=src python -m app"], "PYTHONPATH"),
+        (["env", "PYTHONPATH=src", "python", "-m", "app"], "PYTHONPATH"),
+        (["env", "ALK_WORLD_DOOR_URL=", "python", "-m", "app"], "ALK_WORLD_DOOR_URL"),
+        (["env", "-i", "python", "-m", "app"], "-i"),
+        (["uv", "run", "--env-file", ".env", "python", "-m", "app"], "--env-file"),
+        (["uvicorn", "app.py"], "module name"),
+        (["fastapi", "run", "src/app.py"], "start folder"),
+        (["flask", "--app", "app.py", "run"], "flask"),
+        ([*_FOLDER_WRAPPER, "a", "python", "./app.py"], "from its file"),
+    ],
+)
+def test_a_start_compose_cannot_read_to_the_end_is_refused_under_route_mode(
+    command, reason
+):
+    from fi.alk.harness.bundle_author_v2 import route_start_refusal
+
+    assert reason in route_start_refusal(command, _ROUTE_BOUND)
+
+
+def test_the_folder_wrapper_the_harness_adds_is_read_through_under_route_mode(tmp_path):
+    """A process started in a folder below its build root runs behind the harness's
+    own `sh -c` wrapper: the command it starts is what compose reads."""
+    from fi.alk.harness.bundle_author_v2 import (
+        _python_component_command,
+        _python_process,
+        route_start_refusal,
+    )
+
+    (tmp_path / "agents" / "a").mkdir(parents=True)
+
+    def started(entry):
+        process = _python_process(
+            name="agent",
+            working_directory=".",
+            entry=entry,
+            control=True,
+            needs_secrets=False,
+        )
+        return _python_component_command(
+            source=tmp_path, component=tmp_path / "agents" / "a", process=process
+        ).run_command
+
+    by_path = started("./app.py")
+    assert by_path[:5] == [*_FOLDER_WRAPPER, "agents/a"]
+    assert "from its file" in route_start_refusal(by_path, _ROUTE_BOUND)
+    # A module named from the build root is the same file.
+    from_root = [{**_ROUTE_BOUND[0], "module": "agents.a.app"}]
+    assert "from its file" in route_start_refusal(by_path, from_root)
+    assert route_start_refusal(started("server.py"), _ROUTE_BOUND) == ""
 
 
 def _stopping_run(monkeypatch, remaining, claim=None, swallows=False):

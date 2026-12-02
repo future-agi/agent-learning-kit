@@ -21,6 +21,7 @@ import sys
 import threading
 import time
 import typing
+from pathlib import Path
 from typing import Any
 from urllib import request
 
@@ -28,6 +29,9 @@ URL = os.environ.get("ALK_WORLD_DOOR_URL", "").rstrip("/")
 # `mcp`: the agent runs on a prebuilt environment it was not built for, so its own backend is not in the world. Every
 # bound tool is answered by the world's MCP endpoint at URL, through the binding, and the tool's own body never runs.
 ROUTE = os.environ.get("ALK_WORLD_DOOR_ROUTE", "")
+# Under route mode: the file in the world directory the door writes once it is in place. The runner waits for it
+# before the first turn, so an agent whose hook never loaded is not sent one.
+MARK = os.environ.get("ALK_WORLD_DOOR_MARK", "")
 # How the framework calls a routed tool and reads its answer: `claude_agent_sdk` passes the arguments as one dict and
 # reads MCP content back; anything else passes them by name and reads the world's answer as a value.
 FRAMEWORK = os.environ.get("ALK_WORLD_DOOR_FRAMEWORK", "")
@@ -377,6 +381,12 @@ class _DoorLoader(importlib.abc.Loader):
             tree, decorated = _decorate(source, self.targets) if source else (None, set())
         except Exception:  # noqa: BLE001 - unreadable or unparseable: patched by attribute instead
             tree, decorated = None, set()
+        if ROUTE == "mcp" and decorated != set(self.targets):
+            # A tool the decorator missed is wrapped by attribute only after the
+            # module body ran, so anything that kept it during the import (a list,
+            # a framework's registry) holds its own body: the module is not run.
+            missed = ", ".join(sorted(set(self.targets) - decorated))
+            raise ImportError(f"the world's door cannot reach {missed}", name=name)
         if tree is None:
             self.original.exec_module(module)
             _patch_attributes(module, self.targets)
@@ -426,6 +436,12 @@ class _DoorFinder(importlib.abc.MetaPathFinder):
             return None
         spec = importlib.machinery.PathFinder.find_spec(fullname, path)
         if spec is None or spec.loader is None:
+            if ROUTE == "mcp":
+                # Another finder would load it without the door, and under route
+                # mode its tools would call the agent's own backend: not loaded.
+                raise ImportError(
+                    f"the world's door cannot find {fullname}", name=fullname
+                )
             return spec
         if not hasattr(spec.loader, "get_source"):
             if ROUTE == "mcp":
@@ -586,6 +602,59 @@ def stop_workers(named: dict[str, str]) -> None:
     sys.meta_path.insert(0, _WorkerRunFinder(named))
 
 
+def module_started_from_file(
+    modules: typing.Iterable[str], script: str, bases: typing.Iterable[str]
+) -> str | None:
+    """The bound module whose file `script` is, or None: run from its file as
+    `__main__`, it never goes through the door's import hook.
+
+    The tool-trace hook's rule for a `__main__` frame (`matches_module` in
+    livekit_tool_trace_bootstrap.py): the module's dotted name as a path with
+    `.py`, resolved, equal to the file resolved. That hook resolves under the
+    working directory only; here each of `bases` is tried, since Python finds the
+    module under any folder on its path. The two files are installed apart, so
+    neither can import the other's copy."""
+    if not script or script.startswith("-"):
+        return None
+    try:
+        started = Path(script).resolve()
+    except (OSError, RuntimeError, ValueError):
+        return None
+    folders = list(bases)
+    for module in modules:
+        for base in folders:
+            try:
+                declared = Path(base, *module.split(".")).with_suffix(".py")
+                if declared.resolve() == started:
+                    return module
+            except (OSError, RuntimeError, ValueError):
+                # An odd module name is no match, never an error.
+                continue
+    return None
+
+
+def _main_script() -> str:
+    """The file this process runs as `__main__`, as it was given; `-m` or `-c` for
+    those starts. Read while `sitecustomize` runs, before `__main__` has a file."""
+    argv = getattr(sys, "argv", None) or [""]
+    if argv[0]:
+        return str(argv[0])
+    return str(getattr(sys.modules.get("__main__"), "__file__", "") or "")
+
+
+def _announce() -> None:
+    """Under route mode: write the mark the runner waits for, from outside this
+    process, before it sends the first turn. A mark that cannot be written leaves
+    the runner refusing the run."""
+    if not MARK:
+        return
+    try:
+        with open(MARK, "a", encoding="utf-8") as handle:
+            handle.write(f"{os.getpid()}\n")
+    except OSError:
+        pass
+
+
 def install() -> bool:
     """Put the door in front of the bound tools; False when there is no door or nothing to bind."""
     if not URL:
@@ -593,10 +662,26 @@ def install() -> bool:
     modules = bindings()
     if not modules:
         return False
+    if ROUTE == "mcp":
+        script = _main_script()
+        started = module_started_from_file(
+            modules, script, ["", os.path.dirname(script), *sys.path]
+        )
+        if started is not None:
+            # Run from its file, the module's tools would run their own bodies
+            # against the agent's backend: the process stops before any can.
+            sys.stderr.write(
+                f"world door hook: {started} is started from its file, "
+                "so its tools cannot be routed\n"
+            )
+            sys.stderr.flush()
+            os._exit(1)
     for name, targets in modules.items():
         loaded = sys.modules.get(name)
         if loaded is not None:
             _patch_attributes(loaded, targets)
     sys.meta_path.insert(0, _DoorFinder(modules))
     stop_workers(workers())
+    if ROUTE == "mcp":
+        _announce()
     return True

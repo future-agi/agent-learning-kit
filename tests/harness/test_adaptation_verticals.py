@@ -762,6 +762,89 @@ def test_a_code_agent_started_as_a_module_from_a_bare_script_is_still_composed(
     }
     process, _, _ = _code_agent_process(source, job, code_agent, ["lookup_order"])
     assert not any("app.py" in part for part in process.run_command)
+    # The door writes its mark here once it is in place; the runner waits for it.
+    assert process.environment["ALK_WORLD_DOOR_MARK"] == (
+        "{{WORLD_DIR}}/world-door.installed"
+    )
+
+
+def _code_agent_with_tools_in_app(tmp_path, command):
+    from fi.alk.harness.job import HarnessJob
+
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "requirements.txt").write_text("fastapi\n", encoding="utf-8")
+    (source / "app.py").write_text(
+        "async def lookup_order(args):\n    pass\n", encoding="utf-8"
+    )
+    (source / "server.py").write_text("import app\n", encoding="utf-8")
+    job = HarnessJob(
+        job_id="j",
+        run_id="r",
+        execution="hosted",
+        runtime={"isolation": "dedicated_vm"},
+        source={"kind": "archive", "archive_artifact_id": "source-id"},
+        agent={"connector": "mcp_client", "config": {"name": "n"}},
+    )
+    code_agent = {
+        "runtime": {**_CODE_AGENT_RUNTIME, "command": command},
+        "tool_entrypoints": [
+            {
+                "mode": "import",
+                "tool": "lookup_order",
+                "module": "app",
+                "callable": "lookup_order",
+            },
+        ],
+    }
+    return source, job, code_agent
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        # A shell given options compose does not read before its command.
+        ["bash", "-l", "-c", "python app.py"],
+        # More than one shell command.
+        ["sh", "-c", "python -m app; echo done"],
+        # Starts that keep Python from loading the harness's hook.
+        ["python", "-E", "server.py"],
+        ["env", "PYTHONPATH=src", "python", "-m", "app"],
+        # A launcher compose does not know.
+        ["flask", "--app", "app.py", "run"],
+    ],
+)
+def test_a_code_agent_whose_start_compose_cannot_read_is_not_composed(
+    tmp_path, command
+):
+    """Under route mode compose runs only a start it reads to the end; any other may
+    run the tools' module from its file or start Python without the door, so compose
+    names the tools and the starts it reads, and refuses."""
+    from fi.alk.harness.releases import _code_agent_process
+
+    source, job, code_agent = _code_agent_with_tools_in_app(tmp_path, command)
+    with pytest.raises(ReleaseError) as refused:
+        _code_agent_process(source, job, code_agent, ["lookup_order"])
+    assert refused.value.code == "compose_agent_tools_unbound"
+    assert "lookup_order" in refused.value.detail
+    assert "python -m <module>" in refused.value.detail
+
+
+@pytest.mark.parametrize(
+    "command",
+    [["fastapi", "run", "app.py"], ["uvicorn", "app:app"], ["python", "server.py"]],
+)
+def test_a_code_agent_whose_tools_module_is_imported_by_name_is_composed(
+    tmp_path, command
+):
+    """A launcher that imports the app by its module name, or a script that imports
+    the tools' module, goes through the door's import hook, so the agent is
+    composed."""
+    from fi.alk.harness.releases import _code_agent_process
+
+    source, job, code_agent = _code_agent_with_tools_in_app(tmp_path, command)
+    process, _, _ = _code_agent_process(source, job, code_agent, ["lookup_order"])
+    assert process.environment["ALK_WORLD_DOOR_ROUTE"] == "mcp"
 
 
 def test_a_code_agent_whose_tools_run_nowhere_in_its_process_is_not_composed(tmp_path):

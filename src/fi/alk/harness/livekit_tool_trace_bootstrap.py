@@ -571,6 +571,8 @@ def _install_declared_python_tools() -> None:
     )
 
     def matches_module(frame: Any, module: str) -> bool:
+        # The world's door applies the same file rule at start under route mode
+        # (`in_process_door_bootstrap.module_started_from_file`); keep the two alike.
         loaded_as = frame.f_globals.get("__name__")
         if loaded_as == module:
             return True
