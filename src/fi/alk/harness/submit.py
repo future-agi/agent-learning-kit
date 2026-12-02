@@ -375,8 +375,6 @@ async def submit(*, source: Path, out: Path, name: str, count: int,
             raise SubmitError(step)
         if not document.get('receipts'):
             raise SubmitError(step, 'the platform job completed without running any scenarios')
-        if any(r.get('status') == 'errored' for r in document.get('receipts', [])):
-            raise SubmitError(step)
         step = 'download'
         if reuse_output:
             out = out / 'platform-runs' / job_id
@@ -398,7 +396,8 @@ async def submit(*, source: Path, out: Path, name: str, count: int,
             # Publish results and provenance together; preserve any existing reading.
             staged.replace(out)
         print(f'Platform run: {url} · local record: {out}')
-        return 2 if document['status'].get('failed_scenarios') else 0
+        errored = any(r.get('status') == 'errored' for r in document['receipts'])
+        return 2 if document['status'].get('failed_scenarios') or errored else 0
     except Exception as exc:
         failure = exc if isinstance(exc, SubmitError) else SubmitError(step)
         suffix = f' (job {job_id})' if job_id else ''

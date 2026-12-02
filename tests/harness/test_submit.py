@@ -355,6 +355,18 @@ def test_failed_checks_return_2_after_complete_download(source, tmp_path):
     assert (tmp_path / 'out/runs.json').is_file()
 
 
+def test_errored_scenario_keeps_every_result_and_returns_2(source, tmp_path):
+    # One errored scenario must not throw away the others' results.
+    fake = Fake()
+    document = fake.get('job-1')
+    document['receipts'] = [{'scenario_key': 'case-1', 'status': 'passed'},
+                            {'scenario_key': 'case-2', 'status': 'errored'}]
+    fake.get = lambda id: document
+    assert run(source, tmp_path, fake) == 2
+    assert (tmp_path / 'out/runs/run-1/case-1/result.json').is_file()
+    assert (tmp_path / 'out/runs/run-1/case-2/result.json').is_file()
+
+
 def test_missing_results_is_not_success(source, tmp_path):
     fake = Fake()
     fake.get = lambda id: {'job': {'job_id': id}, 'status': {'state': 'completed'}}
