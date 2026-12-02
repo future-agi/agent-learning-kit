@@ -93,6 +93,7 @@ def test_unknown_code_requires_explicit_taxonomy_change() -> None:
         ("adopted_state_not_hosted", RepairOwner.UNSUPPORTED),
         ("adopted_state_check_unsupported", RepairOwner.UNSUPPORTED),
         ("adopted_state_invalid", RepairOwner.UNSUPPORTED),
+        ("adopted_state_write_unsupported", RepairOwner.UNSUPPORTED),
         ("array_shape_mismatch", RepairOwner.AUTHORING),
         ("unknown_table", RepairOwner.AUTHORING),
         ("unknown_column", RepairOwner.AUTHORING),

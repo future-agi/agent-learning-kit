@@ -264,6 +264,11 @@ _POLICIES = MappingProxyType(
             domain=FailureDomain.ENVIRONMENT,
             owner=RepairOwner.UNSUPPORTED,
         ),
+        # Scenario code wrote a collection carried from the agent's own state, which a hosted world holds read-only.
+        "adopted_state_write_unsupported": DiagnosticPolicy(
+            domain=FailureDomain.ENVIRONMENT,
+            owner=RepairOwner.UNSUPPORTED,
+        ),
         "source_data_invariant_violated": DiagnosticPolicy(
             domain=FailureDomain.ENVIRONMENT,
             owner=RepairOwner.AUTHORING,

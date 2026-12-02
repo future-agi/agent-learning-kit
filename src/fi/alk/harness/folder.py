@@ -245,7 +245,8 @@ def write_index(scenarios: list[Scenario], destination: Path) -> Path:
                 **document_for(one),
                 "steps": len(one.solution),
                 "folder": f"{SCENARIOS}/{one.name}",
-                **(excluded.get(one.scenario_key) or excluded.get(one.name) or {}),
+                # By key only: after a rename, another scenario can hold the name an excluded one had.
+                **(excluded.get(one.scenario_key or one.name) or {}),
             }
             for one in scenarios
         ],

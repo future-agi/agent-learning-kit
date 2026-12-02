@@ -68,6 +68,7 @@ from .process_runtime import (
 )
 
 from .world.errors import (
+    STATE_INVALID_KINDS,
     WorldError,
     WorldQueryRejected,
     WorldReadOnly,
@@ -76,6 +77,7 @@ from .world.errors import (
     WorldStateTooLarge,
     WorldUnavailable,
     WorldUsageError,
+    state_invalid_code,
 )
 from .world.runtime import Call, graded_calls
 
@@ -870,13 +872,15 @@ async def _invoke(
                     )
                 }
                 if result.get("world_error") == WorldStateInvalid.__name__:
-                    # A kind of WorldUnavailable, so the environment's; its message keeps the typed code. Only a
-                    # message that starts with that code is carried, and only so much of it: scenario code can
-                    # raise the same error with text of its own.
+                    # A kind of WorldUnavailable, so the environment's; its message keeps the typed code (a carried
+                    # collection read back wrong, or written). Only a message that starts with one of those codes is
+                    # carried, and only so much of it: scenario code can raise the same error with text of its own.
                     message = str(result.get("world_message") or "")
-                    if not message.startswith(f"{WorldStateInvalid.code}: "):
-                        message = f"{WorldStateInvalid.code}: {phase} worker raised it"
-                    raise WorldStateInvalid(message[:_WORLD_MESSAGE_CHARS])
+                    code = state_invalid_code(message)
+                    if code is None:
+                        code = WorldStateInvalid.code
+                        message = f"{code}: {phase} worker raised it"
+                    raise STATE_INVALID_KINDS[code](message[:_WORLD_MESSAGE_CHARS])
                 raise error_types.get(result.get("world_error"), RuntimeError)(
                     f"{phase} worker raised {result['error']}"
                 )

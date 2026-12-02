@@ -29,6 +29,7 @@ from .errors import (
     WorldReservedName,
     WorldStateInvalid,
     WorldStateTooLarge,
+    WorldStateWriteUnsupported,
     WorldUnavailable,
     WorldUsageError,
 )
@@ -433,16 +434,12 @@ class HostedWorld(HttpObservationHandle):
         cannot silently acquire different semantics after moving to hosted Postgres.
         """
         self._reject_reserved(collection)
+        self._reject_carried("put", collection)
         if collection not in self._visible_tables():
             raise WorldUsageError(
                 f"{collection!r} is not a table in this world; hosted worlds cannot invent "
                 "one, so put() only reaches what the agent's own migrations made."
             )
-        shape = (self._adopted_shapes or {}).get(collection)
-        if not key and shape is not None and shape["kind"] in (adopted_state.KEYED, adopted_state.KEYED_VALUES):
-            # As the authoring world refuses it: a record added with no key would leave the carried table a row
-            # `state()` cannot read back, and that would read as the environment's fault, not the scenario's.
-            raise WorldUsageError(f"{collection!r} is keyed, so adding to it needs a key")
         if key:
             primary_key = self._primary_key_order(collection)
             primary_key_column = primary_key[0] if len(primary_key) == 1 else ""
@@ -465,6 +462,7 @@ class HostedWorld(HttpObservationHandle):
     ) -> int:
         """Update matching records; return how many changed."""
         self._reject_reserved(collection)
+        self._reject_carried("change", collection)
         if collection not in self._visible_tables():
             raise WorldUsageError(
                 f"{collection!r} is not a table in this world; hosted worlds cannot invent "
@@ -481,6 +479,7 @@ class HostedWorld(HttpObservationHandle):
     def drop(self, collection: str, key: str = "", *, by: str = "") -> int:
         """Delete matching records, or every record when `key` is empty; return the count."""
         self._reject_reserved(collection)
+        self._reject_carried("drop", collection)
         if collection not in self._visible_tables():
             raise WorldUsageError(
                 f"{collection!r} is not a table in this world; hosted worlds cannot invent "
@@ -622,6 +621,17 @@ class HostedWorld(HttpObservationHandle):
             raise WorldReservedName(
                 f"{collection!r} is the harness's own conformance canary, not scenario data; "
                 "it never appears to scenario code."
+            )
+
+    def _reject_carried(self, verb: str, collection: str) -> None:
+        """Refuse every write to a collection the world carries from the agent's own frozen state, before the database
+        is asked anything: the hosted database holds it as one row per record, which no write keeps in the shape
+        `state()` reads back. Typed, and the environment's: the scenario asked for nothing the authoring world
+        refuses."""
+        if self._adopted_shapes is not None and collection in self._adopted_shapes:
+            raise WorldStateWriteUnsupported(
+                f"{WorldStateWriteUnsupported.code}: {verb}({str(collection)[:40]!r}) names a collection carried "
+                f"from the agent's own state; {adopted_state.WRITE_TEXT}"
             )
 
     def _require_nonempty_schema(self, visible: list[str]) -> None:

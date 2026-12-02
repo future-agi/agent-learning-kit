@@ -370,6 +370,7 @@ def _same_inherited_scenario(
 
 
 def _reseal_scenarios(request: ResealScenariosRequest) -> dict[str, Any]:
+    from fi.alk.harness.adopted_state import EXCLUDED_FILE
     from fi.alk.harness.bundle_author_v2 import AdoptedStateRejected, reseal_scenarios
     from fi.alk.harness.bundle_v2 import load_bundle_v2, seal_bundle_v2
     from fi.alk.harness.folder import (
@@ -656,7 +657,13 @@ def _reseal_scenarios(request: ResealScenariosRequest) -> dict[str, Any]:
                         "Existing sub-goals or suite evaluations changed",
                     )
                 held["sub_goals.json"] = (authoring / "sub_goals.json").read_bytes()
-            if _bundle_files(bundle) != held:
+            current = _bundle_files(bundle)
+            # Which scenarios a world that keeps its data in the agent's own state leaves out is told from the
+            # scenarios on every reseal: that record may be written, rewritten or removed with them.
+            held.pop(EXCLUDED_FILE, None)
+            if EXCLUDED_FILE in current:
+                held[EXCLUDED_FILE] = current[EXCLUDED_FILE]
+            if current != held:
                 raise EnvironmentInputError(
                     "source_bundle_invalid",
                     "Resealing changed non-scenario bundle files",

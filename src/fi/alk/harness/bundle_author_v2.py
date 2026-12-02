@@ -120,7 +120,6 @@ from .provider_lifecycle import ProviderRepositoryManifest, load_provider_manife
 from .provider_import import ProviderImportSpec
 from .reviewed_build import PIN_FILE, load_review_pin
 from .source_model import is_harness_table
-from .world.stores.inprocess import InProcessStore
 from .world.tools import _binding
 from .world_door import (
     DOOR_CAPABILITIES,
@@ -524,6 +523,18 @@ def _sqlite_value(value: Any, sql_type: str) -> Any:
     return value
 
 
+def _seed_literal(value: Any, sql_type: str) -> str:
+    """One SQLite cell as the SQL literal a PostgreSQL column of ``sql_type`` is seeded with.
+
+    A JSON object or array is quoted JSON text, as it always was. Any other JSON value in a jsonb column (a number,
+    string or boolean, such as a plain value carried from the agent's own state) is quoted JSON text too: a bare
+    number, string or boolean is not a jsonb literal. Any other cell (a blob) is written as it always was."""
+    value = _sqlite_value(value, sql_type)
+    if sql_type == "jsonb" and isinstance(value, (str, int, float, bool)):
+        return _sql_literal(json.dumps(value, sort_keys=True))
+    return _sql_literal(value)
+
+
 def _contract_column_declarations(
     contract: dict[str, Any],
 ) -> dict[tuple[str, str], str]:
@@ -760,7 +771,7 @@ def _sqlite_sql(
                     _identifier(column) for column, _sql_type in populated
                 )
                 values = ", ".join(
-                    _sql_literal(_sqlite_value(record[column], sql_type))
+                    _seed_literal(record[column], sql_type)
                     for column, sql_type in populated
                 )
                 statements.append(
@@ -1155,14 +1166,13 @@ def _clean_value(value: Any, depth: int = 0) -> None:
         raise AdoptedStateRejected("state.json holds a value JSON cannot carry")
 
 
-def _adopted_rows(authoring: Path) -> dict[str, tuple[list[dict[str, Any]], dict[str, str]]]:
-    """Each collection of the agent's frozen state as the hosted database holds it, with the shape it reads back in
-    (`adopted_state.shape_of`).
+def _adopted_rows(authoring: Path) -> dict[str, tuple[list[tuple[str | None, Any]], dict[str, str]]]:
+    """Each collection of the agent's frozen state as the entries the hosted database holds, in the order written,
+    with the shape it reads back in (`adopted_state.shape_of`): a keyed collection's ``(key, value)`` pairs, a list's
+    items with no key, or the one value with no key. Each value is carried whole, exactly as written.
 
-    The encoding is the store's own (`InProcessStore._rows`): a keyed group is its records with the key carried as
-    ``_id``, a list its records, anything else a ``value``. Bounded, and every refusal is typed: the file comes
-    from the build and is not trusted. A group the encoding could not give back as written (records mixed with
-    plain values, a keyed record with its own ``_id``) is refused before it is encoded."""
+    Bounded, and every refusal is typed: the file comes from the build and is not trusted. A group with no one shape
+    to read back in (records mixed with plain values, a keyed record with its own ``_id``) is refused."""
     path = authoring / adopted_state.STATE_FILE
     try:
         if path.stat().st_size > adopted_state.MAX_STATE_BYTES:
@@ -1176,7 +1186,7 @@ def _adopted_rows(authoring: Path) -> dict[str, tuple[list[dict[str, Any]], dict
     groups = state if isinstance(state, dict) else ({} if state is None else {"state": state})
     if len(groups) > adopted_state.MAX_COLLECTIONS:
         raise AdoptedStateRejected(f"state.json holds more than {adopted_state.MAX_COLLECTIONS} collections")
-    held: dict[str, tuple[list[dict[str, Any]], dict[str, str]]] = {}
+    held: dict[str, tuple[list[tuple[str | None, Any]], dict[str, str]]] = {}
     total = 0
     for name, group in groups.items():
         name = str(name)
@@ -1184,56 +1194,50 @@ def _adopted_rows(authoring: Path) -> dict[str, tuple[list[dict[str, Any]], dict
         if name.lower().startswith("sqlite_") or is_harness_table(name):
             raise AdoptedStateRejected(f"state.json collection {name[:40]!r} has a name the database reserves")
         try:
-            # Before the encoding, which lets a record's own `_id` overwrite its key without a word.
             shape = adopted_state.shape_of(group)
         except adopted_state.AdoptedStateError as exc:
             raise AdoptedStateRejected(f"state.json collection {name[:40]!r} {exc}") from exc
-        rows = InProcessStore._rows(group)
-        total += len(rows)
+        if isinstance(group, dict):
+            entries: list[tuple[str | None, Any]] = [(str(key), value) for key, value in group.items()]
+        elif isinstance(group, list):
+            entries = [(None, item) for item in group]
+        else:
+            entries = [(None, group)]
+        total += len(entries)
         if total > adopted_state.MAX_STATE_ROWS:
             raise AdoptedStateRejected(f"state.json holds more than {adopted_state.MAX_STATE_ROWS} records")
-        for row in rows:
-            if len(row) > adopted_state.MAX_COLUMNS:
+        for key, value in entries:
+            if isinstance(value, dict) and len(value) > adopted_state.MAX_COLUMNS:
                 raise AdoptedStateRejected(
                     f"state.json collection {name[:40]!r} has a record with more than "
                     f"{adopted_state.MAX_COLUMNS} fields"
                 )
-            for column, value in row.items():
-                _clean_name(str(column), "field")
-                _clean_value(value)
-        held[name] = (rows, shape)
+            if key is not None:
+                _clean_text(key, "key")
+            _clean_value(value)
+        held[name] = (entries, shape)
     if len({name.lower() for name in held}) != len(held):
         raise AdoptedStateRejected("state.json holds collections whose names differ only in case")
     return held
 
 
-def _text_cell(value: Any) -> str | None:
-    if value is None:
-        return None
-    return value if isinstance(value, str) else json.dumps(value, sort_keys=True, allow_nan=False)
-
-
-# What a column of this Postgres type is declared in SQLite, and how a value is stored there: the declaration
-# `_sqlite_sql` reads back as that type (JSON text becomes jsonb by `_sqlite_json_type`).
-_ADOPTED_CELLS: dict[str, tuple[str, Any]] = {
-    "boolean": ("BOOLEAN", lambda value: None if value is None else int(value)),
-    "bigint": ("INTEGER", lambda value: value),
-    "double precision": ("REAL", lambda value: None if value is None else float(value)),
-    "jsonb": ("TEXT", _text_cell),
-}
+def _carried_doc(value: Any) -> str:
+    """One carried record or value as the JSON text its ``doc`` cell holds: whatever it is, exactly as written."""
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
 
 def _adopted_world(
     authoring: Path, scratch: Path
 ) -> tuple[Path, list[str], dict[tuple[str, str], str], dict[str, dict[str, str]]] | None:
     """The authoring world.sqlite plus a table for each collection of the agent's frozen state, built in ``scratch``;
-    with the names of the tables added, the declarations their text and JSON columns are read back by, and the shape
-    each added table reads back in (`adopted_state.shape_of`). None when the world holds no frozen state.
+    with the names of the tables added, the declarations their columns are read back by, and the shape each added
+    table reads back in (`adopted_state.shape_of`). None when the world holds no frozen state.
 
     A table the database already holds wins over a collection of the same name, as the authoring world's own
-    ``state()`` has it. The column types are the ones `_json_type` gives the values, so a column the hosted import
-    reads as a number is one, and a mixed column is text. A text column stays text however its strings read: a
-    state value ``"[]"`` is a string, not an array."""
+    ``state()`` has it. Each added table holds one row per record or value: its key (``_id``, text, the primary key
+    of a keyed collection), its position as written (``_ord``, the primary key of any other), and the record or value
+    itself (``doc``, declared JSONB), so a hosted world reads back the same types, fields and order whatever the
+    records hold. Stored as TEXT in SQLite, whose JSONB declaration would turn ``"5"`` into a number."""
     if not (authoring / adopted_state.STATE_FILE).is_file():
         return None
     collections = _adopted_rows(authoring)
@@ -1242,6 +1246,11 @@ def _adopted_world(
     created: list[str] = []
     declared: dict[tuple[str, str], str] = {}
     shapes: dict[str, dict[str, str]] = {}
+    key, order, doc = (
+        _identifier(adopted_state.KEY_COLUMN),
+        _identifier(adopted_state.ORDER_COLUMN),
+        _identifier(adopted_state.DOC_COLUMN),
+    )
     try:
         with closing(sqlite3.connect(target)) as out:
             if base.is_file():
@@ -1252,7 +1261,7 @@ def _adopted_world(
                 for (name,) in out.execute("SELECT name FROM sqlite_master WHERE type='table'")
             }
             for name in sorted(collections):
-                rows, shape = collections[name]
+                entries, shape = collections[name]
                 keyed = shape["kind"] in (adopted_state.KEYED, adopted_state.KEYED_VALUES)
                 if name in held.values():
                     continue
@@ -1260,41 +1269,32 @@ def _adopted_world(
                     raise AdoptedStateRejected(
                         f"state.json collection {name[:40]!r} differs only in case from a table of the world"
                     )
-                if len(rows) > adopted_state.MAX_COLLECTION_ROWS:
+                if len(entries) > adopted_state.MAX_COLLECTION_ROWS:
                     raise AdoptedStateRejected(
-                        f"state.json collection {name[:40]!r} holds {len(rows)} records, more than the "
+                        f"state.json collection {name[:40]!r} holds {len(entries)} records, more than the "
                         f"{adopted_state.MAX_COLLECTION_ROWS} a hosted world reads back in one collection"
                     )
-                columns = sorted({str(column) for row in rows for column in row}, key=lambda c: (c != "_id", c))
-                columns = columns or ["_id" if keyed else "value"]
-                if len(columns) > adopted_state.MAX_COLUMNS:
-                    # The table is the union of its records' fields, not the widest record.
-                    raise AdoptedStateRejected(
-                        f"state.json collection {name[:40]!r} has more than "
-                        f"{adopted_state.MAX_COLUMNS} fields across its records"
+                table = _identifier(name)
+                if keyed:
+                    out.execute(
+                        f"CREATE TABLE {table} ({key} TEXT PRIMARY KEY, {order} INTEGER NOT NULL, {doc} TEXT)"
                     )
-                if len({column.lower() for column in columns}) != len(columns):
-                    raise AdoptedStateRejected(
-                        f"state.json collection {name[:40]!r} has fields that differ only in case"
+                    out.executemany(
+                        f"INSERT INTO {table} ({key}, {order}, {doc}) VALUES (?, ?, ?)",
+                        [
+                            (identifier, position, _carried_doc(value))
+                            for position, (identifier, value) in enumerate(entries)
+                        ],
                     )
-                types = [_json_type([row.get(column) for row in rows]) for column in columns]
-                cells = [_ADOPTED_CELLS.get(sql_type, ("TEXT", _text_cell)) for sql_type in types]
-                for column, sql_type in zip(columns, types):
-                    if sql_type in ("text", "jsonb"):
-                        declared[(name, column)] = sql_type.upper()
-                out.execute(
-                    f"CREATE TABLE {_identifier(name)} ("
-                    + ", ".join(f"{_identifier(column)} {kind}" for column, (kind, _) in zip(columns, cells))
-                    + ")"
-                )
-                out.executemany(
-                    f"INSERT INTO {_identifier(name)} ({', '.join(map(_identifier, columns))}) "
-                    f"VALUES ({', '.join('?' for _ in columns)})",
-                    [
-                        tuple(store(row.get(column)) for column, (_, store) in zip(columns, cells))
-                        for row in rows
-                    ],
-                )
+                    # A key stays text however it reads: a key ``"[1]"`` is not an array.
+                    declared[(name, adopted_state.KEY_COLUMN)] = "TEXT"
+                else:
+                    out.execute(f"CREATE TABLE {table} ({order} INTEGER PRIMARY KEY, {doc} TEXT)")
+                    out.executemany(
+                        f"INSERT INTO {table} ({order}, {doc}) VALUES (?, ?)",
+                        [(position, _carried_doc(value)) for position, (_key, value) in enumerate(entries)],
+                    )
+                declared[(name, adopted_state.DOC_COLUMN)] = "JSONB"
                 held[name.lower()] = name
                 created.append(name)
                 # Only the tables made here: a collection a table of the world shadows reads back as that table.
@@ -1362,8 +1362,8 @@ def _sealed_shapes(seed: Path) -> dict[str, dict[str, str]] | None:
 
 def _seed_carries_state(authoring: Path, sealed: Path) -> bool:
     """Whether a sealed ``seed/world.sqlite`` is the authoring world with its frozen state carried in, and the shapes
-    record beside it says what the frozen state's collections read back as. Rows alone cannot tell ``{"a": 1}`` from
-    ``{"a": {"value": 1}}``, so the record is compared on its own."""
+    record beside it says what the frozen state's collections read back as. The record is the bundle's word on each
+    collection's shape (an empty ``{}`` is keyed, never a list), so it is compared on its own."""
     if not sealed.is_file():
         return False
     with tempfile.TemporaryDirectory(prefix="adopted-state-") as scratch:
@@ -4885,12 +4885,12 @@ def _copy_sub_goal_catalogue(authoring: Path, staging: Path) -> list[str]:
     return [CATALOGUE]
 
 
-def _seal_exclusions(staging: Path) -> list[adopted_state.Exclusion]:
-    """Write which of the staged scenarios have a code check, which a world that keeps its data in the agent's own
-    state cannot grade on the hosted database (`adopted_state`). Every scenario is read: one that cannot be is an
-    error, never one nobody looked at."""
+def _seal_exclusions(staging: Path, authoring: Path) -> list[adopted_state.Exclusion]:
+    """Write which of the staged scenarios have a code check, or a setup that writes a collection carried from the
+    agent's own state in ``authoring``, which a world that keeps its data there cannot grade on the hosted database
+    (`adopted_state`). Every scenario is read: one that cannot be is an error, never one nobody looked at."""
     try:
-        excluded = adopted_state.excluded_scenarios(staging)
+        excluded = adopted_state.excluded_scenarios(staging, adopted_state.carried_collections(authoring))
     except adopted_state.AdoptedStateError as exc:
         raise AdoptedStateRejected(str(exc), exc.code) from exc
     adopted_state.write_excluded(staging, excluded)
@@ -5408,7 +5408,7 @@ def author_bundle_v2(
             adopted_catalogue = _copy_sub_goal_catalogue(authoring_root, temporary)
             if (authoring_root / adopted_state.STATE_FILE).is_file():
                 # Sealed with the bundle, so what a run may grade is part of what was certified.
-                _seal_exclusions(temporary)
+                _seal_exclusions(temporary, authoring_root)
                 adopted_catalogue.append(adopted_state.EXCLUDED_FILE)
             if (authoring_root / ACTORS_FILE).is_file():
                 shutil.copy2(authoring_root / ACTORS_FILE, temporary / ACTORS_FILE)
@@ -5765,11 +5765,28 @@ def reseal_scenarios(authoring: str | Path, *, skip: Iterable[str] = (), reviewe
         # An edited scenario set is told apart again: one that gained a code check is left out, one that lost its
         # checks is not.
         excluded = (
-            _seal_exclusions(staging)
+            _seal_exclusions(staging, authoring_root)
             if (authoring_root / adopted_state.STATE_FILE).is_file()
             else None
         )
-        if excluded and len(excluded) == sum(1 for path in (staging / "scenarios").iterdir() if path.is_dir()):
+        if excluded is None:
+            if (staging / "seed" / adopted_state.SHAPES_FILE).is_file():
+                # A reseal cannot take the carried collections out of the seed: a SQL seed keeps their tables and
+                # rows, and the sealed schema (``seed/source-schema.sql``) their tables. Dropping only the record
+                # of what was left out would seal those scenarios as validated against a world that still has them.
+                raise AdoptedStateRejected(
+                    "state.json was removed after this bundle was built; "
+                    "build the environment again so the hosted world no longer carries it"
+                )
+            # A world that no longer keeps its state: the record an earlier build sealed must not speak for it.
+            (staging / adopted_state.EXCLUDED_FILE).unlink(missing_ok=True)
+        # What is sealed, which a skipped scenario never sealed before is not part of.
+        staged = (
+            sum(1 for path in (staging / "scenarios").iterdir() if path.is_dir())
+            if (staging / "scenarios").is_dir()
+            else 0
+        )
+        if excluded and len(excluded) == staged:
             # Nothing would be left to validate or run: refused as a build would be, never certified as 0/0.
             raise AdoptedStateRejected(adopted_state.not_hosted_message(excluded), adopted_state.NOT_HOSTED)
         compiled, processes, metadata = _carry_contract(authoring_root, staging, manifest)
@@ -5825,6 +5842,7 @@ def reseal_scenarios(authoring: str | Path, *, skip: Iterable[str] = (), reviewe
             authoring_root,
             bundle_digest=resealed.digest,
             count=count,
+            staged=staged,
             world_changed=world_changed,
             excluded=excluded,
         )
@@ -6127,14 +6145,14 @@ def _carried_world(authoring: Path, staging: Path) -> set[str]:
                 )
             if _same_world(rebuilt, sealed, declared):
                 return set()
-            # The schema is migrated as sealed: a collection, field or column type the state gained since would
-            # fail every hosted seed. Only rows may change here.
+            # The schema is migrated as sealed: a collection the state gained since would fail every hosted seed. Only
+            # rows may change here; a record's fields and their types are its row's, so they may change too.
             schema = staging / "seed" / "source-schema.sql"
             ddl = _adopted_sql(rebuilt, declared, include_rows=False, only_tables=created)
             migrated = set(schema.read_text(encoding="utf-8").splitlines()) if schema.is_file() else set()
             if not schema.is_file() or any(line not in migrated for line in ddl.splitlines() if line.strip()):
                 raise AdoptedStateRejected(
-                    "state.json changed its collections, fields or their types since this bundle was built; "
+                    "state.json changed its collections since this bundle was built; "
                     "build the environment again to carry them"
                 )
             shutil.copy2(rebuilt, sealed)
@@ -6173,9 +6191,14 @@ def _recertify_scenarios(
     *,
     bundle_digest: str,
     count: int,
+    staged: int | None = None,
     world_changed: bool = False,
     excluded: Sequence[adopted_state.Exclusion] | None = None,
 ) -> None:
+    """Reissue the certificate for the resealed scenario set. ``staged`` is how many scenarios the bundle seals (a
+    skipped one never sealed before is not among them); the counts of a world that keeps its data in the agent's own
+    state are of those. ``excluded`` None is any other world: counts, notices and limitations an earlier build of an
+    adopted world left are dropped."""
     from .authoring_runtime_validation import _artifact_digest
     from .certification import (
         CertificationNotice,
@@ -6196,26 +6219,31 @@ def _recertify_scenarios(
         "scenarios changed after runtime validation were proved against the authoring world, "
         "not the runtime"
     )
-    checked = {"scenario_setup_ready": f"{count}/{count}"}
-    carried = held.limitations
+    # Every limitation but the ones naming a scenario left out, which are written again below when any still are.
+    carried = tuple(
+        item
+        for item in held.limitations
+        if not any(item.startswith(f"{code}: ") for code in adopted_state.EXCLUSION_CODES)
+    )
+    checked: dict[str, Any] = {
+        "scenario_setup_ready": f"{count}/{count}",
+        "scenarios_total": None,
+        "scenarios_excluded": None,
+        "scenarios_validated": None,
+        "notices": (),
+    }
     if excluded is not None:
-        # Only the scenarios left in are validated; each one left out is counted and noticed again.
-        validated = count - len(excluded)
+        # Only the scenarios sealed and left in are validated; each one left out is counted and noticed again.
+        total = count if staged is None else staged
+        validated = total - len(excluded)
         checked = {
             "scenario_setup_ready": f"{validated}/{validated}",
-            "scenarios_total": count,
+            "scenarios_total": total,
             "scenarios_excluded": len(excluded),
             "scenarios_validated": validated,
             "notices": tuple(CertificationNotice(**item.notice()) for item in excluded),
         }
-        carried = (
-            *(
-                item
-                for item in held.limitations
-                if not item.startswith(f"{adopted_state.CHECK_UNSUPPORTED}: ")
-            ),
-            *(item.limitation for item in excluded),
-        )
+        carried = (*carried, *(item.limitation for item in excluded))
     certificate = HarnessCertification.create(
         status=held.status,
         source=held.source,

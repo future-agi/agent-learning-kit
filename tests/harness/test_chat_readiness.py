@@ -785,7 +785,7 @@ def _validation_of_a_suite(tmp_path, monkeypatch, profile_app, kinds, *, adopted
         for one in suite:
             folder.write_folder(one, catalogue, target)
         if adopted:
-            bundle_author_v2._seal_exclusions(target)
+            bundle_author_v2._seal_exclusions(target, authoring)
         return SimpleNamespace(
             digest="bundle",
             provenance=SimpleNamespace(source_digest="source"),

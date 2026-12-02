@@ -169,6 +169,85 @@ def test_certificate_carries_counts_and_notices_and_stays_tamper_evident(tmp_pat
     )
 
 
+def test_a_notice_for_a_scenario_left_out_for_what_its_setup_writes_says_so_and_stays_tamper_evident() -> None:
+    from fi.alk.harness.certification import CertificationNotice
+
+    held = _certificate_with_a_scenario_left_out()
+    written = CertificationNotice(
+        code="adopted_state_write_unsupported",
+        scenario="refund-setup",
+        writes=("orders",),
+        message="refund-setup is excluded: its setup writes orders; carried collections are read-only on hosted worlds",
+    )
+    certificate = HarnessCertification.create(
+        status=held.status,
+        source=held.source,
+        authoring=held.authoring,
+        compiler=held.compiler,
+        runtime=held.runtime,
+        checks=held.checks.model_copy(update={"notices": (*held.checks.notices, written)}),
+        repairs=held.repairs,
+        limitations=held.limitations,
+    )
+    body = json.loads(certificate.model_dump_json())
+
+    checked, wrote = body["checks"]["notices"]
+    # A notice for code checks alone has the form it always had; one for a setup's writes names them.
+    assert "writes" not in checked
+    assert wrote == {
+        "code": "adopted_state_write_unsupported",
+        "scenario": "refund-setup",
+        "checks": [],
+        "writes": ["orders"],
+        "message": written.message,
+    }
+    assert HarnessCertification.model_validate(body).fingerprint == certificate.fingerprint
+    body["checks"]["notices"][1]["writes"] = []
+    with pytest.raises(ValidationError, match="fingerprint_mismatch"):
+        HarnessCertification.model_validate(body)
+
+
+def test_a_reissued_certificate_counts_the_scenarios_sealed_and_drops_what_a_world_no_longer_leaves_out(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness import adopted_state
+    from fi.alk.harness.bundle_author_v2 import _recertify_scenarios
+
+    (tmp_path / "scenarios").mkdir()
+    path = tmp_path / "runtime-validation.json"
+    path.write_text(_certificate_with_a_scenario_left_out().model_dump_json(), encoding="utf-8")
+    checked = adopted_state.Exclusion("refund-over-threshold", "refund-over-threshold", ("refund_recorded",))
+    written = adopted_state.Exclusion("refund-setup", "refund-setup", (), ("orders",))
+
+    # Five scenario folders, four sealed (a skipped one was never sealed before), two of those left out.
+    _recertify_scenarios(tmp_path, bundle_digest=_digest("9"), count=5, staged=4, excluded=[checked, written])
+
+    body = json.loads(path.read_text(encoding="utf-8"))
+    checks = body["checks"]
+    assert (checks["scenarios_total"], checks["scenarios_excluded"], checks["scenarios_validated"]) == (4, 2, 2)
+    assert checks["scenario_setup_ready"] == "2/2"
+    assert [(notice["code"], notice.get("writes")) for notice in checks["notices"]] == [
+        ("adopted_state_check_unsupported", None),
+        ("adopted_state_write_unsupported", ["orders"]),
+    ]
+    # Each left out once, however many times the certificate is reissued.
+    assert [item for item in body["limitations"] if item.startswith("adopted_state_")] == [
+        checked.limitation,
+        written.limitation,
+    ]
+
+    # The world no longer keeps its data in the agent's own state: nothing of it stays on the certificate.
+    _recertify_scenarios(tmp_path, bundle_digest=_digest("9"), count=5, staged=5, excluded=None)
+
+    body = json.loads(path.read_text(encoding="utf-8"))
+    for name in ("scenarios_total", "scenarios_excluded", "scenarios_validated", "notices"):
+        assert name not in body["checks"]
+    assert body["checks"]["scenario_setup_ready"] == "5/5"
+    assert not any(item.startswith("adopted_state_") for item in body["limitations"])
+    assert "external side effects were not exercised" in body["limitations"]
+    assert HarnessCertification.model_validate(body).fingerprint == body["fingerprint"]
+
+
 def test_certificate_preserves_legacy_repair_history_fingerprint() -> None:
     body = json.loads(_certificate().model_dump_json())
 

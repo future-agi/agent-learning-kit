@@ -150,6 +150,28 @@ async def check_local_runtime_readiness(job: HarnessJob, source: Path, authoring
         )
 
 
+def _refuse_excluded(bundle_dir: Path) -> None:
+    """Refuse a local run of a bundle that left scenarios out of its validated set (`adopted_state`), before a run
+    folder is made or a runtime started: a local run grades every scenario in the bundle, and one the build left out
+    is refused, never skipped."""
+    from . import adopted_state
+
+    try:
+        left_out = {item.scenario_key: item for item in adopted_state.read_excluded(bundle_dir)}
+    except adopted_state.AdoptedStateError as exc:
+        raise LocalCertifiedRunError(
+            "environment", adopted_state.INVALID, str(exc), completed_scenarios=0
+        ) from exc
+    if left_out:
+        codes = sorted({item.code for item in left_out.values()})
+        raise LocalCertifiedRunError(
+            "environment",
+            codes[0] if len(codes) == 1 else adopted_state.CHECK_UNSUPPORTED,
+            adopted_state.refusal(left_out),
+            completed_scenarios=0,
+        )
+
+
 async def run_local_certified(
     job: HarnessJob,
     *,
@@ -200,6 +222,7 @@ async def run_local_certified(
         shutil.copytree(frozen, bundle_dir)
         _make_local_seed_files_readable(bundle_dir)
         manifest = load_bundle_v2(bundle_dir)
+        _refuse_excluded(bundle_dir)
 
         runs = authoring / "runs"
         runs.mkdir(parents=True, exist_ok=True)
@@ -245,22 +268,6 @@ async def run_local_certified(
         try:
             await pool.start()
             scenarios = load_scenarios(bundle_dir)
-            from . import adopted_state
-
-            try:
-                left_out = {item.scenario_key: item for item in adopted_state.read_excluded(bundle_dir)}
-            except adopted_state.AdoptedStateError as exc:
-                raise LocalCertifiedRunError(
-                    "environment", adopted_state.INVALID, str(exc), completed_scenarios=0
-                ) from exc
-            if left_out:
-                # Every scenario in the bundle would be graded: one the build left out is refused, never skipped.
-                raise LocalCertifiedRunError(
-                    "environment",
-                    adopted_state.CHECK_UNSUPPORTED,
-                    adopted_state.refusal(left_out),
-                    completed_scenarios=0,
-                )
             context = CallRunnerContext(
                 job=job,
                 bundle_dir=bundle_dir,

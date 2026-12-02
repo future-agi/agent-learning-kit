@@ -1,24 +1,36 @@
-"""A world whose data the agent keeps in its own frozen state (``state.json``): the hosted seed carries it, and
-scenarios with a code check are left out of the validated set, noticed and refused if a run asks for them."""
+"""A world whose data the agent keeps in its own frozen state (``state.json``): the hosted seed carries it, read-only,
+and scenarios with a code check, or whose setup writes a carried collection, are left out of the validated set,
+noticed and refused if a run asks for them."""
 
 from __future__ import annotations
 
 import asyncio
 import copy
+import io
 import json
 import pickle
 import random
+import re
 import shutil
 import sqlite3
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
 from fi.alk.harness import adopted_state
-from fi.alk.harness.authoring_runtime_validation import _exclusion_counts, _state_invalid_error
+from fi.alk.harness.authoring_runtime_validation import (
+    RuntimeValidationError,
+    _exclusion_counts,
+    _state_invalid_error,
+    _stored_in_world,
+    validate_and_repair,
+    validate_once,
+)
 from fi.alk.harness.bundle_author_v2 import (
     AdoptedStateRejected,
     _adopted_seed_sql,
@@ -30,15 +42,26 @@ from fi.alk.harness.bundle_author_v2 import (
     _seed_carries_state,
 )
 from fi.alk.harness.catalogue import Catalogue, SubGoal, save_catalogue
+from fi.alk.harness.compile.postgres import compile_postgres
+from fi.alk.harness.diagnostics import HarnessDiagnostic
 from fi.alk.harness.folder import read_all, write_folder, write_index
 from fi.alk.harness.hosted_scheduler import _run_phase
-from fi.alk.harness.job import FailureDomain
+from fi.alk.harness.job import FailureDomain, HarnessStage
 from fi.alk.harness.prove import checks_for, judged_only
+from fi.alk.harness.repair_patch import RepairPatchRejected
 from fi.alk.harness.scenario import Scenario
-from fi.alk.harness.world.errors import WorldReadOnly, WorldStateInvalid, WorldUnavailable, WorldUsageError
+from fi.alk.harness.source_model import LogicalType, SourceColumn, SourceModel, SourceTable
+from fi.alk.harness.world.errors import (
+    WorldReadOnly,
+    WorldStateInvalid,
+    WorldStateWriteUnsupported,
+    WorldUnavailable,
+)
 from fi.alk.harness.world.handle import HostedWorld
 from fi.alk.harness.world.snapshot import restore, world_state_digest
 from fi.alk.harness.world.stores.inprocess import ID as INPROCESS_ID
+from fi.alk.harness.world_import.sqlite import import_sqlite_world
+from fi.alk.harness.world_ir import WorldIR, WorldRow, WorldTable, WorldValue
 
 CODE_CHECK = "def check(world, calls):\n    return None\n"
 UNSUPPORTED = "code-checked scenarios are not supported on adopted-state worlds yet"
@@ -57,6 +80,10 @@ STATE = {
     "approvals": {},
     "verified": [],
 }
+
+# What a carried table is declared as in the hosted schema: a keyed collection's, and a list's or one value's.
+KEYED_DDL = 'CREATE TABLE IF NOT EXISTS "{name}" ("_id" text PRIMARY KEY, "_ord" bigint NOT NULL, "doc" jsonb);'
+LISTED_DDL = 'CREATE TABLE IF NOT EXISTS "{name}" ("_ord" bigint PRIMARY KEY, "doc" jsonb);'
 
 
 def _suite(root: Path, *, judged: int = 4, coded: int = 1) -> list[Scenario]:
@@ -166,8 +193,6 @@ def test_a_scenario_that_cannot_be_read_or_a_missing_catalogue_is_an_error_not_a
 
 
 def test_an_exclusion_naming_no_scenario_is_an_error() -> None:
-    from types import SimpleNamespace
-
     scenarios = [SimpleNamespace(scenario_key="a"), SimpleNamespace(scenario_key="b")]
     with pytest.raises(adopted_state.AdoptedStateError, match="gone"):
         adopted_state.split(scenarios, [adopted_state.Exclusion("gone", "gone", ("c",))])
@@ -213,18 +238,17 @@ def test_the_generic_seed_carries_keyed_state_as_rows(tmp_path: Path) -> None:
     assert migrations == ["seed/source-schema.sql"]
     assert seed_files == ["seed/world.sqlite"]
     assert adopted[:2] == ["world.sqlite", "state.json"]
-    # The key is `_id`; the nested items are jsonb; numbers stay numbers.
-    assert 'CREATE TABLE IF NOT EXISTS "orders" ("_id" text, "customer_id" text, "items" jsonb, ' in schema
-    assert '"placed" text, "total" double precision)' in schema
+    # One row per record: its key, the position it was written at, and the record itself as jsonb.
+    assert KEYED_DDL.format(name="orders") in schema
     # Groups with nothing in them are still tables, so a check's `state()` does not miss them.
-    assert 'CREATE TABLE IF NOT EXISTS "approvals" ("_id" text);' in schema
-    assert 'CREATE TABLE IF NOT EXISTS "verified" ("value" text);' in schema
+    assert KEYED_DDL.format(name="approvals") in schema
+    assert LISTED_DDL.format(name="verified") in schema
     # The world's own table is declared once.
     assert schema.count('CREATE TABLE IF NOT EXISTS "meta"') == 1
     with closing(sqlite3.connect(staging / "seed/world.sqlite")) as connection:
-        orders = connection.execute("SELECT _id, customer_id, placed, total, items FROM orders").fetchall()
-        assert [(a, b, c, d, json.loads(e)) for a, b, c, d, e in orders] == [
-            ("NW-5003", "C-1003", "2026-11-22", 240.0, [{"sku": "x"}])
+        orders = connection.execute("SELECT _id, _ord, doc FROM orders").fetchall()
+        assert [(key, position, json.loads(doc)) for key, position, doc in orders] == [
+            ("NW-5003", 0, STATE["orders"]["NW-5003"])
         ]
         assert connection.execute("SELECT count(*) FROM approvals").fetchone() == (0,)
         assert connection.execute("SELECT v FROM meta WHERE k = 'region'").fetchone() == ("eu",)
@@ -266,7 +290,7 @@ def test_a_table_the_database_holds_wins_over_a_state_collection_of_the_same_nam
 
     with closing(sqlite3.connect(staging / "seed/world.sqlite")) as connection:
         assert connection.execute("SELECT k, v FROM meta").fetchall() == [("region", "eu")]
-        assert connection.execute("SELECT _id, total FROM orders").fetchall() == [("A", 1)]
+        assert connection.execute("SELECT _id, doc FROM orders").fetchall() == [("A", '{"total":1}')]
     schema = (staging / "seed/source-schema.sql").read_text(encoding="utf-8")
     assert schema.count('CREATE TABLE IF NOT EXISTS "meta"') == 1
 
@@ -283,14 +307,14 @@ def test_a_state_that_is_not_a_mapping_is_the_one_collection_state(tmp_path: Pat
     assert created == ["state"]
     assert shapes == {"state": {"kind": "rows"}}
     with closing(sqlite3.connect(path)) as connection:
-        assert connection.execute("SELECT a FROM state ORDER BY rowid").fetchall() == [(1,), (2,)]
+        assert connection.execute("SELECT _ord, doc FROM state").fetchall() == [(0, '{"a":1}'), (1, '{"a":2}')]
 
 
-def test_a_mixed_column_is_text_and_a_uniform_one_keeps_its_type(tmp_path: Path) -> None:
-    authoring = _authoring(
-        tmp_path,
-        state={"t": [{"v": 1, "f": 1.5, "b": True, "n": 7}, {"v": "x", "f": 2, "b": False, "n": 8}]},
-    )
+def test_every_record_is_carried_whole_whatever_its_fields_and_their_types(tmp_path: Path) -> None:
+    # Fields of mixed types across records, records with fields the others lack, and field names that differ only in
+    # case: the table is the same three columns whatever the records hold.
+    records = [{"v": 1, "f": 1.5, "b": True, "n": 7}, {"v": "x", "f": 2, "extra": [1]}, {"x": 1, "X": 2}]
+    authoring = _authoring(tmp_path, state={"t": records})
     scratch = tmp_path / "scratch"
     scratch.mkdir()
     built = _adopted_world(authoring, scratch)
@@ -298,8 +322,11 @@ def test_a_mixed_column_is_text_and_a_uniform_one_keeps_its_type(tmp_path: Path)
 
     with closing(sqlite3.connect(built[0])) as connection:
         types = {row[1]: row[2] for row in connection.execute("PRAGMA table_info(t)")}
-        assert types == {"b": "BOOLEAN", "f": "REAL", "n": "INTEGER", "v": "TEXT"}
-        assert connection.execute("SELECT v FROM t ORDER BY rowid").fetchall() == [("1",), ("x",)]
+        assert types == {"_ord": "INTEGER", "doc": "TEXT"}
+        held = connection.execute("SELECT _ord, doc FROM t").fetchall()
+    assert sorted((position, json.loads(doc)) for position, doc in held) == list(enumerate(records))
+    # The record is JSON whatever its strings read as; a key is text whatever it reads as.
+    assert built[2] == {("t", "doc"): "JSONB"}
 
 
 def test_untrusted_names_and_values_are_quoted_in_the_generated_sql(tmp_path: Path) -> None:
@@ -310,7 +337,7 @@ def test_untrusted_names_and_values_are_quoted_in_the_generated_sql(tmp_path: Pa
 
     assert adopted == ["world.sqlite", "state.json"]
     assert 'CREATE TABLE IF NOT EXISTS "it\'s ""q""; DROP TABLE x"' in sql
-    assert "'O''Brien'" in sql
+    assert """'{"note": "O''Brien"}'""" in sql
     assert "'k''1'" in sql
 
 
@@ -321,8 +348,11 @@ def test_the_non_generic_seed_carries_the_state_after_the_worlds_own_rows(tmp_pa
 
     assert adopted == ["world.sqlite", "state.json"]
     assert sql.index('CREATE TABLE IF NOT EXISTS "meta"') < sql.index('CREATE TABLE IF NOT EXISTS "orders"')
-    assert """INSERT INTO "orders" ("_id", "customer_id", "items", "placed", "total") VALUES ('NW-5003', 'C-1003', """ in sql
-    assert "'2026-11-22', 240.0)" in sql
+    assert KEYED_DDL.format(name="orders") in sql
+    assert (
+        """INSERT INTO "orders" ("_id", "_ord", "doc") VALUES ('NW-5003', 0, '{"customer_id": "C-1003", """
+        """"items": [{"sku": "x"}], "placed": "2026-11-22", "total": 240.0}');"""
+    ) in sql
 
     # Without frozen state, nothing is added and nothing is named.
     plain = _authoring(tmp_path, state=None, name="plain")
@@ -349,8 +379,8 @@ def test_the_non_generic_seed_carries_the_state_after_the_worlds_own_rows(tmp_pa
         '{"harness_seed_sentinel": [{"x": 1}]}',
         '{"' + "n" * 64 + '": [{"x": 1}]}',
         '{"a": [{"x": 1}], "A": [{"x": 1}]}',
-        '{"a": [{"x": 1, "X": 2}]}',
         '{"a": ' + "[" * 100 + "]" * 100 + "}",
+        '{"a": {"k\\u0000": {"x": 1}}}',
         "[" * 5000 + "]" * 5000,
         "\xff\xfe",
     ],
@@ -451,23 +481,28 @@ def test_a_reseal_carries_changed_rows_but_refuses_a_state_the_sealed_schema_doe
     staging = _sealed(tmp_path, authoring)
     sealed = staging / "seed/world.sqlite"
 
-    # The same collections and fields with other values: the rows are carried.
+    def orders() -> list[Any]:
+        with closing(sqlite3.connect(sealed)) as connection:
+            return [json.loads(doc) for (doc,) in connection.execute("SELECT doc FROM orders")]
+
+    # The same collections with other values: the rows are carried.
     changed = {**STATE, "orders": {"NW-5003": {**STATE["orders"]["NW-5003"], "total": 300.0}}}
     (authoring / "state.json").write_text(json.dumps(changed), encoding="utf-8")
     assert _carried_world(authoring, staging) == {"seed/world.sqlite"}
-    with closing(sqlite3.connect(sealed)) as connection:
-        assert connection.execute("SELECT total FROM orders").fetchall() == [(300.0,)]
+    assert [order["total"] for order in orders()] == [300.0]
 
-    # A collection, or a field type, the migrated schema never declared would fail every hosted seed.
+    # A field's type, or a field, is the record's own: the rows are carried, the schema is unchanged.
+    retyped = {**changed, "orders": {"NW-5003": {**changed["orders"]["NW-5003"], "total": "300", "note": None}}}
+    (authoring / "state.json").write_text(json.dumps(retyped), encoding="utf-8")
+    assert _carried_world(authoring, staging) == {"seed/world.sqlite"}
+    assert orders() == [retyped["orders"]["NW-5003"]]
+
+    # A collection the migrated schema never declared would fail every hosted seed.
     before = sealed.read_bytes()
-    for state in (
-        {**changed, "refunds": {"R-1": {"amount": 5}}},
-        {**changed, "orders": {"NW-5003": {**changed["orders"]["NW-5003"], "total": "300"}}},
-    ):
-        (authoring / "state.json").write_text(json.dumps(state), encoding="utf-8")
-        with pytest.raises(AdoptedStateRejected, match="build the environment again"):
-            _carried_world(authoring, staging)
-        assert sealed.read_bytes() == before
+    (authoring / "state.json").write_text(json.dumps({**retyped, "refunds": {"R-1": {"amount": 5}}}), encoding="utf-8")
+    with pytest.raises(AdoptedStateRejected, match="build the environment again"):
+        _carried_world(authoring, staging)
+    assert sealed.read_bytes() == before
 
 
 def test_a_reseal_of_a_world_ir_seed_refuses_state_added_after_the_build(tmp_path: Path) -> None:
@@ -486,32 +521,41 @@ def test_a_reseal_of_a_world_ir_seed_refuses_state_added_after_the_build(tmp_pat
 
 def test_a_state_string_that_reads_as_json_stays_a_string(tmp_path: Path) -> None:
     deep = "[" * 5000 + "]" * 5000
-    authoring = _authoring(tmp_path, state={"t": [{"s": "[]"}, {"s": "{}"}], "d": [{"s": deep}]})
+    state = {"t": [{"s": "[]"}, {"s": "{}"}], "d": [{"s": deep}], "v": ["[]", "5"], "k": {"[1]": {"s": "x"}}}
+    authoring = _authoring(tmp_path, state=state)
 
-    staging, _ = _seed(tmp_path, authoring)
+    tables, shapes = _sealed_seed(tmp_path, authoring)
 
+    staging = tmp_path / "staging"
     schema = (staging / "seed/source-schema.sql").read_text(encoding="utf-8")
-    assert 'CREATE TABLE IF NOT EXISTS "t" ("s" text);' in schema
-    assert 'CREATE TABLE IF NOT EXISTS "d" ("s" text);' in schema
+    for name in ("t", "d", "v"):
+        assert LISTED_DDL.format(name=name) in schema
+    # A key that reads as JSON is still text.
+    assert KEYED_DDL.format(name="k") in schema
     sql, _adopted = _adopted_seed_sql(authoring)
-    assert """INSERT INTO "t" ("s") VALUES ('[]');""" in sql
+    assert """INSERT INTO "t" ("_ord", "doc") VALUES (0, '{"s": "[]"}');""" in sql
+    assert """INSERT INTO "v" ("_ord", "doc") VALUES (0, '"[]"');""" in sql
+    assert """INSERT INTO "v" ("_ord", "doc") VALUES (1, '"5"');""" in sql
     # Compared by what it holds without reading the strings as JSON.
     assert _seed_carries_state(authoring, staging / "seed/world.sqlite")
+    # And read back on a hosted world as the strings they are.
+    assert _hosted(tables, shapes).state() == {**state, "meta": [{"k": "region", "v": "eu"}]}
 
 
-def test_a_collection_wider_than_the_bound_across_its_records_is_refused(
+def test_a_collection_whose_records_have_different_fields_reads_back_without_fields_they_lack(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # The bound is on one record's fields, never on the fields of all of them together.
     monkeypatch.setattr(adopted_state, "MAX_COLUMNS", 3)
-    authoring = _authoring(tmp_path, state={"a": [{"p": 1, "q": 2}, {"r": 3, "s": 4}]})
-    seed = tmp_path / "seed"
-    seed.mkdir()
+    ragged = [{"p": 1, "q": 2}, {"r": 3, "s": 4}, {}]
+    authoring = _authoring(tmp_path, state={"a": ragged, "k": {"x": {"p": 1}, "y": {"q": [None]}}})
 
-    with pytest.raises(AdoptedStateRejected, match="more than 3 fields across its records") as rejected:
-        _carry_adopted_state(authoring, seed)
+    tables, shapes = _sealed_seed(tmp_path, authoring)
+    hosted = _hosted(tables, shapes).state()
 
-    assert rejected.value.code == "adopted_state_invalid"
-    assert not (seed / "world.sqlite").exists()
+    assert hosted["a"] == ragged
+    assert hosted["k"] == {"x": {"p": 1}, "y": {"q": [None]}}
+    assert all(None not in record.values() for record in hosted["a"])
 
 
 def test_the_collection_row_bound_matches_what_a_hosted_world_reads_back() -> None:
@@ -689,39 +733,74 @@ def _hosted(tables: dict[str, list[dict[str, Any]]], shapes: dict[str, dict[str,
     )
 
 
-def _quoted(name: str) -> str:
-    return '"' + name.replace('"', '""') + '"'
+# How the hosted database inspects a column of each type the seed's schema declares (`source_schema.postgres`).
+_INSPECTED = {
+    "text": LogicalType.STRING,
+    "bigint": LogicalType.INTEGER,
+    "double precision": LogicalType.NUMBER,
+    "boolean": LogicalType.BOOLEAN,
+    "jsonb": LogicalType.JSON,
+}
+_TABLE = re.compile(r'^CREATE TABLE IF NOT EXISTS "((?:[^"]|"")+)" \((.*)\);$')
+_COLUMN = re.compile(r'^"((?:[^"]|"")+)" ([a-z ]+?)( PRIMARY KEY)?( NOT NULL)?$')
+
+
+def _inspected(schema: str) -> SourceModel:
+    """The source model the hosted database gives once ``schema`` is migrated: each table and column as declared,
+    read from the schema text itself, so a column the build declares another way is not what is imported here."""
+    tables = []
+    for line in schema.splitlines():
+        table = _TABLE.match(line)
+        if table is None:
+            continue
+        columns, primary_key = [], []
+        for definition in table.group(2).split(", "):
+            column = _COLUMN.match(definition)
+            assert column is not None, definition
+            name = column.group(1).replace('""', '"')
+            if column.group(3):
+                primary_key.append(name)
+            columns.append(
+                SourceColumn(
+                    name=name,
+                    logical_type=_INSPECTED[column.group(2)],
+                    native_type=column.group(2),
+                    nullable=not (column.group(3) or column.group(4)),
+                    has_default=False,
+                )
+            )
+        tables.append(
+            SourceTable(name=table.group(1).replace('""', '"'), columns=tuple(columns), primary_key=tuple(primary_key))
+        )
+    return SourceModel.create(source_digest="sha256:" + "e" * 64, engine="postgres", tables=tuple(tables))
 
 
 def _sealed_seed(
-    tmp_path: Path, authoring: Path
+    tmp_path: Path, authoring: Path, *, reverse: bool = True
 ) -> tuple[dict[str, list[dict[str, Any]]], dict[str, dict[str, str]] | None]:
     """What the hosted database holds once the build's sealed seed is imported, and the shapes record sealed beside
-    it. The rows are the seed's, read as PostgreSQL gives them back: JSON columns parsed, booleans as booleans."""
+    it, as a hosted run gets there: the seed's world.sqlite imported against the schema it is migrated by, compiled to
+    the rows inserted, and read back as PostgreSQL gives them, jsonb parsed. A table without an ``ORDER BY`` comes back
+    in no promised order: here in the order the import compiles them (by row identity), reversed unless ``reverse`` is
+    False, never the order they were written in."""
     staging, _ = _seed(tmp_path, authoring)
     seed = staging / "seed"
-    scratch = tmp_path / "declared"
-    scratch.mkdir()
-    built = _adopted_world(authoring, scratch)
-    declared = built[2] if built is not None else {}
-    tables: dict[str, list[dict[str, Any]]] = {}
-    with closing(sqlite3.connect(seed / "world.sqlite")) as connection:
-        names = [row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")]
-        for name in names:
-            types = {row[1]: row[2] for row in connection.execute(f"PRAGMA table_info({_quoted(name)})")}
-            cursor = connection.execute(f"SELECT * FROM {_quoted(name)} ORDER BY rowid")
-            columns = [description[0] for description in cursor.description]
-            rows = []
-            for values in cursor.fetchall():
-                row: dict[str, Any] = {}
-                for column, value in zip(columns, values):
-                    if value is not None and declared.get((name, column)) == "JSONB":
-                        value = json.loads(value)
-                    elif value is not None and types[column] == "BOOLEAN":
-                        value = bool(value)
-                    row[column] = value
-                rows.append(row)
-            tables[name] = rows
+    source = _inspected((seed / "source-schema.sql").read_text(encoding="utf-8"))
+    with closing(sqlite3.connect(f"file:{seed / 'world.sqlite'}?mode=ro", uri=True)) as connection:
+        world = import_sqlite_world(connection, source, validate=False).world
+    compiled = compile_postgres(source, world, reconcile_existing=True)
+    columns = {table.name: {column.name: column for column in table.columns} for table in source.tables}
+    tables: dict[str, list[dict[str, Any]]] = {table.name: [] for table in source.tables}
+    for operation in compiled.operations:
+        row: dict[str, Any] = {}
+        for name, value in zip(operation.columns, operation.params):
+            if value is not None and columns[operation.table][name].logical_type is LogicalType.JSON:
+                value = json.loads(value)
+            row[name] = value
+        tables[operation.table].append(row)
+    if reverse:
+        for rows in tables.values():
+            rows.reverse()
     return tables, adopted_state.read_shapes(seed)
 
 
@@ -836,12 +915,25 @@ def test_a_world_without_carried_state_reads_exactly_as_before(tmp_path: Path) -
     assert "adopted_shapes" not in world.read_only()._execution_state()
 
 
+DELIVERED = {"status": "delivered"}
+
+
 @pytest.mark.parametrize(
     "rows, why",
     [
-        ([{"_id": "NW-5003", "status": "delivered"}, {"_id": "NW-5003", "status": "refunded"}], "more than one row"),
-        ([{"_id": None, "status": "delivered"}], "a row has none"),
-        ([{"status": "delivered"}], "a row has none"),
+        (
+            [{"_id": "NW-5003", "_ord": 0, "doc": DELIVERED}, {"_id": "NW-5003", "_ord": 1, "doc": DELIVERED}],
+            "is keyed by _id, but more than one row has the same one",
+        ),
+        ([{"_id": None, "_ord": 0, "doc": DELIVERED}], "is keyed by _id, but a row has none"),
+        ([{"_ord": 0, "doc": DELIVERED}], "is keyed by _id, but a row has none"),
+        ([{"_id": "NW-5003", "doc": DELIVERED}], "is ordered by _ord, but a row has none"),
+        ([{"_id": "NW-5003", "_ord": True, "doc": DELIVERED}], "is ordered by _ord, but a row has none"),
+        (
+            [{"_id": "A", "_ord": 0, "doc": DELIVERED}, {"_id": "B", "_ord": 0, "doc": DELIVERED}],
+            "is ordered by _ord, but more than one row has the same one",
+        ),
+        ([{"_id": "NW-5003", "_ord": 0}], "holds each record in doc, but a row has none"),
     ],
 )
 def test_a_keyed_collection_with_a_missing_or_repeated_key_is_refused_typed_never_last_wins(
@@ -852,7 +944,7 @@ def test_a_keyed_collection_with_a_missing_or_repeated_key_is_refused_typed_neve
     for read in (world.state, world.read_only().state, lambda: world.state("orders")):
         with pytest.raises(WorldStateInvalid, match=why) as refused:
             read()
-        assert str(refused.value).startswith(f"{adopted_state.INVALID}: 'orders' is keyed")
+        assert str(refused.value).startswith(f"{adopted_state.INVALID}: 'orders' ")
         # A kind of WorldUnavailable: a run reports it as the environment's, never as the scenario's.
         assert isinstance(refused.value, WorldUnavailable)
     assert WorldStateInvalid.code == adopted_state.INVALID
@@ -861,17 +953,25 @@ def test_a_keyed_collection_with_a_missing_or_repeated_key_is_refused_typed_neve
 
 
 def test_one_value_held_as_several_rows_is_refused() -> None:
-    world = _hosted({"version": [{"value": 3}, {"value": 4}]}, {"version": {"kind": "scalar"}})
+    world = _hosted({"version": [{"_ord": 0, "doc": 3}, {"_ord": 1, "doc": 4}]}, {"version": {"kind": "scalar"}})
 
     with pytest.raises(WorldStateInvalid, match="holds one value"):
         world.state()
     assert _hosted({"version": []}, {"version": {"kind": "scalar"}}).state() == {"version": None}
+    # A JSON null is a value like any other.
+    assert _hosted({"version": [{"_ord": 0, "doc": None}]}, {"version": {"kind": "scalar"}}).state() == {
+        "version": None
+    }
+
+
+# A keyed carried table the database holds two rows of under one key.
+REPEATED = {"orders": [{"_id": "A", "_ord": 0, "doc": {}}, {"_id": "A", "_ord": 1, "doc": {}}]}
 
 
 def test_a_phase_that_cannot_read_the_carried_state_fails_as_the_environments_not_the_scenarios() -> None:
     from dataclasses import replace
 
-    world = _hosted({"orders": [{"_id": "A"}, {"_id": "A"}]}, {"orders": {"kind": "keyed"}})
+    world = _hosted(copy.deepcopy(REPEATED), {"orders": {"kind": "keyed"}})
 
     def ready(world: Any) -> Any:
         return world.state()
@@ -913,7 +1013,7 @@ def test_a_phase_worker_that_cannot_read_the_carried_state_fails_as_the_environm
 ) -> None:
     from fi.alk.harness import isolated_process
 
-    world = _hosted({"orders": [{"_id": "A"}, {"_id": "A"}]}, {"orders": {"kind": "keyed"}})
+    world = _hosted(copy.deepcopy(REPEATED), {"orders": {"kind": "keyed"}})
     sent: list[dict[str, Any]] = []
 
     async def worker(module: str, payload: dict[str, Any], **_options: Any) -> dict[str, Any]:
@@ -951,28 +1051,60 @@ def test_a_phase_worker_that_cannot_read_the_carried_state_fails_as_the_environm
     assert [diagnostic.code for diagnostic in error.diagnostics] == [adopted_state.INVALID]
 
 
-def test_a_record_put_with_no_key_into_a_carried_keyed_table_is_the_scenarios_mistake_as_while_authoring() -> None:
+@pytest.mark.parametrize(
+    "write",
+    [
+        lambda world, table: world.put(table, {"status": "refunded"}),
+        lambda world, table: world.put(table, {"_id": "NW-9", "status": "refunded"}, key="_id"),
+        lambda world, table: world.put(table, {"_id": "NW-9", "status": "refunded"}, key="NW-9"),
+        lambda world, table: world.put(collection=table, record={"status": "refunded"}),
+        lambda world, table: world.change(table, "NW-5003", {"status": "refunded"}),
+        lambda world, table: world.change(table, "NW-5003", {"status": "refunded"}, by="_id"),
+        lambda world, table: world.drop(table, "NW-5003"),
+        lambda world, table: world.drop(table),
+    ],
+)
+def test_every_write_to_a_carried_collection_is_refused_typed_and_reaches_nothing(write: Any) -> None:
     tables = {
-        "orders": [{"_id": "NW-5003", "status": "delivered"}],
-        "limits": [{"_id": "daily", "value": 500}],
-        "events": [{"kind": "opened", "n": 1}],
+        "orders": [{"_id": "NW-5003", "_ord": 0, "doc": {"status": "delivered"}}],
+        "limits": [{"_id": "daily", "_ord": 0, "doc": 500}],
+        "events": [{"_ord": 0, "doc": {"kind": "opened", "n": 1}}],
+        "tags": [{"_ord": 0, "doc": "vip"}],
+        "version": [{"_ord": 0, "doc": 3}],
     }
-    shapes = {"orders": {"kind": "keyed"}, "limits": {"kind": "keyed_values"}, "events": {"kind": "rows"}}
-    world = _hosted(tables, shapes)
+    shapes = {
+        "orders": {"kind": "keyed"},
+        "limits": {"kind": "keyed_values"},
+        "events": {"kind": "rows"},
+        "tags": {"kind": "values"},
+        "version": {"kind": "scalar"},
+    }
+    world = _hosted(copy.deepcopy(tables), shapes)
+    before = world.state()
 
-    for table in ("orders", "limits"):
-        with pytest.raises(WorldUsageError, match="is keyed, so adding to it needs a key"):
-            world.put(table, {"status": "refunded"})
-    # Nothing reached the database: the keyed tables still read back whole.
-    assert world.state("orders") == {"orders": {"NW-5003": {"status": "delivered"}}}
-    assert world.state("limits") == {"limits": {"daily": 500}}
-    # A list of records takes one as it always did.
-    world.put("events", {"kind": "paid", "n": 2})
-    assert world.state("events") == {"events": [{"kind": "opened", "n": 1}, {"kind": "paid", "n": 2}]}
-    # A world that carries no frozen state is untouched: the same put reaches its table.
+    for table in shapes:
+        with pytest.raises(WorldStateWriteUnsupported) as refused:
+            write(world, table)
+        assert str(refused.value).startswith(f"{adopted_state.WRITE_UNSUPPORTED}: ")
+        assert repr(table) in str(refused.value) and adopted_state.WRITE_TEXT in str(refused.value)
+        # The environment's, as an unreadable carried collection is: never the scenario's mistake.
+        assert isinstance(refused.value, WorldStateInvalid) and isinstance(refused.value, WorldUnavailable)
+        assert refused.value.code == adopted_state.WRITE_UNSUPPORTED
+    # Nothing reached the database.
+    assert world.state() == before
+
+
+def test_a_world_that_carries_no_frozen_state_takes_writes_as_it_always_did() -> None:
     plain = _hosted({"orders": [{"_id": "NW-5003", "status": "delivered"}]}, None)
     plain.put("orders", {"status": "refunded"})
     assert plain.state("orders") == {"orders": [{"_id": "NW-5003", "status": "delivered"}, {"status": "refunded"}]}
+    # A table of the world beside carried collections takes them too.
+    world = _hosted(
+        {"orders": [{"_id": "A", "_ord": 0, "doc": {}}], "meta": [{"k": "region", "v": "eu"}]},
+        {"orders": {"kind": "keyed"}},
+    )
+    world.put("meta", {"k": "tier", "v": "gold"})
+    assert world.state("meta") == {"meta": [{"k": "region", "v": "eu"}, {"k": "tier", "v": "gold"}]}
 
 
 def test_the_read_only_view_gives_the_same_shapes_and_none_of_them_can_be_changed(tmp_path: Path) -> None:
@@ -1076,7 +1208,7 @@ def test_a_sealed_seed_whose_shapes_record_differs_is_not_the_world_it_was_built
     assert _seed_carries_state(authoring, sealed)
     assert _carried_world(authoring, staging) == set()
 
-    # A mapping of plain values makes exactly the same rows: only the sealed record tells the two apart.
+    # A mapping of plain values is shaped another way: the sealed record says how the bundle reads it back.
     (authoring / "state.json").write_text(json.dumps({"flags": {"a": 1}}), encoding="utf-8")
     assert not _seed_carries_state(authoring, sealed)
     before = sealed.read_bytes(), record.read_bytes()
@@ -1112,10 +1244,12 @@ def test_a_reseal_of_a_world_that_no_longer_keeps_state_drops_the_shapes_record(
     [
         "{not json",
         "[]",
-        '{"version": 1}',
-        '{"version": 2, "collections": {}}',
-        '{"version": 1, "collections": {"t": "keyed"}}',
-        '{"version": 1, "collections": {"t": {"kind": "tree"}}}',
+        '{"version": 2}',
+        # A record of the encoding before rows held one record each: its tables cannot be read back this way.
+        '{"version": 1, "collections": {}}',
+        '{"version": 3, "collections": {}}',
+        '{"version": 2, "collections": {"t": "keyed"}}',
+        '{"version": 2, "collections": {"t": {"kind": "tree"}}}',
     ],
 )
 def test_a_shapes_record_that_cannot_be_read_is_an_error_and_no_record_is_none(tmp_path: Path, body: str) -> None:
@@ -1126,3 +1260,527 @@ def test_a_shapes_record_that_cannot_be_read_is_an_error_and_no_record_is_none(t
     with pytest.raises(adopted_state.AdoptedStateError, match=adopted_state.SHAPES_FILE):
         adopted_state.read_shapes(tmp_path)
     assert _exclusion_counts(_authoring(tmp_path, state=None, name="plain"), 4) == {}
+
+
+# -- a carried collection reads back exactly as written, through the hosted import -------------------------------
+
+# Lists long enough that no import order matches the order written by chance; values of every JSON type, nested
+# values, nulls, and records with fields the others lack.
+ORDERED = {
+    "queue": [f"job-{index:02d}" for index in range(20, 0, -1)],
+    "mixed": [3, "3", 3.5, True, None, [1, "a"], [{"deep": [None, {"x": False}]}]],
+    "events": [{"kind": "opened", "n": 2}, {"kind": "paid"}, {"n": 1, "note": None}, {}],
+    "nested": [{"deep": {"deeper": [None, {"x": False}, "[]"]}}],
+    "limits": {"weekly": 2000, "daily": "500", "none": None, "flags": [True, False]},
+    "orders": {f"NW-{index}": {"total": index} for index in (9, 3, 7, 1, 5)},
+    "version": "3",
+}
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_a_carried_collection_reads_back_in_the_order_written_whatever_order_the_database_gives(
+    tmp_path: Path, reverse: bool
+) -> None:
+    authoring = _authoring(tmp_path, state=ORDERED)
+    tables, shapes = _sealed_seed(tmp_path, authoring, reverse=reverse)
+
+    hosted = _hosted(tables, shapes).state()
+    authored = _authoring_state(authoring)
+
+    # The database gave the rows in another order than the one written.
+    assert [row["doc"] for row in tables["queue"]] != ORDERED["queue"]
+    for name, written in ORDERED.items():
+        assert hosted[name] == written == authored[name], name
+        # Equal and in the same order: a mapping's keys too.
+        if isinstance(written, dict):
+            assert list(hosted[name]) == list(written), name
+    # Types as written: a number stays a number and a string that reads as one stays a string.
+    assert [type(value) for value in hosted["mixed"]] == [int, str, float, bool, type(None), list, list]
+    assert hosted["limits"]["daily"] == "500" and hosted["version"] == "3"
+    # A record has the fields it was written with, and no others.
+    assert hosted["events"][1] == {"kind": "paid"} and hosted["events"][3] == {}
+    assert shapes == {
+        "events": {"kind": "rows"},
+        "limits": {"kind": "keyed_values"},
+        "mixed": {"kind": "values"},
+        "nested": {"kind": "rows"},
+        "orders": {"kind": "keyed"},
+        "queue": {"kind": "values"},
+        "version": {"kind": "scalar"},
+    }
+
+
+def test_the_non_generic_seed_carries_every_value_as_jsonb_text(tmp_path: Path) -> None:
+    authoring = _authoring(tmp_path, state={"mixed": [3, "vip", 2.5, True, None, [1]], "version": 3})
+
+    sql, _adopted = _adopted_seed_sql(authoring)
+
+    assert LISTED_DDL.format(name="mixed") in sql and LISTED_DDL.format(name="version") in sql
+    # Every value is a jsonb literal: a bare number, string or boolean would not be one.
+    for position, literal in enumerate(["'3'", """'"vip"'""", "'2.5'", "'true'", "NULL", "'[1]'"]):
+        assert f'INSERT INTO "mixed" ("_ord", "doc") VALUES ({position}, {literal});' in sql
+    assert """INSERT INTO "version" ("_ord", "doc") VALUES (0, '3');""" in sql
+
+
+def test_a_seed_value_in_a_jsonb_column_is_unchanged_for_objects_and_arrays() -> None:
+    from fi.alk.harness.bundle_author_v2 import _seed_literal, _sql_literal
+
+    # What every other world's JSON columns were seeded with stays byte for byte the same.
+    assert _seed_literal('{"b": 1, "a": [2]}', "jsonb") == """'{"a": [2], "b": 1}'"""
+    assert _seed_literal("[1, 2]", "jsonb") == "'[1, 2]'"
+    assert _seed_literal("null", "jsonb") == "NULL"
+    assert _seed_literal("plain", "text") == "'plain'"
+    assert _seed_literal(5, "bigint") == "5"
+    # A blob in a JSON column is written as it always was, never a traceback at build.
+    assert _seed_literal(b"\x01'", "jsonb") == _sql_literal(b"\x01'")
+
+
+# -- a write to a carried collection, and a scenario whose setup makes one ----------------------------------------
+
+
+def test_carried_collections_are_the_states_but_those_a_table_of_the_world_holds(tmp_path: Path) -> None:
+    authoring = _authoring(tmp_path, state={"orders": {}, "meta": {"region": {"v": "us"}}, "tags": []})
+    assert adopted_state.carried_collections(authoring) == {"orders", "tags"}
+    assert adopted_state.carried_collections(_authoring(tmp_path, state=None, name="plain")) == frozenset()
+    listed = _authoring(tmp_path, state=[{"a": 1}], name="listed")
+    assert adopted_state.carried_collections(listed) == {"state"}
+    broken = _authoring(tmp_path, state=None, name="broken")
+    (broken / "state.json").write_text("{not json", encoding="utf-8")
+    assert adopted_state.carried_collections(broken) == frozenset()
+
+
+def test_a_setup_that_writes_a_carried_collection_by_name_is_told_and_a_computed_one_is_left_to_the_world() -> None:
+    carried = {"orders", "approvals"}
+    source = (
+        "def setup(world):\n"
+        "    world.put('orders', {'_id': 'NW-9'})\n"
+        "    world.change('meta', 'region', {'v': 'us'})\n"
+        "    world.drop(collection='approvals')\n"
+        "    name = 'orders'\n"
+        "    world.change(name, 'NW-9', {})\n"
+        "    world.state()\n"
+    )
+
+    assert adopted_state.setup_writes(source, carried) == ("approvals", "orders")
+    assert adopted_state.setup_writes("def setup(world):\n    name = 'orders'\n    world.drop(name)\n", carried) == ()
+    assert adopted_state.setup_writes("def setup(world):\n    world.state()\n", carried) == ()
+    assert adopted_state.setup_writes("def setup(world:\n", carried) == ()
+    assert adopted_state.setup_writes(source, ()) == ()
+
+
+def test_a_scenario_whose_setup_writes_a_carried_collection_is_left_out_with_its_own_code(tmp_path: Path) -> None:
+    catalogue = Catalogue(
+        sub_goals=[
+            SubGoal(name="explained", judged="The agent explained its answer."),
+            SubGoal(name="refund_recorded", check=CODE_CHECK),
+        ]
+    )
+    save_catalogue(catalogue, tmp_path)
+    put = "def setup(world):\n    world.put('orders', {'_id': 'NW-9', 'total': 1})\n"
+    suite = [
+        Scenario(name="reads", sub_goals=["explained"], setup_code="def setup(world):\n    world.state()\n"),
+        Scenario(name="writes", sub_goals=["explained"], setup_code=put),
+        Scenario(name="writes-the-world", sub_goals=["explained"], setup_code=put.replace("orders", "meta")),
+        Scenario(name="checked-and-writes", sub_goals=["refund_recorded"], setup_code=put),
+    ]
+    for scenario in suite:
+        write_folder(scenario, catalogue, tmp_path)
+
+    excluded = {item.name: item for item in adopted_state.excluded_scenarios(tmp_path, {"orders"})}
+
+    assert sorted(excluded) == ["checked-and-writes", "writes"]
+    writes = excluded["writes"]
+    assert (writes.checks, writes.writes, writes.code) == ((), ("orders",), adopted_state.WRITE_UNSUPPORTED)
+    assert writes.message == f"{writes.scenario_key} is excluded: its setup writes orders; {adopted_state.WRITE_TEXT}"
+    assert writes.notice() == {
+        "code": adopted_state.WRITE_UNSUPPORTED,
+        "scenario": writes.scenario_key,
+        "checks": [],
+        "writes": ["orders"],
+        "message": writes.message,
+    }
+    assert writes.limitation == f"{adopted_state.WRITE_UNSUPPORTED}: {writes.message}"
+    both = excluded["checked-and-writes"]
+    assert both.code == adopted_state.CHECK_UNSUPPORTED and both.writes == ("orders",)
+    assert UNSUPPORTED in both.message and adopted_state.WRITE_TEXT in both.message
+    # Without carried collections, only the code check counts, as before.
+    assert [item.name for item in adopted_state.excluded_scenarios(tmp_path)] == ["checked-and-writes"]
+
+    # Sealed, read back and marked in the index with what it writes.
+    adopted_state.write_excluded(tmp_path / "generic-harness", list(excluded.values()))
+    assert {item.name: item for item in adopted_state.read_excluded(tmp_path / "generic-harness")} == excluded
+    index = write_index(read_all(tmp_path), tmp_path)
+    entries = {entry["name"]: entry for entry in json.loads(index.read_text(encoding="utf-8"))}
+    assert entries["writes"]["excluded_reason"] == adopted_state.WRITE_UNSUPPORTED
+    assert entries["writes"]["excluded_writes"] == ["orders"]
+    assert "excluded_writes" not in entries.get("reads", {})
+
+
+def test_a_refusal_and_the_not_hosted_line_say_what_a_left_out_setup_writes() -> None:
+    checked = adopted_state.Exclusion("a", "a", ("refund_recorded",))
+    written = adopted_state.Exclusion("b", "b", (), ("orders",))
+
+    assert adopted_state.refusal({"a": checked}) == (
+        f"{adopted_state.CHECK_UNSUPPORTED}: {checked.message}. Select scenarios judged on the call itself."
+    )
+    both = adopted_state.refusal({"a": checked, "b": written})
+    assert both.startswith(f"{adopted_state.CHECK_UNSUPPORTED}, {adopted_state.WRITE_UNSUPPORTED}: ")
+    assert both.endswith("whose setup writes no carried collection.")
+    line = adopted_state.not_hosted_message([checked, written])
+    assert line.startswith(f"validating_environment/{adopted_state.NOT_HOSTED}: all 2 scenarios are excluded (a, b); ")
+    assert line.endswith(f"{UNSUPPORTED}; {adopted_state.WRITE_TEXT}. Checks: a: refund_recorded. Writes: b: orders")
+    assert adopted_state.not_hosted_message([checked]).endswith(f"{UNSUPPORTED}. Checks: a: refund_recorded")
+
+
+def test_the_scenario_index_marks_an_excluded_scenario_by_its_key_never_by_a_name_another_now_has(
+    tmp_path: Path,
+) -> None:
+    _suite(tmp_path, judged=2, coded=0)
+    # Recorded for a scenario since renamed: the name it had is now another scenario's.
+    adopted_state.write_excluded(
+        tmp_path / "generic-harness", [adopted_state.Exclusion("gone-key", "judged-1", ("refund_recorded",))]
+    )
+
+    index = write_index(read_all(tmp_path), tmp_path)
+
+    assert all("excluded" not in entry for entry in json.loads(index.read_text(encoding="utf-8")))
+    assert set(adopted_state.exclusion_markers(tmp_path)) == {"gone-key"}
+
+
+def test_a_write_refused_in_setup_fails_as_the_environments_with_its_own_code() -> None:
+    world = _hosted({"orders": [{"_id": "A", "_ord": 0, "doc": {}}]}, {"orders": {"kind": "keyed"}})
+
+    def setup(world: Any) -> None:
+        world.put("orders", {"_id": "B"})
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        result = asyncio.run(_run_phase(setup, world, timeout=10, phase="setup", executor=executor))
+
+    assert result.failure is not None
+    assert result.failure.code == "world_unavailable"
+    assert result.failure.domain == FailureDomain.ENVIRONMENT.value
+    error = _state_invalid_error(result.failure, "refund-1: setup")
+    assert error is not None
+    assert error.phase == "environment"
+    assert [diagnostic.code for diagnostic in error.diagnostics] == [adopted_state.WRITE_UNSUPPORTED]
+    assert str(error).startswith(f"validating_environment/{adopted_state.WRITE_UNSUPPORTED}: refund-1: setup: ")
+
+
+def test_a_write_refused_in_a_phase_worker_crosses_back_with_its_own_code(monkeypatch: pytest.MonkeyPatch) -> None:
+    from fi.alk.harness import isolated_process
+
+    world = _hosted({"orders": [{"_id": "A", "_ord": 0, "doc": {}}]}, {"orders": {"kind": "keyed"}})
+    said = f"{adopted_state.WRITE_UNSUPPORTED}: put('orders') names a collection carried from the agent's own state"
+
+    async def worker(module: str, payload: dict[str, Any], **_options: Any) -> dict[str, Any]:
+        return {
+            "error": WorldStateInvalid.__name__,
+            "world_error": WorldStateInvalid.__name__,
+            "world_message": said,
+            "rng": random.Random(0).getstate(),
+        }
+
+    monkeypatch.setattr(isolated_process, "run_json_worker", worker)
+
+    def setup(world: Any) -> Any:
+        raise AssertionError("a phase with its own source runs in the phase worker, never here")
+
+    setup._alk_source = "def setup(world):\n    world.put('orders', {'_id': 'B'})\n"
+    setup._alk_entry = "setup"
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        result = asyncio.run(_run_phase(setup, world, timeout=10, phase="setup", executor=executor))
+
+    assert result.failure is not None and result.failure.message == said
+    error = _state_invalid_error(result.failure, "refund-1: setup")
+    assert error is not None
+    assert [diagnostic.code for diagnostic in error.diagnostics] == [adopted_state.WRITE_UNSUPPORTED]
+
+
+def _phase_worker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tables, shapes, source: str, *, read_only: bool):
+    """What the real phase worker writes back for ``source``, run on a world rebuilt from the payload the scheduler
+    sends it, over ``tables`` as the hosted database holds them."""
+    from fi.alk.harness import phase_worker
+    from fi.alk.harness.isolated_process import CHANNEL_FD_ENV
+    from fi.alk.harness.world.stores import postgres
+
+    world = _hosted(copy.deepcopy(tables), shapes)
+    handle = world.read_only() if read_only else world
+    entry = source.split("(", 1)[0].removeprefix("def ")
+    payload = {
+        "source": source,
+        "entry": entry,
+        "world": json.loads(json.dumps(handle._execution_state())),
+        "private_http": world._http_client._private_http_state(),
+    }
+    out = tmp_path / f"{entry}-result.json"
+    monkeypatch.setattr(postgres, "AttachedPostgresStore", lambda dsn, **_options: _Database(copy.deepcopy(tables)))
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
+    monkeypatch.setattr(sys, "argv", ["phase_worker", str(out)])
+    monkeypatch.delenv(CHANNEL_FD_ENV, raising=False)
+    asyncio.run(phase_worker.main())
+    return json.loads(out.read_text(encoding="utf-8"))
+
+
+def test_the_phase_worker_reads_the_carried_shapes_it_is_sent_and_reports_a_carried_write_typed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tables = {"orders": [{"_id": "NW-5003", "_ord": 1, "doc": {"total": 1}}, {"_id": "NW-1", "_ord": 0, "doc": {}}]}
+    shapes = {"orders": {"kind": "keyed"}}
+
+    read = _phase_worker(
+        tmp_path, monkeypatch, tables, shapes, "def ready(world):\n    return ','.join(world.state()['orders'])\n",
+        read_only=True,
+    )
+    assert "error" not in read and read["value"] == "NW-1,NW-5003"
+
+    wrote = _phase_worker(
+        tmp_path, monkeypatch, tables, shapes, "def setup(world):\n    world.put('orders', {'_id': 'NW-9'})\n",
+        read_only=False,
+    )
+    assert wrote["world_error"] == WorldStateInvalid.__name__
+    assert wrote["world_message"].startswith(f"{adopted_state.WRITE_UNSUPPORTED}: put('orders')")
+
+
+def test_the_hosted_world_factory_hands_every_world_the_shapes_sealed_in_the_bundle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fi.alk.harness import hosted_entrypoint
+    from fi.alk.harness.world import observation
+
+    bundle = tmp_path / "bundle"
+    (bundle / "seed").mkdir(parents=True)
+    made: list[dict[str, Any]] = []
+    monkeypatch.setattr(hosted_entrypoint, "_find_postgres_endpoint", lambda runtime: SimpleNamespace(capability="db"))
+    monkeypatch.setattr(
+        hosted_entrypoint,
+        "load_build_output",
+        lambda work: {"stores": [{"capability": "db", "row_counts": {"orders": 1}}]},
+    )
+    monkeypatch.setattr(hosted_entrypoint, "attached_world_store", lambda endpoint: "store")
+    monkeypatch.setattr(observation, "http_endpoints", lambda runtime: {})
+    monkeypatch.setattr(hosted_entrypoint, "HostedWorld", lambda *args, **options: made.append(options) or options)
+    factory = hosted_entrypoint.ProcessWorldFactory.__new__(hosted_entrypoint.ProcessWorldFactory)
+    factory._work_directory, factory._bundle_dir, factory._observations, factory._from_release = (
+        tmp_path, bundle, {}, False,
+    )
+
+    def create() -> Any:
+        return asyncio.run(factory.create(SimpleNamespace(world_index=0, metadata={}), rng=random.Random(0)))
+
+    # A bundle that carries nothing: every world reads its tables as rows, as before.
+    create()
+    assert made[-1]["adopted_shapes"] is None
+    adopted_state.write_shapes(bundle / "seed", {"orders": {"kind": "keyed"}})
+    create()
+    assert made[-1]["adopted_shapes"] == {"orders": {"kind": "keyed"}}
+    # A record that cannot be read leaves no world, as the environment's.
+    (bundle / "seed" / adopted_state.SHAPES_FILE).write_text("{not json", encoding="utf-8")
+    with pytest.raises(WorldStateInvalid, match=f"^{adopted_state.INVALID}: "):
+        create()
+    assert len(made) == 2
+
+
+# -- what the build, the validation and a local run do with all of it ----------------------------------------------
+
+
+@pytest.mark.parametrize("generic", [False, True])
+@pytest.mark.parametrize("code", sorted({*adopted_state.EXCLUSION_CODES, adopted_state.NOT_HOSTED, adopted_state.INVALID}))
+def test_no_repair_runs_for_a_failure_of_a_world_that_keeps_its_data_in_the_agents_own_state(
+    tmp_path: Path, code: str, generic: bool
+) -> None:
+    repairs = []
+
+    async def validate(*_args: Any) -> int:
+        raise RuntimeValidationError(
+            "environment",
+            f"validating_environment/{code}: nothing a repair can change",
+            diagnostics=(
+                HarnessDiagnostic.create(
+                    stage=HarnessStage.VALIDATING_ENVIRONMENT,
+                    component="adopted_state",
+                    code=code,
+                    message="nothing a repair can change",
+                ),
+            ),
+        )
+
+    async def repair(*args: Any) -> int:
+        repairs.append(args)
+        return 0
+
+    job = SimpleNamespace(metadata={"generic_harness_v1": True}, scenario_count=1) if generic else None
+    with pytest.raises(RuntimeValidationError, match=code):
+        asyncio.run(validate_and_repair(job, tmp_path, tmp_path, validate=validate, repair=repair))
+    assert repairs == []
+
+
+def test_a_state_the_hosted_seed_cannot_carry_fails_validation_as_the_environments(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fi.alk.harness import bundle_author_v2, pre_run, process_runtime
+
+    authoring = tmp_path / "authoring"
+    authoring.mkdir()
+    secrets = tmp_path / "secrets.json"
+    secrets.write_text("{}")
+
+    class Provider:
+        """Nothing starts: the build is refused before any runtime would."""
+
+        def __init__(self, **kwargs: Any) -> None:
+            pass
+
+        async def provision(self, *args: Any, **kwargs: Any) -> Any:
+            raise AssertionError("no runtime starts for a state the seed cannot carry")
+
+        async def close(self, **kwargs: Any) -> None:
+            pass
+
+    async def refresh(root: Path, write: Any = None) -> list[str]:
+        return []
+
+    def compile_bundle(**kwargs: Any) -> Any:
+        raise AdoptedStateRejected("state.json holds a NUL character")
+
+    monkeypatch.setattr(process_runtime, "ProcessRuntimeProvider", Provider)
+    monkeypatch.setattr(pre_run, "refresh_stale", refresh)
+    monkeypatch.setattr(bundle_author_v2, "author_bundle_v2", compile_bundle)
+    job = SimpleNamespace(agent=SimpleNamespace(secret_refs={}))
+
+    with pytest.raises(RuntimeValidationError) as refused:
+        asyncio.run(validate_once(job, tmp_path, authoring, secrets_path=secrets, local_runtime=True))
+
+    assert refused.value.phase == "environment"
+    assert [diagnostic.code for diagnostic in refused.value.diagnostics] == [adopted_state.INVALID]
+    assert str(refused.value).startswith(f"validating_environment/{adopted_state.INVALID}: state.json holds a NUL")
+
+
+def test_the_data_free_review_counts_no_carried_collection_as_a_business_table(tmp_path: Path) -> None:
+    from fi.alk.harness import source_data_invariants
+
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "agent.py").write_text("STATE = {}\n", encoding="utf-8")
+    authoring = tmp_path / "authoring"
+    authoring.mkdir()
+    (authoring / "state.json").write_text(json.dumps(REFUND_STATE), encoding="utf-8")
+    (authoring / "contract.json").write_text(json.dumps({"data_store": {"kind": "in_process"}}), encoding="utf-8")
+
+    class World:
+        def __init__(self, extra: dict[str, Any]) -> None:
+            self.extra = extra
+
+        def state(self) -> dict[str, Any]:
+            return {**copy.deepcopy(REFUND_STATE), **self.extra}
+
+    checks = asyncio.run(source_data_invariants.author_invariants(source, authoring, World({}), reuse_only=True))
+
+    assert checks == []
+    evidence = json.loads((authoring / source_data_invariants.ARTIFACT).read_text(encoding="utf-8"))
+    assert evidence["status"] == "not_applicable"
+    # A table that is not one of them still needs its review.
+    (authoring / source_data_invariants.ARTIFACT).unlink()
+    with pytest.raises(RuntimeValidationError, match="business tables"):
+        asyncio.run(
+            source_data_invariants.author_invariants(source, authoring, World({"invoices": []}), reuse_only=True)
+        )
+
+
+def _carried_source() -> SourceModel:
+    def column(name: str, logical_type: LogicalType, native: str, *, nullable: bool = False) -> SourceColumn:
+        return SourceColumn(name=name, logical_type=logical_type, native_type=native, nullable=nullable, has_default=False)
+
+    return SourceModel.create(
+        source_digest="sha256:" + "e" * 64,
+        engine="postgres",
+        tables=(
+            SourceTable(
+                name="meta",
+                columns=(column("k", LogicalType.STRING, "text"), column("v", LogicalType.STRING, "text", nullable=True)),
+                primary_key=("k",),
+            ),
+            SourceTable(
+                name="orders",
+                columns=(
+                    column("_id", LogicalType.STRING, "text"),
+                    column("_ord", LogicalType.INTEGER, "bigint"),
+                    column("doc", LogicalType.JSON, "jsonb", nullable=True),
+                ),
+                primary_key=("_id",),
+            ),
+        ),
+    )
+
+
+def test_a_repaired_world_keeps_the_carried_collections_out_of_world_sqlite(tmp_path: Path) -> None:
+    authoring = _authoring(tmp_path, state={"orders": {"NW-5003": {"total": 1}}})
+    source = _carried_source()
+    with closing(sqlite3.connect(authoring / "world.sqlite")) as connection:
+        [meta] = import_sqlite_world(connection, source, validate=False).world.tables
+    [region] = meta.rows
+
+    def world(v: str, total: int) -> WorldIR:
+        changed = WorldRow(identity=region.identity, values={**region.values, "v": WorldValue.present(LogicalType.STRING, v)})
+        order = WorldRow(
+            identity="row-orders",
+            values={
+                "_id": WorldValue.present(LogicalType.STRING, "NW-5003"),
+                "_ord": WorldValue.present(LogicalType.INTEGER, 0),
+                "doc": WorldValue.present(LogicalType.JSON, {"total": total}),
+            },
+        )
+        return WorldIR.create(
+            source_model_fingerprint=source.fingerprint,
+            tables=(WorldTable(source_name="meta", rows=(changed,)), WorldTable(source_name="orders", rows=(order,))),
+        )
+
+    before = world("eu", 1)
+    stored = _stored_in_world(authoring, world("us", 1), source, before=before)
+
+    # The repair to the world's own table is written; the carried collection is not, and still reads from state.json.
+    assert _tables(authoring / "world.sqlite") == {"meta"}
+    with closing(sqlite3.connect(authoring / "world.sqlite")) as connection:
+        assert connection.execute("SELECT v FROM meta").fetchall() == [("us",)]
+    assert adopted_state.carried_collections(authoring) == {"orders"}
+    # The IR still holds it, as the seed does.
+    assert stored == world("us", 1)
+
+    # A repair that changes the carried state is not the repair's to make: refused, nothing written.
+    held = (authoring / "world.sqlite").read_bytes()
+    with pytest.raises(RepairPatchRejected):
+        _stored_in_world(authoring, world("eu", 2), source, before=world("us", 1))
+    assert (authoring / "world.sqlite").read_bytes() == held
+
+
+def test_a_local_run_of_a_bundle_with_scenarios_left_out_is_refused_before_a_run_folder_or_runtime(
+    tmp_path: Path,
+) -> None:
+    import inspect
+
+    from fi.alk.harness import local_certified_runtime as local
+
+    bundle = tmp_path / "bundle"
+    bundle.mkdir()
+    # Nothing left out, nothing refused.
+    local._refuse_excluded(bundle)
+
+    checked = adopted_state.Exclusion("a", "a", ("refund_recorded",))
+    written = adopted_state.Exclusion("b", "b", (), ("orders",))
+    for items, code in (
+        ([checked], adopted_state.CHECK_UNSUPPORTED),
+        ([written], adopted_state.WRITE_UNSUPPORTED),
+        ([checked, written], adopted_state.CHECK_UNSUPPORTED),
+    ):
+        adopted_state.write_excluded(bundle, items)
+        with pytest.raises(local.LocalCertifiedRunError) as refused:
+            local._refuse_excluded(bundle)
+        assert (refused.value.domain, refused.value.code, refused.value.completed_scenarios) == ("environment", code, 0)
+        assert str(refused.value) == adopted_state.refusal({item.scenario_key: item for item in items})
+    (bundle / adopted_state.EXCLUDED_FILE).write_text("{not json", encoding="utf-8")
+    with pytest.raises(local.LocalCertifiedRunError) as unreadable:
+        local._refuse_excluded(bundle)
+    assert unreadable.value.code == adopted_state.INVALID
+    # Asked before the run folder is made and before the pool starts.
+    body = inspect.getsource(local.run_local_certified)
+    assert body.index("_refuse_excluded(bundle_dir)") < body.index("runs.mkdir(") < body.index("pool.start()")

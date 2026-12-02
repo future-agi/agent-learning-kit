@@ -94,7 +94,17 @@ class CertificationNotice(BaseModel):
     code: str = Field(min_length=1)
     scenario: str = Field(min_length=1)
     checks: tuple[str, ...] = ()
+    # The carried collections the scenario's setup writes, when that is why it was left out.
+    writes: tuple[str, ...] = ()
     message: str = Field(min_length=1)
+
+    @model_serializer(mode="wrap")
+    def _without_unrecorded_writes(self, handler: Any) -> Any:
+        # A notice for code checks alone keeps the form and fingerprint it had before writes were noticed.
+        data = handler(self)
+        if not self.writes and isinstance(data, dict):
+            data.pop("writes", None)
+        return data
 
 
 class CertificationChecks(BaseModel):

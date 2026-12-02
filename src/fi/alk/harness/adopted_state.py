@@ -1,22 +1,27 @@
 """Scenarios a world that keeps its data in the agent's own state cannot be graded on yet.
 
 A builder that adopts the agent's in-memory state freezes it as ``state.json`` beside the world. A
-hosted run reads the world back from its database as rows; the build seals how each carried
-collection was shaped (``SHAPES_FILE``), so a hosted world hands setup and ready the same mappings
-keyed by id the authoring world does. Until checks can be proved on the hosted world, a scenario
-with any code check is left out of the validated set and says so; scenarios judged on the call
-itself are unaffected.
+hosted run reads the world back from its database as rows; the build carries each collection as one
+row per record or value (``KEY_COLUMN``, ``ORDER_COLUMN``, ``DOC_COLUMN``) and seals how it was shaped
+(``SHAPES_FILE``), so a hosted world hands setup and ready the same mappings keyed by id, in the same
+order, the authoring world does. Carried collections are read-only on a hosted world. Until checks
+can be proved on the hosted world, a scenario with any code check, or whose setup writes a carried
+collection, is left out of the validated set and says so; scenarios judged on the call itself are
+unaffected.
 
 Kept free of heavy imports: the scenario index, the hosted run and the build all read it.
 """
 
 from __future__ import annotations
 
+import ast
 import json
 import logging
+import sqlite3
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Collection, Iterable, Mapping, Sequence
 
 # What the agent's own state is frozen as, in an authoring folder.
 STATE_FILE = "state.json"
@@ -26,12 +31,14 @@ EXCLUDED_FILE = "excluded-scenarios.json"
 # How each collection the frozen state carried into the hosted seed reads back, in the bundle's
 # ``seed`` folder beside the seed it describes. A file of the bundle, so the bundle's digest covers
 # it: which tables a hosted world gives back keyed by id cannot change without changing the bundle.
+# Version 2 is the one-row-per-record encoding below; a record of any other version is refused.
 SHAPES_FILE = "adopted-state-shapes.json"
-SHAPES_VERSION = 1
-# The column a keyed collection's key is carried in (`InProcessStore.ID`).
+SHAPES_VERSION = 2
+# A carried table's columns: the key of a keyed collection's record (`InProcessStore.ID`), the
+# position the record or value was written at, and the record or value itself, as JSON.
 KEY_COLUMN = "_id"
-# The column a plain value is carried in (`InProcessStore._rows`).
-VALUE_COLUMN = "value"
+ORDER_COLUMN = "_ord"
+DOC_COLUMN = "doc"
 # A collection's shape: records keyed by id, plain values keyed by id, a list of records, a list of
 # plain values, or one plain value.
 KEYED = "keyed"
@@ -42,10 +49,14 @@ SCALAR = "scalar"
 KINDS = frozenset({KEYED, KEYED_VALUES, ROWS, VALUES, SCALAR})
 
 CHECK_UNSUPPORTED = "adopted_state_check_unsupported"
+WRITE_UNSUPPORTED = "adopted_state_write_unsupported"
 NOT_HOSTED = "adopted_state_not_hosted"
 INVALID = "adopted_state_invalid"
+# The codes a scenario left out of the validated set is noticed with.
+EXCLUSION_CODES = frozenset({CHECK_UNSUPPORTED, WRITE_UNSUPPORTED})
 
 UNSUPPORTED_TEXT = "code-checked scenarios are not supported on adopted-state worlds yet"
+WRITE_TEXT = "carried collections are read-only on hosted worlds"
 
 # The largest frozen state a build will carry into the hosted seed, and the most it will hold.
 MAX_STATE_BYTES = 4 * 1024 * 1024
@@ -56,6 +67,9 @@ MAX_COLUMNS = 128
 # so a carried collection past it would read in authoring and be missing on hosted. Kept equal to that cap.
 MAX_COLLECTION_ROWS = 5000
 MAX_DEPTH = 64
+
+# The world handle's verbs that write a collection, named first by setup code.
+_WRITE_VERBS = frozenset({"put", "change", "drop"})
 
 _log = logging.getLogger(__name__)
 
@@ -70,28 +84,37 @@ class AdoptedStateError(ValueError):
 
 @dataclass(frozen=True)
 class Exclusion:
-    """One scenario left out of the validated set, with the code checks that put it there."""
+    """One scenario left out of the validated set: the code checks, and the carried collections its setup writes,
+    that put it there."""
 
     scenario_key: str
     name: str
     checks: tuple[str, ...]
+    writes: tuple[str, ...] = ()
+
+    @property
+    def code(self) -> str:
+        return CHECK_UNSUPPORTED if self.checks else WRITE_UNSUPPORTED
 
     @property
     def message(self) -> str:
-        return (
-            f"{self.scenario_key} is excluded: its checks ({', '.join(self.checks)}) read the world's "
-            f"state; {UNSUPPORTED_TEXT}"
-        )
+        reasons = []
+        if self.checks:
+            reasons.append(f"its checks ({', '.join(self.checks)}) read the world's state; {UNSUPPORTED_TEXT}")
+        if self.writes:
+            reasons.append(f"its setup writes {', '.join(self.writes)}; {WRITE_TEXT}")
+        return f"{self.scenario_key} is excluded: " + "; ".join(reasons)
 
     @property
     def limitation(self) -> str:
-        return f"{CHECK_UNSUPPORTED}: {self.message}"
+        return f"{self.code}: {self.message}"
 
     def notice(self) -> dict[str, Any]:
         return {
-            "code": CHECK_UNSUPPORTED,
+            "code": self.code,
             "scenario": self.scenario_key,
             "checks": list(self.checks),
+            **({"writes": list(self.writes)} if self.writes else {}),
             "message": self.message,
         }
 
@@ -100,7 +123,8 @@ class Exclusion:
             "scenario_key": self.scenario_key,
             "name": self.name,
             "checks": list(self.checks),
-            "code": CHECK_UNSUPPORTED,
+            **({"writes": list(self.writes)} if self.writes else {}),
+            "code": self.code,
             "message": self.message,
         }
 
@@ -110,8 +134,62 @@ def is_adopted(authoring: Path) -> bool:
     return (Path(authoring) / STATE_FILE).is_file()
 
 
-def excluded_scenarios(root: Path) -> list[Exclusion]:
-    """Every scenario under ``root`` with a code check, in folder order.
+def carried_collections(authoring: Path) -> frozenset[str]:
+    """The collections of ``authoring``'s frozen state a hosted seed carries as tables of their own: every one but
+    those a table of the authoring ``world.sqlite`` already holds, which wins, as the build has it. Empty when there
+    is no frozen state, or none that can be read: the build refuses that on its own."""
+    authoring = Path(authoring)
+    path = authoring / STATE_FILE
+    try:
+        if not path.is_file() or path.stat().st_size > MAX_STATE_BYTES:
+            return frozenset()
+        state = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return frozenset()
+    # A state that is not a mapping is the one collection ``state``, as the build carries it.
+    names = {str(name) for name in state} if isinstance(state, dict) else (set() if state is None else {"state"})
+    world = authoring / "world.sqlite"
+    if names and world.is_file():
+        try:
+            with closing(sqlite3.connect(f"file:{world}?mode=ro", uri=True)) as connection:
+                names -= {
+                    str(name) for (name,) in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")
+                }
+        except sqlite3.Error:
+            # A world that cannot be read shadows nothing: every collection counts as carried.
+            pass
+    return frozenset(names)
+
+
+def setup_writes(source: str, carried: Collection[str]) -> tuple[str, ...]:
+    """The carried collections ``source`` writes by name: each ``put``, ``change`` or ``drop`` call whose collection
+    is a string naming one. A call whose collection is computed cannot be told here; a hosted world refuses it when it
+    runs (`WRITE_UNSUPPORTED`). Source that does not parse names none: loading it fails on its own."""
+    if not carried or not source:
+        return ()
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return ()
+    found: set[str] = set()
+    for node in ast.walk(tree):
+        if not (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr in _WRITE_VERBS
+        ):
+            continue
+        named = node.args[0] if node.args else next(
+            (keyword.value for keyword in node.keywords if keyword.arg == "collection"), None
+        )
+        if isinstance(named, ast.Constant) and isinstance(named.value, str) and named.value in carried:
+            found.add(named.value)
+    return tuple(sorted(found))
+
+
+def excluded_scenarios(root: Path, carried: Collection[str] = ()) -> list[Exclusion]:
+    """Every scenario under ``root`` with a code check, or whose setup writes one of the ``carried`` collections
+    (`setup_writes`), in folder order.
 
     The definition of judged-only is the proof's own (`prove.judged_only`): a scenario with no
     deterministic check. Any code check counts as a world-state check here. Fails closed: a
@@ -141,6 +219,7 @@ def excluded_scenarios(root: Path) -> list[Exclusion]:
             raise AdoptedStateError(f"scenario {folder.name} cannot be read: {type(exc).__name__}") from exc
         if scenario is None:
             raise AdoptedStateError(f"scenario {folder.name} has no scenario.json")
+        writes = setup_writes(scenario.setup_code, carried)
         if judged_only(scenario, catalogue):
             # A run grades every `checks/<goal>.py` it finds, whatever the catalogue says: a check file the catalogue
             # does not settle in code would be graded on a scenario counted as judged-only.
@@ -152,12 +231,17 @@ def excluded_scenarios(root: Path) -> list[Exclusion]:
                     f"scenario {folder.name} has check files the catalogue does not settle in code "
                     f"({', '.join(stray)}); save the scenario again"
                 )
-            continue
+            if not writes:
+                continue
+            checks: tuple[str, ...] = ()
+        else:
+            checks = tuple(name for name, _source in checks_for(scenario, catalogue))
         found.append(
             Exclusion(
                 scenario_key=scenario.scenario_key or folder.name,
                 name=scenario.name,
-                checks=tuple(name for name, _source in checks_for(scenario, catalogue)),
+                checks=checks,
+                writes=writes,
             )
         )
     return found
@@ -187,34 +271,34 @@ def read_excluded(root: Path, *, required: bool = False) -> list[Exclusion]:
                 scenario_key=str(item["scenario_key"]),
                 name=str(item.get("name") or ""),
                 checks=tuple(str(check) for check in item["checks"]),
+                writes=tuple(str(written) for written in item.get("writes") or ()),
             )
             for item in items
         ]
-    except (OSError, ValueError, KeyError, TypeError) as exc:
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
         raise AdoptedStateError(f"{EXCLUDED_FILE} cannot be read: {type(exc).__name__}") from exc
 
 
 def exclusion_markers(root: Path) -> dict[str, dict[str, Any]]:
-    """What the scenario index adds to an excluded scenario's entry, by key and by name. Empty when
-    ``root`` holds no exclusions, so an index for any other world is unchanged."""
+    """What the scenario index adds to an excluded scenario's entry, by scenario key only: a name can be given to
+    another scenario after a rename. Empty when ``root`` holds no exclusions, so an index for any other world is
+    unchanged."""
     try:
         items = read_excluded(Path(root) / "generic-harness")
     except AdoptedStateError as exc:
         # Every index writer calls this, so the index is still written; the sealed record still refuses the runs.
         _log.warning("scenario index written without exclusion markers: %s", exc)
         return {}
-    markers: dict[str, dict[str, Any]] = {}
-    for item in items:
-        marker = {
+    return {
+        item.scenario_key: {
             "excluded": True,
-            "excluded_reason": CHECK_UNSUPPORTED,
+            "excluded_reason": item.code,
             "excluded_checks": list(item.checks),
+            **({"excluded_writes": list(item.writes)} if item.writes else {}),
             "notice": item.message,
         }
-        markers[item.scenario_key] = marker
-        if item.name:
-            markers.setdefault(item.name, marker)
-    return markers
+        for item in items
+    }
 
 
 def key_of(scenario: Any) -> str:
@@ -238,20 +322,24 @@ def split(scenarios: Iterable[Any], excluded: Sequence[Exclusion]) -> tuple[list
 
 def refusal(selected: Mapping[str, Exclusion]) -> str:
     """Why a run that asks for these scenarios is refused."""
+    codes = sorted({item.code for item in selected.values()})
     return (
-        f"{CHECK_UNSUPPORTED}: "
+        ", ".join(codes)
+        + ": "
         + "; ".join(item.message for _key, item in sorted(selected.items()))
-        + ". Select scenarios judged on the call itself."
+        + ". Select scenarios judged on the call itself"
+        + (" whose setup writes no carried collection" if WRITE_UNSUPPORTED in codes else "")
+        + "."
     )
 
 
 def shape_of(group: Any) -> dict[str, str]:
-    """How one collection of the frozen state reads back from the rows `InProcessStore._rows` makes of it.
+    """How one collection of the frozen state reads back.
 
     Per collection, never per record: changed records leave it as it was. An empty collection reads back
     as records (``{}`` keyed, ``[]`` a list). A collection that mixes records with plain values, or a keyed
-    record that carries its own ``_id`` field (the column its key travels in), could not be read back as it
-    was written, so it is refused rather than guessed at."""
+    record that carries its own ``_id`` field (the name the authoring world gives its key in a record's row),
+    has no one shape to read back in, so it is refused rather than guessed at."""
     if isinstance(group, dict):
         records = [value for value in group.values() if isinstance(value, dict)]
         if records and len(records) != len(group):
@@ -260,7 +348,7 @@ def shape_of(group: Any) -> dict[str, str]:
             )
         if any(KEY_COLUMN in record for record in records):
             raise AdoptedStateError(
-                f"has a record with its own {KEY_COLUMN} field, the column its key is carried in"
+                f"has a record with its own {KEY_COLUMN} field, the name its key is given in its row"
             )
         return {"kind": KEYED if records or not group else KEYED_VALUES}
     if isinstance(group, list):
@@ -302,35 +390,61 @@ def read_shapes(seed: Path) -> dict[str, dict[str, str]] | None:
 def read_back(table: str, rows: Sequence[Mapping[str, Any]], shape: Mapping[str, str]) -> Any:
     """One carried collection as the authoring world gives it, from the rows the hosted database holds.
 
-    A keyed collection is ``{key: record}``, with the key column taken out of each record exactly once (a
-    record cannot carry a field of that name: `shape_of` refuses it). A row with no key, or two rows under
-    one key, is an error rather than one of them silently winning; so is more than one row for one value."""
+    Each row holds one record or value in ``DOC_COLUMN``, exactly as written, at its position in
+    ``ORDER_COLUMN``; the rows are read in that order, whatever order the database gives them in. A keyed
+    collection is ``{key: record}`` with the key from ``KEY_COLUMN``, a list is its records or values, and one
+    value is that value. A row with no key, position or record, or two rows under one key or at one position, is
+    an error rather than one of them silently winning; so is more than one row for one value."""
     kind = shape["kind"]
-    if kind == ROWS:
-        return list(rows)
-    if kind == VALUES:
-        return [row.get(VALUE_COLUMN) for row in rows]
-    if kind == SCALAR:
-        if len(rows) > 1:
-            raise AdoptedStateError(f"{table[:40]!r} holds one value, but the database holds {len(rows)} rows for it")
-        return rows[0].get(VALUE_COLUMN) if rows else None
-    held: dict[Any, Any] = {}
+    keyed = kind in (KEYED, KEYED_VALUES)
+    keys: set[Any] = set()
+    placed: dict[int, Mapping[str, Any]] = {}
     for row in rows:
-        key = row.get(KEY_COLUMN)
-        if key is None:
-            raise AdoptedStateError(f"{table[:40]!r} is keyed by {KEY_COLUMN}, but a row has none")
-        if key in held:
-            raise AdoptedStateError(f"{table[:40]!r} is keyed by {KEY_COLUMN}, but more than one row has the same one")
-        record = {column: value for column, value in row.items() if column != KEY_COLUMN}
-        held[key] = record.get(VALUE_COLUMN) if kind == KEYED_VALUES else record
-    return held
+        if keyed:
+            key = row.get(KEY_COLUMN)
+            if key is None:
+                raise AdoptedStateError(f"{table[:40]!r} is keyed by {KEY_COLUMN}, but a row has none")
+            if key in keys:
+                raise AdoptedStateError(
+                    f"{table[:40]!r} is keyed by {KEY_COLUMN}, but more than one row has the same one"
+                )
+            keys.add(key)
+        position = row.get(ORDER_COLUMN)
+        if not isinstance(position, int) or isinstance(position, bool):
+            raise AdoptedStateError(f"{table[:40]!r} is ordered by {ORDER_COLUMN}, but a row has none")
+        if position in placed:
+            raise AdoptedStateError(
+                f"{table[:40]!r} is ordered by {ORDER_COLUMN}, but more than one row has the same one"
+            )
+        if DOC_COLUMN not in row:
+            raise AdoptedStateError(f"{table[:40]!r} holds each record in {DOC_COLUMN}, but a row has none")
+        placed[position] = row
+    ordered = [placed[position] for position in sorted(placed)]
+    if kind == SCALAR:
+        if len(ordered) > 1:
+            raise AdoptedStateError(
+                f"{table[:40]!r} holds one value, but the database holds {len(ordered)} rows for it"
+            )
+        return ordered[0][DOC_COLUMN] if ordered else None
+    if keyed:
+        return {row[KEY_COLUMN]: row[DOC_COLUMN] for row in ordered}
+    return [row[DOC_COLUMN] for row in ordered]
 
 
 def not_hosted_message(excluded: Sequence[Exclusion]) -> str:
     """The one line a build with nothing left to validate fails with, keys first."""
     keys = ", ".join(item.scenario_key for item in excluded)
+    reasons = [
+        *([UNSUPPORTED_TEXT] if any(item.checks for item in excluded) else []),
+        *([WRITE_TEXT] if any(item.writes for item in excluded) else []),
+    ]
+    details = "".join(
+        f". {label}: " + "; ".join(f"{item.scenario_key}: {', '.join(getattr(item, field))}" for item in held)
+        for label, field in (("Checks", "checks"), ("Writes", "writes"))
+        if (held := [item for item in excluded if getattr(item, field)])
+    )
     return (
         f"validating_environment/{NOT_HOSTED}: all {len(excluded)} scenarios are excluded ({keys}); "
-        f"{UNSUPPORTED_TEXT}. Checks: "
-        + "; ".join(f"{item.scenario_key}: {', '.join(item.checks)}" for item in excluded)
+        + "; ".join(reasons)
+        + details
     )

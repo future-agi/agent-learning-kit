@@ -39,7 +39,7 @@ from . import (
 )
 from .contract import AgentContract
 from .prove import JUDGED_CODES
-from .world.errors import WorldStateInvalid
+from .world.errors import WorldStateInvalid, state_invalid_code
 from .world.snapshot import world_state_digest
 from .catalogue import load_catalogue
 from .certification import CheckStatus
@@ -160,13 +160,15 @@ def _adopted_state_error(exc, *, code: str | None = None) -> "RuntimeValidationE
 
 def _state_invalid_error(failure, where: str) -> "RuntimeValidationError | None":
     """The environment-owned failure when a setup or ready phase stopped because a collection the world carries from
-    the agent's own frozen state could not be read back in its authored shape (`WorldStateInvalid`); None for any other
-    phase failure. Typed `adopted_state_invalid`, so no scenario repair runs."""
+    the agent's own frozen state could not be read back in its authored shape, or was written (`WorldStateInvalid`);
+    None for any other phase failure. Typed with the code the message starts with (`adopted_state_invalid` or
+    `adopted_state_write_unsupported`), so no scenario repair runs."""
     from . import adopted_state
 
-    if failure.code != "world_unavailable" or not failure.message.startswith(f"{WorldStateInvalid.code}:"):
+    code = state_invalid_code(failure.message) if failure.code == "world_unavailable" else None
+    if code is None:
         return None
-    return _adopted_state_error(adopted_state.AdoptedStateError(f"{where}: {failure.message}"))
+    return _adopted_state_error(adopted_state.AdoptedStateError(f"{where}: {failure.message}", code))
 
 
 def _exclusion_counts(authoring: Path, validated: int) -> dict:
@@ -209,7 +211,7 @@ def _adopted_exclusions(bundle: Path, authoring: Path, scenarios) -> tuple[list,
     except adopted_state.AdoptedStateError as exc:
         raise _adopted_state_error(exc) from exc
     for item in excluded:
-        print(f"runtime validation: {adopted_state.CHECK_UNSUPPORTED}: {item.message}", flush=True)
+        print(f"runtime validation: {item.limitation}", flush=True)
     if scenarios and not gradable:
         raise _adopted_state_error(
             adopted_state.AdoptedStateError(
@@ -536,16 +538,22 @@ def _generic_candidate_hash(source: Path, authoring: Path) -> str:
 
 
 def _stored_in_world(
-    authoring: Path, world: WorldIR, source: SourceModel
+    authoring: Path, world: WorldIR, source: SourceModel, *, before: WorldIR | None = None
 ) -> WorldIR:
     """Keep a repaired World IR in world.sqlite, the world the environment is known by.
 
     Returns the world as it imports back, so the IR stays exactly what world.sqlite
     holds. A repair SQLite cannot hold as it seeds is rejected and nothing is written.
+
+    A world that keeps its data in the agent's own state seeds the collections it carries from ``state.json``, never
+    from world.sqlite: written there, a carried table would shadow the state it came from. Those tables are left out
+    of what is written and come back as the IR held them. A repair that changes one of them (against ``before``, the
+    IR it was applied to) is rejected: the carried state is the agent's, not the repair's.
     """
     import sqlite3
     from contextlib import closing
 
+    from . import adopted_state
     from .repair_patch import RepairPatchRejected
     from .world_import.sqlite import (
         import_sqlite_world,
@@ -556,6 +564,17 @@ def _stored_in_world(
     path = authoring / "world.sqlite"
     if not path.is_file():
         return world
+    carried_names = adopted_state.carried_collections(authoring)
+    carried = tuple(table for table in world.tables if table.source_name in carried_names)
+    if carried:
+        if before is not None and carried != tuple(
+            table for table in before.tables if table.source_name in carried_names
+        ):
+            raise RepairPatchRejected("repair_patch_not_storable")
+        world = type(world).create(
+            source_model_fingerprint=world.source_model_fingerprint,
+            tables=tuple(table for table in world.tables if table.source_name not in carried_names),
+        )
     with closing(sqlite3.connect(path)) as connection:
         try:
             connection.execute("BEGIN IMMEDIATE")
@@ -570,6 +589,11 @@ def _stored_in_world(
             connection.commit()
         else:
             connection.rollback()
+    if carried:
+        stored = type(stored).create(
+            source_model_fingerprint=stored.source_model_fingerprint,
+            tables=(*stored.tables, *carried),
+        )
     return stored
 
 
@@ -1671,7 +1695,7 @@ async def validate_once(
             from . import adopted_state
 
             typed = _adopted_state_error(
-                adopted_state.AdoptedStateError(str(exc).removeprefix(f"{WorldStateInvalid.code}: "))
+                adopted_state.AdoptedStateError(str(exc).removeprefix(f"{exc.code}: "), exc.code)
             )
             validation_error = RuntimeValidationError(
                 typed.phase,
@@ -2756,6 +2780,7 @@ async def _validate_and_repair(
                                     },
                                 ),
                                 source_model,
+                                before=world_ir,
                             )
                         except RepairPatchRejected as rejected:
                             print(

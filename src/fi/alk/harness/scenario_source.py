@@ -108,7 +108,6 @@ class ExcludedScenarioSelected(ScenarioDocumentInvalid):
     code = "adopted_state_check_unsupported"
 
 
-
 def _is_docstring(node: ast.stmt) -> bool:
     return (
         isinstance(node, ast.Expr)
@@ -958,7 +957,11 @@ def _scenarios_for_execution_manifest(
     if left_out:
         from . import adopted_state
 
-        raise ExcludedScenarioSelected(adopted_state.refusal(left_out))
+        refused = ExcludedScenarioSelected(adopted_state.refusal(left_out))
+        if {item.code for item in left_out.values()} == {adopted_state.WRITE_UNSUPPORTED}:
+            # Left out only for what their setup writes: said with that code.
+            refused.code = adopted_state.WRITE_UNSUPPORTED
+        raise refused
     by_key = {scenario.scenario_key: scenario for scenario in scenarios}
     execution_keys: set[str] = set()
     selected: list[_CompiledScenario] = []

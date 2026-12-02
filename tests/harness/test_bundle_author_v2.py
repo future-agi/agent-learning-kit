@@ -5840,6 +5840,124 @@ def test_the_record_of_which_carried_tables_are_keyed_is_inside_the_bundle_seal(
     assert (unlisted.value.code, unlisted.value.message) == ("bundle_file_unlisted", record)
 
 
+def _adopted_state_build(tmp_path: Path):
+    """A chat target whose world keeps its data in the agent's own state, built: one scenario settled in code, one
+    judged on the call alone, and one judged on the call whose setup writes a carried collection."""
+    from fi.alk.harness.catalogue import Catalogue, SubGoal, save_catalogue
+    from fi.alk.harness.folder import write_folder
+    from fi.alk.harness.scenario import Scenario
+
+    source = tmp_path / "chat-agent"
+    source.mkdir()
+    (source / "agent.py").write_text("print('agent')\n", encoding="utf-8")
+    (source / "customer_tools.py").write_text(
+        "def lookup_account(email):\n    return {'email': email}\n", encoding="utf-8"
+    )
+    authoring = tmp_path / "authoring"
+    authoring.mkdir()
+    contract = {
+        "modality": "chat",
+        "runtime": {
+            "language": "python",
+            "interface": {"kind": "openai_chat", "protocol": "openai", "include_tools": False},
+        },
+        "tools": [{"name": "lookup_account", "args": ["email"]}],
+        "tool_entrypoints": [_tool_entry("lookup_account")],
+    }
+    (authoring / "contract.json").write_text(json.dumps(contract), encoding="utf-8")
+    catalogue = Catalogue(
+        sub_goals=[
+            SubGoal(name="works", check="def check(world, calls):\n    return None\n"),
+            SubGoal(name="explained", judged="The agent explained its answer."),
+        ]
+    )
+    save_catalogue(catalogue, authoring)
+    for scenario in (
+        Scenario(name="one", instruction="Test one", sub_goals=["works"]),
+        Scenario(name="two", instruction="Test two", sub_goals=["explained"]),
+        Scenario(
+            name="three",
+            instruction="Test three",
+            sub_goals=["explained"],
+            setup_code="def setup(world):\n    world.put('orders', {'_id': 'NW-9', 'total': 2})\n",
+        ),
+    ):
+        write_folder(scenario, catalogue, authoring)
+    database = sqlite3.connect(authoring / "world.sqlite")
+    try:
+        database.execute("CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT)")
+        database.execute("INSERT INTO meta VALUES ('region', 'eu')")
+        database.commit()
+    finally:
+        database.close()
+    (authoring / "state.json").write_text(
+        json.dumps({"orders": {"NW-5003": {"total": 1}}, "tags": ["vip", 3]}), encoding="utf-8"
+    )
+    manifest = author_bundle_v2(
+        source=source,
+        job=_job(connector="http", scenario_count=3),
+        authoring=authoring,
+        output=authoring / "environment-bundle",
+    )
+    return authoring, manifest
+
+
+def test_a_bundle_built_from_an_adopted_state_folder_carries_the_state_and_leaves_out_what_it_cannot_grade(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness import adopted_state
+
+    authoring, manifest = _adopted_state_build(tmp_path)
+    bundle = authoring / "environment-bundle"
+
+    assert {"state.json", adopted_state.EXCLUDED_FILE} <= set(manifest.provenance.adopted_files)
+    left_out = {item.name: item for item in adopted_state.read_excluded(bundle, required=True)}
+    assert sorted(left_out) == ["one", "three"]
+    assert (left_out["one"].code, left_out["one"].checks) == (adopted_state.CHECK_UNSUPPORTED, ("works",))
+    assert (left_out["three"].code, left_out["three"].writes) == (adopted_state.WRITE_UNSUPPORTED, ("orders",))
+    # The state is in the seed, one row per record or value, with how each collection reads back beside it.
+    assert adopted_state.read_shapes(bundle / "seed") == {"orders": {"kind": "keyed"}, "tags": {"kind": "values"}}
+    seed = (bundle / "seed" / "world.sql").read_text(encoding="utf-8")
+    assert (
+        'CREATE TABLE IF NOT EXISTS "orders" ("_id" text PRIMARY KEY, "_ord" bigint NOT NULL, "doc" jsonb);'
+        in seed
+    )
+    assert """INSERT INTO "orders" ("_id", "_ord", "doc") VALUES ('NW-5003', 0, '{"total": 1}');""" in seed
+    assert """INSERT INTO "tags" ("_ord", "doc") VALUES (0, '"vip"');""" in seed
+    assert """INSERT INTO "tags" ("_ord", "doc") VALUES (1, '3');""" in seed
+    assert seed.index('CREATE TABLE IF NOT EXISTS "meta"') < seed.index('CREATE TABLE IF NOT EXISTS "orders"')
+    # Both records are sealed with the bundle.
+    assert seal_bundle_v2(manifest) == manifest.digest
+    assert {f"seed/{adopted_state.SHAPES_FILE}", adopted_state.EXCLUDED_FILE} <= {
+        record.path for record in manifest.files
+    }
+
+
+def test_a_reseal_of_a_sql_seeded_world_that_no_longer_keeps_its_state_is_refused_with_the_bundle_left_as_sealed(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness import adopted_state
+    from fi.alk.harness.bundle_author_v2 import AdoptedStateRejected
+
+    authoring, manifest = _adopted_state_build(tmp_path)
+    bundle = authoring / "environment-bundle"
+    assert (bundle / "seed" / "world.sql").is_file()
+    assert (bundle / adopted_state.EXCLUDED_FILE).is_file()
+    (authoring / "state.json").unlink()
+
+    # A reseal cannot take the carried collections out of a SQL seed: dropping only the exclusions would seal the
+    # scenarios left out for them as validated against a world that still carries them.
+    with pytest.raises(AdoptedStateRejected, match="build the environment again") as refused:
+        reseal_scenarios(authoring)
+
+    assert refused.value.code == adopted_state.INVALID
+    sealed = load_bundle_v2(bundle)
+    assert sealed.digest == manifest.digest
+    assert (bundle / adopted_state.EXCLUDED_FILE).is_file()
+    assert adopted_state.read_shapes(bundle / "seed") == {"orders": {"kind": "keyed"}, "tags": {"kind": "values"}}
+    assert sorted(item.name for item in adopted_state.read_excluded(bundle, required=True)) == ["one", "three"]
+
+
 @pytest.mark.parametrize("persisted", [False, True])
 def test_a_reseal_compiles_the_tool_a_contract_edit_adds(
     tmp_path: Path, persisted: bool
