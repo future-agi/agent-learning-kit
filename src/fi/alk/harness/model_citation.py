@@ -14,6 +14,7 @@ and every check of a line costs at most a few passes over it.
 from __future__ import annotations
 
 import ast
+import codecs
 import functools
 import html
 import heapq
@@ -29,7 +30,7 @@ from typing import Iterator
 from .backends.files import secret_text
 from .contract import AgentContract
 from .credentials import secret_name
-from .python_source import parsed
+from .python_source import LARGEST_PARSED_MODULE, parsed, source_encoding
 from .runtime_selection import charged_path
 from .source_folder import is_within
 from ..providers.agent import LONGEST_SETTING, _redact_text, is_a_setting_name
@@ -1302,10 +1303,21 @@ _PLAIN = re.compile(r"metavar[ \t]*=[ \t]*[rRuU]{0,2}([\"'])([^\"'\\\n]*)\1")
 
 
 def _python_tree(raw: bytes) -> ast.Module | None:
-    """The file's syntax tree, or None where the file has no metavar= or isn't Python."""
-    if b"metavar" not in raw:
+    """The file's syntax tree, or None where the file has no metavar=, is larger than the
+    parser is given, or may not be read as Python reads it."""
+    if b"metavar" not in raw or len(raw) > LARGEST_PARSED_MODULE:
         return None
-    return parsed(raw.decode("utf-8", errors="replace"))
+    # Read only as Python reads it: in UTF-8 however it is spelled, never with a byte-order
+    # mark, which names utf-8-sig.
+    encoding = source_encoding(raw)
+    if encoding is None or codecs.lookup(encoding).name != "utf-8":
+        return None
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    # A lone carriage return ends a line for Python, not for source_lines: the numbers would part.
+    return None if "\r" in text.replace("\r\n", "") else parsed(text)
 
 
 def _head(node: ast.AST) -> list[ast.AST]:
