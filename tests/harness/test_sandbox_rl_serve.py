@@ -237,6 +237,23 @@ def test_lanes_that_cannot_be_started_are_a_bad_gateway_and_nothing_is_served(bu
     assert built_client.get("/list_environments", headers=AUTH).json() == []
 
 
+def test_a_secret_a_failed_agent_printed_is_not_in_the_bad_gateway_detail_or_the_logs(built_client, monkeypatch, caplog):
+    from fi.alk.harness import lane_releases
+    from fi.alk.harness.process_runtime import ProcessRuntimeError
+
+    async def refuse(bundle_root, source, work, *, instances, secrets):
+        # What `process_runtime` puts in the message of a process that never came up: its last output.
+        raise ProcessRuntimeError(
+            "depends_on", "depends_on_timeout", "agent: started_check did not pass; last output:\nusing key sk-printed-by-the-agent\n"
+        )
+
+    monkeypatch.setattr(lane_releases, "provision_lanes", refuse)
+    secrets = {"OPENAI_API_KEY": {"purpose": "target_provider", "value": "sk-printed-by-the-agent"}}
+    refused = _serve_built(built_client, secrets=secrets)
+    assert refused.status_code == 502 and "started_check did not pass" in refused.json()["detail"]
+    assert "sk-printed-by-the-agent" not in refused.text and "sk-printed-by-the-agent" not in caplog.text
+
+
 def test_a_compose_bundle_is_refused_before_any_lane_starts(staged_built, tmp_path, monkeypatch):
     import asyncio
     from types import SimpleNamespace

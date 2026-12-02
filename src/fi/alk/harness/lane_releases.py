@@ -43,13 +43,16 @@ import queue
 import shutil
 import threading
 import time
+import traceback
 import uuid
 from concurrent.futures import Future
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Mapping, Sequence
 
 from fi.alk.splits import TEST, TRAIN, Task, category, plan
+
+from fi._diagnostics import sanitize_diagnostic
 
 from .authoring_runtime_validation import _authoring_digest
 from .bundle_releases import (
@@ -130,6 +133,16 @@ class Lanes:
     factory: Any
     work: Path
     bundle: Path
+    # The secrets the agent's processes were started with, as alias -> (purpose, value): what failure text is cleaned of.
+    secrets: Mapping[str, tuple[str, str]] = field(default_factory=dict, repr=False)
+
+
+def redact(text: str, secrets: Mapping[str, tuple[str, str]] | None) -> str:
+    """`text` without the injected secret values, as a hosted run's diagnostics are cleaned (`sanitize_diagnostic`). A failed
+    process's own output reaches a failure's text, and it may print what it was handed."""
+    if not secrets:
+        return text
+    return sanitize_diagnostic(text, {alias: value for alias, (_, value) in secrets.items()}, limit=max(8192, 4 * len(text)))
 
 
 def declare_resources(work: Path, *, meminfo: Path = Path("/proc/meminfo")) -> None:
@@ -196,7 +209,7 @@ async def provision_lanes(
         runtimes = await provider.provision(manifest, source=source, bundle_dir=bundle, work_directory=work, instances=instances)
     finally:
         secrets_file.unlink(missing_ok=True)  # the provider deletes it on load; this is for a provision that never got there
-    return Lanes(provider, runtimes, ProcessWorldFactory(work, bundle), work, bundle)
+    return Lanes(provider, runtimes, ProcessWorldFactory(work, bundle), work, bundle, dict(secrets or {}))
 
 
 class _LaneCatalogue:
@@ -448,7 +461,7 @@ class LaneReleases(Served):
             # The reset never ran: the lane is as it was and goes back to the pool; the trainer retries.
             raise _busy("the runtime is still finishing an earlier job; try again") from None
         except Exception as exc:  # noqa: BLE001 - a reset that raised or hung, or a world that would not open on the lane
-            logger.warning("runtime lane %s: reset failed", lane.runtime_id, exc_info=True)
+            logger.warning("runtime lane %s: reset failed\n%s", lane.runtime_id, self._failure())
             if isinstance(exc, _JobTimedOut):
                 self._late.add(lane.world_index)
             healthy = False
@@ -515,7 +528,7 @@ class LaneReleases(Served):
                 # Not run: owed, for `_mend` to do once the late job ends.
                 self._late.add(lane.world_index)
             except Exception:  # noqa: BLE001 - a lane that cannot be rebuilt stays dropped
-                logger.warning("runtime lane %s: re-provision failed", lane.runtime_id, exc_info=True)
+                logger.warning("runtime lane %s: re-provision failed\n%s", lane.runtime_id, self._failure())
         with self._settle_lock:
             self._failed.add(lane.world_index)
         for one in self._lanes.runtimes:
@@ -554,12 +567,16 @@ class LaneReleases(Served):
                 except _TurnHeldLate:
                     return
                 except Exception:  # noqa: BLE001 - a lane that cannot be probed stays out
-                    logger.warning("runtime lane %s: health check failed", lane.runtime_id, exc_info=True)
+                    logger.warning("runtime lane %s: health check failed\n%s", lane.runtime_id, self._failure())
                     sound = False
                 if sound:
                     self._restore(lane)
         finally:
             self._mend_lock.release()
+
+    def _failure(self) -> str:
+        """The exception being handled, as a log would show it, without a secret the agent was started with."""
+        return redact(traceback.format_exc(), self._lanes.secrets)
 
     def _take_late(self, world_index: int) -> bool:
         """Whether the lane was owed a judgement, now taken: once, whoever asks."""

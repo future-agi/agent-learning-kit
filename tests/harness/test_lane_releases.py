@@ -626,6 +626,31 @@ def test_creates_that_find_a_mend_under_way_do_not_repeat_its_probe_or_wait_for_
     ), answers
 
 
+@pytest.mark.parametrize("lane_set", [1], indirect=True)
+def test_a_secret_in_a_lane_failures_text_never_reaches_the_logs(built, lane_set, caplog):
+    from fi.alk.harness.process_runtime import ProcessRuntimeError
+
+    secret = "sk-printed-by-the-agent"
+    leak = ProcessRuntimeError("depends_on", "depends_on_timeout", f"agent never came up; last output:\nkey {secret}")
+
+    async def failing(*args, **kwargs):
+        raise leak
+
+    lane_set.provider.reset = failing
+    lane_set.provider.provision = failing
+    lane_set.provider.healthy = failing
+    lanes = dataclasses.replace(lane_set.lanes, secrets={"OPENAI_API_KEY": ("target_provider", secret)})
+    made = LaneReleases(built.authoring, lanes, name=ENV, source=built.source, judge=_Judge())
+    try:
+        assert _attempt(_client(made)).json()["detail"].startswith("environment_failed")
+        made._mend()  # the failed lane is probed, and the probe raises too
+    finally:
+        made.close()
+    for what in ("reset failed", "re-provision failed"):
+        assert what in caplog.text, what
+    assert secret not in caplog.text and "<redacted>" in caplog.text
+
+
 # --- grading gives the lane back, once, and only after a grade -----------------------------------------------------------
 
 

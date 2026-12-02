@@ -2858,7 +2858,7 @@ class _ServedReleases:
         import tempfile
 
         from .episode_customer import StageCustomer
-        from .lane_releases import LaneReleases, provision_lanes
+        from .lane_releases import LaneReleases, provision_lanes, redact
         from .process_runtime import ProcessRuntimeError
         from .releases import ReleaseError
 
@@ -2866,16 +2866,16 @@ class _ServedReleases:
         if not source.is_dir():
             raise ReleaseError("source_missing", "a built environment needs the agent's source in source/")
         work = Path(tempfile.mkdtemp(prefix="rl-lanes-", dir=bundle.parent))
+        # Passed only when given, so a request without secrets starts lanes exactly as before.
+        secrets = {alias: (one.purpose.value, one.value.get_secret_value()) for alias, one in request.secrets.items()}
         try:
-            # Passed only when given, so a request without secrets starts lanes exactly as before.
-            secrets = {
-                alias: (one.purpose.value, one.value.get_secret_value()) for alias, one in request.secrets.items()
-            }
             lanes = asyncio.run(
                 provision_lanes(bundle, source, work, instances=request.lanes, **({"secrets": secrets} if secrets else {}))
             )
         except ProcessRuntimeError as exc:
-            raise HTTPException(status_code=502, detail=f"the runtime lanes could not be started: {exc}") from exc
+            # A process that failed to start may have printed what it was handed: its output is in the message.
+            detail = redact(f"the runtime lanes could not be started: {exc}", secrets)
+            raise HTTPException(status_code=502, detail=detail) from exc
         try:
             return LaneReleases(
                 bundle,
