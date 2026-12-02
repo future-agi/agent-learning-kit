@@ -570,6 +570,66 @@ def test_a_create_waiting_behind_a_late_job_is_refused_busy_and_its_own_lane_is_
     assert _retry_while_busy(client).status_code == 200, "both lanes serve again: the second was never lost"
 
 
+def _let_the_late_job_end(made, provider, ends):
+    """The held job ends, and the provider's turn is given back."""
+    ends.set()
+    assert provider.late_reset_ended.wait(30)
+    deadline = time.monotonic() + 30
+    while made._running and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert not made._running
+
+
+@pytest.mark.parametrize("lane_set", [2], indirect=True)
+def test_a_lane_owed_a_reprovision_gets_it_even_though_its_state_still_reads_ready(slow_lane, lane_set):
+    """A lane whose reset raised keeps its state (ready), and its re-provision is refused while another lane's job is late:
+    owed, not late. Once that job ends `_mend` re-provisions it, instead of only probing the ready lane it is not."""
+    made, provider = slow_lane
+    mine, other = made._lanes.runtimes
+    while not made._pool.empty():
+        made._pool.get_nowait()
+    made._pool.put(other)
+    ends = threading.Event()
+    provider.slow_reset = ends
+    try:
+        with pytest.raises(lane_releases._JobTimedOut):  # the other lane's reset outlives the 0.8s lane timeout
+            made._run(lambda: provider.reset(other, work_directory=made._lanes.work))
+        made._recover(mine)  # mine's reset raised; its re-provision cannot start behind the late job
+        assert mine.world_index in made._failed and mine.state is RuntimeState.READY
+    finally:
+        _let_the_late_job_end(made, provider, ends)
+    made._timeout = 30
+
+    async def unsound_until_reprovisioned(lane, *, work_directory):
+        return provider.provisions > 0
+
+    provider.healthy = unsound_until_reprovisioned
+    made._mend()
+    assert provider.provisions == 1, "the owed lane was only probed"
+    assert made._failed == set() and made._pool.qsize() == 2, "the lane was reprovisioned and offered again"
+
+
+@pytest.mark.parametrize("lane_set", [2], indirect=True)
+def test_each_failed_lane_a_mend_probes_gets_the_whole_lane_timeout(slow_lane, lane_set):
+    """Two probes that each fit the timeout but not together: the second is not given only what the first left."""
+    made, provider = slow_lane
+    _fail_every_lane(made)
+    made._timeout = 2.0
+    provider.slow_health = 1.2
+    made._mend()
+    assert provider.probes == 2 and made._failed == set() and made._pool.qsize() == 2
+
+
+@pytest.mark.parametrize("lane_set", [1], indirect=True)
+def test_a_job_that_cannot_start_leaves_the_provider_turn_free(releases):
+    def not_a_coroutine():
+        raise RuntimeError("the job could not even be built")
+
+    with pytest.raises(RuntimeError, match="could not even"):
+        releases._run(not_a_coroutine)
+    assert not releases._running, "the turn stayed held by a job that never started"
+
+
 @pytest.mark.parametrize("lane_set", [1], indirect=True)
 def test_a_timeout_error_raised_inside_the_reset_is_a_failed_reset_not_a_late_one(built, lane_set, monkeypatch):
     """Python 3.12's `concurrent.futures.TimeoutError` is the builtin one: a job's own `TimeoutError` (a database that

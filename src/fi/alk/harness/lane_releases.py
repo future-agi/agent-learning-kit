@@ -42,7 +42,6 @@ import os
 import queue
 import shutil
 import threading
-import time
 import traceback
 import uuid
 from concurrent.futures import Future
@@ -344,6 +343,9 @@ class LaneReleases(Served):
         # Of those, the lanes whose reset outlived the timeout: the provider's job on them was left running, and the lane is
         # judged when it ends.
         self._late: set[int] = set()
+        # And the lanes whose re-provision was refused behind another lane's late job: not late themselves (whatever their
+        # state reads), and owed that re-provision once the turn is free.
+        self._owed: set[int] = set()
         self._settle_lock = threading.Lock()
         # The provider's own calls are one at a time (`ProcessRuntimeProvider` is not reentrant) and run on one loop.
         self._loop = asyncio.new_event_loop()
@@ -526,23 +528,24 @@ class LaneReleases(Served):
                 headers={"Retry-After": str(RETRY_AFTER_SECONDS)},
             ) from exc
 
-    def _recover(self, lane: EnvironmentRuntime, timeout: float | None = None) -> None:
+    def _recover(self, lane: EnvironmentRuntime) -> None:
         """One re-provision of a lane that did not come back from its reset. Brought back (ready again), it is offered
         again; otherwise it is dropped for good, and so is any other failed lane the same reconcile did not mend. A lane
         whose reset is still running is left to it: `_mend` judges the lane once that job ends."""
         if lane.world_index not in self._late:
             try:
-                self._run(lambda: self._reprovision(lane), timeout=timeout)
+                self._run(lambda: self._reprovision(lane))
             except _TurnHeldLate:
                 # Not run: owed, for `_mend` to do once the late job ends.
-                self._late.add(lane.world_index)
+                self._owed.add(lane.world_index)
             except Exception:  # noqa: BLE001 - a lane that cannot be rebuilt stays dropped
                 logger.warning("runtime lane %s: re-provision failed\n%s", lane.runtime_id, self._failure())
         with self._settle_lock:
             self._failed.add(lane.world_index)
         for one in self._lanes.runtimes:
-            if one.world_index in self._failed and one.state is RuntimeState.READY and one.world_index not in self._late:
-                self._restore(one)
+            if one.world_index in self._failed and one.state is RuntimeState.READY:
+                if one.world_index not in self._late and one.world_index not in self._owed:
+                    self._restore(one)
 
     def _restore(self, lane: EnvironmentRuntime) -> None:
         """A failed lane that is sound again goes back to the pool, once."""
@@ -550,29 +553,31 @@ class LaneReleases(Served):
             if lane.world_index in self._failed:
                 self._failed.discard(lane.world_index)
                 self._late.discard(lane.world_index)
+                self._owed.discard(lane.world_index)
                 self._pool.put(lane)
 
     def _mend(self) -> None:
         """Judge the failed lanes whose provider job has ended, as a lease finds the pool empty: a lane that is ready and
-        healthy again goes back to the pool, and one whose late reset left it unhealthy gets the one re-provision a failed
-        lane gets. Nothing while a job is running (its lane's state is not settled until it ends), nothing while another
-        mend is under way, and never longer than one lane timeout in all."""
+        healthy again goes back to the pool, one whose late reset left it unhealthy, or whose re-provision is owed, gets the
+        one re-provision a failed lane gets. Nothing while a job is running (its lane's state is not settled until it ends),
+        nothing while another mend is under way. Each lane's probe or re-provision has the lane timeout to itself, so a mend
+        is bounded by that times the lanes, and a probe that outlives it holds the turn, which ends the mend."""
         if self._running or not self._mend_lock.acquire(blocking=False):
             return
         try:
             lanes = self._lanes
-            deadline = time.monotonic() + (self._timeout or 0.0)
             for lane in lanes.runtimes:
                 if lane.world_index not in self._failed:
                     continue
-                if (left := deadline - time.monotonic()) <= 0:
-                    return
+                if self._take(self._owed, lane.world_index) or (
+                    lane.state is not RuntimeState.READY and self._take(self._late, lane.world_index)
+                ):
+                    self._recover(lane)
+                    continue
                 if lane.state is not RuntimeState.READY:
-                    if self._take_late(lane.world_index):
-                        self._recover(lane, left)
                     continue
                 try:
-                    sound = self._run(lambda: lanes.provider.healthy(lane, work_directory=lanes.work), timeout=left)
+                    sound = self._run(lambda: lanes.provider.healthy(lane, work_directory=lanes.work))
                 except _TurnHeldLate:
                     return
                 except Exception:  # noqa: BLE001 - a lane that cannot be probed stays out
@@ -587,11 +592,11 @@ class LaneReleases(Served):
         """The exception being handled, as a log would show it, without a secret the agent was started with."""
         return redact(traceback.format_exc(), self._lanes.secrets)
 
-    def _take_late(self, world_index: int) -> bool:
-        """Whether the lane was owed a judgement, now taken: once, whoever asks."""
+    def _take(self, marked: set[int], world_index: int) -> bool:
+        """Whether the lane was in `marked` (owed a judgement), now taken: once, whoever asks."""
         with self._settle_lock:
-            owed = world_index in self._late
-            self._late.discard(world_index)
+            owed = world_index in marked
+            marked.discard(world_index)
             return owed
 
     async def _reprovision(self, lane: EnvironmentRuntime) -> None:
@@ -617,8 +622,8 @@ class LaneReleases(Served):
             await self._turn_changed.wait_for(lambda: not self._running or self._overdue)
             if self._overdue:
                 raise _TurnHeldLate
+            job = asyncio.ensure_future(work())  # before the turn is taken: a job that cannot start never holds it
             self._running = True
-        job = asyncio.ensure_future(work())
         try:
             await asyncio.wait({job}, timeout=timeout)
             if not job.done():
