@@ -1294,6 +1294,8 @@ def _whose_default(
 # metavar="MODEL". In a Python file it is read with Python's own parser, in the statements the
 # cited line belongs to, and only their heads: a function's body is not its decorators' text.
 _HEAD_SKIPPED = frozenset({"body", "orelse", "finalbody", "handlers", "cases"})
+# Not entered: a call in an f-string's or a t-string's field is text the hand reader skips.
+_FORMATTED = tuple(filter(None, (ast.JoinedStr, getattr(ast, "TemplateStr", None))))
 # The keyword and its word as Python reads them, written plainly: a one-line string, no
 # bracket, no comment or backslash between.
 _PLAIN = re.compile(r"metavar[ \t]*=[ \t]*[rRuU]{0,2}([\"'])([^\"'\\\n]*)\1")
@@ -1307,8 +1309,8 @@ def _python_tree(raw: bytes) -> ast.Module | None:
 
 
 def _head(node: ast.AST) -> list[ast.AST]:
-    """Every node under a statement's fields but its body's. A list stands for recursion: a
-    tree the parser takes can be thousands of nodes deep."""
+    """Every node under a statement's fields but its body's, not inside an f-string. A list
+    stands for recursion: a tree the parser takes can be thousands of nodes deep."""
     found: list[ast.AST] = []
     waiting = [value for field, value in ast.iter_fields(node) if field not in _HEAD_SKIPPED]
     while waiting:
@@ -1317,7 +1319,8 @@ def _head(node: ast.AST) -> list[ast.AST]:
             waiting.extend(item)
         elif isinstance(item, ast.AST):
             found.append(item)
-            waiting.extend(ast.iter_child_nodes(item))
+            if not isinstance(item, _FORMATTED):
+                waiting.extend(ast.iter_child_nodes(item))
     return found
 
 
