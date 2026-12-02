@@ -1341,8 +1341,9 @@ def _shown_places(
         if not min(starts) <= cited <= max(ends):
             continue
         heads.append(range(min(starts), max(ends) + 1))
-        for one in found:
-            if not (isinstance(one, ast.keyword) and one.arg == "metavar"):
+        # A call's own keywords: a class's are not shown to anyone.
+        for one in (word for call in found if isinstance(call, ast.Call) for word in call.keywords):
+            if one.arg != "metavar":
                 continue
             number = one.lineno
             if number == one.value.end_lineno <= len(lines):
