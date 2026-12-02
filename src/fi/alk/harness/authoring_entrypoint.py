@@ -98,7 +98,7 @@ _SEALED_AS = {
 }
 
 
-def _adopt_provided_bundle(job: HarnessJob, output: Path) -> None:
+def _adopt_provided_bundle(job: HarnessJob, output: Path, job_path: Path) -> None:
     """Re-certify an uploaded bundle from its own sealed files, never from separate uploads.
 
     The bundle must match its manifest and the digest the platform recorded. The authoring
@@ -125,23 +125,38 @@ def _adopt_provided_bundle(job: HarnessJob, output: Path) -> None:
         raise RuntimeValidationError(
             "bundle", "Certify-only: the uploaded bundle is not the digest the platform recorded"
         )
+    adopted_files = set(manifest.provenance.adopted_files)
+    folders = tuple(path for path in adopted_files if path.endswith("/"))
     for adopted in manifest.provenance.adopted_files:
         relative = adopted.rstrip("/")
-        if relative.startswith(("generated/", "source/")):
+        # A file listed on its own inside an adopted folder was compiled (a tool's handler);
+        # the compile writes and lists it again.
+        compiled = not adopted.endswith("/") and adopted.startswith(folders)
+        if compiled or relative.startswith(("generated/", "source/")):
             continue
         sealed = bundle / _SEALED_AS.get(relative, relative)
         target = output / relative
         if target.exists() or not sealed.exists():
             continue
         target.parent.mkdir(parents=True, exist_ok=True)
-        if sealed.is_dir():
-            shutil.copytree(sealed, target)
-        else:
+        if not sealed.is_dir():
             shutil.copy2(sealed, target)
+            continue
+        target.mkdir()
+        for path in sorted(sealed.rglob("*")):
+            inner = path.relative_to(bundle).as_posix()
+            if path.is_dir() or inner in adopted_files:
+                continue
+            (output / inner).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(path, output / inner)
     schema = bundle / "seed" / "source-schema.sql"
     if schema.is_file():
         (output / PROVIDED_SOURCE_SCHEMA).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(schema, output / PROVIDED_SOURCE_SCHEMA)
+    # The bundle is named after the folder it was built from; the sandbox's folder is another.
+    document = json.loads(job_path.read_text(encoding="utf-8"))
+    document.setdefault("metadata", {}).setdefault("name", manifest.name)
+    job_path.write_text(json.dumps(document, indent=2), encoding="utf-8")
 
 
 def _prune_suite_to_catalogue(output: Path) -> tuple[list[str], dict[str, object]]:
@@ -486,7 +501,8 @@ def _certify_only(args: argparse.Namespace) -> int:
             "environment", "Certify-only requires a generic_harness_v1 job"
         )
     try:
-        _adopt_provided_bundle(job, output)
+        _adopt_provided_bundle(job, output, args.job)
+        job = HarnessJob.model_validate_json(args.job.read_text(encoding="utf-8"))
         notes, report = _prune_suite_to_catalogue(output)
         _persist_authored_scenario_count(args.job, job, output)
         runtime_job = HarnessJob.model_validate_json(

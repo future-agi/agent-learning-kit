@@ -1836,13 +1836,27 @@ def _in_memory_environment(tmp_path: Path) -> tuple[Path, Path]:
 
     source = tmp_path / "source"
     source.mkdir()
-    (source / "agent.py").write_text("ORDERS = {}\n", encoding="utf-8")
+    (source / "agent.py").write_text(
+        "ORDERS = {}\n\n\ndef look_up(order_id):\n    return ORDERS.get(order_id)\n",
+        encoding="utf-8",
+    )
     authoring = tmp_path / "built"
     authoring.mkdir()
     (authoring / "contract.json").write_text(
-        json.dumps({"modality": "chat", "tools": [], "data_store": {"kind": "in_process"}}),
+        json.dumps(
+            {
+                "modality": "chat",
+                "tools": [{"name": "look_up", "description": "Look up an order."}],
+                "data_store": {"kind": "in_process"},
+                "tool_entrypoints": [
+                    {"tool": "look_up", "mode": "import", "module": "agent", "callable": "look_up"}
+                ],
+            }
+        ),
         encoding="utf-8",
     )
+    # An empty handlers folder: the compile seals each tool's binding into it.
+    (authoring / "handlers").mkdir()
     (authoring / "sub_goals.json").write_text(
         Catalogue(sub_goals=[SubGoal(name="works", check=_CHECK)]).model_dump_json(),
         encoding="utf-8",
@@ -1905,11 +1919,17 @@ def test_provided_in_memory_bundle_certifies_from_its_own_seed(tmp_path, monkeyp
     assert not (uploaded / "sub_goals.json").exists()
     opened = _forbid_models(monkeypatch)
     recertified = tmp_path / "recertified"
+    # The sandbox holds the same source under another folder name.
+    guest_source = tmp_path / "work" / "source"
+    shutil.copytree(source, guest_source)
 
-    assert _hosted(tmp_path, monkeypatch, _argv(source, uploaded, job_path, recertified)) == 0
+    assert (
+        _hosted(tmp_path, monkeypatch, _argv(guest_source, uploaded, job_path, recertified)) == 0
+    )
 
     assert calls == ["validate"]
     # Re-certifying reproduces the uploaded bundle byte for byte.
+    assert "handlers/look_up.py" in load_bundle_v2(sealed).provenance.adopted_files
     assert load_bundle_v2(recertified).digest == digest
     # Nothing of the seeded world is created beside the bundle.
     assert not (uploaded / "world.sqlite").exists()
