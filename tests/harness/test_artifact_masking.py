@@ -1,0 +1,435 @@
+"""Tool content is masked before an artifact leaves the sandbox (`artifact_masking`)."""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+import pytest
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+from fi.alk.harness import observability
+from fi.alk.harness.artifact_masking import (
+    MASKING,
+    mask_artifact,
+    mask_call_content,
+    named_secret,
+)
+from fi.alk.harness.outbound import ArtifactKind
+from fi.alk.harness.platform import segments_of
+from fi.alk.providers.agent import _redact_text
+
+# Invented values, built here so no whole one is written in the file.
+KEY = "sk-proj-" + "Ab3x9Q" * 8
+DECLARED = "declared-" + "Zq7" * 5
+CUT = 4096
+
+
+def _cleaned(text: str) -> str:
+    return _redact_text(text, [], [])
+
+
+def _line(**fields: Any) -> dict[str, Any]:
+    return {
+        "name": "look_up_order",
+        "arguments": {},
+        "result": None,
+        "ok": True,
+        "error": None,
+        "refused": False,
+        "at": 1.5,
+        **fields,
+    }
+
+
+def _trace(*lines: dict[str, Any]) -> bytes:
+    return "\n".join(json.dumps(line, sort_keys=True) for line in lines).encode()
+
+
+def _lines(data: bytes) -> list[dict[str, Any]]:
+    return [json.loads(line) for line in data.decode().splitlines()]
+
+
+# -- The table of kinds ------------------------------------------------------------------------
+
+
+def test_every_artifact_kind_says_whether_it_is_masked() -> None:
+    assert set(MASKING) == set(ArtifactKind)
+    assert all(MASKING[kind].strip() for kind in ArtifactKind)
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        ArtifactKind.RECORDING_COMBINED,
+        ArtifactKind.RECORDING_STEREO,
+        ArtifactKind.RECORDING_CUSTOMER,
+        ArtifactKind.RECORDING_ASSISTANT,
+        ArtifactKind.BUILD,
+        ArtifactKind.RESULT,
+        ArtifactKind.LOG,
+        ArtifactKind.OTHER,
+    ],
+)
+def test_a_kind_that_holds_no_tool_content_is_sent_as_it_came(kind: ArtifactKind) -> None:
+    data = json.dumps({"arguments": {"password": "plainpass1"}, "url": "https://h/x?q=1"}).encode()
+
+    assert mask_artifact(data, kind, (DECLARED,)) is data
+
+
+# -- The named rule ----------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "key, value",
+    [
+        ("password", "plainpass1"),
+        ("api_key", "abc12345"),
+        ("page_token", "CjQKBgabc"),
+        ("next_page_token", "CjQKBgabc"),
+        ("token_count", "12"),
+        ("token_limit", "4096"),
+        ("note", "plainpass1"),
+        ("client_secret", "abcdef"),
+        ("order_id", "A-1001"),
+    ],
+)
+def test_a_value_under_a_name_is_masked_where_the_cleaner_masks_the_same_pair_as_text(
+    key: str, value: str
+) -> None:
+    masked_as_text = json.dumps(value)[1:-1] not in _cleaned(json.dumps({key: value}))
+
+    assert named_secret(key, value) is masked_as_text
+    walked = mask_call_content({key: value})
+    assert (walked[key] != value) is masked_as_text
+
+
+def test_a_value_under_a_secret_s_name_is_masked_in_a_call_s_arguments() -> None:
+    assert mask_call_content({"password": "plainpass1"}) == {"password": "[redacted]"}
+
+
+def test_a_count_or_a_limit_stays_a_number() -> None:
+    arguments = {"token_count": 12, "token_limit": 4096, "page_token": "CjQKBgabc", "ok": True}
+
+    assert mask_call_content(arguments) == arguments
+
+
+# -- The tool trace ----------------------------------------------------------------------------
+
+
+def test_a_tool_trace_line_is_masked_string_by_string_and_stays_json() -> None:
+    line = _line(
+        arguments={
+            "url": "https://shop.example/orders?q=1",
+            "password": "plainpass1",
+            "order_id": "A-1001",
+            "key": KEY,
+        },
+        result='{"link":"https://pay.example/p?sig=abc","status":"shipped"}',
+        error="failed with " + KEY,
+    )
+
+    (masked,) = _lines(mask_artifact(_trace(line), ArtifactKind.TOOL_TRACE))
+
+    assert masked["arguments"] == {
+        "url": "https://shop.example/orders",
+        "password": "[redacted]",
+        "order_id": "A-1001",
+        "key": "[redacted]",
+    }
+    assert json.loads(masked["result"]) == {"link": "https://pay.example/p", "status": "shipped"}
+    assert KEY not in masked["error"]
+    assert {key: masked[key] for key in ("name", "ok", "refused", "at")} == {
+        "name": "look_up_order",
+        "ok": True,
+        "refused": False,
+        "at": 1.5,
+    }
+
+
+def test_a_declared_value_is_masked_anywhere_in_a_line() -> None:
+    line = _line(result={"note": "use " + DECLARED}, worker_label="ran " + DECLARED)
+
+    data = mask_artifact(_trace(line), ArtifactKind.TOOL_TRACE, (DECLARED,))
+
+    assert DECLARED.encode() not in data
+    assert len(_lines(data)) == 1
+
+
+def test_a_line_s_own_fields_are_not_read_by_name() -> None:
+    line = _line(name="reset_password", worker_label="password")
+
+    data = _trace(line)
+    assert mask_artifact(data, ArtifactKind.TOOL_TRACE) is data
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "sha256:" + "a" * 64,
+        "123e4567-e89b-12d3-a456-426614174000",
+        "A-1001",
+        "jane.doe@example.com",
+        "+1 415 555 0100",
+        "The order shipped on Monday and will arrive soon.",
+    ],
+)
+def test_ordinary_content_is_sent_byte_for_byte(value: str) -> None:
+    data = _trace(_line(arguments={"value": value}, result=value), {"stray_calls": {"count": 0, "calls": []}})
+
+    assert mask_artifact(data, ArtifactKind.TOOL_TRACE, (DECLARED,)) is data
+
+
+def test_a_url_in_tool_content_loses_its_query_and_fragment() -> None:
+    data = _trace(_line(result="see https://h.example/x?q=1#f for it"))
+
+    (masked,) = _lines(mask_artifact(data, ArtifactKind.TOOL_TRACE))
+
+    assert masked["result"] == "see https://h.example/x for it"
+
+
+def test_a_line_that_is_not_json_is_cleaned_as_text_and_kept() -> None:
+    data = b'{"name": "a", "arguments": {}}\nnot json ' + KEY.encode() + b"\n{broken"
+
+    masked = mask_artifact(data, ArtifactKind.TOOL_TRACE).decode().split("\n")
+
+    assert len(masked) == 3
+    assert masked[0] == '{"name": "a", "arguments": {}}'
+    assert KEY not in masked[1] and masked[1].startswith("not json ")
+    assert masked[2] == "{broken"
+
+
+def test_masking_masked_bytes_changes_nothing() -> None:
+    line = _line(arguments={"password": "plainpass1", "url": "https://h/x?q=1"}, result=KEY + " " + DECLARED)
+
+    once = mask_artifact(_trace(line), ArtifactKind.TOOL_TRACE, (DECLARED,))
+
+    assert mask_artifact(once, ArtifactKind.TOOL_TRACE, (DECLARED,)) == once
+
+
+def test_masking_leaves_the_calls_it_is_given_as_they_were() -> None:
+    arguments = {"password": "plainpass1", "nested": {"key": KEY}}
+    before = json.loads(json.dumps(arguments))
+
+    mask_call_content(arguments)
+
+    assert arguments == before
+
+
+# -- Values the kit cut ------------------------------------------------------------------------
+
+
+def _cut_to(tail: str) -> str:
+    return "x " * ((CUT - len(tail)) // 2) + "x" * ((CUT - len(tail)) % 2) + tail
+
+
+def test_a_userinfo_password_the_cut_ends_inside_is_masked() -> None:
+    value = _cut_to("https://user:passwo")
+    assert len(value) == CUT
+
+    (masked,) = _lines(mask_artifact(_trace(_line(result=value)), ArtifactKind.TOOL_TRACE))
+
+    assert "passwo" not in masked["result"] and "user:" not in masked["result"]
+
+
+def test_a_key_shape_the_cut_ends_inside_is_masked() -> None:
+    value = _cut_to(" " + KEY[:20])
+    assert len(value) == CUT
+
+    (masked,) = _lines(mask_artifact(_trace(_line(result=value)), ArtifactKind.TOOL_TRACE))
+
+    assert KEY[:12] not in masked["result"]
+
+
+@pytest.mark.parametrize("kept", [8, 12])
+def test_a_declared_value_s_first_part_ending_a_cut_value_is_masked(kept: int) -> None:
+    value = _cut_to(" " + DECLARED[:kept])
+    assert len(value) == CUT
+
+    (masked,) = _lines(mask_artifact(_trace(_line(result=value)), ArtifactKind.TOOL_TRACE, (DECLARED,)))
+
+    assert not masked["result"].endswith(DECLARED[:kept])
+
+
+def test_a_declared_value_s_first_part_shorter_than_eight_ending_a_cut_value_is_kept() -> None:
+    value = _cut_to(" " + DECLARED[:7])
+
+    (masked,) = _lines(mask_artifact(_trace(_line(result=value)), ArtifactKind.TOOL_TRACE, (DECLARED,)))
+
+    assert masked["result"].endswith(DECLARED[:7])
+
+
+def test_a_value_not_of_the_cut_length_is_not_read_as_cut() -> None:
+    value = "x " * 10 + DECLARED[:12]
+
+    (masked,) = _lines(mask_artifact(_trace(_line(result=value)), ArtifactKind.TOOL_TRACE, (DECLARED,)))
+
+    assert masked["result"] == value
+
+
+# -- The end state -----------------------------------------------------------------------------
+
+
+def test_the_end_state_s_action_log_is_masked_and_its_tables_are_as_they_were() -> None:
+    tables = {"orders": [{"id": "A-1001", "note": "https://h/x?q=1", "password": "plainpass1"}]}
+    body = {
+        "schema": "futureagi.world-state.v1",
+        "tables": tables,
+        "skipped": [],
+        "action_log": [
+            {
+                "id": 1,
+                "name": "update_order",
+                "arguments": {"password": "plainpass1", "url": "https://h/x?q=1"},
+                "result": {"token": KEY},
+                "ok": True,
+                "error": None,
+                "at": 2.0,
+            }
+        ],
+    }
+
+    masked = json.loads(mask_artifact(json.dumps(body, sort_keys=True).encode(), ArtifactKind.WORLD_STATE))
+
+    assert masked["tables"] == tables
+    (row,) = masked["action_log"]
+    assert row["arguments"] == {"password": "[redacted]", "url": "https://h/x"}
+    assert KEY not in json.dumps(row["result"])
+    assert (row["id"], row["name"], row["at"]) == (1, "update_order", 2.0)
+
+
+# -- The transcript ----------------------------------------------------------------------------
+
+
+def test_a_transcript_s_tool_content_is_masked_and_its_conversation_text_is_as_it_was() -> None:
+    document = {
+        "transcript": "user: open https://h/x?q=1 please",
+        "messages": [
+            {"role": "user", "content": "open https://h/x?q=1 please"},
+            {
+                "role": "assistant",
+                "content": "Checking https://h/x?q=1",
+                "tool_calls": [
+                    {
+                        "id": "call_0",
+                        "type": "function",
+                        "function": {
+                            "name": "fetch",
+                            "arguments": json.dumps({"url": "https://h/x?q=1", "password": "plainpass1"}),
+                        },
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_0", "name": "fetch", "content": "got " + KEY},
+        ],
+        "ended": "agent",
+        "world_actors": {"state_changes": [{"table": "orders", "after": {"link": "https://h/p?sig=1"}}]},
+        "notices": [{"why": "fault not applied", "detail": "failed with " + KEY}],
+    }
+    data = (json.dumps(document, sort_keys=True) + "\n").encode()
+
+    masked_bytes = mask_artifact(data, ArtifactKind.TRANSCRIPT)
+    masked = json.loads(masked_bytes)
+
+    assert masked_bytes.endswith(b"\n")
+    assert masked["transcript"] == document["transcript"]
+    assert masked["messages"][0] == document["messages"][0]
+    assert masked["messages"][1]["content"] == "Checking https://h/x?q=1"
+    called = json.loads(masked["messages"][1]["tool_calls"][0]["function"]["arguments"])
+    assert called == {"url": "https://h/x", "password": "[redacted]"}
+    assert KEY not in masked["messages"][2]["content"]
+    assert masked["world_actors"]["state_changes"][0]["after"] == {"link": "https://h/p"}
+    assert KEY not in json.dumps(masked["notices"])
+
+
+def test_a_transcript_with_no_tool_content_is_sent_as_it_came() -> None:
+    document = {"transcript": "hi https://h/x?q=1", "messages": [{"role": "user", "content": "hi https://h/x?q=1"}]}
+    data = (json.dumps(document, sort_keys=True) + "\n").encode()
+
+    assert mask_artifact(data, ArtifactKind.TRANSCRIPT) is data
+
+
+# -- The failure trace -------------------------------------------------------------------------
+
+
+def test_a_failure_trace_is_masked_by_both_rules_everywhere() -> None:
+    trace = {"request": {"headers": {"password": "plainpass1"}, "url": "https://h/x?q=1"}, "body": KEY}
+
+    masked = json.loads(mask_artifact(json.dumps(trace).encode(), ArtifactKind.TRACE, (DECLARED,)))
+
+    assert masked == {"request": {"headers": {"password": "[redacted]"}, "url": "https://h/x"}, "body": "[redacted]"}
+
+
+# -- Against the span exporter -----------------------------------------------------------------
+
+
+_SHARED = [
+    KEY,
+    "use " + DECLARED + " here",
+    "https://user:pw@h.example/x?q=1",
+    "Authorization: Bearer " + "abcDEF123456" * 3,
+    "OPENAI_API_KEY=" + KEY,
+    '{"password": "plainpass1"}',
+    "plain words",
+    "A-1001",
+]
+
+
+def _exported(value: str, secret_values: tuple[str, ...]) -> str:
+    memory = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(memory))
+    with provider.get_tracer("test").start_as_current_span("tool", attributes={"output.value": value}):
+        pass
+    sink = InMemorySpanExporter()
+    observability._CleaningExporter(sink, secret_values).export(memory.get_finished_spans())
+    return sink.get_finished_spans()[0].attributes["output.value"]
+
+
+@pytest.mark.parametrize("value", _SHARED)
+def test_what_the_span_exporter_masks_the_upload_masks_too(value: str) -> None:
+    if _exported(value, (DECLARED,)) == value:
+        pytest.skip("the exporter keeps this one")
+    (masked,) = _lines(mask_artifact(_trace(_line(result=value)), ArtifactKind.TOOL_TRACE, (DECLARED,)))
+
+    assert masked["result"] != value
+
+
+# -- The local report's rows -------------------------------------------------------------------
+
+
+class _Result:
+    exchanges: list[dict[str, Any]] = []
+
+    def __init__(self, calls: list[dict[str, Any]]) -> None:
+        self.calls_detail = calls
+
+
+def test_the_local_tool_rows_are_masked_before_they_are_written() -> None:
+    rows = segments_of(
+        _Result(
+            [
+                {
+                    "name": "fetch",
+                    "arguments": {"url": "https://h/x?q=1", "password": "plainpass1", "order_id": "A-1001"},
+                    "result": {"body": "got " + KEY},
+                }
+            ]
+        )
+    )
+
+    assert rows[0] == {
+        "speaker_role": "tool_calls",
+        "content": 'fetch({"url": "https://h/x", "password": "[redacted]", "order_id": "A-1001"})',
+    }
+    assert rows[1]["speaker_role"] == "tool_call_result" and KEY not in rows[1]["content"]
+
+
+def test_the_local_result_row_is_cut_after_masking() -> None:
+    result = KEY + " " + "y" * 5000
+
+    (_, row) = segments_of(_Result([{"name": "a", "arguments": {}, "result": result}]))
+
+    assert row["content"].startswith("[redacted] y") and len(row["content"]) == 4000
