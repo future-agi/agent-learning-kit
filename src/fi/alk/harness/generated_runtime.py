@@ -412,7 +412,11 @@ def _python_language_version(
     from packaging.specifiers import InvalidSpecifier, SpecifierSet
     from packaging.version import Version
 
-    declared = configured.strip()
+    declared = original = configured.strip()
+    # Older contracts copied README text such as "3.10+" verbatim; it states a floor.
+    legacy = re.fullmatch(r"(3\.\d+(?:\.\d+)?)\+", declared)
+    if legacy:
+        declared = f">={legacy.group(1)}"
     document = _pyproject_document(root / "pyproject.toml")
     requires = str(document.get("project", {}).get("requires-python", "") or "").strip()
     environments = document.get("tool", {}).get("uv", {}).get("environments", [])
@@ -460,7 +464,7 @@ def _python_language_version(
         if re.fullmatch(r"3\.\d+(?:\.\d+)?", pin):
             source_pin = f"; source .python-version: {pin}"
     raise GeneratedRuntimeError(
-        f"generated_runtime_python_version_unsupported: {declared or requires}"
+        f"generated_runtime_python_version_unsupported: {original or requires}"
         f" (project requires-python: {requires or 'unspecified'}; uv environments: {environments}{source_pin})"
     )
 

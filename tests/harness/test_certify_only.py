@@ -932,6 +932,35 @@ def test_certify_only_never_reads_provider_credentials(tmp_path, monkeypatch) ->
     assert opened == []
 
 
+def test_certify_only_certifies_a_contract_with_a_legacy_python_version(
+    tmp_path, monkeypatch
+) -> None:
+    """An environment authored by an older kit records README text such as "3.10+"."""
+    source, authoring, job_path = _assembled(tmp_path, {"one": ["works"]})
+    contract = json.loads((authoring / "contract.json").read_text(encoding="utf-8"))
+    contract["runtime"] = {
+        "language": "python",
+        "version": "3.10+",
+        "interface": {"kind": "http", "port": 8080, "path": "/chat"},
+    }
+    (authoring / "contract.json").write_text(json.dumps(contract), encoding="utf-8")
+    opened = _forbid_models(monkeypatch)
+    _use_validator(monkeypatch, _certifying_validate([]))
+
+    assert (
+        _hosted(
+            tmp_path,
+            monkeypatch,
+            _argv(source, authoring, job_path, tmp_path / "bundle"),
+        )
+        == 0
+    )
+
+    certificate = json.loads((authoring / "runtime-validation.json").read_text())
+    assert certificate["status"] == "certified"
+    assert opened == []
+
+
 def _real_runtime(
     tmp_path: Path, monkeypatch, state: dict, authoring: Path | None = None
 ) -> None:
