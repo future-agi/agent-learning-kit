@@ -57,6 +57,8 @@ from .terminal_verdict import REWARD_DEFINITION, Decision, Status, reward_for
 # that crashed never keeps a lane for good. `SESSION_IDLE_ENV` overrides it for a sandbox.
 SESSION_IDLE_SECONDS = 15 * 60
 SESSION_IDLE_ENV = "ALK_RL_SESSION_IDLE_SECONDS"
+# How many reaped session ids a store remembers as expired.
+EXPIRED_REMEMBERED = 1024
 # A completed action's result stays replayable for this long, for a dropped connection.
 RESULT_LINGER_SECONDS = 60
 # Responses above this are split across `chunk` events before `end`.
@@ -159,6 +161,9 @@ class SessionStore:
 
     def __init__(self, idle_seconds: float | None = None) -> None:
         self._sessions: dict[str, Session] = {}
+        # The ids `reap` forgot, newest last, so a late request answers "expired" (410), not "never existed" (404).
+        # shortcut: bounded at EXPIRED_REMEMBERED ids, beyond which an expired id reads as unknown.
+        self._expired: dict[str, None] = {}
         self.idle_seconds = (
             float(os.environ.get(SESSION_IDLE_ENV, SESSION_IDLE_SECONDS)) if idle_seconds is None else idle_seconds
         )
@@ -178,6 +183,8 @@ class SessionStore:
         if not sid:
             raise OrsError(400, "missing X-Session-ID header")
         session = self._sessions.get(sid)
+        if session is None and sid in self._expired:
+            raise OrsError(410, f"session {sid} expired: nothing touched it for {self.idle_seconds:g}s")
         if session is None:
             raise OrsError(404, f"unknown session {sid}")
         if session.deleted:
@@ -204,6 +211,9 @@ class SessionStore:
                 if session.idle(self.idle_seconds):
                     session.close()
                     self.forget(session.sid)
+                    self._expired[session.sid] = None
+                    while len(self._expired) > EXPIRED_REMEMBERED:
+                        del self._expired[next(iter(self._expired))]
             finally:
                 session.lock.release()
 

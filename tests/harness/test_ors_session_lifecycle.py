@@ -16,7 +16,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from fi.alk.harness.episode_driver import Episode, PublicTool
-from fi.alk.harness.ors_adapter import SessionStore, Split, SplitType
+from fi.alk.harness.ors_adapter import EXPIRED_REMEMBERED, OrsError, SessionStore, Split, SplitType
 from fi.alk.harness.ors_routes import ors_router
 from fi.alk.harness.sandbox_server import create_app
 from fi.alk.harness.terminal_verdict import Decision, Status
@@ -174,6 +174,26 @@ def test_an_abandoned_session_is_released_when_the_next_create_comes(idle_after_
     assert _create(client, fresh).status_code == 200
     assert (stub.leased, stub.released) == (2, 1), "the abandoned session's episode was given back"
     assert client.post("/e/call", json={"name": "t", "input": {}}, headers=_headers(gone)).status_code in (404, 410)
+
+
+def test_a_create_on_a_session_that_expired_is_gone_not_unknown(idle_after_a_moment):
+    client = _client(Stub())
+    gone = _sid(client)
+    time.sleep(0.5)
+    expired = _create(client, gone)  # the create reaps the idle session first, then asks for it
+    assert expired.status_code == 410 and "expired" in expired.json()["detail"]
+    assert _create(client, "never-minted").status_code == 404
+
+
+def test_a_store_remembers_only_so_many_expired_ids():
+    store = SessionStore(idle_seconds=0.0)
+    ids = [store.create().sid for _ in range(EXPIRED_REMEMBERED + 2)]
+    store.reap()
+    with pytest.raises(OrsError) as newest:
+        store.require(ids[-1])
+    with pytest.raises(OrsError) as oldest:
+        store.require(ids[0])
+    assert (newest.value.status, oldest.value.status) == (410, 404)
 
 
 def test_a_session_that_is_pinged_is_not_idle(idle_after_a_moment):
