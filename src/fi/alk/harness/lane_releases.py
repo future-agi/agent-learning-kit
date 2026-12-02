@@ -195,20 +195,20 @@ async def provision_lanes(
     bundle = Path(shutil.copytree(bundle_root / BUNDLE, work / "bundle", symlinks=True))
     secrets_file = work / "secrets.json"
     where: dict[str, Any] = {}
-    if secrets:
-        descriptor = os.open(secrets_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-            json.dump({alias: value for alias, (_, value) in secrets.items()}, handle)
-        where["secrets_path"] = secrets_file
-    provider = ProcessRuntimeProvider(
-        secret_purpose_map={alias: purpose for alias, (purpose, _) in (secrets or {}).items()},
-        **where,
-        **hosted_user_resolution(),
-    )
     try:
+        if secrets:
+            descriptor = os.open(secrets_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+                json.dump({alias: value for alias, (_, value) in secrets.items()}, handle)
+            where["secrets_path"] = secrets_file
+        provider = ProcessRuntimeProvider(
+            secret_purpose_map={alias: purpose for alias, (purpose, _) in (secrets or {}).items()},
+            **where,
+            **hosted_user_resolution(),
+        )
         runtimes = await provider.provision(manifest, source=source, bundle_dir=bundle, work_directory=work, instances=instances)
     finally:
-        secrets_file.unlink(missing_ok=True)  # the provider deletes it on load; this is for a provision that never got there
+        secrets_file.unlink(missing_ok=True)  # the provider deletes it on load; this is for a write or provision that never got there
     return Lanes(provider, runtimes, ProcessWorldFactory(work, bundle), work, bundle, dict(secrets or {}))
 
 

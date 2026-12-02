@@ -338,6 +338,23 @@ def test_the_lane_provider_is_given_the_secrets_as_a_hosted_run_gives_them_and_t
     assert seen["secret_purpose_map"] == {} and "secrets_path" not in seen, "without secrets, lanes start as before"
 
 
+def test_a_secrets_file_that_failed_to_write_is_not_left_behind(staged_built, tmp_path, monkeypatch):
+    import asyncio
+
+    from fi.alk.harness import lane_releases
+
+    _, built = staged_built
+
+    def full_disk(*args, **kwargs):
+        raise OSError("no space left on device")
+
+    monkeypatch.setattr(lane_releases.json, "dump", full_disk)
+    work = tmp_path / "work"
+    with pytest.raises(OSError, match="no space"):
+        asyncio.run(lane_releases.provision_lanes(built.authoring, built.source, work, instances=1, secrets={"OPENAI_API_KEY": ("target_provider", "sk-x")}))
+    assert not (work / "secrets.json").exists(), "a half-written secrets file holds the agent's secret on disk"
+
+
 def test_a_directory_with_neither_kind_of_bundle_is_refused(client, sandbox_root, tmp_path_factory):
     empty = sandbox_root / "empty"
     empty.mkdir(exist_ok=True)
