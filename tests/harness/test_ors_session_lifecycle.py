@@ -196,6 +196,35 @@ def test_a_store_remembers_only_so_many_expired_ids():
     assert (newest.value.status, oldest.value.status) == (410, 404)
 
 
+def test_concurrent_reaps_trimming_the_expired_ids_never_fail(monkeypatch):
+    """Each reaper holds a different session's lock, so two can trim the same oldest id: the second `del` was a KeyError."""
+    import sys
+
+    from fi.alk.harness import ors_adapter
+
+    monkeypatch.setattr(ors_adapter, "EXPIRED_REMEMBERED", 1)
+    switch = sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)
+    try:
+        for _ in range(20):
+            store = SessionStore(idle_seconds=0.0)
+            [store.create() for _ in range(300)]
+            failures: list[BaseException] = []
+
+            def reap() -> None:
+                try:
+                    store.reap()
+                except BaseException as exc:  # noqa: BLE001
+                    failures.append(exc)
+
+            threads = [threading.Thread(target=reap) for _ in range(8)]
+            [t.start() for t in threads]
+            [t.join() for t in threads]
+            assert not failures, failures[0]
+    finally:
+        sys.setswitchinterval(switch)
+
+
 def test_a_session_that_is_pinged_is_not_idle(idle_after_a_moment):
     stub = Stub()
     client = _client(stub)

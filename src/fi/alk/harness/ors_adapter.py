@@ -164,6 +164,8 @@ class SessionStore:
         # The ids `reap` forgot, newest last, so a late request answers "expired" (410), not "never existed" (404).
         # shortcut: bounded at EXPIRED_REMEMBERED ids, beyond which an expired id reads as unknown.
         self._expired: dict[str, None] = {}
+        # Reapers of different sessions run at once (each holds only its own session's lock) and all trim this.
+        self._expired_lock = threading.Lock()
         self.idle_seconds = (
             float(os.environ.get(SESSION_IDLE_ENV, SESSION_IDLE_SECONDS)) if idle_seconds is None else idle_seconds
         )
@@ -211,9 +213,10 @@ class SessionStore:
                 if session.idle(self.idle_seconds):
                     session.close()
                     self.forget(session.sid)
-                    self._expired[session.sid] = None
-                    while len(self._expired) > EXPIRED_REMEMBERED:
-                        del self._expired[next(iter(self._expired))]
+                    with self._expired_lock:
+                        self._expired[session.sid] = None
+                        while len(self._expired) > EXPIRED_REMEMBERED:
+                            del self._expired[next(iter(self._expired))]
             finally:
                 session.lock.release()
 
