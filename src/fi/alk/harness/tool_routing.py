@@ -426,9 +426,21 @@ async def request_uncovered_tools(
 
 
 def _new_calls(before: Sequence[Call], after: Sequence[Call]) -> list[Call]:
-    """The calls that were not there before, never told by position: a call only a span saw may be gone again."""
+    """The calls that were not there before, never told by position: a call only a span saw may be gone again, or be
+    there at the time its own line gives it, once that line is written."""
     old = Counter((call.name, call.at) for call in before)
-    return [call for call in after if old.subtract([(call.name, call.at)]) or old[call.name, call.at] < 0]
+    unknown = [call for call in after if old.subtract([(call.name, call.at)]) or old[call.name, call.at] < 0]
+    gone: Counter[str] = Counter()
+    for (name, _at), count in old.items():
+        gone[name] += max(count, 0)
+    ended = max((max(call.at, call.ended_at) for call in before), default=0.0)
+    new = []
+    for call in unknown:
+        if gone[call.name] and 0 < call.at <= ended:
+            gone[call.name] -= 1
+        else:
+            new.append(call)
+    return new
 
 
 class _OnlyAsked:
