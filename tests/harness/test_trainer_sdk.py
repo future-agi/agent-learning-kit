@@ -71,6 +71,8 @@ class _Transport:
             return 200, {"sid": "sid-1"}
         if url.endswith("/delete"):
             return 200, {"sid": "sid-1"}
+        if url.endswith("/delete_session"):
+            return 200, {"sid": "sid-1"}
         if url.endswith("/prompt"):
             return 200, [{"type": "text", "text": "Refund if policy allows."},
                          {"type": "text", "text": "Hello?"}]
@@ -237,7 +239,8 @@ def test_finish_calls_the_terminal_tool_from_the_listing_then_deletes() -> None:
     sent = [(m, url.rsplit("/", 1)[-1]) for m, url, _ in transport.requests]
     assert transport.streams[-1]["name"] == TERMINAL and transport.streams[-1]["input"] == {}
     assert sent.index(("GET", "task_tools")) < sent.index(("POST", "delete"))
-    assert sent[-1] == ("POST", "delete")
+    # The episode's world goes first, then the session and its sandbox.
+    assert sent[-2:] == [("POST", "delete"), ("POST", "delete_session")]
 
 
 def test_a_block_that_never_finishes_releases_without_grading() -> None:
@@ -360,6 +363,39 @@ def test_every_call_names_the_environment_it_plays() -> None:
     assert transport.headers and all(
         h.get("X-Deployment") == "retail-returns" for h in transport.headers
     )
+
+
+def _session_closes(transport: _Transport) -> list[Mapping[str, str]]:
+    return [
+        headers
+        for (_, url, _), headers in zip(transport.requests, transport.headers)
+        if url.endswith("/delete_session")
+    ]
+
+
+def test_leaving_the_block_closes_the_session_so_its_sandbox_goes() -> None:
+    """Each episode opens its own session; left open, its sandbox idles until it expires."""
+    transport = _Transport()
+    with _open(transport) as open_episode:
+        open_episode.finish()
+    [closed] = _session_closes(transport)
+    assert closed["X-Session-ID"] == "sid-1"
+
+
+def test_a_refused_episode_still_closes_its_session() -> None:
+    class _Refuses(_Transport):
+        def request(self, method, url, *, headers, json_body=None):
+            if url.endswith("/create"):
+                self.requests.append((method, url, json_body))
+                self.headers.append(headers)
+                return 403, {"error": "test_split_refused", "message": "held out"}
+            return super().request(method, url, headers=headers, json_body=json_body)
+
+    transport = _Refuses()
+    with pytest.raises(TrainerError):
+        with _open(transport):
+            pass
+    assert len(_session_closes(transport)) == 1
 
 
 def test_tasks_returns_opaque_handles() -> None:
