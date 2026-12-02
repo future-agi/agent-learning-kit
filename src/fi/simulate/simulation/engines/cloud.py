@@ -17,34 +17,83 @@ current_execution_id = contextvars.ContextVar("current_execution_id", default=No
 
 logger = logging.getLogger(__name__)
 
-# The platform keeps the conversation from its simulator's side: the simulated
-# customer speaks as "assistant" and the agent under test as "user" (the engine
-# sends the agent's replies as "user"). The agent's own history is the other way
-# round, so the two roles swap in both directions.
-_BACKEND_TO_SDK_ROLE = {"assistant": "user", "user": "assistant"}
+# The engine keeps the agent's conversation itself. The platform's returned
+# message roles do not say who spoke: the opening message comes back as "user",
+# and a turn's history mixes the chat provider's own transcript with the agent's
+# reply as the engine sent it. So the simulated customer's messages (the opening
+# and each turn's output) are always "user", and the agent's replies, which the
+# engine appends as it sends them, are always "assistant".
 
 
-def _sdk_role(backend_role):
-    """A platform message role as the agent under test sees it."""
-    return _BACKEND_TO_SDK_ROLE.get(backend_role, backend_role)
+def _customer_messages(messages):
+    """The simulated customer's messages as the agent sees them: role "user".
 
-
-def _sdk_history(backend_messages):
-    """The platform's conversation as the agent's own history.
-
-    System and tool messages (simulator artifacts) are left out, and so are
-    empty simulator messages (tool calls with no text yet).
+    System and tool messages (simulator artifacts) and empty messages (tool
+    calls with no text yet) are left out.
     """
-    history = []
-    for msg in backend_messages:
-        backend_role = msg.get("role", "user")
-        if backend_role in ["system", "tool"]:
+    if isinstance(messages, dict):
+        messages = [messages]
+    customer = []
+    for msg in messages or []:
+        if not isinstance(msg, dict) or msg.get("role") in ("system", "tool"):
             continue
         content = msg.get("content", "")
-        if not content and backend_role == "assistant":
+        if not content:
             continue
-        history.append({"role": _sdk_role(backend_role), "content": content})
-    return history
+        customer.append({"role": "user", "content": content})
+    return customer
+
+
+def _tool_call_key(value):
+    """A tool call id usable for matching, or None."""
+    return value if isinstance(value, (str, int)) and value != "" else None
+
+
+def _agent_turn(content, tool_calls, tool_responses):
+    """The agent's reply as it goes into the agent's own history.
+
+    The next customer message follows this turn directly, and OpenAI-format
+    endpoints reject a history with a tool call no tool message answers, or a tool
+    message that answers no call. So a tool call stays only when a tool response
+    with its id came back with it, and a tool response only when it answers a call
+    kept here. The platform still gets every tool call and tool response.
+    """
+    responses = [r for r in tool_responses or [] if isinstance(r, dict)]
+    answered = {_tool_call_key(r.get("tool_call_id")) for r in responses} - {None}
+    calls = [
+        call
+        for call in tool_calls or []
+        if isinstance(call, dict) and _tool_call_key(call.get("id")) in answered
+    ]
+    kept = {call["id"] for call in calls}
+    message = {"role": "assistant", "content": content}
+    if calls:
+        message["tool_calls"] = calls
+    return [message] + [
+        {
+            "role": "tool",
+            "tool_call_id": response["tool_call_id"],
+            "content": response.get("content", ""),
+        }
+        for response in responses
+        if _tool_call_key(response.get("tool_call_id")) in kept
+    ]
+
+
+def _echoes_reply(history, reply):
+    """Whether the history's last message is the agent's reply sent back.
+
+    With no output, the history ends with the agent's reply as the engine sent
+    it, after the customer message it answered. A last message with the reply's
+    words that comes right after that copy is the customer saying the same thing
+    ("Okay." after "Okay."), so it is not an echo.
+    """
+    if not history or not isinstance(history[-1], dict):
+        return False
+    if history[-1].get("content") != reply:
+        return False
+    before = history[-2] if len(history) > 1 else None
+    return not (isinstance(before, dict) and before.get("content") == reply)
 
 
 class CloudEngine(BaseEngine):
@@ -290,9 +339,8 @@ class CloudEngine(BaseEngine):
                 logger.warning(f"No initial message received for {call_execution_id}")
                 return
             
-            # Build conversation history for SDK format
-            # Convert backend "assistant" → SDK "user" (simulator messages)
-            conversation_history = _sdk_history(message_history)
+            # The opening message is the simulated customer's.
+            conversation_history = _customer_messages(message_history)
             
             # Step 2: Conversation loop
             max_turns = 50  # Safety limit
@@ -305,10 +353,18 @@ class CloudEngine(BaseEngine):
                 if chat_ended:
                     break
 
-                # Get the last message (should be from simulator/user to reply to)
+                # The agent answers the customer, so call it only when the customer
+                # spoke last. A turn that added no customer message (no output, and
+                # the history ends with the agent's own reply or a tool message)
+                # ends the conversation rather than handing the agent its own reply.
                 if not conversation_history:
                     break
-                    
+                if conversation_history[-1].get("role") != "user":
+                    logger.warning(
+                        f"No customer message to answer for {call_execution_id}; ending the conversation"
+                    )
+                    break
+
                 last_msg = conversation_history[-1]
                 
                 # Prepare AgentInput for user's wrapper
@@ -389,20 +445,20 @@ class CloudEngine(BaseEngine):
                 else:
                     response_content = str(agent_response)
                 
-                # Add agent response to history (with tool_calls if present)
+                # The agent's reply as sent to the platform (with every tool call)
                 assistant_msg = {
                     "role": "assistant",
                     "content": response_content
                 }
                 if tool_calls:
                     assistant_msg["tool_calls"] = tool_calls
-                conversation_history.append(assistant_msg)
-                
-                # Add tool role messages (tool responses) after assistant message with tool_calls
-                if tool_responses:
-                    for tool_response in tool_responses:
-                        conversation_history.append(tool_response)
-                
+
+                # The agent's reply in its own history: answered tool calls and
+                # their tool messages only (see _agent_turn).
+                conversation_history.extend(
+                    _agent_turn(response_content, tool_calls, tool_responses)
+                )
+
                 # Step 3: Send agent response to backend and get next message
                 # Send the assistant message with tool_calls and any tool responses
                 # SDK "assistant" (agent) → backend "user", SDK "tool" → backend "tool"
@@ -441,42 +497,20 @@ class CloudEngine(BaseEngine):
                     logger.warning(f"No response from backend for {call_execution_id}")
                     break
                 
-                # Update conversation history from backend response
+                # The simulated customer's reply this turn. The agent's own reply is
+                # already in the history, as "assistant".
+                customer = _customer_messages(
+                    result.get("output_message") or result.get("outputMessage")
+                )
+                if not customer:
+                    # No output: the history's last message is the customer's reply,
+                    # unless it is the agent's own reply sent back.
+                    history = result.get("message_history") or result.get("messageHistory") or []
+                    customer = _customer_messages(history[-1:])
+                    if customer and _echoes_reply(history, response_content):
+                        customer = []
+                conversation_history.extend(customer)
 
-                new_history_data = result.get("message_history") or result.get("messageHistory", [])
-                
-                if new_history_data:
-                    conversation_history = _sdk_history(new_history_data)
-                else:
-                    # Fallback: append output_message if history missing
-                    output_msgs = result.get("output_message") or result.get("outputMessage")
-                    if output_msgs:
-                        if isinstance(output_msgs, list):
-                            for om in output_msgs:
-                                backend_role = om.get("role", "user")
-                                if backend_role in ["system", "tool"]:
-                                    continue
-                                
-                                content = om.get("content", "")
-                                if not content and backend_role == "assistant":
-                                    continue
-
-                                sdk_role = _sdk_role(backend_role)
-                                conversation_history.append({
-                                    "role": sdk_role,
-                                    "content": content
-                                })
-                        else:
-                            backend_role = output_msgs.get("role", "user")
-                            if backend_role not in ["system", "tool"]:
-                                content = output_msgs.get("content", "")
-                                if content or backend_role != "assistant":
-                                    sdk_role = _sdk_role(backend_role)
-                                    conversation_history.append({
-                                        "role": sdk_role,
-                                        "content": content
-                                    })
-                
                 turn_count += 1
 
             # Only print success if the call didn't fail
