@@ -877,6 +877,7 @@ class DesignTools:
             self._finish(
                 {
                     "status": "completed",
+                    "modality": self.design().modality,
                     "environment": {
                         "digest": environment.digest,
                         "name": environment.name,
