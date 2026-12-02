@@ -83,6 +83,63 @@ def test_a_line_that_cannot_be_sent_is_named_not_raised() -> None:
     assert lines.errors == ["caller_line:RuntimeError"]
 
 
+def test_only_a_reply_after_the_callers_first_line_counts() -> None:
+    heard = {"turns": 1}  # the agent's greeting, before any line of ours
+
+    async def send(_text: str) -> None:
+        pass
+
+    async def exercise() -> CallerLineSender:
+        lines = CallerLineSender(send, heard=lambda: heard["turns"])
+        assert lines.answered() is False
+        lines.on_item_added(_item_added("assistant", "Hi, I'd like a table."))
+        await asyncio.gather(*lines.tasks)
+        return lines
+
+    lines = asyncio.run(exercise())
+
+    assert lines.answered() is False
+    heard["turns"] = 2
+    assert lines.answered() is True
+
+
+def test_a_line_that_was_never_sent_hears_no_reply() -> None:
+    heard = {"turns": 0}
+
+    async def send(_text: str) -> None:
+        heard["turns"] += 1
+        raise RuntimeError("room closed")
+
+    async def exercise() -> CallerLineSender:
+        lines = CallerLineSender(send, heard=lambda: heard["turns"])
+        lines.on_item_added(_item_added("assistant", "Hello?"))
+        await asyncio.gather(*lines.tasks)
+        return lines
+
+    lines = asyncio.run(exercise())
+    heard["turns"] = 3
+
+    assert lines.answered() is False
+
+
+def test_a_line_still_being_sent_at_the_end_is_cancelled_and_named() -> None:
+    async def send(_text: str) -> None:
+        await asyncio.sleep(60)
+
+    async def exercise() -> CallerLineSender:
+        lines = CallerLineSender(send)
+        lines.on_item_added(_item_added("assistant", "Are you there?"))
+        await lines.settle(0.01)
+        await asyncio.sleep(0)
+        return lines
+
+    lines = asyncio.run(exercise())
+
+    assert lines.sent == 0
+    assert lines.errors == ["caller_line:unfinished"]
+    assert lines.tasks == set()
+
+
 def test_an_agent_that_publishes_no_state_is_answered_at_each_segment() -> None:
     gate = TargetTurnGate(lambda: None, grace=0.01, poll=0.001)
 

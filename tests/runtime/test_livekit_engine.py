@@ -5895,7 +5895,7 @@ def test_a_text_rehearsal_reply_is_captured_without_any_time() -> None:
             session,
             conversation_ended=asyncio.Event(),
             captured_target_turns=captured,
-            text_turn=(gate, gate.segment_opened()),
+            text_turn=gate,
         )
     )
 
@@ -5919,7 +5919,7 @@ def test_a_text_rehearsal_reply_in_two_pieces_is_answered_once() -> None:
                 session,
                 conversation_ended=ended,
                 captured_target_turns=captured,
-                text_turn=(gate, gate.segment_opened()),
+                text_turn=gate,
             )
         )
         await asyncio.sleep(0.01)
@@ -5929,7 +5929,7 @@ def test_a_text_rehearsal_reply_in_two_pieces_is_answered_once() -> None:
                 session,
                 conversation_ended=ended,
                 captured_target_turns=captured,
-                text_turn=(gate, gate.segment_opened()),
+                text_turn=gate,
             )
         )
         await asyncio.sleep(0.01)
@@ -5984,6 +5984,83 @@ def test_the_end_of_a_text_rehearsal_strips_times_and_names_a_missing_reply() ->
         timed, earlier, stop_reason=None, replied=False, caller_lines=None
     )
     assert kept is earlier
+
+
+@pytest.mark.parametrize("stop_reason", ["conversation_stalled", "conversation_silence_timeout"])
+def test_a_stall_after_a_lost_caller_line_is_no_reply_not_the_agents(stop_reason) -> None:
+    from fi.simulate.simulation.engines.livekit_text import CallerLineSender
+
+    lines = CallerLineSender(lambda _text: asyncio.sleep(0))
+    lines.sent = 1
+    lines.errors.append("caller_line:RuntimeError")
+
+    _, outcome = livekit._text_rehearsal_end(
+        [], None, stop_reason=stop_reason, replied=True, caller_lines=lines
+    )
+    assert outcome is not None and outcome.failure is not None
+    assert outcome.failure.code == "text_rehearsal_no_reply"
+    assert outcome.failure.retryable is False
+
+    # Every line reached the agent, and it answered before stalling: its own stall, as on audio.
+    lines.errors.clear()
+    _, kept = livekit._text_rehearsal_end(
+        [], None, stop_reason=stop_reason, replied=True, caller_lines=lines
+    )
+    assert kept is None
+
+
+def test_a_greeting_alone_is_not_a_reply_to_the_caller() -> None:
+    from fi.simulate.simulation.engines.livekit_text import CallerLineSender
+
+    captured = [{"content": "Hello, thanks for calling."}]
+
+    async def exercise() -> CallerLineSender:
+        lines = CallerLineSender(lambda _text: asyncio.sleep(0), heard=lambda: len(captured))
+        lines.on_item_added(
+            SimpleNamespace(item=SimpleNamespace(role="assistant", text_content="Hi there."))
+        )
+        await lines.settle(1.0)
+        return lines
+
+    lines = asyncio.run(exercise())
+    _, outcome = livekit._text_rehearsal_end(
+        [],
+        None,
+        stop_reason="conversation_stalled",
+        replied=lines.answered(),
+        caller_lines=lines,
+    )
+
+    assert outcome is not None and outcome.failure is not None
+    assert outcome.failure.code == "text_rehearsal_no_reply"
+    assert outcome.failure.details == {"caller_lines_sent": "1"}
+
+
+def test_a_segment_that_never_reaches_the_gate_strands_no_reply() -> None:
+    from fi.simulate.simulation.engines.livekit_text import TargetTurnGate
+
+    session = _FakeReplySession()
+    gate = TargetTurnGate(lambda: "listening", grace=0.02, poll=0.001)
+
+    async def forward(text: str) -> None:
+        await livekit._forward_target_transcription(
+            _FakeTranscriptionReader(text),
+            session,
+            conversation_ended=asyncio.Event(),
+            captured_target_turns=[],
+            text_turn=gate,
+        )
+
+    async def exercise() -> None:
+        real = asyncio.ensure_future(forward("Your table is booked for seven."))
+        await asyncio.sleep(0.005)
+        await forward("   ")  # opened after the reply, then dropped: empty once trimmed
+        await real
+        await forward("Anything else?")
+
+    asyncio.run(exercise())
+
+    assert session.reply_inputs == ["Your table is booked for seven.", "Anything else?"]
 
 
 def test_a_silent_caller_is_not_a_speech_fault_in_text_rehearsal() -> None:

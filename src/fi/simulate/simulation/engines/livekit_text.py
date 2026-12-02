@@ -59,13 +59,35 @@ def without_timings(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 class CallerLineSender:
-    """Sends each finished line of the simulated caller to the room's chat topic."""
+    """Sends each finished line of the simulated caller to the room's chat topic.
 
-    def __init__(self, send: Callable[[str], Awaitable[Any]]) -> None:
+    ``heard`` counts the agent's turns so far: only a turn after our first line that reached the
+    room is a reply to us (a greeting is not).
+    """
+
+    def __init__(
+        self,
+        send: Callable[[str], Awaitable[Any]],
+        heard: Callable[[], int] = lambda: 0,
+    ) -> None:
         self._send = send
+        self._heard = heard
+        self._heard_before_first_line: int | None = None
         self.tasks: set[asyncio.Task[Any]] = set()
         self.errors: list[str] = []
         self.sent = 0
+
+    def answered(self) -> bool:
+        first = self._heard_before_first_line
+        return first is not None and self._heard() > first
+
+    async def settle(self, timeout: float) -> None:
+        """Waits for lines still being sent; one not sent by then is cancelled and named."""
+        if self.tasks:
+            _, late = await asyncio.wait(tuple(self.tasks), timeout=timeout)
+            for task in late:
+                task.cancel()
+                self.errors.append("caller_line:unfinished")
 
     def on_item_added(self, event: Any) -> None:
         item = getattr(event, "item", None)
@@ -79,9 +101,12 @@ class CallerLineSender:
         task.add_done_callback(self.tasks.discard)
 
     async def _deliver(self, text: str) -> None:
+        heard = self._heard()
         try:
             await self._send(text)
             self.sent += 1
+            if self._heard_before_first_line is None:
+                self._heard_before_first_line = heard
         except Exception as exc:  # noqa: BLE001 - a lost line ends as no reply, with its cause here
             self.errors.append(f"caller_line:{type(exc).__name__}")
 

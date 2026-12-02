@@ -2452,7 +2452,8 @@ class LiveKitEngine(BaseEngine):
                 caller_lines = CallerLineSender(
                     lambda text: room.local_participant.send_text(
                         text, topic=CHAT_TOPIC
-                    )
+                    ),
+                    heard=lambda: len(captured_target_turns),
                 )
                 session.on("conversation_item_added", caller_lines.on_item_added)
             if barge_in_selected:
@@ -2941,11 +2942,7 @@ class LiveKitEngine(BaseEngine):
                         prompt_opening=prompt_opening,
                         caller_barge_in=caller_barge_in,
                         call_actor_turn=call_actors.agent_turn if call_actors else None,
-                        text_turn=(
-                            (target_turn_gate, target_turn_gate.segment_opened())
-                            if target_turn_gate is not None
-                            else None
-                        ),
+                        text_turn=target_turn_gate,
                     )
                 )
                 target_transcription_tasks.add(task)
@@ -3414,11 +3411,13 @@ class LiveKitEngine(BaseEngine):
         if not target_transcription_mode:
             messages = _append_uncommitted_stt_tail(messages, target_stt_finals)
         if text_rehearsal:
+            if caller_lines is not None:
+                await caller_lines.settle(_cleanup_budget())
             messages, outcome = _text_rehearsal_end(
                 messages,
                 outcome,
                 stop_reason=stop_reason,
-                replied=bool(captured_target_turns),
+                replied=caller_lines.answered() if caller_lines else bool(captured_target_turns),
                 caller_lines=caller_lines,
             )
         if outcome is None:
@@ -3842,7 +3841,7 @@ async def _forward_target_transcription(
     prompt_opening: PromptOpeningGate | None = None,
     caller_barge_in: CallerBargeIn | None = None,
     call_actor_turn: Any = None,
-    text_turn: "tuple[TargetTurnGate, int] | None" = None,
+    text_turn: "TargetTurnGate | None" = None,
 ) -> None:
     # Receiver-side wall clock — same clock domain as the simulator's
     # ChatMessage.metrics, and the target's transcript IO is playback-synced
@@ -3951,7 +3950,9 @@ async def _forward_target_transcription(
         # then persists the message into both contexts once the reply schedules.
         if text_turn is not None:
             # Text rehearsal answers a whole reply, not each piece of it (TargetTurnGate).
-            reply = await text_turn[0].finish(text_turn[1], transcript)
+            # Numbered here, not when the stream opened: a segment dropped before this point
+            # (empty, refused, held by an actor) must not take the reply's place.
+            reply = await text_turn.finish(text_turn.segment_opened(), transcript)
             if reply is None:
                 return
             transcript = reply
@@ -5446,6 +5447,9 @@ _TARGET_ENDED_STOP_REASONS = frozenset(
 )
 
 
+_STALLED = frozenset({"conversation_stalled", "conversation_silence_timeout"})
+
+
 def _text_rehearsal_end(
     messages: list[dict[str, Any]],
     outcome: "_CaseOutcome | None",
@@ -5454,10 +5458,12 @@ def _text_rehearsal_end(
     replied: bool,
     caller_lines: CallerLineSender | None,
 ) -> "tuple[list[dict[str, Any]], _CaseOutcome | None]":
-    """A text-rehearsal call's messages without any time, and its own failure when the agent sent
-    no text at all: that is not the agent failing the scenario, and retrying cannot change it."""
+    """A text-rehearsal call's messages without any time, and its own failure when the agent never
+    answered a line of ours, or stalled after one of our lines was lost: that is not the agent
+    failing the scenario, and retrying cannot change it."""
     messages = without_timings(messages)
-    if outcome is not None or replied or stop_reason == "user_canceled":
+    lost = bool(caller_lines and caller_lines.errors) and stop_reason in _STALLED
+    if outcome is not None or (replied and not lost) or stop_reason == "user_canceled":
         return messages, outcome
     details = {"caller_lines_sent": str(caller_lines.sent if caller_lines else 0)}
     if caller_lines is not None and caller_lines.errors:
