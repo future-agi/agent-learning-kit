@@ -418,33 +418,49 @@ def certify_tool_inventory(
 
 
 
+# The runtime capability a trainer's door calls for a `service` tool: the agent's own tools service.
+TOOLS_SERVICE = "tools_api"
+# The door (`chat_door`) has no MCP route yet, so a tool only an MCP Toolbox serves cannot be played through it. The one
+# place that rule lives: what a sandbox offers a trainer and what the audit script reports both read it here.
+_TOOLBOX_NOT_CALLED = "an MCP Toolbox serves it, and a trainer's door does not call a toolbox yet"
+
+
 def drivable_tools(
     contract: AgentContract, certification: ToolCertificationReport, endpoints: Mapping[str, RuntimeEndpoint]
 ) -> dict[str, str | None]:
     """Each contract tool, mapped to None when a driver outside the agent can play it and otherwise to why not.
 
-    Drivable: a tool whose sealed handler runs in a world we own (`serves_external_driver`'s own rule), a `service` tool
-    whose route the runtime's tool proxy fronts, and a tool the runtime's MCP Toolbox serves (`service_endpoints`, the
-    rule a live proof plays by). Everything else runs inside the agent's own process or the provider's: playing it
-    would be acknowledged with nothing changed in the world."""
-    from .live_proof import service_endpoints, served_by_toolbox
+    Drivable: a tool whose sealed handler runs in a world we own (`serves_external_driver`'s own rule), and a `service`
+    tool with a route of its own, which the door forwards to the runtime's tools service (`tools_api`). Everything else
+    runs inside the agent's own process or the provider's, or is served by an MCP Toolbox the door does not call yet:
+    playing it would be acknowledged with nothing changed in the world."""
+    from .live_proof import outside_the_agent, served_by_toolbox
 
     rows = {row.tool: row for row in certification.tools}
     blocked = {row.tool for row in certification.external_driver_blockers}
-    routes = service_endpoints(contract, endpoints, served_by_toolbox(endpoints))
+    toolbox = served_by_toolbox(endpoints) & outside_the_agent(contract)
     verdicts: dict[str, str | None] = {}
     for name in sorted(contract.tool_names()):
         row = rows.get(name)
+        entry = contract.entry_for(name)
+        route = str(entry.endpoint or "").strip("/") if entry is not None and entry.mode == "service" else ""
         if row is None:
             verdicts[name] = "the tool certification has no row for it"
         elif name not in blocked:
             verdicts[name] = None
         elif row.availability is ToolAvailability.REJECTED:
             verdicts[name] = row.reason
-        elif name not in routes:
-            verdicts[name] = f"{row.reason}; no tool proxy or MCP Toolbox in the runtime serves it"
-        elif "{" in routes[name]:
-            verdicts[name] = f"its route {routes[name]} takes a path parameter, which only a handler could fill"
+        elif not route:
+            if name in toolbox:
+                verdicts[name] = _TOOLBOX_NOT_CALLED
+            elif entry is not None and entry.mode == "service":
+                verdicts[name] = f"{row.reason}; its entry names no route, so the door has nothing to call"
+            else:
+                verdicts[name] = f"{row.reason}; the agent's tools service does not serve it"
+        elif TOOLS_SERVICE not in endpoints:
+            verdicts[name] = f"{row.reason}; no tools service in the runtime serves it"
+        elif "{" in route:
+            verdicts[name] = f"its route /{route} takes a path parameter, which only a handler could fill"
         else:
             verdicts[name] = None
     return verdicts

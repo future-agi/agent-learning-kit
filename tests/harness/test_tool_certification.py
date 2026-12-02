@@ -493,7 +493,8 @@ def _endpoint(name: str) -> RuntimeEndpoint:
     return RuntimeEndpoint(capability=name, protocol="http", address=f"http://127.0.0.1:1/{name}")
 
 
-PROXY = {"tool_proxy": _endpoint("tool_proxy")}
+# What a trainer's door calls for a service tool: the lane's own tools service.
+TOOLS = {"tools_api": _endpoint("tools_api")}
 
 
 def _drivable(entries, tmp_path: Path, endpoints=None, *, handlers=(), **certify) -> dict[str, str | None]:
@@ -528,38 +529,51 @@ def test_a_tool_with_a_sealed_handler_is_drivable_and_one_without_is_not(tmp_pat
     assert "handler is absent" in verdicts["unsealed"]
 
 
-def test_a_service_tool_is_drivable_only_while_the_runtime_has_its_tool_proxy(tmp_path: Path) -> None:
+def test_a_service_tool_is_drivable_only_while_the_runtime_has_its_tools_service(tmp_path: Path) -> None:
     entries = [_service("check_status")]
-    assert _drivable(entries, tmp_path, PROXY) == {"check_status": None}
-    assert "no tool proxy or MCP Toolbox" in _drivable(entries, tmp_path, {})["check_status"]
+    assert _drivable(entries, tmp_path, TOOLS) == {"check_status": None}
+    assert "no tools service" in _drivable(entries, tmp_path, {})["check_status"]
+    # The door calls `tools_api`, not the proxy in front of it: a proxy with no tools service is not a way in.
+    proxy_only = {"tool_proxy": _endpoint("tool_proxy")}
+    assert "no tools service" in _drivable(entries, tmp_path, proxy_only)["check_status"]
+
+
+def test_a_service_entry_with_no_route_is_not_drivable(tmp_path: Path) -> None:
+    """The door runs a service tool by its route; an entry naming only a service has none, whatever the lane serves."""
+    entries = [{"tool": "find_user", "mode": "service", "service": "toolbox", "method": "POST"}]
+    verdict = _drivable(entries, tmp_path, TOOLS)["find_user"]
+    assert verdict is not None and "no route" in verdict
 
 
 def test_a_route_with_a_path_parameter_is_not_driven(tmp_path: Path) -> None:
-    verdicts = _drivable([_service("get_order", "/orders/{order_id}")], tmp_path, PROXY)
+    verdicts = _drivable([_service("get_order", "/orders/{order_id}")], tmp_path, TOOLS)
     assert "path parameter" in verdicts["get_order"]
 
 
-def test_a_tool_the_mcp_toolbox_serves_is_drivable(tmp_path: Path, monkeypatch) -> None:
+def test_a_tool_the_mcp_toolbox_serves_is_not_drivable_until_the_door_calls_a_toolbox(tmp_path: Path, monkeypatch) -> None:
+    """A live proof plays a toolbox tool, but the door a trainer plays through (`chat_door`) has no MCP route: this is the
+    one place that says so, for the server's offer and the audit alike."""
     listing = {"result": {"tools": [{"name": "find_user"}]}}
     monkeypatch.setattr(live_proof, "mcp_request", lambda *args, **kwargs: listing)
     entries = [{"tool": "find_user", "mode": "service", "service": "toolbox", "method": "POST"}, _service("other")]
     toolbox = {"mcp_toolbox": _endpoint("mcp_toolbox")}
-    verdicts = _drivable(entries, tmp_path, toolbox)
-    assert verdicts["find_user"] is None
-    assert verdicts["other"] is not None  # the toolbox does not list it, and there is no proxy
+    for endpoints in (toolbox, {**TOOLS, **toolbox}):
+        verdict = _drivable(entries, tmp_path, endpoints)["find_user"]
+        assert "MCP Toolbox" in verdict and "does not call a toolbox" in verdict
+    assert _drivable(entries, tmp_path, {**TOOLS, **toolbox})["other"] is None, "its own route is still served"
 
 
 def test_provider_tools_the_repo_backend_serves_are_drivable_and_connect_only_ones_are_not(tmp_path: Path) -> None:
     # Environment-backed and provider-import jobs hand certification `external_provider`: the provider calls the
     # route, the backend serves it. A connect-only job has no backend, so nothing is served.
-    served = _drivable([_service("check_status")], tmp_path, PROXY, external_provider=True)
+    served = _drivable([_service("check_status")], tmp_path, TOOLS, external_provider=True)
     assert served == {"check_status": None}
     contract = AgentContract.model_validate(
         {"agent": "test", "real_use_cases": ["inspect status"], "tools": [{"name": "check_status"}], "tool_entrypoints": []}
     )
-    connect_only = drivable_tools(contract, certify_tool_inventory(contract, tmp_path, external_provider=True), PROXY)
+    connect_only = drivable_tools(contract, certify_tool_inventory(contract, tmp_path, external_provider=True), TOOLS)
     assert "owned by the connected provider agent" in connect_only["check_status"]
-    unserved = _drivable([_import("check_status")], tmp_path, PROXY, external_provider=True)
+    unserved = _drivable([_import("check_status")], tmp_path, TOOLS, external_provider=True)
     assert "owned by the connected provider agent" in unserved["check_status"]
 
 
@@ -577,7 +591,7 @@ def test_a_provider_import_tool_with_an_http_seam_is_not_certified_as_the_provid
 
 
 def test_a_compose_native_tool_is_not_drivable(tmp_path: Path) -> None:
-    verdicts = _drivable([_import("check_status")], tmp_path, PROXY, handlers=["check_status"], native_observation=True)
+    verdicts = _drivable([_import("check_status")], tmp_path, TOOLS, handlers=["check_status"], native_observation=True)
     assert "execution is observed only in agent responses" in verdicts["check_status"]
 
 

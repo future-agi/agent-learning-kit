@@ -20,8 +20,9 @@ compiled into the bundle, so mode alone says nothing about whether a trainer can
 handlers; this script only walks a tree of reports and prints the verdicts. Use it to pick pilot
 candidates before paying for a live sweep, and see ``external_driver_blockers`` for the per-tool
 reasons. ``drivable_tools`` widens that rule per tool once a runtime's endpoints are known: a
-``service`` tool behind the tool proxy and an MCP Toolbox tool are drivable too. The self-check
-pins both.
+``service`` tool with a route of its own is drivable too, through the runtime's tools service (what a
+trainer's door calls). A tool only an MCP Toolbox serves is not, until that door has an MCP route.
+The self-check pins both.
 
 Usage:
     python scripts/audit_rl_tool_reachability.py <path-or-dir>...
@@ -206,7 +207,7 @@ def drivable_check() -> None:
             "tool_entrypoints": entries,
         }
     )
-    proxy = {"tool_proxy": RuntimeEndpoint(capability="tool_proxy", protocol="http", address="http://127.0.0.1:1")}
+    proxy = {"tools_api": RuntimeEndpoint(capability="tools_api", protocol="http", address="http://127.0.0.1:1")}
     with tempfile.TemporaryDirectory() as root:
         (Path(root) / "handlers").mkdir()
         (Path(root) / "handlers" / "sealed.py").write_text("pass\n")
@@ -216,9 +217,20 @@ def drivable_check() -> None:
 
     built = drivable_tools(contract, sealed, proxy)
     assert built["sealed"] is None, "a compiled handler runs in the world we own"
-    assert built["route"] is None, "a service route behind the tool proxy is served"
+    assert built["route"] is None, "a service route of the tools service is served"
     assert "handler is absent" in built["unsealed"], "an import with no handler runs only in the agent"
-    assert "no tool proxy" in drivable_tools(contract, sealed, {})["route"], "no proxy, nothing serves the route"
+    assert "no tools service" in drivable_tools(contract, sealed, {})["route"], "no tools service, nothing serves the route"
+    toolless = AgentContract.model_validate(
+        {
+            "agent": "audit",
+            "real_use_cases": ["audit"],
+            "tools": [{"name": "find"}],
+            "tool_entrypoints": [{"tool": "find", "mode": "service", "service": "toolbox", "method": "POST"}],
+        }
+    )
+    with tempfile.TemporaryDirectory() as root:
+        found = drivable_tools(toolless, certify_tool_inventory(toolless, Path(root), external_provider=False), proxy)
+    assert "no route" in found["find"], "an entry with no route of its own is not played"
     # A provider job's backend route is the backend's, not the provider agent's; its other tools are the provider's.
     owned = drivable_tools(contract, provider, proxy)
     assert owned["route"] is None and "provider agent" in owned["sealed"]

@@ -66,7 +66,7 @@ from .episode_driver import Episode, PublicTool
 from .handler_child import HandlerChannel, HandlerChild
 from .hosted_entrypoint import ProcessWorldFactory
 from .judge import judge_sub_goal
-from .live_proof import fresh_world, served_by_toolbox, service_endpoints, set_up
+from .live_proof import fresh_world, set_up
 from .ors_adapter import OrsError
 from .process_runtime import EnvironmentRuntime, ProcessRuntimeProvider, RuntimeState, hosted_user_resolution
 from .proofs import load_shown_proofs, proof_key, proof_status
@@ -76,14 +76,12 @@ from .scenario import Scenario
 from .scenario_tools import load_scenarios
 from .terminal_verdict import Decision, Status
 from .tool_certification import drivable_tools
-from .world.handle import MCP_ROUTE
 from .world_door import AGENT, UPSTREAM_UNREACHABLE, ToolCall, world_action, world_failed
 
 logger = logging.getLogger(__name__)
 
 BUNDLE = "environment-bundle"
 CERTIFICATIONS = "generic-harness"
-_TOOLBOX_NOT_CALLED = "an MCP Toolbox serves it, and a trainer's door does not call a toolbox yet"
 # What a create is refused with (`OrsError.code`, leading the wire `detail`): every lane held (retry), a lane that failed
 # (retry), no lane left that could ever serve (this sandbox is lost).
 LANES_BUSY = "lanes_busy"
@@ -272,7 +270,7 @@ class LaneReleases(Served):
         except (BundleV2Error, OSError, ValueError) as exc:
             raise ReleaseError("bundle_unreadable", f"{type(exc).__name__}: {exc}"[:500]) from exc
         endpoints = self._lanes.runtimes[0].endpoints
-        drivable = _door_tools(contract, drivable_tools(contract, report, endpoints), endpoints)
+        drivable = drivable_tools(contract, report, endpoints)
         scenarios = {proof_key(one): one for one in load_scenarios(root)}
         proofs = load_shown_proofs(root)
         unserved: dict[str, str] = {}
@@ -480,18 +478,6 @@ def _our_failures(trial: _LaneTrial) -> list[str]:
             and row.get("refusal_code") == UPSTREAM_UNREACHABLE
         )
     ]
-
-
-def _door_tools(
-    contract: AgentContract, drivable: Mapping[str, str | None], endpoints: Mapping[str, Any]
-) -> dict[str, str | None]:
-    """`drivable` less the tools only an MCP Toolbox serves: the door an episode plays through is the hosted chat lane's,
-    which runs sealed handlers and the agent's tools service and never calls a toolbox."""
-    routes = service_endpoints(contract, endpoints, served_by_toolbox(endpoints))
-    return {
-        name: _TOOLBOX_NOT_CALLED if why is None and routes.get(name, "").startswith(MCP_ROUTE) else why
-        for name, why in drivable.items()
-    }
 
 
 def _unplayable(proof: Mapping[str, Any] | None, scenario: Scenario, drivable: Mapping[str, str | None]) -> str:
