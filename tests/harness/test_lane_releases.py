@@ -226,7 +226,26 @@ def test_a_refused_tool_call_is_the_worlds_answer_not_a_grade(releases):
         client.post(f"/{ENV}/call", json={"name": "cancel_order", "input": {"order_id": "O-300", "reason": "x"}}, headers=headers).text
     )
     assert refused["ok"] is False
+    # The code leads, then why the world said no: what the agent's own model would read from the tool.
+    assert refused["error"] == "world_rule: only a processing order can be cancelled"
     assert _reward(client, sid)["reward"] == 0.0
+
+
+def test_a_secret_the_agent_was_started_with_never_reaches_the_trainer_in_a_refusal(built, lane_set):
+    secret = "processing order"  # what the world's refusal quotes, as if a value the agent was handed
+    lanes = dataclasses.replace(lane_set.lanes, secrets={"OPENAI_API_KEY": ("target_provider", secret)})
+    made = LaneReleases(built.authoring, lanes, name=ENV, source=built.source, judge=_Judge())
+    try:
+        client = _client(made)
+        sid, _ = _open(client, CANCEL)
+        refused = _result(
+            client.post(
+                f"/{ENV}/call", json={"name": "cancel_order", "input": {"order_id": "O-300", "reason": "x"}}, headers={"X-Session-ID": sid}
+            ).text
+        )
+        assert refused["error"].startswith("world_rule: ") and secret not in refused["error"], refused
+    finally:
+        made.close()
 
 
 def test_an_unserved_tool_or_a_task_is_not_reachable(releases):
@@ -251,6 +270,20 @@ def test_a_call_the_harness_failed_on_is_not_graded_as_the_agents_failure(releas
     episode.door.world.handle_tool_call = fell_over
     receipt = episode.step(action_id="a", tool="look_up_order", arguments={"order_id": "O-100"})
     assert receipt.public.ok is False
+    decision = releases.grade(episode)
+    assert reward_for(decision) is None and decision.status is Status.ERRORED
+    assert decision.failure_code == "environment_failed"
+
+
+def test_a_sealed_handler_that_crashes_is_our_failure_never_a_world_rule(releases):
+    """A handler that raises anything but a refusal (an agent tool it cannot call, say) is the world falling over: the
+    trainer is not told the world said no, and the trial is not graded against its model."""
+    episode = releases.open_episode(ENV, split=None, index=None, task=CANCEL)
+    episode.door.world.handlers["look_up_order"] = (
+        "def handle(args, db):\n    raise TypeError(\"'StructuredTool' object is not callable\")\n"
+    )
+    receipt = episode.step(action_id="a", tool="look_up_order", arguments={"order_id": "O-100"})
+    assert receipt.public.ok is False and receipt.public.error != "world_rule", receipt.public
     decision = releases.grade(episode)
     assert reward_for(decision) is None and decision.status is Status.ERRORED
     assert decision.failure_code == "environment_failed"

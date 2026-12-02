@@ -123,6 +123,21 @@ def test_a_refusals_reason_never_reaches_the_trainer() -> None:
     assert "acme" in receipt.private.reason
 
 
+def test_a_world_rule_refusal_reaches_the_trainer_with_the_tools_own_answer_and_no_credential() -> None:
+    """The tool said no: its answer is what the agent's model reads in a hosted run, so the trainer reads it too."""
+    door = _Door(
+        Outcome(
+            outcome="refused",
+            status=400,
+            reason='{"error": "unknown_topic", "api_key": "sk-live-123"}',
+            refusal_code="world_rule",
+        )
+    )
+    receipt = _episode(door).step(action_id="a1", tool="refund", arguments={"order_id": "o1"})
+    assert receipt.public.error == "world_rule"
+    assert "unknown_topic" in receipt.public.refusal and "sk-live-123" not in receipt.public.refusal
+
+
 def test_public_and_private_are_separate_types_that_cannot_carry_each_other() -> None:
     """Serializing the public half can never reach private evidence by walking a field."""
     public_fields = set(PublicResult.__dataclass_fields__)
