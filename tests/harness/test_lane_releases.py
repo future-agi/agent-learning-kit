@@ -402,6 +402,7 @@ def test_a_lane_that_fails_its_reset_is_reprovisioned_and_the_create_is_refused_
     setattr(lane_set.provider, failure, 1)
     refused = _attempt(client)
     assert refused.status_code == 503 and refused.json()["detail"].startswith("environment_failed")
+    assert refused.headers["Retry-After"], "a failed lane is worth retrying"
     assert lane_set.provider.provisions == 1, "one re-provision of the failed lane"
     # The lane came back, so the retry plays.
     assert _attempt(client).status_code == 200

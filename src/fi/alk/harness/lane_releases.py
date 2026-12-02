@@ -92,7 +92,8 @@ CERTIFICATIONS = "generic-harness"
 LANES_BUSY = "lanes_busy"
 ENVIRONMENT_FAILED = "environment_failed"
 LANES_UNAVAILABLE = "lanes_unavailable"
-# What `Retry-After` tells a trainer whose create found every lane held; a lane frees when an episode is graded or ends.
+# What `Retry-After` tells a trainer whose create found every lane held, or whose lane failed: a lane frees when an episode
+# is graded or ends, and a failed one is rebuilt meanwhile.
 RETRY_AFTER_SECONDS = 5
 # The longest a lane's reset, or its re-provision, may take before it counts as failed: at least `LANE_TIMEOUT_SECONDS`,
 # and past the longest readiness probe of the bundle by `LANE_TIMEOUT_MARGIN_SECONDS` (a healthy slow lane is still being
@@ -388,7 +389,12 @@ class LaneReleases(Served):
             healthy = False
         if not healthy:
             lease.sound = False
-            raise OrsError(503, f"{task}: its runtime lane could not be reset", code=ENVIRONMENT_FAILED)
+            raise OrsError(
+                503,
+                f"{task}: its runtime lane could not be reset",
+                code=ENVIRONMENT_FAILED,
+                headers={"Retry-After": str(RETRY_AFTER_SECONDS)},
+            )
         try:
             set_up(scenario, world)
         except RuntimeError as exc:
