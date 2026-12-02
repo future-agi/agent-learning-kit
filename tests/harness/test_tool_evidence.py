@@ -676,7 +676,7 @@ def _orders(calls) -> list[str]:
     ("a_call_that_failed", ["missing"]),
     ("another_call_that_failed", ["missing"]),
     ("a_call_inside_a_hand_off", ["A-1", "A-1"]),
-    # The transfer and the call the agent it names made: here the kit's line has no end, the other tracer's has one.
+    # The transfer and the call the agent it names made: here the kit's line of the transfer has no end.
     # (Its arguments hold the conversation as text, which is not read as values.)
     ("a_control_pass", ["A-1", "None"]),
 ])
@@ -686,18 +686,20 @@ def test_two_real_tracers_of_one_run_count_each_call_once(tmp_path, case, orders
 
     assert _orders(calls) == orders
     assert {call.source for call in calls} == {SPAN}
-    # The kit's own tracer's record is the one kept, its outcome too, whatever the second tracer said of it.
+    # The kit's own tracer's record is the one kept, its outcome too.
     ours = {line["event_id"] for line in _TWO_TRACERS[case] if line["scope"] == "traceai_langchain"}
     assert {call.runtime_ids["event_id"] for call in calls} == ours
     assert all(call.ok is ("failed" not in case) for call in calls)
 
 
 def test_the_recordings_hold_what_the_tests_above_are_about() -> None:
-    said = {line["scope"]: line["is_error"] for line in _TWO_TRACERS["another_call_that_failed"]}
-    assert said == {"traceai_langchain": True, "langsmith": False}
-    passes = {line["scope"]: line for line in _TWO_TRACERS["a_control_pass"] if line["name"] == "transfer_to_billing"}
-    assert passes["traceai_langchain"]["transfer"] is True and "ended_at" not in passes["traceai_langchain"]
-    assert "ended_at" in passes["langsmith"]
+    # What the kit's own tracer recorded, and only that.
+    def ours(case):
+        return [line for line in _TWO_TRACERS[case] if line["scope"] == "traceai_langchain"]
+
+    assert [line["is_error"] for line in ours("another_call_that_failed")] == [True]
+    (passed,) = [line for line in ours("a_control_pass") if line["name"] == "transfer_to_billing"]
+    assert passed["transfer"] is True and "ended_at" not in passed
 
 
 @pytest.mark.parametrize("why, ours, theirs, arguments, cut", [
@@ -1328,6 +1330,27 @@ def test_a_line_is_paired_with_the_one_of_its_own_outcome_first(tmp_path) -> Non
     assert "R1" in {call.result for call in calls}
 
 
+@pytest.mark.parametrize("cut_off", [
+    {},
+    {"delegated_to": "Billing", "transfer": True},
+    {"delegated_to": "Billing", "opened": True},
+])
+def test_a_line_with_no_end_is_not_the_nearest_end_of_a_call_that_ended(tmp_path, cut_off) -> None:
+    # Two calls at once: the first ended and both tracers recorded it; the second was cut off and only theirs has it.
+    shipped = {"arguments": _A1001, "output": "shipped"}
+    lines = [
+        {**_OURS, **shipped, "event_id": "ours-0"},
+        {**_THEIRS, **shipped, "event_id": "theirs-0"},
+        {key: value for key, value in {**_THEIRS, **cut_off, "event_id": "theirs-1", "at": 1.05}.items() if key != "ended_at"},
+    ]
+
+    graded = graded_calls(list(_callback(tmp_path, [], lines)))
+
+    assert sorted(call.runtime_ids["event_id"] for call in graded) == ["ours-0", "theirs-1"]
+    first = next(call for call in graded if call.runtime_ids["event_id"] == "ours-0")
+    assert (first.result, first.delegated_to, first.transferred) == ("shipped", "", False)
+
+
 @pytest.mark.parametrize("ours, theirs, made", [
     # The only line of the tool without a mark is folded into one that has it, or is lent it.
     ([{**_MARK}, {**_ABOVE, **_MARK}], [{}], 1),
@@ -1430,6 +1453,17 @@ def test_too_many_calls_at_once_to_compare_are_left_as_they_are_and_said(tmp_pat
     assert (many, few) == (8, 2)
     assert said[call_runner.TOOL_SPANS_NOT_COMPARED].startswith("8 tool call records")
     assert said[call_runner.TOOL_SPANS_FOLDED].startswith("2 tool calls")
+
+
+def test_many_calls_at_once_that_one_tracer_recorded_are_not_said_to_be_left_uncompared(tmp_path, monkeypatch) -> None:
+    lines = [{**_OURS, "event_id": f"ours{n}", "at": 1.0 + n / 100, "ended_at": 9.0} for n in range(6)]
+    runtime = _runtime(tmp_path, [*lines, {**_THEIRS, "name": "ship"}], route=call_runner.SPANS_INTO_AN_EMPTY_LIST)
+    monkeypatch.setattr(call_runner, "_PAIRS_COMPARED", 10)
+
+    calls = call_runner.collect_seam_calls(runtime, None, ())
+    said = {one["code"] for one in call_runner.tool_span_notices(runtime, ())}
+
+    assert len(calls) == 7 and call_runner.TOOL_SPANS_NOT_COMPARED not in said
 
 
 @pytest.mark.parametrize("asked", [False, True])

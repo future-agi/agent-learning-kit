@@ -4097,6 +4097,53 @@ def test_a_listed_call_is_the_observer_s_of_its_own_id(tmp_path: Path) -> None:
     assert sorted(call.arguments.get("order_id", "") for call in graded) == ["", "A-1"]
 
 
+@pytest.mark.parametrize("turned", [False, True], ids=["in order", "the other way round"])
+@pytest.mark.parametrize(("back", "read"), [
+    # Its result is the listed call's, or neither line's, or withheld: which call it is, nothing says. None is added.
+    ({"output": "Order 1"}, 1),
+    ({"output": "something else"}, 1),
+    ({"output": json.dumps({"text": _WITHHELD}), "output_omitted": True}, 1),
+    # Its result is the call the list leaves out, and not the listed one's: it is that call.
+    ({"output": "Order 2"}, 2),
+])
+def test_a_span_whose_arguments_were_withheld_is_added_only_as_the_call_its_result_says(
+    tmp_path: Path, back: dict, read: int, turned: bool
+) -> None:
+    lines = [_observed("look", f"Order {at}", {"order_id": f"A-{at}"}, at=float(at)) for at in (1, 2)]
+    lines.append({"name": "look", "source": "otel", "scope": "traceai_crewai", "nested": False, "event_id": "c1",
+                  "at": 1.0, "ended_at": 1.5, "arguments": json.dumps({"order_id": _WITHHELD}), "input_omitted": True,
+                  **back})
+    (tmp_path / "calls.jsonl").write_text("".join(json.dumps(line) + "\n" for line in (lines[::-1] if turned else lines)))
+    told = [Call(name="look", arguments={"order_id": "A-1"}, result="Order 1", at=1.2)]
+
+    graded = _graded(_runtime(tmp_path), told)
+
+    assert len(graded) == read
+    assert [call.arguments for call in graded].count({"order_id": "A-1"}) == 1
+
+
+def test_an_observer_line_written_twice_is_one_call_the_list_leaves_out(tmp_path: Path) -> None:
+    lines = [_observed("look", f"Order {at}", {"order_id": f"A-{at}"}, at=float(at)) for at in (1, 2)]
+    told = [Call(name="look", arguments={"order_id": "A-1"}, result="Order 1", at=1.0)]
+
+    graded = _graded(_beside(tmp_path, _SEVERAL % "1, 2", [*lines, lines[0]]), told)
+
+    assert sorted(call.arguments.get("order_id", "") for call in graded) == ["A-1", "A-2"]
+
+
+@pytest.mark.parametrize("levels", [990, 3000])
+def test_a_listed_call_nested_deeply_is_read_beside_the_observer(tmp_path: Path, levels: int) -> None:
+    deep: list = []
+    for _ in range(levels):
+        deep = [deep]
+    lines = [_observed("look", f"Order {at}", {"order_id": f"A-{at}"}, at=float(at)) for at in (1, 2)]
+    told = [Call(name="look", arguments={"order_id": "A-2", "more": deep}, result="Order 2", at=1.0)]
+
+    graded = _graded(_beside(tmp_path, _SEVERAL % "1, 2", lines), told)
+
+    assert sorted(call.arguments.get("order_id", "") for call in graded) == ["A-1", "A-2"]
+
+
 def test_the_lines_of_many_calls_the_list_names_are_found_in_time(tmp_path: Path) -> None:
     lines = [_observed("look", "Order", {"order_id": "A-1"}, at=1.0 + at) for at in range(250)]
     runtime = _beside(tmp_path, "pass", lines)
