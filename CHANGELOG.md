@@ -4,6 +4,7 @@ All notable release changes for Agent Learning Kit are tracked here.
 
 ## Unreleased
 
+- The platform's review of a Build from scratch design can send the person's changes with their approval. The design question offers `design_edits` (the proposal's digest, the editable sections and a 2000 character rule limit); an approve answer carrying `design_edits` removes or rewords items by section and index, applied in full or refused in full on a stale digest or a bad change. The builder is told what was removed or reworded and to drop what depended on it, the summary included. Plain answers behave as before.
 - The contract's `model` takes a `setting`: the environment variable the code reads the model from
   (`OPENAI_MODEL` in `os.getenv("OPENAI_MODEL", "gpt-4o")` or `process.env.OPENAI_MODEL ?? "gpt-4o"`),
   with `name` then only the default written for it. The save checks that the cited statement reads

@@ -49,48 +49,44 @@ def offer(proposal: Proposal) -> dict[str, Any]:
     }
 
 
-def _refuse(code: str, message: str) -> DesignEditError:
-    return DesignEditError(code, message)
-
-
 def _checked(proposal: Proposal, sent: Any) -> list[dict[str, Any]]:
     if not isinstance(sent, dict):
-        raise _refuse("design_edits_invalid", "design_edits must be an object")
+        raise DesignEditError("design_edits_invalid", "design_edits must be an object")
     if sent.get("proposal_digest") != proposal_digest(proposal):
-        raise _refuse(
+        raise DesignEditError(
             "design_edits_stale",
             "The changes were made to a different version of the design.",
         )
     edits = sent.get("edits")
     if not isinstance(edits, list):
-        raise _refuse("design_edits_invalid", "design_edits.edits must be a list")
+        raise DesignEditError("design_edits_invalid", "design_edits.edits must be a list")
     touched: set[tuple[str, int]] = set()
     for edit in edits:
         if not isinstance(edit, dict):
-            raise _refuse("design_edits_invalid", "each change must be an object")
+            raise DesignEditError("design_edits_invalid", "each change must be an object")
         op, section, index = edit.get("op"), edit.get("section"), edit.get("index")
         if section not in SECTIONS:
-            raise _refuse("design_edits_invalid", f"unknown section {section!r}")
+            raise DesignEditError("design_edits_invalid", f"unknown section {section!r}")
         if op not in ("remove", "edit") or (op == "edit" and section != "rules"):
-            raise _refuse(
+            raise DesignEditError(
                 "design_edits_invalid", f"{op!r} is not a change a {section} item takes"
             )
         items = getattr(proposal, section)
         if not isinstance(index, int) or isinstance(index, bool) or not 0 <= index < len(items):
-            raise _refuse(
+            raise DesignEditError(
                 "design_edit_unknown", f"{section} has no item at {index!r}"
             )
         if (section, index) in touched:
-            raise _refuse(
+            raise DesignEditError(
                 "design_edits_invalid", f"{section} item {index} is changed twice"
             )
         touched.add((section, index))
         if op == "edit":
             text = edit.get("text")
             if not isinstance(text, str) or not text.strip():
-                raise _refuse("design_edits_invalid", "a reworded rule needs its text")
+                raise DesignEditError("design_edits_invalid", "a reworded rule needs its text")
             if len(text.strip()) > MOST_RULE_CHARS:
-                raise _refuse(
+                raise DesignEditError(
                     "design_edits_invalid",
                     f"a rule may be at most {MOST_RULE_CHARS} characters",
                 )
@@ -110,8 +106,23 @@ def apply_edits(proposal: Proposal, sent: Any) -> Proposal:
         for section, items in sections.items()
     }
     if not kept["use_cases"]:
-        raise _refuse(
+        raise DesignEditError(
             "design_keep_one_use_case",
             "Keep at least one use case, or there is nothing to test.",
         )
     return proposal.model_copy(update=kept)
+
+
+def describe_changes(original: Proposal, edited: Proposal) -> str:
+    """What the person removed or reworded, in words, so the builder can drop what depended on it."""
+    lines: list[str] = []
+    for section in SECTIONS:
+        before, after = list(getattr(original, section)), list(getattr(edited, section))
+        for item in before:
+            if item not in after and not (section == "rules" and len(before) == len(after)):
+                lines.append(f"- removed from {section}: {item}")
+        if section == "rules" and len(before) == len(after):
+            for old, new in zip(before, after):
+                if old != new:
+                    lines.append(f"- rule reworded from: {old}\n  to: {new}")
+    return "\n".join(lines)

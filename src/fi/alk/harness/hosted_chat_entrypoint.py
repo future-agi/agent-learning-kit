@@ -2503,7 +2503,7 @@ class HostedChatRuntime:
         the session about the answer, or nothing when it parks again."""
         from .design.tools import PARKED, settle_proposal
 
-        from .design.edits import DesignEditError
+        from .design.edits import DesignEditError, describe_changes
         from .design.workspace import load_design
 
         pending = json.loads((self.workspace / _PENDING_QUESTION).read_text(encoding="utf-8"))
@@ -2520,6 +2520,7 @@ class HostedChatRuntime:
         if said == PARKED or (self.workspace / _PENDING_QUESTION).is_file():
             return ""
         edits = _sent_edits(answer)
+        asked = load_design(self.workspace).pending_proposal
         try:
             approved = settle_proposal(self.workspace, said, edits)
         except DesignEditError as exc:
@@ -2531,8 +2532,12 @@ class HostedChatRuntime:
         approved_line = "\nThe design is approved: build it." if approved else ""
         if approved and edits and edits.get("edits"):
             built = load_design(self.workspace).proposal
+            changed = describe_changes(asked, built) if asked and built else ""
             approved_line = (
-                "\nThe design is approved with the person's changes; build exactly this design:\n"
+                "\nThe design is approved with the person's changes. They changed:\n"
+                + changed
+                + "\nBuild this design, and drop anything that depended on what they removed "
+                "(use cases, tools, rules, people and the summary that mention it):\n"
                 + (json.dumps(built.model_dump(), indent=1) if built else "")
             )
         return (

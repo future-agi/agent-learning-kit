@@ -51,7 +51,7 @@ from ..world.runtime import GeneratedWorld
 from ..world.snapshot import DATABASE, HANDLERS, read_manifest, save, saved
 from ..world.tools import DRAFT
 from .contract import write_contract
-from .edits import Answer, DesignEditError, apply_edits
+from .edits import Answer, DesignEditError, apply_edits, describe_changes
 from .handlers import ALLOWED_IMPORTS, behaviour_problems, source_problems
 from .proof import ViewProof
 from ..source_grounding import INDEPENDENT_SCENARIO_GUIDANCE, SOURCE_OUTCOME_GUIDANCE, action_code_guidance, record_role_problem, reveals_source_answer
@@ -394,8 +394,11 @@ class DesignTools:
         if edits and edits.get("edits"):
             approved_design = self.design().proposal or proposal
             return _ok(
-                "Approved with the person's changes: they removed or reworded items, so build "
-                "exactly this design, not the one you proposed.\n\n"
+                "Approved with the person's changes. Build the design below, not the one you "
+                "proposed. They changed:\n"
+                + describe_changes(proposal, approved_design)
+                + "\nDrop anything that depended on what they removed (use cases, tools, rules, "
+                "people and the summary that mention it) so the design stays consistent.\n\n"
                 + approval_question(design.name, approved_design).split("\n\n", 1)[1]
                 + "\n\nBuild it now: the schema and seed rows, each tool with define_tool, the "
                 "rules with add_policy_rule, sequences, world checks, sub-goals and the simulator "

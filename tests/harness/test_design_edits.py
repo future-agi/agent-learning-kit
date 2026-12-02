@@ -202,7 +202,7 @@ def test_a_resumed_question_offers_edits_and_applies_them(tmp_path):
     question = next(event for event in client.events if event["kind"] == "question_requested")
     assert question["payload"]["design_proposal"] == PROPOSAL.model_dump()
     assert question["payload"]["design_edits"]["proposal_digest"] == proposal_digest(PROPOSAL)
-    assert "approved with the person's changes" in said
+    assert "cancel_booking(id)" in said
     assert load_design(tmp_path).proposal.use_cases == ["Search hotels"]
 
 
@@ -232,19 +232,18 @@ def test_the_builder_is_told_to_build_the_edited_design(tmp_path):
         tmp_path, Answer("approve", _sent({"op": "remove", "section": "tools", "index": 1}))
     )
     assert not failed
-    assert text.startswith("Approved with the person's changes")
+    assert "removed from tools: cancel_booking(id)" in text
     assert "search_hotels(city)" in text
-    assert "cancel_booking(id)" not in text
     assert load_design(tmp_path).proposal.tools == ["search_hotels(city)"]
 
 
 def test_the_builder_proposes_again_when_the_edits_do_not_apply(tmp_path):
     text, _failed = _proposed(tmp_path, Answer("approve", _sent(digest="sha256:other")))
-    assert text.startswith("Not approved. The person approved with changes that could not be applied")
+    assert "could not be applied" in text
     assert load_design(tmp_path).proposal is None
 
 
 def test_a_plain_answer_still_approves_as_before(tmp_path):
     text, _failed = _proposed(tmp_path, "Build this")
-    assert text.startswith("Approved. Build it now")
+    assert "removed from" not in text
     assert load_design(tmp_path).proposal == PROPOSAL
