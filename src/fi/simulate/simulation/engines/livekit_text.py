@@ -137,10 +137,13 @@ class CallerLineSender:
 class TargetTurnGate:
     """Decides when the agent has finished a reply.
 
-    A reply is finished when its last text segment has closed and the agent's own state is no
-    longer thinking or speaking, and no newer segment opens within ``grace`` seconds. Segments
-    closed meanwhile (before and after a tool call, say) are one reply. An agent that publishes
-    no state is taken at each closed segment, as on a spoken call.
+    A segment is numbered when it reaches the gate, after it has closed. A reply is finished when
+    its last segment has reached the gate, the agent's own state is no longer thinking or
+    speaking, and no newer segment reaches the gate within ``grace`` seconds. Segments that reach
+    it meanwhile (before and after a tool call, say) are one reply. At the ``limit`` the reply so
+    far is taken, even while a later segment is still being spoken: that one has not reached the
+    gate yet, and it is answered on its own when it does.
+    An agent that publishes no state is taken at each segment, as on a spoken call.
     """
 
     def __init__(
