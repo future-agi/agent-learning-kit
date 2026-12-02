@@ -19,7 +19,7 @@ from fastapi.testclient import TestClient
 import lane_fixture as fixture
 from fi.alk.harness.certification import GenericHarnessArtifactStore
 from fi.alk.harness import lane_releases
-from fi.alk.harness.lane_releases import CERTIFICATIONS, LaneReleases
+from fi.alk.harness.lane_releases import CERTIFICATIONS, LaneReleases, _Lane
 from fi.alk.harness.process_runtime import RuntimeState
 from fi.alk.harness.ors_routes import ors_router
 from fi.alk.harness.proofs import load_shown_proofs, proof_counts
@@ -441,7 +441,8 @@ def test_a_reset_that_hangs_is_cut_off_and_the_lane_treated_as_failed(built, lan
         # The provider keeps its turn until the hung reset ends; the lane serves again after that.
         time.sleep(1.5)
         lane_set.provider.hang = 0.0
-        assert _retry_while_busy(client).status_code == 200
+        made._timeout = 30  # the retry's reset is real database work: under load it must not race the 0.3s
+        assert _retry_while_busy(client, seconds=30).status_code == 200
     finally:
         made.close()
 
@@ -518,8 +519,9 @@ def test_a_reset_that_outlives_its_timeout_never_runs_beside_another_provider_jo
     provider.slow_reset, provider.slow_provision = 2.0, 1.2
     refused = _attempt(client)
     assert refused.status_code == 503 and refused.json()["detail"].startswith("environment_failed")
-    assert provider.late_reset_ended.wait(5)
-    served = _retry_while_busy(client)
+    assert provider.late_reset_ended.wait(30)
+    made._timeout = 30  # the retry's reset is real database work: under load it must not race the 0.8s
+    served = _retry_while_busy(client, seconds=30)
     assert served.status_code == 200, served.text
     assert provider.most_in_flight == 1, "the lane's re-provision started while its reset's thread was still going"
 
@@ -541,6 +543,7 @@ def test_a_lane_whose_late_reset_ends_ready_is_given_back_to_the_pool(slow_lane,
     made._timeout = 30  # the lane's database work is real: under load it must not race the 0.8s that made the first reset late
     served = _retry_while_busy(client, seconds=30)
     assert served.status_code == 200, f"its reset ended ready, so the lane serves again: {served.text}"
+    assert provider.provisions == 0, "a lane whose late reset ended ready and healthy is probed, not re-provisioned"
 
 
 @pytest.mark.parametrize("lane_set", [2], indirect=True)
@@ -553,21 +556,24 @@ def test_a_create_waiting_behind_a_late_job_is_refused_busy_and_its_own_lane_is_
     first: dict = {}
     holder = threading.Thread(target=lambda: first.setdefault("r", _attempt(client)))
     holder.start()
-    time.sleep(0.3)  # the first create's reset is running and holds the provider's turn
+    deadline = time.monotonic() + 30
+    while provider.in_flight == 0 and time.monotonic() < deadline:  # the first create's reset holds the provider's turn
+        time.sleep(0.01)
     second = _attempt(client)  # on the other lane, which is healthy
     holder.join()
     assert first["r"].json()["detail"].startswith("environment_failed"), "its own reset outlived the timeout"
     assert second.status_code == 503 and second.json()["detail"].startswith("lanes_busy"), second.text
     assert second.headers["Retry-After"]
-    assert len(made._failed) == 1 and len(made._late) == 1, "only the lane whose own job timed out is failed"
+    assert sorted(state.name for state in made._state.values()) == ["FREE", "LATE"], "only the lane whose own job timed out is failed"
     started = time.monotonic()
     third = _attempt(client)  # the late job is still running
     assert time.monotonic() - started < 0.5, "a create does not wait for a job that is already late"
     assert third.json()["detail"].startswith("lanes_busy")
-    assert provider.late_reset_ended.wait(5)
+    assert provider.late_reset_ended.wait(30)
+    made._timeout = 30
     assert provider.resets == 1, "the refused create's lane was never reset"
-    assert _retry_while_busy(client).status_code == 200
-    assert _retry_while_busy(client).status_code == 200, "both lanes serve again: the second was never lost"
+    assert _retry_while_busy(client, seconds=30).status_code == 200
+    assert _retry_while_busy(client, seconds=30).status_code == 200, "both lanes serve again: the second was never lost"
 
 
 def _let_the_late_job_end(made, provider, ends):
@@ -575,9 +581,9 @@ def _let_the_late_job_end(made, provider, ends):
     ends.set()
     assert provider.late_reset_ended.wait(30)
     deadline = time.monotonic() + 30
-    while made._running and time.monotonic() < deadline:
+    while made._busy and time.monotonic() < deadline:
         time.sleep(0.02)
-    assert not made._running
+    assert not made._busy
 
 
 @pytest.mark.parametrize("lane_set", [2], indirect=True)
@@ -586,16 +592,15 @@ def test_a_lane_owed_a_reprovision_gets_it_even_though_its_state_still_reads_rea
     owed, not late. Once that job ends `_mend` re-provisions it, instead of only probing the ready lane it is not."""
     made, provider = slow_lane
     mine, other = made._lanes.runtimes
-    while not made._pool.empty():
-        made._pool.get_nowait()
-    made._pool.put(other)
+    assert made._take_free() is mine and made._take_free() is other
     ends = threading.Event()
     provider.slow_reset = ends
     try:
         with pytest.raises(lane_releases._JobTimedOut):  # the other lane's reset outlives the 0.8s lane timeout
-            made._run(lambda: provider.reset(other, work_directory=made._lanes.work))
-        made._recover(mine)  # mine's reset raised; its re-provision cannot start behind the late job
-        assert mine.world_index in made._failed and mine.state is RuntimeState.READY
+            made._run(other, lambda: provider.reset(other, work_directory=made._lanes.work), then=_Lane.CHECK)
+        made._move(mine, _Lane.LEASED, _Lane.REPAIRING)  # mine's reset raised
+        made._repair(mine)  # its re-provision cannot start behind the late job
+        assert made._state[mine.world_index] is _Lane.OWED and mine.state is RuntimeState.READY
     finally:
         _let_the_late_job_end(made, provider, ends)
     made._timeout = 30
@@ -606,18 +611,53 @@ def test_a_lane_owed_a_reprovision_gets_it_even_though_its_state_still_reads_rea
     provider.healthy = unsound_until_reprovisioned
     made._mend()
     assert provider.provisions == 1, "the owed lane was only probed"
-    assert made._failed == set() and made._pool.qsize() == 2, "the lane was reprovisioned and offered again"
+    assert made._state[mine.world_index] is _Lane.FREE, "the lane was reprovisioned and offered again"
+    made._mend()  # the other lane, whose late reset ended ready: probed, and healthy
+    assert set(made._state.values()) == {_Lane.FREE} and provider.provisions == 1
 
 
 @pytest.mark.parametrize("lane_set", [2], indirect=True)
-def test_each_failed_lane_a_mend_probes_gets_the_whole_lane_timeout(slow_lane, lane_set):
-    """Two probes that each fit the timeout but not together: the second is not given only what the first left."""
+def test_a_lane_under_repair_is_offered_once_and_never_while_its_repair_is_on_its_way(slow_lane, lane_set):
+    """The race four reviews chased, when a lane's place was kept in several sets: a mend took an owed lane that still read
+    ready out of `_owed` before its re-provision started, another create's failure path saw a failed ready lane and put it
+    back in the pool, and the mend then re-provisioned it, maybe under a live episode, and put it back again: two episodes
+    on one lane. A lane under repair is `REPAIRING`, which nothing but its own repair moves it out of."""
+    made, provider = slow_lane
+    made._timeout = 30
+    owed, other = made._lanes.runtimes
+    made._state.update({owed.world_index: _Lane.OWED, other.world_index: _Lane.LEASED})  # other: a create resetting it
+    other.state = RuntimeState.UNHEALTHY  # and its reset is about to fail
+    real_run, inside = made._run, []
+
+    def run(lane, work, **kwargs):
+        if lane is owed and not inside:
+            # The mend has claimed the owed lane and its re-provision has not started: everything else happens now.
+            inside.append(made._state[owed.world_index])
+            made._move(other, _Lane.LEASED, _Lane.REPAIRING)  # the other create's reset failed
+            made._repair(other)  # its re-provision heals it, and frees every dead lane that reads ready
+            inside.append(made.open_episode(ENV, split=None, index=None, task=CANCEL))
+        return real_run(lane, work, **kwargs)
+
+    made._run = run
+    mended = made.open_episode(ENV, split=None, index=None, task=CANCEL)
+    claimed, meanwhile = inside
+    assert claimed is _Lane.REPAIRING
+    playing = sorted(one.door.lease.lane.world_index for one in (mended, meanwhile))
+    assert playing == sorted([owed.world_index, other.world_index]), "two episodes on one lane"
+    assert set(made._state.values()) == {_Lane.LEASED} and provider.provisions == 2, "one re-provision for each failure"
+
+
+@pytest.mark.parametrize("lane_set", [2], indirect=True)
+def test_a_mend_probes_one_failed_lane_and_gives_it_the_whole_lane_timeout(slow_lane, lane_set):
+    """Two probes that each fit the timeout but not together: each mend probes one lane, with the timeout to itself."""
     made, provider = slow_lane
     _fail_every_lane(made)
-    made._timeout = 2.0
-    provider.slow_health = 1.2
+    made._timeout = 4.0
+    provider.slow_health = 2.5
     made._mend()
-    assert provider.probes == 2 and made._failed == set() and made._pool.qsize() == 2
+    assert provider.probes == 1 and sorted(state.name for state in made._state.values()) == ["CHECK", "FREE"]
+    made._mend()
+    assert provider.probes == 2 and set(made._state.values()) == {_Lane.FREE}
 
 
 @pytest.mark.parametrize("lane_set", [1], indirect=True)
@@ -626,8 +666,8 @@ def test_a_job_that_cannot_start_leaves_the_provider_turn_free(releases):
         raise RuntimeError("the job could not even be built")
 
     with pytest.raises(RuntimeError, match="could not even"):
-        releases._run(not_a_coroutine)
-    assert not releases._running, "the turn stayed held by a job that never started"
+        releases._run(releases._lanes.runtimes[0], not_a_coroutine, then=_Lane.CHECK)
+    assert not releases._busy, "the turn stayed held by a job that never started"
 
 
 @pytest.mark.parametrize("lane_set", [1], indirect=True)
@@ -643,22 +683,20 @@ def test_a_timeout_error_raised_inside_the_reset_is_a_failed_reset_not_a_late_on
         monkeypatch.setattr(lane_releases, "fresh_world", slow_database)
         refused = _attempt(_client(made))
         assert refused.status_code == 503 and refused.json()["detail"].startswith("environment_failed")
-        assert made._late == set(), "no job outlived the timeout"
+        assert _Lane.LATE not in made._state.values(), "no job outlived the timeout"
         assert lane_set.provider.provisions == 1, "the failed lane was re-provisioned at once"
     finally:
         made.close()
 
 
 def _fail_every_lane(made):
-    """Every lane out of the pool and marked failed, as after resets that failed, though each is ready and healthy now."""
-    taken = []
-    while not made._pool.empty():
-        taken.append(made._pool.get_nowait())
-    made._failed.update(lane.world_index for lane in taken)
+    """Every lane out of the pool and left to be judged, as after resets that outlived the timeout and then ended ready and
+    healthy."""
+    made._state.update(dict.fromkeys(made._state, _Lane.CHECK))
 
 
 @pytest.mark.parametrize("lane_set", [2], indirect=True)
-def test_one_create_is_never_held_longer_than_one_lane_timeout_by_probing_failed_lanes(slow_lane, lane_set):
+def test_a_create_mends_one_failed_lane_so_hanging_probes_hold_it_one_lane_timeout(slow_lane, lane_set):
     made, provider = slow_lane
     _fail_every_lane(made)
     provider.slow_health = 3.0  # every probe outlives the 0.8s lane timeout
@@ -667,7 +705,7 @@ def test_one_create_is_never_held_longer_than_one_lane_timeout_by_probing_failed
     took = time.monotonic() - started
     assert refused.json()["detail"].startswith("lanes_busy"), refused.text
     assert took < 1.3, f"two probes of a lane timeout each held the create {took:.1f}s"
-    assert provider.probes == 1, "the second probe was refused at once behind the first, which is late"
+    assert provider.probes == 1, "the create's mend probed more than one lane"
     time.sleep(3)  # the probe's thread ends before the lanes go
 
 
@@ -676,6 +714,7 @@ def test_creates_that_find_a_mend_under_way_do_not_repeat_its_probe_or_wait_for_
     made, provider = slow_lane
     client = _client(made)
     _fail_every_lane(made)
+    made._timeout = 5.0  # the probe must not go late under load: this is about creates arriving together
     provider.slow_health = 0.5
     answers: list[tuple[int, str]] = []
 
@@ -733,7 +772,7 @@ def test_a_customer_that_does_not_open_the_conversation_in_time_is_a_retryable_f
         refused = _attempt(_client(made))
         assert refused.status_code == 503 and refused.json()["detail"].startswith("environment_failed"), refused.text
         assert refused.headers["Retry-After"]
-        assert opened and made._failed == set(), "the lane was not at fault"
+        assert opened and set(made._state.values()) == {_Lane.FREE}, "the lane was not at fault"
         made._customer = lambda scenario, contract, *, world_root: _Customer()
         assert _attempt(_client(made)).status_code == 200, "its lane is back in the pool"
     finally:

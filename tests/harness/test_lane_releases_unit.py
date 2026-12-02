@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import queue
 from types import SimpleNamespace
 
 import pytest
@@ -72,21 +71,21 @@ def test_a_scenario_is_not_served_when_unproved_or_when_a_solution_tool_cannot_b
 
 
 def test_a_lease_gives_its_lane_back_once_and_closes_the_handler_child_once():
-    lanes: queue.Queue = queue.Queue()
-    lease = _Lease(lanes, "lane-0")
+    given: list = []
+    lease = _Lease(given.append, "lane-0")
     closed = []
     lease.child = SimpleNamespace(close=lambda: closed.append(1))
     lease.release()
     lease.release()
-    assert lanes.get_nowait() == "lane-0" and lanes.empty() and closed == [1]
+    assert given == ["lane-0"] and closed == [1]
 
 
 def test_a_lane_that_did_not_come_back_healthy_is_not_offered_again():
-    lanes: queue.Queue = queue.Queue()
-    lease = _Lease(lanes, "lane-0")
+    given: list = []
+    lease = _Lease(given.append, "lane-0")
     lease.sound = False
     lease.release()
-    assert lanes.empty()
+    assert given == []
 
 
 @pytest.mark.parametrize(

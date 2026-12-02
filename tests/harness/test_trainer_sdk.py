@@ -681,11 +681,12 @@ def test_a_delete_that_raises_still_closes_the_session() -> None:
     with pytest.raises(ConnectionError):
         with _open(transport) as open_episode:
             open_episode.finish()
-    assert _sent(transport)[-2:] == ["delete", "delete_session"]
+    assert _sent(transport) == ["create", "task_tools", "delete", "delete_session"]
 
 
 def test_the_wire_waits_for_a_create_through_two_lane_timeouts_and_for_other_calls_less() -> None:
-    """A create can wait for the lane job ahead of it and then its own, each up to the lane timeout."""
+    """A create can wait for the lane job ahead of it (or the one lane its mend repairs) and then its own, each up to the
+    lane timeout."""
     from fi.alk.harness.lane_releases import LANE_TIMEOUT_MARGIN_SECONDS, LANE_TIMEOUT_SECONDS
 
     seen: list[tuple[str, float]] = []

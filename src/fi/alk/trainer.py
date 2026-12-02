@@ -57,9 +57,10 @@ from .config import current_config, get_api_key, get_secret_key
 # Our own field on a terminal result, carrying what the standard cannot express.
 GRADING_FIELD = "futureagi_grading"
 _DEFAULT_TIMEOUT = 60.0
-# A create can wait for two lane jobs: the one ahead of it (a reset that outlived the sandbox's lane timeout, 300s by
-# default, longer for a slow-probing agent) and its own. Its timeout is past both, plus a margin, so the SDK never gives up
-# on an episode the server is still opening.
+# A create waits for about two lane jobs, each up to the sandbox's lane timeout (300s by default, longer for a slow-probing
+# agent): its own reset, and before it either the job ahead of it or the one failed lane its mend repairs (a create that
+# mended does not also wait for the turn). Its timeout is past both, plus a margin, so the SDK never gives up on an episode
+# the server is still opening.
 _DEFAULT_CREATE_TIMEOUT = 2 * 300.0 + 60.0
 
 # Platform's RL front door. The default address is the configured API URL plus this prefix; a
@@ -554,8 +555,9 @@ def episode(
     Needs ``FI_API_KEY`` and ``FI_SECRET_KEY`` (or ``api_key=`` and ``secret_key=``). With no
     ``base_url`` it talks to the configured Future AGI address; pass one only to point at your
     own sandbox. A sandbox that is still booting is waited for, up to ten minutes. Opening a world can take two of the
-    sandbox's lane timeouts (300s by default: the job ahead of it, then its own), so ``create_timeout`` (default 660s) is
-    how long ``/create`` is waited for; keep it above twice the sandbox's ``ALK_RL_LANE_TIMEOUT_SECONDS`` plus a margin.
+    sandbox's lane timeouts (300s by default: the job ahead of it, or the one failed lane it repairs, then its own reset),
+    so ``create_timeout`` (default 660s) is how long ``/create`` is waited for; keep it above twice the sandbox's
+    ``ALK_RL_LANE_TIMEOUT_SECONDS`` plus a margin.
     A create that fails or times out closes its session.
     """
     if (index is None) == (task is None):
