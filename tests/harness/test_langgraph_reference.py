@@ -641,12 +641,14 @@ class _ChatCompletions(BaseHTTPRequestHandler):
     """A chat-completions endpoint that asks for `start_return(A1001)`, then
     `look_up_order(A1001)`, then answers with what the tools returned."""
 
+    reason = "too small"
+
     def do_POST(self) -> None:  # noqa: N802
         size = int(self.headers.get("Content-Length", "0"))
         request = json.loads(self.rfile.read(size) or b"{}")
         results = [m["content"] for m in request["messages"] if m.get("role") == "tool"]
         steps = [
-            ("start_return", {"order_id": "A1001", "reason": "too small"}),
+            ("start_return", {"order_id": "A1001", "reason": self.reason}),
             ("look_up_order", {"order_id": "A1001"}),
         ]
         message: dict = {"role": "assistant", "content": None}
@@ -760,11 +762,8 @@ SPANS_DRIVER = PINNED_DRIVER.replace(
 )
 
 
-def test_on_the_pinned_libraries_a_turn_s_spans_are_its_calls_and_no_turn_reads_as_a_job(
-    tmp_path: Path,
-) -> None:
-    # The kit's span package copies the thread's id to `session.id`, which the recorder also reads to tell a
-    # background job's run apart: a second conversation in the same process is no job of the first.
+def _turn_spans(tmp_path: Path, endpoint: type[BaseHTTPRequestHandler]) -> list[dict]:
+    """The tool trace of two threads' turns on the pinned libraries, with the kit's span package on."""
     _require_pins()
     for name in ("traceai-langchain", "opentelemetry-sdk"):
         try:
@@ -785,7 +784,7 @@ def test_on_the_pinned_libraries_a_turn_s_spans_are_its_calls_and_no_turn_reads_
         encoding="utf-8",
     )
     trace = tmp_path / "calls.jsonl"
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _ChatCompletions)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), endpoint)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
         run_tracer(
@@ -809,12 +808,52 @@ def test_on_the_pinned_libraries_a_turn_s_spans_are_its_calls_and_no_turn_reads_
         server.shutdown()
         server.server_close()
 
-    lines = [
-        json.loads(line) for line in trace.read_text(encoding="utf-8").splitlines()
+    return [json.loads(line) for line in trace.read_text(encoding="utf-8").splitlines()]
+
+
+def _assert_each_thread_s_calls(lines: list[dict]) -> None:
+    ended = [
+        line for line in lines if not line.get("opened") and "delegated_to" not in line
     ]
-    ended = [line for line in lines if not line.get("opened")]
     assert [line["name"] for line in ended] == ["start_return", "look_up_order"] * 2
     for line in ended:
         assert (line["source"], line["scope"]) == ("otel", "traceai_langchain")
         assert line["arguments"] and line["output"] and not line["is_error"]
         assert line.get("kind") != "handoff"
+
+
+def test_on_the_pinned_libraries_a_turn_s_spans_are_its_calls_and_no_turn_reads_as_a_job(
+    tmp_path: Path,
+) -> None:
+    # The kit's span package copies the thread's id to `session.id`, which the recorder also reads to tell a
+    # background job's run apart: a second conversation in the same process is no job of the first.
+    lines = _turn_spans(tmp_path, _ChatCompletions)
+
+    _assert_each_thread_s_calls(lines)
+    assert not [line for line in lines if "delegated_to" in line]
+
+
+class _NamesThreadTwo(_ChatCompletions):
+    # A return started "for two" names thread two's id in the tool's answer.
+    reason = "for two"
+
+
+def test_on_the_pinned_libraries_a_turn_whose_tool_names_the_other_thread_has_that_thread_as_its_job(
+    tmp_path: Path,
+) -> None:
+    # The other side of the test above: the recorder reads `session.id`, so a run in thread two after thread one's
+    # tool answered with thread two's id is written as that call's job, and the calls stay as they were.
+    lines = _turn_spans(tmp_path, _NamesThreadTwo)
+
+    _assert_each_thread_s_calls(lines)
+    jobs = [line for line in lines if "delegated_to" in line]
+    launch = next(
+        line
+        for line in lines
+        if line["name"] == "start_return" and "delegated_to" not in line
+    )
+    assert "for two" in launch["output"]
+    assert jobs
+    assert {(job["name"], job["parent_event_id"]) for job in jobs} == {
+        ("start_return", launch["event_id"])
+    }
