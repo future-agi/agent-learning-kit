@@ -34,6 +34,9 @@ What the spec gives us, and what it does not:
 from __future__ import annotations
 
 import json
+import os
+import threading
+import time
 import uuid
 from dataclasses import dataclass, field
 from enum import Enum
@@ -50,7 +53,10 @@ from .episode_driver import (
 from .terminal_verdict import REWARD_DEFINITION, Decision, Status, reward_for
 
 # The spec's own limits, carried here so a caller does not have to rediscover them.
+# A session nothing has touched for this long is abandoned: its episode is given back and it is forgotten, so a trainer
+# that crashed never keeps a lane for good. `SESSION_IDLE_ENV` overrides it for a sandbox.
 SESSION_IDLE_SECONDS = 15 * 60
+SESSION_IDLE_ENV = "ALK_RL_SESSION_IDLE_SECONDS"
 # A completed action's result stays replayable for this long, for a dropped connection.
 RESULT_LINGER_SECONDS = 60
 # Responses above this are split across `chunk` events before `end`.
@@ -115,17 +121,42 @@ class Session:
     finished: bool = False
     # Completed action results (the `RunToolOutput` JSON), keyed by task_id, for replay.
     results: dict[str, str] = field(default_factory=dict)
+    # What takes turns on this session: a create (which leases a world), a terminal grade and every way the session
+    # ends. One at a time, so an episode is opened once, never torn down mid-grade, and given back exactly once.
+    lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+    # When a request last touched it (`time.monotonic`), for idle expiry.
+    touched: float = field(default_factory=time.monotonic, repr=False)
+
+    def touch(self) -> None:
+        self.touched = time.monotonic()
+
+    def idle(self, limit: float) -> bool:
+        return time.monotonic() - self.touched > limit
+
+    def close(self) -> None:
+        """The session is over: stop the episode and give back what it holds. Idempotent; the caller holds `lock`."""
+        if self.deleted:
+            return
+        if self.episode is not None:
+            self.episode.freeze()
+            self.episode.release()
+        self.deleted = True
 
 
 class SessionStore:
     """In-memory sessions, for a single process.
 
-    Deliberately not durable. Durable ownership, leases and expiry are Platform's (PR 5), and a
-    store that looked durable here would invite someone to rely on it across workers.
+    Deliberately not durable. Durable ownership and leases are Platform's (PR 5), and a store that
+    looked durable here would invite someone to rely on it across workers. Idle expiry is local, though:
+    a session holds a runtime lane, and nobody else in this process would ever give one back for a
+    trainer that went away (`reap`).
     """
 
-    def __init__(self) -> None:
+    def __init__(self, idle_seconds: float | None = None) -> None:
         self._sessions: dict[str, Session] = {}
+        self.idle_seconds = (
+            float(os.environ.get(SESSION_IDLE_ENV, SESSION_IDLE_SECONDS)) if idle_seconds is None else idle_seconds
+        )
 
     def create(self) -> Session:
         sid = uuid.uuid4().hex
@@ -146,6 +177,9 @@ class SessionStore:
             raise OrsError(404, f"unknown session {sid}")
         if session.deleted:
             raise OrsError(410, f"session {sid} was deleted; sessions are not reusable")
+        if session.idle(self.idle_seconds):
+            raise OrsError(410, f"session {sid} expired: nothing touched it for {self.idle_seconds:g}s")
+        session.touch()
         return session
 
     def get(self, sid: str) -> Session | None:
@@ -154,6 +188,19 @@ class SessionStore:
 
     def forget(self, sid: str) -> None:
         self._sessions.pop(sid, None)
+
+    def reap(self) -> None:
+        """Give back the episode of every session idle past the limit, and forget it. A session a request is in
+        the middle of (its lock is taken) is not idle. Called before each create and by the sandbox's sweep."""
+        for session in list(self._sessions.values()):
+            if not session.idle(self.idle_seconds) or not session.lock.acquire(blocking=False):
+                continue
+            try:
+                if session.idle(self.idle_seconds):
+                    session.close()
+                    self.forget(session.sid)
+            finally:
+                session.lock.release()
 
 
 # --- discovery -------------------------------------------------------------------------
@@ -252,13 +299,22 @@ def create_episode(session: Session, episode: Episode) -> dict[str, Any]:
     exists". That is what makes one-episode-per-session the standard's shape and not a
     limitation of ours.
     """
-    check_unopened(session)
+    try:
+        check_unopened(session)
+    except OrsError:
+        # Refused after the world was built: nothing will ever play it, so its lane goes back now.
+        episode.release()
+        raise
     session.episode = episode
+    session.touch()
     return {"sid": session.sid}
 
 
 def check_unopened(session: Session) -> None:
-    """The 400 for a second `/create`. Separate so a route can refuse before building a world."""
+    """The refusal for a second `/create`, or one on a deleted session. Separate so a route can refuse before building
+    a world."""
+    if session.deleted:
+        raise OrsError(410, f"session {session.sid} was deleted; sessions are not reusable")
     if session.episode is not None:
         raise OrsError(400, "Session already exists")
 
@@ -273,13 +329,14 @@ def ping(store: SessionStore, sid: str | None) -> dict[str, Any]:
     """`/ping`: the reference client's keepalive, sent every ten seconds for a session's life.
 
     Only a live session answers; anything else is a 404, which the client counts toward
-    declaring the session dead. Expiry itself is Platform's, so this refreshes nothing.
+    declaring the session dead. A ping is activity: it keeps a quiet session from expiring.
     """
     if not sid:
         raise OrsError(400, "missing X-Session-ID header")
     session = store.get(sid)
-    if session is None or session.deleted or session.episode is None:
+    if session is None or session.deleted or session.episode is None or session.idle(store.idle_seconds):
         raise OrsError(404, "Active environment not found")
+    session.touch()
     return {"status": "ok"}
 
 
@@ -289,16 +346,28 @@ def delete_episode(store: SessionStore, sid: str | None) -> dict[str, Any]:
     The reference client calls this in a `finally`, and again from its dead-session teardown,
     so it must be idempotent; a refusal on a clean shutdown helps no one. It no longer carries
     the reward, which the terminal tool returns. Freezing is a no-op on a finished episode, and
-    what the episode holds (a leased lane) is given back here when grading did not.
+    what the episode holds (a leased lane) is given back here when grading did not. It waits for a
+    create or a grade in flight on the session, so it never frees a lane that is still being used.
     """
     if not sid:
         raise OrsError(400, "missing X-Session-ID header")
     session = store.get(sid)
-    if session is not None and not session.deleted:
-        if session.episode is not None:
-            session.episode.freeze()
-            session.episode.release()
-        session.deleted = True
+    if session is not None:
+        with session.lock:
+            session.close()
+    return {"sid": sid}
+
+
+def delete_session(store: SessionStore, sid: str | None) -> dict[str, Any]:
+    """`/delete_session`, optional in the spec: ends the session as `/delete` does (the episode's world is given
+    back), then forgets the id."""
+    if not sid:
+        raise OrsError(400, "missing X-Session-ID header")
+    session = store.get(sid)
+    if session is not None:
+        with session.lock:
+            session.close()
+            store.forget(sid)
     return {"sid": sid}
 
 
@@ -408,10 +477,15 @@ def call_events(
 
     if stored is None:
         try:
-            body = _run_tool(session, action_id, name, arguments or {}, grade)
+            # One call at a time on a session, and never beside its create or its teardown: a grade reads a lane
+            # that a delete must not give away meanwhile.
+            with session.lock:
+                body = _run_tool(session, action_id, name, arguments or {}, grade)
         except Exception as exc:  # noqa: BLE001 - the spec's `error` event is for a raised action
             yield _event("error", f"{type(exc).__name__}: {exc}")
             return
+        finally:
+            session.touch()
         stored = session.results[action_id] = json.dumps(body, separators=(",", ":"))
     yield from _emit(stored)
 
@@ -425,7 +499,7 @@ def _run_tool(
 ) -> dict[str, Any]:
     """One call, as the `RunToolOutput` it answers with."""
     episode = require_episode(session)
-    if session.finished:
+    if session.finished or session.deleted:
         return run_tool_error("the episode is finished", "episode_finished")
     published = {tool.name for tool in episode.observe().tools}
 

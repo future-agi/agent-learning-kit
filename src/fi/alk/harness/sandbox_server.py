@@ -2581,7 +2581,11 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        sessions = getattr(_app.state, "rl_sessions", None)
+        sweeper = asyncio.create_task(_sweep_idle_sessions(sessions)) if sessions is not None else None
         yield
+        if sweeper is not None:
+            sweeper.cancel()
         # uvicorn runs this before it re-raises SIGTERM, so every running job stops its worker
         # and its environment before the server exits.
         tasks = [task for task in sandbox._tasks.values() if not task.done()]
@@ -2735,11 +2739,26 @@ def create_app(
             return releases.serve(sandbox.root, request)
 
     if releases is not None:
+        from .ors_adapter import SessionStore
         from .ors_routes import ors_router
 
-        app.include_router(ors_router(releases, authorize=Depends(_authorize)))
+        # Held here so the sweep (`lifespan`) can reach what trainers' sessions hold.
+        app.state.rl_sessions = SessionStore()
+        app.include_router(ors_router(releases, store=app.state.rl_sessions, authorize=Depends(_authorize)))
 
     return app
+
+
+async def _sweep_idle_sessions(sessions: Any) -> None:
+    """Give back what abandoned trainer sessions hold, a few times within the idle limit, so a trainer that crashed
+    never keeps a runtime lane another is waiting for (`SessionStore.reap`; each create also reaps)."""
+    every = max(0.1, min(60.0, sessions.idle_seconds / 4))
+    while True:
+        await asyncio.sleep(every)
+        try:
+            await asyncio.to_thread(sessions.reap)
+        except Exception:  # noqa: BLE001 - one failed sweep must not end the next
+            logger.exception("sweeping idle RL sessions failed")
 
 
 class ServeRequest(BaseModel):

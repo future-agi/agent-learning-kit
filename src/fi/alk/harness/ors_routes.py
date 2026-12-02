@@ -179,7 +179,8 @@ def ors_router(
         body: _CreateBody,
         x_session_id: str | None = Header(default=None, alias="X-Session-ID"),
     ) -> dict[str, Any]:
-        # A plain def, so it runs off the loop: opening an episode may wait for a runtime lane and reset it.
+        # A plain def, so it runs off the loop: opening an episode resets a runtime lane.
+        sessions.reap()  # an abandoned session's lane goes back before this create asks for one
         session = _session(x_session_id)
         try:
             ors_adapter.check_unopened(session)
@@ -196,24 +197,31 @@ def ors_router(
             )
         if not has_task and body.split not in [one.name for one in releases.splits(environment)]:
             raise HTTPException(status_code=400, detail="Invalid split")
-        try:
-            episode = releases.open_episode(
-                environment,
-                split=body.split,
-                index=body.index,
-                task=str(body.task_spec) if has_task else None,
-            )
-        except OrsError as exc:
-            # E.g. every runtime lane is busy: the caller may try again.
-            raise _refuse(exc) from exc
-        except (KeyError, ValueError, IndexError) as exc:
-            # A handle or index that resolves to nothing is the caller's error, not a fault.
-            detail = f"unknown task: {exc}" if has_task else "Invalid index"
-            raise HTTPException(status_code=400, detail=detail) from exc
-        try:
-            return ors_adapter.create_episode(session, episode)
-        except OrsError as exc:
-            raise _refuse(exc) from exc
+        # One create or teardown at a time per session: two creates would each lease a lane for a session that can
+        # hold one, and a delete beside a create would forget a lane the create is still taking.
+        with session.lock:
+            try:
+                ors_adapter.check_unopened(session)
+            except OrsError as exc:
+                raise _refuse(exc) from exc
+            try:
+                episode = releases.open_episode(
+                    environment,
+                    split=body.split,
+                    index=body.index,
+                    task=str(body.task_spec) if has_task else None,
+                )
+            except OrsError as exc:
+                # E.g. every runtime lane is busy: the caller may try again.
+                raise _refuse(exc) from exc
+            except (KeyError, ValueError, IndexError) as exc:
+                # A handle or index that resolves to nothing is the caller's error, not a fault.
+                detail = f"unknown task: {exc}" if has_task else "Invalid index"
+                raise HTTPException(status_code=400, detail=detail) from exc
+            try:
+                return ors_adapter.create_episode(session, episode)  # releases the episode if it refuses
+            except OrsError as exc:
+                raise _refuse(exc) from exc
 
     @router.get("/{environment}/prompt")
     async def prompt(
@@ -255,8 +263,9 @@ def ors_router(
 
     # --- finishing ---------------------------------------------------------------------
 
+    # Plain defs: each waits for a create or a grade in flight on its session, which must not hold up the loop.
     @router.post("/delete")
-    async def delete(
+    def delete(
         x_session_id: str | None = Header(default=None, alias="X-Session-ID"),
     ) -> dict[str, Any]:
         try:
@@ -265,14 +274,14 @@ def ors_router(
             raise _refuse(exc) from exc
 
     @router.post("/delete_session")
-    async def delete_session(
+    def delete_session(
         x_session_id: str | None = Header(default=None, alias="X-Session-ID"),
     ) -> dict[str, Any]:
-        """Optional in the spec. Forgets the id; `/delete` is what releases the world."""
-        if not x_session_id:
-            raise HTTPException(status_code=400, detail="missing X-Session-ID header")
-        sessions.forget(x_session_id)
-        return {"sid": x_session_id}
+        """Optional in the spec. Ends the session as `/delete` does, then forgets the id."""
+        try:
+            return ors_adapter.delete_session(sessions, x_session_id)
+        except OrsError as exc:
+            raise _refuse(exc) from exc
 
     # --- bare paths --------------------------------------------------------------------
 
