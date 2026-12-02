@@ -202,7 +202,7 @@ def test_a_resumed_question_offers_edits_and_applies_them(tmp_path):
     question = next(event for event in client.events if event["kind"] == "question_requested")
     assert question["payload"]["design_proposal"] == PROPOSAL.model_dump()
     assert question["payload"]["design_edits"]["proposal_digest"] == proposal_digest(PROPOSAL)
-    assert "cancel_booking(id)" in said
+    assert "removed from use_cases: Cancel a booking" in said
     assert load_design(tmp_path).proposal.use_cases == ["Search hotels"]
 
 
