@@ -5808,7 +5808,11 @@ def test_text_rehearsal_turns_off_recording_and_barge_in_whatever_the_rate(
         )
 
     spoken, rehearsed = seen
-    assert (spoken["record_audio"], spoken["barge_in_selected"], spoken["text_rehearsal"]) == (
+    assert (
+        spoken["record_audio"],
+        spoken["barge_in_selected"],
+        spoken["text_rehearsal"],
+    ) == (
         True,
         True,
         False,
@@ -5820,7 +5824,9 @@ def test_text_rehearsal_turns_off_recording_and_barge_in_whatever_the_rate(
     ) == (False, False, True)
 
 
-def test_text_rehearsal_of_a_phone_agent_is_refused_before_any_dial(monkeypatch) -> None:
+def test_text_rehearsal_of_a_phone_agent_is_refused_before_any_dial(
+    monkeypatch,
+) -> None:
     calls: list = []
     engine = _install_engine_fakes(monkeypatch, calls, target_identity="sip-target")
     agent = _agent(
@@ -5851,7 +5857,9 @@ def test_text_rehearsal_of_a_phone_agent_is_refused_before_any_dial(monkeypatch)
     assert failure["stage"] == FailureStage.PREPARING.value
     assert failure["retryable"] is False
     assert "sip_outbound" in failure["message"]
-    assert not [call for call in calls if call[0] in {"sip_dial", "create_room", "dispatch"}]
+    assert not [
+        call for call in calls if call[0] in {"sip_dial", "create_room", "dispatch"}
+    ]
 
 
 def test_a_text_rehearsal_our_caller_ended_before_any_line_keeps_the_usual_ending(
@@ -6107,7 +6115,9 @@ def test_a_text_rehearsal_reply_in_two_pieces_is_answered_once() -> None:
 
     asyncio.run(exercise())
 
-    assert session.reply_inputs == ["Let me check that for you. You are booked for seven."]
+    assert session.reply_inputs == [
+        "Let me check that for you. You are booked for seven."
+    ]
     assert captured == [
         {"content": "Let me check that for you."},
         {"content": "You are booked for seven."},
@@ -6161,25 +6171,47 @@ def test_the_end_of_a_text_rehearsal_names_a_missing_reply_and_a_lost_line() -> 
 def test_an_actor_line_keeps_its_place_and_no_row_keeps_a_time() -> None:
     timed = [
         {"role": "user", "content": "Hi", "created_at": 1.0},
-        {"role": "user", "content": "Still there?", "created_at": 3.0, "e2e_latency": 0.4},
+        {
+            "role": "user",
+            "content": "Still there?",
+            "created_at": 3.0,
+            "e2e_latency": 0.4,
+        },
     ]
     events = [
-        {"kind": "delivered", "actor": "Sam", "text": "Who is it?", "at": 2.0, "ended_at": 2.5}
+        {
+            "kind": "delivered",
+            "actor": "Sam",
+            "text": "Who is it?",
+            "at": 2.0,
+            "ended_at": 2.5,
+        }
     ]
 
     spoken = livekit._final_messages(timed, events, text_rehearsal=False)
     rehearsed = livekit._final_messages(timed, events, text_rehearsal=True)
 
     assert [one["content"] for one in rehearsed] == [one["content"] for one in spoken]
-    assert rehearsed[0]["content"] == "Hi" and rehearsed[-1]["content"] == "Still there?"
+    assert (
+        rehearsed[0]["content"] == "Hi" and rehearsed[-1]["content"] == "Still there?"
+    )
     assert len(rehearsed) == 3
-    assert not [key for one in rehearsed for key in one if key.endswith("_at") or "latency" in key]
+    assert not [
+        key
+        for one in rehearsed
+        for key in one
+        if key.endswith("_at") or "latency" in key
+    ]
 
 
-def test_a_scenario_with_speaking_actors_is_refused_before_any_dial(monkeypatch) -> None:
+def test_a_scenario_with_speaking_actors_is_refused_before_any_dial(
+    monkeypatch,
+) -> None:
     calls: list = []
     engine = _install_engine_fakes(monkeypatch, calls)
-    monkeypatch.setenv(livekit.ACTOR_VOICES_ALIAS, json.dumps([{"id": "sam", "voice": "v1"}]))
+    monkeypatch.setenv(
+        livekit.ACTOR_VOICES_ALIAS, json.dumps([{"id": "sam", "voice": "v1"}])
+    )
 
     report = asyncio.run(
         engine.run(
@@ -6201,7 +6233,9 @@ def test_a_scenario_with_speaking_actors_is_refused_before_any_dial(monkeypatch)
     assert failure["retryable"] is False
     assert "spoken call" in failure["message"]
     assert "mode" not in report.results[0].metadata
-    assert not [call for call in calls if call[0] in {"sip_dial", "create_room", "dispatch"}]
+    assert not [
+        call for call in calls if call[0] in {"sip_dial", "create_room", "dispatch"}
+    ]
 
 
 @pytest.mark.parametrize("text_rehearsal", [False, True])
@@ -6259,7 +6293,9 @@ def test_the_voice_run_hands_text_rehearsal_to_the_engine(monkeypatch, asked) ->
     assert seen["text_rehearsal"] is asked
 
 
-@pytest.mark.parametrize("stop_reason", ["conversation_stalled", "conversation_silence_timeout"])
+@pytest.mark.parametrize(
+    "stop_reason", ["conversation_stalled", "conversation_silence_timeout"]
+)
 def test_a_stall_after_a_lost_caller_line_is_ours_not_the_agents(stop_reason) -> None:
     from fi.simulate.simulation.engines.livekit_text import CallerLineSender
 
@@ -6290,7 +6326,9 @@ def test_a_greeting_alone_is_not_a_reply_to_the_caller() -> None:
         # The greeting began before our line went out.
         lines = CallerLineSender(lambda _text: asyncio.sleep(0), opened=lambda: [0.0])
         lines.on_item_added(
-            SimpleNamespace(item=SimpleNamespace(role="assistant", text_content="Hi there."))
+            SimpleNamespace(
+                item=SimpleNamespace(role="assistant", text_content="Hi there.")
+            )
         )
         await lines.settle(1.0)
         return lines
@@ -6348,9 +6386,12 @@ def test_no_line_of_ours_sent_is_not_a_missing_reply(stop_reason) -> None:
         None, stop_reason=stop_reason, replied=lines.answered(), caller_lines=lines
     )
     assert kept is None
-    assert livekit._text_rehearsal_end(
-        None, stop_reason=stop_reason, replied=False, caller_lines=None
-    ) is None
+    assert (
+        livekit._text_rehearsal_end(
+            None, stop_reason=stop_reason, replied=False, caller_lines=None
+        )
+        is None
+    )
 
 
 def test_one_answer_in_doubt_says_both_readings() -> None:
@@ -6416,7 +6457,10 @@ def test_a_segment_that_never_reaches_the_gate_strands_no_reply() -> None:
 def test_a_silent_caller_is_not_a_speech_fault_in_text_rehearsal() -> None:
     # The caller never speaks in text rehearsal, so its untimed lines say nothing about speech.
     messages = [
-        {"role": "assistant", "content": "Hi Dana, where should the driver pick you up?"},
+        {
+            "role": "assistant",
+            "content": "Hi Dana, where should the driver pick you up?",
+        },
         {"role": "user", "content": "Hi, I'd like to book a ride from 88 King Street."},
     ]
 

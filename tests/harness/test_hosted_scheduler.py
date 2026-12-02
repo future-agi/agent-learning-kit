@@ -5756,7 +5756,9 @@ def test_a_door_failure_leaves_the_trial_unmeasured_unless_the_world_committed_a
 
 
 def test_a_call_s_text_rehearsal_mode_is_on_its_summary() -> None:
-    rehearsed = hs.HostedScheduler._call_summary(replace(_call_outcome(), mode="text_rehearsal"))
+    rehearsed = hs.HostedScheduler._call_summary(
+        replace(_call_outcome(), mode="text_rehearsal")
+    )
     spoken = hs.HostedScheduler._call_summary(_call_outcome())
     assert rehearsed.mode == "text_rehearsal"
     assert spoken.mode is None
@@ -5801,7 +5803,11 @@ def test_a_text_rehearsal_ending_is_not_run_again_and_a_refused_one_has_no_call(
             job_seed=1,
         )
         result = await scheduler.run(
-            [FakeScenario("s1", "id-1", sub_goals=[FakeSubGoal("g", lambda w, c: None)])]
+            [
+                FakeScenario(
+                    "s1", "id-1", sub_goals=[FakeSubGoal("g", lambda w, c: None)]
+                )
+            ]
         )
         receipt = result.receipts[0]
         assert receipt.failure is not None
