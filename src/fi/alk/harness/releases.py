@@ -2134,7 +2134,10 @@ CODE_AGENT = "code_agent"  # the job metadata key of a declared agent the run st
 
 
 def _code_agent_process(
-    source: Path, job: Any, code_agent: Mapping[str, Any]
+    source: Path,
+    job: Any,
+    code_agent: Mapping[str, Any],
+    agent_tools: Sequence[str] = (),
 ) -> tuple[Any, dict[str, Any], list[Any]]:
     """The process of a customer's code agent on a prebuilt world, its capabilities and readiness.
 
@@ -2142,7 +2145,9 @@ def _code_agent_process(
     own environment would plan it (`bundle_author_v2.resolve_environment_plan`), with the world's
     door in front of every tool it runs in its own process. The door routes each call to the
     world's MCP endpoint (`in_process_door_bootstrap`, route `mcp`), so the binding answers it and
-    the agent's own backend, which is not in this world, is never called."""
+    the agent's own backend, which is not in this world, is never called. Every one of the
+    binding's `agent_tools` must be one the door stands in front of: a tool it cannot route would
+    run its own body against the customer's systems, so the agent is refused instead."""
     from .bundle_author_v2 import (
         BundleAuthorError,
         in_process_door_bindings,
@@ -2194,6 +2199,12 @@ def _code_agent_process(
         raise ReleaseError(
             "compose_agent_tools_unbound",
             "none of the agent's tools runs in its own process, so none can be routed to the world",
+        )
+    if unrouted := sorted(set(agent_tools) - {item["name"] for item in bound}):
+        raise ReleaseError(
+            "compose_agent_tools_unbound",
+            "these tools of the agent can't be routed to the world, so they would run their own "
+            f"code against your systems: {', '.join(unrouted)}",
         )
     environment = {
         **control.environment,
@@ -2416,7 +2427,10 @@ def compose_bundle(
     agent_runtime: Mapping[str, Any] | None = None
     if code_agent is not None:
         agent_process, agent_capabilities, agent_readiness = _code_agent_process(
-            Path(source), job, code_agent  # type: ignore[arg-type]
+            Path(source),  # type: ignore[arg-type]
+            job,
+            code_agent,
+            [tool.name for tool in agent_tools],
         )
         agent_processes = [agent_process]
         agent_runtime = code_agent["runtime"]

@@ -130,3 +130,27 @@ def test_without_route_the_door_still_lets_the_tool_run(monkeypatch):
         return "ran"
 
     assert bootstrap.door("lookup_order")(lookup_order)("W1") == "ran"
+
+
+def test_a_streaming_tool_is_refused_in_route_mode_and_its_body_never_runs(monkeypatch):
+    monkeypatch.setattr(bootstrap, "URL", "http://127.0.0.1:1")
+    monkeypatch.setattr(bootstrap, "ROUTE", "mcp")
+    ran = []
+
+    def stream_orders(customer_id: str):
+        ran.append(customer_id)
+        yield "from the real backend"
+
+    async def stream_async(customer_id: str):
+        ran.append(customer_id)
+        yield "from the real backend"
+
+    with pytest.raises(bootstrap.ToolRefused, match="streams its answer"):
+        list(bootstrap.door("stream_orders")(stream_orders)("C1"))
+
+    async def drain():
+        return [item async for item in bootstrap.door("stream_async")(stream_async)("C1")]
+
+    with pytest.raises(bootstrap.ToolRefused, match="streams its answer"):
+        asyncio.run(drain())
+    assert ran == []

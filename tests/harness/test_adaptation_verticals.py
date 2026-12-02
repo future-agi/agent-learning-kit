@@ -633,6 +633,41 @@ def test_a_code_agent_is_started_beside_the_world_with_its_tools_routed_to_it(tm
     assert sorted(tool["name"] for tool in contract["tools"]) == sorted(agent_tools)
 
 
+def test_a_code_agent_with_a_tool_the_door_cant_route_is_not_composed(tmp_path):
+    """Every tool the binding gives the agent must be routed: one the door can't stand in front
+    of would run its own body against the customer's systems, so compose names it and refuses."""
+    from fi.alk.harness.job import HarnessJob
+    from fi.alk.harness.releases import _code_agent_process
+
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "requirements.txt").write_text("fastapi\n", encoding="utf-8")
+    (source / "app.py").write_text("", encoding="utf-8")
+    (source / "tools.py").write_text("async def lookup_order(args):\n    pass\n", encoding="utf-8")
+    job = HarnessJob(
+        job_id="j",
+        run_id="r",
+        execution="hosted",
+        runtime={"isolation": "dedicated_vm"},
+        source={"kind": "archive", "archive_artifact_id": "source-id"},
+        agent={"connector": "mcp_client", "config": {"name": "n"}},
+    )
+    code_agent = {
+        "runtime": _CODE_AGENT_RUNTIME,
+        "tool_entrypoints": [
+            {"mode": "import", "tool": "lookup_order", "module": "tools", "callable": "lookup_order"},
+            {"mode": "service", "tool": "start_return", "service": "returns-api"},
+        ],
+    }
+    with pytest.raises(ReleaseError) as refused:
+        _code_agent_process(source, job, code_agent, ["lookup_order", "start_return"])
+    assert refused.value.code == "compose_agent_tools_unbound"
+    assert "start_return" in refused.value.detail and "lookup_order" not in refused.value.detail
+
+    process, _, _ = _code_agent_process(source, job, code_agent, ["lookup_order"])
+    assert process.environment["ALK_WORLD_DOOR_ROUTE"] == "mcp"
+
+
 def test_a_code_agent_whose_tools_run_nowhere_in_its_process_is_not_composed(tmp_path):
     """Routing needs a tool the agent runs in its own process: an agent whose tools are all served
     elsewhere has nothing the door can answer, and compose says so instead of running its backend."""

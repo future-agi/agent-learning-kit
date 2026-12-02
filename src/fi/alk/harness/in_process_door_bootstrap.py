@@ -215,13 +215,40 @@ def _routed(tool: str, function: Any) -> Any:
     return routed
 
 
+def _refused_stream(tool: str, function: Any) -> Any:
+    """A streaming tool under route mode: every call raises, and its body never runs."""
+    reason = f"{tool} streams its answer, which the world this run uses cannot give"
+
+    if inspect.isasyncgenfunction(function):
+
+        @functools.wraps(function)
+        async def refused_async(*args: Any, **kwargs: Any) -> Any:
+            raise ToolRefused(reason)
+            yield  # pragma: no cover - makes this an async generator, as the tool was
+
+        refused_async.__alk_world_door__ = True  # type: ignore[attr-defined]
+        return refused_async
+
+    @functools.wraps(function)
+    def refused(*args: Any, **kwargs: Any) -> Any:
+        raise ToolRefused(reason)
+        yield  # pragma: no cover - makes this a generator, as the tool was
+
+    refused.__alk_world_door__ = True  # type: ignore[attr-defined]
+    return refused
+
+
 def door(tool: str) -> Any:
     """The decorator that puts the world's door in front of one tool."""
 
     def wrap(function: Any) -> Any:
         if getattr(function, "__alk_world_door__", False) or not callable(function):
             return function
-        if ROUTE == "mcp" and not (inspect.isgeneratorfunction(function) or inspect.isasyncgenfunction(function)):
+        if ROUTE == "mcp":
+            if inspect.isgeneratorfunction(function) or inspect.isasyncgenfunction(function):
+                # A tool that streams has no one answer the world can give, and its own body must
+                # never run against the customer's systems: it is refused.
+                return _refused_stream(tool, function)
             return _routed(tool, function)
         if inspect.isgeneratorfunction(function) or inspect.isasyncgenfunction(function):
             # A tool that streams has no one answer to hold or lose; it runs as without a door.
