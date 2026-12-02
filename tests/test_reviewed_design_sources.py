@@ -495,13 +495,13 @@ async def _approve(*_args):
     return "approve"
 
 
-def _stage(workspace: Path):
+def _stage(workspace: Path, approve=_approve):
     def dsn():
         return "unused"
 
     return open_for_designing(
         workspace,
-        approve=_approve,
+        approve=approve,
         postgres_dsn=dsn,
         output=workspace / OUTPUT,
         view_proof=ViewProof(workspace, dsn),
@@ -945,6 +945,30 @@ def test_approving_voice_from_an_undecided_design_reopens_the_session_as_voice(t
         assert not _tool(stage, "design", "propose_design", proposal).get("is_error")
         assert load_design(tmp_path).modality == "voice"
         assert tools.contract.modality == "voice" and tools.reopen
+    finally:
+        tools.world.close()
+
+
+def test_an_undecided_proposal_asks_for_the_type_and_the_answer_is_never_an_approval(tmp_path, monkeypatch):
+    monkeypatch.setenv("ALK_HARNESS_MODEL", "test-model")
+    open_design(tmp_path, name="returns")
+    asked = []
+
+    async def person(question, options):
+        asked.append(options)
+        return "Voice call" if len(asked) == 1 else "Build this"
+
+    stage, tools = _stage(tmp_path, approve=person)
+    proposal = {"one_liner": "Handle returns", "summary": "Answer", "use_cases": ["Damaged item"]}
+    try:
+        first = _tool(stage, "design", "propose_design", proposal)["content"][0]["text"]
+        assert [(o["id"], o["label"]) for o in asked[0]] == [("chat", "Chat"), ("voice", "Voice call")]
+        assert "Build this" not in str(asked[0])
+        assert "Not approved" in first and "modality voice" in first
+        assert load_design(tmp_path).modality is None
+        assert not _tool(stage, "design", "propose_design", {**proposal, "modality": "voice"}).get("is_error")
+        assert [o["id"] for o in asked[1]] == ["approve", "change"]
+        assert load_design(tmp_path).modality == "voice"
     finally:
         tools.world.close()
 

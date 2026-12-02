@@ -94,6 +94,13 @@ APPROVAL_OPTIONS = [
     },
 ]
 
+# Asked in place of APPROVAL_OPTIONS while the type is open: "Build this" must never be offered
+# for a design that cannot be built yet.
+MODALITY_OPTIONS = [
+    {"id": "chat", "label": "Chat", "description": "People type to the agent"},
+    {"id": "voice", "label": "Voice call", "description": "People speak to the agent on a call"},
+]
+
 Approve = Callable[[str, list[dict[str, str]]], Awaitable[str]]
 
 
@@ -393,7 +400,8 @@ class DesignTools:
             self.workspace, design.model_copy(update={"pending_proposal": proposal})
         )
         answer = await self.approve(
-            approval_question(design.name, proposal), APPROVAL_OPTIONS
+            approval_question(design.name, proposal),
+            APPROVAL_OPTIONS if proposal.modality else MODALITY_OPTIONS,
         )
         if (self.workspace / PENDING_QUESTION).is_file():
             return _err(PARKED)
@@ -401,17 +409,24 @@ class DesignTools:
             return _ok(
                 f"Not approved. The person said: {answer or '(nothing)'}\n"
                 "Change the design accordingly and propose it again; ask if it is unclear."
-                + (
-                    ""
-                    if proposal.modality
-                    else "\nThe agent type (chat or voice) is not set: ask how people reach this "
-                    "agent, then propose again with modality."
-                )
+                + ("" if proposal.modality else self._type_answer(answer))
             )
         return _ok(
             "Approved. Build it now: the schema and seed rows, each tool with define_tool, the "
             "rules with add_policy_rule, sequences, world checks, sub-goals and the simulator "
             "prompt, then save_world."
+        )
+
+    @staticmethod
+    def _type_answer(answer: str) -> str:
+        if chosen := chosen_option(answer, MODALITY_OPTIONS):
+            return (
+                f"\nThe person's answer is the agent type: {chosen}. Propose again with "
+                f"modality {chosen}."
+            )
+        return (
+            "\nThe agent type (chat or voice) is not set: ask how people reach this agent, "
+            "then propose again with modality."
         )
 
     def answer_proposal(self, answer: str) -> bool:
