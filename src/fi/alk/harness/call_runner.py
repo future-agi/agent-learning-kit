@@ -3183,7 +3183,13 @@ def _clear_file_tool_calls(runtime: EnvironmentRuntime) -> None:
     try:
         # Counted in characters, as the trial's reader reads the text.
         runtime.metadata[_TRACE_FROM] = len(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except (OSError, ValueError) as exc:
+        # This trial then reads the whole trace, earlier trials' calls included.
+        logger.warning(
+            "file tool_trace kept between trials could not be read; this trial reads all of it: path=%s error=%s",
+            path,
+            type(exc).__name__,
+        )
         return
     logger.info("file tool_trace kept between trials; reading this trial's lines only: %s", reason)
 
