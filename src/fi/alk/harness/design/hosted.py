@@ -86,7 +86,7 @@ class DesignJob(BaseModel):
     attempt_id: str = Field(min_length=1)
     name: str = Field(pattern=_SLUG_PATTERN)
     requirements: str = ""
-    modality: Literal["chat", "voice"] = "chat"
+    modality: Literal["chat", "voice"] | None = None
     template: DesignTemplateRef | None = None
     resume_from: str | None = None
     documents: list[DesignDocumentRef] = Field(default_factory=list)

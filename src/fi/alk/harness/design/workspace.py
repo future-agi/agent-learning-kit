@@ -96,6 +96,9 @@ class Proposal(BaseModel):
     rules: list[str] = Field(default_factory=list, max_length=100)
     people: list[str] = Field(default_factory=list, max_length=100)
     dependencies: list[str] = Field(default_factory=list, max_length=100)
+    # How people reach the agent; None until the builder has settled it with the person.
+    modality: Literal["chat", "voice"] | None = None
+    modality_reason: str = ""
     # Each scenario's `use_case` is one of these, and each has a scenario.
     use_cases: list[str] = Field(min_length=1)
 
@@ -151,7 +154,8 @@ class Design(BaseModel):
     schema_version: Literal["futureagi.environment-design.v1"] = DESIGN_SCHEMA
     name: str = Field(pattern=_SLUG_PATTERN)
     requirements: str = ""
-    modality: Literal["chat", "voice"] = "chat"
+    # None: not decided yet; approving the proposal sets it.
+    modality: Literal["chat", "voice"] | None = None
     template: DesignTemplate | None = None
     policy_profile: PolicyProfile = Field(default_factory=PolicyProfile)
     # The template world's schema that PostgreSQL seeds do not enforce; listed, not refused.
@@ -205,7 +209,7 @@ def open_design(
     *,
     name: str,
     requirements: str = "",
-    modality: str = "chat",
+    modality: str | None = None,
     template: tuple[Path, Path] | None = None,
     documents: list[DocumentRecord] | None = None,
     scenario_count: int = 10,

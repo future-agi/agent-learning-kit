@@ -116,6 +116,12 @@ def approval_question(name: str, proposal: Proposal) -> str:
         f"Approve this design for {name}?\n\n{proposal.one_liner}\n\n{proposal.summary}"
         "\n\nUse cases:\n- " + "\n- ".join(proposal.use_cases)
     )
+    question += (
+        f"\n\nAgent type: {'Voice call' if proposal.modality == 'voice' else 'Chat'}"
+        + (f" - {proposal.modality_reason}" if proposal.modality_reason else "")
+        if proposal.modality
+        else "\n\nHow do people reach this agent? Chat or Voice call"
+    )
     for section in ("records", "tools", "rules", "people", "dependencies"):
         items = getattr(proposal, section)
         if items:
@@ -127,13 +133,18 @@ def settle_proposal(workspace: Path, answer: str) -> bool:
     """Settle the pending proposal with the person's answer; whether they approved it."""
     design = load_design(workspace)
     proposal = design.pending_proposal
+    modality = (proposal.modality or design.modality) if proposal else None
     approved = (
-        proposal is not None and not proposal.dependencies and chosen_option(answer, APPROVAL_OPTIONS) == APPROVE
+        proposal is not None
+        and not proposal.dependencies
+        and modality is not None
+        and chosen_option(answer, APPROVAL_OPTIONS) == APPROVE
     )
     update: dict[str, Any] = {"pending_proposal": None}
     if approved:
         update.update(
             proposal=proposal,
+            modality=modality,
             stage="world" if design.stage == "interview" else design.stage,
         )
     design = design.model_copy(update=update)
@@ -281,7 +292,7 @@ class DesignTools:
     def brief(self) -> str:
         design = self.design()
         lines = [
-            f"Design: {design.name} ({design.modality}), stage {design.stage}.",
+            f"Design: {design.name} ({design.modality or 'agent type not set'}), stage {design.stage}.",
         ]
         if design.template is not None:
             lines.append(
@@ -343,6 +354,13 @@ class DesignTools:
             proposal = Proposal.model_validate(args)
         except ValidationError as exc:
             return _err(f"Not proposed: {exc}")
+        if design.modality and proposal.modality not in (None, design.modality):
+            return _err(
+                f"Not proposed: this design's agent type is already {design.modality} and cannot "
+                "be changed; propose it as that."
+            )
+        if design.modality and proposal.modality is None:
+            proposal = proposal.model_copy(update={"modality": design.modality})
         proposal_text = "\n".join(
             [
                 proposal.one_liner,
@@ -377,6 +395,12 @@ class DesignTools:
             return _ok(
                 f"Not approved. The person said: {answer or '(nothing)'}\n"
                 "Change the design accordingly and propose it again; ask if it is unclear."
+                + (
+                    ""
+                    if proposal.modality
+                    else "\nThe agent type (chat or voice) is not set: ask how people reach this "
+                    "agent, then propose again with modality."
+                )
             )
         return _ok(
             "Approved. Build it now: the schema and seed rows, each tool with define_tool, the "
@@ -992,11 +1016,13 @@ class DesignTools:
                     "tool and what it changes, the rules, the data, what failure looks like) and "
                     "the use cases every scenario belongs to. List the proposed records (tables, not real personal data), "
                     "tools, rules and people (roles, not names), one readable line per item. Use empty lists "
-                    "where none are needed. When directly proposing an approved public document rule, keep its wording so its source page can be linked. Never copy private content. List unsupported external integrations in dependencies so the person can choose to simulate or omit each. Waits for their answer.",
+                    "where none are needed. When directly proposing an approved public document rule, keep its wording so its source page can be linked. Never copy private content. List unsupported external integrations in dependencies so the person can choose to simulate or omit each. Set modality (chat or voice) with modality_reason when the cues settle it; leave it out when not. Waits for their answer.",
                     schema(
                         {
                             "one_liner": str,
                             "summary": str,
+                            "modality": {"type": "string", "enum": ["chat", "voice"]},
+                            "modality_reason": str,
                             **{
                                 key: {"type": "array", "items": {"type": "string"}}
                                 for key in (

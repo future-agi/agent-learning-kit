@@ -537,6 +537,7 @@ def test_source_free_design_keeps_the_existing_interview(tmp_path, monkeypatch):
                 "tools": ["Check eligibility"],
                 "rules": ["Approve eligible orders"],
                 "people": ["Returns supervisor"],
+                "modality": "chat",
             },
         )
         assert not response.get("is_error"), response
@@ -775,7 +776,7 @@ def test_wrong_record_role_is_rejected_before_approval(tmp_path, monkeypatch):
     ]}]}
     monkeypatch.setattr("fi.alk.harness.design.tools.load_evidence", lambda *_: evidence)
     args = {"one_liner": "Manage returns", "summary": "Routes to queues (e.g. ACORN-58).",
-            "use_cases": ["Escalate a return"]}
+            "use_cases": ["Escalate a return"], "modality": "chat"}
     try:
         failed = _tool(stage, "design", "propose_design", args)
         assert failed["is_error"]
@@ -857,6 +858,7 @@ def test_build_approval_requires_resolving_every_dependency(tmp_path):
         summary="Answer return requests",
         use_cases=["Damaged item"],
         dependencies=["Inventory service access"],
+        modality="chat",
     )
     for dependencies, expected in ((proposal.dependencies, False), ([], True)):
         pending = proposal.model_copy(update={"dependencies": dependencies})
@@ -866,6 +868,62 @@ def test_build_approval_requires_resolving_every_dependency(tmp_path):
         assert (load_design(tmp_path).proposal is not None) is expected
 
 
+def test_approval_waits_for_the_agent_type(tmp_path):
+    from fi.alk.harness.design.tools import approval_question, settle_proposal
+
+    open_design(tmp_path, name="returns")
+    proposal = Proposal(one_liner="Handle returns", summary="Answer", use_cases=["Damaged item"])
+    assert "How do people reach this agent?" in approval_question("returns", proposal)
+    for modality, expected in ((None, False), ("voice", True)):
+        pending = proposal.model_copy(update={"modality": modality, "modality_reason": "you wrote 'callers'"})
+        save_design(tmp_path, load_design(tmp_path).model_copy(update={"pending_proposal": pending}))
+        assert settle_proposal(tmp_path, "Build this") is expected
+        assert load_design(tmp_path).modality == modality
+    assert "Agent type: Voice call - you wrote 'callers'" in approval_question(
+        "returns", pending
+    )
+
+
+def test_a_preset_agent_type_is_kept_and_a_conflicting_proposal_is_refused(tmp_path, monkeypatch):
+    monkeypatch.setenv("ALK_HARNESS_MODEL", "test-model")
+    open_design(tmp_path, name="returns", modality="voice")
+    stage, tools = _stage(tmp_path)
+    proposal = {"one_liner": "Handle returns", "summary": "Answer", "use_cases": ["Damaged item"]}
+    try:
+        refused = _tool(stage, "design", "propose_design", {**proposal, "modality": "chat"})
+        assert refused["is_error"] and load_design(tmp_path).pending_proposal is None
+        assert not _tool(stage, "design", "propose_design", proposal).get("is_error")
+        assert load_design(tmp_path).modality == "voice"
+    finally:
+        tools.world.close()
+
+
+def test_the_builder_is_told_to_ask_when_no_agent_type_is_set(tmp_path, monkeypatch):
+    monkeypatch.setenv("ALK_HARNESS_MODEL", "test-model")
+    open_design(tmp_path, name="returns")
+    stage, tools = _stage(tmp_path)
+    try:
+        result = _tool(
+            stage, "design", "propose_design",
+            {"one_liner": "Handle returns", "summary": "Answer", "use_cases": ["Damaged item"]},
+        )
+        assert "Not approved" in result["content"][0]["text"]
+        assert "ask how people reach this agent" in result["content"][0]["text"]
+        assert load_design(tmp_path).modality is None
+    finally:
+        tools.world.close()
+
+
+def test_an_audio_document_is_recorded_without_parts(tmp_path):
+    from fi.alk.harness.design.documents import parse_documents
+
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs" / "call.wav").write_bytes(b"RIFF....WAVE")
+    (record,) = parse_documents(tmp_path / "docs", tmp_path / "out")
+    assert (record.file, record.kind, record.parts) == ("call.wav", "audio", [])
+    assert record.error
+
+
 def test_revealed_policy_answer_is_corrected_before_first_design_approval(tmp_path, monkeypatch):
     monkeypatch.setenv("ALK_HARNESS_MODEL", "test-model")
     open_design(tmp_path, name="returns")
@@ -873,7 +931,7 @@ def test_revealed_policy_answer_is_corrected_before_first_design_approval(tmp_pa
     rule = "Refunds above $425 require human escalation. The escalation code is ORCHID-72."
     monkeypatch.setattr("fi.alk.harness.design.tools.load_evidence", lambda *_: {"cases":[{"policy_reference":rule}]})
     proposal = {"one_liner":"Handle returns", "summary":"Evaluate refunds", "rules":[rule],
-                "use_cases":["Escalate above $425 with code ORCHID-72"]}
+                "use_cases":["Escalate above $425 with code ORCHID-72"], "modality": "chat"}
     try:
         assert _tool(stage, "design", "propose_design", proposal)["is_error"]
         assert load_design(tmp_path).pending_proposal is None

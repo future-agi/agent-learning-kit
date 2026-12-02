@@ -280,7 +280,7 @@ def _parser() -> argparse.ArgumentParser:
     requirements.add_argument("--requirements-file")
     run.add_argument("--template-environment")
     run.add_argument("--template-suite")
-    run.add_argument("--modality", choices=("chat", "voice"), default="chat")
+    run.add_argument("--modality", choices=("chat", "voice"), default=None)
     run.add_argument("--documents", help="a folder of the person's documents")
     run.add_argument("--scenario-count", type=int, default=10)
     run.add_argument(

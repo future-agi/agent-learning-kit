@@ -357,6 +357,8 @@ def test_hosted_design_approval_emits_the_saved_structured_proposal(tmp_path):
         use_cases=["Refund"],
         tools=["Look up an order"],
         rules=["Require approval"],
+        modality="voice",
+        modality_reason="you wrote 'callers'",
     )
     save_design(tmp_path, design.model_copy(update={"pending_proposal": proposal}))
     policy_path = tmp_path / "policy.yaml"
@@ -378,6 +380,8 @@ def test_hosted_design_approval_emits_the_saved_structured_proposal(tmp_path):
         event for event in client.events if event["kind"] == "question_requested"
     )
     assert event["payload"]["design_proposal"] == proposal.model_dump()
+    assert event["payload"]["design_proposal"]["modality"] == "voice"
+    assert event["payload"]["design_proposal"]["modality_reason"] == "you wrote 'callers'"
 
 
 @pytest.mark.parametrize("status", [400, 409, None])
