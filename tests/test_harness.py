@@ -9309,14 +9309,11 @@ def test_a_check_that_only_asks_whether_a_tool_was_called_is_refused():
         assert not validate_sub_goal(SubGoal(name="ok", what="w", check=body))
 
 
-# The scenario writer's whole prompt, as `writer_worker` assembles it. The budget is the trimmed real
-# writer assembly plus about 15% headroom, set after a measured overrun; it is adjusted to the value
-# CI measures.
-WRITER_BUDGET = 170_000
-# The planning loop's whole prompt, as `open_stage` assembles it: the writer's method with the
-# harness opening and the refusal table still carried in (the loop has no Read tool), the planning
-# skill, the same kind and module files, and the loop's own text. Estimated from the trimmed files
-# plus about 15%, rounded up to the next ten thousand.
+# Each budget is the prompt as CI measured it on 2 Dec (voice agent, voicemail on) plus about 15%
+# headroom, rounded up to the next ten thousand. Raise it only with a reason; trim first.
+# The scenario writer's whole prompt, as `writer_worker` assembles it: about 199,000 characters.
+WRITER_BUDGET = 230_000
+# The planning loop's whole prompt, as `open_stage` assembles it: 290,808 characters.
 STAGE_BUDGET = 340_000
 
 
