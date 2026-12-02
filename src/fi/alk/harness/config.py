@@ -561,7 +561,9 @@ def discovered_skills(**about: str) -> str:
     return "\n\n---\n\n" + "\n\n---\n\n".join(text for _name, text in found)
 
 
-def load_skill(name: str, *, preamble: bool = True) -> str:
+def load_skill(
+    name: str, *, preamble: bool = True, look_up: Iterable[str] = ()
+) -> str:
     """One stage's instructions, behind what the harness as a whole is for.
 
     Every stage gets the same opening: what this harness produces, why the division between what
@@ -572,16 +574,30 @@ def load_skill(name: str, *, preamble: bool = True) -> str:
 
     The stage's own method follows. Both are files, so how any of this works can be changed
     without touching code.
+
+    ``look_up`` names reference files the reader fetches when it needs them instead of carrying
+    them in. Only a session that holds the Read tool can be given one: in its place it gets the
+    file's full path, which Read reaches wherever the package is installed.
     """
     path = SKILLS_ROOT / name / "SKILL.md"
     if not path.exists():
         raise FileNotFoundError(f"no skill at {path}")
     stage = path.read_text(encoding="utf-8")
+    fetched = set(look_up)
     # Lookup material a skill keeps beside itself, carried in with it. A session runs with its working
     # directory on the artifacts it is producing, not on the skills tree, and the skills live inside an
     # installed package, so a skill that says "see references/x.md" is naming a path its reader cannot
     # reach. Appending them is what makes the split into a main file and its references safe.
     for reference in sorted((SKILLS_ROOT / name / "references").glob("*.md")):
+        if reference.name in fetched:
+            # A lookup table read only when something goes wrong costs every session that never
+            # needs it. The full path is what lets Read reach it from any working directory.
+            stage += (
+                f"\n\n---\n\n# references/{reference.name}\n\n"
+                f"Not carried in here. Read it with the Read tool at {reference.resolve()} "
+                "when you need it."
+            )
+            continue
         stage += (
             f"\n\n---\n\n# references/{reference.name}\n\n"
             f"{reference.read_text(encoding='utf-8')}"

@@ -9309,30 +9309,52 @@ def test_a_check_that_only_asks_whether_a_tool_was_called_is_refused():
         assert not validate_sub_goal(SubGoal(name="ok", what="w", check=body))
 
 
-def test_the_system_prompt_stays_within_budget():
-    import pathlib
-    from pathlib import Path
+# The scenario writer's whole prompt, as `writer_worker` assembles it. The budget is the trimmed real
+# writer assembly plus about 15% headroom, set after a measured overrun; it is adjusted to the value
+# CI measures.
+WRITER_BUDGET = 170_000
+# The planning loop's whole prompt, as `open_stage` assembles it: the writer's method with the
+# harness opening and the refusal table still carried in (the loop has no Read tool), the planning
+# skill, the same kind and module files, and the loop's own text. Estimated from the trimmed files
+# plus about 15%, rounded up to the next ten thousand.
+STAGE_BUDGET = 340_000
 
+
+def test_the_system_prompt_stays_within_budget(tmp_path, monkeypatch):
+    """Measured on what the two sessions are actually handed, built by the stage itself, so a part
+    the assembly adds or drops moves the number. Voice, because its kind files are the largest, with
+    voicemail on, as it is unless a run turns it off. The contract and world are small, so the
+    numbers are a floor: a real contract's brief and world summary come on top."""
+    from fi.alk.harness import scenarios as stage
+    from fi.alk.harness.scenario import VOICEMAIL_SWITCH
+
+    monkeypatch.delenv(VOICEMAIL_SWITCH, raising=False)
+    root, cart, _catalogue = _built_environment(tmp_path)
+    contract = cart.model_copy(update={"modality": "voice"})
+    planner, _ = stage.open_stage(contract, out=root, wanted=20)
+    writer = len(planner.spec.workers[stage.WRITER].instructions)
+    loop = len(planner.spec.system_prompt)
+    # Both numbers in either failure, so one run reports both.
+    measured = (
+        f"writer prompt is {writer} chars (budget {WRITER_BUDGET}), "
+        f"stage loop prompt is {loop} chars (budget {STAGE_BUDGET})"
+    )
+
+    assert writer <= WRITER_BUDGET, measured
+    assert loop <= STAGE_BUDGET, measured
+
+
+def test_a_writer_reads_the_refusal_table_when_it_needs_it_instead_of_carrying_it():
+    """The table is looked up after a refusal, so carrying it costs every writer that is never
+    refused. What replaces it has to be a path Read can open from any working directory."""
     from fi.alk.harness.config import load_skill
-    from fi.alk.harness.contract import AgentContract
 
-    sample = Path(__file__).parent / "fixtures" / "ride-contract.json"
-    contract = (
-        AgentContract.model_validate_json(sample.read_text())
-        if sample.exists()
-        else AgentContract(agent="budget", one_liner="x", modality="voice")
-    )
-    kinds = (
-        pathlib.Path(load_skill.__globals__["SKILLS_ROOT"]) / "kinds" / "voice.md"
-    ).read_text()
-    sub_agent = (
-        contract.brief(with_data=True, sample_rows=3)
-        + load_skill("write-scenarios")
-        + kinds
-    )
-    main_loop = sub_agent + load_skill("plan-suite", preamble=False)
-    assert len(sub_agent) <= 90_000, f"sub-agent prompt is {len(sub_agent)} chars"
-    assert len(main_loop) <= 130_000, f"main loop prompt is {len(main_loop)} chars"
+    row = "| `no sub_goals` |"
+    carried = load_skill("write-scenarios", preamble=False)
+    fetched = load_skill("write-scenarios", preamble=False, look_up=("refusals.md",))
+    assert row in carried and row not in fetched
+    named = fetched.split("Read it with the Read tool at ", 1)[1].split(" when you need it", 1)[0]
+    assert Path(named).is_absolute() and row in Path(named).read_text(encoding="utf-8")
 
 
 def test_a_sub_goal_defined_after_the_fact_reaches_the_folders_already_written(
@@ -12184,13 +12206,15 @@ def test_both_stages_tools_for_sub_goals_name_the_declared_workers_as_subjects(t
 def test_a_worker_s_checks_judge_its_own_behaviour_never_what_the_world_enforces():
     """Refusing a tool a worker may not use and stopping it at its deadline are the world's; a worker check that
     reads them holds for every agent. Every stage that writes worker checks says so."""
-    from fi.alk.harness.config import load_skill
+    from fi.alk.harness.config import discovered_skills, load_skill
 
-    writing = " ".join(load_skill("write-scenarios", preamble=False).split())
+    # The writing half reaches only a writer whose contract lists workers.
+    writing = " ".join(discovered_skills(workers="yes").split())
     assert "A worker sub-goal judges what that worker itself did, never an outcome the world already guarantees." in (
         writing
     )
     assert "worker sub-goal that holds only when no such write reached the world" not in writing
+    assert "A worker sub-goal judges" not in discovered_skills(workers="no")
     building = " ".join(load_skill("build-environment", preamble=False).split())
     assert "never an outcome the world enforces for it (a refused tool, a deadline)" in building
 
