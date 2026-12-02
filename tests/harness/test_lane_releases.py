@@ -462,12 +462,13 @@ class _ThreadedProvider(fixture.FakeProvider):
         self.late_reset_ended = threading.Event()
         self._guard = threading.Lock()
 
-    def _job(self, seconds: float, work=lambda: None) -> None:
+    def _job(self, seconds: float | threading.Event, work=lambda: None) -> None:
+        """Takes `seconds`, or as long as an event stays unset: a test that must not race the clock holds the job on one."""
         with self._guard:
             self.in_flight += 1
             self.most_in_flight = max(self.most_in_flight, self.in_flight)
         try:
-            time.sleep(seconds)
+            seconds.wait() if isinstance(seconds, threading.Event) else time.sleep(seconds)
             work()
         finally:
             with self._guard:
@@ -527,13 +528,18 @@ def test_a_reset_that_outlives_its_timeout_never_runs_beside_another_provider_jo
 def test_a_lane_whose_late_reset_ends_ready_is_given_back_to_the_pool(slow_lane, lane_set):
     made, provider = slow_lane
     client = _client(made)
-    provider.slow_reset, provider.slow_provision = 2.0, 1.2
-    assert _attempt(client).json()["detail"].startswith("environment_failed")
-    # The reset is still running: the lane is neither lost nor free.
-    still = _attempt(client)
-    assert still.status_code == 503 and still.json()["detail"].startswith("lanes_busy") and still.headers["Retry-After"]
-    assert provider.late_reset_ended.wait(5)
-    served = _retry_while_busy(client)
+    ends = threading.Event()  # the reset runs until the test lets it end, however long the lane timeout takes to pass
+    provider.slow_reset, provider.slow_provision = ends, 1.2
+    try:
+        assert _attempt(client).json()["detail"].startswith("environment_failed")
+        # The reset is still running: the lane is neither lost nor free.
+        still = _attempt(client)
+        assert still.status_code == 503 and still.json()["detail"].startswith("lanes_busy") and still.headers["Retry-After"]
+    finally:
+        ends.set()
+    assert provider.late_reset_ended.wait(30)
+    made._timeout = 30  # the lane's database work is real: under load it must not race the 0.8s that made the first reset late
+    served = _retry_while_busy(client, seconds=30)
     assert served.status_code == 200, f"its reset ended ready, so the lane serves again: {served.text}"
 
 
