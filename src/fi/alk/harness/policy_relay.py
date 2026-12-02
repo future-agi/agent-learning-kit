@@ -137,7 +137,7 @@ def _handler(relay: PolicyRelay) -> type[BaseHTTPRequestHandler]:
                 upstream.close()
                 self._refuse(502, "policy_unreachable", "the trainer's endpoint could not be reached")
                 return
-            relay.count(episode)  # the trainer answered, so its model was called
+            relay.count(episode)  # the call reached the trainer, whatever it answered
             try:
                 self.send_response(answer.status, answer.reason)
                 for key, value in answer.getheaders():

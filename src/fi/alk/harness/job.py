@@ -385,10 +385,11 @@ class PolicyEndpoint(BaseModel):
     @field_validator("base_url")
     @classmethod
     def _public_https(cls, value: str) -> str:
-        """The trainer's key travels to this URL, so only https to a named or public host.
+        """The trainer's key travels to this URL, so only https, and never a literal non-public address.
 
-        Platform checks the host against its egress rules too; this keeps a loopback, private or link-local address
-        (the cloud metadata service among them) out of the relay even if a job reaches the sandbox some other way.
+        The real control is Platform's: it refuses an endpoint whose host resolves to a loopback, private or
+        link-local address (the cloud metadata service among them) before the job exists (future-agi
+        `simulate/services/rl_runs.py`, `_policy`). This checks the shape only, so a host name passes here.
         """
         target = urlsplit(value)
         if target.scheme != "https" or not target.hostname:
@@ -396,7 +397,7 @@ class PolicyEndpoint(BaseModel):
         try:
             address = ipaddress.ip_address(target.hostname)
         except ValueError:
-            return value  # a host name; the sandbox's egress rules decide where it resolves
+            return value  # a host name: Platform checked where it resolves
         if not address.is_global:
             raise ValueError("the policy endpoint must not be a loopback, private or link-local address")
         return value
