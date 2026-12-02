@@ -19,6 +19,7 @@ from fi.alk.harness.artifact_masking import (
 )
 from fi.alk.harness.outbound import ArtifactKind
 from fi.alk.harness.platform import segments_of
+from fi.alk.harness.run.conversation import Exchange, Transcript
 from fi.alk.providers.agent import _redact_text
 
 # Invented values, built here so no whole one is written in the file.
@@ -86,28 +87,36 @@ def test_a_kind_that_holds_no_tool_content_is_sent_as_it_came(
 # -- The named rule ----------------------------------------------------------------------------
 
 
+# What the cleaner does with each pair written as text, read from it once and written down here,
+# so a change in its named rule fails this table.
 @pytest.mark.parametrize(
-    "key, value",
+    "key, value, masked",
     [
-        ("password", "plainpass1"),
-        ("api_key", "abc12345"),
-        ("page_token", "CjQKBgabc"),
-        ("next_page_token", "CjQKBgabc"),
-        ("token_count", "12"),
-        ("token_limit", "4096"),
-        ("note", "plainpass1"),
-        ("client_secret", "abcdef"),
-        ("order_id", "A-1001"),
+        ("password", "plainpass1", True),
+        ("api_key", "abc12345", True),
+        ("secret", "s3cr3tvalue", True),
+        ("passwd", "hunter22", True),
+        ("Authorization", "Bearer " + "abcdefghij123456", True),
+        ("page_token", "CjQKBgabc", False),
+        ("next_page_token", "CjQKBgabc", False),
+        ("token_count", "12", False),
+        ("token_limit", "4096", False),
+        ("note", "plainpass1", False),
+        ("client_secret", "abcdef", False),
+        ("order_id", "A-1001", False),
+        ("password", "password", False),
+        ("db_password", "password", False),
     ],
 )
 def test_a_value_under_a_name_is_masked_where_the_cleaner_masks_the_same_pair_as_text(
-    key: str, value: str
+    key: str, value: str, masked: bool
 ) -> None:
-    masked_as_text = json.dumps(value)[1:-1] not in _cleaned(json.dumps({key: value}))
+    cleaned = _cleaned(json.dumps({key: value}))
+    assert (cleaned != json.dumps({key: value})) is masked
 
-    assert named_secret(key, value) is masked_as_text
+    assert named_secret(key, value) is masked
     walked = mask_call_content({key: value})
-    assert (walked[key] != value) is masked_as_text
+    assert walked[key] == ("[redacted]" if masked else value)
 
 
 def test_a_value_under_a_secret_s_name_is_masked_in_a_call_s_arguments() -> None:
@@ -236,6 +245,28 @@ def test_masking_leaves_the_calls_it_is_given_as_they_were() -> None:
     assert arguments == before
 
 
+def test_two_keys_that_mask_to_the_same_text_are_both_kept() -> None:
+    masked = mask_call_content(
+        {"https://h/x?q=1": 1, "https://h/x?q=2": 2, "https://h/x": 3}
+    )
+
+    assert sorted(masked.values()) == [1, 2, 3]
+    assert not any("?q=" in key for key in masked)
+
+
+def test_tool_content_that_is_not_json_is_masked_as_its_text() -> None:
+    class Answer:
+        def __str__(self) -> str:
+            return "got " + KEY
+
+    masked = mask_call_content(
+        {"pair": ("https://h/x?q=1", KEY), "answer": Answer(), "count": 3}
+    )
+
+    assert masked["pair"] == ("https://h/x", "[redacted]")
+    assert KEY not in masked["answer"] and masked["count"] == 3
+
+
 # -- Values the kit cut ------------------------------------------------------------------------
 
 
@@ -287,6 +318,12 @@ def test_a_declared_value_s_first_part_shorter_than_eight_ending_a_cut_value_is_
     )
 
     assert masked["result"].endswith(DECLARED[:7])
+
+
+def test_the_cut_length_is_the_recorder_s() -> None:
+    from fi.alk.harness import artifact_masking, simulation_worker_events
+
+    assert artifact_masking._CUT == simulation_worker_events._PAYLOAD_MAX == CUT
 
 
 def test_a_value_not_of_the_cut_length_is_not_read_as_cut() -> None:
@@ -405,6 +442,89 @@ def test_a_transcript_with_no_tool_content_is_sent_as_it_came() -> None:
     data = (json.dumps(document, sort_keys=True) + "\n").encode()
 
     assert mask_artifact(data, ArtifactKind.TRANSCRIPT) is data
+
+
+def test_a_transcript_artifact_s_actor_records_are_masked_whatever_their_keys() -> None:
+    transcript = Transcript(
+        exchanges=[Exchange(speaker="user", text="open https://h/x?q=1 please")],
+        ended="agent",
+        call_actors={
+            "resolved": [{"id": "courier", "name": "Courier"}],
+            "summary": [{"actor": "courier", "took_part": True}],
+            "events": [
+                {
+                    "actor": "courier",
+                    "kind": "acted",
+                    "action": {"tool": "fetch", "args": {"url": "https://h/x?q=1"}},
+                    "outcome": {"outcome": "ok", "detail": "got " + KEY},
+                    "fallback": {"note": "use " + DECLARED},
+                }
+            ],
+        },
+        world_actors={
+            "actions": [{"actor": "courier", "payload": {"link": "https://h/p?sig=1"}}]
+        },
+        notices=[{"why": "fault not applied", "detail": "failed with " + KEY}],
+    )
+    data = transcript.artifact()
+
+    masked = json.loads(mask_artifact(data, ArtifactKind.TRANSCRIPT, (DECLARED,)))
+
+    (event,) = masked["call_actors"]["events"]
+    assert event["action"] == {"tool": "fetch", "args": {"url": "https://h/x"}}
+    assert (
+        KEY not in event["outcome"]["detail"]
+        and DECLARED not in event["fallback"]["note"]
+    )
+    assert masked["call_actors"]["resolved"] == [{"id": "courier", "name": "Courier"}]
+    assert masked["world_actors"]["actions"][0]["payload"] == {"link": "https://h/p"}
+    assert KEY not in json.dumps(masked["notices"])
+    assert masked["messages"] == json.loads(data)["messages"]
+
+
+def test_a_message_s_tool_blocks_are_masked_and_its_text_blocks_are_as_they_were() -> (
+    None
+):
+    text_block = {"type": "text", "text": "Checking https://h/x?q=1"}
+    document = {
+        "transcript": "agent: Checking",
+        "messages": [
+            {
+                "role": "assistant",
+                "content": [
+                    text_block,
+                    {
+                        "type": "tool_use",
+                        "id": "t1",
+                        "name": "fetch",
+                        "input": {"password": "plainpass1", "url": "https://h/x?q=1"},
+                    },
+                ],
+                "tool_calls": [
+                    {"id": "t2", "name": "fetch", "arguments": {"token": KEY}}
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "t1",
+                        "content": "got " + KEY,
+                    }
+                ],
+            },
+        ],
+    }
+    data = (json.dumps(document, sort_keys=True) + "\n").encode()
+
+    masked = json.loads(mask_artifact(data, ArtifactKind.TRANSCRIPT))
+
+    (said, used) = masked["messages"][0]["content"]
+    assert said == text_block
+    assert used["input"] == {"password": "[redacted]", "url": "https://h/x"}
+    assert KEY not in json.dumps(masked["messages"][0]["tool_calls"])
+    assert KEY not in json.dumps(masked["messages"][1]["content"])
 
 
 # -- The failure trace -------------------------------------------------------------------------

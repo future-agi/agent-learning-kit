@@ -47,7 +47,7 @@ MASKING: dict[ArtifactKind, str] = {
     ArtifactKind.TOOL_TRACE: "masked: one line per tool call, every string",
     ArtifactKind.WORLD_STATE: "masked: the action log; the tables are sent as they are",
     ArtifactKind.TRANSCRIPT: (
-        "masked: tool calls, tool answers, world records and notices; "
+        "masked: tool calls, tool answers, actor and world records and notices; "
         "the conversation's own text is sent as it is"
     ),
     ArtifactKind.TRACE: "masked: every string, by both rules",
@@ -65,14 +65,19 @@ _Hits = list[str]
 
 
 def named_secret(key: str, value: str) -> bool:
-    """Whether the cleaner masks `value` because of the name it is written under: it is gone
-    from `{"<key>": "<value>"}` once cleaned, and kept when the value is cleaned alone."""
-    written = json.dumps(value, ensure_ascii=False)[1:-1]
-    if written not in _redact_text(
-        json.dumps({key: value}, ensure_ascii=False), [], []
-    ):
-        return written in _redact_text(json.dumps(value, ensure_ascii=False), [], [])
-    return False
+    """Whether the cleaner masks `value` because of the name it is written under: written as
+    `{"<key>": "<value>"}` and cleaned, the value's place holds more masking than the value
+    cleaned alone (the URL step, keys by shape) would give it."""
+    pair = json.dumps({key: value}, ensure_ascii=False)
+    cleaned = _redact_text(pair, [], [])
+    if cleaned == pair:
+        return False
+    alone = json.dumps(_redact_text(value, [], []), ensure_ascii=False)[1:-1]
+    opening = json.dumps({key: ""}, ensure_ascii=False)[:-2]
+    if cleaned.startswith(opening) and cleaned.endswith('"}'):
+        return cleaned[len(opening) : -2] != alone
+    # The name itself was masked: the value is masked where it is gone from the pair.
+    return alone not in cleaned
 
 
 def mask_call_content(value: Any, secret_values: tuple[str, ...] = ()) -> Any:
@@ -110,9 +115,9 @@ def mask_artifact(
 
 def _value(text: str, secrets: tuple[str, ...], hits: _Hits) -> str:
     """The value rule on one string, after the end of a value the recorder cut is handled."""
-    if len(text) == _CUT:
-        text = _cut_end(text, secrets, hits)
-    return redact_outbound_text(text, secrets, hits=hits)
+    masked = _cut_end(text, secrets, hits) if len(text) == _CUT else text
+    masked = redact_outbound_text(masked, secrets, hits=hits)
+    return text if masked == text else masked
 
 
 def _cut_end(text: str, secrets: tuple[str, ...], hits: _Hits) -> str:
@@ -188,36 +193,25 @@ def _walk(
             )
             name = item_key if isinstance(item_key, str) else str(item_key)
             new_item = _walk(item, secrets, named or name in _CALL_FIELDS, name, hits)
-            changed = changed or new_key != item_key or new_item is not item
-            out[new_key] = new_item
+            # Two keys that mask to the same text are both kept.
+            unique, count = new_key, 1
+            while unique in out:
+                count += 1
+                unique = f"{new_key} ({count})"
+            changed = changed or unique != item_key or new_item is not item
+            out[unique] = new_item
         return out if changed else node
-    if isinstance(node, list):
+    if isinstance(node, (list, tuple)):
         items = [_walk(item, secrets, named, key, hits) for item in node]
-        return items if any(new is not old for new, old in zip(items, node)) else node
-    return node
-
-
-def _walk_under(
-    node: Any, keys: frozenset[str], secrets: tuple[str, ...], hits: _Hits
-) -> Any:
-    """`node` with only what sits under one of `keys`, at any depth, walked."""
-    if isinstance(node, dict):
-        changed = False
-        out: dict[Any, Any] = {}
-        for item_key, item in node.items():
-            if item_key in keys:
-                new_item = _walk(
-                    item, secrets, item_key in _CALL_FIELDS, item_key, hits
-                )
-            else:
-                new_item = _walk_under(item, keys, secrets, hits)
-            changed = changed or new_item is not item
-            out[item_key] = new_item
-        return out if changed else node
-    if isinstance(node, list):
-        items = [_walk_under(item, keys, secrets, hits) for item in node]
-        return items if any(new is not old for new, old in zip(items, node)) else node
-    return node
+        if all(new is old for new, old in zip(items, node)):
+            return node
+        return tuple(items) if isinstance(node, tuple) else items
+    if node is None or isinstance(node, (bool, int, float)):
+        return node
+    # Anything else is written out as its text, so its text is what is masked.
+    text = str(node)
+    masked = _walk(text, secrets, named, key, hits)
+    return node if masked == text else masked
 
 
 # -- Each kind ------------------------------------------------------------------------------------
@@ -271,21 +265,40 @@ def _end_state(
 
 
 def _message(message: Any, secrets: tuple[str, ...], hits: _Hits) -> Any:
+    """A chat message with its tool content masked: a tool's answer, the calls it holds and the
+    tool blocks of its content. What was said is left as it is."""
     if not isinstance(message, dict):
         return message
     out = dict(message)
     for item_key, item in message.items():
-        if (
-            item_key == "content"
-            and str(message.get("role", "")).lower() in _TOOL_ROLES
-        ):
-            out[item_key] = _walk(item, secrets, True, item_key, hits)
+        if item_key == "content":
+            if str(message.get("role", "")).lower() in _TOOL_ROLES:
+                out[item_key] = _walk(item, secrets, True, item_key, hits)
+            elif isinstance(item, list):
+                out[item_key] = _tool_blocks(item, secrets, hits)
         elif item_key in _MESSAGE_CALL_KEYS:
             out[item_key] = _walk(
                 item, secrets, item_key in _CALL_FIELDS, item_key, hits
             )
     changed = any(out[item_key] is not message[item_key] for item_key in message)
     return out if changed else message
+
+
+def _tool_blocks(blocks: list[Any], secrets: tuple[str, ...], hits: _Hits) -> list[Any]:
+    """A message's content blocks with each tool block (`tool_use`, `tool_result`,
+    `function_call`, ...) masked by both rules; text blocks are left as they are."""
+    walked = [
+        _walk(block, secrets, True, "", hits)
+        if isinstance(block, dict) and _is_tool_block(block)
+        else block
+        for block in blocks
+    ]
+    return walked if any(new is not old for new, old in zip(walked, blocks)) else blocks
+
+
+def _is_tool_block(block: dict[Any, Any]) -> bool:
+    kind = str(block.get("type", "")).lower()
+    return "tool" in kind or "function" in kind
 
 
 def _transcript(
@@ -297,13 +310,9 @@ def _transcript(
         walked = [_message(message, secrets, hits) for message in messages]
         if any(new is not old for new, old in zip(walked, messages)):
             out["messages"] = walked
-    for item_key in ("world_actors", "notices"):
+    for item_key in ("call_actors", "world_actors", "notices"):
         if item_key in document:
             out[item_key] = _walk(document[item_key], secrets, False, item_key, hits)
-    if "call_actors" in document:
-        out["call_actors"] = _walk_under(
-            document["call_actors"], _CALL_FIELDS, secrets, hits
-        )
     changed = any(out[item_key] is not document[item_key] for item_key in document)
     return out if changed else document
 
