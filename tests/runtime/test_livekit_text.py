@@ -101,7 +101,9 @@ def test_segments_while_the_agent_is_still_busy_are_one_reply() -> None:
 
     async def exercise() -> list[str | None]:
         # A piece before a tool call, then the answer after it: one reply, answered once.
-        first = asyncio.ensure_future(gate.finish(gate.segment_opened(), "Let me check."))
+        first = asyncio.ensure_future(
+            gate.finish(gate.segment_opened(), "Let me check.")
+        )
         await asyncio.sleep(0.01)
         second = asyncio.ensure_future(
             gate.finish(gate.segment_opened(), "Your table is booked for seven.")
@@ -110,7 +112,10 @@ def test_segments_while_the_agent_is_still_busy_are_one_reply() -> None:
         state["now"] = "listening"
         return list(await asyncio.gather(first, second))
 
-    assert asyncio.run(exercise()) == [None, "Let me check. Your table is booked for seven."]
+    assert asyncio.run(exercise()) == [
+        None,
+        "Let me check. Your table is booked for seven.",
+    ]
     assert gate.replies == 1
 
 

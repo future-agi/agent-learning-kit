@@ -21,7 +21,12 @@ CHAT_TOPIC = "lk.chat"
 AGENT_STATE_ATTRIBUTE = "lk.agent.state"
 _BUSY_STATES = frozenset({"thinking", "speaking"})
 # Keys of a report message that hold a time; a text-rehearsal message carries none of them.
-_TIMING_KEYS = ("created_at", "started_speaking_at", "stopped_speaking_at", "e2e_latency")
+_TIMING_KEYS = (
+    "created_at",
+    "started_speaking_at",
+    "stopped_speaking_at",
+    "e2e_latency",
+)
 
 UNSUPPORTED_TRANSPORT = "text_rehearsal_unsupported_transport"
 NO_REPLY = "text_rehearsal_no_reply"
