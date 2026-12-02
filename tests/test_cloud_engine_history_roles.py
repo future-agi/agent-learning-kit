@@ -267,8 +267,8 @@ def test_the_vapi_conversation_alternates_customer_and_agent():
     [
         # The platform's shape: the transcript, then the agent's reply as the engine sent it.
         {"message_history": [customer(1), reply(1)]},
-        # The reply sent back has the same words as the customer's last message.
-        {"message_history": [customer(1), {"role": "user", "content": "agent reply 1"}]},
+        # A tail with the same words as the customer's last message is still no output.
+        {"message_history": [customer(1), {"role": "user", "content": "customer message 1"}]},
         # A history ending with a customer-looking message is still not an output.
         {"message_history": [customer(1), reply(1), customer(2)]},
         {"message_history": [customer(1, "assistant"), reply(1), customer(2, "assistant")]},
