@@ -449,7 +449,7 @@ class LaneReleases(Served):
             except queue.Empty:
                 pass
         # A provider job still running (a reset that outlived its timeout) may yet give its lane back: not lost.
-        if len(self._failed) >= self.lane_count and not self._running:
+        if len(self._failed) >= self.lane_count and not self._running and not self._mend_lock.locked():
             raise OrsError(503, "no runtime lane of this sandbox is usable", code=LANES_UNAVAILABLE)
         raise _busy("every runtime lane is busy; try again")
 
