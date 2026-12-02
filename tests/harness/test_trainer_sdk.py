@@ -237,8 +237,8 @@ def test_finish_calls_the_terminal_tool_from_the_listing_then_deletes() -> None:
         open_episode.finish()
     sent = [(m, url.rsplit("/", 1)[-1]) for m, url, _ in transport.requests]
     assert transport.streams[-1]["name"] == TERMINAL and transport.streams[-1]["input"] == {}
-    assert sent.index(("GET", "task_tools")) < sent.index(("POST", "delete"))
-    assert sent[-1] == ("POST", "delete")
+    assert sent.index(("GET", "task_tools")) < sent.index(("POST", "delete")) < sent.index(("POST", "delete_session"))
+    assert sent[-1] == ("POST", "delete_session"), "the session is closed too, which frees its sandbox"
 
 
 def test_a_block_that_never_finishes_releases_without_grading() -> None:
@@ -550,3 +550,141 @@ def test_only_a_503_marked_starting_is_a_wait() -> None:
     assert _requests_transport(plain).request("GET", "u", headers={})[0] == 503
     with pytest.raises(ActionAmbiguous):
         list(_requests_transport(plain).stream("POST", "u", headers={}))
+
+
+# --- the grade rides on whichever call ended the episode ---------------------------------
+
+
+def _ended_by_a_say(transport: _Transport, reward: float = 1.0) -> None:
+    """The simulated customer ends the conversation: Platform grades the episode on that `say`, and the terminal tool is then
+    refused."""
+    grading = {"graded": True, "status": "passed", "code": None, "detail": None}
+    transport.scripted = [
+        [_end(_ok({"said": "bye"}, metadata={"futureagi_grading": grading}, reward=reward, finished=True))],
+        [_end({"ok": False, "error": "the episode is finished", "reason": "episode_finished"})],
+    ]
+
+
+def test_a_grade_that_rode_on_the_say_that_ended_the_conversation_is_what_finish_returns() -> None:
+    transport = _Transport()
+    _ended_by_a_say(transport)
+    with _open(transport) as open_episode:
+        said = open_episode.say("Cancelled. Anything else?")
+        result = open_episode.finish()
+    assert said.ok and said.output == {"said": "bye"}
+    assert (result.reward, result.graded, result.status, result.usable) == (1.0, True, "passed", True)
+    assert [one["name"] for one in transport.streams] == ["say"], "the episode was graded already: no terminal call"
+    assert [url.rsplit("/", 1)[-1] for _, url, _ in transport.requests][-2:] == ["delete", "delete_session"]
+
+
+def test_a_graded_zero_on_the_say_is_still_a_zero_and_an_ungraded_say_is_no_grade() -> None:
+    transport = _Transport()
+    ungraded = {"graded": False, "status": "errored", "code": "judge_undecided", "detail": "no verdict"}
+    transport.scripted = [[_end(_ok({"said": "bye"}, metadata={"futureagi_grading": ungraded}, reward=None, finished=True))]]
+    with _open(transport) as open_episode:
+        open_episode.say("Done.")
+        result = open_episode.finish()
+    assert (result.reward, result.graded, result.grading_code) == (None, False, "judge_undecided")
+
+
+def test_a_say_that_did_not_end_the_conversation_leaves_finish_to_the_terminal_tool() -> None:
+    transport = _Transport()
+    with _open(transport) as open_episode:
+        open_episode.say("Hello?")
+        result = open_episode.finish()
+    assert result.reward == 1.0 and [one["name"] for one in transport.streams] == ["say", TERMINAL]
+
+
+# --- why a refusal says what it says -------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("body", "text"),
+    [
+        ({"error": "forbidden", "message": "this key cannot open that environment"}, "forbidden: this key cannot open that environment"),
+        ({"message": "no such session"}, "no such session"),
+        ({"detail": "lanes_busy: every runtime lane is busy"}, "lanes_busy: every runtime lane is busy"),
+    ],
+)
+def test_a_refusal_is_read_in_the_sandbox_shape_and_in_the_platform_shape(body, text) -> None:
+    class _Refuses(_Transport):
+        def request(self, method, url, *, headers, json_body=None):
+            if url.endswith("/create"):
+                return 403, body
+            return super().request(method, url, headers=headers, json_body=json_body)
+
+    with pytest.raises(TrainerError, match=f"refused with 403: {text}"):
+        with _open(_Refuses()):
+            pass
+
+
+# --- closing the session, and a create that outlasts the client ----------------------------
+
+
+def _sent(transport: _Transport) -> list[str]:
+    return [url.rsplit("/", 1)[-1] for _, url, _ in transport.requests]
+
+
+def test_the_session_is_closed_when_the_block_ends_however_it_ends() -> None:
+    for body in (lambda e: None, lambda e: e.finish()):
+        transport = _Transport()
+        with _open(transport) as open_episode:
+            body(open_episode)
+        assert _sent(transport)[-2:] == ["delete", "delete_session"]
+    transport = _Transport()
+    with pytest.raises(ZeroDivisionError):
+        with _open(transport):
+            1 / 0
+    assert _sent(transport)[-2:] == ["delete", "delete_session"]
+
+
+def test_a_create_that_times_out_on_the_client_closes_its_session_so_the_lane_is_freed() -> None:
+    class _Slow(_Transport):
+        def request(self, method, url, *, headers, json_body=None):
+            if url.endswith("/create"):
+                self.requests.append((method, url, json_body))
+                raise TimeoutError("read timed out")
+            return super().request(method, url, headers=headers, json_body=json_body)
+
+    transport = _Slow()
+    with pytest.raises(TimeoutError):
+        with _open(transport):
+            pass
+    assert _sent(transport) == ["create", "delete_session"]
+    assert transport.headers[-1]["X-Session-ID"] == "sid-1"
+
+
+def test_a_refused_create_closes_its_session_too() -> None:
+    class _Refused(_Transport):
+        def request(self, method, url, *, headers, json_body=None):
+            if url.endswith("/create"):
+                self.requests.append((method, url, json_body))
+                return 503, {"detail": "lanes_busy: every runtime lane is busy; try again"}
+            return super().request(method, url, headers=headers, json_body=json_body)
+
+    transport = _Refused()
+    with pytest.raises(TrainerError, match="lanes_busy"):
+        with _open(transport):
+            pass
+    assert _sent(transport) == ["create", "delete_session"]
+
+
+def test_the_wire_waits_for_a_create_longer_than_the_servers_lane_timeout_and_for_other_calls_less() -> None:
+    from fi.alk.harness.lane_releases import LANE_TIMEOUT_MARGIN_SECONDS, LANE_TIMEOUT_SECONDS
+
+    seen: list[tuple[str, float]] = []
+
+    class _Session:
+        def request(self, method, url, *, timeout, **_):
+            seen.append((url.rsplit("/", 1)[-1], timeout))
+            return type("R", (), {"status_code": 200, "headers": {}, "json": lambda self: {}})()
+
+    wire = RequestsTransport()
+    wire._session = _Session()
+    for path in ("create", "create_session", "delete", "retail/call"):
+        wire.request("POST", f"https://x.invalid/{path}", headers={})
+    timeouts = dict(seen)
+    assert timeouts["create"] == timeouts["create_session"] > LANE_TIMEOUT_SECONDS + LANE_TIMEOUT_MARGIN_SECONDS
+    assert timeouts["delete"] == timeouts["call"] == 60.0
+    configured = RequestsTransport(create_timeout=900)
+    assert configured._timeout_for("https://x.invalid/create") == 900

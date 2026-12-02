@@ -57,6 +57,10 @@ from .config import current_config, get_api_key, get_secret_key
 # Our own field on a terminal result, carrying what the standard cannot express.
 GRADING_FIELD = "futureagi_grading"
 _DEFAULT_TIMEOUT = 60.0
+# A create waits for the server's lane reset, which may take up to the sandbox's lane timeout (300s by default, longer for
+# a slow-probing agent) and a re-provision beside it: its own timeout is past that, so the SDK never gives up on an episode
+# the server is still opening.
+_DEFAULT_CREATE_TIMEOUT = 420.0
 
 # Platform's RL front door. The default address is the configured API URL plus this prefix; a
 # `base_url` you pass yourself is the whole root and is used exactly as given.
@@ -146,15 +150,20 @@ class Transport(Protocol):
 class RequestsTransport:
     """The default transport, matching the rest of the SDK's use of ``requests``."""
 
-    def __init__(self, timeout: float = _DEFAULT_TIMEOUT) -> None:
+    def __init__(self, timeout: float = _DEFAULT_TIMEOUT, create_timeout: float = _DEFAULT_CREATE_TIMEOUT) -> None:
         self.timeout = timeout
+        self.create_timeout = create_timeout
         self._session = requests.Session()
+
+    def _timeout_for(self, url: str) -> float:
+        """`/create` and `/create_session` open a world on our side, which takes longer than any other call."""
+        return self.create_timeout if url.rstrip("/").endswith(("/create", "/create_session")) else self.timeout
 
     def request(
         self, method: str, url: str, *, headers: Mapping[str, str], json_body: Any = None
     ) -> tuple[int, Any]:
         response = self._session.request(
-            method, url, headers=dict(headers), json=json_body, timeout=self.timeout
+            method, url, headers=dict(headers), json=json_body, timeout=self._timeout_for(url)
         )
         if (starting := _starting(response.status_code, response.headers)) is not None:
             raise starting
@@ -172,7 +181,7 @@ class RequestsTransport:
             url,
             headers={**headers, "Accept": "text/event-stream"},
             json=json_body,
-            timeout=self.timeout,
+            timeout=self._timeout_for(url),
             stream=True,
         ) as response:
             if (starting := _starting(response.status_code, response.headers)) is not None:
@@ -266,6 +275,8 @@ class Episode:
         self._finished = False
         self._last_action: tuple[str, str, Mapping[str, Any]] | None = None
         self._terminal_tool: str | None = None
+        # The grade, once a call has ended the episode: the terminal tool, or a `say` that ended the conversation.
+        self._ended: EpisodeResult | None = None
 
     # --- reading the episode -----------------------------------------------------------
 
@@ -306,7 +317,7 @@ class Episode:
             raise TrainerError("this episode is finished; open a new one")
         action_id = _action_id or uuid.uuid4().hex
         self._last_action = (action_id, tool, arguments)
-        return self._to_result(tool, self._run(tool, arguments, action_id))
+        return self._to_result(tool, self._note_end(self._run(tool, arguments, action_id)))
 
     def say(self, message: str, *, tool: str = "say") -> ToolResult:
         """Speak to the simulated person. Dialogue is an action, so its order is preserved."""
@@ -323,7 +334,14 @@ class Episode:
         if self._last_action is None:
             return None
         action_id, tool, arguments = self._last_action
-        return self._to_result(tool, self._run(tool, arguments, action_id, reconnecting=True))
+        return self._to_result(tool, self._note_end(self._run(tool, arguments, action_id, reconnecting=True)))
+
+    def _note_end(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Keep the grade a call carried: the customer ending the conversation grades the episode on that `say`, and the
+        terminal tool is refused after it, so `finish()` returns this."""
+        if payload.get("ok") and (payload.get("output") or {}).get("finished"):
+            self._ended = _result_of(payload)
+        return payload
 
     def _run(
         self,
@@ -385,32 +403,30 @@ class Episode:
         if self._finished:
             raise TrainerError("this episode is already finished")
         self._finished = True
+        payload: dict[str, Any] | None = None
         try:
-            if self._terminal_tool is None:
-                self._listing()
-            if self._terminal_tool is None:
-                raise TrainerError("this environment advertises no terminal tool to end an episode")
-            payload = self._run(self._terminal_tool, {}, uuid.uuid4().hex)
+            if self._ended is None:  # a `say` that ended the conversation already graded it
+                if self._terminal_tool is None:
+                    self._listing()
+                if self._terminal_tool is None:
+                    raise TrainerError("this environment advertises no terminal tool to end an episode")
+                payload = self._run(self._terminal_tool, {}, uuid.uuid4().hex)
         finally:
-            status, body = self._transport.request(
-                "POST", f"{self._base}/delete", headers=self._headers
-            )
+            status, body = self._release()
         self._raise_for(status, body)
+        if payload is None:
+            assert self._ended is not None
+            return self._ended
         if not payload.get("ok"):
             raise TrainerError(f"the terminal tool was refused: {payload.get('error')}")
-        output = payload.get("output") or {}
-        grading = (output.get("metadata") or {}).get(GRADING_FIELD) or {}
-        graded = bool(grading.get("graded"))
-        reward = output.get("reward")
-        return EpisodeResult(
-            # Guard rather than trust: a null reward with graded=True would otherwise read as a
-            # usable label, which is the one mistake this type exists to prevent.
-            reward=float(reward) if graded and reward is not None else None,
-            graded=graded,
-            status=str(grading.get("status") or "unknown"),
-            grading_code=grading.get("code"),
-            grading_detail=grading.get("detail"),
-        )
+        return _result_of(payload)
+
+    def _release(self) -> tuple[int, Any]:
+        """Tear the episode down (`/delete`, whose answer is returned) and close the session, which is what frees its sandbox
+        at once instead of at its idle expiry. The session close never masks anything: a server without it does not matter."""
+        reply = self._transport.request("POST", f"{self._base}/delete", headers=self._headers)
+        _delete_session(self._transport, self._base, self._headers)
+        return reply
 
     def _close_quietly(self) -> None:
         """Release the world on the way out of a block that never finished, without masking an error.
@@ -422,17 +438,51 @@ class Episode:
             return
         self._finished = True
         try:
-            self._transport.request("POST", f"{self._base}/delete", headers=self._headers)
+            self._release()
         except Exception:  # noqa: BLE001 - the original failure matters more than this one
             pass
 
     @staticmethod
     def _raise_for(status: int, body: Any) -> None:
         if status >= 400:
-            detail = (body or {}).get("detail") if isinstance(body, Mapping) else body
+            detail = _refusal_text(body)
             if status == 410:
                 raise TrainerError(f"this episode was already closed ({detail})")
             raise TrainerError(f"the service refused with {status}: {detail}")
+
+
+def _refusal_text(body: Any) -> Any:
+    """Why the service refused: a sandbox answers `{"detail": ...}`, Platform's front door `{"error": code, "message": ...}`."""
+    if not isinstance(body, Mapping):
+        return body
+    if body.get("detail") is not None:
+        return body["detail"]
+    message = body.get("message")
+    return f"{body['error']}: {message}" if body.get("error") and message else message or body.get("error")
+
+
+def _result_of(payload: Mapping[str, Any]) -> EpisodeResult:
+    """The grade a successful call carried: `reward` and `futureagi_grading` on its output."""
+    output = payload.get("output") or {}
+    grading = (output.get("metadata") or {}).get(GRADING_FIELD) or {}
+    graded = bool(grading.get("graded"))
+    reward = output.get("reward")
+    return EpisodeResult(
+        # Guard rather than trust: a null reward with graded=True would otherwise read as a
+        # usable label, which is the one mistake this type exists to prevent.
+        reward=float(reward) if graded and reward is not None else None,
+        graded=graded,
+        status=str(grading.get("status") or "unknown"),
+        grading_code=grading.get("code"),
+        grading_detail=grading.get("detail"),
+    )
+
+
+def _delete_session(transport: Transport, base: str, headers: Mapping[str, str]) -> None:
+    try:
+        transport.request("POST", f"{base}/delete_session", headers=headers)
+    except Exception:  # noqa: BLE001 - optional in the spec, and never worth masking an outcome
+        pass
 
 
 # --- opening an episode ----------------------------------------------------------------
@@ -492,6 +542,7 @@ def episode(
     api_key: str | None = None,
     secret_key: str | None = None,
     transport: Transport | None = None,
+    create_timeout: float = _DEFAULT_CREATE_TIMEOUT,
 ) -> Iterator[Episode]:
     """Open one episode on a task, and close it however the block ends.
 
@@ -501,7 +552,10 @@ def episode(
 
     Needs ``FI_API_KEY`` and ``FI_SECRET_KEY`` (or ``api_key=`` and ``secret_key=``). With no
     ``base_url`` it talks to the configured Future AGI address; pass one only to point at your
-    own sandbox. A sandbox that is still booting is waited for, up to ten minutes.
+    own sandbox. A sandbox that is still booting is waited for, up to ten minutes. Opening a world can take as long as
+    the sandbox's lane timeout (300s by default), so ``create_timeout`` (default 420s) is how long ``/create`` is waited
+    for; keep it above the sandbox's ``ALK_RL_LANE_TIMEOUT_SECONDS`` plus a margin. A create that fails or times out
+    closes its session.
     """
     if (index is None) == (task is None):
         raise TrainerError("give exactly one of index= or task=")
@@ -510,7 +564,7 @@ def episode(
     # A session plays one environment, named when it opens: `/create_session` has no path to carry the name, so Platform
     # reads it from `X-Deployment`.
     headers = {**_headers(api_key, secret_key), "X-Deployment": environment}
-    client = _Patient(transport or RequestsTransport())
+    client = _Patient(transport or RequestsTransport(create_timeout=create_timeout))
 
     # /create_session is SSE; the session id is the `task_id` event's data.
     session_id = next(
@@ -530,10 +584,15 @@ def episode(
     else:
         opening["split"] = split
         opening["index"] = index
-    status, body = client.request(
-        "POST", f"{base}/create", headers={**headers, "X-Session-ID": session_id}, json_body=opening
-    )
-    Episode._raise_for(status, body)
+    held = {**headers, "X-Session-ID": session_id}
+    try:
+        status, body = client.request("POST", f"{base}/create", headers=held, json_body=opening)
+        Episode._raise_for(status, body)
+    except BaseException:
+        # A create that timed out here may still be opening an episode on a lane; one refused leaves a session: either way
+        # nothing will use this session, so close it instead of leaving the lane and the sandbox to the idle expiry.
+        _delete_session(client, base, held)
+        raise
 
     open_episode = Episode(
         base_url=base,
