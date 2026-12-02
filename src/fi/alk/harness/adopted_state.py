@@ -393,6 +393,15 @@ def read_shapes(seed: Path) -> dict[str, dict[str, str]] | None:
     return shapes
 
 
+def declared_table(shape: Mapping[str, str]) -> tuple[dict[str, str], tuple[str, ...]]:
+    """The table a build declares for a carried collection of ``shape``, as the hosted database inspects it once
+    migrated: each column's native type (``format_type``), and the primary key. A keyed collection is keyed by
+    ``KEY_COLUMN``, any other by ``ORDER_COLUMN``; the record is text in both, never jsonb."""
+    if shape["kind"] in (KEYED, KEYED_VALUES):
+        return {KEY_COLUMN: "text", ORDER_COLUMN: "bigint", DOC_COLUMN: "text"}, (KEY_COLUMN,)
+    return {ORDER_COLUMN: "bigint", DOC_COLUMN: "text"}, (ORDER_COLUMN,)
+
+
 def read_back(table: str, rows: Sequence[Mapping[str, Any]], shape: Mapping[str, str]) -> Any:
     """One carried collection as the authoring world gives it, from the rows the hosted database holds.
 

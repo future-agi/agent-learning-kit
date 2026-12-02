@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections.abc import Callable, Iterable
 from enum import Enum
 from pathlib import PurePosixPath
 
@@ -342,13 +343,22 @@ class SourceModel(BaseModel):
 
     def without_harness_tables(self) -> "SourceModel":
         """These facts without the tables the harness adds to every world database itself."""
+        return self._keeping_tables(lambda name: not is_harness_table(name))
+
+    def without_tables(self, names: Iterable[str]) -> "SourceModel":
+        """These facts without the tables named ``names``, every other fact as it is; this model itself when it holds
+        none of them."""
+        dropped = frozenset(names)
+        if not any(table.name in dropped for table in self.tables):
+            return self
+        return self._keeping_tables(lambda name: name not in dropped)
+
+    def _keeping_tables(self, keep: Callable[[str], bool]) -> "SourceModel":
         return SourceModel.create(
             source_digest=self.source_digest,
             engine=self.engine,
             engine_version=self.engine_version,
-            tables=tuple(
-                table for table in self.tables if not is_harness_table(table.name)
-            ),
+            tables=tuple(table for table in self.tables if keep(table.name)),
             processes=self.processes,
             interfaces=self.interfaces,
             actions=self.actions,

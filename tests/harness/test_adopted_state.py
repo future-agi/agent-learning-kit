@@ -17,7 +17,7 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from typing import Any
 
 import pytest
@@ -43,11 +43,13 @@ from fi.alk.harness.bundle_author_v2 import (
     _seed_carries_state,
 )
 from fi.alk.harness.catalogue import Catalogue, SubGoal, save_catalogue
+from fi.alk.harness.certification import GenericHarnessArtifactStore
 from fi.alk.harness.compile.postgres import compile_postgres
 from fi.alk.harness.diagnostics import HarnessDiagnostic
 from fi.alk.harness.folder import read_all, write_folder, write_index
 from fi.alk.harness.hosted_scheduler import _run_phase
 from fi.alk.harness.job import FailureDomain, HarnessStage
+from fi.alk.harness.process_runtime import GenericWorldSeedError, _compose_seed_source_model
 from fi.alk.harness.prove import checks_for, judged_only
 from fi.alk.harness.repair_patch import RepairPatchRejected
 from fi.alk.harness.scenario import Scenario
@@ -1337,6 +1339,365 @@ def test_a_shapes_record_that_cannot_be_read_is_an_error_and_no_record_is_none(t
     assert _exclusion_counts(_authoring(tmp_path, state=None, name="plain"), 4) == {}
 
 
+# -- a rebuild in the same authoring folder, over the source model an earlier build's seeds recorded ---------------
+
+
+def _build(tmp_path: Path, authoring: Path, name: str) -> Path:
+    """One build of ``authoring``'s seed, in a folder of its own; the staged ``seed`` folder."""
+    root = tmp_path / name
+    root.mkdir()
+    staging, _ = _seed(root, authoring)
+    return staging / "seed"
+
+
+def _live(seed: Path) -> SourceModel:
+    """The source model the hosted database gives once ``seed``'s schema is migrated."""
+    return _inspected((seed / "source-schema.sql").read_text(encoding="utf-8"))
+
+
+def _recorded_by_seed(authoring: Path, model: SourceModel) -> None:
+    """What every seed writes back to the authoring folder (`process_runtime.apply_postgres_sqlite_world`): the source
+    model with every table the database held, the carried ones too. A rebuild of the same source keeps it."""
+    GenericHarnessArtifactStore(authoring / "generic-harness").write_source_model(model)
+
+
+def _seeded(seed: Path, authoring: Path) -> SourceModel:
+    """The source model a hosted seed of ``seed`` imports the world under: the sealed model composed with the live
+    schema, as `apply_postgres_sqlite_world` composes them before a row is imported, the authoring folder as its
+    artifact root."""
+    return _compose_seed_source_model(_live(seed), seed / "world.sqlite", authoring / "generic-harness")
+
+
+def _with_columns(model: SourceModel, columns: dict[tuple[str, str], SourceColumn]) -> SourceModel:
+    """``model`` with the columns ``columns`` names (by table and column) declared as given there instead."""
+    # Every other fact of each table (keys, constraints) kept as it is.
+    tables = tuple(
+        table.model_copy(
+            update={"columns": tuple(columns.get((table.name, column.name), column) for column in table.columns)}
+        )
+        for table in model.tables
+    )
+    return SourceModel.create(source_digest=model.source_digest, engine=model.engine, tables=tables)
+
+
+def _jsonb(name: str) -> SourceColumn:
+    """A column as `source_schema.postgres` inspects one declared jsonb."""
+    return SourceColumn(name=name, logical_type=LogicalType.JSON, native_type="jsonb", nullable=True, has_default=False)
+
+
+def _columns(model: SourceModel, table: str) -> dict[str, SourceColumn]:
+    (found,) = [held for held in model.tables if held.name == table]
+    return {column.name: column for column in found.columns}
+
+
+CARRIED = ("approvals", "orders", "verified")
+
+
+def test_a_world_sealed_with_jsonb_records_rebuilt_seeds_them_as_text_with_no_source_model_conflict(
+    tmp_path: Path,
+) -> None:
+    authoring = _authoring(tmp_path)
+    first = _build(tmp_path, authoring, "sealed-v2")
+    # What the seeds of a build under the earlier encoding (shapes version 2) recorded: each carried record jsonb.
+    stale = _with_columns(_live(first), {(name, "doc"): _jsonb("doc") for name in CARRIED})
+    assert {_columns(stale, name)["doc"].native_type for name in CARRIED} == {"jsonb"}
+    _recorded_by_seed(authoring, stale)
+
+    seed = _build(tmp_path, authoring, "rebuilt")
+    # A conflict raises GenericWorldSeedError (source_model_conflict): returning at all is the no-conflict assertion.
+    composed = _seeded(seed, authoring)
+
+    # The carried tables are the ones this build declares, each record as text; no conflict with what was recorded.
+    for name in CARRIED:
+        doc = _columns(composed, name)["doc"]
+        assert (doc.native_type, doc.logical_type) == ("text", LogicalType.STRING), name
+    schema = (seed / "source-schema.sql").read_text(encoding="utf-8")
+    assert KEYED_DDL.format(name="orders") in schema and KEYED_DDL.format(name="approvals") in schema
+    assert LISTED_DDL.format(name="verified") in schema
+    # The sealed model leaves the carried tables to the live schema, and keeps every other table it recorded.
+    sealed = SourceModel.model_validate_json((seed / "source-model.json").read_text(encoding="utf-8"))
+    assert sealed.tables == tuple(table for table in stale.tables if table.name not in CARRIED)
+    assert [table.name for table in sealed.tables] == ["meta"]
+    assert _columns(composed, "meta") == _columns(stale, "meta")
+    # A build does not rewrite the authoring folder's record: the seed writes it back, now with each record as text.
+    assert GenericHarnessArtifactStore(authoring / "generic-harness").read_source_model() == stale
+    # The rows import and compile under the composed model, as the seed goes on to do.
+    with closing(sqlite3.connect(f"file:{seed / 'world.sqlite'}?mode=ro", uri=True)) as connection:
+        world = import_sqlite_world(connection, composed, validate=False).world
+    compiled = compile_postgres(composed, world, reconcile_existing=True)
+    assert {operation.table for operation in compiled.operations} >= {"orders", "meta"}
+
+
+@pytest.mark.parametrize(
+    "name, before, after, columns, key",
+    [
+        ("approvals", {}, [], ["_ord", "doc"], ("_ord",)),
+        ("verified", [], {}, ["_id", "_ord", "doc"], ("_id",)),
+    ],
+)
+def test_a_rebuild_after_a_collection_changed_shape_seeds_the_shape_it_has_now(
+    tmp_path: Path, name: str, before: Any, after: Any, columns: list[str], key: tuple[str, ...]
+) -> None:
+    authoring = _authoring(tmp_path, state={**STATE, name: before})
+    first = _build(tmp_path, authoring, "before")
+    _recorded_by_seed(authoring, _live(first))
+    assert list(_columns(_live(first), name)) != columns
+
+    (authoring / "state.json").write_text(json.dumps({**STATE, name: after}), encoding="utf-8")
+    seed = _build(tmp_path, authoring, "after")
+    # A conflict raises GenericWorldSeedError (source_model_conflict): returning at all is the no-conflict assertion.
+    composed = _seeded(seed, authoring)
+
+    (table,) = [held for held in composed.tables if held.name == name]
+    assert [column.name for column in table.columns] == columns and table.primary_key == key
+    ddl = (KEYED_DDL if key == ("_id",) else LISTED_DDL).format(name=name)
+    assert ddl in (seed / "source-schema.sql").read_text(encoding="utf-8")
+    assert adopted_state.read_shapes(seed)[name] == {"kind": "keyed" if key == ("_id",) else "rows"}
+
+
+def test_a_rebuild_still_refuses_a_recorded_table_of_the_world_that_conflicts_with_the_live_schema(
+    tmp_path: Path,
+) -> None:
+    authoring = _authoring(tmp_path)
+    first = _build(tmp_path, authoring, "first")
+    # Only the carried tables are left to this build: a table of the world itself recorded otherwise still conflicts.
+    recorded = _with_columns(
+        _live(first),
+        {("meta", "v"): _jsonb("v"), **{(name, "doc"): _jsonb("doc") for name in CARRIED}},
+    )
+    assert _columns(recorded, "meta")["v"].native_type == "jsonb"
+    _recorded_by_seed(authoring, recorded)
+    seed = _build(tmp_path, authoring, "second")
+
+    with pytest.raises(GenericWorldSeedError) as refused:
+        _seeded(seed, authoring)
+
+    (diagnostic,) = refused.value.diagnostics
+    assert diagnostic.code == "source_model_conflict"
+    assert diagnostic.location is not None and diagnostic.location.table == "meta"
+
+    # A world without frozen state seals the recorded model byte for byte, as it always did.
+    plain = _authoring(tmp_path, state=None, name="plain")
+    _recorded_by_seed(plain, recorded)
+    plain_seed = _build(tmp_path, plain, "plain-build")
+    assert (plain_seed / "source-model.json").read_bytes() == (
+        plain / "generic-harness" / "source-model.json"
+    ).read_bytes()
+
+
+# -- a live carried table that is not the one the build declares is still refused at seed --------------------------
+#
+# The sealed source model no longer names the carried tables, and the build creates each with CREATE TABLE IF NOT
+# EXISTS: a migration that made a table of that name first, in another shape, is left in place. Each case is the live
+# schema with one carried table so made: ``orders`` holds a record, ``approvals`` none.
+
+_ORDERS = KEYED_DDL.format(name="orders")
+_APPROVALS = KEYED_DDL.format(name="approvals")
+DRIFTED = {
+    "orders-without-doc": (
+        _ORDERS,
+        'CREATE TABLE IF NOT EXISTS "orders" ("_id" text PRIMARY KEY, "_ord" bigint NOT NULL);',
+    ),
+    "orders-without-ord": (_ORDERS, 'CREATE TABLE IF NOT EXISTS "orders" ("_id" text PRIMARY KEY, "doc" text);'),
+    "orders-id-bigint": (
+        _ORDERS,
+        'CREATE TABLE IF NOT EXISTS "orders" ("_id" bigint PRIMARY KEY, "_ord" bigint NOT NULL, "doc" text);',
+    ),
+    "orders-extra-required-column": (
+        _ORDERS,
+        'CREATE TABLE IF NOT EXISTS "orders" ("_id" text PRIMARY KEY, "_ord" bigint NOT NULL, "doc" text, '
+        '"tenant" text NOT NULL);',
+    ),
+    "orders-listed-shape": (_ORDERS, LISTED_DDL.format(name="orders")),
+    "orders-doc-jsonb": (
+        _ORDERS,
+        'CREATE TABLE IF NOT EXISTS "orders" ("_id" text PRIMARY KEY, "_ord" bigint NOT NULL, "doc" jsonb);',
+    ),
+    "orders-no-primary-key": (
+        _ORDERS,
+        'CREATE TABLE IF NOT EXISTS "orders" ("_id" text NOT NULL, "_ord" bigint NOT NULL, "doc" text);',
+    ),
+    "empty-approvals-doc-jsonb": (
+        _APPROVALS,
+        'CREATE TABLE IF NOT EXISTS "approvals" ("_id" text PRIMARY KEY, "_ord" bigint NOT NULL, "doc" jsonb);',
+    ),
+    "empty-approvals-extra-required-column": (
+        _APPROVALS,
+        'CREATE TABLE IF NOT EXISTS "approvals" ("_id" text PRIMARY KEY, "_ord" bigint NOT NULL, "doc" text, '
+        '"tenant" text NOT NULL);',
+    ),
+    "approvals-missing": (_APPROVALS, None),
+}
+
+
+def _drifted_rebuild(tmp_path: Path, case: str) -> tuple[Path, Path, SourceModel, SourceModel]:
+    """A rebuild over what an earlier build's seed recorded, and the live schema of its seed with the carried table
+    ``case`` names made otherwise than the build declares it: the authoring folder, the seed, the recorded model and
+    the live one."""
+    authoring = _authoring(tmp_path)
+    first = _build(tmp_path, authoring, "first")
+    recorded = _live(first)
+    _recorded_by_seed(authoring, recorded)
+    seed = _build(tmp_path, authoring, "rebuilt")
+    declared, live_ddl = DRIFTED[case]
+    lines = (seed / "source-schema.sql").read_text(encoding="utf-8").splitlines()
+    assert declared in lines
+    if live_ddl is None:
+        lines = [line for line in lines if line != declared]
+    else:
+        lines = [live_ddl if line == declared else line for line in lines]
+    return authoring, seed, recorded, _inspected("\n".join(lines))
+
+
+def _seed_into(
+    monkeypatch: pytest.MonkeyPatch, seed: Path, authoring: Path, live: SourceModel, applied: list[Any]
+) -> None:
+    """The hosted seed of ``seed``'s world.sqlite (`process_runtime.apply_postgres_sqlite_world`), run for real over a
+    database whose migrated schema inspects as ``live``: the sealed model composed, the rows imported and compiled.
+    What PostgreSQL would be sent is appended to ``applied`` instead."""
+    from fi.alk.harness import process_runtime
+    from fi.alk.harness.compile import postgres as postgres_compiler
+    from fi.alk.harness.source_schema import postgres as postgres_schema
+
+    class Connection:
+        def __enter__(self) -> "Connection":
+            return self
+
+        def __exit__(self, *_args: Any) -> None:
+            return None
+
+    fake = ModuleType("psycopg")
+    fake.connect = lambda **_kwargs: Connection()  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "psycopg", fake)
+    monkeypatch.setattr(postgres_schema, "inspect_postgres", lambda *_a, **_k: live)
+    monkeypatch.setattr(postgres_compiler, "apply_postgres", lambda _connection, program: applied.append(program))
+    process_runtime.apply_postgres_sqlite_world(
+        seed / "world.sqlite",
+        port=5432,
+        dbname="world",
+        credentials=process_runtime.EngineCredentials(username="harness", password="pw"),
+        source_digest="e" * 64,
+        artifact_root=authoring / "generic-harness",
+    )
+
+
+@pytest.mark.parametrize(
+    "case, table, column",
+    [
+        ("orders-without-doc", "orders", "doc"),
+        ("orders-without-ord", "orders", "_ord"),
+        ("orders-id-bigint", "orders", "_id"),
+        ("orders-extra-required-column", "orders", "tenant"),
+        ("orders-listed-shape", "orders", "_id"),
+        ("orders-doc-jsonb", "orders", "doc"),
+        ("orders-no-primary-key", "orders", None),
+        ("empty-approvals-doc-jsonb", "approvals", "doc"),
+        ("empty-approvals-extra-required-column", "approvals", "tenant"),
+        ("approvals-missing", "approvals", None),
+    ],
+)
+def test_a_live_carried_table_the_build_does_not_declare_is_refused_at_seed_before_a_row_is_imported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str, table: str, column: str | None
+) -> None:
+    authoring, seed, recorded, live = _drifted_rebuild(tmp_path, case)
+    applied: list[Any] = []
+
+    # The step: `process_runtime._refuse_carried_table_drift`, run by `_compose_seed_source_model` on the inspected
+    # schema, compares each table the sealed shapes record names with `adopted_state.declared_table`.
+    with pytest.raises(GenericWorldSeedError) as refused:
+        _seed_into(monkeypatch, seed, authoring, live, applied)
+
+    (diagnostic,) = refused.value.diagnostics
+    assert (diagnostic.code, diagnostic.component) == (adopted_state.INVALID, "adopted_state")
+    assert diagnostic.domain == FailureDomain.ENVIRONMENT
+    assert diagnostic.location is not None
+    assert (diagnostic.location.table, diagnostic.location.column) == (table, column)
+    # Refused before a row was imported: nothing sent, and the authoring folder's record not written back.
+    assert applied == []
+    assert GenericHarnessArtifactStore(authoring / "generic-harness").read_source_model() == recorded
+
+
+@pytest.mark.parametrize(
+    "case, refused_by",
+    [
+        # The import (`world_import.sqlite.import_sqlite_world`): a column of the seed's table the live one lacks.
+        ("orders-without-doc", ("unknown_column", "world_import", "orders", "doc")),
+        ("orders-without-ord", ("unknown_column", "world_import", "orders", "_ord")),
+        ("orders-listed-shape", ("unknown_column", "world_import", "orders", "_id")),
+        ("approvals-missing", ("unknown_table", "world_import", "approvals", None)),
+        # The import: a text key cannot be a bigint (integer_value_invalid).
+        ("orders-id-bigint", ("value_shape_mismatch", "world_import", "orders", "_id")),
+        # The compile (`compile_postgres` -> `validate_world_ir`): a required column no carried row has a value for.
+        ("orders-extra-required-column", ("required_value_missing", "world_ir", "orders", "tenant")),
+        # No later step: the rows reach PostgreSQL. A jsonb doc would hand a string record that reads as JSON back
+        # as that JSON; without the primary key a repeated key or position is found only when the world is read;
+        # an empty table has no row to refuse.
+        ("orders-doc-jsonb", None),
+        ("orders-no-primary-key", None),
+        ("empty-approvals-doc-jsonb", None),
+        ("empty-approvals-extra-required-column", None),
+    ],
+)
+def test_without_the_carried_table_check_only_the_import_and_compile_refuse_and_some_tables_reach_postgres(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str, refused_by: tuple[str, str, str, str | None] | None
+) -> None:
+    from fi.alk.harness import process_runtime
+
+    authoring, seed, _recorded, live = _drifted_rebuild(tmp_path, case)
+    applied: list[Any] = []
+    monkeypatch.setattr(process_runtime, "_refuse_carried_table_drift", lambda *_args: None)
+
+    if refused_by is None:
+        _seed_into(monkeypatch, seed, authoring, live, applied)
+        assert len(applied) == 1
+        return
+    with pytest.raises(GenericWorldSeedError) as refused:
+        _seed_into(monkeypatch, seed, authoring, live, applied)
+    (diagnostic,) = refused.value.diagnostics
+    location = diagnostic.location
+    assert (diagnostic.code, diagnostic.component, location.table, location.column) == refused_by
+    assert applied == []
+
+
+def test_the_live_tables_a_build_declares_pass_the_carried_table_check_for_every_shape(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    authoring = _authoring(tmp_path, state=EVERY_SHAPE)
+    seed = _build(tmp_path, authoring, "build")
+    live = _live(seed)
+    shapes = adopted_state.read_shapes(seed)
+    assert shapes and {shape["kind"] for shape in shapes.values()} == set(adopted_state.KINDS)
+
+    # What the build's DDL inspects as is what the check holds each carried table to.
+    for name, shape in shapes.items():
+        (table,) = [held for held in live.tables if held.name == name]
+        declared, key = adopted_state.declared_table(shape)
+        assert {column.name: column.native_type for column in table.columns} == declared, name
+        assert table.primary_key == key, name
+    applied: list[Any] = []
+    _seed_into(monkeypatch, seed, authoring, live, applied)
+    assert len(applied) == 1
+
+
+def test_a_shapes_record_the_seed_cannot_read_is_refused_typed_before_a_row_is_imported(tmp_path: Path) -> None:
+    from fi.alk.harness.process_runtime import _refuse_carried_table_drift
+
+    authoring = _authoring(tmp_path)
+    seed = _build(tmp_path, authoring, "build")
+    live = _live(seed)
+    _refuse_carried_table_drift(live, seed)
+    (seed / adopted_state.SHAPES_FILE).write_text("{not json", encoding="utf-8")
+
+    with pytest.raises(GenericWorldSeedError) as refused:
+        _refuse_carried_table_drift(live, seed)
+
+    (diagnostic,) = refused.value.diagnostics
+    assert (diagnostic.code, diagnostic.location) == (adopted_state.INVALID, None)
+    # No shapes record, no carried table: nothing to hold the live schema to.
+    (seed / adopted_state.SHAPES_FILE).unlink()
+    _refuse_carried_table_drift(live, seed)
+
+
 # -- a carried collection reads back exactly as written, through the hosted import -------------------------------
 
 # Lists long enough that no import order matches the order written by chance; values of every JSON type, nested
@@ -1446,6 +1807,16 @@ def test_a_seed_value_in_a_jsonb_column_is_unchanged_for_objects_and_arrays() ->
     assert _seed_literal("null", "jsonb") == "NULL"
     assert _seed_literal("plain", "text") == "'plain'"
     assert _seed_literal(5, "bigint") == "5"
+    # A number, string or boolean in a jsonb column (one a contract declares JSON, a dict or a list) is quoted JSON
+    # text: bare, it is not a jsonb literal. Whether the cell holds its JSON text or the value itself.
+    assert _seed_literal("5", "jsonb") == "'5'"
+    assert _seed_literal(5, "jsonb") == "'5'"
+    assert _seed_literal('"vip"', "jsonb") == """'"vip"'"""
+    assert _seed_literal("true", "jsonb") == "'true'"
+    assert _seed_literal(True, "jsonb") == "'true'"
+    assert _seed_literal("2.5", "jsonb") == "'2.5'"
+    assert _seed_literal(2.5, "jsonb") == "'2.5'"
+    assert _seed_literal('"it\'s"', "jsonb") == """'"it''s"'"""
     # A blob in a JSON column is written as it always was, never a traceback at build.
     assert _seed_literal(b"\x01'", "jsonb") == _sql_literal(b"\x01'")
 

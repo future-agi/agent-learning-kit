@@ -3172,6 +3172,93 @@ def test_generic_pipeline_prefers_canonical_world_ir(tmp_path: Path) -> None:
     preflight_bundle(output, manifest, parallelism=1, secret_refs={})
 
 
+def test_a_generic_build_seals_the_recorded_source_model_without_the_carried_tables(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness.catalogue import Catalogue, SubGoal, save_catalogue
+    from fi.alk.harness.process_preflight import _verify_digest
+    from fi.alk.harness.source_model import LogicalType, SourceColumn, SourceTable
+
+    source = tmp_path / "source"
+    (source / "db").mkdir(parents=True)
+    (source / "agent.py").write_text("print('ok')\n", encoding="utf-8")
+    (source / "db" / "schema.sql").write_text(
+        "CREATE TABLE users (id TEXT PRIMARY KEY);\n", encoding="utf-8"
+    )
+    authoring = _authoring(tmp_path)
+    save_catalogue(
+        Catalogue(sub_goals=[SubGoal(name="works", check="def check(world, calls):\n    return None\n")]),
+        authoring,
+    )
+    with sqlite3.connect(authoring / "world.sqlite") as database:
+        database.execute("PRAGMA user_version = 1")
+    (authoring / "state.json").write_text(
+        json.dumps({"orders": {"NW-5003": {"total": 1}}}), encoding="utf-8"
+    )
+    artifact_root = authoring / "generic-harness"
+    artifact_root.mkdir()
+
+    def column(name: str, logical: LogicalType, native: str, *, nullable: bool = True) -> SourceColumn:
+        return SourceColumn(
+            name=name, logical_type=logical, native_type=native, nullable=nullable, has_default=False
+        )
+
+    # What a seed of an earlier build recorded: the carried table with its record as jsonb, beside the source's own.
+    recorded = SourceModel.create(
+        source_digest="sha256:" + source_fingerprint(source),
+        engine="postgres",
+        tables=(
+            SourceTable(
+                name="orders",
+                columns=(
+                    column("_id", LogicalType.STRING, "text", nullable=False),
+                    column("_ord", LogicalType.INTEGER, "bigint", nullable=False),
+                    column("doc", LogicalType.JSON, "jsonb"),
+                ),
+                primary_key=("_id",),
+            ),
+            SourceTable(
+                name="users",
+                columns=(column("id", LogicalType.STRING, "text", nullable=False),),
+                primary_key=("id",),
+            ),
+        ),
+    )
+    (artifact_root / "source-model.json").write_text(
+        recorded.model_dump_json(), encoding="utf-8"
+    )
+    held = (artifact_root / "source-model.json").read_bytes()
+
+    output = tmp_path / "bundle"
+    manifest = author_bundle_v2(
+        source=source,
+        job=_job(connector="http", metadata={"generic_harness_v1": True}),
+        authoring=authoring,
+        output=output,
+    )
+
+    sealed_path = output / "seed" / "source-model.json"
+    sealed_bytes = sealed_path.read_bytes()
+    sealed = SourceModel.model_validate_json(sealed_bytes)
+    # The carried table is left to this build's schema; every other recorded table is sealed as it was.
+    assert [table.name for table in sealed.tables] == ["users"]
+    assert sealed.tables == tuple(table for table in recorded.tables if table.name == "users")
+    assert sealed_bytes != held
+    assert (
+        'CREATE TABLE IF NOT EXISTS "orders" ("_id" text PRIMARY KEY, "_ord" bigint NOT NULL, "doc" text);'
+        in (output / "seed" / "source-schema.sql").read_text(encoding="utf-8")
+    )
+    # The seal is over the file as written to the bundle, not the authoring record it was filtered from.
+    (record,) = [item for item in manifest.files if item.path == "seed/source-model.json"]
+    assert record.sha256 == hashlib.sha256(sealed_bytes).hexdigest()
+    assert record.size == len(sealed_bytes)
+    assert seal_bundle_v2(manifest) == manifest.digest
+    assert _verify_digest(output, manifest) == manifest.files
+    assert "generic-harness/source-model.json" in manifest.provenance.adopted_files
+    # A build leaves the authoring record as it found it.
+    assert (artifact_root / "source-model.json").read_bytes() == held
+
+
 @pytest.mark.parametrize("source_invariants", [CheckStatus.PASSED, CheckStatus.NOT_APPLICABLE])
 def test_generic_pipeline_reuses_the_exact_runtime_certified_bundle(
     tmp_path: Path, source_invariants,

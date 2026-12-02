@@ -48,7 +48,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
-from typing import Any, Callable, Protocol, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Protocol, Sequence
 from urllib.parse import quote as urlquote, urlsplit
 
 from pydantic import BaseModel, Field, JsonValue, PrivateAttr, ValidationError
@@ -126,6 +126,9 @@ from .provider_lifecycle import (
     run_lifecycle_invocation,
     validate_provision_receipt,
 )
+
+if TYPE_CHECKING:
+    from .source_model import SourceModel
 
 logger = logging.getLogger(__name__)
 
@@ -4060,11 +4063,71 @@ def apply_postgres_sqlite_world(
             artifacts.write_world_ir(imported.world)
 
 
+def _refuse_carried_table_drift(source: SourceModel, seed_dir: Path) -> None:
+    """Refuse a seed whose live table for a collection of the agent's frozen state is not the table the build
+    declared for it (`adopted_state.declared_table`): the same column names, native types and primary key.
+
+    The sealed source model leaves those tables to the live schema (`bundle_author_v2._seal_source_model`), and
+    the build's DDL creates each with ``CREATE TABLE IF NOT EXISTS``: a migration that made a table of that name
+    first, in another shape, is left as it is. The import refuses some such tables (a missing column; a key of
+    another type, or a required column, when the table holds a row), but not a ``doc`` held as jsonb (a string
+    record that reads as JSON, such as ``"3"``, would come back as the number), another primary key, or a wrong
+    type or extra required column on an empty table. Checked here, on the inspected schema, before a row is
+    imported. Nullability, defaults, constraints, triggers and rows a migration inserted are not compared, and
+    the ``world.sql`` seed path does not run this check."""
+    from . import adopted_state
+
+    def refused(message: str, table: str | None = None, column: str | None = None) -> GenericWorldSeedError:
+        return GenericWorldSeedError(
+            (
+                HarnessDiagnostic.create(
+                    stage=HarnessStage.VALIDATING_ENVIRONMENT,
+                    component="adopted_state",
+                    code=adopted_state.INVALID,
+                    message=message,
+                    location=DiagnosticLocation(table=table, column=column) if table is not None else None,
+                    evidence_refs=("artifact://source-model",),
+                ),
+            )
+        )
+
+    try:
+        shapes = adopted_state.read_shapes(seed_dir)
+    except adopted_state.AdoptedStateError as error:
+        raise refused(str(error)) from None
+    if not shapes:
+        return
+    live = {table.name: table for table in source.tables}
+    for name, shape in sorted(shapes.items()):
+        declared, key = adopted_state.declared_table(shape)
+        said = f"the live table for carried collection {name[:40]!r}"
+        table = live.get(name)
+        if table is None:
+            raise refused(f"{said} is missing", name)
+        held = {column.name: column.native_type for column in table.columns}
+        for column, native_type in declared.items():
+            if column not in held:
+                raise refused(f"{said} has no column {column}, which the build declares", name, column)
+            if held[column] != native_type:
+                raise refused(
+                    f"{said} holds column {column} as {held[column][:40]}, the build declares {native_type}",
+                    name,
+                    column,
+                )
+        extra = sorted(set(held) - set(declared))
+        if extra:
+            raise refused(f"{said} has a column the build does not declare", name, extra[0][:63])
+        if tuple(table.primary_key) != key:
+            raise refused(f"{said} is not keyed by {', '.join(key)} alone, as the build declares", name)
+
+
 def _compose_seed_source_model(source, seed_file: Path, artifact_root: Path | None):
     """Reconcile bundled code facts with the independently inspected live schema."""
     from .certification import GenericHarnessArtifactStore
     from .source_discovery import compose_source_models
 
+    # The tables a carried frozen state is seeded into are this build's alone: the live ones must be as it declared.
+    _refuse_carried_table_drift(source, seed_file.parent)
     # Bundled metadata is part of the preflight-verified manifest. Prefer it in both
     # validation and execution so an external authoring directory cannot change
     # the meaning of otherwise identical bundle bytes.

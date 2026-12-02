@@ -1330,10 +1330,10 @@ def _adopted_sql(world: Path, declared: dict[tuple[str, str], str], **options: A
         ) from exc
 
 
-def _carry_adopted_state(authoring: Path, seed: Path) -> str | None:
+def _carry_adopted_state(authoring: Path, seed: Path) -> tuple[str, list[str]] | None:
     """Write the world with the frozen state's tables as ``seed/world.sqlite``, and beside it how each of those tables
-    reads back (`adopted_state.SHAPES_FILE`), and return the DDL of the tables the state added; None, and nothing
-    written, when the world holds no frozen state."""
+    reads back (`adopted_state.SHAPES_FILE`), and return the DDL of the tables the state added, with their names; None,
+    and nothing written, when the world holds no frozen state."""
     with tempfile.TemporaryDirectory(prefix="adopted-state-") as scratch:
         built = _adopted_world(authoring, Path(scratch))
         if built is None:
@@ -1342,7 +1342,33 @@ def _carry_adopted_state(authoring: Path, seed: Path) -> str | None:
         ddl = _adopted_sql(world, declared, include_rows=False, only_tables=created)
         shutil.copy2(world, seed / "world.sqlite")
         adopted_state.write_shapes(seed, shapes)
-        return ddl
+        return ddl, created
+
+
+def _seal_source_model(recorded: Path, seed: Path, carried: Sequence[str]) -> None:
+    """Seal the recorded source model in ``seed``, without the tables this build carries the frozen state in.
+
+    A seed writes the model back with every table the database held, so a carried table is recorded as an earlier
+    build declared it: an earlier encoding of its ``doc`` column, or an earlier shape (keyed or listed). A rebuild of
+    the same source keeps that record, and the hosted seed would refuse the build's own table as conflicting with it.
+    This build's DDL is the only word on those tables; the live schema gives them at seed. The file is copied byte for
+    byte when it holds none of them, or cannot be read (the seed reports that as it always did). Only the tables this
+    build writes DDL for are dropped: a collection a table of the world now shadows keeps whatever was recorded for
+    it, and the seed checks that against the world's table as it checks any other."""
+    if carried:
+        from .certification import GenericHarnessArtifactStore
+        from .source_model import SourceModel
+
+        try:
+            model = SourceModel.model_validate_json(recorded.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, ValueError):
+            model = None
+        if model is not None:
+            kept = model.without_tables(carried)
+            if kept is not model:
+                GenericHarnessArtifactStore(seed).write_source_model(kept)
+                return
+    shutil.copy2(recorded, seed / "source-model.json")
 
 
 def _adopted_state_sql(authoring: Path) -> tuple[str, dict[str, dict[str, str]]] | None:
@@ -1515,7 +1541,8 @@ def _generic_postgres_seed_artifacts(
         )
     # The agent's own frozen state, which the hosted database would otherwise never hold. Written as the seed
     # world.sqlite, whatever else is known of the world: a World IR cannot carry rows it was not imported from.
-    adopted_ddl = _carry_adopted_state(authoring, seed)
+    carried_state = _carry_adopted_state(authoring, seed)
+    adopted_ddl, carried_tables = carried_state if carried_state is not None else (None, [])
     if source_schemas:
         schema_sql = _postgres_schema_sql(source_schemas, contract=contract)
     else:
@@ -1553,9 +1580,10 @@ def _generic_postgres_seed_artifacts(
     # Runtime seed compilation must see the same code/action facts as validation.
     # Keep them inside the hashed bundle: the execution sandbox has no authoring
     # artifact-store dependency and PostgreSQL inspection only recovers state facts.
+    # Without the tables the frozen state is carried in: their schema is this build's (`_seal_source_model`).
     source_model = authoring / "generic-harness" / "source-model.json"
     if source_model.is_file():
-        shutil.copy2(source_model, seed / "source-model.json")
+        _seal_source_model(source_model, seed, carried_tables)
         adopted_contracts.append("generic-harness/source-model.json")
     contracts = staging / "contracts"
     for name in ("source-model.schema.json", "world-ir.schema.json"):
