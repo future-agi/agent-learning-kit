@@ -252,6 +252,75 @@ def test_a_compose_bundle_is_refused_before_any_lane_starts(staged_built, tmp_pa
     assert not (tmp_path / "work" / "bundle").exists(), "no copy of the bundle, no provider"
 
 
+def test_secrets_in_the_serve_request_reach_the_lane_provider_and_nothing_else(built_client, monkeypatch, caplog):
+    from fi.alk.harness import lane_releases
+
+    asked = {}
+
+    async def provision(bundle_root, source, work, *, instances, secrets):
+        asked["secrets"] = secrets
+        return _lanes(built_client.built, built_client.provider)
+
+    monkeypatch.setattr(lane_releases, "provision_lanes", provision)
+    secrets = {
+        "OPENAI_API_KEY": {"purpose": "target_provider", "value": "sk-never-logged"},
+        "OPENAI_BASE_URL": {"purpose": "target_provider", "value": "https://gateway.invalid/v1"},
+    }
+    served = _serve_built(built_client, secrets=secrets)
+    assert served.status_code == 200, served.text
+    assert asked["secrets"] == {
+        "OPENAI_API_KEY": ("target_provider", "sk-never-logged"),
+        "OPENAI_BASE_URL": ("target_provider", "https://gateway.invalid/v1"),
+    }
+    assert "sk-never-logged" not in served.text and "sk-never-logged" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "secrets",
+    [
+        {"OPENAI_API_KEY": {"purpose": "not_a_purpose", "value": "x"}},
+        {"OPENAI_API_KEY": {"purpose": "target_provider"}},
+        {"bad alias": {"purpose": "target_provider", "value": "x"}},
+    ],
+)
+def test_a_malformed_secret_is_refused_before_anything_is_served(built_client, secrets):
+    assert _serve_built(built_client, secrets=secrets).status_code == 422
+    assert built_client.get("/list_environments", headers=AUTH).json() == []
+
+
+def test_the_lane_provider_is_given_the_secrets_as_a_hosted_run_gives_them_and_the_file_is_gone_after(staged_built, tmp_path, monkeypatch):
+    _, built = staged_built
+    import asyncio
+    import json
+    import stat
+
+    from fi.alk.harness import lane_releases
+
+    seen = {}
+
+    class Provider:
+        def __init__(self, **kwargs):
+            seen.update(kwargs)
+
+        async def provision(self, manifest, *, source, bundle_dir, work_directory, instances):
+            if path := seen.get("secrets_path"):
+                seen.update(mode=stat.S_IMODE(path.stat().st_mode), values=json.loads(path.read_text(encoding="utf-8")))
+            return []
+
+    monkeypatch.setattr(lane_releases, "ProcessRuntimeProvider", Provider)
+    work = tmp_path / "work"
+    asyncio.run(
+        lane_releases.provision_lanes(built.authoring, built.source, work, instances=1, secrets={"OPENAI_API_KEY": ("target_provider", "sk-x")})
+    )
+    assert seen["secret_purpose_map"] == {"OPENAI_API_KEY": "target_provider"}
+    assert seen["values"] == {"OPENAI_API_KEY": "sk-x"} and seen["mode"] == 0o600
+    assert not seen["secrets_path"].exists(), "no secret stays on disk once the provider has been through"
+
+    seen.clear()
+    asyncio.run(lane_releases.provision_lanes(built.authoring, built.source, tmp_path / "plain", instances=1))
+    assert seen["secret_purpose_map"] == {} and "secrets_path" not in seen, "without secrets, lanes start as before"
+
+
 def test_a_directory_with_neither_kind_of_bundle_is_refused(client, sandbox_root, tmp_path_factory):
     empty = sandbox_root / "empty"
     empty.mkdir(exist_ok=True)

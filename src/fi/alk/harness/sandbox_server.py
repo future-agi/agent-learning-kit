@@ -23,7 +23,7 @@ import signal
 import subprocess
 import sys
 import time
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 import uuid
 
 from contextlib import asynccontextmanager
@@ -45,6 +45,7 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, m
 from fi.simulate.runtime.spec import SecretRef
 
 from ..providers.agent import _redact
+from .bundle_v2 import SecretPurpose
 from .credentials import (
     CredentialManifest,
     CredentialRequirement,
@@ -2761,6 +2762,15 @@ async def _sweep_idle_sessions(sessions: Any) -> None:
             logger.exception("sweeping idle RL sessions failed")
 
 
+class ServeSecret(BaseModel):
+    """One secret an agent's processes need: the purpose a bundle process claims it under, and its value."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    purpose: SecretPurpose
+    value: SecretStr = Field(min_length=1)
+
+
 class ServeRequest(BaseModel):
     """What Platform tells an RL sandbox to serve: one locked environment, staged on disk.
 
@@ -2778,6 +2788,10 @@ class ServeRequest(BaseModel):
     bundle_root: str = Field(min_length=1)
     roster: dict[str, str]
     lanes: int = Field(default=1, ge=1)
+    # Built environments only, and optional: what the agent's processes need to start (a model gateway's key and URL),
+    # alias -> {"purpose": "target_provider", "value": "..."}. An alias is the process's environment variable name, and
+    # a process gets the aliases whose purpose it claims; as in a hosted run, `target_provider` is the one an agent claims.
+    secrets: dict[Annotated[str, Field(pattern=r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")], ServeSecret] = Field(default_factory=dict)
 
 
 class _ServedReleases:
@@ -2853,7 +2867,13 @@ class _ServedReleases:
             raise ReleaseError("source_missing", "a built environment needs the agent's source in source/")
         work = Path(tempfile.mkdtemp(prefix="rl-lanes-", dir=bundle.parent))
         try:
-            lanes = asyncio.run(provision_lanes(bundle, source, work, instances=request.lanes))
+            # Passed only when given, so a request without secrets starts lanes exactly as before.
+            secrets = {
+                alias: (one.purpose.value, one.value.get_secret_value()) for alias, one in request.secrets.items()
+            }
+            lanes = asyncio.run(
+                provision_lanes(bundle, source, work, instances=request.lanes, **({"secrets": secrets} if secrets else {}))
+            )
         except ProcessRuntimeError as exc:
             raise HTTPException(status_code=502, detail=f"the runtime lanes could not be started: {exc}") from exc
         try:

@@ -139,10 +139,21 @@ def default_lane_timeout(manifest: Any) -> float:
     return max(LANE_TIMEOUT_SECONDS, slowest + LANE_TIMEOUT_MARGIN_SECONDS)
 
 
-async def provision_lanes(bundle_root: Path, source: Path, work: Path, *, instances: int) -> Lanes:
+async def provision_lanes(
+    bundle_root: Path,
+    source: Path,
+    work: Path,
+    *,
+    instances: int,
+    secrets: Mapping[str, tuple[str, str]] | None = None,
+) -> Lanes:
     """Start the built bundle's runtime and return its lanes, as `authoring_runtime_validation.prove_on_sealed_runtime`
     starts it for a live proof, without certifying it again. Up to `instances` lanes: provisioning admits only what the
-    sandbox's CPU and memory fit, and one when the agent holds a fixed port. The caller closes `provider` when done."""
+    sandbox's CPU and memory fit, and one when the agent holds a fixed port. The caller closes `provider` when done.
+
+    `secrets` is what the agent's processes need, as alias -> (purpose, value): handed to the provider as a hosted run's
+    `secrets.json` and `agent.secret_refs` are (a process gets the aliases of the purposes it claims, under the alias as
+    its environment variable). Values are read once and the file is gone before any process starts; none is logged."""
     try:
         manifest = load_bundle_v2(bundle_root / BUNDLE)
     except BundleV2Error as exc:
@@ -153,8 +164,22 @@ async def provision_lanes(bundle_root: Path, source: Path, work: Path, *, instan
     # Inside the runtime's own work directory, as certification lays it: per-user isolation lets declared users pass
     # through that directory only.
     bundle = Path(shutil.copytree(bundle_root / BUNDLE, work / "bundle", symlinks=True))
-    provider = ProcessRuntimeProvider(secret_purpose_map={}, **hosted_user_resolution())
-    runtimes = await provider.provision(manifest, source=source, bundle_dir=bundle, work_directory=work, instances=instances)
+    secrets_file = work / "secrets.json"
+    where: dict[str, Any] = {}
+    if secrets:
+        descriptor = os.open(secrets_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            json.dump({alias: value for alias, (_, value) in secrets.items()}, handle)
+        where["secrets_path"] = secrets_file
+    provider = ProcessRuntimeProvider(
+        secret_purpose_map={alias: purpose for alias, (purpose, _) in (secrets or {}).items()},
+        **where,
+        **hosted_user_resolution(),
+    )
+    try:
+        runtimes = await provider.provision(manifest, source=source, bundle_dir=bundle, work_directory=work, instances=instances)
+    finally:
+        secrets_file.unlink(missing_ok=True)  # the provider deletes it on load; this is for a provision that never got there
     return Lanes(provider, runtimes, ProcessWorldFactory(work, bundle), work, bundle)
 
 
