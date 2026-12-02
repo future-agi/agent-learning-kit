@@ -293,3 +293,15 @@ def test_the_browser_check_fails_a_browser_it_should_not_certify(
 ):
     result = _run_browser_check(script, tmp_path, **case)
     assert result.returncode != 0
+
+
+@pytest.mark.parametrize("compose_profile", [False, True])
+def test_every_template_profile_certifies_the_process_isolation_marker(script, compose_profile):
+    catalog = json.loads((ROOT / "hosted-snapshot" / "catalog.json").read_text())
+    checks = dict(script._base_checks(catalog, compose_profile=compose_profile))
+    command = checks["process-isolation-marker"]
+    assert "test -f /opt/alk/process-isolation" in command
+    assert "444:root" in command
+    # The marker the check looks for is the one the image installs.
+    assert "install -m 0444 /dev/null /opt/alk/process-isolation" in (ROOT / "Dockerfile.hosted").read_text()
+

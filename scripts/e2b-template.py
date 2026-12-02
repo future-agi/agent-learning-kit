@@ -343,6 +343,17 @@ def _base_checks(catalog: dict[str, Any], *, compose_profile: bool = False) -> l
             ),
         ),
         (
+            # The marker that tells the platform this image runs each customer process as its own
+            # OS user (Dockerfile.hosted). A template without it would be started without that
+            # isolation, so its absence fails certification instead of passing silently.
+            "process-isolation-marker",
+            (
+                "test -f /opt/alk/process-isolation && "
+                "test ! -L /opt/alk/process-isolation && "
+                "test \"$(stat -c '%a:%U' /opt/alk/process-isolation)\" = 444:root"
+            ),
+        ),
+        (
             "service-users",
             (
                 'test "$(id -u svc-control)" = 2000 && '
