@@ -477,10 +477,10 @@ def test_rows_ordered_by_every_self_key_after_their_other_tables() -> None:
 def test_self_referencing_row_cycles_fail_with_a_stable_diagnostic() -> None:
     # A row below the cycle cannot be placed either, but it is not in the cycle.
     source, world = _tree(
+        _integer_row("below", id=4, parent_id=1),
         _integer_row("first", id=1, parent_id=2),
         _integer_row("root", id=3, parent_id=None),
         _integer_row("second", id=2, parent_id=1),
-        _integer_row("below", id=4, parent_id=1),
     )
 
     with pytest.raises(SQLiteCompileError, match="seed_order_invalid") as error:
@@ -502,10 +502,10 @@ def test_a_row_between_two_row_cycles_is_not_named_as_in_a_cycle() -> None:
                 rows=(
                     _integer_row("a1", id=1, team_id=1, manager_id=2, mentor_id=None),
                     _integer_row("a2", id=2, team_id=1, manager_id=1, mentor_id=None),
-                    _integer_row("bridge", id=3, team_id=1, manager_id=1, mentor_id=None),
                     _integer_row("b1", id=4, team_id=1, manager_id=5, mentor_id=3),
                     _integer_row("b2", id=5, team_id=1, manager_id=4, mentor_id=None),
                     _integer_row("below", id=6, team_id=1, manager_id=4, mentor_id=None),
+                    _integer_row("bridge", id=3, team_id=1, manager_id=1, mentor_id=None),
                     _integer_row("root", id=7, team_id=1, manager_id=None, mentor_id=None),
                 ),
             ),
