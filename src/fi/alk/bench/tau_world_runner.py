@@ -1337,14 +1337,24 @@ class Tau2BenchWorldRunner:
         # AND JSON-normalize date/datetime via default=str matching tau2/utils/utils.py!
         final_db_hash = self.get_db_hash()
         user_db_hash = self.get_user_db_hash()
+        raw_agent_db = (
+            self._env.tools.db.model_dump()
+            if hasattr(self._env.tools.db, "model_dump")
+            else self._env.tools.db
+        ) if (self._env.tools is not None and self._env.tools.db is not None) else None
         final_db = (
-            _json_normalize_default_str(self._env.tools.db.model_dump())
-            if self._env.tools is not None and self._env.tools.db is not None
+            _json_normalize_default_str(raw_agent_db)
+            if raw_agent_db is not None
             else {}
         )
+        raw_user_db = (
+            self._env.user_tools.db.model_dump()
+            if hasattr(self._env.user_tools.db, "model_dump")
+            else self._env.user_tools.db
+        ) if (self._env.user_tools is not None and self._env.user_tools.db is not None) else None
         final_user_db = (
-            _json_normalize_default_str(self._env.user_tools.db.model_dump())
-            if self._env.user_tools is not None and self._env.user_tools.db is not None
+            _json_normalize_default_str(raw_user_db)
+            if raw_user_db is not None
             else None
         )
 

@@ -587,10 +587,11 @@ def dispatch_benchmark_world_trial(
 
     recorded_calls = tuple(
         Call(
-            tool=str(tc.get("name") or ""),
-            args=dict(tc.get("arguments") or {}),
+            name=str(tc.get("name") or ""),
+            arguments=dict(tc.get("arguments") or {}),
             result=tc.get("result"),
-            error=str(tc.get("result")) if tc.get("error") else None,
+            ok=not bool(tc.get("error")),
+            error=str(tc.get("result")) if tc.get("error") else "",
         )
         for tc in (receipt_artifacts.get("tool_calls") or ())
     )

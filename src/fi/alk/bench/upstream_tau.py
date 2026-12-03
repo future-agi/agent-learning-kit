@@ -82,6 +82,14 @@ _PINNED_TAG_ARCHIVE_RE = re.compile(
     r"^/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/archive/refs/tags/v?[0-9]+\.[0-9]+(?:\.[0-9]+)?(?:[-+][A-Za-z0-9_.-]+)?\.(tar\.gz|tgz|zip)$",
     re.IGNORECASE,
 )
+_PINNED_CODELOAD_COMMIT_RE = re.compile(
+    r"^/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/(?:tar\.gz|zip)/[0-9a-f]{40}$",
+    re.IGNORECASE,
+)
+_PINNED_CODELOAD_TAG_RE = re.compile(
+    r"^/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/(?:tar\.gz|zip)/refs/tags/v?[0-9]+\.[0-9]+(?:\.[0-9]+)?(?:[-+][A-Za-z0-9_.-]+)?$",
+    re.IGNORECASE,
+)
 _PINNED_GENERIC_ARTIFACT_RE = re.compile(
     r"^/(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+(?:-[0-9a-f]{40}|-v[0-9]+\.[0-9]+(?:\.[0-9]+)?)\.(tar\.gz|tgz|zip)$",
     re.IGNORECASE,
@@ -748,6 +756,12 @@ def _validate_pinned_archive_url(url: str) -> tuple[str, str]:
     if _PINNED_TAG_ARCHIVE_RE.match(path):
         tag = re.sub(r"\.(tar\.gz|tgz|zip)$", "", path.rsplit("/", 1)[-1])
         return cleaned, tag
+    if host == "codeload.github.com" and _PINNED_CODELOAD_COMMIT_RE.match(path):
+        sha = path.rsplit("/", 1)[-1].lower()
+        return cleaned, sha
+    if host == "codeload.github.com" and _PINNED_CODELOAD_TAG_RE.match(path):
+        tag = path.rsplit("/", 1)[-1]
+        return cleaned, tag
     if _PINNED_GENERIC_ARTIFACT_RE.match(path):
         fname = re.sub(r"\.(tar\.gz|tgz|zip)$", "", path.rsplit("/", 1)[-1])
         m = re.search(
@@ -903,17 +917,7 @@ def resolve_upstream_tau_source(
         root = _validate_checkout_layout(raw_root, repo_kind)
         return _build_local_checkout_source(root)
 
-    # 2. Environment variable local checkout path
-    env_var = ENV_TAU_BENCH_PATH if repo_kind == "tau_bench" else ENV_TAU2_BENCH_PATH
-    env_val = os.environ.get(env_var, "").strip()
-    if env_val:
-        raw_root = Path(env_val).expanduser().resolve()
-        if not raw_root.exists():
-            raise BenchError(f"{env_var} points to non-existent path: {raw_root}")
-        root = _validate_checkout_layout(raw_root, repo_kind)
-        return _build_local_checkout_source(root)
-
-    # 3. Pinned HTTPS archive URL + allowlisted host + exact SHA-256 + tree-integrity verification
+    # 2. Explicit pinned HTTPS archive URL + allowlisted host + exact SHA-256 + tree-integrity verification
     if pinned_archive_url is not None:
         url, pinned_ref = _validate_pinned_archive_url(pinned_archive_url)
         expected_hex = _normalize_expected_sha256(expected_sha256)
@@ -926,7 +930,8 @@ def resolve_upstream_tau_source(
         ):
             root = _validate_checkout_layout(extract_dir, repo_kind)
         else:
-            suffix = ".zip" if url.lower().endswith(".zip") else ".tar.gz"
+            url_lower = url.lower()
+            suffix = ".zip" if (url_lower.endswith(".zip") or "/zip/" in url_lower) else ".tar.gz"
             fd, tmp_name = tempfile.mkstemp(
                 prefix="alk_tau_", suffix=suffix, dir=str(cache_base)
             )
@@ -1031,6 +1036,16 @@ def resolve_upstream_tau_source(
             source_digest=f"sha256:{expected_hex}",
             repo_kind=repo_kind,
         )
+
+    # 3. Environment variable local checkout path
+    env_var = ENV_TAU_BENCH_PATH if repo_kind == "tau_bench" else ENV_TAU2_BENCH_PATH
+    env_val = os.environ.get(env_var, "").strip()
+    if env_val:
+        raw_root = Path(env_val).expanduser().resolve()
+        if not raw_root.exists():
+            raise BenchError(f"{env_var} points to non-existent path: {raw_root}")
+        root = _validate_checkout_layout(raw_root, repo_kind)
+        return _build_local_checkout_source(root)
 
     return None
 
@@ -2268,13 +2283,15 @@ def _extract_tau2_tool_specs(
         tool_obj = tools_map[name]
         schema = copy.deepcopy(tool_obj.openai_schema)
         fn = schema.get("function") or {}
+        mutates_fn = getattr(toolkit, "tool_mutates_state", None)
+        mutates = bool(mutates_fn(name)) if callable(mutates_fn) else True
         specs.append(
             UpstreamToolSpec(
                 name=name,
                 description=str(fn.get("description") or tool_obj.short_desc or ""),
                 parameters=copy.deepcopy(fn.get("parameters") or {}),
                 openai_schema=schema,
-                mutates_state=bool(toolkit.tool_mutates_state(name)),
+                mutates_state=mutates,
                 requestor=requestor,
             )
         )

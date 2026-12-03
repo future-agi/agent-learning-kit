@@ -715,7 +715,9 @@ def test_fail_closed_sealing_rejects_unverified_partial_or_mismatched_parity() -
     )
     with pytest.raises(BenchError, match="known-failure"):
         seal_public_benchmark_release(
-            "tau-bench-retail", parity_report=no_known_failure
+            "tau-bench-retail",
+            parity_report=no_known_failure,
+            upstream_revision="14bf0ef",
         )
 
     retail_default_parity = verify_benchmark_parity(
@@ -1249,7 +1251,9 @@ def test_sealing_refuses_runtime_config_or_revision_drift_since_parity() -> None
     )
     with pytest.raises(BenchError, match="missing runtime_config_digest"):
         seal_public_benchmark_release(
-            "tau-bench-retail", parity_report=missing_digest_report
+            "tau-bench-retail",
+            parity_report=missing_digest_report,
+            upstream_revision="14bf0ef",
         )
 
     retail_new = verify_benchmark_parity(

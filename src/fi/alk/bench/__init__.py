@@ -35,8 +35,6 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from .. import tasks
-
 # Re-exported coding-suite, error, and public-benchmark helpers (public):
 # callers should use these from ``fi.alk.bench``, not private submodules.
 from ._coding import load_coding_suite, reference_submission
@@ -244,6 +242,15 @@ def modality_for_world_kind(world_kind: str) -> str:
     return _WORLD_KIND_MODALITY.get(str(world_kind), "unknown")
 
 
+def _tasks() -> Any:
+    """Lazy import of ``fi.alk.tasks`` so lightweight callers (e.g., Platform Django
+    importing ``fi.alk.bench.upstream_tau`` or ``tau_world_runner``) never pull in
+    heavy optional optimizer/LLM dependencies (``optuna``, ``litellm``) at import time."""
+    from .. import tasks as _alk_tasks
+
+    return _alk_tasks
+
+
 def load_bench_suite(suite: Mapping[str, Any] | str | Path) -> dict[str, Any]:
     """Resolve a bench suite to a compiled TaskDataset.
 
@@ -254,11 +261,11 @@ def load_bench_suite(suite: Mapping[str, Any] | str | Path) -> dict[str, Any]:
     """
 
     if isinstance(suite, (str, Path)):
-        return tasks.load_task_dataset(suite)
+        return _tasks().load_task_dataset(suite)
     if isinstance(suite, Mapping):
         # A compiled dataset is idempotent under compile; compiling here keeps the
         # guard checks on the Task<->Verifier coupling no matter how it arrived.
-        return tasks.compile_task_dataset(suite)
+        return _tasks().compile_task_dataset(suite)
     raise BenchError(
         f"suite must be a path or a dataset mapping, got {type(suite).__name__!r}"
     )
@@ -548,7 +555,7 @@ def run_bench(
             )
         if agent is None:
             raise BenchError("pull mode requires an agent (a policy callable or spec)")
-        if evidence_class not in tasks._evidence_classes():
+        if evidence_class not in _tasks()._evidence_classes():
             raise BenchError(f"unknown evidence_class {evidence_class!r}")
         task_list = list(obj.get("tasks") or [])
         if max_tasks is not None:
@@ -574,7 +581,7 @@ def run_bench(
             )
         if submission is None:
             raise BenchError("voice artifact_in requires submission={task_id: dialogue}")
-        if evidence_class not in tasks._evidence_classes():
+        if evidence_class not in _tasks()._evidence_classes():
             raise BenchError(f"unknown evidence_class {evidence_class!r}")
         task_list = list(obj.get("tasks") or [])
         if max_tasks is not None:
@@ -611,10 +618,10 @@ def run_bench(
             raise BenchError(
                 f"unknown sandbox {sandbox!r}; expected one of {SANDBOXES}"
             )
-        if evidence_class not in tasks._evidence_classes():
+        if evidence_class not in _tasks()._evidence_classes():
             raise BenchError(
                 f"unknown evidence_class {evidence_class!r}; expected one of "
-                f"{tuple(tasks._evidence_classes())}"
+                f"{tuple(_tasks()._evidence_classes())}"
             )
         rows = _coding.run_coding_artifact_in(
             coding_suite,
@@ -646,8 +653,12 @@ def run_bench(
     # control_mode == "push"
     if agent is None:
         raise BenchError("push mode requires an agent")
-    compiled = tasks.load_task_dataset(path) if path is not None else tasks.compile_task_dataset(obj)
-    result = tasks.run_benchmark(
+    compiled = (
+        _tasks().load_task_dataset(path)
+        if path is not None
+        else _tasks().compile_task_dataset(obj)
+    )
+    result = _tasks().run_benchmark(
         compiled,
         agent,
         split=split,

@@ -289,8 +289,12 @@ def test_pinned_archive_strict_https_allowlist_sha256_and_secure_cache(
         def __exit__(self, *args: Any) -> None:
             self.close()
 
+    import fi.alk.bench.upstream_tau as _upstream_tau_mod
+
     monkeypatch.setattr(
-        urllib.request, "urlopen", lambda url, timeout=30: _FakeResp(archive_bytes)
+        _upstream_tau_mod,
+        "_open_pinned_https_url",
+        lambda url, timeout=30: _FakeResp(archive_bytes),
     )
     pinned_url = (
         "https://github.com/sierra-research/tau-bench/archive/"
@@ -438,6 +442,7 @@ def test_grade_tau2_exact_reward_basis_compare_args_and_no_empty_evidence_pass()
         max_turns=30,
         expected_db_hash="abc",
         final_db_hash="abc",
+        db_hash_algorithm=DB_HASH_ALGO_TAU_BENCH,
         expected_outputs=("1000",),
         outputs=("Your total is $1,000 today.",),
     )
@@ -447,6 +452,7 @@ def test_grade_tau2_exact_reward_basis_compare_args_and_no_empty_evidence_pass()
         max_turns=30,
         expected_db_hash="abc",
         final_db_hash="abc",
+        db_hash_algorithm=DB_HASH_ALGO_TAU_BENCH,
         expected_outputs=("1,000",),
         outputs=("Your total is $1,000 today.",),
     )
@@ -549,8 +555,16 @@ def test_grade_tau2_exact_reward_basis_compare_args_and_no_empty_evidence_pass()
 
 
 @_SKIP_NO_TAU_BENCH
-def test_load_real_upstream_tau_bench_retail_and_airline_zero_litellm() -> None:
+def test_load_real_upstream_tau_bench_retail_and_airline_zero_litellm(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     tau_root = _require_tau_bench()
+    # Block litellm imports completely during upstream loading (raises ModuleNotFoundError if imported)
+    for mod_name in [
+        k for k in list(sys.modules) if k == "litellm" or k.startswith("litellm.")
+    ]:
+        monkeypatch.delitem(sys.modules, mod_name, raising=False)
+    monkeypatch.setitem(sys.modules, "litellm", None)  # type: ignore[arg-type]
 
     retail = load_upstream_tau_bench_domain(tau_root, "retail")
     assert retail.benchmark_id == "tau-bench-retail"
@@ -581,13 +595,21 @@ def test_load_real_upstream_tau_bench_retail_and_airline_zero_litellm() -> None:
     assert airline.task_aliases["airline-1"] == "airline_test_0"
     assert len(airline.tools) == 14
 
-    assert "litellm" not in sys.modules
+    assert sys.modules.get("litellm") is None
     assert "tau_bench.envs.user" not in sys.modules
 
 
 @_SKIP_NO_TAU2_BENCH
-def test_load_real_upstream_tau2_telecom_splits_and_zero_litellm() -> None:
+def test_load_real_upstream_tau2_telecom_splits_and_zero_litellm(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     tau2_root = _require_tau2_bench()
+    # Block litellm imports completely during upstream loading (raises ModuleNotFoundError if imported)
+    for mod_name in [
+        k for k in list(sys.modules) if k == "litellm" or k.startswith("litellm.")
+    ]:
+        monkeypatch.delitem(sys.modules, mod_name, raising=False)
+    monkeypatch.setitem(sys.modules, "litellm", None)  # type: ignore[arg-type]
 
     telecom = load_upstream_tau2_domain(tau2_root, "telecom")
     assert telecom.benchmark_id == "tau2-bench"
@@ -604,7 +626,7 @@ def test_load_real_upstream_tau2_telecom_splits_and_zero_litellm() -> None:
     )
     assert telecom.initial_user_db_hash == compute_tau2_db_hash(telecom.initial_user_db)
     assert all("tasks.json" not in k for k in telecom.bundle_files)
-    assert "litellm" not in sys.modules
+    assert sys.modules.get("litellm") is None
 
 
 # --- 4. Isolation, Termination Enforcement, Mutations & Wrong-Action Failure -----------
@@ -1573,20 +1595,32 @@ def _write_synthetic_tau2_sealed_env(tmp_path: Path) -> tuple[Path, str]:
             "    requestor: str = 'assistant'\n"
             "    name: str = ''\n"
             "    arguments: dict[str, Any] = field(default_factory=dict)\n"
+            "    @classmethod\n"
+            "    def model_validate(cls, data: dict[str, Any]) -> 'Action':\n"
+            "        return cls(**{k: v for k, v in data.items() if k in cls.__dataclass_fields__})\n"
             "@dataclass\n"
             "class EnvFunctionCall:\n"
             "    env_type: str = 'assistant'\n"
             "    func_name: str = ''\n"
             "    arguments: dict[str, Any] = field(default_factory=dict)\n"
+            "    @classmethod\n"
+            "    def model_validate(cls, data: dict[str, Any]) -> 'EnvFunctionCall':\n"
+            "        return cls(**{k: v for k, v in data.items() if k in cls.__dataclass_fields__})\n"
             "@dataclass\n"
             "class EnvAssertion:\n"
             "    env_type: str = 'assistant'\n"
             "    func_name: str = ''\n"
             "    arguments: dict[str, Any] = field(default_factory=dict)\n"
+            "    @classmethod\n"
+            "    def model_validate(cls, data: dict[str, Any]) -> 'EnvAssertion':\n"
+            "        return cls(**{k: v for k, v in data.items() if k in cls.__dataclass_fields__})\n"
             "@dataclass\n"
             "class InitializationData:\n"
             "    agent_data: dict[str, Any] | None = None\n"
             "    user_data: dict[str, Any] | None = None\n"
+            "    @classmethod\n"
+            "    def model_validate(cls, data: dict[str, Any]) -> 'InitializationData':\n"
+            "        return cls(**{k: v for k, v in data.items() if k in cls.__dataclass_fields__})\n"
             "@dataclass\n"
             "class Task:\n"
             "    id: str = ''\n"
@@ -1644,6 +1678,8 @@ def _write_synthetic_tau2_sealed_env(tmp_path: Path) -> tuple[Path, str]:
             "        self._tools = {tool_name: _FakeTool(tool_name)}\n"
             "    def get_tools(self):\n"
             "        return dict(self._tools)\n"
+            "    def tool_mutates_state(self, name: str) -> bool:\n"
+            "        return name != 'check_line'\n"
             "class _FakeEnv:\n"
             "    def __init__(self, db: dict, user_db: dict, solo_mode: bool = False):\n"
             "        self.tools = _FakeToolkit(db, 'check_line')\n"
@@ -2007,11 +2043,21 @@ def test_hosted_scheduler_benchmark_world_e2e_happy_and_missing_driver(
         async def emit(self, event: Any) -> None:
             return None
 
-    scenario = Scenario(
-        scenario_key="syn_t2_0",
-        scenario_id="00000000-0000-0000-0000-000000000042",
-        prompt="Check my line.",
-    )
+    class _FakeScenario:
+        scenario_key = "syn_t2_0"
+        scenario_id = "00000000-0000-0000-0000-000000000042"
+        prompt = "Check my line."
+        sub_goals: tuple[Any, ...] = ()
+        requires_tool_evidence = False
+        call_execution_id: str | None = None
+
+        def setup(self, world: Any) -> object:
+            return None
+
+        def ready(self, world: Any) -> object:
+            return None
+
+    scenario: Scenario = _FakeScenario()
 
     seen_sim: dict[str, Any] = {}
 
