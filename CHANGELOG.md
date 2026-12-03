@@ -4,6 +4,16 @@ All notable release changes for Agent Learning Kit are tracked here.
 
 ## Unreleased
 
+- Text fetched from Vapi and Retell (prompts, state prompts, messages, tool descriptions and parameter
+  schemas) now cleans every string containing `://`, stripping URL userinfo, query strings and
+  fragments wherever a link appears in the text. Before, an inline link with a short plain query or
+  fragment (such as `?x=1` or `#top`) was kept as written. A fetched prompt whose link lost part of
+  its address now records `prompt_check` as `"changed"`, so `whole_prompt` returns `None` and the
+  task-completion eval reads not measured; a plain link with nothing to strip leaves the prompt
+  `"unchanged"` and copied whole. Existing sealed provider bindings whose text held such an inline
+  link keep running without re-adapting because the pre-run drift check also accepts fingerprints
+  from the previous cleaning rule (rolling back to an older kit still refuses bindings newly adapted
+  after this change).
 - A hosted chat conversation whose lease the platform refuses (HTTP 401: expired, inactive or invalid) now ends
   instead of calling the conversation endpoints again. Before, a turn kept polling for commands every half second
   and the activity and event streams kept posting, each refused, until the process was stopped. The client logs the

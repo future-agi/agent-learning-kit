@@ -140,7 +140,9 @@ def _secret_key(key: str) -> bool:
     )
 
 
-def _safe_profile_value(value: Any, key: str = "") -> Any:
+def _safe_profile_value(
+    value: Any, key: str = "", *, _clean_all_urls: bool = True
+) -> Any:
     """Return provider configuration that is safe to give the authoring model.
 
     Imported assistant definitions are part of the source of truth for contract and scenario
@@ -156,27 +158,40 @@ def _safe_profile_value(value: Any, key: str = "") -> Any:
         return "[redacted]"
     if isinstance(value, Mapping):
         return {
-            str(item_key): _safe_schemas(item)
+            str(item_key): _safe_schemas(item, _clean_all_urls=_clean_all_urls)
             if item_key in _SCHEMA_MAPS and isinstance(item, Mapping)
-            else _safe_profile_value(item, str(item_key))
+            else _safe_profile_value(
+                item, str(item_key), _clean_all_urls=_clean_all_urls
+            )
             for item_key, item in value.items()
         }
     if isinstance(value, list):
-        return [_safe_profile_value(item, key) for item in value]
-    if isinstance(value, str) and (_rewritten_as_url(value) or _holds_credential_url(value)):
+        return [
+            _safe_profile_value(item, key, _clean_all_urls=_clean_all_urls)
+            for item in value
+        ]
+    if isinstance(value, str) and (
+        "://" in value
+        if _clean_all_urls
+        else (_rewritten_as_url(value) or _holds_credential_url(value))
+    ):
         return _redact_text(value, [])
     return value
 
 
-def _safe_schemas(schemas: Mapping[str, Any]) -> dict[str, Any]:
+def _safe_schemas(
+    schemas: Mapping[str, Any], *, _clean_all_urls: bool = True
+) -> dict[str, Any]:
     """Schemas by the argument each one describes: such a name is never the key of a stored value,
     so its schema is kept whatever the name, without any value it fixes for a secret."""
     safe: dict[str, Any] = {}
     for name, schema in schemas.items():
         if not isinstance(schema, Mapping) or not _SCHEMA_KEYWORDS & schema.keys():
-            safe[str(name)] = _safe_profile_value(schema, str(name))
+            safe[str(name)] = _safe_profile_value(
+                schema, str(name), _clean_all_urls=_clean_all_urls
+            )
             continue
-        safe[str(name)] = _safe_profile_value(schema)
+        safe[str(name)] = _safe_profile_value(schema, _clean_all_urls=_clean_all_urls)
         if _secret_key(str(name)):
             safe[str(name)].update(
                 dict.fromkeys(_SCHEMA_VALUES & schema.keys(), "[redacted]")
@@ -185,9 +200,7 @@ def _safe_schemas(schemas: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _holds_credential_url(value: str) -> bool:
-    """Whether an address inside longer text may carry a credential: userinfo, or a query or
-    fragment that names one or holds a value long enough to be one. Any other is left as written,
-    so the prompt it stands in stays whole."""
+    """Pre-change inline-link check, kept only so drift checks accept older sealed bindings."""
     for token in value.split():
         _scheme, separator, rest = token.partition("://")
         if not separator:
@@ -204,11 +217,13 @@ def _holds_credential_url(value: str) -> bool:
 
 
 def _rewritten_as_url(value: str) -> bool:
-    """Whether the profile's sanitizer reads this text as an address: its query and fragment
-    are dropped, so a prompt that begins with one may come back cut."""
+    """Pre-change standalone-link check, kept only so drift checks accept older sealed bindings."""
     if "://" not in value:
         return False
-    parsed = urlsplit(value)
+    try:
+        parsed = urlsplit(value)
+    except ValueError:
+        return False
     return bool(parsed.scheme and parsed.netloc)
 
 
@@ -282,7 +297,7 @@ def whole_prompt(profile: Mapping[str, Any]) -> str | None:
     return "\n\n".join(texts)
 
 
-def inspect_provider_target(
+def _fetch_provider_profile(
     provider: ProviderType | str,
     *,
     source_target_id: str,
@@ -291,12 +306,6 @@ def inspect_provider_target(
     target_modality: Literal["voice", "chat"] = "voice",
     request: JsonRequest | None = None,
 ) -> dict[str, Any]:
-    """Fetch a sanitized, read-only behavioral profile for hosted authoring.
-
-    This deliberately performs no create/update/delete operation. The profile lets contract and
-    scenario generation see the externally hosted prompt, model/voice configuration and exact
-    tool schemas instead of guessing solely from a submitted webhook implementation.
-    """
     provider = ProviderType(provider)
     if not api_key:
         raise ProviderImportError(f"{provider.value}_api_key_missing")
@@ -315,7 +324,7 @@ def inspect_provider_target(
                 reusable_tools.append(
                     request("GET", f"{base}/tool/{tool_id}", api_key, None)
                 )
-        profile = {
+        return {
             "provider": "vapi",
             "source_target_id": source_target_id,
             "name": assistant.get("name"),
@@ -328,57 +337,80 @@ def inspect_provider_target(
             "end_call_phrases": assistant.get("endCallPhrases"),
             "reusable_tools": reusable_tools,
         }
+    base = (api_base_url or "https://api.retellai.com").rstrip("/")
+    agent_path = "get-chat-agent" if target_modality == "chat" else "get-agent"
+    agent = request("GET", f"{base}/{agent_path}/{source_target_id}", api_key, None)
+    engine = agent.get("response_engine")
+    if not isinstance(engine, Mapping):
+        raise ProviderImportError(
+            "retell_response_engine_unsupported: response_engine must be an object"
+        )
+    engine_type = str(engine.get("type") or "").strip()
+    profile: dict[str, Any] = {
+        "provider": "retell",
+        "modality": target_modality,
+        "source_target_id": source_target_id,
+        "name": agent.get("agent_name"),
+        "voice_id": agent.get("voice_id"),
+        "language": agent.get("language"),
+        "responsiveness": agent.get("responsiveness"),
+        "interruption_sensitivity": agent.get("interruption_sensitivity"),
+        "enable_backchannel": agent.get("enable_backchannel"),
+        "response_engine_type": engine_type,
+    }
+    if engine_type == "retell-llm":
+        llm_id = str(engine.get("llm_id") or "").strip()
+        if not llm_id:
+            raise ProviderImportError("retell_response_engine_missing_llm_id")
+        llm = request("GET", f"{base}/get-retell-llm/{llm_id}", api_key, None)
+        profile.update(
+            {
+                "begin_message": llm.get("begin_message"),
+                "general_prompt": llm.get("general_prompt"),
+                "general_tools": llm.get("general_tools"),
+                "states": llm.get("states"),
+                "model": llm.get("model"),
+            }
+        )
+    elif engine_type == "conversation-flow":
+        flow_id = str(engine.get("conversation_flow_id") or "").strip()
+        if not flow_id:
+            raise ProviderImportError(
+                "retell_response_engine_missing_conversation_flow_id"
+            )
+        flow = request("GET", f"{base}/get-conversation-flow/{flow_id}", api_key, None)
+        profile["conversation_flow"] = flow
     else:
-        base = (api_base_url or "https://api.retellai.com").rstrip("/")
-        agent_path = "get-chat-agent" if target_modality == "chat" else "get-agent"
-        agent = request("GET", f"{base}/{agent_path}/{source_target_id}", api_key, None)
-        engine = agent.get("response_engine")
-        if not isinstance(engine, Mapping):
-            raise ProviderImportError(
-                "retell_response_engine_unsupported: response_engine must be an object"
-            )
-        engine_type = str(engine.get("type") or "").strip()
-        profile: dict[str, Any] = {
-            "provider": "retell",
-            "modality": target_modality,
-            "source_target_id": source_target_id,
-            "name": agent.get("agent_name"),
-            "voice_id": agent.get("voice_id"),
-            "language": agent.get("language"),
-            "responsiveness": agent.get("responsiveness"),
-            "interruption_sensitivity": agent.get("interruption_sensitivity"),
-            "enable_backchannel": agent.get("enable_backchannel"),
-            "response_engine_type": engine_type,
-        }
-        if engine_type == "retell-llm":
-            llm_id = str(engine.get("llm_id") or "").strip()
-            if not llm_id:
-                raise ProviderImportError("retell_response_engine_missing_llm_id")
-            llm = request("GET", f"{base}/get-retell-llm/{llm_id}", api_key, None)
-            profile.update(
-                {
-                    "begin_message": llm.get("begin_message"),
-                    "general_prompt": llm.get("general_prompt"),
-                    "general_tools": llm.get("general_tools"),
-                    "states": llm.get("states"),
-                    "model": llm.get("model"),
-                }
-            )
-        elif engine_type == "conversation-flow":
-            flow_id = str(engine.get("conversation_flow_id") or "").strip()
-            if not flow_id:
-                raise ProviderImportError(
-                    "retell_response_engine_missing_conversation_flow_id"
-                )
-            flow = request(
-                "GET", f"{base}/get-conversation-flow/{flow_id}", api_key, None
-            )
-            profile["conversation_flow"] = flow
-        else:
-            raise ProviderImportError(
-                "retell_response_engine_unsupported: provider_import supports "
-                "retell-llm and conversation-flow"
-            )
+        raise ProviderImportError(
+            "retell_response_engine_unsupported: provider_import supports "
+            "retell-llm and conversation-flow"
+        )
+    return profile
+
+
+def inspect_provider_target(
+    provider: ProviderType | str,
+    *,
+    source_target_id: str,
+    api_key: str,
+    api_base_url: str | None = None,
+    target_modality: Literal["voice", "chat"] = "voice",
+    request: JsonRequest | None = None,
+) -> dict[str, Any]:
+    """Fetch a sanitized, read-only behavioral profile for hosted authoring.
+
+    This deliberately performs no create/update/delete operation. The profile lets contract and
+    scenario generation see the externally hosted prompt, model/voice configuration and exact
+    tool schemas instead of guessing solely from a submitted webhook implementation.
+    """
+    profile = _fetch_provider_profile(
+        provider,
+        source_target_id=source_target_id,
+        api_key=api_key,
+        api_base_url=api_base_url,
+        target_modality=target_modality,
+        request=request,
+    )
     safe = _safe_profile_value(profile)
     safe[PROMPT_CHECK] = (
         "unchanged" if _prompt_texts(safe) == _prompt_texts(profile) else "changed"
@@ -1291,6 +1323,16 @@ def provider_profile_digest(profile: Mapping[str, Any]) -> str:
     return "sha256:" + hashlib.sha256(encoded).hexdigest()
 
 
+def _profile_matches_digest(raw_profile: Mapping[str, Any], expected: str) -> bool:
+    # Accept bindings sealed before every inline link was stripped so existing runs keep working.
+    if provider_profile_digest(_safe_profile_value(raw_profile)) == expected:
+        return True
+    return (
+        provider_profile_digest(_safe_profile_value(raw_profile, _clean_all_urls=False))
+        == expected
+    )
+
+
 def clone_provider_target(
     spec: ProviderImportSpec,
     *,
@@ -1301,18 +1343,15 @@ def clone_provider_target(
     if not api_key:
         raise ProviderImportError(f"{spec.type.value}_api_key_missing")
     if spec.profile_digest is not None:
-        # Inspected exactly as adaptation inspected it, so an untouched assistant digests the same.
-        current = provider_profile_digest(
-            inspect_provider_target(
-                spec.type,
-                source_target_id=spec.source_target_id,
-                api_key=api_key,
-                api_base_url=spec.api_base_url,
-                target_modality=spec.target_modality,
-                request=request,
-            )
+        raw_profile = _fetch_provider_profile(
+            spec.type,
+            source_target_id=spec.source_target_id,
+            api_key=api_key,
+            api_base_url=spec.api_base_url,
+            target_modality=spec.target_modality,
+            request=request,
         )
-        if current != spec.profile_digest:
+        if not _profile_matches_digest(raw_profile, spec.profile_digest):
             raise ProviderImportError(
                 "provider_configuration_changed: the provider agent's prompt, model, voice or "
                 "tools changed after it was adapted; adapt this agent version again"
