@@ -87,6 +87,13 @@ def sandbox(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict:
     monkeypatch.setattr(process_runtime, "_PORT_LEAF_REGISTRY_PARENT", run_dir)
     monkeypatch.setattr(process_runtime, "_STARTED_HERE", {})
     monkeypatch.setattr(containment, "harness_cgroup", lambda: cgroup)
+    # Every live pid keeps the start time it had when it wrote its record, unless a test reuses one.
+    state["start_of"] = {}
+    monkeypatch.setattr(
+        process_runtime,
+        "_process_start",
+        lambda pid: state["start_of"].get(pid, f"start-{pid}"),
+    )
 
     def listening(port: int) -> bool:
         leaf = state["leaf_of"].get(port)
@@ -213,7 +220,7 @@ def test_a_running_world_of_another_pass_is_never_stopped(sandbox: dict) -> None
     sandbox["leaf_of"][PORT] = leaf
     sandbox["holders"][PORT] = [4321]
     sandbox["world_pids"].add(4321)
-    _entry(sandbox, PORT, leaf=str(leaf), owner=1, released=False)
+    _entry(sandbox, PORT, leaf=str(leaf), owner=1, owner_start="start-1", released=False)
 
     with pytest.raises(ProcessRuntimeError) as raised:
         claim_world_port(PORT, process_name="agent", world_index=0, wait_seconds=0.2)
@@ -235,6 +242,51 @@ def test_a_running_world_of_this_same_process_is_never_stopped(sandbox: dict) ->
 
     assert "a running world in this sandbox holds it" in str(raised.value)
     assert not _killed(leaf)
+
+
+def test_a_record_whose_pid_was_reused_by_a_running_pass_never_kills_that_pass_leaf(
+    sandbox: dict,
+) -> None:
+    # Pass X recorded world 0 and exited; a later pass got pid X and runs its own world in alk-X/7 on the port.
+    reused = 1
+    leaf = _leaf(sandbox, reused)
+    sandbox["leaf_of"][PORT] = leaf
+    _entry(sandbox, PORT, leaf=str(leaf), owner=reused, owner_start="start-of-the-earlier-pass", released=True)
+
+    with pytest.raises(ProcessRuntimeError):
+        claim_world_port(PORT, process_name="agent", world_index=0, wait_seconds=0.2)
+
+    assert not _killed(leaf)
+
+
+def test_a_record_without_its_owner_start_never_kills_through_a_live_pid(sandbox: dict) -> None:
+    leaf = _leaf(sandbox, 1)
+    sandbox["leaf_of"][PORT] = leaf
+    _entry(sandbox, PORT, leaf=str(leaf), owner=1, released=True)
+
+    with pytest.raises(ProcessRuntimeError):
+        claim_world_port(PORT, process_name="agent", world_index=0, wait_seconds=0.2)
+
+    assert not _killed(leaf)
+
+
+def test_a_released_record_of_a_still_running_pass_is_stopped_through_its_leaf(sandbox: dict) -> None:
+    # The same pass (pid and start time match) let the world go and something it started still holds the port.
+    leaf = _leaf(sandbox, 1)
+    sandbox["leaf_of"][PORT] = leaf
+    _entry(sandbox, PORT, leaf=str(leaf), owner=1, owner_start="start-1", released=True)
+
+    claim_world_port(PORT, process_name="agent", world_index=0, wait_seconds=1)
+
+    assert _killed(leaf)
+
+
+def test_this_process_reads_its_own_start_time_from_proc() -> None:
+    if not Path(f"/proc/{os.getpid()}/stat").exists():
+        pytest.skip("no /proc here")
+    start = process_runtime._process_start(os.getpid())
+    assert start is not None and start.isdigit()
+    assert process_runtime._process_start(os.getpid()) == start
 
 
 def test_a_foreign_holder_is_named_and_never_stopped(sandbox: dict) -> None:
@@ -416,6 +468,7 @@ def test_a_start_is_recorded_with_its_pass_and_teardown_releases_only_its_own_en
     assert _read(sandbox) == {
         "leaf": str(first),
         "owner": os.getpid(),
+        "owner_start": f"start-{os.getpid()}",
         "released": False,
     }
     assert oct(sandbox["registry"].stat().st_mode & 0o777) == "0o700"

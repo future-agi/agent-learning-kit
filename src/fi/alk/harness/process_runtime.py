@@ -2358,7 +2358,10 @@ def record_port_leaf(port: int, leaf_path: Path | None, handle: Any = None) -> N
     leaf = str(leaf_path) if leaf_path is not None else None
     with _STARTED_HERE_LOCK:
         _STARTED_HERE[port] = _StartedHere(leaf=leaf, handle=handle)
-    _write_registry_entry(port, {"leaf": leaf, "owner": os.getpid(), "released": False})
+    owner = os.getpid()
+    _write_registry_entry(
+        port, {"leaf": leaf, "owner": owner, "owner_start": _process_start(owner), "released": False}
+    )
 
 
 def release_port_leaf(port: int, leaf_path: Path | None) -> None:
@@ -2373,6 +2376,24 @@ def release_port_leaf(port: int, leaf_path: Path | None) -> None:
     if entry is None or entry.get("leaf") != leaf or entry.get("owner") != os.getpid():
         return
     _write_registry_entry(port, {**entry, "released": True})
+
+
+def _process_start(pid: int) -> str | None:
+    """When `pid` started, in clock ticks since boot (field 22 of /proc/<pid>/stat), or None when it cannot be
+    read. A pid and its start time name one process: a later process given the same pid starts later."""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+    except OSError:
+        return None
+    fields = stat.rpartition(")")[2].split()
+    return fields[19] if len(fields) > 19 else None
+
+
+def _same_owner(entry: dict[str, Any]) -> bool:
+    """Whether the process now holding the record's pid is the one that wrote it. A record without a start time,
+    or a pid whose start time differs, belongs to an earlier process whose pid has since been reused."""
+    recorded = entry.get("owner_start")
+    return isinstance(recorded, str) and recorded == _process_start(entry["owner"])
 
 
 def _process_alive(pid: Any) -> bool:
@@ -2424,6 +2445,8 @@ def _recorded_holder(port: int) -> tuple[str, containment.Leaf | None]:
     ``("leftover", leaf)``: a world process the harness started outlived its world: its pass let the world go
     (released), or has exited, or is this very process and the world process it started there has stopped (a
     re-spawn of the same world after a reset replaces it).
+    A record whose pid now names a different process (its start time differs, or the record has none) is a
+    leftover whose leaf is never used: that path may hold the leaves of the process that reuses the pid.
     ``("live", None)``: a running world, of another still running pass or of this one: it is never stopped.
     ``("unknown", None)``: no usable record.
     The leaf is None when the record names none, or names a path that is not a populated leaf the harness made.
@@ -2432,6 +2455,10 @@ def _recorded_holder(port: int) -> tuple[str, containment.Leaf | None]:
     if entry is None:
         return "unknown", None
     owner = entry["owner"]
+    if _process_alive(owner) and not _same_owner(entry):
+        # The pass that wrote the record has exited and its pid now belongs to another process, whose own leaves
+        # would sit at the same `alk-<pid>` path. Its world is a leftover, but the path is no longer its own.
+        return "leftover", None
     if owner == os.getpid():
         with _STARTED_HERE_LOCK:
             started = _STARTED_HERE.get(port)
