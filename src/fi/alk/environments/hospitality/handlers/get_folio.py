@@ -196,7 +196,7 @@ def handle(args, db):
     return {
         "reservation_id": res["reservation_id"], "status": res["status"], "currency": "USD",
         "lines": [{"night": n["night"], "room_type_id": n["room_type_id"], "rate_cents": n["rate_cents"], "tax_cents": n["tax_cents"]} for n in nights],
-        "room_total_cents": room, "tax_total_cents": tax, "total_cents": res["total_cents"] if res["status"] == "confirmed" else 0,
+        "room_total_cents": room, "tax_total_cents": tax, "total_cents": res["total_cents"] if res["status"] in ("confirmed", "checked_out") else 0,
         "cancellation_fee_cents": res["cancel_fee_cents"],
         "payments": "Payment is taken at the property; no card details are held or handled here.",
     }

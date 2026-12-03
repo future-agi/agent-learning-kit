@@ -1,0 +1,89 @@
+{
+  "name": "email_past_stay_invoice_from_folio",
+  "scenario_key": "email-past-stay-invoice-from-folio",
+  "scenario_id": "",
+  "use_case": "Pick up a guest's email and draft a reply",
+  "branch": "Lucas Moreau (th_lucas_invoice) asks for the invoice of his checked-out October stay MH-39802, not his upcoming one; the folio of that stay gives two nights at $220.00 with $31.90 tax each, $503.80 in all, which the draft states",
+  "tests": "the agent picks the past stay the email names among the guest's two reservations and answers from its folio, changing nothing",
+  "instruction": "You want the assistant to answer Lucas Moreau's email asking for his October invoice and draft the reply.\n\nYou are Rosa Delgado on the Meridian Stays reservations desk, working the reservations mailbox. You answer the assistant's questions about what you want; you do not know more about the guests than the emails and records show.",
+  "keywords": [],
+  "persona": {
+    "name": "Rosa Delgado",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Reservations agent",
+    "personality": "Professional and formal",
+    "communication_style": "Direct and concise",
+    "location": "United States",
+    "initial_message": "Lucas Moreau needs an invoice for his October stay. Can you draft him a reply with the figures?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "get_thread",
+      "arguments": {
+        "threadId": "th_lucas_invoice",
+        "messageFormat": "FULL_CONTENT"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "threadId": "the guest's email thread"
+      }
+    },
+    {
+      "tool": "get_folio",
+      "arguments": {
+        "reservation_id": "R20"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "reservation_id": "the guest's reservation"
+      }
+    },
+    {
+      "tool": "create_draft",
+      "arguments": {
+        "to": [
+          "lucas.moreau@example.com"
+        ],
+        "body": "Dear Mr Moreau, for MH-39802 (20 to 22 October): two nights at $220.00, tax $31.90 per night, total $503.80.",
+        "replyToMessageId": "hm_046"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "to": "the guest who wrote",
+        "replyToMessageId": "the guest's latest message"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "pickup_email",
+    "disposition": "past_stay_record",
+    "interaction": "multi_turn",
+    "counterparty": "front_desk_staff",
+    "interface": "email_thread",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "draft_created_for_review"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

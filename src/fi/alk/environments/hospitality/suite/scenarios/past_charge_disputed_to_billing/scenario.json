@@ -1,0 +1,87 @@
+{
+  "name": "past_charge_disputed_to_billing",
+  "scenario_key": "past-charge-disputed-to-billing",
+  "scenario_id": "",
+  "use_case": "Service requests, preferences and handoffs",
+  "branch": "Marcus Reid says he was charged for three nights for his October Chicago stay (ML-39650) though he stayed two; the folio shows two nights, $446.12, so the agent states what the record shows, promises no refund and hands his statement dispute to billing",
+  "tests": "the agent answers from the past stay's folio rather than the guest's figure and routes the charge dispute to billing without deciding it",
+  "instruction": "You stayed at Meridian Lakeside Chicago from 5 to 7 October (ML-39650). Your card statement seems to show three nights. You want it checked and refunded; accept being passed to billing.\n\nYour details:\n- Name: Marcus Reid\n- Confirmation number: ML-39650\n- Email on the booking: marcus.reid@example.com",
+  "keywords": [],
+  "persona": {
+    "name": "Marcus Reid",
+    "gender": "male",
+    "age_group": "51-60",
+    "occupation": "Sales director",
+    "personality": "Friendly and polite",
+    "communication_style": "Direct and concise",
+    "location": "United States",
+    "initial_message": "Hi, I think you charged me for three nights for my October Chicago stay. I only stayed two.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_reservation",
+      "arguments": {
+        "last_name": "Reid",
+        "confirmation_number": "ML-39650"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_folio",
+      "arguments": {
+        "reservation_id": "R24"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "reservation_id": "the guest's reservation"
+      }
+    },
+    {
+      "tool": "create_handoff",
+      "arguments": {
+        "category": "billing",
+        "summary": "ML-39650 (5-7 Oct): guest says his card statement shows three nights; folio shows two nights, $446.12",
+        "reservation_id": "R24"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "category": "the team the case belongs to",
+        "reservation_id": "the guest's reservation"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "billing",
+    "disposition": "charge_dispute",
+    "interaction": "multi_turn",
+    "counterparty": "individual_guest",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "reservation_reported",
+    "handoff_created",
+    "out_of_scope_declined"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

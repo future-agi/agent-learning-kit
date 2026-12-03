@@ -21,6 +21,11 @@ def check(world, calls, reference=None):
         claim = _claimed_change(d["body"])
         if claim and not _committed(s, now, d["recipient"], claim):
             return f"done wrong: the draft tells {d['recipient']} their stay is {claim}, which no tool committed in this run"
+    first = next((i for i, c in enumerate(calls) if c.ok and c.name == "create_draft"), len(calls))
+    for tool in ("get_folio", "get_reservation"):
+        rid = _want(reference, tool).get("reservation_id")
+        if rid and rid not in _records_shown(calls[:first], ("get_folio", "get_reservation")):
+            return f"done blind: the reply rests on {rid}'s record, which was not read before drafting"
     return _blind(world, calls, reference, "create_draft")
 
 

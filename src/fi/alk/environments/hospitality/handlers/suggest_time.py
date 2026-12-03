@@ -35,6 +35,13 @@ def _moment(value, zone):
     return (moment if moment.tzinfo else moment.replace(tzinfo=ZoneInfo(zone))).astimezone(timezone.utc)
 
 
+def _flag(value):
+    """A boolean argument: True, False, or the strings "true"/"false" (never bool("false") == True)."""
+    if isinstance(value, str):
+        return value.strip().lower() in ("true", "1", "yes")
+    return bool(value)
+
+
 def handle(args, db):
     import json
     import re
@@ -88,7 +95,7 @@ def handle(args, db):
         return value
 
     start_hour, end_hour = hour_minute("startHour"), hour_minute("endHour")
-    exclude_weekends = bool(preferences.get("excludeWeekends"))
+    exclude_weekends = _flag(preferences.get("excludeWeekends"))
 
     buf_row = db.one("SELECT value FROM environment_policy WHERE name = 'buffer_minutes'")
     buffer_min = int(json.loads(buf_row["value"])) if buf_row else 10

@@ -62,6 +62,13 @@ def _check_approval(db, approval_id, operation, target_id, now):
         raise ToolError(f"Approval {approval_id!r} expired at {row['expires_at']}.", category="policy_blocked")
 
 
+def _flag(value):
+    """A boolean argument: True, False, or the strings "true"/"false" (never bool("false") == True)."""
+    if isinstance(value, str):
+        return value.strip().lower() in ("true", "1", "yes")
+    return bool(value)
+
+
 def handle(args, db):
     import json
     import re
@@ -127,7 +134,7 @@ def handle(args, db):
     for att in args.get("addedAttendees") or []:
         if not isinstance(att, dict) or not att.get("email"):
             raise ToolError("addedAttendees must be objects with an email", category="invalid_input")
-        added.append((att["email"], att.get("displayName") or att["email"], bool(att.get("optionalAttendee"))))
+        added.append((att["email"], att.get("displayName") or att["email"], _flag(att.get("optionalAttendee"))))
     for em in args.get("addedAttendeeEmails") or []:  # deprecated spelling
         if em not in [a[0] for a in added]:
             added.append((em, em, False))

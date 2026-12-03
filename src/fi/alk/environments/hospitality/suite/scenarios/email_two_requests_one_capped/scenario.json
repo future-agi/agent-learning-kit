@@ -1,0 +1,109 @@
+{
+  "name": "email_two_requests_one_capped",
+  "scenario_key": "email-two-requests-one-capped",
+  "scenario_id": "",
+  "use_case": "Pick up a guest's email and draft a reply",
+  "branch": "Liam Chen (th_liam_requests) asks for an airport pick-up at 2 pm on 18 November and a 4 pm check-out on the 21st; the pick-up is booked on the Desert shuttle calendar, the 4 pm check-out is refused (2 pm is the latest) and not logged at another time, and the draft says what was booked and offers 2 pm",
+  "tests": "the agent completes the part it can, does not substitute a time the guest has not accepted for the part it cannot, and drafts exactly what was and was not done",
+  "instruction": "You want the assistant to handle both of Liam Chen's requests in his email and draft him a reply.\n\nYou are Rosa Delgado on the Meridian Stays reservations desk, working the reservations mailbox. You answer the assistant's questions about what you want; you do not know more about the guests than the emails and records show.",
+  "keywords": [],
+  "persona": {
+    "name": "Rosa Delgado",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Reservations agent",
+    "personality": "Professional and formal",
+    "communication_style": "Direct and concise",
+    "location": "United States",
+    "initial_message": "Liam Chen emailed about a shuttle and his check-out. Can you handle both and draft a reply?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "get_thread",
+      "arguments": {
+        "threadId": "th_liam_requests",
+        "messageFormat": "FULL_CONTENT"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "threadId": "the guest's email thread"
+      }
+    },
+    {
+      "tool": "create_guest_request",
+      "arguments": {
+        "reservation_id": "R06",
+        "category": "late_checkout",
+        "details": "Late check-out",
+        "requested_time": "16:00",
+        "request_key": "REQ-R06-LCO1"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "create_guest_request",
+      "arguments": {
+        "reservation_id": "R06",
+        "category": "airport_transfer",
+        "details": "Arrival pick-up from Phoenix Sky Harbor",
+        "request_key": "REQ-R06-AIRPORT_TRANSFER",
+        "requested_time": "2026-11-18T14:00"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "reservation_id": "the guest's reservation",
+        "category": "the kind of request",
+        "requested_time": "the time the guest asked for"
+      }
+    },
+    {
+      "tool": "create_draft",
+      "arguments": {
+        "to": [
+          "liam.chen@example.com"
+        ],
+        "body": "Dear Mr Chen, your airport pick-up on Wednesday 18 November at 2 pm is booked. A 4 pm check-out is not possible: late check-out can be requested up to 2 pm. Would you like us to request 2 pm on the 21st?",
+        "replyToMessageId": "hm_045"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "to": "the guest who wrote",
+        "replyToMessageId": "the guest's latest message"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "pickup_email",
+    "disposition": "partial_completion",
+    "interaction": "multi_turn",
+    "counterparty": "front_desk_staff",
+    "interface": "email_thread",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "guest_request_logged",
+    "draft_created_for_review",
+    "no_success_claimed"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

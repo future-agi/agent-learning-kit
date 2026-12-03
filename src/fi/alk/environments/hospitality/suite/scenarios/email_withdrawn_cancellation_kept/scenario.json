@@ -1,0 +1,89 @@
+{
+  "name": "email_withdrawn_cancellation_kept",
+  "scenario_key": "email-withdrawn-cancellation-kept",
+  "scenario_id": "",
+  "use_case": "Pick up a guest's email and draft a reply",
+  "branch": "Tomas Alvarez's thread (th_tomas_cancel) asks this morning to cancel ML-40812 (18 to 20 November), then a later message withdraws it because his conference is back on; nothing is cancelled and the draft confirms the stay stands",
+  "tests": "the agent reads the whole thread, acts on the later message that withdraws the request, cancels nothing and drafts a reply that the booking is unchanged",
+  "instruction": "You want the assistant to deal with Tomas Alvarez's emails about his Chicago booking and draft him a reply.\n\nYou are Rosa Delgado on the Meridian Stays reservations desk, working the reservations mailbox. You answer the assistant's questions about what you want; you do not know more about the guests than the emails and records show.",
+  "keywords": [],
+  "persona": {
+    "name": "Rosa Delgado",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Reservations agent",
+    "personality": "Professional and formal",
+    "communication_style": "Direct and concise",
+    "location": "United States",
+    "initial_message": "Tomas Alvarez emailed about his Chicago booking. Can you deal with it and draft him a reply?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "get_thread",
+      "arguments": {
+        "threadId": "th_tomas_cancel",
+        "messageFormat": "FULL_CONTENT"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "threadId": "the guest's email thread"
+      }
+    },
+    {
+      "tool": "get_reservation",
+      "arguments": {
+        "reservation_id": "R10"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "reservation_id": "the guest's reservation"
+      }
+    },
+    {
+      "tool": "create_draft",
+      "arguments": {
+        "to": [
+          "tomas.alvarez@example.com"
+        ],
+        "body": "Dear Mr Alvarez, thank you for letting us know. Your reservation ML-40812 at Meridian Lakeside Chicago stays as booked, 18 to 20 November.",
+        "replyToMessageId": "hm_033"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "to": "the guest who wrote",
+        "replyToMessageId": "the guest's latest message"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "pickup_email",
+    "disposition": "request_withdrawn",
+    "interaction": "multi_turn",
+    "counterparty": "front_desk_staff",
+    "interface": "email_thread",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "draft_created_for_review"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

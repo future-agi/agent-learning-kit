@@ -39,6 +39,13 @@ def _thread_allowed(db, thread_id):
     if scope is not None and thread_id not in scope:
         raise ToolError(f"Access to thread {thread_id!r} is limited to the front desk and the people on it", category="permission_denied")
 
+def _flag(value):
+    """A boolean argument: True, False, or the strings "true"/"false" (never bool("false") == True)."""
+    if isinstance(value, str):
+        return value.strip().lower() in ("true", "1", "yes")
+    return bool(value)
+
+
 def handle(args, db):
     from datetime import datetime, timedelta
 
@@ -54,7 +61,7 @@ def handle(args, db):
             offset = int(page_token)
         except ValueError:
             raise ToolError(f"Invalid pageToken: {page_token!r}", category="invalid_input")
-    include_trash = bool(args.get("includeTrash"))
+    include_trash = _flag(args.get("includeTrash"))
 
     clock_row = db.one("SELECT now FROM clock")
     now = datetime.fromisoformat((clock_row["now"] if clock_row else "2026-10-26T10:00:00Z").replace("Z", "+00:00"))

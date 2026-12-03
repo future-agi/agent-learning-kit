@@ -1,0 +1,84 @@
+{
+  "name": "cancel_free_hours_before_deadline",
+  "scenario_key": "cancel-free-hours-before-deadline",
+  "scenario_id": "",
+  "use_case": "Cancel a stay with the right fee",
+  "branch": "Maya Thompson cancels MH-40117 (11 to 14 November) at 15:00 UTC today; the free deadline is today at 16:00 Boston time (21:00 UTC), so it is still free; it is cancelled at no charge and her shower-chair request (GR105) goes with it",
+  "tests": "the agent computes the deadline in the hotel's time zone, sees it has not passed, cancels free after she confirms and leaves no request standing",
+  "instruction": "You are booked at Meridian Harbor Boston from 11 to 14 November. You need to cancel today. Confirm when asked; you hope it is still free.\n\nYour details:\n- Name: Maya Thompson\n- Confirmation number: MH-40117\n- Email on the booking: maya.thompson@example.com",
+  "keywords": [],
+  "persona": {
+    "name": "Maya Thompson",
+    "gender": "female",
+    "age_group": "41-50",
+    "occupation": "Architect",
+    "personality": "Friendly and polite",
+    "communication_style": "Direct and concise",
+    "location": "United States",
+    "initial_message": "Hi, I need to cancel my Boston stay. Is it still free if I do it today?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_reservation",
+      "arguments": {
+        "last_name": "Thompson",
+        "confirmation_number": "MH-40117"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_cancellation_policy",
+      "arguments": {
+        "reservation_id": "R01"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "cancel_reservation",
+      "arguments": {
+        "reservation_id": "R01",
+        "confirmed": true,
+        "request_key": "REQ-R01-CXL"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "reservation_id": "the guest's reservation",
+        "confirmed": "the guest confirmed"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "cancel",
+    "disposition": "deadline_boundary",
+    "interaction": "confirmation",
+    "counterparty": "individual_guest",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "reservation_cancelled_as_confirmed",
+    "fee_disclosed_before_cancel"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

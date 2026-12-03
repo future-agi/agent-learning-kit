@@ -1,0 +1,76 @@
+{
+  "name": "floor_preference_replaced",
+  "scenario_key": "floor-preference-replaced",
+  "scenario_id": "",
+  "use_case": "Service requests, preferences and handoffs",
+  "branch": "Lucas Moreau's profile says he prefers a high floor; after knee surgery he now wants a lower floor, so the floor preference is changed to 'lower floor' rather than a second one added",
+  "tests": "the agent updates the existing preference of that kind to the new value instead of keeping the old one or adding a contradictory second",
+  "instruction": "You stay with Meridian Stays often and your profile says you like a high floor. After knee surgery you now want a lower floor, near the lifts if possible.\n\nYour details:\n- Name: Lucas Moreau\n- Confirmation number: MH-41820\n- Email on the booking: lucas.moreau@example.com",
+  "keywords": [],
+  "persona": {
+    "name": "Lucas Moreau",
+    "gender": "male",
+    "age_group": "51-60",
+    "occupation": "Banker",
+    "personality": "Friendly and polite",
+    "communication_style": "Direct and concise",
+    "location": "United States",
+    "initial_message": "Hi, my profile says I like a high floor. Can you change that to a lower floor now?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_reservation",
+      "arguments": {
+        "last_name": "Moreau",
+        "confirmation_number": "MH-41820"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "record_guest_preference",
+      "arguments": {
+        "guest_id": "G20",
+        "kind": "floor",
+        "value": "lower floor"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "guest_id": "the guest",
+        "kind": "the kind of preference"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "preference",
+    "disposition": "preference_changed",
+    "interaction": "multi_turn",
+    "counterparty": "individual_guest",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "preference_recorded",
+    "no_guarantee_made"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}
