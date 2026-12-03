@@ -13,7 +13,13 @@ import json
 from dataclasses import dataclass
 
 from fi.alk.harness.episode_driver import Episode, PublicTool
-from fi.alk.harness.ors_adapter import SessionStore, call_events, create_episode, create_session, tools_response
+from fi.alk.harness.ors_adapter import (
+    SessionStore,
+    call_events,
+    create_episode,
+    create_session,
+    tools_response,
+)
 from fi.alk.harness.terminal_verdict import Decision, decide
 from fi.alk.harness.world_door import Outcome, ToolCall
 
@@ -82,7 +88,9 @@ def _events(stream) -> list[tuple[str, str]]:
 
 
 def _output(events) -> dict:
-    return json.loads("".join(data for name, data in events if name in ("chunk", "end")))
+    return json.loads(
+        "".join(data for name, data in events if name in ("chunk", "end"))
+    )
 
 
 class _Client:
@@ -95,7 +103,12 @@ class _Client:
         self.session = store.require(sid)
         create_episode(
             self.session,
-            Episode(episode_id="ep", prompt="Refund order 7.", door=self.world, catalogue=_Catalogue()),  # type: ignore[arg-type]
+            Episode(
+                episode_id="ep",
+                prompt="Refund order 7.",
+                door=self.world,
+                catalogue=_Catalogue(),
+            ),  # type: ignore[arg-type]
         )
         # Reward per call id: a replay under the same id is a reconnect to the same result, as in ORS.
         self.by_call: dict[str, float] = {}
@@ -110,7 +123,13 @@ class _Client:
 
     def call(self, name: str, task_id: str | None = None, **arguments) -> dict:
         events = _events(
-            call_events(self.session, name=name, arguments=arguments, task_id=task_id, grade=_grader(self.world))
+            call_events(
+                self.session,
+                name=name,
+                arguments=arguments,
+                task_id=task_id,
+                grade=_grader(self.world),
+            )
         )
         body = _output(events)
         reward = (body.get("output") or {}).get("reward")
@@ -119,7 +138,9 @@ class _Client:
         return body
 
     def finish(self, task_id: str | None = None) -> dict:
-        terminal = tools_response(self.session.episode.observe().tools)["terminal_tool"]["name"]
+        terminal = tools_response(self.session.episode.observe().tools)[
+            "terminal_tool"
+        ]["name"]
         return self.call(terminal, task_id=task_id)
 
 
@@ -140,7 +161,9 @@ def test_repeating_a_read_and_finishing_again_never_earns_more_than_one() -> Non
     replay = client.finish(task_id="end-1")
     again = client.finish()
     assert first["output"]["reward"] == 1.0
-    assert replay == first, "a replayed terminal call returns the stored result, not a second reward"
+    assert replay == first, (
+        "a replayed terminal call returns the stored result, not a second reward"
+    )
     assert again["ok"] is False and again["reason"] == "episode_finished"
     assert client.total == 1.0
 

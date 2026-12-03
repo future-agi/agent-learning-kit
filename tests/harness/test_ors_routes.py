@@ -297,22 +297,37 @@ def test_tools_come_in_each_providers_format_with_the_terminal_tool_callable() -
     sid = _open(client)
     ors = client.get("/retail-returns/tools").json()
     terminal = ors["terminal_tool"]["name"]
-    refund_schema = next(tool["input_schema"] for tool in ors["tools"] if tool["name"] == "refund")
+    refund_schema = next(
+        tool["input_schema"] for tool in ors["tools"] if tool["name"] == "refund"
+    )
 
-    openai = client.get("/retail-returns/task_tools?format=openai", headers={"X-Session-ID": sid}).json()
+    openai = client.get(
+        "/retail-returns/task_tools?format=openai", headers={"X-Session-ID": sid}
+    ).json()
     assert openai["format"] == "openai" and openai["terminal_tool"]["name"] == terminal
     by_name = {tool["function"]["name"]: tool for tool in openai["tools"]}
     assert set(by_name) == {"look_up_order", "refund", terminal}
     assert by_name["refund"] == {
         "type": "function",
-        "function": {"name": "refund", "description": "Refund an order", "parameters": refund_schema},
+        "function": {
+            "name": "refund",
+            "description": "Refund an order",
+            "parameters": refund_schema,
+        },
     }
-    assert by_name[terminal]["function"]["parameters"] == {"type": "object", "properties": {}}
+    assert by_name[terminal]["function"]["parameters"] == {
+        "type": "object",
+        "properties": {},
+    }
 
     anthropic = client.get("/retail-returns/tools?format=anthropic").json()["tools"]
-    assert {tool["name"]: tool["input_schema"] for tool in anthropic}["refund"] == refund_schema
+    assert {tool["name"]: tool["input_schema"] for tool in anthropic}[
+        "refund"
+    ] == refund_schema
     mcp = client.get("/tools?format=MCP").json()["tools"]
-    assert {tool["name"]: tool["inputSchema"] for tool in mcp}["refund"] == refund_schema
+    assert {tool["name"]: tool["inputSchema"] for tool in mcp}[
+        "refund"
+    ] == refund_schema
     # The default stays the standard's own shape.
     assert client.get("/retail-returns/tools?format=ors").json() == ors
 

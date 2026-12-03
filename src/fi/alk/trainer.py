@@ -352,7 +352,9 @@ class Episode:
     def _listing(self, format: str | None = None) -> Mapping[str, Any]:  # noqa: A002
         query = f"?format={quote(format)}" if format else ""
         status, body = self._transport.request(
-            "GET", f"{self._base}/{self._environment}/task_tools{query}", headers=self._headers
+            "GET",
+            f"{self._base}/{self._environment}/task_tools{query}",
+            headers=self._headers,
         )
         self._raise_for(status, body)
         listing = body if isinstance(body, Mapping) else {}

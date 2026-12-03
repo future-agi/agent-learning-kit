@@ -85,7 +85,11 @@ def _shaped(tools: Sequence[PublicTool], fmt: str | None) -> dict[str, Any]:
     except ors_adapter.UnknownToolFormat as exc:
         raise HTTPException(
             status_code=400,
-            detail={"error": "unknown_tool_format", "message": str(exc), "supported": list(ors_adapter.TOOL_FORMATS)},
+            detail={
+                "error": "unknown_tool_format",
+                "message": str(exc),
+                "supported": list(ors_adapter.TOOL_FORMATS),
+            },
         ) from exc
 
 
@@ -162,7 +166,9 @@ def ors_router(
         )
 
     @router.get("/{environment}/tools")
-    async def tools(environment: str, format: str | None = Query(default=None)) -> dict[str, Any]:  # noqa: A002
+    async def tools(
+        environment: str, format: str | None = Query(default=None)
+    ) -> dict[str, Any]:  # noqa: A002
         """Needs no session: the reference client asks before it has one. `format` picks the
         shape (ors, openai, anthropic, mcp); an unknown one is a 400 naming the supported ones."""
         return _shaped(releases.tools(_environment(environment)), format)

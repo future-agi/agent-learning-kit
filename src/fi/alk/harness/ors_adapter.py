@@ -241,7 +241,9 @@ class UnknownToolFormat(ValueError):
     """A format we do not produce; the message lists the ones we do."""
 
     def __init__(self, asked: str) -> None:
-        super().__init__(f"unknown tool format {asked!r}; supported formats: {', '.join(TOOL_FORMATS)}")
+        super().__init__(
+            f"unknown tool format {asked!r}; supported formats: {', '.join(TOOL_FORMATS)}"
+        )
 
 
 _PROVIDER_NAME = re.compile(r"[^A-Za-z0-9_-]")
@@ -264,15 +266,26 @@ def provider_tool_names(names: Iterable[str]) -> dict[str, str]:
     return mapping
 
 
-def _in_format(name: str, description: str, schema: Mapping[str, Any], fmt: str) -> dict[str, Any]:
+def _in_format(
+    name: str, description: str, schema: Mapping[str, Any], fmt: str
+) -> dict[str, Any]:
     if fmt == "openai":
-        return {"type": "function", "function": {"name": name, "description": description, "parameters": dict(schema)}}
+        return {
+            "type": "function",
+            "function": {
+                "name": name,
+                "description": description,
+                "parameters": dict(schema),
+            },
+        }
     if fmt == "mcp":
         return {"name": name, "description": description, "inputSchema": dict(schema)}
     return {"name": name, "description": description, "input_schema": dict(schema)}
 
 
-def tools_response(tools: Sequence[PublicTool], fmt: str | None = None) -> dict[str, Any]:
+def tools_response(
+    tools: Sequence[PublicTool], fmt: str | None = None
+) -> dict[str, Any]:
     """The tools in the shape the trainer asked for: `ors` (the default), `openai`, `anthropic`
     or `mcp`. An unknown format raises `UnknownToolFormat`, which names the supported ones.
 
@@ -287,17 +300,38 @@ def tools_response(tools: Sequence[PublicTool], fmt: str | None = None) -> dict[
         return listing
     terminal = listing["terminal_tool"]
     if fmt == "mcp":
-        shaped = [_in_format(tool["name"], tool["description"], tool["input_schema"], fmt) for tool in listing["tools"]]
-        shaped.append(_in_format(terminal["name"], terminal["description"], _NO_ARGUMENTS, fmt))
+        shaped = [
+            _in_format(tool["name"], tool["description"], tool["input_schema"], fmt)
+            for tool in listing["tools"]
+        ]
+        shaped.append(
+            _in_format(terminal["name"], terminal["description"], _NO_ARGUMENTS, fmt)
+        )
         return {"format": fmt, "tools": shaped, "terminal_tool": terminal}
     # OpenAI and Anthropic accept only [A-Za-z0-9_-]{1,64}; a model calls back with the provider
     # name, which `/call` resolves to the tool's own name.
-    provider = {real: alias for alias, real in provider_tool_names([*(t["name"] for t in listing["tools"]), terminal["name"]]).items()}
+    provider = {
+        real: alias
+        for alias, real in provider_tool_names(
+            [*(t["name"] for t in listing["tools"]), terminal["name"]]
+        ).items()
+    }
     shaped = [
-        _in_format(provider[tool["name"]], tool["description"], tool["input_schema"], fmt) for tool in listing["tools"]
+        _in_format(
+            provider[tool["name"]], tool["description"], tool["input_schema"], fmt
+        )
+        for tool in listing["tools"]
     ]
-    shaped.append(_in_format(provider[terminal["name"]], terminal["description"], _NO_ARGUMENTS, fmt))
-    return {"format": fmt, "tools": shaped, "terminal_tool": {**terminal, "name": provider[terminal["name"]]}}
+    shaped.append(
+        _in_format(
+            provider[terminal["name"]], terminal["description"], _NO_ARGUMENTS, fmt
+        )
+    )
+    return {
+        "format": fmt,
+        "tools": shaped,
+        "terminal_tool": {**terminal, "name": provider[terminal["name"]]},
+    }
 
 
 def _ors_tools_response(tools: Sequence[PublicTool]) -> dict[str, Any]:
@@ -473,7 +507,10 @@ def terminal_output(
     """
     metadata: dict[str, Any] = {
         # How the episode stopped (completed, step_limit, customer_done, ...), apart from its verdict.
-        GRADING_FIELD: {**grading_status(decision), **({"ended": ended} if ended else {})}
+        GRADING_FIELD: {
+            **grading_status(decision),
+            **({"ended": ended} if ended else {}),
+        }
     }
     if simulator_tokens is not None:
         metadata[USAGE_FIELD] = {"action": "text_call", "amount": int(simulator_tokens)}
@@ -602,7 +639,10 @@ def _finish(
     decision = grade(episode) or _UNGRADED
     session.finished = True
     return terminal_output(
-        decision, blocks, ended=getattr(ended, "value", ended), simulator_tokens=_simulator_tokens(episode)
+        decision,
+        blocks,
+        ended=getattr(ended, "value", ended),
+        simulator_tokens=_simulator_tokens(episode),
     )
 
 
