@@ -553,3 +553,39 @@ def test_delete_releases_the_world_once_and_keeps_only_the_id() -> None:
     assert released == ["world"]
     assert episode.observe().closed
     assert store.get(session.sid).episode is None
+
+
+# --- usage, for billing ------------------------------------------------------------------
+
+
+class _MeteredCustomer:
+    """A person whose model use the episode can read, as StageCustomer exposes it."""
+
+    simulator_tokens = (120, 30)
+
+    def opening(self) -> str:
+        return "I want a refund."
+
+    def reply(self, agent_text: str) -> str:
+        return "[DONE]"
+
+    def close(self) -> None:
+        pass
+
+
+def test_the_terminal_result_carries_the_customers_tokens_for_billing() -> None:
+    store = SessionStore()
+    session = _new(store)
+    episode = Episode(
+        episode_id="ep-1", prompt="Refund.", door=_Door(), catalogue=_Catalogue(), customer=_MeteredCustomer()  # type: ignore[arg-type]
+    )
+    create_episode(session, episode)
+    metadata = _result(_terminal(session))["output"]["metadata"]
+    assert metadata["futureagi_usage"] == {"action": "text_call", "amount": 150}
+
+
+def test_an_episode_without_a_customer_reports_no_usage() -> None:
+    store = SessionStore()
+    session = _new(store)
+    create_episode(session, _episode())
+    assert "futureagi_usage" not in _result(_terminal(session))["output"]["metadata"]

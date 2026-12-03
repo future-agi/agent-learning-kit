@@ -51,6 +51,12 @@ class StageCustomer:
         stage = customer_stage(scenario, contract, world_root=world_root, model=model)
         return cls(stage, scenario.instruction)
 
+    @property
+    def simulator_tokens(self) -> tuple[int, int]:
+        """The person's model use so far, (input, output): billed as a chat call's is."""
+        tokens = getattr(self._stage, "simulator_tokens", (0, 0)) or (0, 0)
+        return int(tokens[0] or 0), int(tokens[1] or 0)
+
     def opening(self) -> str:
         if self._closed:
             raise RuntimeError("this customer is closed")

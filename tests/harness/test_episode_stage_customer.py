@@ -215,3 +215,10 @@ def test_an_episode_that_fails_releases_the_customers_thread() -> None:
     assert episode.observe().end_reason is EndReason.FAILED
     assert len(_loop_threads()) == before
     assert stage.exited == 1
+
+
+def test_the_customers_tokens_are_the_stages_and_zero_when_it_counts_none() -> None:
+    stage = _Stage("Hi.")
+    stage.simulator_tokens = (40, 12)
+    assert StageCustomer(stage, INSTRUCTION).simulator_tokens == (40, 12)
+    assert StageCustomer(_Stage("Hi."), INSTRUCTION).simulator_tokens == (0, 0)

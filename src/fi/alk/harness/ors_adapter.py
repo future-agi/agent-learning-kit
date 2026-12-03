@@ -54,6 +54,9 @@ CHUNK_BYTES = 4096
 
 # Our extension, named so it is obviously not the standard's.
 GRADING_FIELD = "futureagi_grading"
+# Our extension on the terminal result: what the episode used, for the platform to bill as it bills a
+# chat simulation (`text_call`, amount = the simulated people's tokens).
+USAGE_FIELD = "futureagi_usage"
 
 # The terminal tool a client calls to end a rollout. Not in the model-visible `tools` list; it is
 # advertised only as `terminal_tool`. `terminal_tool_name` keeps it clear of any published tool.
@@ -430,25 +433,34 @@ def terminal_output(
     blocks: Sequence[Mapping[str, Any]] = (),
     *,
     ended: str | None = None,
+    simulator_tokens: int | None = None,
 ) -> dict[str, Any]:
     """The terminal tool's result: the reward, `finished`, and what the reward means.
 
     `reward` is null for an ungraded trial. A client reading only the standard's fields sees
     that null and nothing more, so `futureagi_grading` in `metadata` is what tells it whether to
-    keep the sample.
+    keep the sample. `futureagi_usage` says what the episode used, when it is known.
     """
+    metadata: dict[str, Any] = {
+        # How the episode stopped (completed, step_limit, customer_done, ...), apart from its verdict.
+        GRADING_FIELD: {**grading_status(decision), **({"ended": ended} if ended else {})}
+    }
+    if simulator_tokens is not None:
+        metadata[USAGE_FIELD] = {"action": "text_call", "amount": int(simulator_tokens)}
     return run_tool_success(
         [dict(block) for block in blocks],
-        # How the episode stopped (completed, step_limit, customer_done, ...), apart from its verdict.
-        metadata={
-            GRADING_FIELD: {
-                **grading_status(decision),
-                **({"ended": ended} if ended else {}),
-            }
-        },
+        metadata=metadata,
         reward=reward_for(decision),
         finished=True,
     )
+
+
+def _simulator_tokens(episode: Episode) -> int | None:
+    """The simulated customer's model use over the episode, or None with no customer."""
+    tokens = getattr(getattr(episode, "customer", None), "simulator_tokens", None)
+    if tokens is None:
+        return None
+    return int(tokens[0] or 0) + int(tokens[1] or 0)
 
 
 def call_events(
@@ -546,7 +558,9 @@ def _finish(
     ended = episode.freeze().end_reason
     decision = grade(episode) or _UNGRADED
     session.finished = True
-    return terminal_output(decision, blocks, ended=getattr(ended, "value", ended))
+    return terminal_output(
+        decision, blocks, ended=getattr(ended, "value", ended), simulator_tokens=_simulator_tokens(episode)
+    )
 
 
 def _emit(encoded: str) -> Iterator[str]:
