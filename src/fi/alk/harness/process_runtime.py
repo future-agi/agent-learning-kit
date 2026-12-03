@@ -2364,13 +2364,19 @@ def record_port_leaf(port: int, leaf_path: Path | None, handle: Any = None) -> N
     )
 
 
-def release_port_leaf(port: int, leaf_path: Path | None) -> None:
-    """Mark the world process on `port` (started in `leaf_path`) as torn down: whatever still holds the port
-    afterwards outlived its teardown. An entry since rewritten by another start is left alone."""
+def release_port_leaf(port: int, leaf_path: Path | None, handle: Any = None) -> None:
+    """Mark the world process on `port` (started in `leaf_path`, or as `handle`) as torn down: whatever still
+    holds the port afterwards outlived its teardown. An entry since rewritten by another start is left alone.
+
+    A stopped process's handle has dropped its leaf (`wait` closes it), so the start is matched by its handle
+    first and the leaf it was recorded with is used."""
     leaf = str(leaf_path) if leaf_path is not None else None
     with _STARTED_HERE_LOCK:
         started = _STARTED_HERE.get(port)
-        if started is not None and started.leaf == leaf:
+        if started is not None and (
+            (handle is not None and started.handle is handle) or started.leaf == leaf
+        ):
+            leaf = started.leaf
             del _STARTED_HERE[port]
     entry = _registry_entry(port)
     if entry is None or entry.get("leaf") != leaf or entry.get("owner") != os.getpid():
@@ -2585,7 +2591,7 @@ def _release_world_ports(handles: dict[str, "SpawnedWorldProcess"]) -> None:
             continue
         # This pass let the world go: whatever still holds its port from here on is a leftover.
         leaf = getattr(getattr(spawned, "handle", None), "leaf", None)
-        release_port_leaf(port, leaf.path if leaf is not None else None)
+        release_port_leaf(port, leaf.path if leaf is not None else None, getattr(spawned, "handle", None))
         try:
             claim_world_port(port, process_name=name, world_index=world_index)
         except ProcessRuntimeError as exc:

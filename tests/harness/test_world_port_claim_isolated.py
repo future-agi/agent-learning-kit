@@ -22,6 +22,7 @@ import socket
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -589,3 +590,20 @@ def test_a_real_spawn_records_its_start_and_its_teardown_releases_it(
         is True
     )
     assert port not in process_runtime._STARTED_HERE
+
+
+def test_a_teardown_releases_a_world_whose_stopped_handle_dropped_its_leaf(
+    sandbox: dict, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A real handle closes its leaf once its process has exited (`wait`), before the teardown releases the port.
+    leaf = _leaf(sandbox, os.getpid())
+    handle = _Handle(running=False)
+    handle.leaf = SimpleNamespace(path=leaf)
+    record_port_leaf(PORT, leaf, handle)
+    handle.leaf = None
+    monkeypatch.setattr(process_runtime, "claim_world_port", lambda *_args, **_kwargs: None)
+
+    process_runtime._release_world_ports({"agent": SimpleNamespace(port=PORT, world_index=0, handle=handle)})
+
+    assert _read(sandbox)["released"] is True
+    assert PORT not in process_runtime._STARTED_HERE
