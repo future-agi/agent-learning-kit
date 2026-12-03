@@ -1337,7 +1337,9 @@ def clone_provider_target(
 # Waits before the second and third try of a cleanup DELETE that failed for a reason that can
 # pass (rate limit, provider 5xx, timeout, connection error).
 _CLEANUP_RETRY_DELAYS_SECONDS = (1.0, 2.0)
-_TRANSIENT_HTTP_STATUS = re.compile(r"\bHTTP (?:429|5\d\d)\b")
+# The status `_request_json` puts at the start of a provider's error answer. Read only there:
+# the rest of the message is up to 512 bytes of the provider's own body, which can say anything.
+_PROVIDER_HTTP_STATUS = re.compile(r"provider_api_error: \w+ returned HTTP (\d{3})\b")
 # A cleanup DELETE waits less than an import request: cleanup runs inside the run's flush window.
 _CLEANUP_REQUEST_TIMEOUT_SECONDS = 10.0
 _NOT_TRIED_BEFORE_DEADLINE = "not tried before the cleanup deadline"
@@ -1351,11 +1353,16 @@ def _cleanup_request_json(
     )
 
 
-def _transient_cleanup_error(exc: ProviderImportError) -> bool:
-    message = str(exc)
-    return message.startswith("provider_api_unavailable") or bool(
-        _TRANSIENT_HTTP_STATUS.search(message)
-    )
+def _provider_http_status(message: str) -> int | None:
+    matched = _PROVIDER_HTTP_STATUS.match(message)
+    return int(matched.group(1)) if matched else None
+
+
+def _transient_cleanup_error(message: str) -> bool:
+    if message.startswith("provider_api_unavailable:"):
+        return True
+    status = _provider_http_status(message)
+    return status is not None and (status == 429 or 500 <= status <= 599)
 
 
 def _cleanup_path(spec: ProviderImportSpec, resource: ProviderResource) -> str | None:
@@ -1423,11 +1430,11 @@ def destroy_imported_target(
             try:
                 request("DELETE", url, api_key, None)
             except ProviderImportError as exc:
-                if "HTTP 404" in str(exc):
+                message = str(exc)
+                if _provider_http_status(message) == 404:
                     errors.pop(id(resource), None)
                     continue
-                message = str(exc)
-                transient = _transient_cleanup_error(exc)
+                transient = _transient_cleanup_error(message)
             except Exception as exc:  # noqa: BLE001 - one failed delete never stops the others
                 transient = isinstance(exc, (OSError, HTTPException))
                 message = (

@@ -1186,3 +1186,63 @@ def test_cleanup_without_retry_tries_each_resource_once() -> None:
 
     assert deletes == ["https://api.vapi.ai/assistant/a1"]
     assert waits == []
+
+
+def _provider_answers(
+    monkeypatch: pytest.MonkeyPatch, status: int, body: bytes
+) -> list[str]:
+    """Every DELETE goes through the real request code and gets this error answer."""
+    tries: list[str] = []
+
+    def urlopen(request, timeout):
+        tries.append(request.full_url)
+        raise HTTPError(request.full_url, status, "error", {}, BytesIO(body))
+
+    monkeypatch.setattr(provider_import, "urlopen", urlopen)
+    return tries
+
+
+@pytest.mark.parametrize(
+    ("status", "tries", "waits"),
+    [(403, 1, []), (500, 3, [1.0, 2.0])],
+    ids=["refused", "provider-error"],
+)
+def test_a_provider_body_that_says_404_never_counts_as_deleted(
+    monkeypatch: pytest.MonkeyPatch, status: int, tries: int, waits: list[float]
+) -> None:
+    # Only the status the request code puts first is read: the provider's body after it is
+    # its own text, and here it names a 404 and a 503 the DELETE itself did not get.
+    sent = _provider_answers(
+        monkeypatch,
+        status,
+        b'{"message":"upstream returned HTTP 404 for /assistant/a1, then HTTP 503"}',
+    )
+    slept: list[float] = []
+
+    with pytest.raises(ProviderCleanupIncomplete) as raised:
+        destroy_imported_target(
+            _vapi_spec(),
+            receipt=_clone_receipt("vapi", ("assistant", "a1"), [("assistant", "a1")]),
+            api_key="vapi-secret",
+            sleep=slept.append,
+        )
+
+    assert sent == ["https://api.vapi.ai/assistant/a1"] * tries
+    assert slept == waits
+    assert [resource.id for resource in raised.value.remaining] == ["a1"]
+    assert f"HTTP {status}" in str(raised.value)
+
+
+def test_a_provider_404_still_counts_as_deleted(monkeypatch: pytest.MonkeyPatch) -> None:
+    sent = _provider_answers(monkeypatch, 404, b'{"message":"Not Found"}')
+    slept: list[float] = []
+
+    destroy_imported_target(
+        _vapi_spec(),
+        receipt=_clone_receipt("vapi", ("assistant", "a1"), [("assistant", "a1")]),
+        api_key="vapi-secret",
+        sleep=slept.append,
+    )
+
+    assert sent == ["https://api.vapi.ai/assistant/a1"]
+    assert slept == []

@@ -7959,9 +7959,13 @@ _PUBLIC_URL_MAX_TTL_SECONDS = 86400
 # The most one provider cleanup pass spends sending deletes: the worlds' clones within the
 # first, and what earlier passes left (already retried, so tried once) within the second. A
 # delete already sent may run up to its 10 s request timeout past either. A stopped run makes
-# two passes, ahead of its terminal and then in close(), whose leftovers-only pass is the short
-# one: at most about 30 + 20 s of the 90 s best-effort share of the 120 s flush window, so close()
-# still has time to stop the processes and upload their logs during a provider outage.
+# two passes, ahead of its terminal and then in close(); for imported clones close()'s is the
+# short, leftovers-only one: at most about 30 + 20 s of the 90 s best-effort share of the 120 s
+# flush window, so close() still has time to stop the processes and upload their logs during a
+# provider outage. A repository lifecycle target's destroy command is only kept from starting
+# once the first has passed (the target is named as left over and stays recorded for the next
+# pass); one already started runs to its own timeout from alk.yaml (120 s unless set, at most
+# 1800 s), which neither bounds.
 _PROVIDER_CLEANUP_PASS_SECONDS = 20.0
 _PROVIDER_CLEANUP_RETRY_SECONDS = 10.0
 
@@ -8102,6 +8106,12 @@ class ProcessRuntimeProvider:
         self._provider_cleanup_pending: list[
             tuple[int, ProviderImportSpec, ProviderProvisionReceipt]
         ] = []
+        # Repository lifecycle targets not known to be deleted, as ``w<world> <kind> <id>``:
+        # a destroy command that failed, including on a world rebuilt mid-run, or one a pass
+        # deadline kept from starting. Each later pass names them. Only report entries: a failed
+        # destroy is not run again, since a rebuilt world's provision writes its own context and
+        # receipt into the same folder. Cleared by `close()`.
+        self._provider_lifecycle_left: list[str] = []
 
         # C2 §1 rule 3 / §2 / §4 provider-instance state (per attempt): the effective ceiling
         # latch (monotone non-increasing), the degrade ledger, the in-memory retained scan
@@ -9090,10 +9100,15 @@ class ProcessRuntimeProvider:
 
     def _destroy_provider_target(
         self, world_index: int, *, deadline: float | None = None
-    ) -> list[str]:
-        """Delete one world's provider target. Returns, as ``w<world> <kind> <id>``, a
-        repository lifecycle target its destroy command failed to delete; what an imported
-        clone's cleanup left is kept in `_provider_cleanup_pending` instead, for the next pass.
+    ) -> None:
+        """Delete one world's provider target.
+
+        What an imported clone's cleanup left is kept in `_provider_cleanup_pending`, for the
+        next pass to delete. A repository lifecycle target its destroy command did not delete
+        is kept in `_provider_lifecycle_left`, for the next pass to name. One whose destroy
+        command ``deadline`` kept from starting is named there too, and stays recorded as the
+        world's for the next pass to destroy (a stopped run's close(), say); a bundle-digest
+        rebuild drops that record and the folder its destroy reads, so then it is only named.
         """
         if deadline is None:
             deadline = time.monotonic() + _PROVIDER_CLEANUP_PASS_SECONDS
@@ -9108,7 +9123,7 @@ class ProcessRuntimeProvider:
                     "provider cleanup skipped for world %s: no recorded clone",
                     world_index,
                 )
-            return []
+            return
         if import_spec is not None:
             clones = _recorded_clones(receipt, context, import_spec)
             if clones is None:
@@ -9117,7 +9132,7 @@ class ProcessRuntimeProvider:
                     "clone made by this run",
                     world_index,
                 )
-                return []
+                return
             try:
                 destroy_imported_target(
                     import_spec,
@@ -9141,20 +9156,38 @@ class ProcessRuntimeProvider:
                     type(exc).__name__,
                     exc,
                 )
-            return []
+            return
         if spec is None:
-            return []
-        left = [f"w{world_index} {receipt.target.kind} {receipt.target.id}"]
-        process_name = spec.process or self._manifest.runtime.control_service
-        lifecycle_directory = (
-            self._context.work_directory / "provider" / f"w{world_index}"
-        )
-        process = next(
-            entry for entry in self._manifest.processes if entry.name == process_name
-        )
+            return
+        target = f"w{world_index} {receipt.target.kind} {receipt.target.id}"
+        # An earlier pass may have named it: below it is either deleted or named again, once.
+        self._provider_lifecycle_left = [
+            entry for entry in self._provider_lifecycle_left if entry != target
+        ]
+        if time.monotonic() >= deadline:
+            # The destroy command runs to its own timeout from alk.yaml, which the pass deadline
+            # cannot cut short once it has started: past the deadline it is not started. The
+            # target stays recorded as the world's, for the next pass to destroy.
+            self._provider_receipts[world_index] = receipt
+            self._provider_contexts[world_index] = context
+            self._provider_lifecycle_left.append(target)
+            logger.warning(
+                "provider cleanup for world %s left for the next pass: the cleanup pass "
+                "deadline has passed",
+                world_index,
+            )
+            return
+        deleted = False
         try:
             # Inside the try: teardown goes on to stop the world's processes whatever the
             # lifecycle user left in its folder.
+            process_name = spec.process or self._manifest.runtime.control_service
+            lifecycle_directory = (
+                self._context.work_directory / "provider" / f"w{world_index}"
+            )
+            process = next(
+                entry for entry in self._manifest.processes if entry.name == process_name
+            )
             invocation = build_lifecycle_invocation(
                 command=spec.destroy,
                 source_directory=build_tree_dir(self._context.work_directory, process_name),
@@ -9182,13 +9215,17 @@ class ProcessRuntimeProvider:
                     world_index,
                     returncode,
                 )
-                return left
+            else:
+                deleted = True
         except (ProviderLifecycleError, OSError) as exc:
             # OSError: what the lifecycle user left where the harness writes its log or hands
             # the folder over (a folder named destroy.log, say).
             logger.error("provider cleanup failed for world %s: %s", world_index, exc)
-            return left
-        return []
+        finally:
+            if not deleted:
+                # Also when an error goes on past here: a world rebuilt mid-run drops its
+                # receipt now, and only this list still names the target.
+                self._provider_lifecycle_left.append(target)
 
     def _keep_for_cleanup(
         self,
@@ -9250,10 +9287,12 @@ class ProcessRuntimeProvider:
 
     def _destroy_provider_targets_sync(self) -> list[str]:
         """Delete every world's provider target, then try again what an earlier pass left,
-        sending no delete past `_PROVIDER_CLEANUP_PASS_SECONDS` from the start, nor a retry
-        past `_PROVIDER_CLEANUP_RETRY_SECONDS` from when the retries start.
+        sending no delete and starting no repository lifecycle destroy command past
+        `_PROVIDER_CLEANUP_PASS_SECONDS` from the start, nor a retry past
+        `_PROVIDER_CLEANUP_RETRY_SECONDS` from when the retries start.
 
-        Returns the provider resources still not deleted, as ``w<world> <kind> <id>``.
+        Returns the provider resources still not deleted, as ``w<world> <kind> <id>``,
+        repository lifecycle targets an earlier pass or a world rebuild left included.
         """
         deadline = time.monotonic() + _PROVIDER_CLEANUP_PASS_SECONDS
         earlier, self._provider_cleanup_pending = self._provider_cleanup_pending, []
@@ -9262,9 +9301,7 @@ class ProcessRuntimeProvider:
             for world_index in list(self._provider_receipts):
                 recorded = self._provider_receipts.get(world_index)
                 try:
-                    left.extend(
-                        self._destroy_provider_target(world_index, deadline=deadline)
-                    )
+                    self._destroy_provider_target(world_index, deadline=deadline)
                 except Exception as exc:  # noqa: BLE001 - one world never stops the others
                     logger.error(
                         "provider cleanup failed for world %s: %s: %s",
@@ -9285,14 +9322,20 @@ class ProcessRuntimeProvider:
         finally:
             # Whatever an error stopped the retry short of is still owed a delete.
             self._provider_cleanup_pending.extend(earlier)
-        return [
-            *left,
-            *(
-                f"w{world_index} {resource.kind} {resource.id}"
-                for world_index, _spec, receipt in self._provider_cleanup_pending
-                for resource in receipt.resources
-            ),
-        ]
+        # Once each: a lifecycle target whose destroy raised is in `left` and in the list too.
+        return list(
+            dict.fromkeys(
+                [
+                    *left,
+                    *self._provider_lifecycle_left,
+                    *(
+                        f"w{world_index} {resource.kind} {resource.id}"
+                        for world_index, _spec, receipt in self._provider_cleanup_pending
+                        for resource in receipt.resources
+                    ),
+                ]
+            )
+        )
 
     async def destroy_provider_targets(self) -> list[str]:
         """Delete the provider targets made for this attempt's worlds now, ahead of `close()`.
@@ -9573,6 +9616,7 @@ class ProcessRuntimeProvider:
             logger.warning("process diagnostic enumeration failed; continuing teardown")
 
     def _teardown_world(self, world_index: int) -> None:
+        # What it does not delete is kept for the next cleanup pass to retry or name.
         self._destroy_provider_target(world_index)
         handles = self._world_handles.pop(world_index, {})
         # N12, p6-review-r2 (MINOR): reversed — `handles`' insertion order is `spawn_world`'s own
@@ -9893,6 +9937,7 @@ class ProcessRuntimeProvider:
         # never retries, or reports, the previous job's clones. Cleared here, not in the
         # shared teardown: a bundle-digest rebuild keeps them for the next pass.
         self._provider_cleanup_pending = []
+        self._provider_lifecycle_left = []
         try:
             self._secrets_path.unlink(
                 missing_ok=True

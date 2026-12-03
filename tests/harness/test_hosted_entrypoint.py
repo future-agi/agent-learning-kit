@@ -4434,11 +4434,17 @@ class ProviderCleanupProvisioner(FakeProvisioner):
         self.order.append("pool_closed")
 
 
-async def _run_with_tracked_terminal(harness: Harness, order: list[str]) -> int:
+async def _run_with_tracked_terminal(
+    harness: Harness,
+    order: list[str],
+    on_terminal: Callable[[], None] | None = None,
+) -> int:
     original_emit = he.OutboundAdapter.emit_terminal
 
     async def tracking_emit(self: he.OutboundAdapter, **kwargs: Any) -> bool:
         order.append("terminal_emitted")
+        if on_terminal is not None:
+            on_terminal()
         return await original_emit(self, **kwargs)
 
     he.OutboundAdapter.emit_terminal = tracking_emit  # type: ignore[method-assign]
@@ -4527,6 +4533,104 @@ def test_a_completed_run_still_emits_the_terminal_before_closing_the_pool() -> N
         assert code == he.EXIT_OK
         assert harness.transport.terminal_events()[0]["payload"]["stage"] == "completed"
         assert order == ["terminal_emitted", "pool_closed"]
+
+    asyncio.run(scenario())
+
+
+def _logged(calls: Any) -> list[str]:
+    return [str(call.args[0]) for call in calls.call_args_list if call.args]
+
+
+def test_cancel_sends_the_terminal_when_provider_cleanup_outlasts_its_wait() -> None:
+    # The cleanup is still deleting when its share of the flush window runs out: the canceled
+    # terminal goes out anyway, and the cleanup goes on, shielded, until the pool closes.
+    async def scenario() -> None:
+        order: list[str] = []
+        release = asyncio.Event()
+        scenarios = [
+            FakeScenario("first", "platform-first", [FakeSubGoal("holds", True)]),
+            FakeScenario("second", "platform-second", [FakeSubGoal("holds", True)]),
+        ]
+        harness = _build_harness(
+            scenarios=scenarios, cancel_on_scenario="first", instances=1
+        )
+        harness.deps.flush_window_seconds = 2.0  # waits about 0.75 s for the cleanup
+
+        class SlowCleanupProvisioner(ProviderCleanupProvisioner):
+            async def destroy_provider_targets(self) -> list[str]:
+                async with self._serialized("destroy_provider_targets"):
+                    self.order.append("provider_cleanup_started")
+                    await release.wait()
+                    self.order.append("provider_targets_destroyed")
+                    return ["w0 assistant cloned-1"]
+
+        provisioner = SlowCleanupProvisioner(order)
+        harness.deps.build_provider = lambda _capabilities, _transport: provisioner
+
+        with mock.patch.object(he.logger, "warning", wraps=he.logger.warning) as warned:
+            try:
+                code = await asyncio.wait_for(
+                    _run_with_tracked_terminal(harness, order, on_terminal=release.set),
+                    timeout=30.0,
+                )
+            except asyncio.TimeoutError:
+                pytest.fail("the canceled terminal waited for the provider cleanup to end")
+
+        assert code == he.EXIT_OK
+        terminals = harness.transport.terminal_events()
+        assert len(terminals) == 1
+        assert terminals[0]["payload"]["stage"] == "canceled"
+        assert order == [
+            "provider_cleanup_started",
+            "terminal_emitted",
+            "provider_targets_destroyed",
+            "pool_closed",
+        ]
+        assert provisioner.overlaps == []
+        assert any(
+            "provider target cleanup did not finish" in message for message in _logged(warned)
+        )
+
+    asyncio.run(scenario())
+
+
+def test_cancel_sends_the_terminal_when_provider_cleanup_fails() -> None:
+    async def scenario() -> None:
+        order: list[str] = []
+        scenarios = [
+            FakeScenario("first", "platform-first", [FakeSubGoal("holds", True)]),
+            FakeScenario("second", "platform-second", [FakeSubGoal("holds", True)]),
+        ]
+        harness = _build_harness(
+            scenarios=scenarios, cancel_on_scenario="first", instances=1
+        )
+
+        class FailingCleanupProvisioner(ProviderCleanupProvisioner):
+            async def destroy_provider_targets(self) -> list[str]:
+                async with self._serialized("destroy_provider_targets"):
+                    self.order.append("provider_cleanup_started")
+                    raise RuntimeError("provider cleanup broke")
+
+        provisioner = FailingCleanupProvisioner(order)
+        harness.deps.build_provider = lambda _capabilities, _transport: provisioner
+
+        with mock.patch.object(
+            he.logger, "exception", wraps=he.logger.exception
+        ) as logged_exception:
+            code = await asyncio.wait_for(
+                _run_with_tracked_terminal(harness, order), timeout=30.0
+            )
+
+        assert code == he.EXIT_OK
+        terminals = harness.transport.terminal_events()
+        assert len(terminals) == 1
+        assert terminals[0]["payload"]["stage"] == "canceled"
+        assert order == ["provider_cleanup_started", "terminal_emitted", "pool_closed"]
+        assert provisioner.overlaps == []
+        assert any(
+            "provider target cleanup before the canceled terminal failed" in message
+            for message in _logged(logged_exception)
+        )
 
     asyncio.run(scenario())
 
@@ -4702,6 +4806,8 @@ TESTS = [
     test_cancel_deletes_provider_targets_before_the_canceled_terminal,
     test_cancel_reports_provider_resources_it_could_not_delete_before_the_terminal,
     test_a_completed_run_still_emits_the_terminal_before_closing_the_pool,
+    test_cancel_sends_the_terminal_when_provider_cleanup_outlasts_its_wait,
+    test_cancel_sends_the_terminal_when_provider_cleanup_fails,
     test_world_pool_provider_cleanup_waits_out_a_running_reconcile_and_closes_the_pool,
 ]
 

@@ -7047,6 +7047,83 @@ def test_urls_keep_the_two_hour_lifetime_when_the_attempt_end_is_unknown(
     asyncio.run(provider.close(work_directory=tmp_path))
 
 
+@pytest.mark.parametrize(
+    "from_now",
+    [timedelta(hours=-1), timedelta(minutes=30), timedelta(hours=2) - timedelta(seconds=1)],
+    ids=["already-past", "half-an-hour-left", "just-under-two-hours-left"],
+)
+def test_urls_are_never_asked_for_less_than_two_hours(from_now: timedelta) -> None:
+    provider = _sql_spy_provider(provider_expires_at=datetime.now(timezone.utc) + from_now)
+
+    assert provider._public_url_ttl_seconds() == 7200
+
+
+def _counting_lifecycle_run(
+    destroys: list[list[str]], *, exit_code: int = 0
+) -> Callable[..., subprocess.CompletedProcess]:
+    def lifecycle_run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess:
+        if argv[-1] == "destroy":
+            destroys.append(list(argv))
+            return subprocess.CompletedProcess(argv, exit_code, stdout="", stderr="")
+        return _nested_receipt_run(argv, **kwargs)
+
+    return lifecycle_run
+
+
+def test_a_lifecycle_destroy_is_not_started_past_the_pass_deadline_and_kept_for_the_next(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    destroys: list[list[str]] = []
+    provider, manifest, source, bundle_dir = _lifecycle_provider(
+        tmp_path, _counting_lifecycle_run(destroys), "provider-target.json"
+    )
+    _provision_one(provider, manifest, source, bundle_dir, tmp_path)
+    pass_seconds = pr._PROVIDER_CLEANUP_PASS_SECONDS
+    # A pass whose deadline has already passed when it reaches the world.
+    monkeypatch.setattr(pr, "_PROVIDER_CLEANUP_PASS_SECONDS", -1.0)
+
+    left = asyncio.run(provider.destroy_provider_targets())
+
+    # The repository's destroy command runs to its own timeout once started, so it is not.
+    assert destroys == []
+    assert left == ["w0 assistant asst-test"]
+    assert 0 in provider._provider_receipts
+
+    monkeypatch.setattr(pr, "_PROVIDER_CLEANUP_PASS_SECONDS", pass_seconds)
+    caplog.clear()
+    asyncio.run(provider.close(work_directory=tmp_path))
+
+    # The next pass destroys it, once, and it is no longer named as left over.
+    assert len(destroys) == 1
+    assert "provider_cleanup_incomplete" not in caplog.text
+
+
+def test_a_lifecycle_target_a_world_rebuild_failed_to_destroy_is_named_by_the_next_pass(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    destroys: list[list[str]] = []
+    provider, manifest, source, bundle_dir = _lifecycle_provider(
+        tmp_path, _counting_lifecycle_run(destroys, exit_code=1), "provider-target.json"
+    )
+    _provision_one(provider, manifest, source, bundle_dir, tmp_path)
+
+    provider._teardown_world(0)  # as a mid-run rebuild of the world does
+
+    assert len(destroys) == 1
+    assert provider._provider_receipts == {}
+    # Named, not destroyed again: a rebuilt world's provision reuses the folder its destroy reads.
+    assert asyncio.run(provider.destroy_provider_targets()) == ["w0 assistant asst-test"]
+    assert len(destroys) == 1
+
+    asyncio.run(provider.close(work_directory=tmp_path))
+
+    assert len(destroys) == 1
+    assert "w0 assistant asst-test" in caplog.text
+    assert "provider_cleanup_incomplete" in caplog.text
+
+
 def test_provision_fixed_port_at_w1_records_no_degrade(tmp_path: Path) -> None:
     """`fixed_port` forces `effective_instances=1` regardless of `instances` —
     at `instances=1` that's not a degrade, since requested==effective already. A prior bug copied

@@ -2657,7 +2657,9 @@ async def run_job(
         no wait for this guest to close its pool, so the provider targets this run made in the
         customer's provider account are deleted first. Bounded to half of what is left of the
         best-effort share of the flush window; the terminal goes out whatever happens here.
-        What could not be deleted is logged and sent as a log event ahead of the terminal."""
+        When the cleanup ends in time, what it could not delete is logged and sent as a log
+        event ahead of the terminal; when it times out or fails, only that is logged here, and
+        the pool's close names what is still left in its own log."""
         if pool is None:
             return
         adapter.arm_flush_window()
