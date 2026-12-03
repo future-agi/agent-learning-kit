@@ -9,6 +9,12 @@ All notable release changes for Agent Learning Kit are tracked here.
   wrongly typed argument is refused with the reason, and nothing runs; the terminal result says how
   the episode ended (`ended`); and `fi.alk.trainer` waits out a full organization (429 with
   `Retry-After`) and adds `start_run` and `run_episodes` for "train my model".
+- RL tool listings come in `openai`, `anthropic` or `mcp` shape on request (`?format=`, or
+  `episode.tools(format=...)`); an unknown format is refused with the supported ones listed. In the
+  OpenAI and Anthropic shapes a tool name outside `[A-Za-z0-9_-]{1,64}` is given a name the provider
+  accepts, and a call with that name runs the tool it stands for. Every result carries
+  `futureagi_usage`, the simulated customer's tokens so far, for billing as a chat call; an
+  organization out of credits stops `fi.alk.trainer` at once with `out_of_credits`.
 - A voice agent's built-in suite evals now send `agent_prompt` only when the contract save copied the
   agent's instructions whole (the new `system_prompt_copied`): the lines the reading named in the
   source, as written, or a provider agent's whole prompt from its own definition. The provider's
