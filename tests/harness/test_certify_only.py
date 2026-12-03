@@ -1845,12 +1845,13 @@ def test_a_certificate_the_gate_refuses_fails_reuse_with_a_named_error(
     _hosted(tmp_path, monkeypatch, _argv(source, authoring, job_path, tmp_path / "bundle"))
     job = HarnessJob.model_validate_json(job_path.read_text())
 
-    with pytest.raises(bundle_author.BundleAuthorError) as raised:
+    from fi.alk.harness.certification import CertificationGateError
+
+    with pytest.raises(CertificationGateError) as raised:
         bundle_author._reuse_certified_bundle(
             source=source, job=job, authoring=authoring, output=tmp_path / "again"
         )
 
-    assert str(raised.value).startswith(
-        "certified_bundle_refused: certification_incomplete"
-    )
+    # The code is what the hosted entrypoint reports as the build's failure (`_SECTION_2E_CODES`).
+    assert raised.value.code == "certification_incomplete"
     assert "world_isolation" in str(raised.value)
