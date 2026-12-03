@@ -484,3 +484,17 @@ def test_closing_the_provider_closes_every_world_s_browser(
     provider, _, made, _ = _browser_provider(tmp_path, monkeypatch)
     asyncio.run(provider.close(work_directory=tmp_path))
     assert made and all(browser.closed for browser in made)
+
+
+def test_closing_the_provider_closes_each_browser_before_the_worlds_folders_go(
+    tmp_path, monkeypatch
+) -> None:
+    provider, _, made, _ = _browser_provider(tmp_path, monkeypatch)
+    worlds = tmp_path / "worlds"
+    assert made and worlds.is_dir()
+    seen: list[bool] = []
+    for browser in made:
+        browser.close = lambda: seen.append(worlds.is_dir())
+    asyncio.run(provider.close(work_directory=tmp_path))
+    assert seen == [True] * len(made)
+    assert not worlds.exists()
