@@ -83,17 +83,18 @@ def named_secret(key: str, value: str | float) -> bool:
     """Whether the cleaner masks `value` because of the name it is written under: written as
     `{"<key>": "<value>"}` (a number unquoted) and cleaned, the value's place holds more masking
     than the value cleaned alone (the URL step, keys by shape) would give it."""
-    pair = json.dumps({key: value}, ensure_ascii=False)
-    cleaned = _redact_text(pair, [], [])
-    if cleaned == pair:
-        return False
     if isinstance(value, str):
+        pair = json.dumps({key: value}, ensure_ascii=False)
         alone = json.dumps(_redact_text(value, [], []), ensure_ascii=False)[1:-1]
         opening, closing = json.dumps({key: ""}, ensure_ascii=False)[:-2], '"}'
     else:
-        written = json.dumps(value)
+        written = _number_text(value)
         alone = _redact_text(written, [], [])
-        opening, closing = pair[: -len(written) - 1], "}"
+        opening, closing = json.dumps({key: 0}, ensure_ascii=False)[:-2], "}"
+        pair = opening + written + closing
+    cleaned = _redact_text(pair, [], [])
+    if cleaned == pair:
+        return False
     if cleaned.startswith(opening) and cleaned.endswith(closing):
         return cleaned[len(opening) : -len(closing)] != alone
     # The name itself was masked: the value is masked where it is gone from the pair.
@@ -177,19 +178,41 @@ def _no_repeats(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return dict(pairs)
 
 
-def _loads(text: str) -> Any:
+class _Written(float):
+    """A number read as a float, with the digits it was written in: a float keeps 17 of them."""
+
+    __slots__ = ("text",)
+    text: str
+
+
+def _written(text: str) -> _Written:
+    number = _Written(text)
+    number.text = text
+    return number
+
+
+def _loads(text: str, secrets: tuple[str, ...] = ()) -> Any:
     """`json.loads`, raising `ValueError` where an object repeats a name: such text is cleaned as
-    text, so the value parsing would drop is cleaned too."""
-    return json.loads(text, object_pairs_hook=_no_repeats)
+    text, so the value parsing would drop is cleaned too. Where a declared value is all digits, a
+    float keeps the digits it was written in, so the value is found in them."""
+    exact = any(secret.isdigit() for secret in secrets)
+    return json.loads(
+        text, object_pairs_hook=_no_repeats, parse_float=_written if exact else None
+    )
 
 
-def _json_inside(text: str) -> Any:
+def _number_text(number: float) -> str:
+    """A number as it was written, where that is known, or as JSON writes it."""
+    return getattr(number, "text", None) or json.dumps(number)
+
+
+def _json_inside(text: str, secrets: tuple[str, ...]) -> Any:
     """The object or list a string holds as JSON, or None."""
     start = text.lstrip()[:1]
     if start not in ("{", "["):
         return None
     try:
-        inner = _loads(text)
+        inner = _loads(text, secrets)
     except ValueError:
         return None
     return inner if isinstance(inner, (dict, list)) else None
@@ -221,7 +244,7 @@ def _walk(
         if named and node and named_secret(key, node):
             hits.append("named value")
             return secret_shapes.REDACTED
-        inner = _json_inside(node)
+        inner = _json_inside(node, secrets)
         if inner is not None:
             walked = _walk(inner, secrets, named, key, hits, numbers=numbers)
             return node if walked is inner else _dumped_like(walked, node)
@@ -281,7 +304,7 @@ def _number(
     if key and named_secret(key, number):
         hits.append("named value")
         return secret_shapes.REDACTED
-    text = json.dumps(number)
+    text = _number_text(number)
     masked = redact_outbound_text(text, secrets, hits=hits)
     return number if masked == text else masked
 
@@ -296,7 +319,7 @@ def _tool_trace(text: str, secrets: tuple[str, ...], hits: _Hits) -> str:
         if not line.strip():
             continue
         try:
-            parsed = _loads(line)
+            parsed = _loads(line, secrets)
         except ValueError:
             lines[at] = _value(line, secrets, hits)
             continue
@@ -314,7 +337,7 @@ def _document(
 
     def handle(text: str, secrets: tuple[str, ...], hits: _Hits) -> str:
         try:
-            parsed = _loads(text)
+            parsed = _loads(text, secrets)
         except ValueError:
             return _value(text, secrets, hits)
         if not isinstance(parsed, dict):
@@ -396,7 +419,7 @@ def _trace(text: str, secrets: tuple[str, ...], hits: _Hits) -> str:
     """A failure trace's content is the agent SDK's, not the kit's: its calls can sit under any
     name, so both rules run on every string and number."""
     try:
-        parsed = _loads(text)
+        parsed = _loads(text, secrets)
     except ValueError:
         return _value(text, secrets, hits)
     walked = _walk(parsed, secrets, True, "", hits, numbers=True)
