@@ -2366,6 +2366,8 @@ def claim_world_port(
     port waited for; any other holder is named in a clear error instead of an opaque bind failure.
     """
     if not _port_listening(port):
+        # One line per start, so a run's log shows every world process got its port.
+        logger.info("port claim: %s in world %s on port %s: free", process_name, world_index, port)
         return
 
     def _freed() -> bool:
