@@ -1472,9 +1472,9 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
         1, _READS + " (its digest); copies another artifact"),
     ("fi.alk.harness.bundle_author_v2", "_reuse_certified_bundle", "shutil.copytree"): (
         1, _READS + " (its digest); copies a bundle folder"),
-    ("fi.alk.harness.cli", "_auto", "_write_adjustment_status"): (2, _READS + " (the status)"),
-    ("fi.alk.harness.cli", "_auto", "seal_artifacts"): (1, _READS + " (the seal)"),
-    ("fi.alk.harness.cli", "_auto", "write_text"): (1, _READS + " (job.json)"),
+    ("fi.alk.harness.cli", "_auto_stages", "_write_adjustment_status"): (2, _READS + " (the status)"),
+    ("fi.alk.harness.cli", "_auto_stages", "seal_artifacts"): (1, _READS + " (the seal)"),
+    ("fi.alk.harness.cli", "_auto_stages", "write_text"): (1, _READS + " (job.json)"),
     ("fi.alk.harness.compose_integration", "validate_native", "_freeze_certified_bundle"): (
         1, _READS + " (the frozen bundle)"),
     ("fi.alk.harness.compose_integration", "validate_native", "_probe_runtime_readiness"): (
@@ -1605,9 +1605,9 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
         1, _TRACE),
     ("fi.alk.harness.chat_call_runner", "handler_child_at", "start_handler_child"): (
         1, "makes the handler child's own scratch folder and log, not the contract"),
-    ("fi.alk.harness.cli", "_auto", "refuse_saved_contract"): (
+    ("fi.alk.harness.cli", "_auto_stages", "refuse_saved_contract"): (
         1, "writes the build's failure file when the agent needs an environment the job lacks"),
-    ("fi.alk.harness.cli", "_auto", "save_session"): (
+    ("fi.alk.harness.cli", "_auto_stages", "save_session"): (
         1, "sessions.save writes the session's own record (META)"),
     ("fi.alk.harness.compose_integration", "compile_bundle", "select_runtime"): (
         1, _TEMP_COMPOSE),
@@ -1634,6 +1634,19 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
         1, "writes the job state and worker.log, and copies the environment bundle as written"),
     ("fi.alk.harness.tools", "contract_tools.submit_contract", "write_failure_file"): (
         1, "writes the stage's failure file, not the contract"),
+    # Recording a run and the platform round trip (TH-11282) write their own files, never a contract.
+    ("fi.alk.harness.cli", "_auto_stages", "record_run"): (
+        1, "sessions.record_run writes the session's own record (session.json)"),
+    ("fi.alk.harness.hosted_agent_reading", "_read", "main"): (
+        1, "runs the understand stage through cli.main, whose contract goes through write_contract"),
+    ("fi.alk.harness.submit", "_upload_bundle", "Path.open"): (
+        1, "reads contract.json and the other authoring inputs into the upload archive"),
+    ("fi.alk.harness.submit", "submit", "Path.replace"): (
+        1, "publishes the staged download folder of a platform run, which holds no contract"),
+    ("fi.alk.harness.submit", "submit", "_download"): (
+        1, "writes a platform run's results, transcripts and job.json, not the contract"),
+    ("fi.alk.harness.submit", "submit", "record_run"): (
+        1, "sessions.record_run writes the session's own record (session.json)"),
 }
 
 
