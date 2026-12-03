@@ -17,6 +17,7 @@ import os
 import random
 import threading
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -25,7 +26,7 @@ import lane_fixture as fixture
 from fi.alk.harness import lane_releases
 from fi.alk.harness.lane_releases import ENVIRONMENT_FAILED, LANES_BUSY, LANES_UNAVAILABLE, _MOVES, LaneReleases, _Lane
 from fi.alk.harness.ors_adapter import OrsError
-from fi.alk.harness.process_runtime import RuntimeState
+from fi.alk.harness.process_runtime import AgentProcess, RuntimeState
 from test_lane_releases import CANCEL, ENV, _Judge, built, lane_set  # noqa: F401 - fixtures
 
 pytestmark = pytest.mark.skipif(not fixture.ADMIN, reason="needs ALK_TEST_POSTGRES_DSN")
@@ -52,7 +53,7 @@ class _Chaos:
         self.stuck, self.calm, self.provisions = stuck, False, 0
 
     def agent_process(self, lane):
-        return None  # no agent process: the lanes' handlers run as they always did here
+        return AgentProcess({}, Path("."))  # the handler child and the world are stand-ins here
 
     def _job(self, outcome):
         with self._guard:

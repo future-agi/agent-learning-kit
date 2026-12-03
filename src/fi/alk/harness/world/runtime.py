@@ -26,6 +26,7 @@ from typing import Any, Collection, Mapping, Sequence
 from ..environment import EnvironmentAdapter, EnvironmentSnapshot, ToolExecutionResult
 # Defined beside the handler child, which runs them in the agent's own interpreter with nothing of ALK installed.
 from .handler_child import call_agent_tool, settled  # noqa: F401  # the sealed handlers import them from here
+from .handler_host import HandlerHostError
 
 # The stable refusal categories an agent can act on: a blocked policy is not an outage, and a
 # timeout with an unknown outcome is not a failure to retry blindly.
@@ -130,6 +131,9 @@ def _is_refusal(raised: BaseException, refusal_signature: str = "") -> bool:
     """
     if isinstance(raised, ToolError):
         return True
+    if isinstance(raised, HandlerHostError):
+        # The process that runs the handlers failed, not the handler: whatever the signature names, no refusal.
+        return False
     classes = [base.__name__ for base in type(raised).__mro__]
     if "ToolError" in classes:
         return True
@@ -503,6 +507,8 @@ class GeneratedWorld(EnvironmentAdapter):
     refusals: dict[str, list[dict[str, Any]]] = {}
     # The reference steps a record refusal answered in this proof, never counted as assumed (`prove.run_steps`).
     answered_by_record: list[Any] = []
+    # What the runner of a world's handlers raises when it, not the handler, failed: escapes `_call`, never classified.
+    harness_faults: tuple[type[BaseException], ...] = ()
 
     def __init__(
         self, database: str | Path = ":memory:", *, store: Any = None, kind: str = ""
@@ -702,6 +708,8 @@ class GeneratedWorld(EnvironmentAdapter):
             return self._record(refused)
         try:
             value = self._handle(name, args, Db(self.store, self.state_object, self.session))
+        except self.harness_faults:
+            raise
         except Exception as raised:
             self._kept = bool(getattr(raised, "keep_writes", False))
             if _is_refusal(raised, self.refusal_signature):

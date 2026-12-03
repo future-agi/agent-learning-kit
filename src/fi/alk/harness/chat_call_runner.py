@@ -323,6 +323,18 @@ class _HostedToolStore:
         return self._store.add(collection, dict(record))
 
 
+class _HandlerToolStore(_HostedToolStore):
+    """The store as the agent's code in its handler child reaches it: every read and write as the agent's tools' own
+    role, under the world's row security. The harness's own reads (`_HostedToolStore.records`) see past it, so that
+    checks grade the whole world."""
+
+    def collections(self) -> list[str]:
+        return self._store.tables_as_world()
+
+    def records(self, collection: str) -> list[dict[str, Any]]:
+        return self._store.table_as_world(collection)
+
+
 def _entries(contract: Any) -> list[dict[str, Any]]:
     return [entry if isinstance(entry, dict) else entry.model_dump() for entry in (contract.tool_entrypoints or [])]
 
@@ -601,6 +613,7 @@ def tool_world(
         # read as the harness, as with one fixed user, so checks grade the same rows.
         return ChildWorld(
             store=_HostedToolStore(attached),
+            handler_store=_HandlerToolStore(attached),
             channel=handler_channel,
             tools=tools,
             handlers=handler_sources(bundle_dir, contract),

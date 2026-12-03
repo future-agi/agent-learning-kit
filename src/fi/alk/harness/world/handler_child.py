@@ -46,6 +46,9 @@ _TAGS = (
 )
 _PROTOCOL_IN = sys.stdin
 _PROTOCOL_OUT = sys.stdout
+# The most one message to the parent may hold, when the parent says (an agent's child): a longer one is refused here, so
+# the two ends stay in step. None: no bound of this side's.
+_MOST_BYTES = None
 
 
 def encode(value: Any) -> Any:
@@ -104,8 +107,15 @@ def decode(value: Any) -> Any:
     return {key: decode(item) for key, item in value.items()}
 
 
+class MessageTooLarge(Exception):
+    """A message over the parent's limit, never sent. Not named like an error a refusal signature could claim."""
+
+
 def _send(message: dict[str, Any]) -> None:
-    _PROTOCOL_OUT.write(json.dumps(message) + "\n")
+    line = json.dumps(message) + "\n"
+    if _MOST_BYTES is not None and len(line) > _MOST_BYTES:
+        raise MessageTooLarge(f"a message of {len(line)} bytes is over the handler message limit of {_MOST_BYTES}")
+    _PROTOCOL_OUT.write(line)
     _PROTOCOL_OUT.flush()
 
 
@@ -118,7 +128,8 @@ class ToolError(Exception):
     """A refusal. The parent rebuilds the world's own ToolError from it, category included."""
 
     def __init__(self, message: str, category: str | None = None) -> None:
-        super().__init__(message)
+        # Read as the world's own ToolError reads, category first, wherever it is raised.
+        super().__init__(f"{category}: {message}" if category else message)
         self.message = message
         self.category = category
 
@@ -147,7 +158,10 @@ _ARGUMENTS_PARAMETER = {"args", "arguments", "params", "payload", "body", "data"
 
 def call_agent_tool(fn: Any, args: Mapping[str, Any], db: Any, *, state: bool = False) -> Any:
     """Call one of the agent's own tool functions the way its signature expects: keywords, or a route-style
-    ``(db, args)``, or the arguments dict alone. A framework's tool object is called the way its framework calls it."""
+    ``(db, args)``, or the arguments dict alone. A framework's tool object is called the way its framework calls it.
+
+    Arguments the function, or its framework's schema, will not take are the caller's mistake, refused as
+    `invalid_input` before the tool runs; whatever the tool's own body raises is its own outcome."""
     import inspect
     from types import SimpleNamespace
 
@@ -155,6 +169,14 @@ def call_agent_tool(fn: Any, args: Mapping[str, Any], db: Any, *, state: bool = 
     # A LangChain tool is an object run through its own invoke, which checks the arguments against its schema;
     # one written async-only has no sync path, so its coroutine is settled by the handler.
     if callable(getattr(fn, "invoke", None)) and hasattr(fn, "args_schema"):
+        # The check invoke makes first, made here, so its rejection is told apart from the body's own errors.
+        schema = getattr(fn, "args_schema", None)
+        check = getattr(schema, "model_validate", None) or getattr(schema, "parse_obj", None)
+        if callable(check):
+            try:
+                check(arguments)
+            except Exception as rejected:  # noqa: BLE001 - whatever the framework's schema raises
+                raise ToolError(f"the arguments do not fit the tool: {rejected}", category="invalid_input") from None
         if getattr(fn, "func", None) is None and getattr(fn, "coroutine", None) is not None:
             return fn.ainvoke(arguments)
         return fn.invoke(arguments)
@@ -168,23 +190,23 @@ def call_agent_tool(fn: Any, args: Mapping[str, Any], db: Any, *, state: bool = 
     except (TypeError, ValueError):
         return fn(**arguments)
     if "tool_context" in signature.parameters and "tool_context" not in arguments:
-        # ADK hands its ToolContext to a parameter of that name; its state is the world's session.
+        # ADK hands its ToolContext to a parameter of that name; its state is the world's session. A minimal stand-in:
+        # it has `.state` and nothing else of ADK's ToolContext.
         arguments["tool_context"] = SimpleNamespace(state=db.session)
     try:
         signature.bind(**arguments)
-        return fn(**arguments)
-    except TypeError:
-        pass
-    positional = [
-        one
-        for one in signature.parameters.values()
-        if one.kind in (one.POSITIONAL_ONLY, one.POSITIONAL_OR_KEYWORD) and one.name not in ("self", "cls")
-    ]
-    if len(positional) == 2 and positional[1].name in _ARGUMENTS_PARAMETER:
-        # The store's own connection when it has one, which is what such a function was written against.
-        return fn(getattr(getattr(db, "store", None), "connection", db), arguments)
-    if len(positional) == 1 and positional[0].name in _ARGUMENTS_PARAMETER:
-        return fn(arguments)
+    except TypeError as unbound:
+        positional = [
+            one
+            for one in signature.parameters.values()
+            if one.kind in (one.POSITIONAL_ONLY, one.POSITIONAL_OR_KEYWORD) and one.name not in ("self", "cls")
+        ]
+        if len(positional) == 2 and positional[1].name in _ARGUMENTS_PARAMETER:
+            # The store's own connection when it has one, which is what such a function was written against.
+            return fn(getattr(getattr(db, "store", None), "connection", db), arguments)
+        if len(positional) == 1 and positional[0].name in _ARGUMENTS_PARAMETER:
+            return fn(arguments)
+        raise ToolError(f"the arguments do not fit the tool: {unbound}", category="invalid_input") from None
     return fn(**arguments)
 
 
@@ -649,12 +671,15 @@ class _World:
 
 
 def _raised(exc: BaseException) -> dict[str, Any]:
+    category = getattr(exc, "category", None)
     return {
         "mro": [base.__name__ for base in type(exc).__mro__],
         "message": getattr(exc, "message", None)
         if isinstance(exc, ToolError)
         else str(exc),
-        "category": getattr(exc, "category", None),
+        # The world's own ToolError (this module's) as against one of the agent's that shares its name.
+        "own": isinstance(exc, ToolError),
+        "category": category if isinstance(category, str) else None,
         "keep_writes": bool(getattr(exc, "keep_writes", False)),
     }
 
@@ -673,8 +698,9 @@ def _limit_memory() -> None:
 
 def _serve_agent(descriptor: int) -> None:
     """Talk over the socket the parent handed down, with the agent's code importable as the parent's world would have it."""
-    global _PROTOCOL_IN, _PROTOCOL_OUT
+    global _PROTOCOL_IN, _PROTOCOL_OUT, _MOST_BYTES
     init = json.load(sys.stdin)
+    _MOST_BYTES = init.get("most_bytes")
     sys.path[:0] = [path for path in init.get("import_paths") or [] if path not in sys.path]
     # A sealed handler imports `call_agent_tool` and `settled` from the world's runtime; they are defined here.
     sys.modules["fi.alk.harness.world.runtime"] = sys.modules[__name__]
@@ -694,10 +720,8 @@ def main() -> None:
             authored = request["authored"]
             calls = [_call(decode(one)) for one in authored.get("calls") or []]
             world = _World(authored)
-            with (
-                open(os.devnull, "w", encoding="utf-8") as discarded,
-                contextlib.redirect_stdout(discarded),
-            ):
+            # One `with` per manager: grouping them in parentheses is a syntax error before Python 3.9.
+            with open(os.devnull, "w", encoding="utf-8") as discarded, contextlib.redirect_stdout(discarded):
                 outcome = evaluate_authored(
                     str(authored.get("source") or ""),
                     world,
@@ -719,10 +743,7 @@ def main() -> None:
         db = _Db(decode(call["session"]) if "session" in call else None)
         namespace: dict[str, Any] = {"ToolError": ToolError, "json": json}
         try:
-            with (
-                open(os.devnull, "w", encoding="utf-8") as discarded,
-                contextlib.redirect_stdout(discarded),
-            ):
+            with open(os.devnull, "w", encoding="utf-8") as discarded, contextlib.redirect_stdout(discarded):
                 code = compile(call["source"], f"<handler:{call['name']}>", "exec")
                 exec(code, namespace)  # noqa: S102 - the isolated child exists to run it
                 handle = namespace.get("handle")
@@ -731,17 +752,21 @@ def main() -> None:
                     raise RuntimeError("handler defines no handle(args, db)")  # noqa: TRY004
                 value = handle(decode(call["args"]), db)
         except Exception as exc:  # noqa: BLE001 - every failure is reported to the parent
-            _send({"raised": _raised(exc), **_session(call, db)})
+            _reply({"raised": _raised(exc)}, call, db)
             continue
         try:
-            _send({"result": encode(value), **_session(call, db)})
+            _reply({"result": encode(value)}, call, db)
         except (TypeError, ValueError) as exc:
-            _send({"raised": _raised(exc), **_session(call, db)})
+            _reply({"raised": _raised(exc)}, call, db)
 
 
-def _session(call: dict[str, Any], db: _Db) -> dict[str, Any]:
-    """The session as the handler left it, for a call that brought one."""
-    return {"session": encode(db.session)} if "session" in call else {}
+def _reply(answer: dict[str, Any], call: dict[str, Any], db: _Db) -> None:
+    """The call's answer, with the session as the handler left it for a call that brought one; an answer over the
+    parent's limit fails as this call's alone."""
+    try:
+        _send({**answer, **({"session": encode(db.session)} if "session" in call else {})})
+    except MessageTooLarge as exc:
+        _send({"raised": _raised(exc)})
 
 
 if __name__ == "__main__":

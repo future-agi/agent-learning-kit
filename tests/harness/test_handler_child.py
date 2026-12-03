@@ -198,7 +198,7 @@ def test_under_isolation_the_handlers_run_as_their_user_and_the_worker_never_get
     # this side's, which the child reaches only by asking.
     assert set(kwargs["env"]) <= {"PATH", "HOME", "TMPDIR", "LANG"}
     init = json.loads(child["process"].init_file.read_bytes())
-    assert init == {"import_paths": [str(source)]}
+    assert init == {"import_paths": [str(source)], "most_bytes": handler_child.MAX_MESSAGE_BYTES}
     assert _WORLD_DSN not in json.dumps(kwargs["env"]) + str(child["argv"]) + json.dumps(init)
     # The harness's interpreter, isolated: nothing of `PYTHONPATH`, nothing of the harness imported.
     assert child["argv"][:3] == [sys.executable, "-I", "-c"]
@@ -363,7 +363,7 @@ def test_initialization_preserves_partial_writes(tmp_path, monkeypatch, spawned)
     source.mkdir()
     child = start_handler_child(source=source, work_directory=tmp_path, world_index=0)
     try:
-        assert json.loads(spawned[0]["process"].init_file.read_bytes()) == {"import_paths": [str(source)]}
+        assert json.loads(spawned[0]["process"].init_file.read_bytes()) == {"import_paths": [str(source)], "most_bytes": handler_child.MAX_MESSAGE_BYTES}
     finally:
         child.close()
 

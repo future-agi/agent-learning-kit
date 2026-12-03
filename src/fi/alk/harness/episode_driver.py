@@ -41,6 +41,7 @@ from typing import Any, Callable, Mapping, Protocol, Sequence
 
 from fi._diagnostics import sanitize_diagnostic
 
+from .json_schemas import value_problems
 from .run.conversation import DONE, FINISHED, GAVE_UP, RAN_OUT, STUCK, Exchange, Transcript
 from .world.runtime import WORLD_RULE
 from .world_door import AGENT, Outcome, ToolCall, WorldDoor
@@ -407,6 +408,10 @@ class Episode:
                 raise ToolNotPermitted(
                     f"{tool!r} does not declare the argument(s) {', '.join(unknown)}"
                 )
+        # The schema the trainer was shown, what it requires and each argument's type: a call that does not fit it is
+        # the policy's mistake, told why here, never sent on to crash as the world's failure.
+        if problems := value_problems(declared.input_schema, dict(arguments)):
+            raise ToolNotPermitted(f"{tool!r} arguments do not fit its schema: {'; '.join(problems)}")
 
     def _call_for(self, tool: str, arguments: Mapping[str, Any], action_id: str) -> ToolCall:
         """The world call for one action, with identity this layer vouches for.

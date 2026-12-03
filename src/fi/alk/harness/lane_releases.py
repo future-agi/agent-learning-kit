@@ -85,7 +85,7 @@ from .hosted_entrypoint import ProcessWorldFactory
 from .judge import judge_sub_goal
 from .live_proof import fresh_world, set_up
 from .ors_adapter import OrsError
-from .process_runtime import EnvironmentRuntime, ProcessRuntimeProvider, RuntimeState, hosted_user_resolution
+from .process_runtime import AgentProcess, EnvironmentRuntime, ProcessRuntimeProvider, RuntimeState, hosted_user_resolution
 from .proofs import load_shown_proofs, proof_key, proof_status
 from .prove import BlockedReason
 from .releases import ReleaseError
@@ -175,6 +175,16 @@ def redact(text: str, secrets: Mapping[str, tuple[str, str]] | None) -> str:
     if not secrets:
         return text
     return sanitize_diagnostic(text, {alias: value for alias, (_, value) in secrets.items()}, limit=max(8192, 4 * len(text)))
+
+
+def _with_agent_values(
+    secrets: Mapping[str, tuple[str, str]], agent: AgentProcess | None, lane: EnvironmentRuntime
+) -> dict[str, tuple[str, str]]:
+    """The injected secrets, and every value the agent's process was started with (its local auth token among them):
+    its code runs in the handler child with all of them, and may quote any in a refusal. Short values (a flag, a
+    port) are left, since cleaning them would garble the text and they hide nothing."""
+    values = {**(agent.environment if agent is not None else {}), **lane._local_auth_values}
+    return {**secrets, **{f"agent:{name}": ("agent_process", value) for name, value in values.items() if len(value) >= 8}}
 
 
 def declare_resources(work: Path, *, meminfo: Path = Path("/proc/meminfo")) -> None:
@@ -528,19 +538,21 @@ class LaneReleases(Served):
         # The handlers, and the agent code they import, run in a child as the lane's agent process ran: its interpreter
         # and packages, its environment and secrets. Nothing of the agent's runs in its own process in an episode.
         agent = None if self._source is None else lanes.provider.agent_process(lane)
+        secrets = _with_agent_values(lanes.secrets, agent, lane)
         try:
+            if self._source is not None and agent is None:
+                raise RuntimeError("the lane's agent process is unknown, and its code runs only as that process ran")
             lease.child = handler_child_at(lanes.bundle, self._source, lanes.work, lane, agent)
         except Exception as exc:  # noqa: BLE001 - a child that cannot start is ours, never the trainer's
             logger.warning("runtime lane %s: handler child did not start\n%s", lane.runtime_id, self._failure())
             raise OrsError(
                 503,
-                f"{task}: its tools could not start: {redact(f'{type(exc).__name__}: {exc}', lanes.secrets)}"[:500],
+                f"{task}: its tools could not start: {redact(f'{type(exc).__name__}: {exc}', secrets)}"[:500],
                 code=ENVIRONMENT_FAILED,
                 headers={"Retry-After": str(RETRY_AFTER_SECONDS)},
             ) from exc
-        tools = tool_world(
-            lanes.bundle, built.contract, lane, self._source, None if lease.child is None else HandlerChannel(lease.child.sock)
-        )
+        # No source: the agent's code is never imported here, whatever the child does.
+        tools = tool_world(lanes.bundle, built.contract, lane, None, None if lease.child is None else HandlerChannel(lease.child.sock))
         service = lane.endpoints.get("tools_api")
         speech = built.tools.speech_tool
         trial = _LaneTrial(
@@ -560,7 +572,7 @@ class LaneReleases(Served):
             ),
             methods=built.tools.methods,
             lease=lease,
-            secrets=lanes.secrets,
+            secrets=secrets,
         )
         customer = (
             None

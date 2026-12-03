@@ -23,7 +23,7 @@ import socket
 import subprocess
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -72,7 +72,9 @@ class HandlerChannel:
     def __init__(self, sock: socket.socket) -> None:
         self._sock = sock
         self._sock.settimeout(CALL_TIMEOUT_SECONDS)
-        self._reader = sock.makefile("rb")
+        # Read straight off the socket, never through a file object of its own: one would keep the descriptor open
+        # after whoever owns the socket closes it.
+        self._pending = bytearray()
         # Once a reply is lost or garbled the two ends no longer agree on what comes next.
         self._broken = ""
 
@@ -102,18 +104,25 @@ class HandlerChannel:
         raise raised
 
     def _receive(self) -> dict[str, Any]:
-        line = self._reader.readline(MAX_MESSAGE_BYTES + 1)
-        if not line:
-            raise EOFError("the handler child closed its socket")
-        if not line.endswith(b"\n"):
+        searched = 0
+        while (end := self._pending.find(b"\n", searched)) < 0:
+            if len(self._pending) > MAX_MESSAGE_BYTES:
+                raise ValueError("the handler child sent an oversized message")
+            searched = len(self._pending)
+            chunk = self._sock.recv(65536)
+            if not chunk:
+                raise EOFError("the handler child closed its socket")
+            self._pending += chunk
+        if end > MAX_MESSAGE_BYTES:
             raise ValueError("the handler child sent an oversized message")
+        line = bytes(self._pending[:end])
+        del self._pending[: end + 1]
         message = json.loads(line)
         if not isinstance(message, dict) or not ({"db", "result", "raised"} & message.keys()):
             raise ValueError("the handler child sent a malformed message")
         return message
 
     def close(self) -> None:
-        self._reader.close()
         self._sock.close()
 
 
@@ -124,9 +133,13 @@ def _line(message: dict[str, Any]) -> bytes:
 class ChildWorld(GeneratedWorld):
     """A world whose handlers run in the handler child.
 
-    Nothing of the agent's code is imported here: `reach` is never called. State is read and written through this side's
-    own store connection, as the harness; each outcome is classified and recorded here, as for any world.
+    Nothing of the agent's code is imported here: `reach` is never called. State is read through this side's own store
+    connection, as the harness; what the agent's code asks of `db` is answered on `handler_store`, the agent's tools'
+    own role where the world has one. Each outcome is classified and recorded here, as for any world.
     """
+
+    # The child failing (gone, timed out, out of step) is ours, never the agent's tool answering: it escapes the call.
+    harness_faults = (CallAborted,)
 
     def __init__(
         self,
@@ -136,9 +149,11 @@ class ChildWorld(GeneratedWorld):
         tools: list[dict[str, Any]],
         handlers: dict[str, str],
         refusal_signature: str,
+        handler_store: Any = None,
     ) -> None:
         super().__init__(store=store)
         self._channel = channel
+        self._handler_store = store if handler_store is None else handler_store
         self.tools = [dict(tool) for tool in tools]
         self.handlers = dict(handlers)
         self.refusal_signature = refusal_signature
@@ -147,7 +162,7 @@ class ChildWorld(GeneratedWorld):
         raise RuntimeError("a handler child's world never imports the agent's code here")
 
     def _handle(self, name: str, args: dict[str, Any], db: Db) -> Any:
-        return self._channel.run(self.handlers[name], name, args, db)
+        return self._channel.run(self.handlers[name], name, args, replace(db, store=self._handler_store))
 
 
 @dataclass
@@ -282,7 +297,8 @@ def start_handler_child(
         with process.stdin:
             # An agent built from a folder imports its own modules by flat name, as it does in-process.
             paths = import_paths(str(source), subfolder) if source is not None else []
-            _write_init(process.stdin.fileno(), json.dumps({"import_paths": paths}).encode("utf-8"))
+            init = {"import_paths": paths, "most_bytes": MAX_MESSAGE_BYTES}
+            _write_init(process.stdin.fileno(), json.dumps(init).encode("utf-8"))
     except BaseException:
         HandlerChild(process, parent_end, leaf).close()
         raise
