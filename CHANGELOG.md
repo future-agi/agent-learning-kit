@@ -4,6 +4,13 @@ All notable release changes for Agent Learning Kit are tracked here.
 
 ## Unreleased
 
+- A trial reads its own part of the agent's tool-call trace in more cases. Where the trace cannot be removed between
+  trials and where the trial starts in it cannot be read, or the trace is not UTF-8 text, the trial's tool calls read
+  as not captured, never as the whole trace with earlier trials' calls in it. A trace truncated and written again past
+  that point, or recreated in place, is read whole as this trial's, as a shorter one already was; before, it was read
+  from the old point. An earlier trial's line still being written when the trial starts is not read as this trial's.
+  Voice trials whose bundle routes tool calls over HTTP now start their own part of the trace too, as chat trials
+  already did; before, each one read every earlier trial's calls in its world.
 - Hosted Vapi and Retell runs keep their clones' tool and webhook URLs working for the whole attempt. The
   guest asked the platform for a public URL lasting a fixed 2 hours, and a clone keeps that URL for the run,
   so tool calls and webhooks failed in attempts that ran longer. It now asks for the rest of the attempt

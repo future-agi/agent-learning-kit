@@ -36,6 +36,7 @@ import contextlib
 import dataclasses
 import functools
 import gc
+import hashlib
 import inspect
 import io
 import itertools
@@ -3242,14 +3243,52 @@ def _tool_trace_file(runtime: EnvironmentRuntime) -> Path | None:
 
 # Where this trial's lines start in the agent's tool-call trace, when the trace could not be removed between trials.
 _TRACE_FROM = "tool_trace_from"
+# What the trace held at that point: which file it was, a digest of the text just before it, and whether its last line
+# was unended.
+_TRACE_HELD = "tool_trace_held"
+# How much of the text before that point the digest covers, in characters.
+_TRACE_HELD_CHARS = 4096
+# Set when the trace could be neither removed nor read: where this trial's lines start is then unknown.
+_TRACE_UNKNOWN = "tool_trace_start_unknown"
+
+
+class TraceStartUnknown(OSError):
+    """Where this trial's lines start in the agent's tool-call trace is unknown: what it holds may be an earlier
+    trial's."""
+
+
+class TraceNotText(OSError):
+    """The trace is not UTF-8 text, so where its lines are cannot be read."""
+
+
+def _trace_file_id(info: os.stat_result) -> str:
+    return f"{info.st_dev}:{info.st_ino}"
+
+
+def _trace_digest(text: str, start: int) -> str:
+    """A digest of the text just before ``start``: what it is no longer is what was there when the trial started."""
+    return hashlib.sha256(
+        text[max(0, start - _TRACE_HELD_CHARS) : start].encode("utf-8")
+    ).hexdigest()
+
+
+def _read_trace(path: Path) -> tuple[str, os.stat_result]:
+    """The trace's text and the file at its path. Raises `TraceNotText` when it is not UTF-8."""
+    info = path.stat()
+    try:
+        return path.read_text(encoding="utf-8"), info
+    except UnicodeDecodeError:
+        raise TraceNotText("the tool trace is not UTF-8 text") from None
 
 
 def _clear_file_tool_calls(runtime: EnvironmentRuntime) -> None:
     """Start a trial with no earlier trial's calls. The trace is removed; where it cannot be (under per-user isolation
     the agent's own user owns its world directory, which the harness may pass through but not change), the trial reads
-    only what is written after this point."""
+    only what is written after this point. Where that point cannot be measured either, this trial's trace reads as not
+    captured, never as the whole trace."""
     path = _tool_trace_file(runtime)
-    runtime.metadata.pop(_TRACE_FROM, None)
+    for key in (_TRACE_FROM, _TRACE_HELD, _TRACE_UNKNOWN):
+        runtime.metadata.pop(key, None)
     if path is None:
         return
     try:
@@ -3259,26 +3298,87 @@ def _clear_file_tool_calls(runtime: EnvironmentRuntime) -> None:
         reason = type(exc).__name__
     try:
         # Counted in characters, as the trial's reader reads the text.
-        runtime.metadata[_TRACE_FROM] = len(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
-        # This trial then reads the whole trace, earlier trials' calls included.
+        text, info = _read_trace(path)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        runtime.metadata[_TRACE_UNKNOWN] = type(exc).__name__
         logger.warning(
-            "file tool_trace kept between trials could not be read; this trial reads all of it: path=%s error=%s",
+            "file tool_trace kept between trials could not be read; this trial's trace is not read: path=%s error=%s",
             path,
             type(exc).__name__,
         )
         return
+    runtime.metadata[_TRACE_FROM] = len(text)
+    runtime.metadata[_TRACE_HELD] = {
+        "file": _trace_file_id(info),
+        "sha256": _trace_digest(text, len(text)),
+        "unended": bool(text) and not text.endswith("\n"),
+    }
     logger.info("file tool_trace kept between trials; reading this trial's lines only: %s", reason)
 
 
+def _a_record(line: str) -> bool:
+    try:
+        return isinstance(json.loads(line), dict)
+    except (ValueError, RecursionError):
+        return False
+
+
+def _a_call_record(line: str) -> bool:
+    """Whether ``line`` reads as a whole record a writer writes: a call (a name with its arguments or time) or a note
+    of a kind, not an object nested in one."""
+    try:
+        record = json.loads(line)
+    except (ValueError, RecursionError):
+        return False
+    return isinstance(record, dict) and (
+        "kind" in record
+        or ("name" in record and ("arguments" in record or "at" in record))
+    )
+
+
+def _after_an_unended_line(text: str, start: int) -> str:
+    """This trial's text when the trace's last line was unended as the trial started. Where the earlier writer ended
+    that line after this point, its end is that trial's and is dropped. Otherwise what follows is this trial's own, its
+    first line included (after a writer that died, cut or run on by its next call: then unreadable, so the capture fails
+    rather than reading as no call). One unended first line that parses but is no whole record (an object nested in a
+    dead writer's line) is dropped."""
+    earlier = text[text.rfind("\n", 0, start) + 1 : start]
+    end = text.find("\n", start)
+    first = text[start:] if end < 0 else text[start : end + 1]
+    ended_earlier = _a_record(earlier + first)
+    nested = not first.endswith("\n") and _a_record(first) and not _a_call_record(first)
+    return text[start + len(first) :] if ended_earlier or nested else text[start:]
+
+
 def _trial_trace_text(runtime: EnvironmentRuntime, path: Path) -> str:
-    """The trace's text written during this trial. A trace now shorter than where the trial started was replaced, so
-    all of it is this trial's."""
-    text = path.read_text(encoding="utf-8")
+    """The trace's text written during this trial. A trace that was replaced or rewritten since the trial started is
+    all this trial's: another file at its path, the same file now shorter than where the trial started, or the same file
+    whose text just before that point changed (truncated and written past it again, recreated in place). Raises
+    `TraceStartUnknown` when where the trial started is unknown, and `TraceNotText` when the trace is not UTF-8."""
+    if runtime.metadata.get(_TRACE_UNKNOWN) is not None:
+        raise TraceStartUnknown(
+            "where this trial's lines start in the tool trace is unknown"
+        )
+    text, info = _read_trace(path)
     start = runtime.metadata.get(_TRACE_FROM)
-    if isinstance(start, int) and not isinstance(start, bool) and 0 < start <= len(text):
+    if not (
+        isinstance(start, int)
+        and not isinstance(start, bool)
+        and 0 < start <= len(text)
+    ):
+        return text
+    held = runtime.metadata.get(_TRACE_HELD)
+    if not isinstance(held, dict):
         return text[start:]
-    return text
+    if held.get("file") != _trace_file_id(info) or held.get("sha256") != _trace_digest(
+        text, start
+    ):
+        return text
+    if held.get("unended") is True:
+        return _after_an_unended_line(text, start)
+    return text[start:]
 
 
 # Marks lines written by livekit_tool_trace_bootstrap._record. That module is copied into the
@@ -5646,8 +5746,9 @@ class CallRunnerImpl:
             recordings_root=self._context.work_directory / "voice-calls",
         )
 
+        # Every route reads the agent's trace (`collect_seam_calls`), so every trial starts its own part of it.
+        _clear_file_tool_calls(runtime)
         if self._context.evidence_seam is EvidenceSeam.TOOL_TRACE:
-            _clear_file_tool_calls(runtime)
             endpoint = _find_postgres_endpoint(runtime)
             if endpoint is not None:
                 _clear_tool_trace_calls(endpoint.address)
