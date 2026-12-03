@@ -48,6 +48,7 @@ from .failure_file import FAILURE_FILE
 from .hosted_conversation import (
     _UNAVAILABLE_BUDGET_SECONDS,
     ConversationClient,
+    ConversationLeaseEnded,
     ConversationTransportError,
     PlatformSessionStore,
     load_conversation_capabilities,
@@ -2350,6 +2351,9 @@ class HostedChatRuntime:
                             "event": payload,
                         },
                     )
+                except ConversationLeaseEnded:
+                    # Nothing more can be sent on this lease; the conversation loop ends on it too.
+                    return
                 except ConversationTransportError:
                     offset -= 1
                     break
@@ -3185,6 +3189,13 @@ class HostedChatRuntime:
                     for command in await self.client.commands()
                     if int(command["sequence"]) > command_sequence
                 ]
+            except ConversationLeaseEnded:
+                # The platform has ended this conversation: no answer or event can reach it, so
+                # the turn stops here rather than polling a lease that is never accepted again.
+                turn.cancel()
+                with suppress(asyncio.CancelledError):
+                    await turn
+                raise
             except ConversationTransportError:
                 continue
             if not pending:
@@ -3244,6 +3255,8 @@ class HostedChatRuntime:
                                 invocation_id=delta_invocation_id,
                                 payload={"text": rest, "partial": True},
                             )
+                        except ConversationLeaseEnded:
+                            pass  # The client has said so once; nothing more can reach the platform.
                         except Exception:  # noqa: BLE001 - the pump still ends.
                             traceback.print_exc()
                     return
@@ -3343,6 +3356,10 @@ class HostedChatRuntime:
                         # Taken from the tool's own words, so it could be a URL.
                         payload={"artifact": _redact(event.detail.get("path"))},
                     )
+            except ConversationLeaseEnded:
+                # Refused locally once the lease has ended; the client has already said so once,
+                # so each event still queued is dropped quietly rather than with a traceback.
+                pass
             except Exception:  # noqa: BLE001 - a lost event or scratch checkpoint must not end the turn.
                 # What the turn says and whether it failed are recorded before any call here.
                 traceback.print_exc()
