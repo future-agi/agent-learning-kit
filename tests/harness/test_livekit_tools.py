@@ -90,6 +90,7 @@ _DESK_AGENT = '''
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import Literal
 
 from lk_fake import Agent, RunContext, ToolError, function_tool
 
@@ -116,8 +117,8 @@ class DeskAgent(Agent):
         super().__init__(instructions="front desk", tools=[self.build_note_tool(userdata)])
 
     @function_tool
-    async def list_slots(self, ctx: RunContext[Userdata], day: str) -> str:
-        self._listed = {f"S-{day}": day}
+    async def list_slots(self, ctx: RunContext[Userdata], day: Literal["mon", "tue"], count: int = 1) -> str:
+        self._listed = {f"S-{day}": day} if count == 1 else {f"S-{day}-{n}": day for n in range(count)}
         ctx.userdata.desk.listings += 1
         return ",".join(self._listed)
 
@@ -296,6 +297,12 @@ def test_what_only_a_live_call_has_fails_the_call_as_the_world_s_never_the_model
 
 
 def test_the_arguments_the_model_gets_wrong_are_still_its_own_mistake(episode):
+    """Checked against the tool's own signature before it runs, as LiveKit checks them, and coerced as it coerces."""
     world = episode()
-    wrong = world.call("list_slots", {"weekday": "mon"})
-    assert (wrong.ok, wrong.refused) == (False, True) and wrong.error.startswith("invalid_input: ")
+    misnamed = world.call("list_slots", {"weekday": "mon"})
+    out_of_range = world.call("list_slots", {"day": "someday"})
+    coerced = world.call("list_slots", {"day": "tue", "count": "2"})
+
+    for wrong in (misnamed, out_of_range):
+        assert (wrong.ok, wrong.refused) == (False, True) and wrong.error.startswith("invalid_input: ")
+    assert coerced.ok and coerced.result == "S-tue-0,S-tue-1"
