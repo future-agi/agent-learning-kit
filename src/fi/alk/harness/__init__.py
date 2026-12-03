@@ -22,6 +22,12 @@ from .action_certification import (
     certify_actions,
 )
 from .bundle import EnvironmentBundle, load_bundle, seal_bundle
+from .container_image import (
+    ContainerImageError,
+    inspect_container_image,
+    prove_container_world,
+    seal_container_world,
+)
 from .environment_plan import EnvironmentPlan, load_environment_plan
 from .config import (
     DEFAULT_MODEL,
@@ -69,6 +75,7 @@ __all__ = [
     "ActionProbeMode",
     "ActionProbePolicy",
     "ActionProbeStatus",
+    "ContainerImageError",
     "Conversation",
     "DEFAULT_MODEL",
     "DiagnosticLocation",
@@ -101,16 +108,19 @@ __all__ = [
     "compose_source_models",
     "certify_actions",
     "discover_code_source_model",
+    "inspect_container_image",
     "load_skill",
     "load_bundle",
     "load_environment_plan",
     "open_conversation",
     "open_stage",
+    "prove_container_world",
     "provider_env",
     "read_only_session",
     "register_source",
     "resolve",
     "seal_bundle",
+    "seal_container_world",
     "supported",
     "understand",
     "validate_contract",

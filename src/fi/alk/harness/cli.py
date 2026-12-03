@@ -27,6 +27,15 @@ from .build import open_stage as build_stage
 from .build import opening as build_opening
 from .build import require_buildable
 from .agent_type_check import EXIT_REFUSED, failure_message
+from .container_image import (
+    ContainerImageError,
+    ContainerRuntime,
+    inspect_container_image,
+    prove_container_world,
+    seal_container_world,
+)
+from .container_image.models import validate_release_name
+from .container_image.probe import LocalFixtureProbeRunner
 from .releases import ReleaseError
 from .chat import open_conversation
 from .config import (
@@ -1568,6 +1577,84 @@ async def _chat(args: argparse.Namespace) -> int:
     return 0
 
 
+async def _inspect_image(args: argparse.Namespace) -> int:
+    """Inspect a pinned container image, optionally prove reset+grading, and seal a release."""
+    try:
+        using_local_fixtures = bool(args.sqlite or args.openapi or args.mcp_tools)
+        if args.seal and using_local_fixtures:
+            raise ContainerImageError(
+                "fixture_seal_refused",
+                "--seal requires real Docker container image inspection and cannot be used with local fixture flags (--sqlite/--openapi/--mcp-tools)",
+            )
+        if args.seal:
+            if not args.name:
+                raise ContainerImageError(
+                    "container_name_required",
+                    "--name is required when --seal is provided",
+                )
+            validate_release_name(args.name)
+
+        runner = None
+        if using_local_fixtures:
+            openapi_spec = (
+                json.loads(Path(args.openapi).read_text(encoding="utf-8"))
+                if args.openapi
+                else None
+            )
+            mcp_tools = None
+            if args.mcp_tools:
+                raw_mcp = json.loads(Path(args.mcp_tools).read_text(encoding="utf-8"))
+                mcp_tools = (
+                    raw_mcp.get("tools", []) if isinstance(raw_mcp, dict) else raw_mcp
+                )
+            runner = LocalFixtureProbeRunner(
+                sqlite_path=Path(args.sqlite) if args.sqlite else None,
+                openapi_spec=openapi_spec,
+                mcp_tools=mcp_tools,
+            )
+
+        inspection = await asyncio.to_thread(
+            inspect_container_image,
+            args.image,
+            args.runtime,
+            runner=runner,
+            db_path=args.db_path,
+            openapi_path=args.openapi_path,
+            mcp_tools_path=args.mcp_tools_path,
+        )
+        payload: dict[str, Any] = {"inspection": inspection.model_dump(mode="json")}
+
+        proof_passed: bool | None = None
+        if args.seal:
+            sealed = await asyncio.to_thread(
+                seal_container_world,
+                inspection,
+                Path(args.seal),
+                name=args.name,
+            )
+            payload["proof"] = sealed["proof"]
+            payload["release"] = sealed
+            proof_passed = bool(sealed["proof"].get("all_passed"))
+        elif args.prove:
+            proof = await asyncio.to_thread(prove_container_world, inspection)
+            payload["proof"] = proof.model_dump(mode="json")
+            proof_passed = proof.all_passed
+    except (ContainerImageError, ReleaseError) as exc:
+        print(json.dumps({"error": exc.code, "detail": exc.detail}), file=sys.stderr)
+        return 1
+    except (OSError, ValueError) as exc:
+        print(
+            json.dumps({"error": "image_probe_failed", "detail": str(exc)}),
+            file=sys.stderr,
+        )
+        return 1
+
+    print(json.dumps(payload, indent=2))
+    if proof_passed is False:
+        return 1
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="agent-harness", description=__doc__)
     # Talking to it is the way in, so that is what happens when you just start it.
@@ -1757,6 +1844,68 @@ def build_parser() -> argparse.ArgumentParser:
     )
     chat.add_argument("--out", default=None, help=argparse.SUPPRESS)
     chat.set_defaults(run=_chat)
+
+    inspect_image = sub.add_parser(
+        "inspect-image",
+        help="inspect a pinned container image, optionally prove reset+grading and seal a release",
+    )
+    inspect_image.add_argument(
+        "--image",
+        required=True,
+        help="pinned container image reference (<registry/repo>@sha256:<64 hex>)",
+    )
+    inspect_image.add_argument(
+        "--runtime",
+        required=True,
+        choices=[r.value for r in ContainerRuntime],
+        help="supported container world runtime",
+    )
+    inspect_image.add_argument(
+        "--prove",
+        action="store_true",
+        help="run the 4-check reset-and-grade proof against a synthetic world snapshot",
+    )
+    inspect_image.add_argument(
+        "--seal",
+        default=None,
+        help="directory to write a sealed futureagi.environment-release.v1 (requires Docker inspection)",
+    )
+    inspect_image.add_argument(
+        "--name",
+        default=None,
+        help="environment release slug name (required with --seal)",
+    )
+    inspect_image.add_argument(
+        "--db-path",
+        default=None,
+        help="explicit SQLite file path inside the container image",
+    )
+    inspect_image.add_argument(
+        "--openapi-path",
+        default=None,
+        help="explicit OpenAPI JSON file path inside the container image",
+    )
+    inspect_image.add_argument(
+        "--mcp-tools-path",
+        default=None,
+        help="explicit MCP tools JSON file path inside the container image",
+    )
+    inspect_image.add_argument(
+        "--sqlite",
+        default=None,
+        help="local SQLite database fixture path for offline inspection (cannot be combined with --seal)",
+    )
+    inspect_image.add_argument(
+        "--openapi",
+        default=None,
+        help="local OpenAPI JSON fixture path for offline inspection (cannot be combined with --seal)",
+    )
+    inspect_image.add_argument(
+        "--mcp-tools",
+        default=None,
+        help="local MCP tools JSON fixture path for offline inspection (cannot be combined with --seal)",
+    )
+    inspect_image.set_defaults(run=_inspect_image)
     return parser
 
 
