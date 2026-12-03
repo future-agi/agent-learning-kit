@@ -647,6 +647,7 @@ def test_a_start_compose_reads_to_the_end_is_accepted_under_route_mode(command):
         (["python", "-m", "poetry", "run", "python", "-m", "app"], "python -m poetry"),
         (["python", "-m", "dotenv", "run", "--", "python", "-m", "app"], "dotenv"),
         (["python", "-m", "flask", "--app", "app", "run"], "python -m flask"),
+        (["python", "-m", "google.adk.cli", "web"], "python -m google.adk.cli"),
         (["python", "-m", "fastapi", "run"], "no file"),
         (["python", "-m", "fastapi", "run", "src/main.py"], "start folder"),
     ],
@@ -749,6 +750,10 @@ def test_a_bound_module_s_file_under_another_name_is_refused_under_route_mode(
     child = {"ALK_SUBPROCESS_COMMAND": json.dumps([".venv/bin/python", "./app.py"])}
     assert "from its file" in route_start_refusal(adapter, from_root, child)
     assert "above" in refusal(adapter, from_root, child)
+    # The adapter at the source root: the command it starts is read in the source.
+    at_root = [".venv/bin/python", "-c", _subprocess_adapter_source()]
+    as_src = {"ALK_SUBPROCESS_COMMAND": json.dumps(["python", "-m", "src.tools"])}
+    assert "as src.tools" in refusal(at_root, in_src, as_src)
     # A module found under `src` but imported as `src.tools`.
     assert "as src.tools" in refusal(["python", "-m", "src.tools"], in_src)
     assert "as src.tools" in refusal(["uvicorn", "src.tools:app"], in_src)
@@ -756,6 +761,112 @@ def test_a_bound_module_s_file_under_another_name_is_refused_under_route_mode(
         ["python", "-m", "hypercorn", "src.tools:app"], in_src
     )
     assert refusal(["python", "-m", "app"], in_src) == ""
+
+
+def test_a_bound_module_s_file_started_by_another_path_is_refused_under_route_mode(
+    tmp_path,
+):
+    """Given the agent's source, a script that is a bound module's file is refused
+    though its path does not spell the module's name: a package's `__init__.py`, or
+    a link to the module's file. Without the source only names are compared."""
+    from fi.alk.harness.bundle_author_v2 import route_start_refusal
+
+    tool = "def lookup_order(order_id):\n    return order_id\n"
+    (tmp_path / "tools").mkdir()
+    (tmp_path / "tools" / "__init__.py").write_text(tool)
+    (tmp_path / "app.py").write_text(tool)
+    (tmp_path / "run.py").symlink_to(tmp_path / "app.py")
+    (tmp_path / "server.py").write_text("import tools\n")
+    in_package = [{**_ROUTE_BOUND[0], "module": "tools"}]
+
+    def refusal(command, bound):
+        return route_start_refusal(command, bound, source=tmp_path)
+
+    assert "from its file" in refusal(["python", "tools/__init__.py"], in_package)
+    assert "from its file" in refusal(["python", "run.py"], _ROUTE_BOUND)
+    assert route_start_refusal(["python", "tools/__init__.py"], in_package) == ""
+    assert route_start_refusal(["python", "run.py"], _ROUTE_BOUND) == ""
+    # A script that only imports the bound module is composed.
+    assert refusal(["python", "server.py"], in_package) == ""
+
+
+def test_a_server_that_imports_the_app_from_another_folder_is_read_there(tmp_path):
+    """gunicorn --chdir and --pythonpath, and uvicorn --app-dir, move the folder the
+    server imports `module:app` from. Given the agent's source, compose reads the
+    module from each such folder: a bound module's file imported there under a
+    shorter name is refused, and so is a folder compose can't place."""
+    from fi.alk.harness.bundle_author_v2 import route_start_refusal
+
+    (tmp_path / "app").mkdir()
+    (tmp_path / "app" / "main.py").write_text(
+        "def lookup_order(order_id):\n    return order_id\n"
+    )
+    from_root = [{**_ROUTE_BOUND[0], "module": "app.main"}]
+    in_folder = [{**_ROUTE_BOUND[0], "module": "main"}]
+
+    def refusal(command, bound):
+        return route_start_refusal(command, bound, source=tmp_path)
+
+    for command in (
+        ["gunicorn", "--chdir", "app", "main:app"],
+        ["gunicorn", "--chdir=app", "main:app"],
+        ["gunicorn", "--pythonpath", "lib,app", "main:app"],
+        ["uvicorn", "--app-dir", "app", "main:app"],
+        ["python", "-m", "uvicorn", "main:app", "--app-dir=app"],
+        ["python", "-m", "gunicorn", "--chdir", "app", "main:app"],
+    ):
+        refused = refusal(command, from_root)
+        assert "of bound module app.main as main" in refused, command
+        # Bound by its name from that folder, the same start is composed.
+        assert refusal(command, in_folder) == "", command
+    for command in (
+        ["gunicorn", "--chdir", "/srv/app", "main:app"],
+        ["gunicorn", "--chdir", "../app", "main:app"],
+        ["uvicorn", "main:app", "--app-dir"],
+    ):
+        assert "can't place" in refusal(command, from_root), command
+    # Imported from the start folder by its own name, the module is composed.
+    assert refusal(["gunicorn", "app.main:app"], from_root) == ""
+    assert refusal(["uvicorn", "--app-dir", ".", "app.main:app"], from_root) == ""
+
+
+def test_a_module_named_from_the_job_s_agent_folder_is_read_from_that_folder(
+    tmp_path,
+):
+    """With a job's agent subfolder the source check names a tool's module from that
+    folder first. A start in a folder below it, where Python imports the module's
+    file under a shorter name, is refused as one below the source root is."""
+    from fi.alk.harness.bundle_author_v2 import route_start_refusal
+
+    tool = "def lookup_order(order_id):\n    return order_id\n"
+    (tmp_path / "agents" / "a" / "server").mkdir(parents=True)
+    (tmp_path / "agents" / "a" / "app.py").write_text(tool)
+    (tmp_path / "agents" / "a" / "server" / "app.py").write_text(tool)
+    from_agents = [{**_ROUTE_BOUND[0], "module": "a.app"}]
+    from_agent = [{**_ROUTE_BOUND[0], "module": "server.app"}]
+
+    def refusal(command, bound, working_directory, subfolder=None):
+        return route_start_refusal(
+            command,
+            bound,
+            source=tmp_path,
+            working_directory=working_directory,
+            subfolder=subfolder,
+        )
+
+    for command in (
+        ["python", "app.py"],
+        ["python", "-m", "app"],
+        ["uvicorn", "app:app"],
+    ):
+        refused = refusal(command, from_agents, "agents/a", "agents")
+        assert "above" in refused, command
+        refused = refusal(command, from_agent, "agents/a/server", "agents/a")
+        assert "above" in refused, command
+        # Without the subfolder no folder compose reads names either module.
+        assert refusal(command, from_agents, "agents/a") == "", command
+    # Named from the start folder itself, the start is composed.
+    assert refusal(["python", "-m", "app"], _ROUTE_BOUND, "agents/a", "agents") == ""
 
 
 def _stopping_run(monkeypatch, remaining, claim=None, swallows=False):

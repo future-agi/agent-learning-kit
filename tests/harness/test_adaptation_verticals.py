@@ -917,6 +917,60 @@ def test_a_code_agent_bound_by_a_name_from_above_its_folder_is_not_composed(
     assert "agents.a.app" in refused.value.detail
 
 
+def test_a_code_agent_bound_by_a_name_from_its_job_s_agent_folder_is_not_composed(
+    tmp_path,
+):
+    """A job whose agent folder is `agents`, started in `agents/a`, with its tools
+    bound by their name from the agent folder, as the source check names them:
+    Python imports the file under a shorter name from the start folder, which the
+    door is not bound to, so compose refuses it."""
+    from fi.alk.harness.job import HarnessJob
+    from fi.alk.harness.releases import _code_agent_process
+
+    source = tmp_path / "source"
+    folder = source / "agents" / "a"
+    folder.mkdir(parents=True)
+    (folder / "requirements.txt").write_text("fastapi\n", encoding="utf-8")
+    (folder / "app.py").write_text(
+        "async def lookup_order(args):\n    pass\n", encoding="utf-8"
+    )
+    job = HarnessJob(
+        job_id="j",
+        run_id="r",
+        execution="hosted",
+        runtime={"isolation": "dedicated_vm"},
+        source={
+            "kind": "github",
+            "visibility": "public",
+            "repository": "acme/agent",
+            "commit_sha": "a" * 40,
+            "subfolder": "agents",
+        },
+        agent={"connector": "mcp_client", "config": {"name": "n"}},
+    )
+    code_agent = {
+        "runtime": {
+            **_CODE_AGENT_RUNTIME,
+            "command": ["python", "app.py"],
+            "workdir": "agents/a",
+        },
+        "tool_entrypoints": [
+            {
+                "mode": "import",
+                "tool": "lookup_order",
+                "module": "a.app",
+                "callable": "lookup_order",
+            },
+        ],
+    }
+    with pytest.raises(ReleaseError) as refused:
+        _code_agent_process(source, job, code_agent, ["lookup_order"])
+    assert refused.value.code == "compose_agent_tools_unbound"
+    assert "lookup_order" in refused.value.detail
+    assert "bound module a.app" in refused.value.detail
+    assert "named from a folder above" in refused.value.detail
+
+
 def test_a_code_agent_whose_tools_run_nowhere_in_its_process_is_not_composed(tmp_path):
     """Routing needs a tool the agent runs in its own process: an agent whose tools are all served
     elsewhere has nothing the door can answer, and compose says so instead of running its backend."""

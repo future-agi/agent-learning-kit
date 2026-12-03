@@ -432,12 +432,19 @@ class _DoorFinder(importlib.abc.MetaPathFinder):
     `__init__.py` under its package-qualified name."""
 
     def __init__(
-        self, modules: dict[str, dict[str, str]], bases: typing.Sequence[str] = ()
+        self,
+        modules: dict[str, dict[str, str]],
+        roots: typing.Sequence[str] = ("",),
+        above: typing.Sequence[str] = (),
     ) -> None:
         self.modules = modules
-        # Folders besides the working directory and `sys.path` where Python may find
-        # a bound module by its name.
-        self.bases = list(bases)
+        # Where a bound module's name is rooted besides `sys.path`: the working
+        # directory and the script's folder, made absolute when the door is
+        # installed (`""` is the working directory at each import).
+        self.roots = list(roots)
+        # The folders above the working directory, read only for a name that none of
+        # the nearer folders finds.
+        self.above = list(above)
         # A module's file is imported under names ending in its own last part.
         self.tails: dict[str, list[str]] = {}
         for module in modules:
@@ -453,9 +460,9 @@ class _DoorFinder(importlib.abc.MetaPathFinder):
             file = Path(origin).resolve()
         except (OSError, RuntimeError, ValueError):
             return None
-        bases = ["", *self.bases, *sys.path]
+        tiers = _naming_tiers(self.roots, sys.path, self.above)
         for module in self.tails.get(fullname.rpartition(".")[2], []):
-            if _names_file(module, file, bases):
+            if _names_file(module, file, tiers):
                 return self.modules[module]
         return None
 
@@ -640,7 +647,7 @@ def stop_workers(named: dict[str, str]) -> None:
 
 
 def module_started_from_file(
-    modules: typing.Iterable[str], script: str, bases: typing.Iterable[str]
+    modules: typing.Iterable[str], script: str, *tiers: typing.Iterable[str]
 ) -> str | None:
     """The bound module whose file `script` is, or None: run from its file as
     `__main__`, it never goes through the door's import hook.
@@ -648,37 +655,70 @@ def module_started_from_file(
     The tool-trace hook's rule for a `__main__` frame (`matches_module` in
     livekit_tool_trace_bootstrap.py): the module's dotted name as a path with
     `.py`, resolved, equal to the file resolved. That hook resolves under the
-    working directory only; here each of `bases` is tried, since Python finds the
-    module under any folder on its path, and a package's `__init__.py` is its file
-    too. The two files are installed apart, so neither can import the other's
-    copy."""
+    working directory only; here the folders of each of `tiers` are tried, nearest
+    first (`_names_file`), since Python finds the module under any folder on its
+    path, and a package's `__init__.py` is its file too. The two files are installed
+    apart, so neither can import the other's copy."""
     if not script or script.startswith("-"):
         return None
     try:
         started = Path(script).resolve()
     except (OSError, RuntimeError, ValueError):
         return None
-    folders = list(bases)
+    folders = [list(tier) for tier in tiers]
     for module in modules:
         if _names_file(module, started, folders):
             return module
     return None
 
 
-def _names_file(module: str, file: Path, bases: typing.Iterable[str]) -> bool:
-    """Whether `file`, resolved, is the file `module` names under one of `bases`:
-    its own `.py` file or its package's `__init__.py`."""
+def _names_file(
+    module: str, file: Path, tiers: typing.Iterable[typing.Iterable[str]]
+) -> bool:
+    """Whether `file`, resolved, is the file `module` names: its own `.py` file or
+    its package's `__init__.py`, under a folder of the first of `tiers` where the
+    name is that file or names a file that exists. A name Python finds near the
+    working directory is matched to that file alone, never to a file further out
+    whose path happens to spell the same name."""
     parts = module.split(".")
-    for base in bases:
-        try:
-            named = Path(base, *parts)
-            for declared in (named.with_suffix(".py"), named / "__init__.py"):
-                if declared.resolve() == file:
-                    return True
-        except (OSError, RuntimeError, TypeError, ValueError):
-            # An odd module name or path entry is no match, never an error.
-            continue
+    for bases in tiers:
+        exists = False
+        for base in bases:
+            try:
+                named = Path(base, *parts)
+                for declared in (named.with_suffix(".py"), named / "__init__.py"):
+                    if declared.resolve() == file:
+                        return True
+                    exists = exists or declared.is_file()
+            except (OSError, RuntimeError, TypeError, ValueError):
+                # An odd module name or path entry is no match, never an error.
+                continue
+        if exists:
+            return False
     return False
+
+
+def _naming_tiers(
+    roots: typing.Sequence[str],
+    path: typing.Sequence[str],
+    above: typing.Sequence[str],
+) -> list[list[str]]:
+    """Where a bound module's name is looked up, nearest first: the roots, their
+    `src` folders (the source check's order), `sys.path` (`path`), then each folder
+    above the working directory and its `src`, nearest first."""
+    tiers = [list(roots), [os.path.join(root, "src") for root in roots], list(path)]
+    for folder in above:
+        tiers.extend(([folder], [os.path.join(folder, "src")]))
+    return tiers
+
+
+def _absolute(folder: str) -> str:
+    """`folder` made absolute against the working directory now, so a later change
+    of directory does not move it; as given when that directory can't be read."""
+    try:
+        return os.path.abspath(folder)
+    except OSError:
+        return folder
 
 
 def _working_parents() -> list[str]:
@@ -720,14 +760,17 @@ def install() -> bool:
     if not modules:
         return False
     script = _main_script()
-    # Where a bound module's name is rooted besides `sys.path`: the working directory,
-    # the script's folder and the folders above the working directory, for a module
-    # named from one.
-    roots = ["", os.path.dirname(script), *_working_parents()]
-    # The source check also names a module from the `src` folder under a root.
-    bases = [*roots, *(os.path.join(root, "src") for root in roots)]
+    # Where a bound module's name is rooted besides `sys.path`: the working directory
+    # and the script's folder, both made absolute now, so a server that changes
+    # directory before it imports the app (gunicorn --chdir) does not move them.
+    roots = list(dict.fromkeys((_absolute(""), _absolute(os.path.dirname(script)))))
+    # The folders above the working directory, for a module named from one; each is
+    # read only for a name no nearer folder finds (`_names_file`).
+    above = _working_parents()
     if ROUTE == "mcp":
-        started = module_started_from_file(modules, script, [*bases, *sys.path])
+        started = module_started_from_file(
+            modules, script, *_naming_tiers(roots, sys.path, above)
+        )
         if started is not None:
             # Run from its file, the module's tools would run their own bodies
             # against the agent's backend: the process stops before any can.
@@ -741,7 +784,7 @@ def install() -> bool:
         loaded = sys.modules.get(name)
         if loaded is not None:
             _patch_attributes(loaded, targets)
-    sys.meta_path.insert(0, _DoorFinder(modules, bases))
+    sys.meta_path.insert(0, _DoorFinder(modules, roots, above))
     stop_workers(workers())
     if ROUTE == "mcp":
         _announce()

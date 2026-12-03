@@ -368,6 +368,8 @@ def test_a_bound_module_named_from_above_its_folder_is_routed_or_stopped(
         "def lookup_order(order_id):\n    print('body ran')\n    return order_id\n\n"
         "if __name__ == '__main__':\n"
         "    print('door', getattr(lookup_order, '__alk_world_door__', False))\n"
+        # Routed, the call fails against the closed port without running the body.
+        "    try:\n        lookup_order('W1')\n    except Exception:\n        pass\n"
     )
     bound = [
         {"name": "lookup_order", "module": "agents.a.app", "callable": "lookup_order"}
@@ -416,6 +418,8 @@ def test_a_bound_module_named_from_the_src_folder_is_routed_or_stopped(
         "import src.tools\n\n"
         "door = getattr(src.tools.lookup_order, '__alk_world_door__', False)\n"
         "print('door', door)\n"
+        # Routed, the call fails against the closed port without running the body.
+        "try:\n    src.tools.lookup_order('W1')\nexcept Exception:\n    pass\n"
     )
     bound = [{"name": "lookup_order", "module": "tools", "callable": "lookup_order"}]
     env = {
@@ -439,6 +443,138 @@ def test_a_bound_module_named_from_the_src_folder_is_routed_or_stopped(
     else:
         assert done.returncode != 0, done.stderr
         assert "started from its file" in done.stderr, done.stderr
+
+
+def _run_routed(hook: Path, bound: list[dict[str, str]], command, cwd: Path):
+    """The agent's start under route mode, with the door's hook in place and a world
+    out of reach."""
+    env = {
+        "PATH": "/usr/bin:/bin",
+        "PYTHONPATH": str(hook),
+        "ALK_WORLD_DOOR_URL": "http://127.0.0.1:1",
+        "ALK_WORLD_DOOR_ROUTE": "mcp",
+        "ALK_WORLD_DOOR_BINDINGS": json.dumps(bound),
+    }
+    return subprocess.run(
+        [sys.executable, *command],
+        cwd=cwd,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+
+
+_TOOL_SOURCE = (
+    "def lookup_order(order_id):\n    print('body ran')\n    return order_id\n"
+)
+# Prints whether the tool `{name}` has the door, then calls it: routed, the call
+# fails against the closed port without running the body.
+_DOOR_AND_CALL = (
+    "print('door', getattr({name}, '__alk_world_door__', False))\n"
+    "try:\n    {name}('W1')\nexcept Exception:\n    pass\n"
+)
+
+
+def test_a_bound_module_imported_after_the_server_changes_directory_is_routed(
+    tmp_path,
+):
+    """A server started as a console script that changes into a folder of the agent's
+    and imports the app from there (gunicorn --chdir app main:app) loads the bound
+    module `app.main` as `main`. The door's folders were made absolute when it was
+    installed, so it still finds the file and routes its tools. Its own body never
+    runs."""
+    hook = _door_hook(tmp_path)
+    root = tmp_path / "agent"
+    (root / "app").mkdir(parents=True)
+    (root / "app" / "main.py").write_text(_TOOL_SOURCE)
+    # Outside the agent's folder, as a console script is, so `sys.path` does not
+    # hold the folder the agent starts in.
+    launcher = tmp_path / "bin"
+    launcher.mkdir()
+    (launcher / "serve.py").write_text(
+        "import os\nimport sys\n\n"
+        "os.chdir('app')\n"
+        "sys.path.insert(0, os.getcwd())\n"
+        "import main\n\n" + _DOOR_AND_CALL.format(name="main.lookup_order")
+    )
+    bound = [{"name": "lookup_order", "module": "app.main", "callable": "lookup_order"}]
+    done = _run_routed(hook, bound, [str(launcher / "serve.py")], root)
+    assert done.returncode == 0, done.stderr
+    assert "door True" in done.stdout, done.stderr
+    assert "body ran" not in done.stdout, done.stderr
+
+
+def test_a_root_script_beside_a_bound_package_of_its_name_is_not_stopped(tmp_path):
+    """The agent's folder is named `agent` in the build, as the control process is.
+    A root `main.py` that imports the bound `agent.main` is not that module's file,
+    though the folder above spells the same name: the process starts and the tool
+    is routed. Its own body never runs."""
+    hook = _door_hook(tmp_path)
+    root = tmp_path / "build" / "agent"
+    (root / "agent").mkdir(parents=True)
+    (root / "agent" / "__init__.py").write_text("")
+    (root / "agent" / "main.py").write_text(_TOOL_SOURCE)
+    (root / "main.py").write_text(
+        "from agent.main import lookup_order\n\n"
+        + _DOOR_AND_CALL.format(name="lookup_order")
+    )
+    bound = [
+        {"name": "lookup_order", "module": "agent.main", "callable": "lookup_order"}
+    ]
+    done = _run_routed(hook, bound, ["main.py"], root)
+    assert done.returncode == 0, done.stderr
+    assert "started from its file" not in done.stderr, done.stderr
+    assert "door True" in done.stdout, done.stderr
+    assert "body ran" not in done.stdout, done.stderr
+
+
+def test_a_root_module_of_a_bound_module_s_last_name_loads_as_it_is(tmp_path):
+    """In the build folder `agent`, `import tools` loads a root `tools.py` that is not
+    bound, though the folder above spells the bound `agent.tools` to it: it loads as
+    it is, and the bound module is routed when imported by its name."""
+    hook = _door_hook(tmp_path)
+    root = tmp_path / "build" / "agent"
+    (root / "agent").mkdir(parents=True)
+    (root / "agent" / "__init__.py").write_text("")
+    (root / "agent" / "tools.py").write_text(_TOOL_SOURCE)
+    (root / "tools.py").write_text("HELPER = 'plain'\n")
+    (root / "server.py").write_text(
+        "import tools\nimport agent.tools\n\n"
+        "print('helper', tools.HELPER)\n"
+        + _DOOR_AND_CALL.format(name="agent.tools.lookup_order")
+    )
+    bound = [
+        {"name": "lookup_order", "module": "agent.tools", "callable": "lookup_order"}
+    ]
+    done = _run_routed(hook, bound, ["server.py"], root)
+    assert done.returncode == 0, done.stderr
+    assert "helper plain" in done.stdout, done.stderr
+    assert "door True" in done.stdout, done.stderr
+    assert "body ran" not in done.stdout, done.stderr
+
+
+def test_a_src_module_of_a_root_bound_module_s_name_loads_as_it_is(tmp_path):
+    """The bound module `tools` is the root `tools.py`. A different `src/tools.py`,
+    imported as `src.tools`, also spells `tools` from the `src` folder, but the name
+    is found at the root first: it loads as it is, and the root module is routed
+    when imported by its name."""
+    hook = _door_hook(tmp_path)
+    root = tmp_path / "agent"
+    (root / "src").mkdir(parents=True)
+    (root / "tools.py").write_text(_TOOL_SOURCE)
+    (root / "src" / "tools.py").write_text("HELPER = 'plain'\n")
+    (root / "server.py").write_text(
+        "import src.tools\nimport tools\n\n"
+        "print('helper', src.tools.HELPER)\n"
+        + _DOOR_AND_CALL.format(name="tools.lookup_order")
+    )
+    bound = [{"name": "lookup_order", "module": "tools", "callable": "lookup_order"}]
+    done = _run_routed(hook, bound, ["server.py"], root)
+    assert done.returncode == 0, done.stderr
+    assert "helper plain" in done.stdout, done.stderr
+    assert "door True" in done.stdout, done.stderr
+    assert "body ran" not in done.stdout, done.stderr
 
 
 def test_an_imported_module_whose_source_cannot_be_read_is_not_loaded_in_route_mode(

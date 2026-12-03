@@ -2236,6 +2236,7 @@ def _code_agent_process(
         control.environment,
         source=source,
         working_directory=control.working_directory,
+        subfolder=getattr(getattr(job, "source", None), "subfolder", None),
     )
     if refusal:
         names = ", ".join(sorted(item["name"] for item in bound))

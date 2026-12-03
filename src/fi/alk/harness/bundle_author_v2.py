@@ -2808,16 +2808,24 @@ def _bound_files(
 @dataclass(frozen=True)
 class _StartTree:
     """Where compose finds the files a start under route mode loads: the agent's
-    source root, and the folder the start runs in, both resolved."""
+    source root, the folder the start runs in, and the folders the source check
+    names a tool's module from (`named_from`: the job's agent folder, when it names
+    one, and the source root, each with its `src`), all resolved."""
 
     source: Path
     start: Path
+    named_from: tuple[Path, ...] = ()
+
+    @property
+    def roots(self) -> tuple[Path, ...]:
+        """The folders the source check names a tool's module from, in its order."""
+        return self.named_from or (self.source, self.source / "src")
 
     def below(self, folder: str) -> _StartTree:
         """The tree of a command the harness's wrapper starts in `folder`."""
         if folder in {"", "."}:
             return self
-        return _StartTree(self.source, (self.start / folder).resolve())
+        return replace(self, start=(self.start / folder).resolve())
 
 
 def _module_files(module: str, base: Path) -> set[Path]:
@@ -2841,11 +2849,10 @@ def _bound_module_files(
     bound: list[dict[str, str]], tree: _StartTree
 ) -> dict[Path, set[str]]:
     """The bound modules by their files: each found from the start folder, as Python
-    finds it there, and from the folders the source check reads (the source root and
-    its `src`)."""
+    finds it there, and from the folders the source check reads (`tree.roots`)."""
     files: dict[Path, set[str]] = {}
     for item in bound:
-        for base in (tree.start, tree.source, tree.source / "src"):
+        for base in (tree.start, *tree.roots):
             for file in _module_files(item["module"], base):
                 files.setdefault(file, set()).add(item["module"])
     return files
@@ -2885,7 +2892,7 @@ def _named_above_start(bound: list[dict[str, str]], tree: _StartTree) -> str:
     imported there under another name; empty when none is."""
     above = [
         base
-        for base in (tree.source, tree.source / "src")
+        for base in tree.roots
         if base != tree.start and tree.start.is_relative_to(base)
     ]
     for item in bound:
@@ -2903,16 +2910,58 @@ def _named_above_start(bound: list[dict[str, str]], tree: _StartTree) -> str:
 
 
 _APP_MODULE = re.compile(r"([A-Za-z_][\w.]*):")
+# Server options that move the folder a server imports `module:app` from: gunicorn
+# changes into `--chdir` and puts it and each of `--pythonpath` (comma-separated) on
+# `sys.path`; uvicorn puts `--app-dir` there.
+_IMPORT_FOLDER_OPTIONS = ("--chdir", "--app-dir", "--pythonpath")
+
+
+def _import_folders(arguments: Sequence[str]) -> tuple[list[str], str]:
+    """The folders, below the start folder, a server given `arguments` imports
+    `module:app` from (the start folder first), and why compose can't place one of
+    them; empty when it can."""
+    folders = ["."]
+    index = 0
+    while index < len(arguments):
+        option, joined, value = arguments[index].partition("=")
+        index += 1
+        if option not in _IMPORT_FOLDER_OPTIONS:
+            continue
+        if not joined:
+            value = arguments[index] if index < len(arguments) else ""
+            index += 1
+        named = value.split(",") if option == "--pythonpath" else [value]
+        for folder in named:
+            if not folder or folder.startswith("/") or ".." in folder.split("/"):
+                return [], (
+                    f"it gives {option} {folder or 'no folder'}, a folder compose "
+                    "can't place in the agent's source"
+                )
+            folders.append(folder)
+    return folders, ""
 
 
 def _app_module_refusal(
     arguments: Sequence[str], bound: list[dict[str, str]], tree: _StartTree
 ) -> str:
-    """`_misnamed_bound_import` for each `module:app` a server is given."""
+    """`_misnamed_bound_import` for each `module:app` a server is given, from each
+    folder it imports the app from."""
+    folders, refusal = _import_folders(arguments)
+    if refusal:
+        return refusal
     for argument in arguments:
         named = _APP_MODULE.match(argument)
-        if named and (refusal := _misnamed_bound_import(named[1], bound, tree)):
-            return refusal
+        if not named:
+            continue
+        for folder in folders:
+            moved = tree.below(folder)
+            if folder != "." and not moved.start.is_relative_to(tree.source):
+                return (
+                    f"it imports the app from {folder}, a folder compose can't place "
+                    "in the agent's source"
+                )
+            if refusal := _misnamed_bound_import(named[1], bound, moved):
+                return refusal
     return ""
 
 
@@ -3106,6 +3155,7 @@ def route_start_refusal(
     *,
     source: Path | None = None,
     working_directory: str = ".",
+    subfolder: str | None = None,
 ) -> str:
     """Why compose can't show that the world's door reaches the bound tools from
     `command`, an agent's start under route mode; empty when it can.
@@ -3119,11 +3169,25 @@ def route_start_refusal(
     Given the agent's `source` and the folder below it the command starts in
     (`working_directory`), the files the start loads are compared with the bound
     modules' files as well as by name: a bound module's file started as a script, or
-    imported under a name the door is not bound to, is refused."""
+    imported under a name the door is not bound to, is refused. A job's agent
+    `subfolder` is read as the source check reads it: a module is named from that
+    folder first."""
     tree: _StartTree | None = None
     if source is not None:
         root = Path(source).resolve()
-        tree = _StartTree(root, (root / working_directory).resolve())
+        named_from: tuple[Path, ...] = ()
+        if isinstance(subfolder, str) and subfolder:
+            try:
+                folder = agent_folder(root, subfolder)
+            except (SubfolderNotFound, OSError):
+                pass  # The folder check reports this.
+            else:
+                named_from = (folder, folder / "src")
+        tree = _StartTree(
+            root,
+            (root / working_directory).resolve(),
+            (*named_from, root, root / "src"),
+        )
     return _start_refusal(command, bound, environment, ".", tree)
 
 
