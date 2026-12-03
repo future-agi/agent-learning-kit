@@ -334,7 +334,7 @@ def _agent_writes(world: Any) -> list[Mapping[str, Any]]:
     return [
         row
         for row in world.events(actor_id=AGENT)
-        if not is_read(row) and not is_pre_run(row.get("idempotency_key"))
+        if not is_read(row) and not is_pre_run(row)
     ]
 
 

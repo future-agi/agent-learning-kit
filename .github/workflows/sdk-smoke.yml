@@ -52,6 +52,7 @@ jobs:
         run: >-
           python -m pip install . pytest
           -r examples/harness/langgraph_support/requirements.txt
+          'traceai-langchain==0.2.1'
       - name: Run the reference on its pins, failing if it skips
         shell: bash
         run: |
@@ -379,6 +380,7 @@ jobs:
           tests/harness/test_http_sse_stream.py
           tests/test_harness_secrets.py
           tests/test_evals_openai_instrumentor.py
+          tests/test_cloud_engine_history_roles.py
           tests/test_live_mcp_worker_errors.py
           tests/harness/test_grade.py
           tests/harness/test_vertex_gemini_backend.py
