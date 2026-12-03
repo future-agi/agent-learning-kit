@@ -360,6 +360,41 @@ def test_an_object_argument_keeps_its_own_fields_and_which_are_required() -> Non
     assert address["required"] == ["city"]
 
 
+class _DottedCatalogue(_Catalogue):
+    def published(self):
+        return [PublicTool("orders.refund", "Refund an order", ("order_id",))]
+
+    def world_action(self, tool: str) -> str:
+        return tool
+
+
+def test_provider_formats_give_names_the_provider_accepts_and_a_call_back_resolves() -> None:
+    import re as _re
+
+    tools = Episode(episode_id="ep-1", prompt="x", door=_Door(), catalogue=_DottedCatalogue()).observe().tools  # type: ignore[arg-type]
+    for fmt in ("openai", "anthropic"):
+        listing = tools_response(tools, fmt)
+        names = [t["function"]["name"] if fmt == "openai" else t["name"] for t in listing["tools"]]
+        assert all(_re.fullmatch(r"[A-Za-z0-9_-]{1,64}", n) for n in names), names
+        assert "orders_refund" in names
+    assert tools_response(tools, "mcp")["tools"][0]["name"] == "orders.refund"
+
+    door = _Door()
+    session = _new(SessionStore())
+    create_episode(session, Episode(episode_id="ep-1", prompt="x", door=door, catalogue=_DottedCatalogue()))  # type: ignore[arg-type]
+    body = _result(_call(session, name="orders_refund", arguments={"order_id": "o1"}))
+    assert body["ok"] is True
+    assert [call.action for call in door.calls] == ["orders.refund"]
+
+
+def test_provider_names_that_clash_stay_distinct_and_map_back() -> None:
+    from fi.alk.harness.ors_adapter import provider_tool_names
+
+    mapping = provider_tool_names(["a.b", "a_b", "x" * 80])
+    assert set(mapping.values()) == {"a.b", "a_b", "x" * 80}
+    assert len(mapping) == 3 and all(len(alias) <= 64 for alias in mapping)
+
+
 def test_a_missing_required_argument_is_named_and_nothing_runs() -> None:
     door = _Door()
     session = _new(SessionStore())
@@ -582,6 +617,18 @@ def test_the_terminal_result_carries_the_customers_tokens_for_billing() -> None:
     create_episode(session, episode)
     metadata = _result(_terminal(session))["output"]["metadata"]
     assert metadata["futureagi_usage"] == {"action": "text_call", "amount": 150}
+
+
+def test_each_move_reports_the_use_so_far_so_an_abandoned_episode_can_be_billed() -> None:
+    store = SessionStore()
+    session = _new(store)
+    episode = Episode(
+        episode_id="ep-1", prompt="Refund.", door=_Door(), catalogue=_Catalogue(), customer=_MeteredCustomer()  # type: ignore[arg-type]
+    )
+    create_episode(session, episode)
+    output = _result(_call(session, name="refund", arguments={"order_id": "o1"}))["output"]
+    assert output["finished"] is False
+    assert output["metadata"]["futureagi_usage"] == {"action": "text_call", "amount": 150}
 
 
 def test_an_episode_without_a_customer_reports_no_usage() -> None:

@@ -34,6 +34,7 @@ What the spec gives us, and what it does not:
 from __future__ import annotations
 
 import json
+import re
 import uuid
 from dataclasses import dataclass, field
 from enum import Enum
@@ -243,6 +244,26 @@ class UnknownToolFormat(ValueError):
         super().__init__(f"unknown tool format {asked!r}; supported formats: {', '.join(TOOL_FORMATS)}")
 
 
+_PROVIDER_NAME = re.compile(r"[^A-Za-z0-9_-]")
+_PROVIDER_NAME_MAX = 64
+
+
+def provider_tool_names(names: Iterable[str]) -> dict[str, str]:
+    """Each tool's name as OpenAI and Anthropic accept it (letters, digits, `_` and `-`, at most 64
+    characters), mapped to the tool's own name. Deterministic, so the sandbox resolves a provider
+    name a model sends back to the tool it stands for; a clash gets a numbered suffix."""
+    mapping: dict[str, str] = {}
+    for name in sorted(names):
+        base = _PROVIDER_NAME.sub("_", name)[:_PROVIDER_NAME_MAX] or "tool"
+        candidate, n = base, 1
+        while candidate in mapping:
+            n += 1
+            suffix = f"_{n}"
+            candidate = base[: _PROVIDER_NAME_MAX - len(suffix)] + suffix
+        mapping[candidate] = name
+    return mapping
+
+
 def _in_format(name: str, description: str, schema: Mapping[str, Any], fmt: str) -> dict[str, Any]:
     if fmt == "openai":
         return {"type": "function", "function": {"name": name, "description": description, "parameters": dict(schema)}}
@@ -265,9 +286,18 @@ def tools_response(tools: Sequence[PublicTool], fmt: str | None = None) -> dict[
     if fmt == "ors":
         return listing
     terminal = listing["terminal_tool"]
-    shaped = [_in_format(tool["name"], tool["description"], tool["input_schema"], fmt) for tool in listing["tools"]]
-    shaped.append(_in_format(terminal["name"], terminal["description"], _NO_ARGUMENTS, fmt))
-    return {"format": fmt, "tools": shaped, "terminal_tool": terminal}
+    if fmt == "mcp":
+        shaped = [_in_format(tool["name"], tool["description"], tool["input_schema"], fmt) for tool in listing["tools"]]
+        shaped.append(_in_format(terminal["name"], terminal["description"], _NO_ARGUMENTS, fmt))
+        return {"format": fmt, "tools": shaped, "terminal_tool": terminal}
+    # OpenAI and Anthropic accept only [A-Za-z0-9_-]{1,64}; a model calls back with the provider
+    # name, which `/call` resolves to the tool's own name.
+    provider = {real: alias for alias, real in provider_tool_names([*(t["name"] for t in listing["tools"]), terminal["name"]]).items()}
+    shaped = [
+        _in_format(provider[tool["name"]], tool["description"], tool["input_schema"], fmt) for tool in listing["tools"]
+    ]
+    shaped.append(_in_format(provider[terminal["name"]], terminal["description"], _NO_ARGUMENTS, fmt))
+    return {"format": fmt, "tools": shaped, "terminal_tool": {**terminal, "name": provider[terminal["name"]]}}
 
 
 def _ors_tools_response(tools: Sequence[PublicTool]) -> dict[str, Any]:
@@ -522,8 +552,12 @@ def _run_tool(
     if session.finished:
         return run_tool_error("the episode is finished", "episode_finished")
     published = {tool.name for tool in episode.observe().tools}
+    terminal = terminal_tool_name(published)
+    if name not in published and name != terminal:
+        # A model fed the OpenAI or Anthropic listing calls back with the provider name.
+        name = provider_tool_names([*published, terminal]).get(name, name)
 
-    if name == terminal_tool_name(published):
+    if name == terminal:
         return _finish(session, episode, grade)
 
     try:
@@ -541,7 +575,16 @@ def _run_tool(
         # The conversation is over, so this line is the episode's last: grade now and
         # put the reward on it, as a stock client expects, rather than refusing its next call.
         return _finish(session, episode, grade, blocks)
-    return run_tool_success(blocks)
+    return run_tool_success(blocks, metadata=_usage_so_far(episode))
+
+
+def _usage_so_far(episode: Episode) -> dict[str, Any] | None:
+    """`futureagi_usage` on a move's result: the episode's use so far, so the platform can bill an
+    episode a trainer abandons before the terminal tool for what actually ran. None with no customer."""
+    tokens = _simulator_tokens(episode)
+    if tokens is None:
+        return None
+    return {USAGE_FIELD: {"action": "text_call", "amount": tokens}}
 
 
 def _finish(
