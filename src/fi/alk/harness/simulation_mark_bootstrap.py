@@ -230,6 +230,10 @@ def _read_ingest() -> tuple[list[tuple[str, str]], tuple[str, int | None]] | Non
 def _host_port(endpoint) -> tuple[str, int | None] | None:
     if not endpoint:
         return None
+    # urlsplit reads "http://evil.test\@collector.test/" as host collector.test, while
+    # urllib3 connects to evil.test; an endpoint with a backslash is never the collector.
+    if isinstance(endpoint, str) and "\\" in endpoint:
+        return None
     parts = urllib.parse.urlsplit(endpoint if "://" in endpoint else f"//{endpoint}")
     host = (parts.hostname or "").lower()
     if not host:

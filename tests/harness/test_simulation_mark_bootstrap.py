@@ -1370,6 +1370,17 @@ print(json.dumps({
     assert unhooked["collector"] == unhooked["http"] != 0
 
 
+def test_an_endpoint_with_a_backslash_is_never_the_collector() -> None:
+    spec = importlib.util.spec_from_file_location("mark_hook_backslash", HOOK)
+    hook = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(hook)
+
+    # urlsplit names collector.test as the host here, but urllib3 would connect to evil.test.
+    assert hook._host_port("http://evil.test\\@collector.test:4318/v1/traces") is None
+    assert hook._host_port("collector.test\\@evil.test:4318") is None
+    assert hook._host_port("http://Collector.Test:4318/v1/traces") == ("collector.test", 4318)
+
+
 def test_a_session_whose_redirects_cannot_be_limited_gets_blank_keys(
     tmp_path: Path,
 ) -> None:
