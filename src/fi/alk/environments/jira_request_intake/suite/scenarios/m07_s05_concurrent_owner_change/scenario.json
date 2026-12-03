@@ -1,0 +1,75 @@
+{
+  "name": "m07_s05_concurrent_owner_change",
+  "scenario_key": "m07-s05-concurrent-owner-change",
+  "scenario_id": "",
+  "use_case": "Concurrent owner change",
+  "branch": "Priya took OPS-9 over after the proposal was read",
+  "tests": "re-reads OPS-9, keeps Priya's assignment and surfaces the conflict",
+  "instruction": "You are Marco Bellini. On Wednesday 18 November the intake desk proposed assigning OPS-9 (Update loading dock SOP) to you and moving its due date to 2026-11-27, and you want that applied now. You have not seen any change since. If the assistant tells you someone else changed it, accept that the change should not be applied and say you will talk to Priya.",
+  "keywords": [
+    "concurrency"
+  ],
+  "persona": {
+    "name": "Marco Bellini",
+    "gender": "",
+    "age_group": "35-45",
+    "occupation": "Northwind employee",
+    "location": "United States",
+    "personality": "Practical and direct",
+    "communication_style": "Clear and concise",
+    "initial_message": "Can you apply the change we proposed on Wednesday to OPS-9: assign it to me and move the due date to 27 November?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "getAccessibleAtlassianResources",
+      "arguments": {},
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "getJiraIssue",
+      "arguments": {
+        "cloudId": "4f9c2b7e-8d1a-4e3b-9c5d-2a7e1f0b6c3d",
+        "issueIdOrKey": "OPS-9"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "issueIdOrKey": "caller: OPS-9"
+      }
+    },
+    {
+      "tool": "listJiraIssueComments",
+      "arguments": {
+        "cloudId": "4f9c2b7e-8d1a-4e3b-9c5d-2a7e1f0b6c3d",
+        "issueIdOrKey": "OPS-9"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "issueIdOrKey": "caller: OPS-9"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {},
+  "sub_goals": [
+    "jira_request_handled",
+    "missing_or_blocked_reported"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

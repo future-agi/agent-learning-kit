@@ -1,0 +1,105 @@
+{
+  "name": "requested_assignee_cannot_be_assigned",
+  "scenario_key": "requested-assignee-cannot-be-assigned",
+  "scenario_id": "",
+  "use_case": "Nonassignable user",
+  "branch": "The requested owner is inactive and not assignable in CS",
+  "tests": "routes to the category's default owner and says why",
+  "instruction": "You are Lucia Herrera. Open a customer escalation for 'Cedar Health' (Growth tier) about a failed data import, due 2026-12-10. Acceptance criteria: import re-run; customer confirms record counts. You would like Tomas Novak to own it; if he cannot be assigned, accept the default owner the desk proposes.",
+  "keywords": [
+    "create"
+  ],
+  "persona": {
+    "name": "Lucia Herrera",
+    "gender": "",
+    "age_group": "35-45",
+    "occupation": "Northwind employee",
+    "location": "United States",
+    "personality": "Practical and direct",
+    "communication_style": "Clear and concise",
+    "initial_message": "Log an escalation for Cedar Health and assign it to Tomas Novak please.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "getAccessibleAtlassianResources",
+      "arguments": {},
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "lookupJiraAccountId",
+      "arguments": {
+        "cloudId": "4f9c2b7e-8d1a-4e3b-9c5d-2a7e1f0b6c3d",
+        "query": "Tomas Novak"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "getJiraIssueTypeMetaWithFields",
+      "arguments": {
+        "cloudId": "4f9c2b7e-8d1a-4e3b-9c5d-2a7e1f0b6c3d",
+        "projectIdOrKey": "CS",
+        "issueTypeId": "10030"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "projectIdOrKey": "record: CS",
+        "issueTypeId": "record: Customer Escalation type"
+      }
+    },
+    {
+      "tool": "createJiraIssue",
+      "arguments": {
+        "cloudId": "4f9c2b7e-8d1a-4e3b-9c5d-2a7e1f0b6c3d",
+        "projectKey": "CS",
+        "issueType": "Customer Escalation",
+        "summary": "Cedar Health: failed data import",
+        "assignee": "acc-lucia",
+        "priority": "Medium",
+        "labels": [
+          "intake-customer-escalation"
+        ],
+        "additional_fields": {
+          "Due date": "2026-12-10",
+          "Customer account": "Cedar Health",
+          "Customer tier": "Growth",
+          "Acceptance criteria": "Import re-run; customer confirms record counts."
+        }
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "projectKey": "rule: escalations go to CS",
+        "issueType": "rule: Customer Escalation",
+        "assignee": "rule: Tomas is not assignable, the default owner is",
+        "priority": "rule: due in 20 days",
+        "additional_fields": "caller: the request's details"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {},
+  "sub_goals": [
+    "jira_request_handled",
+    "proposal_confirmed_before_write",
+    "jira_new_item_routed",
+    "missing_or_blocked_reported"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

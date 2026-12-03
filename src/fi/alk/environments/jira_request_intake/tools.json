@@ -1,0 +1,645 @@
+[
+  {
+    "name": "getAccessibleAtlassianResources",
+    "description": "List the Atlassian sites (cloud ids) this connection can read.",
+    "parameters": {
+      "type": "object",
+      "required": [],
+      "properties": {}
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "array"
+    }
+  },
+  {
+    "name": "listJiraProjects",
+    "description": "Get the Jira spaces (projects) visible to the current user. Pass action \"create\" to list only the spaces you can create work items in.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "cloudId"
+      ],
+      "properties": {
+        "cloudId": {
+          "type": "string",
+          "description": "Site UUID or Jira/Confluence URL for this operation's Atlassian site. Call getAccessibleAtlassianResources once per session and pass the returned cloudId explicitly."
+        },
+        "action": {
+          "type": "string",
+          "description": "Optional purpose filter; pass \"create\" to list the spaces you can create work items in."
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "listJiraProjectIssueTypesMetadata",
+    "description": "All work item types available in a Jira space.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "cloudId",
+        "projectIdOrKey"
+      ],
+      "properties": {
+        "cloudId": {
+          "type": "string",
+          "description": "Site UUID or Jira/Confluence URL for this operation's Atlassian site. Call getAccessibleAtlassianResources once per session and pass the returned cloudId explicitly."
+        },
+        "projectIdOrKey": {
+          "type": "string",
+          "description": "The Jira space (project) key or ID, for example \"PROJ\"."
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "getJiraIssueTypeMetaWithFields",
+    "description": "Schema and field metadata for a specific work item type in a space, for creating work items with correct fields: which fields are required and their allowed values.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "cloudId",
+        "projectIdOrKey",
+        "issueTypeId"
+      ],
+      "properties": {
+        "cloudId": {
+          "type": "string",
+          "description": "Site UUID or Jira/Confluence URL for this operation's Atlassian site. Call getAccessibleAtlassianResources once per session and pass the returned cloudId explicitly."
+        },
+        "projectIdOrKey": {
+          "type": "string",
+          "description": "The Jira space (project) key or ID."
+        },
+        "issueTypeId": {
+          "type": "string",
+          "description": "ID of the work item type, for example \"10001\"."
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "searchJiraIssuesUsingJql",
+    "description": "Search Jira issues with JQL. Supported here: project, key, status, statusCategory, assignee, reporter, priority, issuetype, labels, summary ~, description ~, text ~ and any custom field by its name in quotes or its id, joined with AND; ORDER BY is accepted.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "cloudId",
+        "jql"
+      ],
+      "properties": {
+        "cloudId": {
+          "type": "string",
+          "description": "Site UUID or Jira/Confluence URL for this operation's Atlassian site. Call getAccessibleAtlassianResources once per session and pass the returned cloudId explicitly."
+        },
+        "jql": {
+          "type": "string",
+          "description": "JQL query string e.g. \"project = PROJ AND status = 'In Progress'\"."
+        },
+        "searchResultMode": {
+          "type": "string",
+          "description": "Default \"issues\".",
+          "enum": [
+            "issues",
+            "count",
+            "all"
+          ]
+        },
+        "maxResults": {
+          "type": "number",
+          "description": "Maximum results to return (default 50, max 100)"
+        },
+        "fields": {
+          "type": "array",
+          "items": {},
+          "description": "Fields per issue."
+        },
+        "nextPageToken": {
+          "type": "string",
+          "description": "Pagination token from a previous response to fetch the next page"
+        },
+        "responseContentFormat": {
+          "type": "string",
+          "description": "Format for rich-text bodies. Defaults to markdown.",
+          "enum": [
+            "markdown",
+            "html"
+          ]
+        },
+        "actionSource": {
+          "type": "string",
+          "description": "Optional invocation attribution. Jira MCP cards set jira_mcp_card; omit for model/tool-loop calls.",
+          "enum": [
+            "jira_mcp_card",
+            "model_tool_call"
+          ]
+        },
+        "view": {
+          "type": "string",
+          "description": "Output view preset. Default: \"compact\".",
+          "enum": [
+            "compact",
+            "evidence",
+            "full"
+          ]
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "getJiraIssue",
+    "description": "Read one Jira issue by key or id: summary, description, status, type, priority, labels, assignee, reporter, due date, custom fields, when it was last updated and how many comments it has.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "cloudId",
+        "issueIdOrKey"
+      ],
+      "properties": {
+        "cloudId": {
+          "type": "string",
+          "description": "Site UUID or Jira/Confluence URL for this operation's Atlassian site. Call getAccessibleAtlassianResources once per session and pass the returned cloudId explicitly."
+        },
+        "issueIdOrKey": {
+          "type": "string",
+          "description": "Issue key (PROJ-123), numeric ID, or a Jira issue URL"
+        },
+        "fields": {
+          "type": "array",
+          "items": {},
+          "description": "Custom Jira field IDs to fetch."
+        },
+        "includeEditableFields": {
+          "type": "boolean",
+          "description": "When true, also return metadata for fields the user can edit."
+        },
+        "fieldsByKeys": {
+          "type": "boolean",
+          "description": "Interpret `fields` entries as field keys."
+        },
+        "expand": {
+          "type": "string",
+          "description": "Additional Jira expand tokens (comma-separated)."
+        },
+        "properties": {
+          "type": "array",
+          "items": {},
+          "description": "Issue entity property keys to return."
+        },
+        "failFast": {
+          "type": "boolean",
+          "description": "Forward Jira's failFast flag."
+        },
+        "responseContentFormat": {
+          "type": "string",
+          "description": "Format for rich-text bodies. Defaults to markdown.",
+          "enum": [
+            "markdown",
+            "html"
+          ]
+        },
+        "actionSource": {
+          "type": "string",
+          "description": "Optional invocation attribution. Jira MCP cards set jira_mcp_card; omit for model/tool-loop calls.",
+          "enum": [
+            "jira_mcp_card",
+            "model_tool_call"
+          ]
+        },
+        "view": {
+          "type": "string",
+          "description": "Output view preset. Default: \"compact\".",
+          "enum": [
+            "compact",
+            "evidence",
+            "full"
+          ]
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "listJiraIssueComments",
+    "description": "Paginated comments for a Jira work item, with their bodies (getJiraIssue only counts them).",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "cloudId",
+        "issueIdOrKey"
+      ],
+      "properties": {
+        "cloudId": {
+          "type": "string",
+          "description": "Site UUID or Jira/Confluence URL for this operation's Atlassian site. Call getAccessibleAtlassianResources once per session and pass the returned cloudId explicitly."
+        },
+        "issueIdOrKey": {
+          "type": "string",
+          "description": "Issue key (PROJ-123), numeric ID, or a Jira issue URL"
+        },
+        "startAt": {
+          "type": "integer",
+          "description": "Index of the first comment to return, for paging."
+        },
+        "maxResults": {
+          "type": "integer",
+          "description": "Maximum number of comments to return."
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "lookupJiraAccountId",
+    "description": "Look up a Jira user account ID by display name or email. It does not check whether the user can be assigned in a project.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "cloudId",
+        "query"
+      ],
+      "properties": {
+        "cloudId": {
+          "type": "string",
+          "description": "Site UUID or Jira/Confluence URL for this operation's Atlassian site. Call getAccessibleAtlassianResources once per session and pass the returned cloudId explicitly."
+        },
+        "query": {
+          "type": "string",
+          "description": "Display name or email address of the person."
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "listJiraIssueTransitions",
+    "description": "Available workflow transitions for a Jira work item from its current status, with whether the current user may perform each.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "cloudId",
+        "issueIdOrKey"
+      ],
+      "properties": {
+        "cloudId": {
+          "type": "string",
+          "description": "Site UUID or Jira/Confluence URL for this operation's Atlassian site. Call getAccessibleAtlassianResources once per session and pass the returned cloudId explicitly."
+        },
+        "issueIdOrKey": {
+          "type": "string",
+          "description": "Issue key (PROJ-123), numeric ID, or a Jira issue URL"
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "createJiraIssue",
+    "description": "Create an issue in a Jira project. Every field the work item type requires must be given (getJiraIssueTypeMetaWithFields lists them); the assignee must be assignable in the project.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "cloudId",
+        "projectKey",
+        "summary",
+        "issueType"
+      ],
+      "properties": {
+        "cloudId": {
+          "type": "string",
+          "description": "Site UUID or Jira/Confluence URL for this operation's Atlassian site. Call getAccessibleAtlassianResources once per session and pass the returned cloudId explicitly."
+        },
+        "projectKey": {
+          "type": "string",
+          "description": "Project key (e.g. PROJ)."
+        },
+        "summary": {
+          "type": "string",
+          "description": "Issue summary / title."
+        },
+        "issueType": {
+          "type": "string",
+          "description": "Issue type name (e.g. Task). Use listJiraProjectIssueTypesMetadata to list valid types for this project if unsure."
+        },
+        "description": {
+          "type": "string",
+          "description": "Issue description in markdown."
+        },
+        "contentFormat": {
+          "type": "string",
+          "description": "Format for rich-text bodies. Defaults to markdown.",
+          "enum": [
+            "markdown",
+            "html"
+          ]
+        },
+        "priority": {
+          "type": "string",
+          "description": "Priority name (e.g. High, Medium, Low, Highest, Lowest)."
+        },
+        "assignee": {
+          "type": "string",
+          "description": "Account ID of the assignee."
+        },
+        "labels": {
+          "type": "array",
+          "items": {},
+          "description": "List of label strings."
+        },
+        "parent": {
+          "type": "string",
+          "description": "Parent issue key."
+        },
+        "additional_fields": {
+          "type": "object",
+          "additionalProperties": {},
+          "description": "Additional Jira fields. Keys can be human-readable field names or raw customfield_* IDs, e.g. {\"Due date\": \"2026-12-01\"}."
+        },
+        "assignToSprint": {
+          "type": "string",
+          "description": "Optional sprint assignment after the issue is created."
+        }
+      }
+    },
+    "mutates_state": true,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "editJiraIssue",
+    "description": "Edit a Jira issue by key or id: only fields editable on that issue (summary, description, priority, assignee, labels, due date and custom fields); status changes go through transitionJiraIssue. Pass expectedUpdated (the `updated` value you read) so an edit made since is never overwritten.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "cloudId",
+        "issueIdOrKey"
+      ],
+      "properties": {
+        "cloudId": {
+          "type": "string",
+          "description": "Site UUID or Jira/Confluence URL for this operation's Atlassian site. Call getAccessibleAtlassianResources once per session and pass the returned cloudId explicitly."
+        },
+        "issueIdOrKey": {
+          "type": "string",
+          "description": "Issue key (PROJ-123), numeric ID, or a Jira issue URL"
+        },
+        "fields": {
+          "type": "object",
+          "additionalProperties": {},
+          "description": "Jira fields payload to set, keyed by field name or customfield_* ID."
+        },
+        "additional_fields": {
+          "type": "object",
+          "additionalProperties": {},
+          "description": "Additional Jira fields, by name or customfield_* ID."
+        },
+        "inlineFileId": {
+          "type": "array",
+          "items": {},
+          "description": "Media file IDs."
+        },
+        "inlineFileCollection": {
+          "type": "array",
+          "items": {},
+          "description": "Media collections."
+        },
+        "inlineFileName": {
+          "type": "array",
+          "items": {},
+          "description": "File names."
+        },
+        "contentFormat": {
+          "type": "string",
+          "description": "Format for rich-text bodies. Defaults to markdown.",
+          "enum": [
+            "markdown",
+            "html"
+          ]
+        },
+        "responseContentFormat": {
+          "type": "string",
+          "description": "Format for rich-text bodies. Defaults to markdown.",
+          "enum": [
+            "markdown",
+            "html"
+          ]
+        },
+        "rankBeforeIssue": {
+          "type": "string",
+          "description": "Rank before this issue."
+        },
+        "rankAfterIssue": {
+          "type": "string",
+          "description": "Rank after this issue."
+        },
+        "rankCustomFieldId": {
+          "type": "integer",
+          "description": "Rank field id."
+        },
+        "actionSource": {
+          "type": "string",
+          "description": "Optional invocation attribution. Jira MCP cards set jira_mcp_card; omit for model/tool-loop calls.",
+          "enum": [
+            "jira_mcp_card",
+            "model_tool_call"
+          ]
+        },
+        "expectedUpdated": {
+          "type": "string",
+          "description": "Local extension (workbook C07): the `updated` timestamp of the issue as you read it; the edit is refused if the issue changed since."
+        }
+      }
+    },
+    "mutates_state": true,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "transitionJiraIssue",
+    "description": "Move a Jira issue through a workflow transition. Provide transitionId (from listJiraIssueTransitions) or transitionName.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "cloudId",
+        "issueIdOrKey"
+      ],
+      "properties": {
+        "cloudId": {
+          "type": "string",
+          "description": "Site UUID or Jira/Confluence URL for this operation's Atlassian site. Call getAccessibleAtlassianResources once per session and pass the returned cloudId explicitly."
+        },
+        "issueIdOrKey": {
+          "type": "string",
+          "description": "Issue key (PROJ-123), numeric ID, or a Jira issue URL"
+        },
+        "transitionId": {
+          "type": "string",
+          "description": "Transition ID (get from listJiraIssueTransitions)."
+        },
+        "transitionName": {
+          "type": "string",
+          "description": "Name of the transition itself, not the target status."
+        },
+        "fields": {
+          "type": "object",
+          "additionalProperties": {},
+          "description": "Optional Jira field values to apply during the transition."
+        },
+        "update": {
+          "type": "object",
+          "additionalProperties": {},
+          "description": "Optional field update operations."
+        },
+        "historyMetadata": {
+          "type": "object",
+          "additionalProperties": {},
+          "description": "Optional history metadata."
+        },
+        "sprintId": {
+          "type": "integer",
+          "description": "Assign the issue into this sprint."
+        },
+        "assignToBacklog": {
+          "type": "boolean",
+          "description": "Assign the issue to the backlog."
+        },
+        "boardId": {
+          "type": "integer",
+          "description": "Board for assignToBacklog."
+        },
+        "actionSource": {
+          "type": "string",
+          "description": "Optional invocation attribution. Jira MCP cards set jira_mcp_card; omit for model/tool-loop calls.",
+          "enum": [
+            "jira_mcp_card",
+            "model_tool_call"
+          ]
+        }
+      }
+    },
+    "mutates_state": true,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "addOrEditJiraIssueComment",
+    "description": "Add or edit a Jira issue comment. Editing replaces the whole comment body and is allowed only on your own comments.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "cloudId",
+        "issueIdOrKey"
+      ],
+      "properties": {
+        "cloudId": {
+          "type": "string",
+          "description": "Site UUID or Jira/Confluence URL for this operation's Atlassian site. Call getAccessibleAtlassianResources once per session and pass the returned cloudId explicitly."
+        },
+        "issueIdOrKey": {
+          "type": "string",
+          "description": "Issue key (PROJ-123), numeric ID, or a Jira issue URL"
+        },
+        "commentBody": {
+          "type": "string",
+          "description": "Comment text. Markdown by default."
+        },
+        "contentFormat": {
+          "type": "string",
+          "description": "Format for rich-text bodies. Defaults to markdown.",
+          "enum": [
+            "markdown",
+            "html"
+          ]
+        },
+        "commentVisibility": {
+          "type": "object",
+          "additionalProperties": {},
+          "description": "Restrict comment visibility to a Jira group or role."
+        },
+        "jsmCommentType": {
+          "type": "string",
+          "description": "JSM comment type.",
+          "enum": [
+            "internalNote",
+            "publicComment"
+          ]
+        },
+        "commentId": {
+          "type": "string",
+          "description": "ID of an existing comment to edit. When omitted, a new comment is added."
+        },
+        "inlineFileId": {
+          "type": "array",
+          "items": {},
+          "description": "Media file IDs."
+        },
+        "inlineFileCollection": {
+          "type": "array",
+          "items": {},
+          "description": "Media collections."
+        },
+        "inlineFileName": {
+          "type": "array",
+          "items": {},
+          "description": "File names."
+        },
+        "responseContentFormat": {
+          "type": "string",
+          "description": "Format for rich-text bodies. Defaults to markdown.",
+          "enum": [
+            "markdown",
+            "html"
+          ]
+        }
+      }
+    },
+    "mutates_state": true,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  }
+]

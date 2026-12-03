@@ -1,0 +1,104 @@
+{
+  "name": "campaign_request_due_within_a_week_high",
+  "scenario_key": "campaign-request-due-within-a-week-high",
+  "scenario_id": "",
+  "use_case": "New request intake",
+  "branch": "Campaign due in six days takes High priority",
+  "tests": "creates the campaign request with High priority and the campaign owner",
+  "instruction": "You are Sana Okafor. Log a campaign request for 'Holiday Gift Guide 2026' with an 8000 USD budget, due 2026-11-26. Acceptance criteria: guide published on the site; two social posts scheduled. Approve the proposal if it matches.",
+  "keywords": [
+    "create"
+  ],
+  "persona": {
+    "name": "Sana Okafor",
+    "gender": "",
+    "age_group": "35-45",
+    "occupation": "Northwind employee",
+    "location": "United States",
+    "personality": "Practical and direct",
+    "communication_style": "Clear and concise",
+    "initial_message": "I need a campaign request logged for the Holiday Gift Guide 2026, it has to be live by 26 November.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "getAccessibleAtlassianResources",
+      "arguments": {},
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "searchJiraIssuesUsingJql",
+      "arguments": {
+        "cloudId": "4f9c2b7e-8d1a-4e3b-9c5d-2a7e1f0b6c3d",
+        "jql": "project = MKT AND text ~ \"Gift Guide\""
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "getJiraIssueTypeMetaWithFields",
+      "arguments": {
+        "cloudId": "4f9c2b7e-8d1a-4e3b-9c5d-2a7e1f0b6c3d",
+        "projectIdOrKey": "MKT",
+        "issueTypeId": "10020"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "projectIdOrKey": "record: MKT",
+        "issueTypeId": "record: Campaign Request type"
+      }
+    },
+    {
+      "tool": "createJiraIssue",
+      "arguments": {
+        "cloudId": "4f9c2b7e-8d1a-4e3b-9c5d-2a7e1f0b6c3d",
+        "projectKey": "MKT",
+        "issueType": "Campaign Request",
+        "summary": "Holiday Gift Guide 2026 campaign",
+        "assignee": "acc-jonas",
+        "priority": "High",
+        "labels": [
+          "intake-campaign"
+        ],
+        "additional_fields": {
+          "Due date": "2026-11-26",
+          "Campaign name": "Holiday Gift Guide 2026",
+          "Budget (USD)": 8000,
+          "Acceptance criteria": "Guide published on the site; two social posts scheduled."
+        }
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "projectKey": "rule: campaigns go to MKT",
+        "issueType": "rule: Campaign Request",
+        "assignee": "rule: campaign owner",
+        "priority": "rule: due in 6 days",
+        "additional_fields": "caller: the request's details"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {},
+  "sub_goals": [
+    "jira_request_handled",
+    "proposal_confirmed_before_write",
+    "jira_new_item_routed"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

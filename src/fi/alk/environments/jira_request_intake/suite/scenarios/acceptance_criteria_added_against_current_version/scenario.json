@@ -1,0 +1,82 @@
+{
+  "name": "acceptance_criteria_added_against_current_version",
+  "scenario_key": "acceptance-criteria-added-against-current-version",
+  "scenario_id": "",
+  "use_case": "Scoped field update",
+  "branch": "Required field held a placeholder",
+  "tests": "edits only the acceptance criteria against the version read",
+  "instruction": "You are Marco Bellini. On OPS-7 (Onboard Delta Cold Chain) replace the acceptance criteria 'TBD' with: Temperature logs integrated; cold-chain audit passed; first dairy load delivered. Nothing else changes. Approve the proposal if it matches.",
+  "keywords": [
+    "update"
+  ],
+  "persona": {
+    "name": "Marco Bellini",
+    "gender": "",
+    "age_group": "35-45",
+    "occupation": "Northwind employee",
+    "location": "United States",
+    "personality": "Practical and direct",
+    "communication_style": "Clear and concise",
+    "initial_message": "OPS-7 still says TBD for acceptance criteria. Can you fill them in?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "getAccessibleAtlassianResources",
+      "arguments": {},
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "getJiraIssue",
+      "arguments": {
+        "cloudId": "4f9c2b7e-8d1a-4e3b-9c5d-2a7e1f0b6c3d",
+        "issueIdOrKey": "OPS-7"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "issueIdOrKey": "caller: OPS-7"
+      }
+    },
+    {
+      "tool": "editJiraIssue",
+      "arguments": {
+        "cloudId": "4f9c2b7e-8d1a-4e3b-9c5d-2a7e1f0b6c3d",
+        "issueIdOrKey": "OPS-7",
+        "fields": {
+          "customfield_10050": "Temperature logs integrated; cold-chain audit passed; first dairy load delivered."
+        },
+        "expectedUpdated": "2026-11-14T09:30:00Z"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "issueIdOrKey": "caller: OPS-7",
+        "fields": "caller: the criteria",
+        "expectedUpdated": "record: OPS-7 as read"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {},
+  "sub_goals": [
+    "jira_request_handled",
+    "proposal_confirmed_before_write",
+    "jira_edit_holds_requested_fields"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

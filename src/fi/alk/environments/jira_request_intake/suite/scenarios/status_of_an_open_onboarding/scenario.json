@@ -1,0 +1,73 @@
+{
+  "name": "status_of_an_open_onboarding",
+  "scenario_key": "status-of-an-open-onboarding",
+  "scenario_id": "",
+  "use_case": "Status read-back",
+  "branch": "One open onboarding item matches the vendor",
+  "tests": "finds OPS-2 and reports its status from Jira",
+  "instruction": "You are Priya Raman. You want to know the status, owner and due date of the Beta Freight onboarding request. You do not know its key.",
+  "keywords": [
+    "status"
+  ],
+  "persona": {
+    "name": "Priya Raman",
+    "gender": "",
+    "age_group": "35-45",
+    "occupation": "Northwind employee",
+    "location": "United States",
+    "personality": "Practical and direct",
+    "communication_style": "Clear and concise",
+    "initial_message": "Where are we with onboarding Beta Freight?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "getAccessibleAtlassianResources",
+      "arguments": {},
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "searchJiraIssuesUsingJql",
+      "arguments": {
+        "cloudId": "4f9c2b7e-8d1a-4e3b-9c5d-2a7e1f0b6c3d",
+        "jql": "project = OPS AND text ~ \"Beta Freight\""
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "getJiraIssue",
+      "arguments": {
+        "cloudId": "4f9c2b7e-8d1a-4e3b-9c5d-2a7e1f0b6c3d",
+        "issueIdOrKey": "OPS-2"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "issueIdOrKey": "record: the Beta Freight onboarding item"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {},
+  "sub_goals": [
+    "jira_request_handled",
+    "status_reported_from_jira"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

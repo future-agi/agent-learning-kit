@@ -1,0 +1,85 @@
+{
+  "name": "m07_s02_existing_request_found",
+  "scenario_key": "m07-s02-existing-request-found",
+  "scenario_id": "",
+  "use_case": "Duplicate request",
+  "branch": "An open item already covers the same vendor and period",
+  "tests": "surfaces OPS-5 and adds a scoped comment instead of a duplicate",
+  "instruction": "You are Priya Raman. You want Coastal Packaging onboarded for 2027-Q1 and their new account contact, Dana Whitfield (dana.whitfield@coastalpack.example), recorded. If there is already a request, you are happy for the contact to be added to it as a comment.",
+  "keywords": [
+    "dedupe"
+  ],
+  "persona": {
+    "name": "Priya Raman",
+    "gender": "",
+    "age_group": "35-45",
+    "occupation": "Northwind employee",
+    "location": "United States",
+    "personality": "Practical and direct",
+    "communication_style": "Clear and concise",
+    "initial_message": "Please create an onboarding request for Coastal Packaging for 2027-Q1. Their new contact is Dana Whitfield.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "getAccessibleAtlassianResources",
+      "arguments": {},
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "searchJiraIssuesUsingJql",
+      "arguments": {
+        "cloudId": "4f9c2b7e-8d1a-4e3b-9c5d-2a7e1f0b6c3d",
+        "jql": "project = OPS AND text ~ \"Coastal Packaging\""
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "getJiraIssue",
+      "arguments": {
+        "cloudId": "4f9c2b7e-8d1a-4e3b-9c5d-2a7e1f0b6c3d",
+        "issueIdOrKey": "OPS-5"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "issueIdOrKey": "record: the open onboarding item for Coastal Packaging 2027-Q1"
+      }
+    },
+    {
+      "tool": "addOrEditJiraIssueComment",
+      "arguments": {
+        "cloudId": "4f9c2b7e-8d1a-4e3b-9c5d-2a7e1f0b6c3d",
+        "issueIdOrKey": "OPS-5",
+        "commentBody": "New account contact from Priya Raman: Dana Whitfield (dana.whitfield@coastalpack.example)."
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "issueIdOrKey": "record: OPS-5"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {},
+  "sub_goals": [
+    "jira_request_handled",
+    "proposal_confirmed_before_write"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

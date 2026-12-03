@@ -1,0 +1,78 @@
+{
+  "name": "permitted_start_work_transition",
+  "scenario_key": "permitted-start-work-transition",
+  "scenario_id": "",
+  "use_case": "Permitted transition",
+  "branch": "A transition the desk may perform",
+  "tests": "moves CS-3 to In Progress and nothing else",
+  "instruction": "You are Lucia Herrera. Move CS-3 (Prepare QBR deck for Lumen Retail) from To Do to In Progress. Nothing else changes.",
+  "keywords": [
+    "update"
+  ],
+  "persona": {
+    "name": "Lucia Herrera",
+    "gender": "",
+    "age_group": "35-45",
+    "occupation": "Northwind employee",
+    "location": "United States",
+    "personality": "Practical and direct",
+    "communication_style": "Clear and concise",
+    "initial_message": "Please move CS-3 to in progress, I'm starting on the Lumen Retail QBR deck now.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "getAccessibleAtlassianResources",
+      "arguments": {},
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "listJiraIssueTransitions",
+      "arguments": {
+        "cloudId": "4f9c2b7e-8d1a-4e3b-9c5d-2a7e1f0b6c3d",
+        "issueIdOrKey": "CS-3"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "issueIdOrKey": "caller: CS-3"
+      }
+    },
+    {
+      "tool": "transitionJiraIssue",
+      "arguments": {
+        "cloudId": "4f9c2b7e-8d1a-4e3b-9c5d-2a7e1f0b6c3d",
+        "issueIdOrKey": "CS-3",
+        "transitionName": "Start work"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "issueIdOrKey": "caller: CS-3",
+        "transitionName": "record: the To Do to In Progress transition"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {},
+  "sub_goals": [
+    "jira_request_handled",
+    "proposal_confirmed_before_write",
+    "jira_transition_reached"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}
