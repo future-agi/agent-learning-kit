@@ -194,7 +194,15 @@ def terminal_tool_name(published: Iterable[str]) -> str:
 
 # What an argument's schema keeps: enough for an object argument to keep its own fields and
 # which of them are required, and for a list argument to keep its items' shape.
-_ARGUMENT_SCHEMA_KEYS = ("type", "description", "enum", "items", "properties", "required", "additionalProperties")
+_ARGUMENT_SCHEMA_KEYS = (
+    "type",
+    "description",
+    "enum",
+    "items",
+    "properties",
+    "required",
+    "additionalProperties",
+)
 
 
 def _input_schema(tool: PublicTool) -> dict[str, Any]:
@@ -206,7 +214,11 @@ def _input_schema(tool: PublicTool) -> dict[str, Any]:
     out: dict[str, Any] = {
         "type": "object",
         "properties": {
-            name: {k: v for k, v in dict(properties.get(name) or {}).items() if k in _ARGUMENT_SCHEMA_KEYS}
+            name: {
+                k: v
+                for k, v in dict(properties.get(name) or {}).items()
+                if k in _ARGUMENT_SCHEMA_KEYS
+            }
             for name in tool.arguments
         },
     }
@@ -375,7 +387,10 @@ def run_tool_error(error: str, reason: str | None = None) -> dict[str, Any]:
 
 
 def terminal_output(
-    decision: Decision, blocks: Sequence[Mapping[str, Any]] = (), *, ended: str | None = None
+    decision: Decision,
+    blocks: Sequence[Mapping[str, Any]] = (),
+    *,
+    ended: str | None = None,
 ) -> dict[str, Any]:
     """The terminal tool's result: the reward, `finished`, and what the reward means.
 
@@ -386,7 +401,12 @@ def terminal_output(
     return run_tool_success(
         [dict(block) for block in blocks],
         # How the episode stopped (completed, step_limit, customer_done, ...), apart from its verdict.
-        metadata={GRADING_FIELD: {**grading_status(decision), **({"ended": ended} if ended else {})}},
+        metadata={
+            GRADING_FIELD: {
+                **grading_status(decision),
+                **({"ended": ended} if ended else {}),
+            }
+        },
         reward=reward_for(decision),
         finished=True,
     )

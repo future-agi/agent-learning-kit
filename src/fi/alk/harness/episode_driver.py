@@ -116,10 +116,15 @@ def argument_problem(tool: PublicTool, arguments: Mapping[str, Any]) -> str | No
     if missing:
         return f"{tool.name!r} needs the argument {', '.join(missing)}"
     for name, value in arguments.items():
-        wanted = str(((schema.get("properties") or {}).get(name) or {}).get("type") or "")
+        wanted = str(
+            ((schema.get("properties") or {}).get(name) or {}).get("type") or ""
+        )
         kinds = _JSON_TYPES.get(wanted)
         # A bool is an int in Python; it is not one in JSON.
-        if kinds and (not isinstance(value, kinds) or (isinstance(value, bool) and wanted != "boolean")):
+        if kinds and (
+            not isinstance(value, kinds)
+            or (isinstance(value, bool) and wanted != "boolean")
+        ):
             if value is None:
                 continue
             return f"{tool.name!r} argument {name} must be {'an' if wanted[0] in 'aeiou' else 'a'} {wanted}"

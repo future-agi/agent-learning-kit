@@ -139,7 +139,12 @@ class _Catalogue:
                     ("message",),
                     {
                         "type": "object",
-                        "properties": {"message": {"type": "string", "description": "What to say to the customer."}},
+                        "properties": {
+                            "message": {
+                                "type": "string",
+                                "description": "What to say to the customer.",
+                            }
+                        },
                         "required": ["message"],
                     },
                 )

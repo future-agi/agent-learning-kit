@@ -634,12 +634,25 @@ def test_a_full_organization_429_with_retry_after_is_waited_out_not_surfaced() -
         _requests_transport(full).request("POST", "u", headers={})
     assert caught.value.retry_after == 30
     # Without a Retry-After the 429 is the service's answer, handed back as it is.
-    assert _requests_transport(_Response(429, {})).request("POST", "u", headers={})[0] == 429
+    assert (
+        _requests_transport(_Response(429, {})).request("POST", "u", headers={})[0]
+        == 429
+    )
 
 
 def test_a_refusal_carries_its_reason_so_the_model_can_fix_the_call() -> None:
     transport = _Transport()
-    transport.scripted = [[_end({"ok": False, "error": "'refund' needs the argument order_id", "reason": "input_validation"})]]
+    transport.scripted = [
+        [
+            _end(
+                {
+                    "ok": False,
+                    "error": "'refund' needs the argument order_id",
+                    "reason": "input_validation",
+                }
+            )
+        ]
+    ]
     with _open(transport) as open_episode:
         result = open_episode.call("refund")
     assert (result.ok, result.reason) == (False, "input_validation")

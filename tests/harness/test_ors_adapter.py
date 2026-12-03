@@ -310,15 +310,26 @@ class _TypedCatalogue(_Catalogue):
     def published(self):
         schema = {
             "type": "object",
-            "properties": {"category": {"type": "string", "description": "Footwear or Apparel"},
-                           "limit": {"type": "integer"}},
+            "properties": {
+                "category": {"type": "string", "description": "Footwear or Apparel"},
+                "limit": {"type": "integer"},
+            },
             "required": ["category"],
         }
-        return [PublicTool("get_return_policy", "The policy for a category", ("category", "limit"), schema)]
+        return [
+            PublicTool(
+                "get_return_policy",
+                "The policy for a category",
+                ("category", "limit"),
+                schema,
+            )
+        ]
 
 
 def _typed_episode(door: _Door) -> Episode:
-    return Episode(episode_id="ep-1", prompt="Help.", door=door, catalogue=_TypedCatalogue())  # type: ignore[arg-type]
+    return Episode(
+        episode_id="ep-1", prompt="Help.", door=door, catalogue=_TypedCatalogue()
+    )  # type: ignore[arg-type]
 
 
 def test_published_tools_carry_the_releases_own_argument_schema() -> None:
@@ -338,9 +349,14 @@ def test_an_object_argument_keeps_its_own_fields_and_which_are_required() -> Non
             }
         },
     }
-    body = tools_response([PublicTool("ship", "Ship an order", ("address",), nested)])["tools"][0]
+    body = tools_response([PublicTool("ship", "Ship an order", ("address",), nested)])[
+        "tools"
+    ][0]
     address = body["input_schema"]["properties"]["address"]
-    assert address["properties"] == {"city": {"type": "string"}, "zip": {"type": "string"}}
+    assert address["properties"] == {
+        "city": {"type": "string"},
+        "zip": {"type": "string"},
+    }
     assert address["required"] == ["city"]
 
 
@@ -349,7 +365,11 @@ def test_a_missing_required_argument_is_named_and_nothing_runs() -> None:
     session = _new(SessionStore())
     create_episode(session, _typed_episode(door))
     body = _result(_call(session, name="get_return_policy", arguments={}, task_id="t1"))
-    assert body == {"ok": False, "error": "'get_return_policy' needs the argument category", "reason": "input_validation"}
+    assert body == {
+        "ok": False,
+        "error": "'get_return_policy' needs the argument category",
+        "reason": "input_validation",
+    }
     assert door.calls == []
 
 
@@ -357,7 +377,11 @@ def test_a_wrongly_typed_argument_is_named_and_nothing_runs() -> None:
     door = _Door()
     session = _new(SessionStore())
     create_episode(session, _typed_episode(door))
-    body = _result(_call(session, name="get_return_policy", arguments={"category": 31}, task_id="t1"))
+    body = _result(
+        _call(
+            session, name="get_return_policy", arguments={"category": 31}, task_id="t1"
+        )
+    )
     assert body["reason"] == "input_validation"
     assert body["error"] == "'get_return_policy' argument category must be a string"
     assert door.calls == []

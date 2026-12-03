@@ -687,7 +687,9 @@ def start_run(
     if tasks is not None:
         body["task_specs"] = list(tasks)
     client = _Patient(transport or RequestsTransport())
-    status, answer = client.request("POST", f"{base}/runs", headers=headers, json_body=body)
+    status, answer = client.request(
+        "POST", f"{base}/runs", headers=headers, json_body=body
+    )
     Episode._raise_for(status, answer)
     return dict(answer or {})
 
