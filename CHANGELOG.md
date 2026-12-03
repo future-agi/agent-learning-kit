@@ -4,6 +4,19 @@ All notable release changes for Agent Learning Kit are tracked here.
 
 ## Unreleased
 
+- A run reported to the platform now links to its connected agent, `/dashboard/agents/connected/{id}/overview`
+  (a page added in platform v1.53.0, so a self-hosted platform before v1.53.0 shows a missing page there),
+  instead of the old simulation view (`/dashboard/simulate/test/...`), which is being retired. A platform `ui_url`
+  (a plain `/dashboard/` path) is used first. `platform.json` now keeps `agent_definition_id`, so later runs in
+  the same session keep the link; sessions saved before this keep the old link. The hosted live-run card uses
+  the same link and accepts only a UUID-shaped agent id from `platform.json`.
+  Minimum platform for the new link: v1.53.0.
+- Calls that use the old Simulate API now raise a `FutureWarning` saying it will be removed no earlier than
+  1 February 2027: TestRunner cloud mode (`run_id` / `run_test_name`, and `CloudEngine` directly), and the
+  studio's platform scenario generation (`generate_scenario`, `ensure_platform_agent`, `fetch_scenario`) and
+  `pull_scenarios`. Use Environments instead. Local text and LiveKit runs and `pull_personas` do not warn.
+  The warning goes to stderr, appears once per calling line, and `generate_scenario` warns once even though
+  it calls the other two.
 - A hosted chat conversation whose lease the platform refuses (HTTP 401: expired, inactive or invalid) now ends
   instead of calling the conversation endpoints again. Before, a turn kept polling for commands every half second
   and the activity and event streams kept posting, each refused, until the process was stopped. The client logs the

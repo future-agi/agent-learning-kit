@@ -6,6 +6,7 @@ import contextlib
 from typing import Optional, Callable
 
 from fi.simulate._logging import redacted_exc_info
+from fi.simulate._sunset import CLOUD_TEST_RUNNER, warn_legacy_simulate
 from fi.simulate.agent.generic import wrap_agent
 from fi.simulate.agent.wrapper import AgentWrapper, AgentInput, AgentResponse
 from fi.simulate.simulation.models import TestReport
@@ -130,6 +131,10 @@ class CloudEngine(BaseEngine):
         
         if not agent_callback:
             raise ValueError("CloudEngine requires an 'agent_callback' (function or AgentWrapper).")
+
+        # Every cloud run (TestRunner with run_id / run_test_name, or CloudEngine directly) comes
+        # through here; local text and LiveKit runs never do.
+        warn_legacy_simulate(CLOUD_TEST_RUNNER)
 
         self.api = APIRoutes(self.api_key, self.secret_key, self.api_url, timeout=self.timeout)
         
