@@ -123,6 +123,31 @@ def framework_coordination(tool: Any, entry: Any, contract: AgentContract, sourc
     return not found or _library_the_app_depends_on(source, package, found)
 
 
+def _watched_in_source(entry: Any, source: Path) -> bool:
+    """Whether an entry with no callable seam still names a function the submitted source defines, so the bundle
+    can watch it while the agent runs: mode ``unreachable`` (or unset), a dotted module that resolves to a file in
+    the source, and that file defining the callable."""
+    if entry.mode not in {"", "unreachable"}:
+        return False
+    module, name = entry.module.strip(), entry.callable.strip()
+    if not module or not name or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.]*", module):
+        return False
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
+        return False
+    relative = Path(*module.split("."))
+    root = source.resolve()
+    for candidate in (root / relative.with_suffix(".py"), root / relative / "__init__.py"):
+        try:
+            if not candidate.resolve().is_relative_to(root) or not candidate.is_file():
+                continue
+            text = candidate.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if re.search(rf"^\s*(?:async\s+)?def\s+{re.escape(name)}\s*\(", text, re.M):
+            return True
+    return False
+
+
 def _source_imports(source: Path, package: str) -> bool:
     """Whether the submitted source's own Python code imports `package`."""
     pattern = re.compile(rf"^\s*(?:from\s+{re.escape(package)}(?:\.|\s)|import\s+{re.escape(package)}\b)", re.M)
@@ -342,6 +367,21 @@ def certify_tool_inventory(
                     schema_validated=True,
                     implementation_validated=True,
                     reason="service seam is declared; semantic effects are captured during calls",
+                )
+            )
+        elif source is not None and _watched_in_source(entry, source):
+            # A tool the agent runs inside its own process with no seam the harness can call on its own (a
+            # framework wrapper such as an OpenAI Agents SDK @function_tool): the bundle watches the named callable
+            # while the agent runs (TH-8800), so its calls and effects are observed in the run, not probed here.
+            results.append(
+                ToolCertification(
+                    tool=tool.name,
+                    entrypoint_mode=entry.mode or "unreachable",
+                    probe_mode=ToolProbeMode.RUNTIME_ONLY,
+                    availability=ToolAvailability.RUNTIME_ONLY,
+                    schema_validated=True,
+                    implementation_validated=False,
+                    reason=f"runs inside the agent ({entry.module}.{entry.callable}); its calls are watched in the run",
                 )
             )
         else:
