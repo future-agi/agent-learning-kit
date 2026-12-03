@@ -8,6 +8,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
+import sys
 import warnings
 
 LEGACY_SIMULATE_SUNSET = "1 February 2027"
@@ -34,17 +35,39 @@ STUDIO_SCENARIO_PULL = (
 _ALREADY_WARNED: ContextVar[bool] = ContextVar("fi_simulate_legacy_warned", default=False)
 
 
-def warn_legacy_simulate(message: str, *, stacklevel: int = 3) -> None:
-    """Warn that a call uses the old Simulate API.
+_KIT_MODULES = ("fi.simulate", "fi.alk", "asyncio")
+
+
+def _outside_the_kit(module: str) -> bool:
+    return not any(module == name or module.startswith(name + ".") for name in _KIT_MODULES)
+
+
+def _user_stacklevel() -> int:
+    """The stacklevel of the first frame outside the kit and asyncio, seen from warn_legacy_simulate.
+
+    A cloud run is a coroutine: its caller frames are the kit's runner and asyncio's event loop, so a
+    fixed stacklevel would name those instead of the user's line.
+    """
+    frame = sys._getframe(1)  # warn_legacy_simulate
+    level = 1
+    while frame is not None:
+        if _outside_the_kit(str(frame.f_globals.get("__name__", ""))):
+            return level
+        frame = frame.f_back
+        level += 1
+    return 2
+
+
+def warn_legacy_simulate(message: str) -> None:
+    """Warn that a call uses the old Simulate API, naming the user's line that led to it.
 
     FutureWarning is shown by default (DeprecationWarning is hidden outside ``__main__``), and
-    Python's default filter shows it once per calling line, so a loop does not repeat it.
-    ``stacklevel=3`` points at the caller of the function that warns. Inside
+    Python's default filter shows it once per calling line, so a loop does not repeat it. Inside
     ``legacy_simulate_warned()`` it says nothing, because the outer call already warned.
     """
     if _ALREADY_WARNED.get():
         return
-    warnings.warn(message, FutureWarning, stacklevel=stacklevel)
+    warnings.warn(message, FutureWarning, stacklevel=_user_stacklevel())
 
 
 @contextmanager

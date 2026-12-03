@@ -487,6 +487,29 @@ def test_sunset_cloud_mode_warns_before_it_calls_the_platform(monkeypatch):
         asyncio.run(engine.run(run_id="run-1", agent_callback=lambda *_: "hi"))
 
 
+def test_sunset_test_runner_warning_names_the_callers_line(monkeypatch):
+    import warnings
+
+    from fi.simulate.simulation import runner as runner_module
+    from fi.simulate.simulation.engines import cloud
+
+    def refuse(*_args, **_kwargs):
+        raise _SunsetStop
+
+    monkeypatch.setattr(cloud, "APIRoutes", refuse)
+    runner = runner_module.TestRunner("key", "secret", "https://platform.example")
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with pytest.raises(_SunsetStop):
+            asyncio.run(runner.run_test(run_id="run-1", agent_callback=lambda *_: "hi"))
+
+    legacy = _legacy_warnings(caught)
+    assert len(legacy) == 1
+    # A coroutine's callers are the kit's runner and asyncio; the warning skips both.
+    assert legacy[0].filename == __file__
+
+
 def test_sunset_cloud_mode_argument_errors_do_not_warn():
     import warnings
 
