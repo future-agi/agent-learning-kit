@@ -2554,7 +2554,9 @@ async def run_job(
         reaches a genuine terminal stage -- FAILED (via `_fail`; this now covers the pre-run
         failure branches too, not just post-run ones), CANCELED, an aborted RunResult, COMPLETED.
         Spending close()'s W-engine teardown time BEFORE a single terminal event is queued is
-        exactly the inversion this ordering guards against.
+        exactly the inversion this ordering guards against. One exception, on CANCELED only:
+        `_canceled` deletes the provider targets (not the worlds) first, bounded, since the
+        platform may delete a stopped run's sandbox as soon as the terminal arrives.
 
         `scheduler_result` is only ever passed by the three call sites reached AFTER
         `scheduler.run()` -- pre-run terminals (`_fail`, the boundary `_canceled()` checks) have
@@ -2653,10 +2655,57 @@ async def run_job(
             return EXIT_TERMINAL_UNDELIVERED
         return EXIT_OK
 
+    async def _destroy_provider_targets_before_terminal() -> None:
+        """A stopped run's sandbox can be deleted as soon as its canceled terminal arrives, with
+        no wait for this guest to close its pool, so the provider targets this run made in the
+        customer's provider account are deleted first. Bounded to half of what is left of the
+        best-effort share of the flush window; the terminal goes out whatever happens here.
+        When the cleanup ends in time, what it could not delete is logged and sent as a log
+        event ahead of the terminal; when it times out or fails, only that is logged here, and
+        the pool's close names what is still left in its own log."""
+        if pool is None:
+            return
+        adapter.arm_flush_window()
+        best_effort = adapter.best_effort_deadline()
+        timeout = (
+            None
+            if best_effort is None
+            else max(0.0, (best_effort - time.monotonic()) / 2)
+        )
+        try:
+            left = await asyncio.wait_for(
+                pool.destroy_provider_targets(), timeout=timeout
+            )
+        except asyncio.TimeoutError:
+            logger.warning(
+                "provider target cleanup did not finish within %.1fs before the canceled "
+                "terminal; it goes on until the pool closes",
+                timeout or 0.0,
+            )
+            return
+        except Exception:  # noqa: BLE001 - cleanup must never cost the terminal event
+            logger.exception("provider target cleanup before the canceled terminal failed")
+            return
+        if not left:
+            return
+        shown = ", ".join(left[:20]) + (
+            f" and {len(left) - 20} more" if len(left) > 20 else ""
+        )
+        message = (
+            "provider_cleanup_incomplete: these provider resources made for this run could "
+            f"not be deleted and are still in the provider account: {shown}"
+        )
+        logger.error("%s", message)
+        try:
+            await adapter.log(level="error", message=message)
+        except Exception:  # noqa: BLE001 - a log event must never cost the terminal event
+            logger.exception("provider cleanup log event failed")
+
     async def _canceled(
         *,
         scheduler_result: tuple[HostedScheduler, RunResult] | None = None,
     ) -> int:
+        await _destroy_provider_targets_before_terminal()
         return await _finish(
             HarnessStage.CANCELED,
             reason=cancel_state.reason(),
@@ -3149,7 +3198,8 @@ async def run_job(
         )
         result: RunResult = await scheduler.run(scenarios)
 
-        # 7. Terminal + exit codes. Terminal -> drain -> close (bounded), never close() first.
+        # 7. Terminal + exit codes. Terminal -> drain -> close (bounded), never close() first
+        # (a canceled run deletes only its provider targets before the terminal; see `_canceled`).
         if cancel_state.requested():
             return await _canceled(scheduler_result=(scheduler, result))
         if result.aborted is not None:

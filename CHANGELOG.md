@@ -4,6 +4,37 @@ All notable release changes for Agent Learning Kit are tracked here.
 
 ## Unreleased
 
+- Hosted Vapi and Retell runs keep their clones' tool and webhook URLs working for the whole attempt. The
+  guest asked the platform for a public URL lasting a fixed 2 hours, and a clone keeps that URL for the run,
+  so tool calls and webhooks failed in attempts that ran longer. It now asks for the rest of the attempt
+  (`provider_expires_at` less the current time), at least 2 hours and at most a day, for imported clones and
+  repository lifecycle targets alike. With no attempt end known it asks for 2 hours, as before.
+- Cleaning up an imported Vapi or Retell clone tries every resource the run made, even after one delete
+  fails, and tries a rate limit, provider 5xx, timeout or connection error twice more after a short wait.
+  Before, the first failed delete stopped the cleanup, and the tools, Retell LLM or conversation flow after
+  it stayed in the customer's account. `destroy_imported_target` now raises `ProviderCleanupIncomplete` (a
+  `ProviderImportError`) whose `remaining` lists what is still there; the runtime keeps those, never the
+  source agent, tries them once more on its next cleanup pass with the import settings that made them, and
+  logs any it still could not delete. A connection the provider drops while answering (for example
+  `ConnectionResetError` or `RemoteDisconnected`) is now a `provider_api_unavailable` error like a timeout,
+  instead of escaping the cleanup. A delete counts as done on a 404 only when the provider answered the
+  delete itself with 404, and is tried again only after a timeout, a dropped connection, a 429 or a 5xx;
+  the provider's error text is no longer searched for a status. Each cleanup delete waits at most 10
+  seconds, one cleanup pass sends no delete after 20 seconds, and a pass retrying earlier leftovers
+  spends at most 10 seconds on them, so deleting imported clones no longer runs past the run's flush
+  window during a provider outage; what it did not reach is reported like any other leftover.
+- Stopping a hosted run deletes the provider targets the run made (imported clones and repository
+  lifecycle targets) before the guest sends its canceled terminal event, since the platform may delete the
+  sandbox as soon as that event arrives. The terminal waits at most half of what is left of the flush
+  window's best-effort share and goes out whatever happens. When the cleanup ends in that time, resources
+  that could not be deleted, including a repository lifecycle target whose destroy command failed, are
+  named in a log event sent ahead of it; otherwise the cleanup goes on until the pool closes, which logs
+  what is still left. A cleanup pass starts no repository destroy command after its 20 seconds: that
+  target is named as left over and destroyed by the next pass (when a bundle change rebuilds the worlds
+  instead, it is only named, until the run ends). One already started runs to its own timeout from
+  `alk.yaml`, which the pass does not cut short. A repository lifecycle target whose destroy command
+  failed while a world was rebuilt mid-run is now named by every later cleanup pass instead of only in
+  that moment's log.
 - The platform's review of a Build from scratch design can send the person's changes with their approval. The design question offers `design_edits` (the proposal's digest, the editable sections and a 2000 character rule limit); an approve answer carrying `design_edits` removes or rewords items by section and index, applied in full or refused in full on a stale digest or a bad change. The builder is told what was removed or reworded and to drop what depended on it, the summary included. On a design built from reviewed sources, a rule or record an approved source case rests on cannot be removed or reworded (`design_edit_source_locked`): it changes in the source review. When changes are refused, the `question_answered` event carries `design_edits_refused` (`code` and `message`) so the platform can tell the person why. Plain answers behave as before.
 - A row counts as written before the run only when it is an actor's, keyed `<trial>:<actor>:h<n>` with that
   actor's own id. Before, any row whose idempotency key ended in `:h` and a number did, so an agent that sent such

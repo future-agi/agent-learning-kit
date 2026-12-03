@@ -30,6 +30,7 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import os
 import pwd
 import re
@@ -121,6 +122,7 @@ from . import containment, user_files
 from .privilege import IsolationMode, isolation_mode
 from .secrets import PROCESS_SECRET_FILE_ENVIRONMENT, target_provider_environment
 from .provider_import import (
+    ProviderCleanupIncomplete,
     ProviderImportError,
     ProviderImportSpec,
     clone_provider_target,
@@ -131,6 +133,7 @@ from .provider_lifecycle import (
     ProviderLifecycleError,
     ProviderLifecycleSpec,
     ProviderProvisionReceipt,
+    ProviderResource,
     build_lifecycle_invocation,
     run_lifecycle_invocation,
     validate_provision_receipt,
@@ -8013,6 +8016,29 @@ def _recorded_clones(
     return receipt.model_copy(update={"resources": owned})
 
 
+# The lifetime asked for a provider's tool and webhook URL when the attempt's end is unknown,
+# and the least ever asked for; the most is a day.
+_PUBLIC_URL_DEFAULT_TTL_SECONDS = 7200
+_PUBLIC_URL_MAX_TTL_SECONDS = 86400
+
+# The most one provider cleanup pass spends sending deletes: the worlds' clones within the
+# first, and what earlier passes left (already retried, so tried once) within the second. A
+# delete already sent may run up to its 10 s request timeout past either. A stopped run makes
+# two passes, ahead of its terminal and then in close(); for imported clones close()'s is the
+# short, leftovers-only one: at most about 30 + 20 s of the 90 s best-effort share of the 120 s
+# flush window, so close() still has time to stop the processes and upload their logs during a
+# provider outage. A repository lifecycle target's destroy command is only kept from starting
+# once the first has passed (the target is named as left over and stays recorded for the next
+# pass); one already started runs to its own timeout from alk.yaml (120 s unless set, at most
+# 1800 s), which neither bounds.
+_PROVIDER_CLEANUP_PASS_SECONDS = 20.0
+_PROVIDER_CLEANUP_RETRY_SECONDS = 10.0
+
+
+def _provider_api_key_name(spec: ProviderImportSpec) -> str:
+    return "VAPI_API_KEY" if spec.type.value == "vapi" else "RETELL_API_KEY"
+
+
 # --- §4 provision / close: the stateful RuntimeProvider adapter -----------------------------------
 
 
@@ -8137,6 +8163,20 @@ class ProcessRuntimeProvider:
         self._secrets_loaded = False
         self._provider_receipts: dict[int, ProviderProvisionReceipt] = {}
         self._provider_contexts: dict[int, ProviderContext] = {}
+        # Clones whose cleanup left resources behind: (world index, the import spec that made
+        # them, receipt narrowed to those resources). Kept apart from `_provider_receipts`,
+        # which names the clone a world calls, so a rebuilt world never takes a half-deleted
+        # clone for its own; each later cleanup pass tries them again with the spec that made
+        # them, never a later bundle's. Cleared by `close()`.
+        self._provider_cleanup_pending: list[
+            tuple[int, ProviderImportSpec, ProviderProvisionReceipt]
+        ] = []
+        # Repository lifecycle targets not known to be deleted, as ``w<world> <kind> <id>``:
+        # a destroy command that failed, including on a world rebuilt mid-run, or one a pass
+        # deadline kept from starting. Each later pass names them. Only report entries: a failed
+        # destroy is not run again, since a rebuilt world's provision writes its own context and
+        # receipt into the same folder. Cleared by `close()`.
+        self._provider_lifecycle_left: list[str] = []
 
         # C2 §1 rule 3 / §2 / §4 provider-instance state (per attempt): the effective ceiling
         # latch (monotone non-increasing), the degrade ledger, the in-memory retained scan
@@ -8855,6 +8895,21 @@ class ProcessRuntimeProvider:
                 domain=FailureDomain.ENVIRONMENT,
             ) from exc
 
+    def _public_url_ttl_seconds(self) -> int:
+        """The lifetime to ask for a provider's tool and webhook URL: the rest of the attempt.
+
+        A clone keeps the URL it was made with for the whole run, so a URL that ends before
+        the attempt does cuts off the clone's tool calls and webhooks mid-run. Never less than
+        the default, and at most a day.
+        """
+        if self._provider_expires_at is None:
+            return _PUBLIC_URL_DEFAULT_TTL_SECONDS
+        remaining = math.ceil(self._provider_expires_at.timestamp() - time.time())
+        return max(
+            _PUBLIC_URL_DEFAULT_TTL_SECONDS,
+            min(remaining, _PUBLIC_URL_MAX_TTL_SECONDS),
+        )
+
     def _ensure_provider_target(
         self, world_index: int, runtime: EnvironmentRuntime
     ) -> None:
@@ -8894,7 +8949,9 @@ class ProcessRuntimeProvider:
                 "a hosted public URL resolver is required for provider webhooks and tools",
                 domain=FailureDomain.INFRASTRUCTURE,
             )
-        public_base_url = self._public_url_resolver(port, 7200).rstrip("/")
+        public_base_url = self._public_url_resolver(
+            port, self._public_url_ttl_seconds()
+        ).rstrip("/")
         process_name = spec.process or self._manifest.runtime.control_service
         process = next(
             (entry for entry in self._manifest.processes if entry.name == process_name),
@@ -9008,7 +9065,9 @@ class ProcessRuntimeProvider:
                 "a hosted public URL resolver is required for imported provider tools",
                 domain=FailureDomain.INFRASTRUCTURE,
             )
-        public_base_url = self._public_url_resolver(port, 7200).rstrip("/")
+        public_base_url = self._public_url_resolver(
+            port, self._public_url_ttl_seconds()
+        ).rstrip("/")
         tool_secret = request_binding.new_secret() if spec.request_binding else None
         context = ProviderContext(
             attempt_id=self._provider_attempt_id or self._context.job_id,
@@ -9110,11 +9169,25 @@ class ProcessRuntimeProvider:
         )
         return resolved.pw_uid, resolved.pw_gid
 
-    def _destroy_provider_target(self, world_index: int) -> None:
-        receipt = self._provider_receipts.pop(world_index, None)
-        context = self._provider_contexts.pop(world_index, None)
+    def _destroy_provider_target(
+        self, world_index: int, *, deadline: float | None = None
+    ) -> None:
+        """Delete one world's provider target.
+
+        What an imported clone's cleanup left is kept in `_provider_cleanup_pending`, for the
+        next pass to delete. A repository lifecycle target its destroy command did not delete
+        is kept in `_provider_lifecycle_left`, for the next pass to name. One whose destroy
+        command ``deadline`` kept from starting is named there too, and stays recorded as the
+        world's for the next pass to destroy (a stopped run's close(), say); a bundle-digest
+        rebuild drops that record and the folder its destroy reads, so then it is only named.
+        """
+        if deadline is None:
+            deadline = time.monotonic() + _PROVIDER_CLEANUP_PASS_SECONDS
+        # Read before the receipt is taken, so a spec that cannot be read leaves it recorded.
         spec = self._provider_spec()
         import_spec = self._provider_import_spec()
+        receipt = self._provider_receipts.pop(world_index, None)
+        context = self._provider_contexts.pop(world_index, None)
         if receipt is None or context is None or self._context is None:
             if spec is not None or import_spec is not None:
                 logger.warning(
@@ -9131,32 +9204,61 @@ class ProcessRuntimeProvider:
                     world_index,
                 )
                 return
-            secret_name = (
-                "VAPI_API_KEY" if import_spec.type.value == "vapi" else "RETELL_API_KEY"
-            )
             try:
                 destroy_imported_target(
                     import_spec,
                     receipt=clones,
-                    api_key=self._secret_values.get(secret_name, ""),
+                    api_key=self._secret_values.get(
+                        _provider_api_key_name(import_spec), ""
+                    ),
+                    deadline=deadline,
                 )
-            except ProviderImportError as exc:
+            except ProviderCleanupIncomplete as exc:
+                self._keep_for_cleanup(world_index, import_spec, clones, exc.remaining)
                 logger.error(
                     "provider import cleanup failed for world %s: %s", world_index, exc
+                )
+            except Exception as exc:  # noqa: BLE001 - the clone ids must outlive any failure
+                # Not known to be deleted: the whole narrowed receipt is tried again.
+                self._provider_cleanup_pending.append((world_index, import_spec, clones))
+                logger.error(
+                    "provider import cleanup failed for world %s: %s: %s",
+                    world_index,
+                    type(exc).__name__,
+                    exc,
                 )
             return
         if spec is None:
             return
-        process_name = spec.process or self._manifest.runtime.control_service
-        lifecycle_directory = (
-            self._context.work_directory / "provider" / f"w{world_index}"
-        )
-        process = next(
-            entry for entry in self._manifest.processes if entry.name == process_name
-        )
+        target = f"w{world_index} {receipt.target.kind} {receipt.target.id}"
+        # An earlier pass may have named it: below it is either deleted or named again, once.
+        self._provider_lifecycle_left = [
+            entry for entry in self._provider_lifecycle_left if entry != target
+        ]
+        if time.monotonic() >= deadline:
+            # The destroy command runs to its own timeout from alk.yaml, which the pass deadline
+            # cannot cut short once it has started: past the deadline it is not started. The
+            # target stays recorded as the world's, for the next pass to destroy.
+            self._provider_receipts[world_index] = receipt
+            self._provider_contexts[world_index] = context
+            self._provider_lifecycle_left.append(target)
+            logger.warning(
+                "provider cleanup for world %s left for the next pass: the cleanup pass "
+                "deadline has passed",
+                world_index,
+            )
+            return
+        deleted = False
         try:
             # Inside the try: teardown goes on to stop the world's processes whatever the
             # lifecycle user left in its folder.
+            process_name = spec.process or self._manifest.runtime.control_service
+            lifecycle_directory = (
+                self._context.work_directory / "provider" / f"w{world_index}"
+            )
+            process = next(
+                entry for entry in self._manifest.processes if entry.name == process_name
+            )
             invocation = build_lifecycle_invocation(
                 command=spec.destroy,
                 source_directory=build_tree_dir(self._context.work_directory, process_name),
@@ -9184,10 +9286,138 @@ class ProcessRuntimeProvider:
                     world_index,
                     returncode,
                 )
+            else:
+                deleted = True
         except (ProviderLifecycleError, OSError) as exc:
             # OSError: what the lifecycle user left where the harness writes its log or hands
             # the folder over (a folder named destroy.log, say).
             logger.error("provider cleanup failed for world %s: %s", world_index, exc)
+        finally:
+            if not deleted:
+                # Also when an error goes on past here: a world rebuilt mid-run drops its
+                # receipt now, and only this list still names the target.
+                self._provider_lifecycle_left.append(target)
+
+    def _keep_for_cleanup(
+        self,
+        world_index: int,
+        import_spec: ProviderImportSpec,
+        clones: ProviderProvisionReceipt,
+        remaining: list[ProviderResource],
+    ) -> None:
+        """Keep what a cleanup left behind, for the next pass to try again.
+
+        Only resources of ``clones``, the receipt already narrowed to this run's clones,
+        are kept, never the source agent, whatever the error names.
+        """
+        left = {resource.id for resource in remaining}
+        kept = [resource for resource in clones.resources if resource.id in left]
+        if kept:
+            self._provider_cleanup_pending.append(
+                (world_index, import_spec, clones.model_copy(update={"resources": kept}))
+            )
+
+    def _retry_provider_cleanup(
+        self,
+        pending: list[tuple[int, ProviderImportSpec, ProviderProvisionReceipt]],
+        *,
+        deadline: float,
+    ) -> None:
+        """Try once more what earlier passes left, each with the spec that made it.
+
+        Consumes ``pending`` as it goes, so whatever an error stops it short of is still in
+        it. Each resource is tried once: an earlier pass already waited out its retries.
+        """
+        while pending:
+            world_index, import_spec, receipt = pending.pop(0)
+            try:
+                destroy_imported_target(
+                    import_spec,
+                    receipt=receipt,
+                    api_key=self._secret_values.get(
+                        _provider_api_key_name(import_spec), ""
+                    ),
+                    deadline=deadline,
+                    retry=False,
+                )
+            except ProviderCleanupIncomplete as exc:
+                self._keep_for_cleanup(world_index, import_spec, receipt, exc.remaining)
+                logger.error(
+                    "provider import cleanup failed again for world %s: %s",
+                    world_index,
+                    exc,
+                )
+            except Exception as exc:  # noqa: BLE001 - the clone ids must outlive any failure
+                self._provider_cleanup_pending.append((world_index, import_spec, receipt))
+                logger.error(
+                    "provider import cleanup failed again for world %s: %s: %s",
+                    world_index,
+                    type(exc).__name__,
+                    exc,
+                )
+
+    def _destroy_provider_targets_sync(self) -> list[str]:
+        """Delete every world's provider target, then try again what an earlier pass left,
+        sending no delete and starting no repository lifecycle destroy command past
+        `_PROVIDER_CLEANUP_PASS_SECONDS` from the start, nor a retry past
+        `_PROVIDER_CLEANUP_RETRY_SECONDS` from when the retries start.
+
+        Returns the provider resources still not deleted, as ``w<world> <kind> <id>``,
+        repository lifecycle targets an earlier pass or a world rebuild left included.
+        """
+        deadline = time.monotonic() + _PROVIDER_CLEANUP_PASS_SECONDS
+        earlier, self._provider_cleanup_pending = self._provider_cleanup_pending, []
+        left: list[str] = []
+        try:
+            for world_index in list(self._provider_receipts):
+                recorded = self._provider_receipts.get(world_index)
+                try:
+                    self._destroy_provider_target(world_index, deadline=deadline)
+                except Exception as exc:  # noqa: BLE001 - one world never stops the others
+                    logger.error(
+                        "provider cleanup failed for world %s: %s: %s",
+                        world_index,
+                        type(exc).__name__,
+                        exc,
+                    )
+                    if recorded is not None:
+                        left.append(
+                            f"w{world_index} {recorded.target.kind} {recorded.target.id}"
+                        )
+            self._retry_provider_cleanup(
+                earlier,
+                deadline=min(
+                    deadline, time.monotonic() + _PROVIDER_CLEANUP_RETRY_SECONDS
+                ),
+            )
+        finally:
+            # Whatever an error stopped the retry short of is still owed a delete.
+            self._provider_cleanup_pending.extend(earlier)
+        # Once each: a lifecycle target whose destroy raised is in `left` and in the list too.
+        return list(
+            dict.fromkeys(
+                [
+                    *left,
+                    *self._provider_lifecycle_left,
+                    *(
+                        f"w{world_index} {resource.kind} {resource.id}"
+                        for world_index, _spec, receipt in self._provider_cleanup_pending
+                        for resource in receipt.resources
+                    ),
+                ]
+            )
+        )
+
+    async def destroy_provider_targets(self) -> list[str]:
+        """Delete the provider targets made for this attempt's worlds now, ahead of `close()`.
+
+        A stopped run's sandbox can be deleted as soon as its terminal event arrives, so the
+        hosted entrypoint calls this before it sends a canceled terminal. `close()` does the
+        same again for whatever is still recorded. Returns what could not be deleted.
+        """
+        import asyncio
+
+        return await asyncio.to_thread(self._destroy_provider_targets_sync)
 
     def _ensure_world(self, world_index: int) -> None:
         """§4 rule 1: "completes or replaces partial/unhealthy worlds and never duplicates." A
@@ -9463,6 +9693,7 @@ class ProcessRuntimeProvider:
             logger.warning("process diagnostic enumeration failed; continuing teardown")
 
     def _teardown_world(self, world_index: int) -> None:
+        # What it does not delete is kept for the next cleanup pass to retry or name.
         self._destroy_provider_target(world_index)
         if self._context is not None:
             close_browsers(self._context, world_index)
@@ -9707,8 +9938,17 @@ class ProcessRuntimeProvider:
         steps (clearing this instance's own dicts) ever ran, so the second `close()` §4.4 requires
         to be a no-op was no longer one. Logged, never raised, so cleanup always reaches the end.
         """
-        for world_index in list(self._provider_receipts):
-            self._destroy_provider_target(world_index)
+        try:
+            left = self._destroy_provider_targets_sync()
+        except Exception:  # noqa: BLE001 - m10: teardown always reaches the end
+            logger.exception("teardown: provider target cleanup failed; continuing")
+            left = []
+        if left:
+            logger.error(
+                "provider_cleanup_incomplete: these provider resources made for this run "
+                "are still in the provider account: %s",
+                ", ".join(left),
+            )
         if self._context is not None:
             # Before the worlds' folders go: each browser's profile is in its world's scratch.
             close_browsers(self._context)
@@ -9775,6 +10015,11 @@ class ProcessRuntimeProvider:
         cleared at the end regardless of what failed along the way (m10).
         """
         self._teardown_processes_and_directories(work_directory)
+        # Its final pass has logged whatever is still left; a provider reused for a new job
+        # never retries, or reports, the previous job's clones. Cleared here, not in the
+        # shared teardown: a bundle-digest rebuild keeps them for the next pass.
+        self._provider_cleanup_pending = []
+        self._provider_lifecycle_left = []
         try:
             self._secrets_path.unlink(
                 missing_ok=True
