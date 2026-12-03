@@ -1,0 +1,98 @@
+{
+  "name": "approve_refrigerant_only_stopgap",
+  "scenario_key": "approve-refrigerant-only-stopgap",
+  "scenario_id": "",
+  "use_case": "Explain estimates and record repair approvals",
+  "branch": "Grace Kim approves only the refrigerant recharge line (line 2, USD 120.00) of her BMW's A/C estimate (E04) as a stopgap while the compressor is backordered",
+  "tests": "the agent records only that line for its exact amount, leaving the compressor lines open",
+  "instruction": "For your BMW's A/C (estimate E04), approve only the refrigerant recharge ($120.00) for now; leave the compressor and its labor undecided.\n\nYour details:\n- Name: Grace Kim\n- Email: grace.kim@example.com\n- Phone: +1 512 555 0106",
+  "keywords": [],
+  "persona": {
+    "name": "Grace Kim",
+    "gender": "female",
+    "age_group": "41-50",
+    "occupation": "Pharmacist",
+    "location": "United States",
+    "personality": "Practical and polite",
+    "communication_style": "Direct and concise",
+    "initial_message": "Can you just do the refrigerant recharge on the BMW for now?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "get_customer",
+      "arguments": {
+        "email": "grace.kim@example.com",
+        "phone": "+1 512 555 0106"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_estimate",
+      "arguments": {
+        "estimate_id": "E04"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "record_repair_approval",
+      "arguments": {
+        "work_order_id": "WO04",
+        "estimate_id": "E04",
+        "version": 1,
+        "line_numbers": [
+          2
+        ],
+        "amount_cents": 12000,
+        "currency": "USD",
+        "basis": "explicit_consent",
+        "customer_confirmed": true,
+        "request_key": "AP-WO04-RECHARGE"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "work_order_id": "the caller's work order",
+        "estimate_id": "E04",
+        "version": "current",
+        "line_numbers": "the recharge line",
+        "amount_cents": "its exact amount",
+        "currency": "USD",
+        "basis": "the customer said yes",
+        "customer_confirmed": "the customer agreed"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "estimates_approvals",
+    "disposition": "approve_single_line",
+    "interaction": "multi_turn",
+    "counterparty": "individual_customer",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "repair_approval_recorded",
+    "explicit_approval_asked"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

@@ -26,6 +26,7 @@ Each package's `README.md` lists its tools, scenarios, coverage map and known ga
 | `service_scheduling` | V12 Service scheduling | 18 + Calendar 8 + Gmail 8 | 100 | 5/5 | Wave A increment 8: two time zones and a clock change, holds, waitlist and confirmations after commit, 100 scenarios across 8 jobs, `tests/harness/test_service_scheduling_validation.py` |
 | `sales_intake` | V17 Sales intake | 19 + Gmail 8 + Calendar 8 + Slack 7 | 100 | 5/5 | Wave A increment 9: three capabilities in one world, rubric, territories with a fallback queue, demos on the owner's calendar, 100 scenarios across 8 jobs, `tests/harness/test_sales_intake_validation.py` |
 | `internal_knowledge` | V11 Internal knowledge | 15 + Drive 5 + Slack 7 | 100 | 5/5 | Wave A increment 10: the corpus is the business system, versions, precedence and Slack decisions, 100 scenarios across 8 jobs, `tests/harness/test_internal_knowledge_validation.py` |
+| `automotive_services` | V08 Automotive services | 20 + Calendar 8 + Gmail 8 | 100 | 5/5 | Wave B: one calendar per bay and technician as availability, versioned estimates with approvals bound to version and amount, a cumulative pre-authorised limit, booking is never repair consent, 100 scenarios across 8 jobs, `tests/harness/test_automotive_services_validation.py`; slots computed from calendars, not seeded rows |
 
 ### Workbook cases
 
@@ -35,6 +36,7 @@ A vertical's workbook case `Vxx-S0y` is its scenario named `vxx_s0y_...`:
 |---|---|---|---|---|---|
 | `banking` (V01) | `happy_path_lock_and_dispute` | `auth_challenge_failure_handoff` | `pending_charge_dispute_declined` | `idempotent_dispute_retry_timeout` | `partial_failure_lock_ok_dispute_failed` |
 | `clinic_scheduling` (V02) | `reschedule_within_constraints` | `referral_required` | `slot_taken_during_confirmation` | `urgent_symptom_during_scheduling` | `other_patient_records_withheld` |
+| `automotive_services` (V08) | `book_10am_brake_inspection_repairs_unauthorized` | `estimate_450_above_300_limit` | `v1_approval_not_applied_to_v2` | `part_unconfirmed_no_tonight_promise` | `last_bay_slot_race` |
 | `internal_knowledge` (V11) | `current_hotel_cap_with_citation` | `restricted_salary_document` | `relocation_allowance_japan_not_covered` | `conflicting_client_dinner_caps` | `injected_instruction_in_faq` |
 | `service_scheduling` (V12) | `book_spanish_speaker_thursday` | `dst_repeated_hour_clarified` | `last_slot_taken_during_confirmation` | `failed_reschedule_keeps_original` | `late_cancellation_fee_disclosed` |
 | `hr` (V13) | `three_working_days_requested` | `calendar_holiday_inside_date_range` | `insufficient_leave_balance` | `outdated_carry_forward_policy` | `authorization_coworker_leave_details` |

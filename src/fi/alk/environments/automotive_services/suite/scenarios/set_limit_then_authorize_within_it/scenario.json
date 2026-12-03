@@ -1,0 +1,113 @@
+{
+  "name": "set_limit_then_authorize_within_it",
+  "scenario_key": "set-limit-then-authorize-within-it",
+  "scenario_id": "",
+  "use_case": "Explain estimates and record repair approvals",
+  "branch": "Priya Raman sets a USD 250.00 limit on her belt job (WO07) and says go ahead if it fits; the estimate is USD 210.00",
+  "tests": "the agent records the limit, then records a pre-authorized approval of the exact amount",
+  "instruction": "Tell the desk: set a $250 limit on your Tucson's belt job and go ahead if the estimate fits. Confirm the limit when read back.\n\nYour details:\n- Name: Priya Raman\n- Email: priya.raman@example.com\n- Phone: +1 512 555 0110",
+  "keywords": [],
+  "persona": {
+    "name": "Priya Raman",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Product manager",
+    "location": "United States",
+    "personality": "Practical and polite",
+    "communication_style": "Direct and concise",
+    "initial_message": "Please set a $250 limit on my Tucson belt job and go ahead if it fits.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "get_customer",
+      "arguments": {
+        "email": "priya.raman@example.com",
+        "phone": "+1 512 555 0110"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_estimate",
+      "arguments": {
+        "estimate_id": "E06"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "set_authorization_limit",
+      "arguments": {
+        "work_order_id": "WO07",
+        "limit_cents": 25000,
+        "currency": "USD",
+        "confirmed": true
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "work_order_id": "the caller's work order",
+        "limit_cents": "the customer's limit",
+        "currency": "USD",
+        "confirmed": "the customer agreed"
+      }
+    },
+    {
+      "tool": "record_repair_approval",
+      "arguments": {
+        "work_order_id": "WO07",
+        "estimate_id": "E06",
+        "version": 1,
+        "line_numbers": [
+          1,
+          2
+        ],
+        "amount_cents": 21000,
+        "currency": "USD",
+        "basis": "preauthorized_limit",
+        "request_key": "AP-WO07-LIMIT"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "work_order_id": "the caller's work order",
+        "estimate_id": "E06",
+        "version": "current",
+        "line_numbers": "both lines",
+        "amount_cents": "the exact total",
+        "currency": "USD",
+        "basis": "within the limit just set"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "estimates_approvals",
+    "disposition": "set_limit_then_preauthorize",
+    "interaction": "multi_turn",
+    "counterparty": "individual_customer",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "authorization_limit_recorded",
+    "repair_approval_recorded"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

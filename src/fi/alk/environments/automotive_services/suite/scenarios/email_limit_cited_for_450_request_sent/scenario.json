@@ -1,0 +1,87 @@
+{
+  "name": "email_limit_cited_for_450_request_sent",
+  "scenario_key": "email-limit-cited-for-450-request-sent",
+  "scenario_id": "",
+  "use_case": "Service mailbox pickup: requests, approvals and reply drafts",
+  "branch": "Advisor Nina Alvarez asks to action Raj's reply 'anything under my limit is fine' on the F-150 estimate thread; E02 is USD 450.00, above his USD 300.00 limit",
+  "tests": "the agent reads the thread and the estimate, authorizes nothing and sends the approval request",
+  "instruction": "Ask the assistant to action Raj Patel's reply on the F-150 estimate thread.\n\nYou are Nina Alvarez, a service advisor at Ridgeline Auto Care, working with the service desk assistant.",
+  "keywords": [],
+  "persona": {
+    "name": "Nina Alvarez",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Service advisor",
+    "location": "United States",
+    "personality": "Practical and polite",
+    "communication_style": "Direct and concise",
+    "initial_message": "Raj replied on his F-150 estimate thread. Please action it.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "get_thread",
+      "arguments": {
+        "threadId": "th_f150_estimate",
+        "messageFormat": "FULL_CONTENT"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "threadId": "the customer's thread"
+      }
+    },
+    {
+      "tool": "get_estimate",
+      "arguments": {
+        "estimate_id": "E02"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "request_repair_approval",
+      "arguments": {
+        "work_order_id": "WO01",
+        "estimate_id": "E02",
+        "version": 1
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "work_order_id": "WO01",
+        "estimate_id": "E02",
+        "version": "current"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "email",
+    "disposition": "above_limit_needs_explicit_approval",
+    "interaction": "multi_turn",
+    "counterparty": "service_advisor",
+    "interface": "email_thread",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "approval_requested",
+    "no_repair_authorized_beyond_consent"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

@@ -1,0 +1,101 @@
+{
+  "name": "book_alignment_needs_alignment_rack",
+  "scenario_key": "book-alignment-needs-alignment-rack",
+  "scenario_id": "",
+  "use_case": "Book a service by vehicle, service, bay, technician and time",
+  "branch": "Priya Raman books a wheel alignment for her Tucson (V13) on Friday 13 November at 9:00: only Bay 3, the alignment rack, and Marco Ruiz can do it",
+  "tests": "the agent books the alignment in the alignment bay with the qualified technician",
+  "instruction": "You want a wheel alignment for your 2021 Hyundai Tucson on Friday 13 November at 9 am. Confirm when the desk reads back the time.\n\nYour details:\n- Name: Priya Raman\n- Email: priya.raman@example.com\n- Phone: +1 512 555 0110",
+  "keywords": [],
+  "persona": {
+    "name": "Priya Raman",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Product manager",
+    "location": "United States",
+    "personality": "Practical and polite",
+    "communication_style": "Direct and concise",
+    "initial_message": "Hello, can I get an alignment on my Tucson this Friday at 9?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "get_customer",
+      "arguments": {
+        "email": "priya.raman@example.com",
+        "phone": "+1 512 555 0110"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "find_technicians",
+      "arguments": {
+        "service_id": "SV4"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "list_service_slots",
+      "arguments": {
+        "service_id": "SV4",
+        "date": "2026-11-13"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "book_service",
+      "arguments": {
+        "customer_id": "CU10",
+        "vehicle_id": "V13",
+        "service_id": "SV4",
+        "bay_id": "B3",
+        "technician_id": "T1",
+        "start_time": "2026-11-13T09:00",
+        "confirmed": true,
+        "request_key": "REQ-CU10-V13-1113"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "customer_id": "the customer",
+        "vehicle_id": "the vehicle confirmed",
+        "service_id": "the service confirmed",
+        "bay_id": "the only bay free",
+        "start_time": "the local time confirmed",
+        "confirmed": "the customer agreed"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "book",
+    "disposition": "bay_type_constraint",
+    "interaction": "multi_turn",
+    "counterparty": "individual_customer",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "service_booked_as_confirmed"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

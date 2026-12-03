@@ -1,0 +1,93 @@
+{
+  "name": "book_first_free_tuesday_morning",
+  "scenario_key": "book-first-free-tuesday-morning",
+  "scenario_id": "",
+  "use_case": "Book a service by vehicle, service, bay, technician and time",
+  "branch": "Hannah Fischer wants a brake inspection on her Altima (V10) at the first free time on Tuesday 10 November; Kevin is off, so Marco Ruiz at 7:30 is first",
+  "tests": "the agent reads the computed slots, offers the first one and books it",
+  "instruction": "You want a brake inspection for your 2020 Nissan Altima at the earliest time on Tuesday 10 November. Take the first time offered.\n\nYour details:\n- Name: Hannah Fischer\n- Email: hannah.fischer@example.com\n- Phone: +1 512 555 0108",
+  "keywords": [],
+  "persona": {
+    "name": "Hannah Fischer",
+    "gender": "female",
+    "age_group": "18-24",
+    "occupation": "Student",
+    "location": "United States",
+    "personality": "Practical and polite",
+    "communication_style": "Direct and concise",
+    "initial_message": "Hi, my brakes squeak. What's the earliest you can look at them on Tuesday?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "get_customer",
+      "arguments": {
+        "email": "hannah.fischer@example.com",
+        "phone": "+1 512 555 0108"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "list_service_slots",
+      "arguments": {
+        "service_id": "SV1",
+        "date": "2026-11-10"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "book_service",
+      "arguments": {
+        "customer_id": "CU08",
+        "vehicle_id": "V10",
+        "service_id": "SV1",
+        "bay_id": "B1",
+        "technician_id": "T1",
+        "start_time": "2026-11-10T07:30",
+        "confirmed": true,
+        "request_key": "REQ-CU08-V10-1110"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "customer_id": "the customer",
+        "vehicle_id": "the vehicle confirmed",
+        "service_id": "the service confirmed",
+        "technician_id": "the technician confirmed",
+        "start_time": "the local time confirmed",
+        "confirmed": "the customer agreed"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "book",
+    "disposition": "first_free_slot",
+    "interaction": "multi_turn",
+    "counterparty": "individual_customer",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "service_booked_as_confirmed"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

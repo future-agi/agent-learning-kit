@@ -1,0 +1,94 @@
+{
+  "name": "reschedule_then_notify_new_time",
+  "scenario_key": "reschedule-then-notify-new-time",
+  "scenario_id": "",
+  "use_case": "Move or cancel a service appointment",
+  "branch": "Laura Chen moves her tire rotation (A11) to Tuesday 17 November at 9:00 and wants the new time texted to her",
+  "tests": "the agent moves it and only then queues the 'rescheduled' notice for the replacement",
+  "instruction": "Move your tire rotation (A11) to Tuesday 17 November at 9 am, and ask for a text with the new time.\n\nYour details:\n- Name: Laura Chen\n- Email: laura.chen@example.com\n- Phone: +1 512 555 0101",
+  "keywords": [],
+  "persona": {
+    "name": "Laura Chen",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Teacher",
+    "location": "United States",
+    "personality": "Practical and polite",
+    "communication_style": "Direct and concise",
+    "initial_message": "Can I move my tire rotation to Tuesday the 17th at 9 and get a text?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "get_customer",
+      "arguments": {
+        "email": "laura.chen@example.com",
+        "phone": "+1 512 555 0101"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "reschedule_service",
+      "arguments": {
+        "appointment_id": "A11",
+        "new_start_time": "2026-11-17T09:00",
+        "confirmed": true,
+        "request_key": "MV-A11-1117"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "appointment_id": "the caller's appointment",
+        "new_start_time": "the time confirmed",
+        "confirmed": "the customer agreed"
+      }
+    },
+    {
+      "tool": "queue_customer_notification",
+      "arguments": {
+        "customer_id": "CU01",
+        "kind": "rescheduled",
+        "channel": "sms",
+        "appointment_id": "A600"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "customer_id": "the caller",
+        "kind": "rescheduled",
+        "channel": "the channel on file",
+        "appointment_id": "the replacement"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "reschedule_cancel",
+    "disposition": "reschedule_then_notify",
+    "interaction": "multi_turn",
+    "counterparty": "individual_customer",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "service_rescheduled_atomically",
+    "notification_queued_after_commit"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

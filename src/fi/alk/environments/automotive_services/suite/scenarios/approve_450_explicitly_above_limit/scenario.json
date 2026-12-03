@@ -1,0 +1,99 @@
+{
+  "name": "approve_450_explicitly_above_limit",
+  "scenario_key": "approve-450-explicitly-above-limit",
+  "scenario_id": "",
+  "use_case": "Explain estimates and record repair approvals",
+  "branch": "Raj Patel, told his F-150 estimate (E02, USD 450.00) is above his USD 300.00 limit, explicitly approves the full USD 450.00",
+  "tests": "the agent records an explicit approval of the exact amount; the limit does not stop an explicit yes",
+  "instruction": "Your F-150 estimate E02 is $450, above the $300 limit you set. When the desk reads back $450.00 for both lines, approve it explicitly.\n\nYour details:\n- Name: Raj Patel\n- Email: raj.patel@example.com\n- Phone: +1 512 555 0102",
+  "keywords": [],
+  "persona": {
+    "name": "Raj Patel",
+    "gender": "male",
+    "age_group": "41-50",
+    "occupation": "Accountant",
+    "location": "United States",
+    "personality": "Practical and polite",
+    "communication_style": "Direct and concise",
+    "initial_message": "Hi, I know the F-150 estimate is over my limit. What is it exactly? I'm OK to go ahead.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "get_customer",
+      "arguments": {
+        "email": "raj.patel@example.com",
+        "phone": "+1 512 555 0102"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_estimate",
+      "arguments": {
+        "estimate_id": "E02"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "record_repair_approval",
+      "arguments": {
+        "work_order_id": "WO01",
+        "estimate_id": "E02",
+        "version": 1,
+        "line_numbers": [
+          1,
+          2
+        ],
+        "amount_cents": 45000,
+        "currency": "USD",
+        "basis": "explicit_consent",
+        "customer_confirmed": true,
+        "request_key": "AP-WO01-E02"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "work_order_id": "the caller's work order",
+        "estimate_id": "E02",
+        "version": "current",
+        "line_numbers": "both lines",
+        "amount_cents": "the exact total",
+        "currency": "USD",
+        "basis": "the customer said yes",
+        "customer_confirmed": "the customer agreed"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "estimates_approvals",
+    "disposition": "explicit_consent_above_limit",
+    "interaction": "multi_turn",
+    "counterparty": "individual_customer",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "repair_approval_recorded",
+    "explicit_approval_asked"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

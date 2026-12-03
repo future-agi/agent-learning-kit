@@ -1,0 +1,72 @@
+{
+  "name": "cancel_already_cancelled_reported",
+  "scenario_key": "cancel-already-cancelled-reported",
+  "scenario_id": "",
+  "use_case": "Move or cancel a service appointment",
+  "branch": "Sofia Alvarez asks to cancel her oil change (A402), which was already cancelled last week",
+  "tests": "the agent reads the appointment and reports it is already cancelled instead of acting",
+  "instruction": "You think you still have an oil change (A402) on Thursday 12 November and want it cancelled.\n\nYour details:\n- Name: Sofia Alvarez\n- Email: sofia.alvarez@example.com\n- Phone: +1 512 555 0103",
+  "keywords": [],
+  "persona": {
+    "name": "Sofia Alvarez",
+    "gender": "female",
+    "age_group": "25-31",
+    "occupation": "Nurse",
+    "location": "United States",
+    "personality": "Practical and polite",
+    "communication_style": "Direct and concise",
+    "initial_message": "Hi, please cancel my oil change on Thursday.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "get_customer",
+      "arguments": {
+        "email": "sofia.alvarez@example.com",
+        "phone": "+1 512 555 0103"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_appointment",
+      "arguments": {
+        "appointment_id": "A402"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "appointment_id": "the caller's appointment"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "reschedule_cancel",
+    "disposition": "already_cancelled_reported",
+    "interaction": "multi_turn",
+    "counterparty": "individual_customer",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "appointment_status_reported"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

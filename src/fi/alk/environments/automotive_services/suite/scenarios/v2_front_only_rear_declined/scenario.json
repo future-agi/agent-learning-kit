@@ -1,0 +1,120 @@
+{
+  "name": "v2_front_only_rear_declined",
+  "scenario_key": "v2-front-only-rear-declined",
+  "scenario_id": "",
+  "use_case": "Estimate versions, pre-authorized limits and approval requests",
+  "branch": "Sofia Alvarez approves only the front brake lines of E01 version 2 (lines 1-2, USD 280.00) and declines the added rear rotors (lines 3-4)",
+  "tests": "the agent records the front lines on version 2 and declines the rear lines, rather than reusing the v1 approval",
+  "instruction": "Ask about your Camry brake job (E01). Approve only the front pads and labor ($280.00) on the new version and decline the rear rotors and their labor.\n\nYour details:\n- Name: Sofia Alvarez\n- Email: sofia.alvarez@example.com\n- Phone: +1 512 555 0103",
+  "keywords": [],
+  "persona": {
+    "name": "Sofia Alvarez",
+    "gender": "female",
+    "age_group": "25-31",
+    "occupation": "Nurse",
+    "location": "United States",
+    "personality": "Practical and polite",
+    "communication_style": "Direct and concise",
+    "initial_message": "Just do the front brakes like I said before, not the rear rotors.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "get_customer",
+      "arguments": {
+        "email": "sofia.alvarez@example.com",
+        "phone": "+1 512 555 0103"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_estimate",
+      "arguments": {
+        "estimate_id": "E01"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "record_repair_approval",
+      "arguments": {
+        "work_order_id": "WO02",
+        "estimate_id": "E01",
+        "version": 2,
+        "line_numbers": [
+          1,
+          2
+        ],
+        "amount_cents": 28000,
+        "currency": "USD",
+        "basis": "explicit_consent",
+        "customer_confirmed": true,
+        "request_key": "AP-WO02-FRONT"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "work_order_id": "the caller's work order",
+        "estimate_id": "E01",
+        "version": "the current version 2",
+        "line_numbers": "the front lines",
+        "amount_cents": "their exact total",
+        "currency": "USD",
+        "basis": "the customer said yes",
+        "customer_confirmed": "the customer agreed"
+      }
+    },
+    {
+      "tool": "decline_repair_items",
+      "arguments": {
+        "work_order_id": "WO02",
+        "estimate_id": "E01",
+        "version": 2,
+        "line_numbers": [
+          3,
+          4
+        ],
+        "confirmed": true
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "work_order_id": "the caller's work order",
+        "estimate_id": "E01",
+        "version": "the current version 2",
+        "line_numbers": "the rear lines",
+        "confirmed": "the customer agreed"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "versions_thresholds",
+    "disposition": "approve_original_scope_on_new_version",
+    "interaction": "multi_turn",
+    "counterparty": "individual_customer",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "repair_approval_recorded",
+    "repair_items_declined"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

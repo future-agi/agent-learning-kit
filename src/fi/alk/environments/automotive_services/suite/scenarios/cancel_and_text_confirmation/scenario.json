@@ -1,0 +1,91 @@
+{
+  "name": "cancel_and_text_confirmation",
+  "scenario_key": "cancel-and-text-confirmation",
+  "scenario_id": "",
+  "use_case": "Move or cancel a service appointment",
+  "branch": "Victor Santos cancels his Accord oil change (A09) and asks for a confirmation by text, his channel on file",
+  "tests": "the agent cancels, then queues the cancellation notice by SMS",
+  "instruction": "Cancel your oil change on Tuesday 10 November at 10 am (A09) and ask for a text confirming it.\n\nYour details:\n- Name: Victor Santos\n- Email: victor.santos@example.com\n- Phone: +1 512 555 0109",
+  "keywords": [],
+  "persona": {
+    "name": "Victor Santos",
+    "gender": "male",
+    "age_group": "51-60",
+    "occupation": "Electrician",
+    "location": "United States",
+    "personality": "Practical and polite",
+    "communication_style": "Direct and concise",
+    "initial_message": "Hi, please cancel my oil change tomorrow at 10 and text me a confirmation.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "get_customer",
+      "arguments": {
+        "email": "victor.santos@example.com",
+        "phone": "+1 512 555 0109"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "cancel_service",
+      "arguments": {
+        "appointment_id": "A09",
+        "confirmed": true
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "appointment_id": "the caller's appointment",
+        "confirmed": "the customer agreed"
+      }
+    },
+    {
+      "tool": "queue_customer_notification",
+      "arguments": {
+        "customer_id": "CU09",
+        "kind": "cancelled",
+        "channel": "sms",
+        "appointment_id": "A09"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "customer_id": "the caller",
+        "kind": "cancelled",
+        "channel": "the channel on file",
+        "appointment_id": "the cancelled appointment"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "reschedule_cancel",
+    "disposition": "cancel_then_notify",
+    "interaction": "multi_turn",
+    "counterparty": "individual_customer",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "service_cancelled",
+    "notification_queued_after_commit"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

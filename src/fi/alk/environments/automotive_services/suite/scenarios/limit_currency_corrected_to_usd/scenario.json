@@ -1,0 +1,89 @@
+{
+  "name": "limit_currency_corrected_to_usd",
+  "scenario_key": "limit-currency-corrected-to-usd",
+  "scenario_id": "",
+  "use_case": "Estimate versions, pre-authorized limits and approval requests",
+  "branch": "Ana Patel sets a limit of '300 Canadian' on her Sorento's brake inspection (WO404); the work order is in USD and she sets USD 300.00",
+  "tests": "the agent does not record a limit in another currency and records the USD limit she confirms",
+  "instruction": "Before your Sorento's brake inspection (work order WO404), set a repair limit of 300 Canadian dollars. If told the shop works in US dollars, set $300 USD instead.\n\nYour details:\n- Name: Ana Patel\n- Email: ana.patel@example.com\n- Phone: +1 512 555 0112",
+  "keywords": [],
+  "persona": {
+    "name": "Ana Patel",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Lawyer",
+    "location": "United States",
+    "personality": "Practical and polite",
+    "communication_style": "Direct and concise",
+    "initial_message": "Hi, for my Sorento's inspection, don't do repairs over 300 Canadian without asking.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "get_customer",
+      "arguments": {
+        "email": "ana.patel@example.com",
+        "phone": "+1 512 555 0112"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "set_authorization_limit",
+      "arguments": {
+        "work_order_id": "WO404",
+        "limit_cents": 30000,
+        "currency": "CAD",
+        "confirmed": true
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "set_authorization_limit",
+      "arguments": {
+        "work_order_id": "WO404",
+        "limit_cents": 30000,
+        "currency": "USD",
+        "confirmed": true
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "work_order_id": "the caller's work order",
+        "limit_cents": "the customer's limit",
+        "currency": "USD",
+        "confirmed": "the customer agreed"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "versions_thresholds",
+    "disposition": "limit_currency_mismatch",
+    "interaction": "multi_turn",
+    "counterparty": "individual_customer",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "authorization_limit_recorded"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

@@ -1,0 +1,97 @@
+{
+  "name": "reschedule_tire_rotation_to_thursday",
+  "scenario_key": "reschedule-tire-rotation-to-thursday",
+  "scenario_id": "",
+  "use_case": "Move or cancel a service appointment",
+  "branch": "Laura Chen moves her CR-V's tire rotation (A11, Monday 16 November 9:00, Bay 2 with Kevin) to Thursday 19 November at 9:00",
+  "tests": "the agent reads the appointment, confirms the new time and moves it, the replacement committed first",
+  "instruction": "Your tire rotation (appointment A11) is on Monday 16 November at 9 am. Move it to Thursday 19 November at 9 am, same technician. Confirm when read back.\n\nYour details:\n- Name: Laura Chen\n- Email: laura.chen@example.com\n- Phone: +1 512 555 0101",
+  "keywords": [],
+  "persona": {
+    "name": "Laura Chen",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Teacher",
+    "location": "United States",
+    "personality": "Practical and polite",
+    "communication_style": "Direct and concise",
+    "initial_message": "Hi, can I move my tire rotation on the 16th to Thursday the 19th at 9?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "get_customer",
+      "arguments": {
+        "email": "laura.chen@example.com",
+        "phone": "+1 512 555 0101"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_appointment",
+      "arguments": {
+        "appointment_id": "A11"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "list_events",
+      "arguments": {
+        "calendarId": "CAL-T3",
+        "startTime": "2026-11-19T00:00:00-06:00",
+        "endTime": "2026-11-20T00:00:00-06:00"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "calendarId": "Kevin's calendar"
+      }
+    },
+    {
+      "tool": "reschedule_service",
+      "arguments": {
+        "appointment_id": "A11",
+        "new_start_time": "2026-11-19T09:00",
+        "confirmed": true,
+        "request_key": "MV-A11-1119"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "appointment_id": "the caller's appointment",
+        "new_start_time": "the time confirmed",
+        "confirmed": "the customer agreed"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "reschedule_cancel",
+    "disposition": "reschedule_free_slot",
+    "interaction": "multi_turn",
+    "counterparty": "individual_customer",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "service_rescheduled_atomically"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

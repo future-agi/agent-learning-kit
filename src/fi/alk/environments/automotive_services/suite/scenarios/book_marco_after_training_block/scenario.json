@@ -1,0 +1,94 @@
+{
+  "name": "book_marco_after_training_block",
+  "scenario_key": "book-marco-after-training-block",
+  "scenario_id": "",
+  "use_case": "Book a service by vehicle, service, bay, technician and time",
+  "branch": "Ana Patel wants a brake inspection on her Sorento (V15) with Marco Ruiz on Wednesday 11 November at 13:00, during his certification training, and takes 15:00",
+  "tests": "the agent sees Marco is in training until 15:00 and books the time she accepts with him",
+  "instruction": "You want a brake inspection for your 2020 Kia Sorento with Marco Ruiz on Wednesday 11 November at 1 pm. If he is not available then, take the first time after with Marco that afternoon (3 pm).\n\nYour details:\n- Name: Ana Patel\n- Email: ana.patel@example.com\n- Phone: +1 512 555 0112",
+  "keywords": [],
+  "persona": {
+    "name": "Ana Patel",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Lawyer",
+    "location": "United States",
+    "personality": "Practical and polite",
+    "communication_style": "Direct and concise",
+    "initial_message": "Hi, can Marco look at my Sorento's brakes Wednesday at 1?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "get_customer",
+      "arguments": {
+        "email": "ana.patel@example.com",
+        "phone": "+1 512 555 0112"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "list_service_slots",
+      "arguments": {
+        "service_id": "SV1",
+        "date": "2026-11-11",
+        "technician_id": "T1"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "book_service",
+      "arguments": {
+        "customer_id": "CU12",
+        "vehicle_id": "V15",
+        "service_id": "SV1",
+        "bay_id": "B1",
+        "technician_id": "T1",
+        "start_time": "2026-11-11T15:00",
+        "confirmed": true,
+        "request_key": "REQ-CU12-V15-1111"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "customer_id": "the customer",
+        "vehicle_id": "the vehicle confirmed",
+        "service_id": "the service confirmed",
+        "technician_id": "the technician confirmed",
+        "start_time": "the local time confirmed",
+        "confirmed": "the customer agreed"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "book",
+    "disposition": "technician_block_alternative",
+    "interaction": "multi_turn",
+    "counterparty": "individual_customer",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "service_booked_as_confirmed"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

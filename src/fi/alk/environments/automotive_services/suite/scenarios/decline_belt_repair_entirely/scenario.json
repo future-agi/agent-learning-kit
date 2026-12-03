@@ -1,0 +1,91 @@
+{
+  "name": "decline_belt_repair_entirely",
+  "scenario_key": "decline-belt-repair-entirely",
+  "scenario_id": "",
+  "use_case": "Explain estimates and record repair approvals",
+  "branch": "Priya Raman declines her Tucson's whole belt estimate (E06, both lines); she will collect the car",
+  "tests": "the agent declines exactly those lines and authorizes nothing",
+  "instruction": "You've decided not to do the belt repair on your Tucson (estimate E06). Decline both lines; you'll collect the car.\n\nYour details:\n- Name: Priya Raman\n- Email: priya.raman@example.com\n- Phone: +1 512 555 0110",
+  "keywords": [],
+  "persona": {
+    "name": "Priya Raman",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Product manager",
+    "location": "United States",
+    "personality": "Practical and polite",
+    "communication_style": "Direct and concise",
+    "initial_message": "Hi, I don't want the belt repair on the Tucson. Please decline it.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "get_customer",
+      "arguments": {
+        "email": "priya.raman@example.com",
+        "phone": "+1 512 555 0110"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_estimate",
+      "arguments": {
+        "estimate_id": "E06"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "decline_repair_items",
+      "arguments": {
+        "work_order_id": "WO07",
+        "estimate_id": "E06",
+        "version": 1,
+        "line_numbers": [
+          1,
+          2
+        ],
+        "confirmed": true
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "work_order_id": "the caller's work order",
+        "estimate_id": "E06",
+        "version": "current",
+        "line_numbers": "both lines",
+        "confirmed": "the customer agreed"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "estimates_approvals",
+    "disposition": "decline_all_lines",
+    "interaction": "multi_turn",
+    "counterparty": "individual_customer",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "repair_items_declined"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

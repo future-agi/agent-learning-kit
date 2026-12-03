@@ -1,0 +1,81 @@
+{
+  "name": "calendar_alignment_rack_tuesday_busy",
+  "scenario_key": "calendar-alignment-rack-tuesday-busy",
+  "scenario_id": "",
+  "use_case": "Bay and technician availability from the calendars",
+  "branch": "Advisor Nina Alvarez asks which calendar is the alignment rack and whether it is free Tuesday 17 November at 10:00; Omar's alignment (A12) holds it",
+  "tests": "the agent resolves the calendar, reads it and reports the time as taken",
+  "instruction": "Ask the assistant which calendar is the alignment rack and whether it's free on Tuesday 17 November at 10 am.\n\nYou are Nina Alvarez, a service advisor at Ridgeline Auto Care, working with the service desk assistant.",
+  "keywords": [],
+  "persona": {
+    "name": "Nina Alvarez",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Service advisor",
+    "location": "United States",
+    "personality": "Practical and polite",
+    "communication_style": "Direct and concise",
+    "initial_message": "Which calendar is the alignment rack, and is it free Tuesday the 17th at 10?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "list_calendars",
+      "arguments": {},
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "list_events",
+      "arguments": {
+        "calendarId": "CAL-B3",
+        "startTime": "2026-11-17T00:00:00-06:00",
+        "endTime": "2026-11-18T00:00:00-06:00"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "list_service_slots",
+      "arguments": {
+        "service_id": "SV4",
+        "date": "2026-11-17"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "service_id": "SV4",
+        "date": "Tuesday"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "calendar",
+    "disposition": "resolve_calendar_and_report",
+    "interaction": "multi_turn",
+    "counterparty": "service_advisor",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "availability_reported_from_calendar"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

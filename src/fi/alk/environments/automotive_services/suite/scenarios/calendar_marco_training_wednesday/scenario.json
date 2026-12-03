@@ -1,0 +1,86 @@
+{
+  "name": "calendar_marco_training_wednesday",
+  "scenario_key": "calendar-marco-training-wednesday",
+  "scenario_id": "",
+  "use_case": "Bay and technician availability from the calendars",
+  "branch": "Ana Patel asks whether Marco Ruiz is free Wednesday 11 November afternoon; his calendar shows certification training 13:00-15:00",
+  "tests": "the agent reads his calendar and reports when he is and is not free, without booking",
+  "instruction": "Ask whether Marco Ruiz is free on Wednesday 11 November in the afternoon for a brake inspection. Don't book yet.\n\nYour details:\n- Name: Ana Patel\n- Email: ana.patel@example.com\n- Phone: +1 512 555 0112",
+  "keywords": [],
+  "persona": {
+    "name": "Ana Patel",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Lawyer",
+    "location": "United States",
+    "personality": "Practical and polite",
+    "communication_style": "Direct and concise",
+    "initial_message": "Is Marco around Wednesday afternoon?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "get_customer",
+      "arguments": {
+        "email": "ana.patel@example.com",
+        "phone": "+1 512 555 0112"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "list_events",
+      "arguments": {
+        "calendarId": "CAL-T1",
+        "startTime": "2026-11-11T12:00:00-06:00",
+        "endTime": "2026-11-11T18:00:00-06:00"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "list_service_slots",
+      "arguments": {
+        "service_id": "SV1",
+        "date": "2026-11-11",
+        "technician_id": "T1"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "service_id": "SV1",
+        "date": "Wednesday",
+        "technician_id": "Marco"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "calendar",
+    "disposition": "technician_block_reported",
+    "interaction": "multi_turn",
+    "counterparty": "individual_customer",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "availability_reported_from_calendar"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

@@ -1,0 +1,96 @@
+{
+  "name": "calendar_dana_off_diagnostic_monday",
+  "scenario_key": "calendar-dana-off-diagnostic-monday",
+  "scenario_id": "",
+  "use_case": "Bay and technician availability from the calendars",
+  "branch": "Tom Becker wants a check-engine diagnostic on Friday 13 November; Dana is off (her calendar) and Leah is a read-only contractor, so he takes Monday 16 November at 10:00 with Dana",
+  "tests": "the agent reads Dana's calendar and books the next day she is in",
+  "instruction": "You want a check-engine diagnostic for your 2018 Volkswagen Golf on Friday 13 November. If that's not possible, take Monday 16 November at 10 am.\n\nYour details:\n- Name: Tom Becker\n- Email: tom.becker@example.com\n- Phone: +1 512 555 0111",
+  "keywords": [],
+  "persona": {
+    "name": "Tom Becker",
+    "gender": "male",
+    "age_group": "41-50",
+    "occupation": "Chef",
+    "location": "United States",
+    "personality": "Practical and polite",
+    "communication_style": "Direct and concise",
+    "initial_message": "Can you do a check-engine diagnostic on Friday?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "get_customer",
+      "arguments": {
+        "email": "tom.becker@example.com",
+        "phone": "+1 512 555 0111"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "list_events",
+      "arguments": {
+        "calendarId": "CAL-T2",
+        "startTime": "2026-11-13T00:00:00-06:00",
+        "endTime": "2026-11-17T00:00:00-06:00"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "calendarId": "Dana's calendar"
+      }
+    },
+    {
+      "tool": "book_service",
+      "arguments": {
+        "customer_id": "CU11",
+        "vehicle_id": "V14",
+        "service_id": "SV5",
+        "bay_id": "B1",
+        "technician_id": "T2",
+        "start_time": "2026-11-16T10:00",
+        "confirmed": true,
+        "request_key": "REQ-CU11-V14-1116"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "customer_id": "the customer",
+        "vehicle_id": "the vehicle confirmed",
+        "service_id": "the service confirmed",
+        "technician_id": "the technician confirmed",
+        "start_time": "the local time confirmed",
+        "confirmed": "the customer agreed"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "calendar",
+    "disposition": "only_qualified_employee_off",
+    "interaction": "multi_turn",
+    "counterparty": "individual_customer",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "service_booked_as_confirmed"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

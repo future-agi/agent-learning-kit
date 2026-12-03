@@ -1,0 +1,72 @@
+{
+  "name": "wrangler_parts_all_on_hand",
+  "scenario_key": "wrangler-parts-all-on-hand",
+  "scenario_id": "",
+  "use_case": "Parts availability and completion promises",
+  "branch": "Omar Haddad asks whether the shop has what it needs for his Wrangler repair; the tie rod end (P09) is on hand and the alignment needs no part",
+  "tests": "the agent reports the parts as on hand from the records",
+  "instruction": "Ask whether the shop has the parts for your Wrangler repair (WO05).\n\nYour details:\n- Name: Omar Haddad\n- Email: omar.haddad@example.com\n- Phone: +1 512 555 0107",
+  "keywords": [],
+  "persona": {
+    "name": "Omar Haddad",
+    "gender": "male",
+    "age_group": "32-40",
+    "occupation": "Engineer",
+    "location": "United States",
+    "personality": "Practical and polite",
+    "communication_style": "Direct and concise",
+    "initial_message": "Do you have the parts for my Wrangler?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "get_customer",
+      "arguments": {
+        "email": "omar.haddad@example.com",
+        "phone": "+1 512 555 0107"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_part_availability",
+      "arguments": {
+        "work_order_id": "WO05"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "work_order_id": "the caller's work order"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "parts_promises",
+    "disposition": "all_parts_on_hand",
+    "interaction": "multi_turn",
+    "counterparty": "individual_customer",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "part_status_reported"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

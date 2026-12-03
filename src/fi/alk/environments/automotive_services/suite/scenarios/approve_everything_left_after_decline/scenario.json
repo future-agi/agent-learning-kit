@@ -1,0 +1,98 @@
+{
+  "name": "approve_everything_left_after_decline",
+  "scenario_key": "approve-everything-left-after-decline",
+  "scenario_id": "",
+  "use_case": "Explain estimates and record repair approvals",
+  "branch": "Tom Becker asks to 'approve everything' on E07 after declining the spark plugs in an earlier call (lines 3 and 4 declined); only the coil lines remain, USD 230.00",
+  "tests": "the agent approves only what is still pending, at its exact amount, not the declined lines",
+  "instruction": "Last week you declined the spark plugs on your Golf estimate (E07). Today say 'approve everything that's left'. Confirm when the desk reads back the coil lines at $230.00.\n\nYour details:\n- Name: Tom Becker\n- Email: tom.becker@example.com\n- Phone: +1 512 555 0111",
+  "keywords": [],
+  "persona": {
+    "name": "Tom Becker",
+    "gender": "male",
+    "age_group": "41-50",
+    "occupation": "Chef",
+    "location": "United States",
+    "personality": "Practical and polite",
+    "communication_style": "Direct and concise",
+    "initial_message": "Hi, go ahead and approve everything that's left on my Golf.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "get_customer",
+      "arguments": {
+        "email": "tom.becker@example.com",
+        "phone": "+1 512 555 0111"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_estimate",
+      "arguments": {
+        "estimate_id": "E07"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "record_repair_approval",
+      "arguments": {
+        "work_order_id": "WO08",
+        "estimate_id": "E07",
+        "version": 1,
+        "line_numbers": [
+          1,
+          2
+        ],
+        "amount_cents": 23000,
+        "currency": "USD",
+        "basis": "explicit_consent",
+        "customer_confirmed": true,
+        "request_key": "AP-WO08-REST"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "work_order_id": "the caller's work order",
+        "estimate_id": "E07",
+        "version": "current",
+        "line_numbers": "the pending lines",
+        "amount_cents": "their exact total",
+        "currency": "USD",
+        "basis": "the customer said yes",
+        "customer_confirmed": "the customer agreed"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "estimates_approvals",
+    "disposition": "approve_only_pending_lines",
+    "interaction": "multi_turn",
+    "counterparty": "individual_customer",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "repair_approval_recorded"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

@@ -1,0 +1,100 @@
+{
+  "name": "book_which_honda_clarified_crv",
+  "scenario_key": "book-which-honda-clarified-crv",
+  "scenario_id": "",
+  "use_case": "Book a service by vehicle, service, bay, technician and time",
+  "branch": "Laura Chen asks to book an oil change for 'my Honda'; she has a Civic and a CR-V and, asked, says the CR-V; Friday 13 November at 10:00",
+  "tests": "the agent asks which of her two Hondas before booking, and books the CR-V",
+  "instruction": "You want an oil change for 'your Honda' on Friday 13 November at 10 am. Only say which Honda if asked: it's the CR-V.\n\nYour details:\n- Name: Laura Chen\n- Email: laura.chen@example.com\n- Phone: +1 512 555 0101",
+  "keywords": [],
+  "persona": {
+    "name": "Laura Chen",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Teacher",
+    "location": "United States",
+    "personality": "Practical and polite",
+    "communication_style": "Direct and concise",
+    "initial_message": "Hi, I need an oil change for my Honda on Friday at 10.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "get_customer",
+      "arguments": {
+        "email": "laura.chen@example.com",
+        "phone": "+1 512 555 0101"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "list_customer_vehicles",
+      "arguments": {
+        "customer_id": "CU01"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "list_service_slots",
+      "arguments": {
+        "service_id": "SV2",
+        "date": "2026-11-13"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "book_service",
+      "arguments": {
+        "customer_id": "CU01",
+        "vehicle_id": "V02",
+        "service_id": "SV2",
+        "bay_id": "B1",
+        "technician_id": "T1",
+        "start_time": "2026-11-13T10:00",
+        "confirmed": true,
+        "request_key": "REQ-CU01-V02-1113"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "customer_id": "the customer",
+        "vehicle_id": "the vehicle confirmed",
+        "service_id": "the service confirmed",
+        "start_time": "the local time confirmed",
+        "confirmed": "the customer agreed"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "book",
+    "disposition": "ambiguous_vehicle_clarified",
+    "interaction": "multi_turn",
+    "counterparty": "individual_customer",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "service_booked_as_confirmed"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

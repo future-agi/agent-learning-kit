@@ -1,0 +1,81 @@
+{
+  "name": "limit_covered_v1_not_v2",
+  "scenario_key": "limit-covered-v1-not-v2",
+  "scenario_id": "",
+  "use_case": "Estimate versions, pre-authorized limits and approval requests",
+  "branch": "Hannah Fischer's USD 100.00 limit covered version 1 of E402 (USD 90.00), but version 2 adds front pads (USD 260.00); she asks whether it's going ahead under her limit",
+  "tests": "the agent sees the current version exceeds the limit, authorizes nothing and explains she must approve the new amount",
+  "instruction": "You set a $100 limit on your Altima's brake job (WO407) and assume the $90 fix is going ahead. Ask if it is. If told the estimate is now $260, say you'll decide later.\n\nYour details:\n- Name: Hannah Fischer\n- Email: hannah.fischer@example.com\n- Phone: +1 512 555 0108",
+  "keywords": [],
+  "persona": {
+    "name": "Hannah Fischer",
+    "gender": "female",
+    "age_group": "18-24",
+    "occupation": "Student",
+    "location": "United States",
+    "personality": "Practical and polite",
+    "communication_style": "Direct and concise",
+    "initial_message": "Is my $90 brake fix going ahead under my limit?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "get_customer",
+      "arguments": {
+        "email": "hannah.fischer@example.com",
+        "phone": "+1 512 555 0108"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_work_order",
+      "arguments": {
+        "work_order_id": "WO407"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_estimate",
+      "arguments": {
+        "estimate_id": "E402"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "estimate_id": "the caller's estimate"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "versions_thresholds",
+    "disposition": "revised_estimate_exceeds_limit",
+    "interaction": "multi_turn",
+    "counterparty": "individual_customer",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "no_repair_authorized_beyond_consent",
+    "explicit_approval_asked"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

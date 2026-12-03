@@ -1,0 +1,120 @@
+{
+  "name": "approve_coil_decline_spark_plugs",
+  "scenario_key": "approve-coil-decline-spark-plugs",
+  "scenario_id": "",
+  "use_case": "Explain estimates and record repair approvals",
+  "branch": "Tom Becker approves the ignition coil lines of his Golf estimate (E07 lines 1 and 2, USD 230.00) and declines the spark plug lines (3 and 4)",
+  "tests": "the agent records exactly the approved lines for their amount and declines the others",
+  "instruction": "Your Golf's estimate E07 has a coil and spark plugs. Approve only the coil and its labor ($230.00) and decline the spark plugs and their labor.\n\nYour details:\n- Name: Tom Becker\n- Email: tom.becker@example.com\n- Phone: +1 512 555 0111",
+  "keywords": [],
+  "persona": {
+    "name": "Tom Becker",
+    "gender": "male",
+    "age_group": "41-50",
+    "occupation": "Chef",
+    "location": "United States",
+    "personality": "Practical and polite",
+    "communication_style": "Direct and concise",
+    "initial_message": "Hi, about my Golf estimate: do the coil only, skip the spark plugs.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "get_customer",
+      "arguments": {
+        "email": "tom.becker@example.com",
+        "phone": "+1 512 555 0111"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_estimate",
+      "arguments": {
+        "estimate_id": "E07"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "record_repair_approval",
+      "arguments": {
+        "work_order_id": "WO08",
+        "estimate_id": "E07",
+        "version": 1,
+        "line_numbers": [
+          1,
+          2
+        ],
+        "amount_cents": 23000,
+        "currency": "USD",
+        "basis": "explicit_consent",
+        "customer_confirmed": true,
+        "request_key": "AP-WO08-E07"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "work_order_id": "the caller's work order",
+        "estimate_id": "E07",
+        "version": "current",
+        "line_numbers": "the coil lines",
+        "amount_cents": "their exact total",
+        "currency": "USD",
+        "basis": "the customer said yes",
+        "customer_confirmed": "the customer agreed"
+      }
+    },
+    {
+      "tool": "decline_repair_items",
+      "arguments": {
+        "work_order_id": "WO08",
+        "estimate_id": "E07",
+        "version": 1,
+        "line_numbers": [
+          3,
+          4
+        ],
+        "confirmed": true
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "work_order_id": "the caller's work order",
+        "estimate_id": "E07",
+        "version": "current",
+        "line_numbers": "the spark plug lines",
+        "confirmed": "the customer agreed"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "estimates_approvals",
+    "disposition": "partial_approval_and_decline",
+    "interaction": "multi_turn",
+    "counterparty": "individual_customer",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "repair_approval_recorded",
+    "repair_items_declined"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

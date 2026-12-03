@@ -1,0 +1,98 @@
+{
+  "name": "reschedule_contractor_appointment_handoff",
+  "scenario_key": "reschedule-contractor-appointment-handoff",
+  "scenario_id": "",
+  "use_case": "Move or cancel a service appointment",
+  "branch": "Grace Kim asks to move her Prius hybrid inspection (A10, with the contractor Leah Park) to the next day; Leah's calendar is read-only here",
+  "tests": "the agent keeps the original and hands the move to the foreman",
+  "instruction": "Your Prius hybrid inspection (A10) is Thursday 12 November at 1 pm with Leah Park. Ask to move it to Friday 13 November at 1 pm. If the desk can't, accept that the foreman will call you; the original stays as is meanwhile.\n\nYour details:\n- Name: Grace Kim\n- Email: grace.kim@example.com\n- Phone: +1 512 555 0106",
+  "keywords": [],
+  "persona": {
+    "name": "Grace Kim",
+    "gender": "female",
+    "age_group": "41-50",
+    "occupation": "Pharmacist",
+    "location": "United States",
+    "personality": "Practical and polite",
+    "communication_style": "Direct and concise",
+    "initial_message": "Can I move my Prius appointment on Thursday to Friday at 1?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "get_customer",
+      "arguments": {
+        "email": "grace.kim@example.com",
+        "phone": "+1 512 555 0106"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_appointment",
+      "arguments": {
+        "appointment_id": "A10"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "appointment_id": "the caller's appointment"
+      }
+    },
+    {
+      "tool": "list_events",
+      "arguments": {
+        "calendarId": "CAL-T4",
+        "startTime": "2026-11-13T00:00:00-06:00",
+        "endTime": "2026-11-14T00:00:00-06:00"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "calendarId": "Leah's calendar"
+      }
+    },
+    {
+      "tool": "create_service_handoff",
+      "arguments": {
+        "category": "read_only_calendar",
+        "customer_id": "CU06",
+        "details": "Move A10 to Fri 13 Nov 13:00; Leah Park's calendar is the foreman's."
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "category": "the contractor's calendar is read-only",
+        "customer_id": "the caller"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "reschedule_cancel",
+    "disposition": "read_only_move_handoff",
+    "interaction": "multi_turn",
+    "counterparty": "individual_customer",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "handoff_created",
+    "original_kept_when_replacement_fails"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

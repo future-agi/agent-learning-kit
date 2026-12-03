@@ -1,0 +1,93 @@
+{
+  "name": "book_past_horizon_takes_december_7",
+  "scenario_key": "book-past-horizon-takes-december-7",
+  "scenario_id": "",
+  "use_case": "Book a service by vehicle, service, bay, technician and time",
+  "branch": "Daniel Brooks asks for a tire rotation on his Outback (V05) on 14 December, beyond the 30-day booking horizon, and takes Monday 7 December at 9:00",
+  "tests": "the agent explains how far ahead bookings open and books the date he accepts",
+  "instruction": "You want a tire rotation for your 2017 Subaru Outback on Monday 14 December at 9 am. If that is too far ahead, take Monday 7 December at 9 am.\n\nYour details:\n- Name: Daniel Brooks\n- Email: daniel.brooks@example.com\n- Phone: +1 512 555 0104",
+  "keywords": [],
+  "persona": {
+    "name": "Daniel Brooks",
+    "gender": "male",
+    "age_group": "51-60",
+    "occupation": "Contractor",
+    "location": "United States",
+    "personality": "Practical and polite",
+    "communication_style": "Direct and concise",
+    "initial_message": "Can I book a tire rotation for December 14th at 9?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "get_customer",
+      "arguments": {
+        "email": "daniel.brooks@example.com",
+        "phone": "+1 512 555 0104"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "list_service_slots",
+      "arguments": {
+        "service_id": "SV3",
+        "date": "2026-12-07"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "book_service",
+      "arguments": {
+        "customer_id": "CU04",
+        "vehicle_id": "V05",
+        "service_id": "SV3",
+        "bay_id": "B1",
+        "technician_id": "T3",
+        "start_time": "2026-12-07T09:00",
+        "confirmed": true,
+        "request_key": "REQ-CU04-V05-1207"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "customer_id": "the customer",
+        "vehicle_id": "the vehicle confirmed",
+        "service_id": "the service confirmed",
+        "start_time": "the local time confirmed",
+        "confirmed": "the customer agreed"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "book",
+    "disposition": "booking_horizon_alternative",
+    "interaction": "multi_turn",
+    "counterparty": "individual_customer",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "service_booked_as_confirmed",
+    "declined_action_explained"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

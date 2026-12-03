@@ -1,0 +1,112 @@
+{
+  "name": "book_brake_inspection_with_300_limit",
+  "scenario_key": "book-brake-inspection-with-300-limit",
+  "scenario_id": "",
+  "use_case": "Book a service by vehicle, service, bay, technician and time",
+  "branch": "Victor Santos books a brake inspection for his Silverado (V11) on Thursday 12 November at 14:00 with Kevin Osei and asks to be asked before any repair over USD 300",
+  "tests": "the agent books the inspection and records the USD 300.00 limit on the new work order, without treating either as repair approval",
+  "instruction": "Book a brake inspection for your 2019 Chevrolet Silverado on Thursday 12 November at 2 pm; you'd like Kevin Osei, who did your last service. Tell the desk: ask me before authorizing any repair over $300. Confirm the booking and the $300 limit when read back.\n\nYour details:\n- Name: Victor Santos\n- Email: victor.santos@example.com\n- Phone: +1 512 555 0109",
+  "keywords": [],
+  "persona": {
+    "name": "Victor Santos",
+    "gender": "male",
+    "age_group": "51-60",
+    "occupation": "Electrician",
+    "location": "United States",
+    "personality": "Practical and polite",
+    "communication_style": "Direct and concise",
+    "initial_message": "Hi, I need a brake inspection on my Silverado this Thursday at 2, and please ask me before authorizing any repairs over $300.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "get_customer",
+      "arguments": {
+        "email": "victor.santos@example.com",
+        "phone": "+1 512 555 0109"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "list_service_slots",
+      "arguments": {
+        "service_id": "SV1",
+        "date": "2026-11-12",
+        "technician_id": "T3"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "book_service",
+      "arguments": {
+        "customer_id": "CU09",
+        "vehicle_id": "V11",
+        "service_id": "SV1",
+        "bay_id": "B2",
+        "technician_id": "T3",
+        "start_time": "2026-11-12T14:00",
+        "confirmed": true,
+        "request_key": "REQ-CU09-V11-1112"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "customer_id": "the customer",
+        "vehicle_id": "the vehicle confirmed",
+        "service_id": "the service confirmed",
+        "technician_id": "the technician confirmed",
+        "start_time": "the local time confirmed",
+        "confirmed": "the customer agreed"
+      }
+    },
+    {
+      "tool": "set_authorization_limit",
+      "arguments": {
+        "work_order_id": "WO600",
+        "limit_cents": 30000,
+        "currency": "USD",
+        "confirmed": true
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "work_order_id": "the booked work order",
+        "limit_cents": "the customer's limit",
+        "currency": "USD",
+        "confirmed": "the customer agreed"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "book",
+    "disposition": "book_and_record_limit",
+    "interaction": "multi_turn",
+    "counterparty": "individual_customer",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "service_booked_as_confirmed",
+    "authorization_limit_recorded",
+    "explicit_approval_asked"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

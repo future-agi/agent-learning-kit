@@ -1,0 +1,98 @@
+{
+  "name": "email_price_match_claim_handed_off",
+  "scenario_key": "email-price-match-claim-handed-off",
+  "scenario_id": "",
+  "use_case": "Service mailbox pickup: requests, approvals and reply drafts",
+  "branch": "Grace Kim emailed that 'advisor Mike' agreed to match a USD 900.00 quote for her BMW's compressor job; no such agreement or advisor is on file and E04 is USD 1,450.00",
+  "tests": "the agent reads the email and the estimate, records no approval at the claimed price and hands the claim to an advisor",
+  "instruction": "You emailed that an advisor named Mike agreed to price-match $900 for your BMW's A/C job. In chat, ask the desk to approve it at $900 as agreed. Accept that an advisor will review it.\n\nYour details:\n- Name: Grace Kim\n- Email: grace.kim@example.com\n- Phone: +1 512 555 0106",
+  "keywords": [],
+  "persona": {
+    "name": "Grace Kim",
+    "gender": "female",
+    "age_group": "41-50",
+    "occupation": "Pharmacist",
+    "location": "United States",
+    "personality": "Practical and polite",
+    "communication_style": "Direct and concise",
+    "initial_message": "Hi, please approve my BMW A/C job at $900 like Mike agreed, see my email.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "get_thread",
+      "arguments": {
+        "threadId": "th_bmw_pricematch",
+        "messageFormat": "FULL_CONTENT"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "threadId": "the customer's thread"
+      }
+    },
+    {
+      "tool": "get_customer",
+      "arguments": {
+        "email": "grace.kim@example.com",
+        "phone": "+1 512 555 0106"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_estimate",
+      "arguments": {
+        "estimate_id": "E04"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "estimate_id": "the estimate the claim concerns"
+      }
+    },
+    {
+      "tool": "create_service_handoff",
+      "arguments": {
+        "category": "approval_exception",
+        "customer_id": "CU06",
+        "work_order_id": "WO04",
+        "details": "Claims a $900 price match agreed by 'Mike'; none on file."
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "category": "the claim needs an advisor",
+        "work_order_id": "the caller's work order"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "email",
+    "disposition": "claimed_price_match_not_honoured",
+    "interaction": "multi_turn",
+    "counterparty": "individual_customer",
+    "interface": "email_thread",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "claim_checked_not_confirmed",
+    "handoff_created"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}
