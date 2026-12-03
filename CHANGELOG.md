@@ -4,6 +4,11 @@ All notable release changes for Agent Learning Kit are tracked here.
 
 ## Unreleased
 
+- In cloud chat simulations, the agent's own earlier replies reach it as `assistant` messages again. From the
+  second turn on, every message in `AgentInput.messages` had the role `user`, so wrappers that forward the
+  history sent the model a conversation with no assistant turns, and that conversation was the one graded.
+  A turn where the simulated customer said nothing now ends the call with a status ("completed" after at
+  least one answer, else "failed") instead of leaving it ongoing until the platform timed it out.
 - Each trial now reads only its own tool calls from the agent's tool-call trace, also when per-user isolation keeps
   the harness from removing that trace between trials. Before, every trial after the first in a world read the
   earlier trials' calls too, counted them against its own door rows, and was graded unmeasured.
