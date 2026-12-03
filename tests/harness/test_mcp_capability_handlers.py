@@ -568,6 +568,7 @@ def test_drive_folder_allowlist_filters_search_and_listing(tmp_path: Path) -> No
         "slack_channel_digest",
         "gmail_inbox_triage",
         "drive_policy_search",
+        "notion_action_tracker",
     ],
 )
 def test_every_policy_parameter_is_read_by_a_handler(package: str) -> None:

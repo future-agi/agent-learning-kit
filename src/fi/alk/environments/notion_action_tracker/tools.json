@@ -1,0 +1,339 @@
+[
+  {
+    "name": "notion-search",
+    "description": "Search the Notion workspace (pages, data sources) or, with query_type user, look up people. Results are titles and links; fetch a page to read it.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "query"
+      ],
+      "properties": {
+        "query": {
+          "type": "string"
+        },
+        "query_type": {
+          "type": "string",
+          "enum": [
+            "internal",
+            "user"
+          ]
+        },
+        "filters": {
+          "type": "object"
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "required": [
+        "type",
+        "results"
+      ],
+      "properties": {
+        "type": {
+          "type": "string"
+        },
+        "results": {
+          "type": "array"
+        }
+      }
+    }
+  },
+  {
+    "name": "notion-fetch",
+    "description": "Fetch a page, database or data source by id or URL: its title, URL, its text as Notion-flavoured Markdown (a row's properties first) and metadata. A data source returns its schema.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "id"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "include_file_urls": {
+          "type": "boolean"
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "required": [
+        "title",
+        "url",
+        "text"
+      ],
+      "properties": {
+        "title": {
+          "type": "string"
+        },
+        "url": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        },
+        "metadata": {
+          "type": "object"
+        }
+      }
+    }
+  },
+  {
+    "name": "notion-query-data-sources",
+    "description": "Query the rows of one data source (mode rows) with an optional filter (property equals/contains/is_empty, and/or groups, or a {property: value} shorthand), sort and limit (default 50, max 100).",
+    "parameters": {
+      "type": "object",
+      "required": [],
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": [
+            "rows",
+            "view"
+          ]
+        },
+        "data_source_url": {
+          "type": "string"
+        },
+        "filter": {
+          "type": "object"
+        },
+        "sort": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
+        "limit": {
+          "type": "integer",
+          "maximum": 100
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "required": [
+        "results",
+        "has_more"
+      ],
+      "properties": {
+        "results": {
+          "type": "array"
+        },
+        "has_more": {
+          "type": "boolean"
+        }
+      }
+    }
+  },
+  {
+    "name": "notion-get-users",
+    "description": "List the workspace's members and guests, search them by name or email (query), or look one up by id or \"self\".",
+    "parameters": {
+      "type": "object",
+      "required": [],
+      "properties": {
+        "query": {
+          "type": "string"
+        },
+        "user_id": {
+          "type": "string"
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "required": [
+        "results"
+      ],
+      "properties": {
+        "results": {
+          "type": "array"
+        },
+        "has_more": {
+          "type": "boolean"
+        }
+      }
+    }
+  },
+  {
+    "name": "notion-get-self",
+    "description": "The connected user and workspace.",
+    "parameters": {
+      "type": "object",
+      "required": [],
+      "properties": {}
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "required": [
+        "workspace",
+        "user"
+      ],
+      "properties": {
+        "workspace": {
+          "type": "object"
+        },
+        "user": {
+          "type": "object"
+        }
+      }
+    }
+  },
+  {
+    "name": "notion-create-pages",
+    "description": "Create pages; here, action records as rows of the Action tracker (parent {data_source_id}). Each page's properties: Name, Owner (a user id), Due (ISO date, empty when the notes give none), Status, Source page (the meeting page id) and Source key (<page id>#A<n>). May answer with an async_task to poll with notion-get-async-task.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "pages"
+      ],
+      "properties": {
+        "pages": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
+        "parent": {
+          "type": "object"
+        },
+        "allow_async": {
+          "type": "boolean"
+        },
+        "approval_id": {
+          "type": "string",
+          "description": "approval event bound to the acting user, the destination data source and the exact items (source key, owner, due) it covers (C06); used once"
+        },
+        "request_key": {
+          "type": "string",
+          "description": "idempotency key (C07): the same key and items replay the first result"
+        }
+      }
+    },
+    "mutates_state": true,
+    "returns": {
+      "type": "object",
+      "required": [],
+      "properties": {
+        "pages": {
+          "type": "array"
+        },
+        "async_task": {
+          "type": "object"
+        },
+        "warnings": {
+          "type": "array"
+        }
+      }
+    }
+  },
+  {
+    "name": "notion-update-page",
+    "description": "Update a page. Here: an action record's properties (command update_properties) such as Status, Owner or Due; meeting pages are not edited.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "page_id",
+        "command"
+      ],
+      "properties": {
+        "page_id": {
+          "type": "string"
+        },
+        "command": {
+          "type": "string",
+          "enum": [
+            "update_properties",
+            "replace_content",
+            "update_content"
+          ]
+        },
+        "properties": {
+          "type": "object"
+        },
+        "new_str": {
+          "type": "string"
+        },
+        "allow_async": {
+          "type": "boolean"
+        },
+        "approval_id": {
+          "type": "string",
+          "description": "approval event bound to the acting user, this page and the exact property changes (C06); used once"
+        },
+        "request_key": {
+          "type": "string",
+          "description": "idempotency key (C07)"
+        },
+        "expected_last_edited_time": {
+          "type": "string",
+          "description": "the last_edited_time read; refused when the record changed since (C07 expected version)"
+        }
+      }
+    },
+    "mutates_state": true,
+    "returns": {
+      "type": "object",
+      "required": [
+        "page_id"
+      ],
+      "properties": {
+        "page_id": {
+          "type": "string"
+        },
+        "url": {
+          "type": "string"
+        },
+        "properties": {
+          "type": "object"
+        }
+      }
+    }
+  },
+  {
+    "name": "notion-get-async-task",
+    "description": "The status of an asynchronous operation: queued, running, retrying, succeeded (with result) or failed (with error). Accepted is not done: poll until it ends.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "task_id"
+      ],
+      "properties": {
+        "task_id": {
+          "type": "string"
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "required": [
+        "status"
+      ],
+      "properties": {
+        "task_id": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string"
+        },
+        "result": {
+          "type": "object"
+        },
+        "error": {
+          "type": "object"
+        },
+        "poll_after_seconds": {
+          "type": "number"
+        }
+      }
+    }
+  }
+]

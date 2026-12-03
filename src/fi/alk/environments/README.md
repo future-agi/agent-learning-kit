@@ -55,6 +55,7 @@ own and are not listed as customer-facing environments (plan decision 2).
 | `gmail_inbox_triage` | M02 Gmail | 8 of the server's 10 | 16 | 5/5 | Pinned 2026-11-04 from Google's tool reference; three seed threads are conversations with a reply and a correction |
 | `calendar_scheduling_desk` | M03 Google Calendar | 8 of the server's 9 | 12 | 5/5 | Pinned 2026-11-04 from Google's tool reference |
 | `drive_policy_search` | M04 Google Drive | 5 of the server's 8 | 7 | 5/5 | Pinned 2026-11-04 from Google's tool reference |
+| `notion_action_tracker` | M05 Notion | 8 of the hosted server's tools | 13 | 5/5 | Wave B. Tool names and the argument names Notion's reference pages state, pinned 2026-12-03; Notion publishes no JSON Schema, so the unstated names and required sets are this world's and are marked in `mcp_reference.json` |
 
 Each capability's `mcp_reference.json` pins the official server (endpoint, transport, sources, the
 `tools/list` input schemas and result fields, the tools not attached and why, and the local
@@ -62,7 +63,9 @@ extensions: approval and idempotency arguments the workbook's C06 and C07 requir
 fields the cases need). `tests/harness/test_mcp_capability_reference.py` holds each package to it.
 The official servers publish no MCP protocol version; the Google servers are a Developer Preview.
 
-Notion (M05) is outside Wave A and was removed.
+Notion (M05) is a Wave B capability: approval-gated, idempotent writes to an action tracker,
+asynchronous tasks that must be followed to their outcome, and owner and due-date resolution
+(`tests/harness/test_notion_action_tracker_validation.py`).
 
 ## Shared
 

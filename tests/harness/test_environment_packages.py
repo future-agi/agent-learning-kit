@@ -58,7 +58,6 @@ def test_inventory_lists_every_package() -> None:
         path.name for path in ROOT.iterdir() if (path / "environment.json").is_file()
     )
     assert packages, "no designed packages"
-    assert "notion_action_tracker" not in packages
     for package in packages + ["appointment_booking"]:
         assert f"`{package}`" in inventory, package
 
