@@ -425,16 +425,53 @@ class _DoorLoader(importlib.abc.Loader):
 
 
 class _DoorFinder(importlib.abc.MetaPathFinder):
-    """Finds the bound tools' modules as Python would, and loads them with the door on their tools."""
+    """Finds the bound tools' modules as Python would, and loads them with the door on their tools.
 
-    def __init__(self, modules: dict[str, dict[str, str]]) -> None:
+    Under route mode a bound module's file imported under another name is found too,
+    by its file: fastapi-cli, for one, imports a file in a folder with an
+    `__init__.py` under its package-qualified name."""
+
+    def __init__(
+        self, modules: dict[str, dict[str, str]], bases: typing.Sequence[str] = ()
+    ) -> None:
         self.modules = modules
+        # Folders besides the working directory and `sys.path` where Python may find
+        # a bound module by its name.
+        self.bases = list(bases)
+        # A module's file is imported under names ending in its own last part.
+        self.tails: dict[str, list[str]] = {}
+        for module in modules:
+            self.tails.setdefault(module.rpartition(".")[2], []).append(module)
+
+    def _bound_by_file(self, fullname: str, spec: Any) -> dict[str, str] | None:
+        """The targets of the bound module whose file `spec` loads as `fullname`, a
+        name the door is not bound to; None when it loads no bound module's file."""
+        origin = getattr(spec, "origin", None)
+        if not isinstance(origin, str) or not origin.endswith(".py"):
+            return None
+        try:
+            file = Path(origin).resolve()
+        except (OSError, RuntimeError, ValueError):
+            return None
+        bases = ["", *self.bases, *sys.path]
+        for module in self.tails.get(fullname.rpartition(".")[2], []):
+            if _names_file(module, file, bases):
+                return self.modules[module]
+        return None
 
     def find_spec(self, fullname: str, path: Any = None, target: Any = None) -> Any:
         targets = self.modules.get(fullname)
-        if not targets:
+        if targets:
+            spec = importlib.machinery.PathFinder.find_spec(fullname, path)
+        elif ROUTE == "mcp" and fullname.rpartition(".")[2] in self.tails:
+            # Loaded as it is, the bound module's file would run its tools' own
+            # bodies against the agent's backend: it gets the door on them too.
+            spec = importlib.machinery.PathFinder.find_spec(fullname, path)
+            targets = self._bound_by_file(fullname, spec)
+            if not targets:
+                return None
+        else:
             return None
-        spec = importlib.machinery.PathFinder.find_spec(fullname, path)
         if spec is None or spec.loader is None:
             if ROUTE == "mcp":
                 # Another finder would load it without the door, and under route
@@ -612,8 +649,9 @@ def module_started_from_file(
     livekit_tool_trace_bootstrap.py): the module's dotted name as a path with
     `.py`, resolved, equal to the file resolved. That hook resolves under the
     working directory only; here each of `bases` is tried, since Python finds the
-    module under any folder on its path. The two files are installed apart, so
-    neither can import the other's copy."""
+    module under any folder on its path, and a package's `__init__.py` is its file
+    too. The two files are installed apart, so neither can import the other's
+    copy."""
     if not script or script.startswith("-"):
         return None
     try:
@@ -622,15 +660,34 @@ def module_started_from_file(
         return None
     folders = list(bases)
     for module in modules:
-        for base in folders:
-            try:
-                declared = Path(base, *module.split(".")).with_suffix(".py")
-                if declared.resolve() == started:
-                    return module
-            except (OSError, RuntimeError, ValueError):
-                # An odd module name is no match, never an error.
-                continue
+        if _names_file(module, started, folders):
+            return module
     return None
+
+
+def _names_file(module: str, file: Path, bases: typing.Iterable[str]) -> bool:
+    """Whether `file`, resolved, is the file `module` names under one of `bases`:
+    its own `.py` file or its package's `__init__.py`."""
+    parts = module.split(".")
+    for base in bases:
+        try:
+            named = Path(base, *parts)
+            for declared in (named.with_suffix(".py"), named / "__init__.py"):
+                if declared.resolve() == file:
+                    return True
+        except (OSError, RuntimeError, TypeError, ValueError):
+            # An odd module name or path entry is no match, never an error.
+            continue
+    return False
+
+
+def _working_parents() -> list[str]:
+    """The folders above the working directory, where a module named from a folder
+    above the one the agent starts in is rooted."""
+    try:
+        return [str(folder) for folder in Path.cwd().parents]
+    except OSError:
+        return []
 
 
 def _main_script() -> str:
@@ -662,11 +719,15 @@ def install() -> bool:
     modules = bindings()
     if not modules:
         return False
+    script = _main_script()
+    # Where a bound module's name is rooted besides `sys.path`: the working directory,
+    # the script's folder and the folders above the working directory, for a module
+    # named from one.
+    roots = ["", os.path.dirname(script), *_working_parents()]
+    # The source check also names a module from the `src` folder under a root.
+    bases = [*roots, *(os.path.join(root, "src") for root in roots)]
     if ROUTE == "mcp":
-        script = _main_script()
-        started = module_started_from_file(
-            modules, script, ["", os.path.dirname(script), *sys.path]
-        )
+        started = module_started_from_file(modules, script, [*bases, *sys.path])
         if started is not None:
             # Run from its file, the module's tools would run their own bodies
             # against the agent's backend: the process stops before any can.
@@ -680,7 +741,7 @@ def install() -> bool:
         loaded = sys.modules.get(name)
         if loaded is not None:
             _patch_attributes(loaded, targets)
-    sys.meta_path.insert(0, _DoorFinder(modules))
+    sys.meta_path.insert(0, _DoorFinder(modules, bases))
     stop_workers(workers())
     if ROUTE == "mcp":
         _announce()

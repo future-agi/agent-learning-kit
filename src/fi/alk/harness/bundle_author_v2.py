@@ -2752,15 +2752,23 @@ def run_bound_script_as_module(
         item["module"] for item in bound if item["module"].isidentifier() and item["module"] not in reserved
     }
     command = list(command)
-    for index, part in enumerate(command[:-1]):
-        script = command[index + 1]
-        if Path(part).name.startswith("python") and script.endswith(".py") and script[:-3] in stems:
-            return [*command[: index + 1], "-m", script[:-3], *command[index + 2 :]]
-    if _runs_shell_command(command):
+    # Behind the harness's folder wrapper, the command it starts is the one rewritten.
+    parts, _ = _unwrapped_start(command)
+    head = command[: len(command) - len(parts)]
+    for index, part in enumerate(parts[:-1]):
+        script = parts[index + 1]
+        if (
+            Path(part).name.startswith("python")
+            and script.endswith(".py")
+            and script[:-3] in stems
+        ):
+            return [*head, *parts[: index + 1], "-m", script[:-3], *parts[index + 2 :]]
+    if _runs_shell_command(parts):
         for stem in sorted(stems):
-            shelled = re.sub(_SCRIPT_RUN.format(stem=re.escape(stem)), rf"\1 -m {stem}", command[2])
-            if shelled != command[2]:
-                return [*command[:2], shelled, *command[3:]]
+            pattern = _SCRIPT_RUN.format(stem=re.escape(stem))
+            shelled = re.sub(pattern, rf"\1 -m {stem}", parts[2])
+            if shelled != parts[2]:
+                return [*head, *parts[:2], shelled, *parts[3:]]
     return command
 
 
@@ -2797,6 +2805,141 @@ def _bound_files(
     return started
 
 
+@dataclass(frozen=True)
+class _StartTree:
+    """Where compose finds the files a start under route mode loads: the agent's
+    source root, and the folder the start runs in, both resolved."""
+
+    source: Path
+    start: Path
+
+    def below(self, folder: str) -> _StartTree:
+        """The tree of a command the harness's wrapper starts in `folder`."""
+        if folder in {"", "."}:
+            return self
+        return _StartTree(self.source, (self.start / folder).resolve())
+
+
+def _module_files(module: str, base: Path) -> set[Path]:
+    """The files `module` names under `base`, resolved: its own `.py` file or its
+    package's `__init__.py`."""
+    parts = module.split(".")
+    if not all(part.isidentifier() for part in parts):
+        return set()
+    named = base.joinpath(*parts)
+    found: set[Path] = set()
+    for candidate in (named.with_suffix(".py"), named / "__init__.py"):
+        try:
+            if candidate.is_file():
+                found.add(candidate.resolve())
+        except (OSError, RuntimeError, ValueError):
+            continue
+    return found
+
+
+def _bound_module_files(
+    bound: list[dict[str, str]], tree: _StartTree
+) -> dict[Path, set[str]]:
+    """The bound modules by their files: each found from the start folder, as Python
+    finds it there, and from the folders the source check reads (the source root and
+    its `src`)."""
+    files: dict[Path, set[str]] = {}
+    for item in bound:
+        for base in (tree.start, tree.source, tree.source / "src"):
+            for file in _module_files(item["module"], base):
+                files.setdefault(file, set()).add(item["module"])
+    return files
+
+
+def _is_bound_file(
+    script: str, bound: list[dict[str, str]], tree: _StartTree | None
+) -> bool:
+    """Whether `script`, found from the start folder, is a bound module's file."""
+    if tree is None:
+        return False
+    try:
+        started = (tree.start / script).resolve()
+    except (OSError, RuntimeError):
+        return False
+    return started in _bound_module_files(bound, tree)
+
+
+def _misnamed_bound_import(
+    module: str, bound: list[dict[str, str]], tree: _StartTree
+) -> str:
+    """Why importing `module` from the start folder loads a bound module's file under
+    a name the door is not bound to; empty when it doesn't."""
+    files = _bound_module_files(bound, tree)
+    for file in sorted(_module_files(module, tree.start)):
+        names = files.get(file, set())
+        if names and module not in names:
+            return (
+                f"it imports the file of bound module {min(names)} as {module}, a "
+                "name the door is not bound to"
+            )
+    return ""
+
+
+def _named_above_start(bound: list[dict[str, str]], tree: _StartTree) -> str:
+    """Why a bound module named from a folder above the one the agent starts in is
+    imported there under another name; empty when none is."""
+    above = [
+        base
+        for base in (tree.source, tree.source / "src")
+        if base != tree.start and tree.start.is_relative_to(base)
+    ]
+    for item in bound:
+        module = item["module"]
+        if not above or _module_files(module, tree.start):
+            continue
+        for base in above:
+            files = _module_files(module, base)
+            if any(file.is_relative_to(tree.start) for file in files):
+                return (
+                    f"bound module {module} is named from a folder above the one the "
+                    "agent starts in, where Python imports its file under another name"
+                )
+    return ""
+
+
+_APP_MODULE = re.compile(r"([A-Za-z_][\w.]*):")
+
+
+def _app_module_refusal(
+    arguments: Sequence[str], bound: list[dict[str, str]], tree: _StartTree
+) -> str:
+    """`_misnamed_bound_import` for each `module:app` a server is given."""
+    for argument in arguments:
+        named = _APP_MODULE.match(argument)
+        if named and (refusal := _misnamed_bound_import(named[1], bound, tree)):
+            return refusal
+    return ""
+
+
+def _fastapi_refusal(arguments: Sequence[str], tree: _StartTree | None) -> str:
+    """`route_start_refusal` for `fastapi` given `arguments`: `run` or `dev` with a
+    file in the start folder, imported by the file's name."""
+    command = arguments[0] if arguments else ""
+    if command not in {"run", "dev"}:
+        return "compose can't tell how fastapi starts the agent"
+    path = arguments[1] if len(arguments) > 1 else ""
+    if not re.fullmatch(r"(?:\./)?\w+\.py", path):
+        return (
+            f"it gives fastapi {command} {path or 'no file'}; give it a file in the "
+            "start folder"
+        )
+    # fastapi-cli walks up from the file through each folder with an `__init__.py`
+    # and imports it under the package-qualified name, which the door is not bound
+    # to; a file in a folder without one is imported by its own name.
+    package = tree is not None and (tree.start / "__init__.py").is_file()
+    if package or Path(path).stem == "__init__":
+        return (
+            f"it gives fastapi {command} a file in a package, which fastapi imports "
+            "under a package-qualified name the door is not bound to"
+        )
+    return ""
+
+
 def _modules_started_as_scripts(command: Sequence[str], bound: list[dict[str, str]]) -> set[str]:
     """The bound modules the command starts by their file path: run as `__main__`, never imported, out of the door's
     reach."""
@@ -2830,6 +2973,20 @@ _SHELL_PUNCTUATION = (";", "&", "|", "$(", "`", "\n")
 _SCRIPT_RUNNERS = frozenset(
     {"runpy", "pdb", "cProfile", "profile", "trace", "coverage"}
 )
+# Modules that start another command, or import the app under a name compose can't
+# see, as `python -m <module>`: refused as their own commands are.
+_LAUNCHER_MODULES = (
+    "chainlit",
+    "dotenv",
+    "flask",
+    "google.adk",
+    "hatch",
+    "pdm",
+    "pipenv",
+    "poetry",
+    "streamlit",
+    "uv",
+)
 _UV_RUN_FLAGS = frozenset({"--no-sync", "--frozen", "--locked", "--offline"})
 _SCRIPT_PATH = re.compile(r"[\w./-]+\.py")
 _PASSES_BOUND_FILE = "it passes a bound module's file on, to run outside the door"
@@ -2843,10 +3000,15 @@ def _assignment_refusal(token: str) -> str:
 
 
 def _adapter_refusal(
-    code: str | None, bound: list[dict[str, str]], environment: dict[str, str] | None
+    code: str | None,
+    bound: list[dict[str, str]],
+    environment: dict[str, str] | None,
+    folder: str = ".",
+    tree: _StartTree | None = None,
 ) -> str:
     """`python -c` is read only when it is one of the kit's own adapters, each of
-    which imports the agent by its module name or starts the command it is given."""
+    which imports the agent by its module name or starts the command it is given, in
+    the folder the adapter runs in (`folder` below the build root, `tree`)."""
     if code in (_callback_adapter_source(), _langgraph_adapter_source()):
         return ""
     if code != _subprocess_adapter_source():
@@ -2859,7 +3021,9 @@ def _adapter_refusal(
         isinstance(part, str) for part in started
     ):
         return "the command its adapter starts can't be read"
-    return route_start_refusal(started, bound)
+    # Its command is read without the environment, so a command that starts this
+    # adapter again is refused rather than read again.
+    return _start_refusal(started, bound, None, folder, tree)
 
 
 def _python_start_refusal(
@@ -2867,6 +3031,7 @@ def _python_start_refusal(
     bound: list[dict[str, str]],
     folder: str,
     environment: dict[str, str] | None,
+    tree: _StartTree | None = None,
 ) -> str:
     """`route_start_refusal` for the arguments a Python interpreter is given."""
     index = 0
@@ -2880,13 +3045,27 @@ def _python_start_refusal(
                 return "it gives python -m no module name compose can read"
             if module.split(".")[0] in _SCRIPT_RUNNERS:
                 return f"python -m {module} runs a file it is given as __main__"
-            if _bound_files(arguments[index + 2 :], bound, folder):
+            rest = arguments[index + 2 :]
+            if module in {"fastapi", "fastapi_cli"}:
+                return _fastapi_refusal(rest, tree)
+            if any(
+                module == one or module.startswith(one + ".")
+                for one in _LAUNCHER_MODULES
+            ):
+                return f"compose can't tell how python -m {module} starts the agent"
+            if _bound_files(rest, bound, folder):
                 return _PASSES_BOUND_FILE
-            return ""
+            if tree is None:
+                return ""
+            if refusal := _misnamed_bound_import(module, bound, tree):
+                return refusal
+            return _app_module_refusal(rest, bound, tree)
         if flag == "-c":
             if index + 2 != len(arguments):
                 return "it runs python -c code, which compose can't read"
-            return _adapter_refusal(arguments[index + 1], bound, environment)
+            return _adapter_refusal(
+                arguments[index + 1], bound, environment, folder, tree
+            )
         if flag in _PYTHON_VALUE_FLAGS:
             index += 2
             continue
@@ -2910,7 +3089,7 @@ def _python_start_refusal(
         or ".." in script.split("/")
     ):
         return f"it starts python on {script}, which compose can't map to a module"
-    if _bound_files([script], bound, folder):
+    if _bound_files([script], bound, folder) or _is_bound_file(script, bound, tree):
         return (
             "it starts a bound module from its file, where the door never reaches "
             "its tools"
@@ -2924,6 +3103,9 @@ def route_start_refusal(
     command: Sequence[str],
     bound: list[dict[str, str]],
     environment: dict[str, str] | None = None,
+    *,
+    source: Path | None = None,
+    working_directory: str = ".",
 ) -> str:
     """Why compose can't show that the world's door reaches the bound tools from
     `command`, an agent's start under route mode; empty when it can.
@@ -2932,8 +3114,34 @@ def route_start_refusal(
     that imports the app by its module name (`ROUTE_START_FORMS`). Anything else
     (another shell, a wrapper script, more than one shell command, `python -c` code)
     may run a bound module from its file or start Python without the door's hook, so
-    it is refused. The source-process wrapper is seen through first."""
-    argv, folder = _unwrapped_start(command)
+    it is refused. The source-process wrapper is seen through first.
+
+    Given the agent's `source` and the folder below it the command starts in
+    (`working_directory`), the files the start loads are compared with the bound
+    modules' files as well as by name: a bound module's file started as a script, or
+    imported under a name the door is not bound to, is refused."""
+    tree: _StartTree | None = None
+    if source is not None:
+        root = Path(source).resolve()
+        tree = _StartTree(root, (root / working_directory).resolve())
+    return _start_refusal(command, bound, environment, ".", tree)
+
+
+def _start_refusal(
+    command: Sequence[str],
+    bound: list[dict[str, str]],
+    environment: dict[str, str] | None,
+    folder: str,
+    tree: _StartTree | None,
+) -> str:
+    """`route_start_refusal` for `command` started in `folder` below the build root,
+    and in `tree`'s start folder when compose has the source."""
+    argv, inner = _unwrapped_start(command)
+    folder = (Path(folder) / inner).as_posix()
+    if tree is not None:
+        tree = tree.below(inner)
+        if refusal := _named_above_start(bound, tree):
+            return refusal
     shelled = False
     while argv:
         name = Path(argv[0]).name
@@ -2983,7 +3191,7 @@ def route_start_refusal(
         return "it runs nothing compose can read"
     program = Path(argv[0]).name
     if _INTERPRETER.fullmatch(program):
-        return _python_start_refusal(argv[1:], bound, folder, environment)
+        return _python_start_refusal(argv[1:], bound, folder, environment, tree)
     if program in {"uvicorn", "gunicorn"}:
         # Each imports the app by its module name, through the door's import hook.
         if _bound_files(argv[1:], bound, folder):
@@ -2991,18 +3199,12 @@ def route_start_refusal(
                 f"it passes a bound module's file to {program}, which takes a "
                 "module name"
             )
-        return ""
-    if program == "fastapi" and argv[1:2] in (["run"], ["dev"]):
+        return "" if tree is None else _app_module_refusal(argv[1:], bound, tree)
+    if program == "fastapi":
         # It imports a file in the start folder by the file's name, through the door's
-        # import hook; a file in a folder below is imported under a name that depends
-        # on the packages around it, which compose can't see.
-        path = argv[2] if len(argv) > 2 else ""
-        if not re.fullmatch(r"(?:\./)?\w+\.py", path):
-            return (
-                f"it gives fastapi {argv[1]} {path or 'no file'}; give it a file "
-                "in the start folder"
-            )
-        return ""
+        # import hook, unless that folder is a package; a file in a folder below is
+        # imported under a name that depends on the packages around it.
+        return _fastapi_refusal(argv[1:], tree)
     return f"compose can't tell how {program} starts the agent"
 
 

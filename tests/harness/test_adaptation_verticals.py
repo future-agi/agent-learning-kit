@@ -832,7 +832,12 @@ def test_a_code_agent_whose_start_compose_cannot_read_is_not_composed(
 
 @pytest.mark.parametrize(
     "command",
-    [["fastapi", "run", "app.py"], ["uvicorn", "app:app"], ["python", "server.py"]],
+    [
+        ["fastapi", "run", "app.py"],
+        ["fastapi", "dev", "app.py"],
+        ["uvicorn", "app:app"],
+        ["python", "server.py"],
+    ],
 )
 def test_a_code_agent_whose_tools_module_is_imported_by_name_is_composed(
     tmp_path, command
@@ -845,6 +850,71 @@ def test_a_code_agent_whose_tools_module_is_imported_by_name_is_composed(
     source, job, code_agent = _code_agent_with_tools_in_app(tmp_path, command)
     process, _, _ = _code_agent_process(source, job, code_agent, ["lookup_order"])
     assert process.environment["ALK_WORLD_DOOR_ROUTE"] == "mcp"
+
+
+@pytest.mark.parametrize(
+    "command", [["fastapi", "run", "app.py"], ["fastapi", "dev", "app.py"]]
+)
+def test_a_code_agent_fastapi_imports_from_its_package_is_not_composed(
+    tmp_path, command
+):
+    """Beside an `__init__.py`, fastapi-cli imports the file under a package-qualified
+    name, which the door is not bound to, so compose names the tools and refuses."""
+    from fi.alk.harness.releases import _code_agent_process
+
+    source, job, code_agent = _code_agent_with_tools_in_app(tmp_path, command)
+    (source / "__init__.py").write_text("", encoding="utf-8")
+    with pytest.raises(ReleaseError) as refused:
+        _code_agent_process(source, job, code_agent, ["lookup_order"])
+    assert refused.value.code == "compose_agent_tools_unbound"
+    assert "lookup_order" in refused.value.detail
+    assert "package-qualified" in refused.value.detail
+
+
+def test_a_code_agent_bound_by_a_name_from_above_its_folder_is_not_composed(
+    tmp_path,
+):
+    """An agent in a folder below the source root, started there, with its tools
+    bound by their name from the root: Python imports the file under its name from
+    the folder, which the door is not bound to, so compose refuses it."""
+    from fi.alk.harness.job import HarnessJob
+    from fi.alk.harness.releases import _code_agent_process
+
+    source = tmp_path / "source"
+    folder = source / "agents" / "a"
+    folder.mkdir(parents=True)
+    (folder / "requirements.txt").write_text("fastapi\n", encoding="utf-8")
+    (folder / "app.py").write_text(
+        "async def lookup_order(args):\n    pass\n", encoding="utf-8"
+    )
+    job = HarnessJob(
+        job_id="j",
+        run_id="r",
+        execution="hosted",
+        runtime={"isolation": "dedicated_vm"},
+        source={"kind": "archive", "archive_artifact_id": "source-id"},
+        agent={"connector": "mcp_client", "config": {"name": "n"}},
+    )
+    code_agent = {
+        "runtime": {
+            **_CODE_AGENT_RUNTIME,
+            "command": ["python", "app.py"],
+            "workdir": "agents/a",
+        },
+        "tool_entrypoints": [
+            {
+                "mode": "import",
+                "tool": "lookup_order",
+                "module": "agents.a.app",
+                "callable": "lookup_order",
+            },
+        ],
+    }
+    with pytest.raises(ReleaseError) as refused:
+        _code_agent_process(source, job, code_agent, ["lookup_order"])
+    assert refused.value.code == "compose_agent_tools_unbound"
+    assert "lookup_order" in refused.value.detail
+    assert "agents.a.app" in refused.value.detail
 
 
 def test_a_code_agent_whose_tools_run_nowhere_in_its_process_is_not_composed(tmp_path):

@@ -2227,8 +2227,16 @@ def _code_agent_process(
     )
     # Only a start compose reads to the end is run: a module started by its file
     # path runs as `__main__`, out of the door's reach, and a start it can't read may
-    # do that or keep the door's hook from loading.
-    refusal = route_start_refusal(run_command, bound, control.environment)
+    # do that or keep the door's hook from loading. The files it loads are compared
+    # with the bound modules' files in the source, so a bound module's file imported
+    # under another name is refused too.
+    refusal = route_start_refusal(
+        run_command,
+        bound,
+        control.environment,
+        source=source,
+        working_directory=control.working_directory,
+    )
     if refusal:
         names = ", ".join(sorted(item["name"] for item in bound))
         raise ReleaseError(

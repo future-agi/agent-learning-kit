@@ -314,6 +314,133 @@ def test_a_module_with_a_tool_the_decorator_misses_is_not_imported_in_route_mode
         sys.modules.pop("gated_tools_mod", None)
 
 
+def test_a_bound_module_s_file_imported_under_a_package_name_gets_the_door(
+    tmp_path, monkeypatch
+):
+    """fastapi-cli imports `app.py` in a folder with an `__init__.py` as
+    `<folder>.app`. Under route mode the door finds the bound module `app` by its
+    file and wraps its tools; a module of the same last name in another file, and
+    any module without route mode, is loaded as it is."""
+    tool = "def lookup_order(order_id):\n    return order_id\n"
+    for package in ("door_pkg_start", "door_pkg_other"):
+        (tmp_path / package).mkdir()
+        (tmp_path / package / "__init__.py").write_text("")
+        (tmp_path / package / "app.py").write_text(tool)
+    monkeypatch.chdir(tmp_path / "door_pkg_start")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    names = ("door_pkg_start", "door_pkg_start.app", "door_pkg_other")
+    before = list(sys.meta_path)
+    try:
+        sys.meta_path.insert(
+            0, bootstrap._DoorFinder({"app": {"lookup_order": "lookup_order"}})
+        )
+        monkeypatch.setattr(bootstrap, "ROUTE", "mcp")
+        routed = importlib.import_module("door_pkg_start.app")
+        assert getattr(routed.lookup_order, "__alk_world_door__", False)
+        other = importlib.import_module("door_pkg_other.app")
+        assert not getattr(other.lookup_order, "__alk_world_door__", False)
+
+        for name in names:
+            sys.modules.pop(name, None)
+        monkeypatch.setattr(bootstrap, "ROUTE", "")
+        plain = importlib.import_module("door_pkg_start.app")
+        assert not getattr(plain.lookup_order, "__alk_world_door__", False)
+    finally:
+        sys.meta_path[:] = before
+        for name in (*names, "door_pkg_other.app"):
+            sys.modules.pop(name, None)
+
+
+@pytest.mark.parametrize(
+    ("command", "routed"), [(["-m", "app"], True), (["app.py"], False)]
+)
+def test_a_bound_module_named_from_above_its_folder_is_routed_or_stopped(
+    tmp_path, command, routed
+):
+    """The tools' module bound by its name from a folder above the one the agent
+    starts in: imported there under a shorter name, the door finds it by its file
+    and routes its tools; started from its file, the process stops. Its own body
+    never runs."""
+    hook = _door_hook(tmp_path)
+    folder = tmp_path / "agents" / "a"
+    folder.mkdir(parents=True)
+    (folder / "app.py").write_text(
+        "def lookup_order(order_id):\n    print('body ran')\n    return order_id\n\n"
+        "if __name__ == '__main__':\n"
+        "    print('door', getattr(lookup_order, '__alk_world_door__', False))\n"
+    )
+    bound = [
+        {"name": "lookup_order", "module": "agents.a.app", "callable": "lookup_order"}
+    ]
+    env = {
+        "PATH": "/usr/bin:/bin",
+        "PYTHONPATH": str(hook),
+        "ALK_WORLD_DOOR_URL": "http://127.0.0.1:1",
+        "ALK_WORLD_DOOR_ROUTE": "mcp",
+        "ALK_WORLD_DOOR_BINDINGS": json.dumps(bound),
+    }
+    done = subprocess.run(
+        [sys.executable, *command],
+        cwd=folder,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert "body ran" not in done.stdout, done.stderr
+    if routed:
+        assert done.returncode == 0 and "door True" in done.stdout, done.stderr
+    else:
+        assert done.returncode != 0, done.stderr
+        assert "started from its file" in done.stderr, done.stderr
+
+
+@pytest.mark.parametrize(
+    ("command", "routed"), [(["server.py"], True), (["src/tools.py"], False)]
+)
+def test_a_bound_module_named_from_the_src_folder_is_routed_or_stopped(
+    tmp_path, command, routed
+):
+    """The tools' module bound by its name from the `src` folder, as the source check
+    names it: imported from the root as `src.tools`, the door finds it by its file
+    and routes its tools; started from its file, the process stops. Its own body
+    never runs."""
+    hook = _door_hook(tmp_path)
+    root = tmp_path / "agent"
+    (root / "src").mkdir(parents=True)
+    (root / "src" / "tools.py").write_text(
+        "def lookup_order(order_id):\n    print('body ran')\n    return order_id\n\n"
+        "if __name__ == '__main__':\n    lookup_order('W1')\n"
+    )
+    (root / "server.py").write_text(
+        "import src.tools\n\n"
+        "door = getattr(src.tools.lookup_order, '__alk_world_door__', False)\n"
+        "print('door', door)\n"
+    )
+    bound = [{"name": "lookup_order", "module": "tools", "callable": "lookup_order"}]
+    env = {
+        "PATH": "/usr/bin:/bin",
+        "PYTHONPATH": str(hook),
+        "ALK_WORLD_DOOR_URL": "http://127.0.0.1:1",
+        "ALK_WORLD_DOOR_ROUTE": "mcp",
+        "ALK_WORLD_DOOR_BINDINGS": json.dumps(bound),
+    }
+    done = subprocess.run(
+        [sys.executable, *command],
+        cwd=root,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert "body ran" not in done.stdout, done.stderr
+    if routed:
+        assert done.returncode == 0 and "door True" in done.stdout, done.stderr
+    else:
+        assert done.returncode != 0, done.stderr
+        assert "started from its file" in done.stderr, done.stderr
+
+
 def test_an_imported_module_whose_source_cannot_be_read_is_not_loaded_in_route_mode(
     monkeypatch,
 ):
@@ -337,6 +464,10 @@ def test_a_bound_module_s_own_file_is_found_as_the_main_script(tmp_path, monkeyp
     # Started from its own folder, the module is found in that folder.
     assert found(["app"], "src/app.py", ["", "src"]) == "app"
     assert found(["app"], "src/app.py", [""]) is None
+    # A package's `__init__.py` is its file; a name from a folder above is found there.
+    assert found(["tools"], "tools/__init__.py", [""]) == "tools"
+    above = f"{tmp_path.name}.app"
+    assert found([above], "app.py", [str(tmp_path.parent)]) == above
     # Another script, a module start, code or no script: no bound module's file.
     assert found(["app"], "server.py", [""]) is None
     assert found(["app"], "-m", [""]) is None

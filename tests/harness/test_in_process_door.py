@@ -591,6 +591,9 @@ _FOLDER_WRAPPER = ["sh", "-c", 'cd "./$1" && shift && exec "$@"', "alk-source-pr
         ["uvicorn", "app:app", "--port", "8000"],
         ["uv", "run", "--no-sync", "gunicorn", "app:app"],
         ["fastapi", "run", "app.py"],
+        ["fastapi", "dev", "app.py"],
+        ["python", "-m", "fastapi", "run", "app.py"],
+        ["python", "-m", "uvicorn", "app:app"],
         [*_FOLDER_WRAPPER, "a", "python", "-m", "app"],
     ],
 )
@@ -636,8 +639,16 @@ def test_a_start_compose_reads_to_the_end_is_accepted_under_route_mode(command):
         (["uv", "run", "--env-file", ".env", "python", "-m", "app"], "--env-file"),
         (["uvicorn", "app.py"], "module name"),
         (["fastapi", "run", "src/app.py"], "start folder"),
+        (["fastapi", "run", "__init__.py"], "package"),
         (["flask", "--app", "app.py", "run"], "flask"),
         ([*_FOLDER_WRAPPER, "a", "python", "./app.py"], "from its file"),
+        # A module form is refused as the command it stands for is.
+        (["python", "-m", "uv", "run", "python", "-E", "-m", "app"], "python -m uv"),
+        (["python", "-m", "poetry", "run", "python", "-m", "app"], "python -m poetry"),
+        (["python", "-m", "dotenv", "run", "--", "python", "-m", "app"], "dotenv"),
+        (["python", "-m", "flask", "--app", "app", "run"], "python -m flask"),
+        (["python", "-m", "fastapi", "run"], "no file"),
+        (["python", "-m", "fastapi", "run", "src/main.py"], "start folder"),
     ],
 )
 def test_a_start_compose_cannot_read_to_the_end_is_refused_under_route_mode(
@@ -678,6 +689,73 @@ def test_the_folder_wrapper_the_harness_adds_is_read_through_under_route_mode(tm
     from_root = [{**_ROUTE_BOUND[0], "module": "agents.a.app"}]
     assert "from its file" in route_start_refusal(by_path, from_root)
     assert route_start_refusal(started("server.py"), _ROUTE_BOUND) == ""
+
+
+def test_a_shell_start_behind_the_folder_wrapper_is_started_as_a_module_too():
+    """`bash -lc "python app.py"` below the build root is rewritten as it is at the
+    root, so the same start is composed in either layout."""
+    from fi.alk.harness.bundle_author_v2 import (
+        route_start_refusal,
+        run_bound_script_as_module,
+    )
+
+    wrapped = [*_FOLDER_WRAPPER, "agents/a", "bash", "-lc", "python app.py"]
+    rewritten = run_bound_script_as_module(wrapped, _ROUTE_BOUND)
+    assert rewritten == [*_FOLDER_WRAPPER, "agents/a", "bash", "-lc", "python -m app"]
+    assert route_start_refusal(rewritten, _ROUTE_BOUND) == ""
+
+
+def test_a_bound_module_s_file_under_another_name_is_refused_under_route_mode(
+    tmp_path,
+):
+    """Given the agent's source, compose compares files as well as dotted names: a
+    bound module named from a folder above the start folder, or imported from that
+    folder under another name, is refused, started directly, behind the harness's
+    folder wrapper or by the kit's command adapter."""
+    from fi.alk.harness.bundle_author_v2 import (
+        _subprocess_adapter_source,
+        route_start_refusal,
+    )
+
+    tool = "def lookup_order(order_id):\n    return order_id\n"
+    folder = tmp_path / "agents" / "a"
+    folder.mkdir(parents=True)
+    (folder / "app.py").write_text(tool)
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "tools.py").write_text(tool)
+    from_root = [{**_ROUTE_BOUND[0], "module": "agents.a.app"}]
+    in_src = [{**_ROUTE_BOUND[0], "module": "tools"}]
+
+    def refusal(command, bound, environment=None, working_directory="."):
+        return route_start_refusal(
+            command,
+            bound,
+            environment,
+            source=tmp_path,
+            working_directory=working_directory,
+        )
+
+    # Started in its own folder, by its file or as a module under its name there.
+    assert "above" in refusal(["python", "app.py"], from_root, None, "agents/a")
+    assert "above" in refusal(["python", "-m", "app"], from_root, None, "agents/a")
+    wrapped = [*_FOLDER_WRAPPER, "agents/a"]
+    assert "above" in refusal([*wrapped, "python", "-m", "app"], from_root)
+    assert "above" in refusal([*wrapped, "uvicorn", "app:app"], from_root)
+    # Bound by its name from the start folder, the same starts are composed.
+    assert refusal([*wrapped, "python", "-m", "app"], _ROUTE_BOUND) == ""
+    assert refusal(["python", "-m", "app"], _ROUTE_BOUND, None, "agents/a") == ""
+    # The kit's command adapter starts its command in the wrapper's folder.
+    adapter = [*wrapped, ".venv/bin/python", "-c", _subprocess_adapter_source()]
+    child = {"ALK_SUBPROCESS_COMMAND": json.dumps([".venv/bin/python", "./app.py"])}
+    assert "from its file" in route_start_refusal(adapter, from_root, child)
+    assert "above" in refusal(adapter, from_root, child)
+    # A module found under `src` but imported as `src.tools`.
+    assert "as src.tools" in refusal(["python", "-m", "src.tools"], in_src)
+    assert "as src.tools" in refusal(["uvicorn", "src.tools:app"], in_src)
+    assert "as src.tools" in refusal(
+        ["python", "-m", "hypercorn", "src.tools:app"], in_src
+    )
+    assert refusal(["python", "-m", "app"], in_src) == ""
 
 
 def _stopping_run(monkeypatch, remaining, claim=None, swallows=False):
