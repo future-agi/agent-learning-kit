@@ -2938,6 +2938,12 @@ def spawn_source_process(
             Path(env["HARNESS_TOOL_TRACE"] + ".observing").unlink(missing_ok=True)
         except OSError:
             pass
+    if env.get("ALK_WORLD_DOOR_MARK"):
+        # The door's mark speaks for the start that wrote it, never for this one.
+        try:
+            Path(env["ALK_WORLD_DOOR_MARK"]).unlink(missing_ok=True)
+        except OSError:
+            pass
     try:
         handle = runner(
             command,
@@ -9283,6 +9289,11 @@ class ProcessRuntimeProvider:
         if env.get("ALK_TOOL_SPANS_JOIN"):
             # The build switched this agent's spans on with a rule for how the reader joins them.
             metadata["tool_spans_join"] = env["ALK_TOOL_SPANS_JOIN"]
+        if env.get("ALK_WORLD_DOOR_ROUTE"):
+            # Under route mode the runner sends no turn until the door's mark is written.
+            metadata["world_door_route"] = env["ALK_WORLD_DOOR_ROUTE"]
+            if env.get("ALK_WORLD_DOOR_MARK"):
+                metadata["world_door_mark"] = _fill(env["ALK_WORLD_DOOR_MARK"])
         trace = env.get("HARNESS_TOOL_TRACE")
         if trace:
             metadata["tool_trace_path"] = _fill(trace)
