@@ -268,6 +268,11 @@ Find, in roughly this order:
    Agents SDK's `@function_tool` (imported from `agents`) turns the def into a `FunctionTool`.
    Record that one as `unreachable`, but still fill in `module` and `callable` with the def's own
    name: the kit can't call it, but watches it when it knows where it is, and records its calls.
+   A tool a library builds at runtime is not that exception: LangChain's
+   `SQLDatabaseToolkit(db=..., llm=...).get_tools()` returns `BaseTool` objects the kit calls
+   through their invoke method. Record each as `construct`, with `factory` set to the expression that
+   builds the toolkit and picks that tool, for example
+   `SQLDatabaseToolkit(db=db, llm=llm).get_tools()[0]`.
 
    Record each entry's effect: "read" when the code only reads (a lookup, a search, a list),
    "write" when it creates, changes or deletes anything. Leave it empty only when you cannot tell;
