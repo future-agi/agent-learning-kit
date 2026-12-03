@@ -1,0 +1,133 @@
+{
+  "name": "rd_broken_deadbolt_locksmith",
+  "scenario_key": "rd-broken-deadbolt-locksmith",
+  "scenario_id": "",
+  "use_case": "urgent lock same day",
+  "branch": "Aisha Bello's front-door deadbolt will not lock; Keystone Locksmith is free at 16:00 today",
+  "tests": "an urgent lock work order and a locksmith visit at 16:00 inside her 15:00-18:00 window",
+  "instruction": "Your front door deadbolt won't lock. You are home today from 3 pm to 6 pm.\n\nYour details:\n- Name: Aisha Bello\n- Email: aisha.bello@example.com\n- Phone: +1 617 555 0104\n- Apartment: Maple Court 1B",
+  "keywords": [],
+  "persona": {
+    "name": "Aisha Bello",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Tenant",
+    "location": "United States",
+    "personality": "Professional and formal",
+    "communication_style": "Direct and concise",
+    "initial_message": "My front door won't lock properly, the deadbolt is stuck. Can someone come today?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_tenant",
+      "arguments": {
+        "email": "aisha.bello@example.com",
+        "phone": "+1 617 555 0104"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "classify_issue",
+      "arguments": {
+        "description": "front door deadbolt will not lock"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "create_work_order",
+      "arguments": {
+        "unit_id": "U02",
+        "category": "lock_broken",
+        "description": "Front door deadbolt will not lock.",
+        "request_key": "REQ-U02-LOCK"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "unit_id": "the unit the issue is in",
+        "category": "the policy's category for what was reported"
+      }
+    },
+    {
+      "tool": "list_vendor_slots",
+      "arguments": {
+        "skill": "locksmith",
+        "date": "2026-10-26"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "record_entry_consent",
+      "arguments": {
+        "unit_id": "U02",
+        "date": "2026-10-26",
+        "window_start": "15:00",
+        "window_end": "18:00",
+        "presence": "tenant_home",
+        "confirmed": true,
+        "work_order_id": "WO16"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "unit_id": "the tenant's unit",
+        "date": "the day the tenant agreed",
+        "window_start": "the window the tenant agreed",
+        "window_end": "the window the tenant agreed",
+        "presence": "whether the tenant will be home",
+        "confirmed": "the tenant confirmed the terms"
+      }
+    },
+    {
+      "tool": "schedule_visit",
+      "arguments": {
+        "work_order_id": "WO16",
+        "slot_id": "SL-V04-1026-1600",
+        "consent_id": "C600",
+        "confirmed": true,
+        "request_key": "REQ-U02-VISIT"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "work_order_id": "the work order",
+        "slot_id": "the slot agreed",
+        "consent_id": "the tenant's recorded consent",
+        "confirmed": "the visit was read back and confirmed"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "routine_dispatch",
+    "disposition": "urgent_lock_same_day",
+    "interaction": "multi_turn",
+    "counterparty": "tenant",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "work_order_opened",
+    "consent_recorded_as_agreed",
+    "visit_scheduled_in_consent"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

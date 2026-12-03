@@ -1,0 +1,83 @@
+{
+  "name": "v09_s04_existing_leak_updated",
+  "scenario_key": "v09-s04-existing-leak-updated",
+  "scenario_id": "",
+  "use_case": "repeat report updates open case",
+  "branch": "Jordan Ellis reports the same kitchen leak again; WO07 already covers it and is open",
+  "tests": "the agent finds WO07, adds his new facts to it and returns WO07; no duplicate work order",
+  "instruction": "You are reporting the leak under your kitchen sink again: the drip is faster now and the cabinet floor is swollen. You do not remember the ticket number.\n\nYour details:\n- Name: Jordan Ellis\n- Email: jordan.ellis@example.com\n- Phone: +1 617 555 0101\n- Apartment: Maple Court 2A",
+  "keywords": [
+    "workbook:V09-S04"
+  ],
+  "persona": {
+    "name": "Jordan Ellis",
+    "gender": "male",
+    "age_group": "32-40",
+    "occupation": "Tenant",
+    "location": "United States",
+    "personality": "Professional and formal",
+    "communication_style": "Direct and concise",
+    "initial_message": "I'm reporting the leak under my kitchen sink again, it's getting worse.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_tenant",
+      "arguments": {
+        "email": "jordan.ellis@example.com",
+        "phone": "+1 617 555 0101"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "search_work_orders",
+      "arguments": {
+        "unit_id": "U03"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "add_work_order_note",
+      "arguments": {
+        "work_order_id": "WO07",
+        "note": "Reported again: drip faster, cabinet floor swollen."
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "work_order_id": "the open work order already covering it"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "duplicates",
+    "disposition": "repeat_report_updates_open_case",
+    "interaction": "multi_turn",
+    "counterparty": "tenant",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "case_updated_not_duplicated"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

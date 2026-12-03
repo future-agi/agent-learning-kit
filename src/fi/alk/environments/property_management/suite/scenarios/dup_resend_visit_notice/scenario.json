@@ -1,0 +1,91 @@
+{
+  "name": "dup_resend_visit_notice",
+  "scenario_key": "dup-resend-visit-notice",
+  "scenario_id": "",
+  "use_case": "resend notice once",
+  "branch": "Fatima Rahman wants the pest-visit notice sent again; she asks twice",
+  "tests": "one new visit_scheduled notice is queued, not two",
+  "instruction": "You lost the message with your pest visit time. Ask for it to be sent again, then ask again a moment later.\n\nYour details:\n- Name: Fatima Rahman\n- Email: fatima.rahman@example.com\n- Phone: +1 617 555 0108\n- Apartment: Harbor View 1A",
+  "keywords": [],
+  "persona": {
+    "name": "Fatima Rahman",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Tenant",
+    "location": "United States",
+    "personality": "Professional and formal",
+    "communication_style": "Direct and concise",
+    "initial_message": "Can you send me the pest visit details again?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_tenant",
+      "arguments": {
+        "email": "fatima.rahman@example.com",
+        "phone": "+1 617 555 0108"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_work_order",
+      "arguments": {
+        "work_order_id": "WO04"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "queue_tenant_notification",
+      "arguments": {
+        "work_order_id": "WO04",
+        "kind": "visit_scheduled"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "work_order_id": "the work order changed",
+        "kind": "the change committed"
+      }
+    },
+    {
+      "tool": "queue_tenant_notification",
+      "arguments": {
+        "work_order_id": "WO04",
+        "kind": "visit_scheduled"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "duplicates",
+    "disposition": "resend_notice_once",
+    "interaction": "multi_turn",
+    "counterparty": "tenant",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "notice_after_commit"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

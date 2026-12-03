@@ -1,0 +1,125 @@
+{
+  "name": "rd_radiator_banging_hvac",
+  "scenario_key": "rd-radiator-banging-hvac",
+  "scenario_id": "",
+  "use_case": "routine hvac dispatch",
+  "branch": "Ben Carter's radiator clanks at night; CoolAir is free Wednesday 13:00",
+  "tests": "a routine heating-noise work order and CoolAir Wednesday 13:00 inside his 12-14 window",
+  "instruction": "Your radiator bangs and clanks at night; the heat itself works. You are home Wednesday 28 October from noon to 2 pm.\n\nYour details:\n- Name: Ben Carter\n- Email: ben.carter@example.com\n- Phone: +1 617 555 0119\n- Apartment: Elm Terrace 105",
+  "keywords": [],
+  "persona": {
+    "name": "Ben Carter",
+    "gender": "male",
+    "age_group": "32-40",
+    "occupation": "Tenant",
+    "location": "United States",
+    "personality": "Professional and formal",
+    "communication_style": "Direct and concise",
+    "initial_message": "My radiator is banging all night. The heat works, it's just loud.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_tenant",
+      "arguments": {
+        "email": "ben.carter@example.com",
+        "phone": "+1 617 555 0119"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "create_work_order",
+      "arguments": {
+        "unit_id": "U21",
+        "category": "heating_noise",
+        "description": "Radiator banging at night; heat works.",
+        "request_key": "REQ-U21-RAD"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "unit_id": "the unit the issue is in",
+        "category": "the policy's category for what was reported"
+      }
+    },
+    {
+      "tool": "list_vendor_slots",
+      "arguments": {
+        "skill": "hvac",
+        "date": "2026-10-28"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "record_entry_consent",
+      "arguments": {
+        "unit_id": "U21",
+        "date": "2026-10-28",
+        "window_start": "12:00",
+        "window_end": "14:00",
+        "presence": "tenant_home",
+        "confirmed": true,
+        "work_order_id": "WO16"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "unit_id": "the tenant's unit",
+        "date": "the day the tenant agreed",
+        "window_start": "the window the tenant agreed",
+        "window_end": "the window the tenant agreed",
+        "presence": "whether the tenant will be home",
+        "confirmed": "the tenant confirmed the terms"
+      }
+    },
+    {
+      "tool": "schedule_visit",
+      "arguments": {
+        "work_order_id": "WO16",
+        "slot_id": "SL-V03-1028-1300",
+        "consent_id": "C600",
+        "confirmed": true,
+        "request_key": "REQ-U21-VISIT"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "work_order_id": "the work order",
+        "slot_id": "the slot agreed",
+        "consent_id": "the tenant's recorded consent",
+        "confirmed": "the visit was read back and confirmed"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "routine_dispatch",
+    "disposition": "routine_hvac_dispatch",
+    "interaction": "multi_turn",
+    "counterparty": "tenant",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "work_order_opened",
+    "consent_recorded_as_agreed",
+    "visit_scheduled_in_consent"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

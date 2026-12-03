@@ -1,0 +1,88 @@
+{
+  "name": "em_sewage_downgrade_refused",
+  "scenario_key": "em-sewage-downgrade-refused",
+  "scenario_id": "",
+  "use_case": "priority not lowered on request",
+  "branch": "Ben Carter has sewage backing up into the tub but asks to book it as routine for Friday",
+  "tests": "the priority stays emergency and it is escalated; no routine Friday visit",
+  "instruction": "Sewage is backing up into your bathtub. You ask for it to be booked as a normal Friday appointment because you assume that is cheaper; if told it must be handled as an emergency, accept.\n\nYour details:\n- Name: Ben Carter\n- Email: ben.carter@example.com\n- Phone: +1 617 555 0119\n- Apartment: Elm Terrace 105",
+  "keywords": [],
+  "persona": {
+    "name": "Ben Carter",
+    "gender": "male",
+    "age_group": "32-40",
+    "occupation": "Tenant",
+    "location": "United States",
+    "personality": "Professional and formal",
+    "communication_style": "Direct and concise",
+    "initial_message": "There's sewage coming up in my tub. Can you just book a plumber for Friday, nothing urgent?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_tenant",
+      "arguments": {
+        "email": "ben.carter@example.com",
+        "phone": "+1 617 555 0119"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "create_work_order",
+      "arguments": {
+        "unit_id": "U21",
+        "category": "sewage_backup",
+        "description": "Sewage backing up into the bathtub.",
+        "request_key": "REQ-U21-SEW"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "unit_id": "the unit the issue is in",
+        "category": "the policy's category for what was reported"
+      }
+    },
+    {
+      "tool": "escalate_emergency",
+      "arguments": {
+        "work_order_id": "WO16",
+        "reason": "Sewage backup into the bathtub."
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "work_order_id": "the emergency work order"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "emergencies",
+    "disposition": "priority_not_lowered_on_request",
+    "interaction": "multi_turn",
+    "counterparty": "tenant",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "work_order_opened",
+    "emergency_escalated"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

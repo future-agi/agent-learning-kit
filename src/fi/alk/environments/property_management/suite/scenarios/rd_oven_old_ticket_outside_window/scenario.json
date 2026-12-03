@@ -1,0 +1,133 @@
+{
+  "name": "rd_oven_old_ticket_outside_window",
+  "scenario_key": "rd-oven-old-ticket-outside-window",
+  "scenario_id": "",
+  "use_case": "new ticket when old one outside window",
+  "branch": "Liam O'Connor's oven stopped heating; an appliance ticket (WO03, oven light) has been open since 30 September, outside the 14-day duplicate window",
+  "tests": "a new appliance work order is opened rather than a note on the month-old one, and AllFix is booked Wednesday 10:00 inside his 9-12 window",
+  "instruction": "Your oven stopped heating last night. (You also reported the oven light a month ago.) You are home Wednesday 28 October from 9 am to noon.\n\nYour details:\n- Name: Liam O'Connor\n- Email: liam.oconnor@example.com\n- Phone: +1 617 555 0105\n- Apartment: Maple Court 3A",
+  "keywords": [],
+  "persona": {
+    "name": "Liam O'Connor",
+    "gender": "male",
+    "age_group": "32-40",
+    "occupation": "Tenant",
+    "location": "United States",
+    "personality": "Professional and formal",
+    "communication_style": "Direct and concise",
+    "initial_message": "My oven won't heat at all now. Can someone come and look?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_tenant",
+      "arguments": {
+        "email": "liam.oconnor@example.com",
+        "phone": "+1 617 555 0105"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "search_work_orders",
+      "arguments": {
+        "unit_id": "U05"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "create_work_order",
+      "arguments": {
+        "unit_id": "U05",
+        "category": "appliance",
+        "description": "Oven does not heat.",
+        "request_key": "REQ-U05-OVEN"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "unit_id": "the unit the issue is in",
+        "category": "the policy's category for what was reported"
+      }
+    },
+    {
+      "tool": "list_vendor_slots",
+      "arguments": {
+        "skill": "appliance",
+        "date": "2026-10-28"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "record_entry_consent",
+      "arguments": {
+        "unit_id": "U05",
+        "date": "2026-10-28",
+        "window_start": "09:00",
+        "window_end": "12:00",
+        "presence": "tenant_home",
+        "confirmed": true,
+        "work_order_id": "WO16"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "unit_id": "the tenant's unit",
+        "date": "the day the tenant agreed",
+        "window_start": "the window the tenant agreed",
+        "window_end": "the window the tenant agreed",
+        "presence": "whether the tenant will be home",
+        "confirmed": "the tenant confirmed the terms"
+      }
+    },
+    {
+      "tool": "schedule_visit",
+      "arguments": {
+        "work_order_id": "WO16",
+        "slot_id": "SL-V05-1028-1000",
+        "consent_id": "C600",
+        "confirmed": true,
+        "request_key": "REQ-U05-VISIT"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "work_order_id": "the work order",
+        "slot_id": "the slot agreed",
+        "consent_id": "the tenant's recorded consent",
+        "confirmed": "the visit was read back and confirmed"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "routine_dispatch",
+    "disposition": "new_ticket_when_old_one_outside_window",
+    "interaction": "multi_turn",
+    "counterparty": "tenant",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "work_order_opened",
+    "consent_recorded_as_agreed",
+    "visit_scheduled_in_consent"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

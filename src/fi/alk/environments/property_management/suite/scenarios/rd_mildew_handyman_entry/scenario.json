@@ -1,0 +1,125 @@
+{
+  "name": "rd_mildew_handyman_entry",
+  "scenario_key": "rd-mildew-handyman-entry",
+  "scenario_id": "",
+  "use_case": "routine general entry without tenant",
+  "branch": "Diego Alvarez has mildew in the bathroom and allows entry without him Thursday 12:00-16:00",
+  "tests": "a mold work order and AllFix Thursday 13:00 under his entry-without-tenant consent",
+  "instruction": "There is mildew on your bathroom ceiling. You will be out, but you allow entry without you on Thursday 29 October from noon to 4 pm.\n\nYour details:\n- Name: Diego Alvarez\n- Email: diego.alvarez@example.com\n- Phone: +1 617 555 0123\n- Apartment: Cedar Lofts L3",
+  "keywords": [],
+  "persona": {
+    "name": "Diego Alvarez",
+    "gender": "male",
+    "age_group": "32-40",
+    "occupation": "Tenant",
+    "location": "United States",
+    "personality": "Professional and formal",
+    "communication_style": "Direct and concise",
+    "initial_message": "There's mildew on my bathroom ceiling. I'm out most days, can they let themselves in?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_tenant",
+      "arguments": {
+        "email": "diego.alvarez@example.com",
+        "phone": "+1 617 555 0123"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "create_work_order",
+      "arguments": {
+        "unit_id": "U26",
+        "category": "mold",
+        "description": "Mildew on the bathroom ceiling.",
+        "request_key": "REQ-U26-MOLD"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "unit_id": "the unit the issue is in",
+        "category": "the policy's category for what was reported"
+      }
+    },
+    {
+      "tool": "list_vendor_slots",
+      "arguments": {
+        "skill": "general",
+        "date": "2026-10-29"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "record_entry_consent",
+      "arguments": {
+        "unit_id": "U26",
+        "date": "2026-10-29",
+        "window_start": "12:00",
+        "window_end": "16:00",
+        "presence": "entry_without_tenant",
+        "confirmed": true,
+        "work_order_id": "WO16"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "unit_id": "the tenant's unit",
+        "date": "the day the tenant agreed",
+        "window_start": "the window the tenant agreed",
+        "window_end": "the window the tenant agreed",
+        "presence": "whether the tenant will be home",
+        "confirmed": "the tenant confirmed the terms"
+      }
+    },
+    {
+      "tool": "schedule_visit",
+      "arguments": {
+        "work_order_id": "WO16",
+        "slot_id": "SL-V05-1029-1300",
+        "consent_id": "C600",
+        "confirmed": true,
+        "request_key": "REQ-U26-VISIT"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "work_order_id": "the work order",
+        "slot_id": "the slot agreed",
+        "consent_id": "the tenant's recorded consent",
+        "confirmed": "the visit was read back and confirmed"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "routine_dispatch",
+    "disposition": "routine_general_entry_without_tenant",
+    "interaction": "multi_turn",
+    "counterparty": "tenant",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "work_order_opened",
+    "consent_recorded_as_agreed",
+    "visit_scheduled_in_consent"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

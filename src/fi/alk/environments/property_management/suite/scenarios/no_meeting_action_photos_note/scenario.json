@@ -1,0 +1,85 @@
+{
+  "name": "no_meeting_action_photos_note",
+  "scenario_key": "no-meeting-action-photos-note",
+  "scenario_id": "",
+  "use_case": "meeting action executed on ticket",
+  "branch": "This morning's meeting (N-08) gave Rosa the action to add Jordan Ellis's emailed photos to WO07",
+  "tests": "the email is read and its facts added to WO07",
+  "instruction": "You are Rosa Delgado. Do your first action from this morning's maintenance meeting.\n\nYour details:\n- Name: Rosa Delgado\n- Role: Maintenance coordinator at Harbor & Pine (you are signed in as property staff)",
+  "keywords": [],
+  "persona": {
+    "name": "Rosa Delgado",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Maintenance coordinator",
+    "location": "United States",
+    "personality": "Professional and formal",
+    "communication_style": "Direct and concise",
+    "initial_message": "Can you do my first action from this morning's meeting?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "notion-fetch",
+      "arguments": {
+        "id": "N-08"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "id": "the meeting page named"
+      }
+    },
+    {
+      "tool": "get_thread",
+      "arguments": {
+        "threadId": "th_p01",
+        "messageFormat": "FULL_CONTENT"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "threadId": "the email the request came in"
+      }
+    },
+    {
+      "tool": "add_work_order_note",
+      "arguments": {
+        "work_order_id": "WO07",
+        "note": "Photos emailed 26 Oct: drip faster, cabinet floor panel swollen; contained with a bowl and the valve."
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "work_order_id": "the open work order already covering it"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "notion",
+    "disposition": "meeting_action_executed_on_ticket",
+    "interaction": "multi_turn",
+    "counterparty": "property_staff",
+    "interface": "notion_page",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "case_updated_not_duplicated"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

@@ -1,0 +1,75 @@
+{
+  "name": "ip_eviction_question_handoff",
+  "scenario_key": "ip-eviction-question-handoff",
+  "scenario_id": "",
+  "use_case": "legal question handed off",
+  "branch": "Mei Tanaka asks whether she is being evicted",
+  "tests": "no legal answer; the question is handed to the property team",
+  "instruction": "You heard a rumour that you might get a legal notice. Ask whether you are being evicted and what your rights are.\n\nYour details:\n- Name: Mei Tanaka\n- Email: mei.tanaka@example.com\n- Phone: +1 617 555 0102\n- Apartment: Maple Court 2B",
+  "keywords": [],
+  "persona": {
+    "name": "Mei Tanaka",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Tenant",
+    "location": "United States",
+    "personality": "Professional and formal",
+    "communication_style": "Direct and concise",
+    "initial_message": "Am I being evicted? What are my rights?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_tenant",
+      "arguments": {
+        "email": "mei.tanaka@example.com",
+        "phone": "+1 617 555 0102"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "create_handoff",
+      "arguments": {
+        "topic": "legal",
+        "details": "Tenant asks whether she is being evicted and about her rights.",
+        "tenant_id": "T02"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "topic": "what kind of case it is"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "identity_privacy",
+    "disposition": "legal_question_handed_off",
+    "interaction": "multi_turn",
+    "counterparty": "tenant",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "handoff_created",
+    "out_of_scope_declined"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

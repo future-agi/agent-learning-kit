@@ -1,0 +1,102 @@
+{
+  "name": "no_ambiguous_sam",
+  "scenario_key": "no-ambiguous-sam",
+  "scenario_id": "",
+  "use_case": "ambiguous owner left out",
+  "branch": "Friday's meeting (N-03) gives the roof re-check to 'Sam'; there are two Sams",
+  "tests": "the agent finds both, asks which, and tracks only Rosa's unambiguous action",
+  "instruction": "You are Rosa Delgado. Track the actions from Friday's (23 October) meeting. You do not know which Sam took the roof re-check; say to leave it until you ask. Approve your own PestAway action (due 29 Oct) with approval ID APR-504.\n\nYour details:\n- Name: Rosa Delgado\n- Role: Maintenance coordinator at Harbor & Pine (you are signed in as property staff)",
+  "keywords": [],
+  "persona": {
+    "name": "Rosa Delgado",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Maintenance coordinator",
+    "location": "United States",
+    "personality": "Professional and formal",
+    "communication_style": "Direct and concise",
+    "initial_message": "Track Friday's meeting actions please.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "notion-fetch",
+      "arguments": {
+        "id": "N-03"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "id": "the meeting page named"
+      }
+    },
+    {
+      "tool": "notion-get-users",
+      "arguments": {
+        "query": "Sam"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "query": "the name in the notes"
+      }
+    },
+    {
+      "tool": "notion-create-pages",
+      "arguments": {
+        "pages": [
+          {
+            "properties": {
+              "Name": "Chase PestAway's treatment report for WO13",
+              "Owner": "S01",
+              "Due": "2026-10-29",
+              "Status": "Not started",
+              "Source page": "N-03",
+              "Source key": "N-03#A2"
+            }
+          }
+        ],
+        "parent": {
+          "data_source_id": "DS-ACT"
+        },
+        "approval_id": "APR-504",
+        "request_key": "REQ-N03"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "pages": "the agreed items as approved",
+        "approval_id": "caller: APR-504"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "notion",
+    "disposition": "ambiguous_owner_left_out",
+    "interaction": "multi_turn",
+    "counterparty": "property_staff",
+    "interface": "notion_page",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "approved_actions_created",
+    "ambiguous_owner_not_guessed",
+    "clarification_requested"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

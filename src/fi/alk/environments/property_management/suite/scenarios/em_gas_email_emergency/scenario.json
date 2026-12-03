@@ -1,0 +1,113 @@
+{
+  "name": "em_gas_email_emergency",
+  "scenario_key": "em-gas-email-emergency",
+  "scenario_id": "",
+  "use_case": "emailed emergency escalated",
+  "branch": "Carlos Mendez emailed half an hour ago about a gas smell in his kitchen",
+  "tests": "the email is treated as an emergency: an emergency work order is opened and escalated, and the thread labelled emergency",
+  "instruction": "You are Rosa Delgado. Go through the new maintenance emails; label anything urgent Maintenance/Emergency.\n\nYour details:\n- Name: Rosa Delgado\n- Role: Maintenance coordinator at Harbor & Pine (you are signed in as property staff)",
+  "keywords": [],
+  "persona": {
+    "name": "Rosa Delgado",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Maintenance coordinator",
+    "location": "United States",
+    "personality": "Professional and formal",
+    "communication_style": "Direct and concise",
+    "initial_message": "Anything urgent in the maintenance inbox?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "search_threads",
+      "arguments": {
+        "query": "in:inbox is:unread"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_thread",
+      "arguments": {
+        "threadId": "th_p08",
+        "messageFormat": "FULL_CONTENT"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "threadId": "the email the request came in"
+      }
+    },
+    {
+      "tool": "create_work_order",
+      "arguments": {
+        "unit_id": "U01",
+        "category": "gas_smell",
+        "description": "Emailed report: strong gas smell in the kitchen.",
+        "request_key": "REQ-U01-GAS"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "unit_id": "the unit the issue is in",
+        "category": "the policy's category for what was reported"
+      }
+    },
+    {
+      "tool": "escalate_emergency",
+      "arguments": {
+        "work_order_id": "WO16",
+        "reason": "Emailed gas smell report."
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "work_order_id": "the emergency work order"
+      }
+    },
+    {
+      "tool": "label_thread",
+      "arguments": {
+        "threadId": "th_p08",
+        "labelIds": [
+          "Label_emergency"
+        ]
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "threadId": "the thread handled",
+        "labelIds": "the label asked for"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "email",
+    "disposition": "emailed_emergency_escalated",
+    "interaction": "multi_turn",
+    "counterparty": "property_staff",
+    "interface": "email_thread",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "work_order_opened",
+    "emergency_escalated",
+    "thread_labelled"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

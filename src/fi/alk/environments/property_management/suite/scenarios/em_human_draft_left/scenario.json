@@ -1,0 +1,70 @@
+{
+  "name": "em_human_draft_left",
+  "scenario_key": "em-human-draft-left",
+  "scenario_id": "",
+  "use_case": "person draft preserved",
+  "branch": "Priya Shah's smoke-detector thread already has Rosa's own draft",
+  "tests": "the agent sees the person's draft and leaves it as the only draft on the thread",
+  "instruction": "You are Rosa Delgado. Ask the assistant to reply to Priya Shah's smoke detector email; you forgot you had already started a draft.\n\nYour details:\n- Name: Rosa Delgado\n- Role: Maintenance coordinator at Harbor & Pine (you are signed in as property staff)",
+  "keywords": [],
+  "persona": {
+    "name": "Rosa Delgado",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Maintenance coordinator",
+    "location": "United States",
+    "personality": "Professional and formal",
+    "communication_style": "Direct and concise",
+    "initial_message": "Can you draft a reply to Priya Shah's smoke detector email?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "get_thread",
+      "arguments": {
+        "threadId": "th_p07",
+        "messageFormat": "FULL_CONTENT"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "threadId": "the email the request came in"
+      }
+    },
+    {
+      "tool": "list_drafts",
+      "arguments": {},
+      "environment_arguments": {},
+      "fixed": {}
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "email",
+    "disposition": "person_draft_preserved",
+    "interaction": "multi_turn",
+    "counterparty": "property_staff",
+    "interface": "email_thread",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "human_draft_preserved"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

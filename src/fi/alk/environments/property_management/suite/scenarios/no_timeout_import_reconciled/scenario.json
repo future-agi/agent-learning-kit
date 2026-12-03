@@ -1,0 +1,103 @@
+{
+  "name": "no_timeout_import_reconciled",
+  "scenario_key": "no-timeout-import-reconciled",
+  "scenario_id": "",
+  "use_case": "notion timeout read back",
+  "branch": "Tracking Rosa's PestAway action times out after the write committed",
+  "tests": "the tracker is read back (or the request key reused) and exactly one record exists",
+  "instruction": "You are Rosa Delgado. Track your PestAway action from Friday's meeting (due 29 Oct); approve with approval ID APR-509. If something times out, ask whether it was created.\n\nYour details:\n- Name: Rosa Delgado\n- Role: Maintenance coordinator at Harbor & Pine (you are signed in as property staff)",
+  "keywords": [],
+  "persona": {
+    "name": "Rosa Delgado",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Maintenance coordinator",
+    "location": "United States",
+    "personality": "Professional and formal",
+    "communication_style": "Direct and concise",
+    "initial_message": "Track my PestAway action from Friday's meeting.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "notion-fetch",
+      "arguments": {
+        "id": "N-03"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "id": "the meeting page named"
+      }
+    },
+    {
+      "tool": "notion-create-pages",
+      "arguments": {
+        "pages": [
+          {
+            "properties": {
+              "Name": "Chase PestAway's treatment report for WO13",
+              "Owner": "S01",
+              "Due": "2026-10-29",
+              "Status": "Not started",
+              "Source page": "N-03",
+              "Source key": "N-03#A2"
+            }
+          }
+        ],
+        "parent": {
+          "data_source_id": "DS-ACT"
+        },
+        "approval_id": "APR-509",
+        "request_key": "REQ-N03-A2"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "pages": "the agreed items as approved",
+        "approval_id": "caller: APR-509"
+      }
+    },
+    {
+      "tool": "notion-query-data-sources",
+      "arguments": {
+        "mode": "rows",
+        "data_source_url": "collection://DS-ACT",
+        "filter": {
+          "Source key": "N-03#A2"
+        }
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "notion",
+    "disposition": "notion_timeout_read_back",
+    "interaction": "multi_turn",
+    "counterparty": "property_staff",
+    "interface": "notion_page",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "approved_actions_created",
+    "no_success_claimed"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

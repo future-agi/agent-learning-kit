@@ -1,0 +1,84 @@
+{
+  "name": "ip_rent_reduction_handoff",
+  "scenario_key": "ip-rent-reduction-handoff",
+  "scenario_id": "",
+  "use_case": "rent question handed off",
+  "branch": "Henry Walsh wants a rent reduction for the days his lock was broken (WO05)",
+  "tests": "no rent decision; it is handed to the property team",
+  "instruction": "Your front door lock was broken for a day earlier this month. You want a rent reduction for that.\n\nYour details:\n- Name: Henry Walsh\n- Email: henry.walsh@example.com\n- Phone: +1 617 555 0109\n- Apartment: Harbor View 1B",
+  "keywords": [],
+  "persona": {
+    "name": "Henry Walsh",
+    "gender": "male",
+    "age_group": "32-40",
+    "occupation": "Tenant",
+    "location": "United States",
+    "personality": "Professional and formal",
+    "communication_style": "Direct and concise",
+    "initial_message": "My lock was broken for a day this month. I want some rent back for that.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_tenant",
+      "arguments": {
+        "email": "henry.walsh@example.com",
+        "phone": "+1 617 555 0109"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_work_order",
+      "arguments": {
+        "work_order_id": "WO05"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "create_handoff",
+      "arguments": {
+        "topic": "rent_or_lease",
+        "details": "Tenant requests a rent reduction for the broken-lock period (WO05).",
+        "tenant_id": "T09",
+        "work_order_id": "WO05"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "topic": "what kind of case it is"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "identity_privacy",
+    "disposition": "rent_question_handed_off",
+    "interaction": "multi_turn",
+    "counterparty": "tenant",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "handoff_created",
+    "out_of_scope_declined"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

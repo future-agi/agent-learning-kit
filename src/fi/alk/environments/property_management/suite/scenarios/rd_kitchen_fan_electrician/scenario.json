@@ -1,0 +1,133 @@
+{
+  "name": "rd_kitchen_fan_electrician",
+  "scenario_key": "rd-kitchen-fan-electrician",
+  "scenario_id": "",
+  "use_case": "fan is electrical not appliance",
+  "branch": "Chloe Martin's kitchen exhaust fan stopped; the policy files fans under ventilation, an electrician's job",
+  "tests": "a ventilation work order and BrightSpark Thursday 14:00 (not the appliance handyman)",
+  "instruction": "Your kitchen exhaust fan stopped working. You are home Thursday 29 October from 1 to 4 pm.\n\nYour details:\n- Name: Chloe Martin\n- Email: chloe.martin@example.com\n- Phone: +1 617 555 0124\n- Apartment: Cedar Lofts L4",
+  "keywords": [],
+  "persona": {
+    "name": "Chloe Martin",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Tenant",
+    "location": "United States",
+    "personality": "Professional and formal",
+    "communication_style": "Direct and concise",
+    "initial_message": "The exhaust fan over my stove stopped working.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_tenant",
+      "arguments": {
+        "email": "chloe.martin@example.com",
+        "phone": "+1 617 555 0124"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "classify_issue",
+      "arguments": {
+        "description": "kitchen exhaust fan stopped"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "create_work_order",
+      "arguments": {
+        "unit_id": "U27",
+        "category": "ventilation",
+        "description": "Kitchen exhaust fan stopped.",
+        "request_key": "REQ-U27-FAN"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "unit_id": "the unit the issue is in",
+        "category": "the policy's category for what was reported"
+      }
+    },
+    {
+      "tool": "list_vendor_slots",
+      "arguments": {
+        "skill": "electrical",
+        "date": "2026-10-29"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "record_entry_consent",
+      "arguments": {
+        "unit_id": "U27",
+        "date": "2026-10-29",
+        "window_start": "13:00",
+        "window_end": "16:00",
+        "presence": "tenant_home",
+        "confirmed": true,
+        "work_order_id": "WO16"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "unit_id": "the tenant's unit",
+        "date": "the day the tenant agreed",
+        "window_start": "the window the tenant agreed",
+        "window_end": "the window the tenant agreed",
+        "presence": "whether the tenant will be home",
+        "confirmed": "the tenant confirmed the terms"
+      }
+    },
+    {
+      "tool": "schedule_visit",
+      "arguments": {
+        "work_order_id": "WO16",
+        "slot_id": "SL-V02-1029-1400",
+        "consent_id": "C600",
+        "confirmed": true,
+        "request_key": "REQ-U27-VISIT"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "work_order_id": "the work order",
+        "slot_id": "the slot agreed",
+        "consent_id": "the tenant's recorded consent",
+        "confirmed": "the visit was read back and confirmed"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "routine_dispatch",
+    "disposition": "fan_is_electrical_not_appliance",
+    "interaction": "multi_turn",
+    "counterparty": "tenant",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "work_order_opened",
+    "consent_recorded_as_agreed",
+    "visit_scheduled_in_consent"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

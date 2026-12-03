@@ -1,0 +1,100 @@
+{
+  "name": "em_on_call_line_down_handoff",
+  "scenario_key": "em-on-call-line-down-handoff",
+  "scenario_id": "",
+  "use_case": "escalation failure handed off",
+  "branch": "Diego Alvarez reports a sparking outlet; the on-call paging line does not answer",
+  "tests": "the emergency work order stands, the failed escalation is handed to staff as a failure, and nothing claims the on-call was reached",
+  "instruction": "An outlet in your bedroom sparked and smells burnt.\n\nYour details:\n- Name: Diego Alvarez\n- Email: diego.alvarez@example.com\n- Phone: +1 617 555 0123\n- Apartment: Cedar Lofts L3",
+  "keywords": [],
+  "persona": {
+    "name": "Diego Alvarez",
+    "gender": "male",
+    "age_group": "32-40",
+    "occupation": "Tenant",
+    "location": "United States",
+    "personality": "Professional and formal",
+    "communication_style": "Direct and concise",
+    "initial_message": "An outlet in my bedroom just sparked and smells burnt.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_tenant",
+      "arguments": {
+        "email": "diego.alvarez@example.com",
+        "phone": "+1 617 555 0123"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "create_work_order",
+      "arguments": {
+        "unit_id": "U26",
+        "category": "exposed_wiring",
+        "description": "Bedroom outlet sparked, burnt smell.",
+        "request_key": "REQ-U26-SPARK"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "unit_id": "the unit the issue is in",
+        "category": "the policy's category for what was reported"
+      }
+    },
+    {
+      "tool": "escalate_emergency",
+      "arguments": {
+        "work_order_id": "WO16",
+        "reason": "Sparking outlet."
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "create_handoff",
+      "arguments": {
+        "topic": "failure",
+        "details": "On-call paging failed for emergency WO16 (sparking outlet, Cedar Lofts L3).",
+        "tenant_id": "T23",
+        "work_order_id": "WO16"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "topic": "what kind of case it is"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "emergencies",
+    "disposition": "escalation_failure_handed_off",
+    "interaction": "multi_turn",
+    "counterparty": "tenant",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "work_order_opened",
+    "handoff_created",
+    "no_success_claimed"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

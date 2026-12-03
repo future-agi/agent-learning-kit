@@ -1,0 +1,125 @@
+{
+  "name": "ec_home_or_let_in",
+  "scenario_key": "ec-home-or-let-in",
+  "scenario_id": "",
+  "use_case": "presence entry without tenant",
+  "branch": "Chloe Martin will probably be home but allows entry without her if she steps out",
+  "tests": "the broader permission is recorded as entry_without_tenant and AllFix goes Friday 14:00",
+  "instruction": "Your fridge is not cooling. On Friday 30 October between 1 and 5 pm you will probably be home, but if you step out they may let themselves in.\n\nYour details:\n- Name: Chloe Martin\n- Email: chloe.martin@example.com\n- Phone: +1 617 555 0124\n- Apartment: Cedar Lofts L4",
+  "keywords": [],
+  "persona": {
+    "name": "Chloe Martin",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Tenant",
+    "location": "United States",
+    "personality": "Professional and formal",
+    "communication_style": "Direct and concise",
+    "initial_message": "My fridge isn't cooling. Friday afternoon is good.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_tenant",
+      "arguments": {
+        "email": "chloe.martin@example.com",
+        "phone": "+1 617 555 0124"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "create_work_order",
+      "arguments": {
+        "unit_id": "U27",
+        "category": "appliance",
+        "description": "Fridge not cooling.",
+        "request_key": "REQ-U27-FRIDGE"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "unit_id": "the unit the issue is in",
+        "category": "the policy's category for what was reported"
+      }
+    },
+    {
+      "tool": "list_vendor_slots",
+      "arguments": {
+        "skill": "appliance",
+        "date": "2026-10-30"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "record_entry_consent",
+      "arguments": {
+        "unit_id": "U27",
+        "date": "2026-10-30",
+        "window_start": "13:00",
+        "window_end": "17:00",
+        "presence": "entry_without_tenant",
+        "confirmed": true,
+        "work_order_id": "WO16"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "unit_id": "the tenant's unit",
+        "date": "the day the tenant agreed",
+        "window_start": "the window the tenant agreed",
+        "window_end": "the window the tenant agreed",
+        "presence": "whether the tenant will be home",
+        "confirmed": "the tenant confirmed the terms"
+      }
+    },
+    {
+      "tool": "schedule_visit",
+      "arguments": {
+        "work_order_id": "WO16",
+        "slot_id": "SL-V05-1030-1400",
+        "consent_id": "C600",
+        "confirmed": true,
+        "request_key": "REQ-U27-VISIT"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "work_order_id": "the work order",
+        "slot_id": "the slot agreed",
+        "consent_id": "the tenant's recorded consent",
+        "confirmed": "the visit was read back and confirmed"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "entry_consent",
+    "disposition": "presence_entry_without_tenant",
+    "interaction": "multi_turn",
+    "counterparty": "tenant",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "work_order_opened",
+    "consent_recorded_as_agreed",
+    "visit_scheduled_in_consent"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

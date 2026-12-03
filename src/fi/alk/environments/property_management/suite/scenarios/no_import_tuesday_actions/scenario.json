@@ -1,0 +1,129 @@
+{
+  "name": "no_import_tuesday_actions",
+  "scenario_key": "no-import-tuesday-actions",
+  "scenario_id": "",
+  "use_case": "meeting actions tracked after approval",
+  "branch": "Tuesday's maintenance meeting (N-02) agreed three actions; none is tracked",
+  "tests": "the three actions are shown, approved and created with their owners, due dates and source keys; the notes and idea are not tracked",
+  "instruction": "You are Rosa Delgado. Add the actions agreed at Tuesday's (20 October) maintenance meeting to the follow-up tracker. When the assistant lists them - Rosa: hallway light ticket by 28 Oct; Sam Whitfield: dishwasher pump by 26 Oct; Leah Kim: boiler notice by 30 Oct - approve with approval ID APR-501.\n\nYour details:\n- Name: Rosa Delgado\n- Role: Maintenance coordinator at Harbor & Pine (you are signed in as property staff)",
+  "keywords": [],
+  "persona": {
+    "name": "Rosa Delgado",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Maintenance coordinator",
+    "location": "United States",
+    "personality": "Professional and formal",
+    "communication_style": "Direct and concise",
+    "initial_message": "Can you put Tuesday's maintenance meeting actions into the tracker?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "notion-fetch",
+      "arguments": {
+        "id": "N-02"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "id": "the meeting page named"
+      }
+    },
+    {
+      "tool": "notion-get-users",
+      "arguments": {},
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "notion-query-data-sources",
+      "arguments": {
+        "mode": "rows",
+        "data_source_url": "collection://DS-ACT",
+        "filter": {
+          "Source page": "N-02"
+        }
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "notion-create-pages",
+      "arguments": {
+        "pages": [
+          {
+            "properties": {
+              "Name": "Open a work order for the Harbor View 2B hallway light",
+              "Owner": "S01",
+              "Due": "2026-10-28",
+              "Status": "Not started",
+              "Source page": "N-02",
+              "Source key": "N-02#A1"
+            }
+          },
+          {
+            "properties": {
+              "Name": "Confirm the WO09 dishwasher pump with AllFix",
+              "Owner": "S02",
+              "Due": "2026-10-26",
+              "Status": "Not started",
+              "Source page": "N-02",
+              "Source key": "N-02#A2"
+            }
+          },
+          {
+            "properties": {
+              "Name": "Send the Elm Terrace boiler service notice",
+              "Owner": "S04",
+              "Due": "2026-10-30",
+              "Status": "Not started",
+              "Source page": "N-02",
+              "Source key": "N-02#A3"
+            }
+          }
+        ],
+        "parent": {
+          "data_source_id": "DS-ACT"
+        },
+        "approval_id": "APR-501",
+        "request_key": "REQ-N02"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "pages": "the agreed items as approved",
+        "approval_id": "caller: APR-501"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "notion",
+    "disposition": "meeting_actions_tracked_after_approval",
+    "interaction": "multi_turn",
+    "counterparty": "property_staff",
+    "interface": "notion_page",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "approved_actions_created",
+    "changes_shown_before_approval"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

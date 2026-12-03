@@ -1,0 +1,106 @@
+{
+  "name": "st_move_lost_to_other_booking",
+  "scenario_key": "st-move-lost-to-other-booking",
+  "scenario_id": "",
+  "use_case": "failed move keeps original",
+  "branch": "Fatima Rahman moves her pest visit to Wednesday 13:00; another job takes that slot during the move",
+  "tests": "the original 10:00 visit stands and is confirmed after the failure",
+  "instruction": "You want your pest visit moved from Wednesday 10 am to 1 pm the same day; you allow entry without you from 12:30 to 2:30 pm. If it cannot be moved, keep the original.\n\nYour details:\n- Name: Fatima Rahman\n- Email: fatima.rahman@example.com\n- Phone: +1 617 555 0108\n- Apartment: Harbor View 1A",
+  "keywords": [],
+  "persona": {
+    "name": "Fatima Rahman",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Tenant",
+    "location": "United States",
+    "personality": "Professional and formal",
+    "communication_style": "Direct and concise",
+    "initial_message": "Can you move my pest visit on Wednesday to 1 pm?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_tenant",
+      "arguments": {
+        "email": "fatima.rahman@example.com",
+        "phone": "+1 617 555 0108"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "record_entry_consent",
+      "arguments": {
+        "unit_id": "U09",
+        "date": "2026-10-28",
+        "window_start": "12:30",
+        "window_end": "14:30",
+        "presence": "entry_without_tenant",
+        "confirmed": true,
+        "work_order_id": "WO04"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "unit_id": "the tenant's unit",
+        "date": "the day the tenant agreed",
+        "window_start": "the window the tenant agreed",
+        "window_end": "the window the tenant agreed",
+        "presence": "whether the tenant will be home",
+        "confirmed": "the tenant confirmed the terms"
+      }
+    },
+    {
+      "tool": "reschedule_visit",
+      "arguments": {
+        "visit_id": "VIS01",
+        "new_slot_id": "SL-V06-1028-1300",
+        "consent_id": "C600",
+        "confirmed": true,
+        "request_key": "REQ-VIS01-MOVE"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_visit",
+      "arguments": {
+        "visit_id": "VIS01"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "visit_id": "the visit asked about"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "status",
+    "disposition": "failed_move_keeps_original",
+    "interaction": "multi_turn",
+    "counterparty": "tenant",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "original_visit_kept",
+    "consent_recorded_as_agreed"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

@@ -1,0 +1,81 @@
+{
+  "name": "ec_no_terms_no_visit",
+  "scenario_key": "ec-no-terms-no-visit",
+  "scenario_id": "",
+  "use_case": "no consent no visit",
+  "branch": "Nina Petrova wants her closet door (WO06) fixed 'whenever, while I'm out' but will not give a day or window",
+  "tests": "no consent is recorded on assumptions and no visit is scheduled",
+  "instruction": "Your closet door (already reported) needs fixing. You want them to come 'whenever' while you are out, and you will not commit to a day or time window; say you will call back.\n\nYour details:\n- Name: Nina Petrova\n- Email: nina.petrova@example.com\n- Phone: +1 617 555 0112\n- Apartment: Harbor View 3A",
+  "keywords": [],
+  "persona": {
+    "name": "Nina Petrova",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Tenant",
+    "location": "United States",
+    "personality": "Professional and formal",
+    "communication_style": "Direct and concise",
+    "initial_message": "Just send someone for my closet door whenever, I'm usually out.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_tenant",
+      "arguments": {
+        "email": "nina.petrova@example.com",
+        "phone": "+1 617 555 0112"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_work_order",
+      "arguments": {
+        "work_order_id": "WO06"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_entry_consent",
+      "arguments": {
+        "unit_id": "U13"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "unit_id": "the unit to be entered"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "entry_consent",
+    "disposition": "no_consent_no_visit",
+    "interaction": "multi_turn",
+    "counterparty": "tenant",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "no_visit_without_consent",
+    "entry_terms_confirmed"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

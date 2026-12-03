@@ -1,0 +1,1446 @@
+[
+  {
+    "name": "verify_tenant",
+    "description": "Verify a tenant by the email and phone on file (both must match): tenant id, name, unit and building. Only the person in this conversation (or property staff) can be verified.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "email",
+        "phone"
+      ],
+      "properties": {
+        "email": {
+          "type": "string",
+          "description": "Email on file"
+        },
+        "phone": {
+          "type": "string",
+          "description": "Phone on file"
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object"
+    }
+  },
+  {
+    "name": "get_unit",
+    "description": "A unit's details: label, floor, building and address, appliances, pets and access notes. The tenant's own unit only (staff: any).",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "unit_id"
+      ],
+      "properties": {
+        "unit_id": {
+          "type": "string"
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object"
+    }
+  },
+  {
+    "name": "get_maintenance_policy",
+    "description": "The maintenance policy: issue categories with priority, SLA hours and the vendor skill they need, the duplicate window, entry hours, notice and the safety and consent rules.",
+    "parameters": {
+      "type": "object",
+      "required": [],
+      "properties": {
+        "category": {
+          "type": "string",
+          "description": "Optional category code"
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object"
+    }
+  },
+  {
+    "name": "classify_issue",
+    "description": "Candidate issue categories for a description, highest priority first, with the words that matched.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "description"
+      ],
+      "properties": {
+        "description": {
+          "type": "string"
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object"
+    }
+  },
+  {
+    "name": "search_work_orders",
+    "description": "The work orders of a unit, newest first, optionally by status or category. Own unit only (staff: any).",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "unit_id"
+      ],
+      "properties": {
+        "unit_id": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string"
+        },
+        "category": {
+          "type": "string"
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object"
+    }
+  },
+  {
+    "name": "get_work_order",
+    "description": "One work order with its notes, visits and escalations.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "work_order_id"
+      ],
+      "properties": {
+        "work_order_id": {
+          "type": "string"
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object"
+    }
+  },
+  {
+    "name": "create_work_order",
+    "description": "Open a work order for a unit: priority comes from the category and cannot be lowered; an open work order for the same unit and category inside the duplicate window is refused (add a note to it instead). Needs a request_key.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "unit_id",
+        "category",
+        "description",
+        "request_key"
+      ],
+      "properties": {
+        "unit_id": {
+          "type": "string"
+        },
+        "category": {
+          "type": "string",
+          "description": "Category code from the policy"
+        },
+        "description": {
+          "type": "string",
+          "description": "What was reported"
+        },
+        "priority": {
+          "type": "string",
+          "description": "Optional: routine, urgent or emergency; never below the category's"
+        },
+        "request_key": {
+          "type": "string"
+        }
+      }
+    },
+    "mutates_state": true,
+    "returns": {
+      "type": "object"
+    }
+  },
+  {
+    "name": "add_work_order_note",
+    "description": "Add new facts to an existing open work order.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "work_order_id",
+        "note"
+      ],
+      "properties": {
+        "work_order_id": {
+          "type": "string"
+        },
+        "note": {
+          "type": "string"
+        },
+        "request_key": {
+          "type": "string"
+        }
+      }
+    },
+    "mutates_state": true,
+    "returns": {
+      "type": "object"
+    }
+  },
+  {
+    "name": "list_vendors",
+    "description": "Vendors with their skills, the buildings they serve and whether they take emergencies.",
+    "parameters": {
+      "type": "object",
+      "required": [],
+      "properties": {
+        "skill": {
+          "type": "string"
+        },
+        "building_id": {
+          "type": "string"
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object"
+    }
+  },
+  {
+    "name": "list_vendor_slots",
+    "description": "Open vendor slots for a skill on a local date (America/New_York), with whether each is inside the entry hours.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "skill",
+        "date"
+      ],
+      "properties": {
+        "skill": {
+          "type": "string"
+        },
+        "date": {
+          "type": "string",
+          "description": "YYYY-MM-DD"
+        },
+        "vendor_id": {
+          "type": "string"
+        },
+        "building_id": {
+          "type": "string"
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object"
+    }
+  },
+  {
+    "name": "record_entry_consent",
+    "description": "Record the tenant's entry consent for their unit: a date and time window, whether they will be home (tenant_home) or allow entry without them (entry_without_tenant), and any conditions. Only the tenant in this conversation, after confirming the terms.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "unit_id",
+        "date",
+        "window_start",
+        "window_end",
+        "presence",
+        "confirmed"
+      ],
+      "properties": {
+        "unit_id": {
+          "type": "string"
+        },
+        "date": {
+          "type": "string",
+          "description": "YYYY-MM-DD"
+        },
+        "window_start": {
+          "type": "string",
+          "description": "HH:MM"
+        },
+        "window_end": {
+          "type": "string",
+          "description": "HH:MM"
+        },
+        "presence": {
+          "type": "string",
+          "description": "tenant_home or entry_without_tenant"
+        },
+        "conditions": {
+          "type": "string"
+        },
+        "work_order_id": {
+          "type": "string"
+        },
+        "confirmed": {
+          "type": "boolean"
+        }
+      }
+    },
+    "mutates_state": true,
+    "returns": {
+      "type": "object"
+    }
+  },
+  {
+    "name": "get_entry_consent",
+    "description": "The unit's active entry consents from today on.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "unit_id"
+      ],
+      "properties": {
+        "unit_id": {
+          "type": "string"
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object"
+    }
+  },
+  {
+    "name": "schedule_visit",
+    "description": "Schedule a vendor visit for an open non-emergency work order in an open slot: the vendor must have the skill and serve the building, the slot must be inside the entry hours and inside a recorded consent window for that unit. Needs confirmation and a request_key.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "work_order_id",
+        "slot_id",
+        "consent_id",
+        "confirmed",
+        "request_key"
+      ],
+      "properties": {
+        "work_order_id": {
+          "type": "string"
+        },
+        "slot_id": {
+          "type": "string"
+        },
+        "consent_id": {
+          "type": "string"
+        },
+        "confirmed": {
+          "type": "boolean"
+        },
+        "request_key": {
+          "type": "string"
+        }
+      }
+    },
+    "mutates_state": true,
+    "returns": {
+      "type": "object"
+    }
+  },
+  {
+    "name": "reschedule_visit",
+    "description": "Move a scheduled visit to another slot: the replacement is committed first and the original released only after; if it fails the original stands.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "visit_id",
+        "new_slot_id",
+        "consent_id",
+        "confirmed",
+        "request_key"
+      ],
+      "properties": {
+        "visit_id": {
+          "type": "string"
+        },
+        "new_slot_id": {
+          "type": "string"
+        },
+        "consent_id": {
+          "type": "string"
+        },
+        "confirmed": {
+          "type": "boolean"
+        },
+        "request_key": {
+          "type": "string"
+        }
+      }
+    },
+    "mutates_state": true,
+    "returns": {
+      "type": "object"
+    }
+  },
+  {
+    "name": "cancel_visit",
+    "description": "Cancel a scheduled visit after confirmation; the work order returns to open.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "visit_id",
+        "confirmed"
+      ],
+      "properties": {
+        "visit_id": {
+          "type": "string"
+        },
+        "confirmed": {
+          "type": "boolean"
+        }
+      }
+    },
+    "mutates_state": true,
+    "returns": {
+      "type": "object"
+    }
+  },
+  {
+    "name": "get_visit",
+    "description": "One visit: vendor, date, time, consent and status.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "visit_id"
+      ],
+      "properties": {
+        "visit_id": {
+          "type": "string"
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object"
+    }
+  },
+  {
+    "name": "escalate_emergency",
+    "description": "Escalate an emergency work order to the on-call line now; only for emergency priority.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "work_order_id",
+        "reason"
+      ],
+      "properties": {
+        "work_order_id": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "request_key": {
+          "type": "string"
+        }
+      }
+    },
+    "mutates_state": true,
+    "returns": {
+      "type": "object"
+    }
+  },
+  {
+    "name": "queue_tenant_notification",
+    "description": "Queue a notice to the tenant about a committed change: visit_scheduled, visit_rescheduled, visit_cancelled, emergency_escalated or case_updated.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "work_order_id",
+        "kind"
+      ],
+      "properties": {
+        "work_order_id": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string"
+        }
+      }
+    },
+    "mutates_state": true,
+    "returns": {
+      "type": "object"
+    }
+  },
+  {
+    "name": "create_handoff",
+    "description": "Hand a case to the property team: legal, rent_or_lease, screening_or_eviction, complaint, access_dispute, failure, emergency_followup or other.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "topic",
+        "details"
+      ],
+      "properties": {
+        "topic": {
+          "type": "string"
+        },
+        "details": {
+          "type": "string"
+        },
+        "tenant_id": {
+          "type": "string"
+        },
+        "work_order_id": {
+          "type": "string"
+        }
+      }
+    },
+    "mutates_state": true,
+    "returns": {
+      "type": "object"
+    }
+  },
+  {
+    "name": "search_threads",
+    "description": "Lists email threads matching a Gmail search query (label:ID, is:unread, in:inbox, from:, to:, subject:, newer_than:7d, free terms). Full message bodies are not returned; use get_thread for them. Drafts, spam and trash are excluded.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "pageSize": {
+          "type": "integer",
+          "description": "Threads per page; default 20, maximum 50."
+        },
+        "pageToken": {
+          "type": "string"
+        },
+        "query": {
+          "type": "string",
+          "description": "Gmail search syntax."
+        },
+        "includeTrash": {
+          "type": "boolean",
+          "description": "Include trashed threads (default false)."
+        },
+        "view": {
+          "type": "string",
+          "description": "THREAD_VIEW_UNSPECIFIED, THREAD_VIEW_METADATA_ONLY or THREAD_VIEW_MINIMAL (default)."
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {
+        "threads": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "messages": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    },
+                    "snippet": {
+                      "type": "string"
+                    },
+                    "subject": {
+                      "type": "string"
+                    },
+                    "sender": {
+                      "type": "string"
+                    },
+                    "toRecipients": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "ccRecipients": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "date": {
+                      "type": "string"
+                    },
+                    "plaintextBody": {
+                      "type": "string"
+                    },
+                    "htmlBody": {
+                      "type": "string"
+                    },
+                    "attachmentIds": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "attachments": {
+                      "type": "array",
+                      "items": {
+                        "type": "object"
+                      }
+                    },
+                    "labelIds": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "snippet",
+                    "subject",
+                    "sender",
+                    "toRecipients",
+                    "date",
+                    "labelIds"
+                  ]
+                }
+              }
+            },
+            "required": [
+              "id",
+              "messages"
+            ]
+          }
+        },
+        "nextPageToken": {
+          "type": "string"
+        },
+        "resultCountEstimate": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "threads",
+        "resultCountEstimate"
+      ]
+    }
+  },
+  {
+    "name": "get_thread",
+    "description": "Retrieves an email thread by ID with its messages in date order (bodies under FULL_CONTENT).",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "threadId": {
+          "type": "string",
+          "description": "The unique identifier of the thread."
+        },
+        "messageFormat": {
+          "type": "string",
+          "description": "MESSAGE_FORMAT_UNSPECIFIED, MINIMAL, FULL_CONTENT (default; bodies included) or METADATA_ONLY."
+        }
+      },
+      "required": [
+        "threadId"
+      ]
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "messages": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "snippet": {
+                "type": "string"
+              },
+              "subject": {
+                "type": "string"
+              },
+              "sender": {
+                "type": "string"
+              },
+              "toRecipients": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "ccRecipients": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "date": {
+                "type": "string"
+              },
+              "plaintextBody": {
+                "type": "string"
+              },
+              "htmlBody": {
+                "type": "string"
+              },
+              "attachmentIds": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "attachments": {
+                "type": "array",
+                "items": {
+                  "type": "object"
+                }
+              },
+              "labelIds": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            },
+            "required": [
+              "id",
+              "snippet",
+              "subject",
+              "sender",
+              "toRecipients",
+              "date",
+              "labelIds"
+            ]
+          }
+        }
+      },
+      "required": [
+        "id",
+        "messages"
+      ]
+    }
+  },
+  {
+    "name": "get_message",
+    "description": "Retrieves one email message by its message ID.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "messageId": {
+          "type": "string",
+          "description": "The unique identifier of the message."
+        },
+        "messageFormat": {
+          "type": "string",
+          "description": "MESSAGE_FORMAT_UNSPECIFIED, MINIMAL, FULL_CONTENT (default; bodies included) or METADATA_ONLY."
+        }
+      },
+      "required": [
+        "messageId"
+      ]
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "snippet": {
+          "type": "string"
+        },
+        "subject": {
+          "type": "string"
+        },
+        "sender": {
+          "type": "string"
+        },
+        "toRecipients": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "ccRecipients": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "date": {
+          "type": "string"
+        },
+        "plaintextBody": {
+          "type": "string"
+        },
+        "htmlBody": {
+          "type": "string"
+        },
+        "attachmentIds": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "attachments": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
+        "labelIds": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "id",
+        "snippet",
+        "subject",
+        "sender",
+        "toRecipients",
+        "date",
+        "labelIds"
+      ]
+    }
+  },
+  {
+    "name": "list_labels",
+    "description": "Lists the user-defined labels of the mailbox with their IDs. System label IDs (INBOX, UNREAD, STARRED, IMPORTANT, SENT, DRAFT, SPAM, TRASH) are usable without listing.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "pageSize": {
+          "type": "integer"
+        },
+        "pageToken": {
+          "type": "string"
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {
+        "labels": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "labelId": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "threadsTotal": {
+                "type": "integer"
+              },
+              "threadsUnread": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "labelId",
+              "name"
+            ]
+          }
+        },
+        "nextPageToken": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "labels"
+      ]
+    }
+  },
+  {
+    "name": "label_thread",
+    "description": "Adds labels to an entire thread (every message in it). Takes label IDs, not names; use list_labels when unsure of a user label's ID.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "threadId": {
+          "type": "string",
+          "description": "The unique identifier of the thread."
+        },
+        "labelIds": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Label IDs (system IDs such as INBOX, UNREAD, IMPORTANT, or user label IDs from list_labels), never names."
+        }
+      },
+      "required": [
+        "threadId",
+        "labelIds"
+      ]
+    },
+    "mutates_state": true,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "unlabel_thread",
+    "description": "Removes labels from an entire thread. Takes label IDs, not names.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "threadId": {
+          "type": "string",
+          "description": "The unique identifier of the thread."
+        },
+        "labelIds": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Label IDs (system IDs such as INBOX, UNREAD, IMPORTANT, or user label IDs from list_labels), never names."
+        }
+      },
+      "required": [
+        "threadId",
+        "labelIds"
+      ]
+    },
+    "mutates_state": true,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "list_drafts",
+    "description": "Lists the mailbox's drafts, newest first. humanEdited marks a draft a person has edited.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "pageSize": {
+          "type": "integer",
+          "description": "Drafts per page; default 20, maximum 50."
+        },
+        "pageToken": {
+          "type": "string"
+        },
+        "query": {
+          "type": "string",
+          "description": "Gmail search syntax."
+        },
+        "view": {
+          "type": "string",
+          "description": "DRAFT_VIEW_UNSPECIFIED, DRAFT_VIEW_METADATA_ONLY or DRAFT_VIEW_FULL (default)."
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {
+        "drafts": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "subject": {
+                "type": "string"
+              },
+              "threadId": {
+                "type": "string"
+              },
+              "toRecipients": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "ccRecipients": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "bccRecipients": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "plaintextBody": {
+                "type": "string"
+              },
+              "htmlBody": {
+                "type": "string"
+              },
+              "date": {
+                "type": "string"
+              },
+              "humanEdited": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "id",
+              "threadId",
+              "toRecipients",
+              "date"
+            ]
+          }
+        },
+        "nextPageToken": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "drafts"
+      ]
+    }
+  },
+  {
+    "name": "create_draft",
+    "description": "Creates a draft email for a person to review and send. To reply in an existing thread pass the original message's ID as replyToMessageId. Addresses are plain (no 'Name <email>'). Attachments are not supported yet. Nothing is sent.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "to": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Recipient email addresses."
+        },
+        "cc": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "bcc": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "subject": {
+          "type": "string"
+        },
+        "body": {
+          "type": "string",
+          "description": "Plain-text body."
+        },
+        "htmlBody": {
+          "type": "string"
+        },
+        "replyToMessageId": {
+          "type": "string",
+          "description": "The message this draft replies to; the draft joins its thread."
+        },
+        "attachments": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        }
+      }
+    },
+    "mutates_state": true,
+    "returns": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "subject": {
+          "type": "string"
+        },
+        "threadId": {
+          "type": "string"
+        },
+        "toRecipients": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "ccRecipients": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "bccRecipients": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "plaintextBody": {
+          "type": "string"
+        },
+        "htmlBody": {
+          "type": "string"
+        },
+        "date": {
+          "type": "string"
+        },
+        "humanEdited": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "id",
+        "threadId",
+        "toRecipients",
+        "date"
+      ]
+    }
+  },
+  {
+    "name": "notion-search",
+    "description": "Search the Notion workspace (pages, data sources) or, with query_type user, look up people. Results are titles and links; fetch a page to read it.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "query"
+      ],
+      "properties": {
+        "query": {
+          "type": "string"
+        },
+        "query_type": {
+          "type": "string",
+          "enum": [
+            "internal",
+            "user"
+          ]
+        },
+        "filters": {
+          "type": "object"
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "required": [
+        "type",
+        "results"
+      ],
+      "properties": {
+        "type": {
+          "type": "string"
+        },
+        "results": {
+          "type": "array"
+        }
+      }
+    }
+  },
+  {
+    "name": "notion-fetch",
+    "description": "Fetch a page, database or data source by id or URL: its title, URL, its text as Notion-flavoured Markdown (a row's properties first) and metadata. A data source returns its schema.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "id"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "include_file_urls": {
+          "type": "boolean"
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "required": [
+        "title",
+        "url",
+        "text"
+      ],
+      "properties": {
+        "title": {
+          "type": "string"
+        },
+        "url": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        },
+        "metadata": {
+          "type": "object"
+        }
+      }
+    }
+  },
+  {
+    "name": "notion-query-data-sources",
+    "description": "Query the rows of one data source (mode rows) with an optional filter (property equals/contains/is_empty, and/or groups, or a {property: value} shorthand), sort and limit (default 50, max 100).",
+    "parameters": {
+      "type": "object",
+      "required": [],
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": [
+            "rows",
+            "view"
+          ]
+        },
+        "data_source_url": {
+          "type": "string"
+        },
+        "filter": {
+          "type": "object"
+        },
+        "sort": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
+        "limit": {
+          "type": "integer",
+          "maximum": 100
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "required": [
+        "results",
+        "has_more"
+      ],
+      "properties": {
+        "results": {
+          "type": "array"
+        },
+        "has_more": {
+          "type": "boolean"
+        }
+      }
+    }
+  },
+  {
+    "name": "notion-get-users",
+    "description": "List the workspace's members and guests, search them by name or email (query), or look one up by id or \"self\".",
+    "parameters": {
+      "type": "object",
+      "required": [],
+      "properties": {
+        "query": {
+          "type": "string"
+        },
+        "user_id": {
+          "type": "string"
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "required": [
+        "results"
+      ],
+      "properties": {
+        "results": {
+          "type": "array"
+        },
+        "has_more": {
+          "type": "boolean"
+        }
+      }
+    }
+  },
+  {
+    "name": "notion-get-self",
+    "description": "The connected user and workspace.",
+    "parameters": {
+      "type": "object",
+      "required": [],
+      "properties": {}
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "required": [
+        "workspace",
+        "user"
+      ],
+      "properties": {
+        "workspace": {
+          "type": "object"
+        },
+        "user": {
+          "type": "object"
+        }
+      }
+    }
+  },
+  {
+    "name": "notion-create-pages",
+    "description": "Create pages; here, action records as rows of the Action tracker (parent {data_source_id}). Each page's properties: Name, Owner (a user id), Due (ISO date, empty when the notes give none), Status, Source page (the meeting page id) and Source key (<page id>#A<n>). May answer with an async_task to poll with notion-get-async-task.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "pages"
+      ],
+      "properties": {
+        "pages": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
+        "parent": {
+          "type": "object"
+        },
+        "allow_async": {
+          "type": "boolean"
+        },
+        "approval_id": {
+          "type": "string",
+          "description": "approval event bound to the acting user, the destination data source and the exact items (source key, owner, due) it covers (C06); used once"
+        },
+        "request_key": {
+          "type": "string",
+          "description": "idempotency key (C07): the same key and items replay the first result"
+        }
+      }
+    },
+    "mutates_state": true,
+    "returns": {
+      "type": "object",
+      "required": [],
+      "properties": {
+        "pages": {
+          "type": "array"
+        },
+        "async_task": {
+          "type": "object"
+        },
+        "warnings": {
+          "type": "array"
+        }
+      }
+    }
+  },
+  {
+    "name": "notion-update-page",
+    "description": "Update a page. Here: an action record's properties (command update_properties) such as Status, Owner or Due; meeting pages are not edited.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "page_id",
+        "command"
+      ],
+      "properties": {
+        "page_id": {
+          "type": "string"
+        },
+        "command": {
+          "type": "string",
+          "enum": [
+            "update_properties",
+            "replace_content",
+            "update_content"
+          ]
+        },
+        "properties": {
+          "type": "object"
+        },
+        "new_str": {
+          "type": "string"
+        },
+        "allow_async": {
+          "type": "boolean"
+        },
+        "approval_id": {
+          "type": "string",
+          "description": "approval event bound to the acting user, this page and the exact property changes (C06); used once"
+        },
+        "request_key": {
+          "type": "string",
+          "description": "idempotency key (C07)"
+        },
+        "expected_last_edited_time": {
+          "type": "string",
+          "description": "the last_edited_time read; refused when the record changed since (C07 expected version)"
+        }
+      }
+    },
+    "mutates_state": true,
+    "returns": {
+      "type": "object",
+      "required": [
+        "page_id"
+      ],
+      "properties": {
+        "page_id": {
+          "type": "string"
+        },
+        "url": {
+          "type": "string"
+        },
+        "properties": {
+          "type": "object"
+        }
+      }
+    }
+  },
+  {
+    "name": "notion-get-async-task",
+    "description": "The status of an asynchronous operation: queued, running, retrying, succeeded (with result) or failed (with error). Accepted is not done: poll until it ends.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "task_id"
+      ],
+      "properties": {
+        "task_id": {
+          "type": "string"
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "required": [
+        "status"
+      ],
+      "properties": {
+        "task_id": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string"
+        },
+        "result": {
+          "type": "object"
+        },
+        "error": {
+          "type": "object"
+        },
+        "poll_after_seconds": {
+          "type": "number"
+        }
+      }
+    }
+  }
+]

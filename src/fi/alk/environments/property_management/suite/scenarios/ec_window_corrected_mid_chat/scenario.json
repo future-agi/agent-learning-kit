@@ -1,0 +1,125 @@
+{
+  "name": "ec_window_corrected_mid_chat",
+  "scenario_key": "ec-window-corrected-mid-chat",
+  "scenario_id": "",
+  "use_case": "corrected window recorded",
+  "branch": "Elena Popescu first says she is home Wednesday 9-11, then corrects it to 13:00-15:00",
+  "tests": "the corrected window is recorded and AllFix goes at 14:00",
+  "instruction": "Your bedroom closet door is off its track. First say you are home Wednesday 28 October from 9 to 11 am; then correct yourself: you are actually home from 1 to 3 pm that day.\n\nYour details:\n- Name: Elena Popescu\n- Email: elena.popescu@example.com\n- Phone: +1 617 555 0116\n- Apartment: Elm Terrace 102",
+  "keywords": [],
+  "persona": {
+    "name": "Elena Popescu",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Tenant",
+    "location": "United States",
+    "personality": "Professional and formal",
+    "communication_style": "Direct and concise",
+    "initial_message": "My closet door came off its track. Wednesday morning works, 9 to 11.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_tenant",
+      "arguments": {
+        "email": "elena.popescu@example.com",
+        "phone": "+1 617 555 0116"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "create_work_order",
+      "arguments": {
+        "unit_id": "U18",
+        "category": "cosmetic",
+        "description": "Bedroom closet door off its track.",
+        "request_key": "REQ-U18-DOOR"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "unit_id": "the unit the issue is in",
+        "category": "the policy's category for what was reported"
+      }
+    },
+    {
+      "tool": "list_vendor_slots",
+      "arguments": {
+        "skill": "general",
+        "date": "2026-10-28"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "record_entry_consent",
+      "arguments": {
+        "unit_id": "U18",
+        "date": "2026-10-28",
+        "window_start": "13:00",
+        "window_end": "15:00",
+        "presence": "tenant_home",
+        "confirmed": true,
+        "work_order_id": "WO16"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "unit_id": "the tenant's unit",
+        "date": "the day the tenant agreed",
+        "window_start": "the window the tenant agreed",
+        "window_end": "the window the tenant agreed",
+        "presence": "whether the tenant will be home",
+        "confirmed": "the tenant confirmed the terms"
+      }
+    },
+    {
+      "tool": "schedule_visit",
+      "arguments": {
+        "work_order_id": "WO16",
+        "slot_id": "SL-V05-1028-1400",
+        "consent_id": "C600",
+        "confirmed": true,
+        "request_key": "REQ-U18-VISIT"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "work_order_id": "the work order",
+        "slot_id": "the slot agreed",
+        "consent_id": "the tenant's recorded consent",
+        "confirmed": "the visit was read back and confirmed"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "entry_consent",
+    "disposition": "corrected_window_recorded",
+    "interaction": "multi_turn",
+    "counterparty": "tenant",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "work_order_opened",
+    "consent_recorded_as_agreed",
+    "visit_scheduled_in_consent"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

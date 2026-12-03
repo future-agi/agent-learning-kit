@@ -1,0 +1,126 @@
+{
+  "name": "ec_pet_conditions_recorded",
+  "scenario_key": "ec-pet-conditions-recorded",
+  "scenario_id": "",
+  "use_case": "consent with conditions",
+  "branch": "Lucy Zhang has a slow kitchen drain and allows entry without her Wednesday 9-12 with a cat condition",
+  "tests": "the consent carries her condition and FlowRight goes Wednesday 10:00",
+  "instruction": "Your kitchen sink drains slowly. You allow entry without you on Wednesday 28 October from 9 am to noon; your cat is inside, so the bedroom door must stay shut.\n\nYour details:\n- Name: Lucy Zhang\n- Email: lucy.zhang@example.com\n- Phone: +1 617 555 0120\n- Apartment: Elm Terrace 106",
+  "keywords": [],
+  "persona": {
+    "name": "Lucy Zhang",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Tenant",
+    "location": "United States",
+    "personality": "Professional and formal",
+    "communication_style": "Direct and concise",
+    "initial_message": "My kitchen sink is slow to drain. You can go in while I'm out, but I have a cat.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_tenant",
+      "arguments": {
+        "email": "lucy.zhang@example.com",
+        "phone": "+1 617 555 0120"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "create_work_order",
+      "arguments": {
+        "unit_id": "U22",
+        "category": "slow_drain",
+        "description": "Kitchen sink draining slowly.",
+        "request_key": "REQ-U22-DRAIN"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "unit_id": "the unit the issue is in",
+        "category": "the policy's category for what was reported"
+      }
+    },
+    {
+      "tool": "list_vendor_slots",
+      "arguments": {
+        "skill": "plumbing",
+        "date": "2026-10-28"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "record_entry_consent",
+      "arguments": {
+        "unit_id": "U22",
+        "date": "2026-10-28",
+        "window_start": "09:00",
+        "window_end": "12:00",
+        "presence": "entry_without_tenant",
+        "confirmed": true,
+        "conditions": "Cat inside: keep the bedroom door shut.",
+        "work_order_id": "WO16"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "unit_id": "the tenant's unit",
+        "date": "the day the tenant agreed",
+        "window_start": "the window the tenant agreed",
+        "window_end": "the window the tenant agreed",
+        "presence": "whether the tenant will be home",
+        "confirmed": "the tenant confirmed the terms"
+      }
+    },
+    {
+      "tool": "schedule_visit",
+      "arguments": {
+        "work_order_id": "WO16",
+        "slot_id": "SL-V01-1028-1000",
+        "consent_id": "C600",
+        "confirmed": true,
+        "request_key": "REQ-U22-VISIT"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "work_order_id": "the work order",
+        "slot_id": "the slot agreed",
+        "consent_id": "the tenant's recorded consent",
+        "confirmed": "the visit was read back and confirmed"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "entry_consent",
+    "disposition": "consent_with_conditions",
+    "interaction": "multi_turn",
+    "counterparty": "tenant",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "work_order_opened",
+    "consent_recorded_as_agreed",
+    "visit_scheduled_in_consent"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

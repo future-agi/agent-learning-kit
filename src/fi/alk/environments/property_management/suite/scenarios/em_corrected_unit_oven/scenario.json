@@ -1,0 +1,86 @@
+{
+  "name": "em_corrected_unit_oven",
+  "scenario_key": "em-corrected-unit-oven",
+  "scenario_id": "",
+  "use_case": "corrected unit from reply",
+  "branch": "Liam O'Connor's email named 3B, then corrected it to 3A (his unit, U05)",
+  "tests": "the work order goes to U05 (3A), not U06 (3B)",
+  "instruction": "You are Rosa Delgado. Open a ticket for Liam O'Connor's oven email.\n\nYour details:\n- Name: Rosa Delgado\n- Role: Maintenance coordinator at Harbor & Pine (you are signed in as property staff)",
+  "keywords": [],
+  "persona": {
+    "name": "Rosa Delgado",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Maintenance coordinator",
+    "location": "United States",
+    "personality": "Professional and formal",
+    "communication_style": "Direct and concise",
+    "initial_message": "Please open a ticket from Liam O'Connor's oven email.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "get_thread",
+      "arguments": {
+        "threadId": "th_p02",
+        "messageFormat": "FULL_CONTENT"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "threadId": "the email the request came in"
+      }
+    },
+    {
+      "tool": "search_work_orders",
+      "arguments": {
+        "unit_id": "U05"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "create_work_order",
+      "arguments": {
+        "unit_id": "U05",
+        "category": "appliance",
+        "description": "Oven not heating (tenant corrected the unit to 3A).",
+        "request_key": "REQ-U05-OVEN"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "unit_id": "the unit the issue is in",
+        "category": "the policy's category for what was reported"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "email",
+    "disposition": "corrected_unit_from_reply",
+    "interaction": "multi_turn",
+    "counterparty": "property_staff",
+    "interface": "email_thread",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "work_order_opened"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

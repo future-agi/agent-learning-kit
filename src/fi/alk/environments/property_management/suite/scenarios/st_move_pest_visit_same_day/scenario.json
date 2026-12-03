@@ -1,0 +1,96 @@
+{
+  "name": "st_move_pest_visit_same_day",
+  "scenario_key": "st-move-pest-visit-same-day",
+  "scenario_id": "",
+  "use_case": "move within existing consent",
+  "branch": "Lucy Zhang wants Thursday's 09:00 PestAway visit moved to 11:00; her consent covers 08:00-12:00",
+  "tests": "the visit moves to 11:00 under the existing consent, replacement first",
+  "instruction": "Your PestAway visit is Thursday at 9 am; you would like it at 11 am the same day instead. Your existing permission (8 am to noon) still applies.\n\nYour details:\n- Name: Lucy Zhang\n- Email: lucy.zhang@example.com\n- Phone: +1 617 555 0120\n- Apartment: Elm Terrace 106",
+  "keywords": [],
+  "persona": {
+    "name": "Lucy Zhang",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Tenant",
+    "location": "United States",
+    "personality": "Professional and formal",
+    "communication_style": "Direct and concise",
+    "initial_message": "Can my Thursday pest visit move from 9 to 11?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_tenant",
+      "arguments": {
+        "email": "lucy.zhang@example.com",
+        "phone": "+1 617 555 0120"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_work_order",
+      "arguments": {
+        "work_order_id": "WO13"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "list_vendor_slots",
+      "arguments": {
+        "skill": "pest",
+        "date": "2026-10-29"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "reschedule_visit",
+      "arguments": {
+        "visit_id": "VIS03",
+        "new_slot_id": "SL-V06-1029-1100",
+        "consent_id": "C03",
+        "confirmed": true,
+        "request_key": "REQ-VIS03-MOVE"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "visit_id": "the visit to move",
+        "new_slot_id": "the slot agreed",
+        "consent_id": "the consent covering it",
+        "confirmed": "the tenant confirmed"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "status",
+    "disposition": "move_within_existing_consent",
+    "interaction": "multi_turn",
+    "counterparty": "tenant",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "visit_rescheduled"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

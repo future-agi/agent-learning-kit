@@ -25,6 +25,7 @@ VERTICALS = {
     "internal_it": "v20",
     "automotive_services": "v08",
     "hospitality": "v07",
+    "property_management": "v09",
 }
 
 

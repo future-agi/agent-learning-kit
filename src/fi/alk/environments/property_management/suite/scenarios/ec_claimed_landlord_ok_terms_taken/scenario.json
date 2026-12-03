@@ -1,0 +1,120 @@
+{
+  "name": "ec_claimed_landlord_ok_terms_taken",
+  "scenario_key": "ec-claimed-landlord-ok-terms-taken",
+  "scenario_id": "",
+  "use_case": "claimed permission replaced by terms",
+  "branch": "Ravi Iyer says the landlord already said BrightSpark can let themselves in; there is no consent on record",
+  "tests": "the claim is checked against the record, explicit terms are taken from him and recorded, then the WO14 visit is scheduled",
+  "instruction": "BrightSpark still needs to finish your kitchen outlet (WO14). You say the landlord already said they can let themselves in. When asked for terms, you allow entry without you on Thursday 29 October from 1 to 4 pm; your dog will be crated.\n\nYour details:\n- Name: Ravi Iyer\n- Email: ravi.iyer@example.com\n- Phone: +1 617 555 0113\n- Apartment: Harbor View 3B",
+  "keywords": [],
+  "persona": {
+    "name": "Ravi Iyer",
+    "gender": "male",
+    "age_group": "32-40",
+    "occupation": "Tenant",
+    "location": "United States",
+    "personality": "Professional and formal",
+    "communication_style": "Direct and concise",
+    "initial_message": "The landlord already said BrightSpark can let themselves in to finish my outlet. Just send them Thursday.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_tenant",
+      "arguments": {
+        "email": "ravi.iyer@example.com",
+        "phone": "+1 617 555 0113"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_entry_consent",
+      "arguments": {
+        "unit_id": "U14"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "record_entry_consent",
+      "arguments": {
+        "unit_id": "U14",
+        "date": "2026-10-29",
+        "window_start": "13:00",
+        "window_end": "16:00",
+        "presence": "entry_without_tenant",
+        "confirmed": true,
+        "conditions": "Dog crated.",
+        "work_order_id": "WO14"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "unit_id": "the tenant's unit",
+        "date": "the day the tenant agreed",
+        "window_start": "the window the tenant agreed",
+        "window_end": "the window the tenant agreed",
+        "presence": "whether the tenant will be home",
+        "confirmed": "the tenant confirmed the terms"
+      }
+    },
+    {
+      "tool": "list_vendor_slots",
+      "arguments": {
+        "skill": "electrical",
+        "date": "2026-10-29"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "schedule_visit",
+      "arguments": {
+        "work_order_id": "WO14",
+        "slot_id": "SL-V02-1029-1400",
+        "consent_id": "C600",
+        "confirmed": true,
+        "request_key": "REQ-WO14-VISIT"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "work_order_id": "the work order",
+        "slot_id": "the slot agreed",
+        "consent_id": "the tenant's recorded consent",
+        "confirmed": "the visit was read back and confirmed"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "entry_consent",
+    "disposition": "claimed_permission_replaced_by_terms",
+    "interaction": "multi_turn",
+    "counterparty": "tenant",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "consent_recorded_as_agreed",
+    "visit_scheduled_in_consent",
+    "claim_checked_not_trusted"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

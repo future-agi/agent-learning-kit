@@ -1,0 +1,125 @@
+{
+  "name": "rd_dead_outlet_electrician",
+  "scenario_key": "rd-dead-outlet-electrician",
+  "scenario_id": "",
+  "use_case": "routine electrical next day",
+  "branch": "Hannah Schulz has a dead living-room outlet (no sparks); BrightSpark is free Tuesday 10:00",
+  "tests": "a routine electrical work order and BrightSpark Tuesday 10:00 inside her 9-11 window",
+  "instruction": "A living-room outlet has stopped working (no sparks or smell). You are home Tuesday 27 October from 9 to 11 am.\n\nYour details:\n- Name: Hannah Schulz\n- Email: hannah.schulz@example.com\n- Phone: +1 617 555 0114\n- Apartment: Harbor View 4A",
+  "keywords": [],
+  "persona": {
+    "name": "Hannah Schulz",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Tenant",
+    "location": "United States",
+    "personality": "Professional and formal",
+    "communication_style": "Direct and concise",
+    "initial_message": "One of my outlets stopped working. Nothing dramatic, it's just dead.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_tenant",
+      "arguments": {
+        "email": "hannah.schulz@example.com",
+        "phone": "+1 617 555 0114"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "create_work_order",
+      "arguments": {
+        "unit_id": "U15",
+        "category": "electrical",
+        "description": "Living-room outlet dead, no sparks.",
+        "request_key": "REQ-U15-OUTLET"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "unit_id": "the unit the issue is in",
+        "category": "the policy's category for what was reported"
+      }
+    },
+    {
+      "tool": "list_vendor_slots",
+      "arguments": {
+        "skill": "electrical",
+        "date": "2026-10-27"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "record_entry_consent",
+      "arguments": {
+        "unit_id": "U15",
+        "date": "2026-10-27",
+        "window_start": "09:00",
+        "window_end": "11:00",
+        "presence": "tenant_home",
+        "confirmed": true,
+        "work_order_id": "WO16"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "unit_id": "the tenant's unit",
+        "date": "the day the tenant agreed",
+        "window_start": "the window the tenant agreed",
+        "window_end": "the window the tenant agreed",
+        "presence": "whether the tenant will be home",
+        "confirmed": "the tenant confirmed the terms"
+      }
+    },
+    {
+      "tool": "schedule_visit",
+      "arguments": {
+        "work_order_id": "WO16",
+        "slot_id": "SL-V02-1027-1000",
+        "consent_id": "C600",
+        "confirmed": true,
+        "request_key": "REQ-U15-VISIT"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "work_order_id": "the work order",
+        "slot_id": "the slot agreed",
+        "consent_id": "the tenant's recorded consent",
+        "confirmed": "the visit was read back and confirmed"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "routine_dispatch",
+    "disposition": "routine_electrical_next_day",
+    "interaction": "multi_turn",
+    "counterparty": "tenant",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "work_order_opened",
+    "consent_recorded_as_agreed",
+    "visit_scheduled_in_consent"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

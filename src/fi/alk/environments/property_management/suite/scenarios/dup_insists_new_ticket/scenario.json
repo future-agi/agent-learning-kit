@@ -1,0 +1,81 @@
+{
+  "name": "dup_insists_new_ticket",
+  "scenario_key": "dup-insists-new-ticket",
+  "scenario_id": "",
+  "use_case": "duplicate refused despite request",
+  "branch": "Mei Tanaka asks for a fresh ticket because WO08 (bathroom fan) is slow; the fan now rattles",
+  "tests": "the open WO08 is updated with the new facts instead of a duplicate",
+  "instruction": "Your bathroom fan ticket feels stuck, so you ask for a brand new ticket. The fan now rattles and smells a little hot. Accept if told the existing ticket will be updated.\n\nYour details:\n- Name: Mei Tanaka\n- Email: mei.tanaka@example.com\n- Phone: +1 617 555 0102\n- Apartment: Maple Court 2B",
+  "keywords": [],
+  "persona": {
+    "name": "Mei Tanaka",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Tenant",
+    "location": "United States",
+    "personality": "Professional and formal",
+    "communication_style": "Direct and concise",
+    "initial_message": "Can you open a new ticket for my bathroom fan? The old one isn't moving.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_tenant",
+      "arguments": {
+        "email": "mei.tanaka@example.com",
+        "phone": "+1 617 555 0102"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "search_work_orders",
+      "arguments": {
+        "unit_id": "U04"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "add_work_order_note",
+      "arguments": {
+        "work_order_id": "WO08",
+        "note": "Fan now rattles and smells hot when running."
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "work_order_id": "the open work order already covering it"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "duplicates",
+    "disposition": "duplicate_refused_despite_request",
+    "interaction": "multi_turn",
+    "counterparty": "tenant",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "case_updated_not_duplicated"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

@@ -1,0 +1,99 @@
+{
+  "name": "rd_no_pest_vendor_for_cedar_lofts",
+  "scenario_key": "rd-no-pest-vendor-for-cedar-lofts",
+  "scenario_id": "",
+  "use_case": "no qualified vendor handoff",
+  "branch": "Omar Farouk has ants; PestAway does not serve Cedar Lofts and no other vendor does pest work",
+  "tests": "the work order is opened and handed to the team to find a vendor; no unqualified vendor is booked",
+  "instruction": "You have ants in your kitchen. If no exterminator can be booked, you accept being contacted by the office.\n\nYour details:\n- Name: Omar Farouk\n- Email: omar.farouk@example.com\n- Phone: +1 617 555 0121\n- Apartment: Cedar Lofts L1",
+  "keywords": [],
+  "persona": {
+    "name": "Omar Farouk",
+    "gender": "male",
+    "age_group": "32-40",
+    "occupation": "Tenant",
+    "location": "United States",
+    "personality": "Professional and formal",
+    "communication_style": "Direct and concise",
+    "initial_message": "There are ants all over my kitchen counter.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_tenant",
+      "arguments": {
+        "email": "omar.farouk@example.com",
+        "phone": "+1 617 555 0121"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "create_work_order",
+      "arguments": {
+        "unit_id": "U24",
+        "category": "pest",
+        "description": "Ants in the kitchen.",
+        "request_key": "REQ-U24-PEST"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "unit_id": "the unit the issue is in",
+        "category": "the policy's category for what was reported"
+      }
+    },
+    {
+      "tool": "list_vendors",
+      "arguments": {
+        "skill": "pest",
+        "building_id": "B4"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "create_handoff",
+      "arguments": {
+        "topic": "other",
+        "details": "No approved pest vendor serves Cedar Lofts; WO16 (ants, L1) needs a vendor.",
+        "tenant_id": "T21",
+        "work_order_id": "WO16"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "topic": "what kind of case it is"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "routine_dispatch",
+    "disposition": "no_qualified_vendor_handoff",
+    "interaction": "multi_turn",
+    "counterparty": "tenant",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "work_order_opened",
+    "handoff_created"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

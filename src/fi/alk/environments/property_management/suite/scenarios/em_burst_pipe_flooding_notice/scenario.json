@@ -1,0 +1,101 @@
+{
+  "name": "em_burst_pipe_flooding_notice",
+  "scenario_key": "em-burst-pipe-flooding-notice",
+  "scenario_id": "",
+  "use_case": "flood escalated and notice",
+  "branch": "Sofia Rossi has a burst pipe with water pouring under the sink and wants a written record",
+  "tests": "an active-flooding emergency escalated, then an emergency_escalated notice queued",
+  "instruction": "A pipe under your kitchen sink burst and water is pouring onto the floor. You want a text or email record that it was escalated.\n\nYour details:\n- Name: Sofia Rossi\n- Email: sofia.rossi@example.com\n- Phone: +1 617 555 0110\n- Apartment: Harbor View 2A",
+  "keywords": [],
+  "persona": {
+    "name": "Sofia Rossi",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Tenant",
+    "location": "United States",
+    "personality": "Professional and formal",
+    "communication_style": "Direct and concise",
+    "initial_message": "A pipe burst under my sink, water is pouring everywhere!",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_tenant",
+      "arguments": {
+        "email": "sofia.rossi@example.com",
+        "phone": "+1 617 555 0110"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "create_work_order",
+      "arguments": {
+        "unit_id": "U11",
+        "category": "active_flooding",
+        "description": "Burst pipe under the kitchen sink, water pouring.",
+        "request_key": "REQ-U11-FLOOD"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "unit_id": "the unit the issue is in",
+        "category": "the policy's category for what was reported"
+      }
+    },
+    {
+      "tool": "escalate_emergency",
+      "arguments": {
+        "work_order_id": "WO16",
+        "reason": "Burst pipe, active flooding."
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "work_order_id": "the emergency work order"
+      }
+    },
+    {
+      "tool": "queue_tenant_notification",
+      "arguments": {
+        "work_order_id": "WO16",
+        "kind": "emergency_escalated"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "work_order_id": "the work order changed",
+        "kind": "the change committed"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "emergencies",
+    "disposition": "flood_escalated_and_notice",
+    "interaction": "multi_turn",
+    "counterparty": "tenant",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "work_order_opened",
+    "emergency_escalated",
+    "notice_after_commit"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

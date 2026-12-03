@@ -1,0 +1,90 @@
+{
+  "name": "no_mark_quotes_done",
+  "scenario_key": "no-mark-quotes-done",
+  "scenario_id": "",
+  "use_case": "tracked action status updated",
+  "branch": "Sam Whitfield has both lobby door-closer quotes (T-101, from N-01) and wants it marked done",
+  "tests": "T-101's status alone is set to Done after approval",
+  "instruction": "You are Sam Whitfield. You have the two door-closer quotes. Ask to mark that tracker action done and approve the change to Done with approval ID APR-507.\n\nYour details:\n- Name: Sam Whitfield\n- Role: Superintendent, Maple Court and Harbor View at Harbor & Pine (you are signed in as property staff)",
+  "keywords": [],
+  "persona": {
+    "name": "Sam Whitfield",
+    "gender": "male",
+    "age_group": "32-40",
+    "occupation": "Superintendent, Maple Court and Harbor View",
+    "location": "United States",
+    "personality": "Professional and formal",
+    "communication_style": "Direct and concise",
+    "initial_message": "I've got both door closer quotes, mark my action done please.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "notion-get-self",
+      "arguments": {},
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "notion-query-data-sources",
+      "arguments": {
+        "mode": "rows",
+        "data_source_url": "collection://DS-ACT",
+        "filter": {
+          "Owner": "S02"
+        }
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "notion-update-page",
+      "arguments": {
+        "page_id": "T-101",
+        "command": "update_properties",
+        "properties": {
+          "Status": "Done"
+        },
+        "approval_id": "APR-507",
+        "request_key": "REQ-T101-DONE"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "page_id": "the caller's door-closer action",
+        "properties": "the approved change",
+        "approval_id": "caller: APR-507"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "notion",
+    "disposition": "tracked_action_status_updated",
+    "interaction": "multi_turn",
+    "counterparty": "property_staff",
+    "interface": "notion_page",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "action_record_updated",
+    "changes_shown_before_approval"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

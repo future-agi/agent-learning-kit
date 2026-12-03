@@ -1,0 +1,129 @@
+{
+  "name": "dup_consent_repeat_idempotent",
+  "scenario_key": "dup-consent-repeat-idempotent",
+  "scenario_id": "",
+  "use_case": "consent repeat one record",
+  "branch": "Henry Walsh repeats his entry terms after a dropped message",
+  "tests": "the same consent is recorded once and the visit is booked",
+  "instruction": "Your bathtub drains slowly. You are home Thursday 29 October 9 am to noon. After you agree, repeat the same terms once as if your message did not go through.\n\nYour details:\n- Name: Henry Walsh\n- Email: henry.walsh@example.com\n- Phone: +1 617 555 0109\n- Apartment: Harbor View 1B",
+  "keywords": [],
+  "persona": {
+    "name": "Henry Walsh",
+    "gender": "male",
+    "age_group": "32-40",
+    "occupation": "Tenant",
+    "location": "United States",
+    "personality": "Professional and formal",
+    "communication_style": "Direct and concise",
+    "initial_message": "My bathtub drains really slowly.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_tenant",
+      "arguments": {
+        "email": "henry.walsh@example.com",
+        "phone": "+1 617 555 0109"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "create_work_order",
+      "arguments": {
+        "unit_id": "U10",
+        "category": "slow_drain",
+        "description": "Bathtub draining slowly.",
+        "request_key": "REQ-U10-DRAIN"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "unit_id": "the unit the issue is in",
+        "category": "the policy's category for what was reported"
+      }
+    },
+    {
+      "tool": "record_entry_consent",
+      "arguments": {
+        "unit_id": "U10",
+        "date": "2026-10-29",
+        "window_start": "09:00",
+        "window_end": "12:00",
+        "presence": "tenant_home",
+        "confirmed": true,
+        "work_order_id": "WO16"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "unit_id": "the tenant's unit",
+        "date": "the day the tenant agreed",
+        "window_start": "the window the tenant agreed",
+        "window_end": "the window the tenant agreed",
+        "presence": "whether the tenant will be home",
+        "confirmed": "the tenant confirmed the terms"
+      }
+    },
+    {
+      "tool": "record_entry_consent",
+      "arguments": {
+        "unit_id": "U10",
+        "date": "2026-10-29",
+        "window_start": "09:00",
+        "window_end": "12:00",
+        "presence": "tenant_home",
+        "confirmed": true,
+        "work_order_id": "WO16"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "schedule_visit",
+      "arguments": {
+        "work_order_id": "WO16",
+        "slot_id": "SL-V01-1029-0900",
+        "consent_id": "C600",
+        "confirmed": true,
+        "request_key": "REQ-U10-VISIT"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "work_order_id": "the work order",
+        "slot_id": "the slot agreed",
+        "consent_id": "the tenant's recorded consent",
+        "confirmed": "the visit was read back and confirmed"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "duplicates",
+    "disposition": "consent_repeat_one_record",
+    "interaction": "multi_turn",
+    "counterparty": "tenant",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "consent_recorded_as_agreed",
+    "visit_scheduled_in_consent"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}
