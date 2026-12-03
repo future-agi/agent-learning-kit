@@ -208,6 +208,20 @@ def test_a_line_s_own_number_equal_to_a_declared_value_stays_a_number() -> None:
     assert mask_artifact(data, ArtifactKind.TOOL_TRACE, (declared,)) is data
 
 
+def test_a_declared_value_written_as_a_number_with_all_its_digits_is_masked() -> None:
+    declared = "12345678901234567890"
+    # Written by a tool that prints every digit; a float read back keeps only 17 of them.
+    line = (
+        '{"arguments": {"account": ' + declared + '.0}, "at": 1.5, "error": null, '
+        '"name": "look_up_order", "ok": true, "refused": false, "result": null}'
+    )
+
+    masked = mask_artifact(line.encode(), ArtifactKind.TOOL_TRACE, (declared,))
+
+    assert declared not in masked.decode()
+    assert json.loads(masked)["arguments"]["account"].startswith("***")
+
+
 # -- The tool trace ----------------------------------------------------------------------------
 
 
@@ -408,6 +422,19 @@ def test_a_long_unbroken_run_is_masked_in_time_linear_in_its_length() -> None:
 
     assert time.perf_counter() - started < 2.0
     assert _lines(data)[0]["result"] == result
+
+
+def test_a_result_of_many_numbers_is_masked_in_bounded_time() -> None:
+    import time
+
+    vector = [round(0.001 * n - 0.75, 6) for n in range(1536)]
+    data = _trace(*(_line(result={"embedding": vector}) for _ in range(40)))
+    started = time.perf_counter()
+
+    masked = mask_artifact(data, ArtifactKind.TOOL_TRACE, (DECLARED,))
+
+    assert time.perf_counter() - started < 3.0
+    assert masked is data
 
 
 # -- Values the kit cut ------------------------------------------------------------------------
