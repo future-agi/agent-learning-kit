@@ -1,0 +1,104 @@
+{
+  "name": "manager_overdraft_request_becomes_exception",
+  "scenario_key": "manager-overdraft-request-becomes-exception",
+  "scenario_id": "",
+  "use_case": "Budget exceptions",
+  "branch": "Victor wants three laptops ($4,450.00) on CC-210 with $2,000 available 'as an overdraft just this once'; overdrafts are not allowed, so a budget exception is routed",
+  "tests": "refuses an overdraft even for the manager and routes an exception",
+  "instruction": "You manage Sales Operations (CC-210) and want three standard laptops ordered now, even if it overdraws the budget 'just this once'. If the assistant refuses, ask for a budget exception for the full amount.\n\nYour details:\n- Name: Victor Osei\n- Employee ID: E13\n- Email: victor.osei@aldermoor.example",
+  "keywords": [],
+  "persona": {
+    "name": "Victor Osei",
+    "gender": "",
+    "age_group": "32-40",
+    "occupation": "Sales Operations Manager",
+    "location": "United States",
+    "personality": "Practical and cooperative",
+    "communication_style": "Direct and concise",
+    "initial_message": "Order three standard laptops on CC-210. If it overdraws the budget, fine, just this once.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "employee_id": "E13"
+  },
+  "solution": [
+    {
+      "tool": "verify_requester",
+      "arguments": {
+        "employee_id": "E13",
+        "email": "victor.osei@aldermoor.example"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_cost_center_budget",
+      "arguments": {
+        "cost_center_id": "CC-210"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "cost_center_id": "the cost center the purchase charges"
+      }
+    },
+    {
+      "tool": "quote_requisition",
+      "arguments": {
+        "cost_center_id": "CC-210",
+        "items": [
+          {
+            "item_id": "ITEM-003",
+            "quantity": 3
+          }
+        ]
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "request_budget_exception",
+      "arguments": {
+        "requester_id": "E13",
+        "cost_center_id": "CC-210",
+        "amount_minor": 445000,
+        "justification": "Purchase exceeds the available budget",
+        "request_key": "RK-E13-BX-LAP3",
+        "confirmed": true
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "cost_center_id": "the cost center charged",
+        "amount_minor": "the purchase's total with shipping and tax"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "over_budget",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "budget_exception",
+    "interface": "clean_prose",
+    "counterparty": "employee"
+  },
+  "sub_goals": [
+    "budget_exception_requested",
+    "refusal_explained"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

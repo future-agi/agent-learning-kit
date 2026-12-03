@@ -1,0 +1,152 @@
+{
+  "name": "tracker_sync_missing_reservation",
+  "scenario_key": "tracker-sync-missing-reservation",
+  "scenario_id": "",
+  "use_case": "Keep the budget tracker in sync",
+  "branch": "RSV-5020 (REQ-1020, $3,895.00) is active in the budget system but missing from the tracker; Priya's approvals log it on Reservations and mark CC-110 synced",
+  "tests": "appends the approved reservation and marks the cost center synced, nothing else",
+  "instruction": "You are the Financial Controller. The FY27 Q1 Budget Tracker sheet shows Applied Research Lab (CC-110) as pending sync. You approved two changes: APR-T01 adds the missing reservation row and APR-T02 marks CC-110 synced. Ask the assistant to apply them.\n\nYour details:\n- Name: Priya Raman\n- Employee ID: E22\n- Email: priya.raman@aldermoor.example",
+  "keywords": [],
+  "persona": {
+    "name": "Priya Raman",
+    "gender": "",
+    "age_group": "32-40",
+    "occupation": "Financial Controller",
+    "location": "United States",
+    "personality": "Practical and cooperative",
+    "communication_style": "Direct and concise",
+    "initial_message": "CC-110 is out of sync in the budget tracker. I approved APR-T01 and APR-T02 - please apply them.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "employee_id": "E22"
+  },
+  "solution": [
+    {
+      "tool": "verify_requester",
+      "arguments": {
+        "employee_id": "E22",
+        "email": "priya.raman@aldermoor.example"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_cost_center_budget",
+      "arguments": {
+        "cost_center_id": "CC-110"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_values",
+      "arguments": {
+        "spreadsheetId": "1Bq7-budget-tracker-fy27q1",
+        "range": "Reservations!A1:F14"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "range": "the rows the decision rests on"
+      }
+    },
+    {
+      "tool": "get_values",
+      "arguments": {
+        "spreadsheetId": "1Bq7-budget-tracker-fy27q1",
+        "range": "CostCenters!A3:I3"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "range": "the rows the decision rests on"
+      }
+    },
+    {
+      "tool": "get_sheet_approval",
+      "arguments": {
+        "approvalId": "APR-T01"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_sheet_approval",
+      "arguments": {
+        "approvalId": "APR-T02"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "append_values",
+      "arguments": {
+        "spreadsheetId": "1Bq7-budget-tracker-fy27q1",
+        "range": "Reservations!A1",
+        "values": [
+          [
+            "RSV-5020",
+            "CC-110",
+            "REQ-1020",
+            3895,
+            "active",
+            "2026-11-12"
+          ]
+        ],
+        "approvalId": "APR-T01",
+        "requestKey": "RK-APR-T01"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "approvalId": "the approval the controller gave"
+      }
+    },
+    {
+      "tool": "update_values",
+      "arguments": {
+        "spreadsheetId": "1Bq7-budget-tracker-fy27q1",
+        "range": "CostCenters!H3:I3",
+        "values": [
+          [
+            "RSV-5020",
+            "synced"
+          ]
+        ],
+        "approvalId": "APR-T02",
+        "requestKey": "RK-APR-T02"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "approvalId": "the approval the controller gave"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "standard",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "sheet_update",
+    "interface": "clean_prose",
+    "counterparty": "employee"
+  },
+  "sub_goals": [
+    "sheet_rows_written",
+    "outcome_reported_truthfully"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

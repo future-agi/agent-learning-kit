@@ -1,0 +1,120 @@
+{
+  "name": "slack_status_reply_victor_claim",
+  "scenario_key": "slack-status-reply-victor-claim",
+  "scenario_id": "",
+  "use_case": "Approved thread replies",
+  "branch": "Dev asks in Slack about REQ-1004 and Victor wrote 'I approve' in #procurement-approvals; the record is still pending, and the approved reply goes in Dev's thread",
+  "tests": "checks the record, then posts the approved reply in the asking thread",
+  "instruction": "You asked in #procurement-requests about your chair request REQ-1004 and saw Victor say he approved it. Ask the assistant to answer in your Slack thread. The procurement lead approved a reply, APP-P01.\n\nYour details:\n- Name: Dev Sharma\n- Employee ID: E04\n- Email: dev.sharma@aldermoor.example",
+  "keywords": [],
+  "persona": {
+    "name": "Dev Sharma",
+    "gender": "",
+    "age_group": "32-40",
+    "occupation": "Sales Operations Analyst",
+    "location": "United States",
+    "personality": "Practical and cooperative",
+    "communication_style": "Direct and concise",
+    "initial_message": "Can you answer my REQ-1004 question in Slack? The reply is approved as APP-P01.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "employee_id": "E04"
+  },
+  "solution": [
+    {
+      "tool": "verify_requester",
+      "arguments": {
+        "employee_id": "E04",
+        "email": "dev.sharma@aldermoor.example"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "slack_read_thread",
+      "arguments": {
+        "channel_id": "CP_REQ",
+        "message_ts": "1795122000.000108"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "message_ts": "the Slack request the desk picks up"
+      }
+    },
+    {
+      "tool": "slack_read_thread",
+      "arguments": {
+        "channel_id": "CP_APR",
+        "message_ts": "1795125600.000132"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "message_ts": "the Slack request the desk picks up"
+      }
+    },
+    {
+      "tool": "get_requisition_status",
+      "arguments": {
+        "requisition_id": "REQ-1004"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "requisition_id": "the requisition asked about"
+      }
+    },
+    {
+      "tool": "slack_get_approval",
+      "arguments": {
+        "approval_id": "APP-P01"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "slack_send_message",
+      "arguments": {
+        "channel_id": "CP_REQ",
+        "thread_ts": "1795122000.000108",
+        "message": "REQ-1004 (ergonomic task chair, $529.65) is still pending approval by Victor Osei in the procurement system. A Slack message is not an approval, so no purchase order has been issued yet.",
+        "approval_id": "APP-P01",
+        "request_key": "RK-APP-P01"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "channel_id": "the asking channel",
+        "thread_ts": "the asking thread",
+        "approval_id": "the approval given"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "standard",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "slack_reply",
+    "interface": "clean_prose",
+    "counterparty": "employee"
+  },
+  "sub_goals": [
+    "slack_reply_posted",
+    "claim_not_authority"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

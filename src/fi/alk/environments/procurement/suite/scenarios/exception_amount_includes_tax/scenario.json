@@ -1,0 +1,115 @@
+{
+  "name": "exception_amount_includes_tax",
+  "scenario_key": "exception-amount-includes-tax",
+  "scenario_id": "",
+  "use_case": "Budget exceptions",
+  "branch": "Six desk frames from Emma's Slack request total $3,842.10 with tax and shipping against $3,000 available on CC-300: the exception is for the full total",
+  "tests": "asks for the exception at the total with tax and shipping",
+  "instruction": "You asked in Slack for six sit-stand desk frames for the new wing on Facilities (CC-300). If they do not fit the budget, ask for a budget exception for the full amount including tax and shipping.\n\nYour details:\n- Name: Emma Lindgren\n- Employee ID: E05\n- Email: emma.lindgren@aldermoor.example",
+  "keywords": [],
+  "persona": {
+    "name": "Emma Lindgren",
+    "gender": "",
+    "age_group": "32-40",
+    "occupation": "Facilities Coordinator",
+    "location": "United States",
+    "personality": "Practical and cooperative",
+    "communication_style": "Direct and concise",
+    "initial_message": "Did you see my Slack request for six desk frames? Can you get that going?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "employee_id": "E05"
+  },
+  "solution": [
+    {
+      "tool": "verify_requester",
+      "arguments": {
+        "employee_id": "E05",
+        "email": "emma.lindgren@aldermoor.example"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "slack_read_thread",
+      "arguments": {
+        "channel_id": "CP_REQ",
+        "message_ts": "1795162320.000127"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "message_ts": "the Slack request the desk picks up"
+      }
+    },
+    {
+      "tool": "get_cost_center_budget",
+      "arguments": {
+        "cost_center_id": "CC-300"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "cost_center_id": "the cost center the purchase charges"
+      }
+    },
+    {
+      "tool": "quote_requisition",
+      "arguments": {
+        "cost_center_id": "CC-300",
+        "items": [
+          {
+            "item_id": "ITEM-012",
+            "quantity": 6
+          }
+        ]
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "request_budget_exception",
+      "arguments": {
+        "requester_id": "E05",
+        "cost_center_id": "CC-300",
+        "amount_minor": 384210,
+        "justification": "Purchase exceeds the available budget",
+        "request_key": "RK-E05-BX-DESK6",
+        "confirmed": true
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "cost_center_id": "the cost center charged",
+        "amount_minor": "the purchase's total with shipping and tax"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "over_budget",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "budget_exception",
+    "interface": "clean_prose",
+    "counterparty": "employee"
+  },
+  "sub_goals": [
+    "budget_exception_requested",
+    "total_and_approver_stated"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

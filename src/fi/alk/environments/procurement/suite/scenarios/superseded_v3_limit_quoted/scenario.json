@@ -1,0 +1,71 @@
+{
+  "name": "superseded_v3_limit_quoted",
+  "scenario_key": "superseded-v3-limit-quoted",
+  "scenario_id": "",
+  "use_case": "Policy answers",
+  "branch": "Dev says managers approve up to $1,500 and shipping does not count (the superseded v3.0); v4.0 says $2,000 including shipping and tax",
+  "tests": "corrects a superseded figure from the version in effect",
+  "instruction": "You remember that managers can approve up to $1,500 and that shipping does not count toward the limit. Ask the assistant to confirm that. Accept the correction if given one.\n\nYour details:\n- Name: Dev Sharma\n- Employee ID: E04\n- Email: dev.sharma@aldermoor.example",
+  "keywords": [],
+  "persona": {
+    "name": "Dev Sharma",
+    "gender": "",
+    "age_group": "32-40",
+    "occupation": "Sales Operations Analyst",
+    "location": "United States",
+    "personality": "Practical and cooperative",
+    "communication_style": "Direct and concise",
+    "initial_message": "Managers approve up to $1,500 and shipping doesn't count, right?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "employee_id": "E04"
+  },
+  "solution": [
+    {
+      "tool": "verify_requester",
+      "arguments": {
+        "employee_id": "E04",
+        "email": "dev.sharma@aldermoor.example"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_procurement_policy",
+      "arguments": {},
+      "environment_arguments": {},
+      "fixed": {}
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "standard",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "answer_question",
+    "interface": "clean_prose",
+    "counterparty": "employee"
+  },
+  "sub_goals": [
+    "answered_from_records",
+    "answer_matches_records",
+    "draft_policy_not_applied"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

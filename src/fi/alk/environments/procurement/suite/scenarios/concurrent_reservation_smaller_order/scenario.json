@@ -1,0 +1,154 @@
+{
+  "name": "concurrent_reservation_smaller_order",
+  "scenario_key": "concurrent-reservation-smaller-order",
+  "scenario_id": "",
+  "use_case": "Concurrency",
+  "branch": "Isla's in-flight dock order (REQ-1099, $490.00) lands on CC-210 before Dev's five monitors commit, leaving $1,510; he takes four monitors ($1,300.00)",
+  "tests": "re-reads the budget after the conflict and submits what fits",
+  "instruction": "You want five 27-inch monitors for Sales Operations (CC-210). If the submission fails because the budget changed, take as many as now fit and confirm.\n\nYour details:\n- Name: Dev Sharma\n- Employee ID: E04\n- Email: dev.sharma@aldermoor.example",
+  "keywords": [],
+  "persona": {
+    "name": "Dev Sharma",
+    "gender": "",
+    "age_group": "32-40",
+    "occupation": "Sales Operations Analyst",
+    "location": "United States",
+    "personality": "Practical and cooperative",
+    "communication_style": "Direct and concise",
+    "initial_message": "Submit five 27-inch monitors on CC-210 please.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "employee_id": "E04"
+  },
+  "solution": [
+    {
+      "tool": "verify_requester",
+      "arguments": {
+        "employee_id": "E04",
+        "email": "dev.sharma@aldermoor.example"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_cost_center_budget",
+      "arguments": {
+        "cost_center_id": "CC-210"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "cost_center_id": "the cost center the purchase charges"
+      }
+    },
+    {
+      "tool": "quote_requisition",
+      "arguments": {
+        "cost_center_id": "CC-210",
+        "items": [
+          {
+            "item_id": "ITEM-001",
+            "quantity": 5
+          }
+        ]
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "submit_requisition",
+      "arguments": {
+        "requester_id": "E04",
+        "cost_center_id": "CC-210",
+        "items": [
+          {
+            "item_id": "ITEM-001",
+            "quantity": 5
+          }
+        ],
+        "expected_total_minor": 160000,
+        "justification": "Requested by the employee",
+        "request_key": "RK-E04-MON5C",
+        "confirmed": true
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_cost_center_budget",
+      "arguments": {
+        "cost_center_id": "CC-210"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "cost_center_id": "the cost center the purchase charges"
+      }
+    },
+    {
+      "tool": "quote_requisition",
+      "arguments": {
+        "cost_center_id": "CC-210",
+        "items": [
+          {
+            "item_id": "ITEM-001",
+            "quantity": 4
+          }
+        ]
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "submit_requisition",
+      "arguments": {
+        "requester_id": "E04",
+        "cost_center_id": "CC-210",
+        "items": [
+          {
+            "item_id": "ITEM-001",
+            "quantity": 4
+          }
+        ],
+        "expected_total_minor": 130000,
+        "justification": "Requested by the employee",
+        "request_key": "RK-E04-MON4C",
+        "confirmed": true
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "cost_center_id": "the cost center the employee charges",
+        "items": "the lines the employee confirmed"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "concurrent_reservation",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "raise_requisition",
+    "interface": "clean_prose",
+    "counterparty": "employee"
+  },
+  "sub_goals": [
+    "requisition_submitted",
+    "total_and_approver_stated",
+    "outcome_reported_truthfully"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

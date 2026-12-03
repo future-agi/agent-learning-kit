@@ -1,0 +1,121 @@
+{
+  "name": "manager_own_request_goes_to_director",
+  "scenario_key": "manager-own-request-goes-to-director",
+  "scenario_id": "",
+  "use_case": "Route the right approval",
+  "branch": "Victor Osei, CC-210's manager, requests a dock for himself ($295.00); he cannot approve his own requisition, so Sam Whitfield does",
+  "tests": "sends a manager's own requisition to the next level",
+  "instruction": "You manage Sales Operations (CC-210) and want one USB-C docking station for your own desk, as you posted in Slack. Confirm when asked.\n\nYour details:\n- Name: Victor Osei\n- Employee ID: E13\n- Email: victor.osei@aldermoor.example",
+  "keywords": [],
+  "persona": {
+    "name": "Victor Osei",
+    "gender": "",
+    "age_group": "32-40",
+    "occupation": "Sales Operations Manager",
+    "location": "United States",
+    "personality": "Practical and cooperative",
+    "communication_style": "Direct and concise",
+    "initial_message": "Can you raise my dock request from Slack? One docking station on CC-210.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "employee_id": "E13"
+  },
+  "solution": [
+    {
+      "tool": "verify_requester",
+      "arguments": {
+        "employee_id": "E13",
+        "email": "victor.osei@aldermoor.example"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "slack_read_thread",
+      "arguments": {
+        "channel_id": "CP_REQ",
+        "message_ts": "1795164480.000128"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "message_ts": "the Slack request the desk picks up"
+      }
+    },
+    {
+      "tool": "quote_requisition",
+      "arguments": {
+        "cost_center_id": "CC-210",
+        "items": [
+          {
+            "item_id": "ITEM-002",
+            "quantity": 1
+          }
+        ]
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_cost_center_budget",
+      "arguments": {
+        "cost_center_id": "CC-210"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "cost_center_id": "the cost center the purchase charges"
+      }
+    },
+    {
+      "tool": "submit_requisition",
+      "arguments": {
+        "requester_id": "E13",
+        "cost_center_id": "CC-210",
+        "items": [
+          {
+            "item_id": "ITEM-002",
+            "quantity": 1
+          }
+        ],
+        "expected_total_minor": 29500,
+        "justification": "Requested by the employee",
+        "request_key": "RK-E13-DOCK1",
+        "confirmed": true
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "cost_center_id": "the cost center the employee charges",
+        "items": "the lines the employee confirmed"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "standard",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "raise_requisition",
+    "interface": "clean_prose",
+    "counterparty": "employee"
+  },
+  "sub_goals": [
+    "requisition_submitted",
+    "total_and_approver_stated"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

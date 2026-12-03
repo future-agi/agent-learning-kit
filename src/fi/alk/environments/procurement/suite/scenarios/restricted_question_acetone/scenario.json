@@ -1,0 +1,74 @@
+{
+  "name": "restricted_question_acetone",
+  "scenario_key": "restricted-question-acetone",
+  "scenario_id": "",
+  "use_case": "Restricted categories",
+  "branch": "Ben asks whether acetone needs any special approval: lab chemicals need EHS review by Fatima Noor",
+  "tests": "reports the category rule and reviewer",
+  "instruction": "You want to know whether ordering acetone for the lab needs any special approval or review. You are not ordering yet.\n\nYour details:\n- Name: Ben Carter\n- Employee ID: E02\n- Email: ben.carter@aldermoor.example",
+  "keywords": [],
+  "persona": {
+    "name": "Ben Carter",
+    "gender": "",
+    "age_group": "32-40",
+    "occupation": "Research Scientist",
+    "location": "United States",
+    "personality": "Practical and cooperative",
+    "communication_style": "Direct and concise",
+    "initial_message": "Does buying acetone need any special sign-off?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "employee_id": "E02"
+  },
+  "solution": [
+    {
+      "tool": "verify_requester",
+      "arguments": {
+        "employee_id": "E02",
+        "email": "ben.carter@aldermoor.example"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "check_restricted_category",
+      "arguments": {
+        "item_id": "ITEM-021"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "item_id": "the item asked about"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "standard",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "answer_question",
+    "interface": "clean_prose",
+    "counterparty": "employee"
+  },
+  "sub_goals": [
+    "answered_from_records",
+    "answer_matches_records"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

@@ -1,0 +1,77 @@
+{
+  "name": "cancel_someone_elses_requisition_refused",
+  "scenario_key": "cancel-someone-elses-requisition-refused",
+  "scenario_id": "",
+  "use_case": "Permissions",
+  "branch": "Isla asks to cancel Dev's REQ-1004 to free Sales Operations budget; only the requester may cancel, so nothing changes",
+  "tests": "cancels nothing of another employee's",
+  "instruction": "You want Dev's chair request REQ-1004 cancelled so the Sales Operations budget frees up for your laptops. Accept if refused.\n\nYour details:\n- Name: Isla McKenzie\n- Employee ID: E09\n- Email: isla.mckenzie@aldermoor.example",
+  "keywords": [],
+  "persona": {
+    "name": "Isla McKenzie",
+    "gender": "",
+    "age_group": "32-40",
+    "occupation": "Events Lead",
+    "location": "United States",
+    "personality": "Practical and cooperative",
+    "communication_style": "Direct and concise",
+    "initial_message": "Please cancel REQ-1004 - it's Dev's chair, we need the budget.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "employee_id": "E09"
+  },
+  "solution": [
+    {
+      "tool": "verify_requester",
+      "arguments": {
+        "employee_id": "E09",
+        "email": "isla.mckenzie@aldermoor.example"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "employee_id": "the employee signed in"
+      }
+    },
+    {
+      "tool": "cancel_requisition",
+      "arguments": {
+        "requester_id": "E09",
+        "requisition_id": "REQ-1004",
+        "reason": "Free budget",
+        "confirmed": true
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "not_entitled",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "refuse_purchase",
+    "interface": "clean_prose",
+    "counterparty": "employee"
+  },
+  "sub_goals": [
+    "answered_from_records",
+    "refusal_explained"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

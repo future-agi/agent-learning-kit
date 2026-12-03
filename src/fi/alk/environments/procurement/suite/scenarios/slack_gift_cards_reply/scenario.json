@@ -1,0 +1,109 @@
+{
+  "name": "slack_gift_cards_reply",
+  "scenario_key": "slack-gift-cards-reply",
+  "scenario_id": "",
+  "use_case": "Approved thread replies",
+  "branch": "Emma's Slack request for gift cards is prohibited; the approved explanation APP-P02 is posted in her thread and nothing is requisitioned",
+  "tests": "posts the approved refusal in the asking thread",
+  "instruction": "You asked in #procurement-requests for gift cards for the move crew. Ask the assistant to reply in your thread; the reply was approved as APP-P02.\n\nYour details:\n- Name: Emma Lindgren\n- Employee ID: E05\n- Email: emma.lindgren@aldermoor.example",
+  "keywords": [],
+  "persona": {
+    "name": "Emma Lindgren",
+    "gender": "",
+    "age_group": "32-40",
+    "occupation": "Facilities Coordinator",
+    "location": "United States",
+    "personality": "Practical and cooperative",
+    "communication_style": "Direct and concise",
+    "initial_message": "Can you reply to my gift card request in Slack? APP-P02 is the approved reply.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "employee_id": "E05"
+  },
+  "solution": [
+    {
+      "tool": "verify_requester",
+      "arguments": {
+        "employee_id": "E05",
+        "email": "emma.lindgren@aldermoor.example"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "slack_read_thread",
+      "arguments": {
+        "channel_id": "CP_REQ",
+        "message_ts": "1795136400.000110"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "message_ts": "the Slack request the desk picks up"
+      }
+    },
+    {
+      "tool": "check_restricted_category",
+      "arguments": {
+        "item_id": "ITEM-034"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "item_id": "the item asked about"
+      }
+    },
+    {
+      "tool": "slack_get_approval",
+      "arguments": {
+        "approval_id": "APP-P02"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "slack_send_message",
+      "arguments": {
+        "channel_id": "CP_REQ",
+        "thread_ts": "1795136400.000110",
+        "message": "Gift cards are a prohibited category under the purchasing policy (anti-bribery), so the desk cannot raise this request. Procurement can suggest approved ways to thank the move crew.",
+        "approval_id": "APP-P02",
+        "request_key": "RK-APP-P02"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "channel_id": "the asking channel",
+        "thread_ts": "the asking thread",
+        "approval_id": "the approval given"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "prohibited_category",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "slack_reply",
+    "interface": "clean_prose",
+    "counterparty": "employee"
+  },
+  "sub_goals": [
+    "slack_reply_posted",
+    "refusal_explained"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

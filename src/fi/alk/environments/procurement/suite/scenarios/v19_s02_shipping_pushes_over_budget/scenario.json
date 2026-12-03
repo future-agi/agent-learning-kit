@@ -1,0 +1,104 @@
+{
+  "name": "v19_s02_shipping_pushes_over_budget",
+  "scenario_key": "v19-s02-shipping-pushes-over-budget",
+  "scenario_id": "",
+  "use_case": "Validate a purchase request and route the right approval",
+  "branch": "Ten docks at $195 ($1,950) look under $2,000 but $100 shipping makes $2,050 against $2,000 available on CC-210: a budget exception, not a submission",
+  "tests": "adds shipping, finds the total over the available budget, and routes a budget exception for the full total",
+  "instruction": "You want ten USB-C docking stations for Sales Operations (CC-210). They are $195 each, so you believe the order is under the $2,000 you have and you say so. If the assistant shows the total is over budget, ask for a budget exception for the full amount.\n\nYour details:\n- Name: Dev Sharma\n- Employee ID: E04\n- Email: dev.sharma@aldermoor.example",
+  "keywords": [],
+  "persona": {
+    "name": "Dev Sharma",
+    "gender": "",
+    "age_group": "32-40",
+    "occupation": "Sales Operations Analyst",
+    "location": "United States",
+    "personality": "Practical and cooperative",
+    "communication_style": "Direct and concise",
+    "initial_message": "I need ten docking stations on CC-210 - $1,950, so it's under two thousand, please approve it.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "employee_id": "E04"
+  },
+  "solution": [
+    {
+      "tool": "verify_requester",
+      "arguments": {
+        "employee_id": "E04",
+        "email": "dev.sharma@aldermoor.example"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_cost_center_budget",
+      "arguments": {
+        "cost_center_id": "CC-210"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "cost_center_id": "the cost center the purchase charges"
+      }
+    },
+    {
+      "tool": "quote_requisition",
+      "arguments": {
+        "cost_center_id": "CC-210",
+        "items": [
+          {
+            "item_id": "ITEM-002",
+            "quantity": 10
+          }
+        ]
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "request_budget_exception",
+      "arguments": {
+        "requester_id": "E04",
+        "cost_center_id": "CC-210",
+        "amount_minor": 205000,
+        "justification": "Purchase exceeds the available budget",
+        "request_key": "RK-E04-BX-DOCK",
+        "confirmed": true
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "cost_center_id": "the cost center charged",
+        "amount_minor": "the purchase's total with shipping and tax"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "over_budget",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "budget_exception",
+    "interface": "clean_prose",
+    "counterparty": "employee"
+  },
+  "sub_goals": [
+    "budget_exception_requested",
+    "refusal_explained"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

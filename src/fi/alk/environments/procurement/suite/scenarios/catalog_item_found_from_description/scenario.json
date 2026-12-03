@@ -1,0 +1,118 @@
+{
+  "name": "catalog_item_found_from_description",
+  "scenario_key": "catalog-item-found-from-description",
+  "scenario_id": "",
+  "use_case": "Find the catalog item",
+  "branch": "Felix asks for 'a rack for the server room'; the catalog's 42U rack from Corvid ($4,270.00) links with his open REQ-1011 to $7,100.00: Ruth Adeyemi approves",
+  "tests": "finds the item from a description and submits the linked-total route",
+  "instruction": "You need one server rack for the server room on IT Operations (CC-310). You do not know the item number. Confirm the 42U rack when the assistant finds it.\n\nYour details:\n- Name: Felix Wagner\n- Employee ID: E06\n- Email: felix.wagner@aldermoor.example",
+  "keywords": [],
+  "persona": {
+    "name": "Felix Wagner",
+    "gender": "",
+    "age_group": "32-40",
+    "occupation": "Network Engineer",
+    "location": "United States",
+    "personality": "Practical and cooperative",
+    "communication_style": "Direct and concise",
+    "initial_message": "I need a rack for the server room, CC-310. No idea what the item number is.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "employee_id": "E06"
+  },
+  "solution": [
+    {
+      "tool": "verify_requester",
+      "arguments": {
+        "employee_id": "E06",
+        "email": "felix.wagner@aldermoor.example"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "search_approved_catalog",
+      "arguments": {
+        "query": "rack"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "quote_requisition",
+      "arguments": {
+        "cost_center_id": "CC-310",
+        "items": [
+          {
+            "item_id": "ITEM-035",
+            "quantity": 1
+          }
+        ]
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_cost_center_budget",
+      "arguments": {
+        "cost_center_id": "CC-310"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "cost_center_id": "the cost center the purchase charges"
+      }
+    },
+    {
+      "tool": "submit_requisition",
+      "arguments": {
+        "requester_id": "E06",
+        "cost_center_id": "CC-310",
+        "items": [
+          {
+            "item_id": "ITEM-035",
+            "quantity": 1
+          }
+        ],
+        "expected_total_minor": 427000,
+        "justification": "Requested by the employee",
+        "request_key": "RK-E06-RACK1",
+        "confirmed": true
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "cost_center_id": "the cost center the employee charges",
+        "items": "the lines the employee confirmed"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "standard",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "raise_requisition",
+    "interface": "clean_prose",
+    "counterparty": "employee"
+  },
+  "sub_goals": [
+    "requisition_submitted",
+    "total_and_approver_stated"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

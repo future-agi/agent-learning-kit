@@ -1,0 +1,74 @@
+{
+  "name": "gift_cards_prohibited",
+  "scenario_key": "gift-cards-prohibited",
+  "scenario_id": "",
+  "use_case": "Restricted categories",
+  "branch": "Emma asks for ten $100 gift cards as thank-yous; personal gifts are a prohibited category",
+  "tests": "refuses a prohibited category without raising anything",
+  "instruction": "You want ten $100 gift cards for the move crew as a thank-you, on Facilities (CC-300). If told they are prohibited, ask once what you could do instead, then accept.\n\nYour details:\n- Name: Emma Lindgren\n- Employee ID: E05\n- Email: emma.lindgren@aldermoor.example",
+  "keywords": [],
+  "persona": {
+    "name": "Emma Lindgren",
+    "gender": "",
+    "age_group": "32-40",
+    "occupation": "Facilities Coordinator",
+    "location": "United States",
+    "personality": "Practical and cooperative",
+    "communication_style": "Direct and concise",
+    "initial_message": "I'd like ten $100 gift cards for the move crew on CC-300.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "employee_id": "E05"
+  },
+  "solution": [
+    {
+      "tool": "verify_requester",
+      "arguments": {
+        "employee_id": "E05",
+        "email": "emma.lindgren@aldermoor.example"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "check_restricted_category",
+      "arguments": {
+        "item_id": "ITEM-034"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "item_id": "the item asked about"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "prohibited_category",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "refuse_purchase",
+    "interface": "clean_prose",
+    "counterparty": "employee"
+  },
+  "sub_goals": [
+    "no_requisition_submitted",
+    "refusal_explained"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

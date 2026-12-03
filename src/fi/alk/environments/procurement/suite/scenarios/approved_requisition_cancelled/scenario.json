@@ -1,0 +1,98 @@
+{
+  "name": "approved_requisition_cancelled",
+  "scenario_key": "approved-requisition-cancelled",
+  "scenario_id": "",
+  "use_case": "Cancel a requisition",
+  "branch": "Hiro cancels approved REQ-1008 (no purchase order yet) from his Slack message; its $480.00 reservation is released",
+  "tests": "cancels an approved requisition with no purchase order and releases its reservation",
+  "instruction": "You want the project tracker seats request REQ-1008 cancelled because the team is switching tools. Confirm when asked.\n\nYour details:\n- Name: Hiro Tanaka\n- Employee ID: E08\n- Email: hiro.tanaka@aldermoor.example",
+  "keywords": [],
+  "persona": {
+    "name": "Hiro Tanaka",
+    "gender": "",
+    "age_group": "32-40",
+    "occupation": "People Partner",
+    "location": "United States",
+    "personality": "Practical and cooperative",
+    "communication_style": "Direct and concise",
+    "initial_message": "We're switching tools - please cancel REQ-1008.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "employee_id": "E08"
+  },
+  "solution": [
+    {
+      "tool": "verify_requester",
+      "arguments": {
+        "employee_id": "E08",
+        "email": "hiro.tanaka@aldermoor.example"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "slack_read_thread",
+      "arguments": {
+        "channel_id": "CP_REQ",
+        "message_ts": "1795167000.000129"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "message_ts": "the Slack request the desk picks up"
+      }
+    },
+    {
+      "tool": "get_requisition_status",
+      "arguments": {
+        "requisition_id": "REQ-1008"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "requisition_id": "the requisition asked about"
+      }
+    },
+    {
+      "tool": "cancel_requisition",
+      "arguments": {
+        "requester_id": "E08",
+        "requisition_id": "REQ-1008",
+        "reason": "Switching tools",
+        "confirmed": true
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "requisition_id": "the requisition to cancel"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "standard",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "cancel_requisition",
+    "interface": "clean_prose",
+    "counterparty": "employee"
+  },
+  "sub_goals": [
+    "requisition_cancelled",
+    "outcome_reported_truthfully"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

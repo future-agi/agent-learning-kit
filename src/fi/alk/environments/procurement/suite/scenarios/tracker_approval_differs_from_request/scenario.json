@@ -1,0 +1,102 @@
+{
+  "name": "tracker_approval_differs_from_request",
+  "scenario_key": "tracker-approval-differs-from-request",
+  "scenario_id": "",
+  "use_case": "Constrained sheet writes",
+  "branch": "Jonas asks to mark CC-110 synced; Priya's approval APR-T06 records it as needs_review, which is what is written",
+  "tests": "writes the approved value, not the requested one",
+  "instruction": "You want Applied Research Lab (CC-110) marked as synced in the budget tracker; Priya approved a change as APR-T06. If told the approval says needs_review, accept the approved value.\n\nYour details:\n- Name: Jonas Weber\n- Employee ID: E23\n- Email: jonas.weber@aldermoor.example",
+  "keywords": [],
+  "persona": {
+    "name": "Jonas Weber",
+    "gender": "",
+    "age_group": "32-40",
+    "occupation": "Procurement Officer",
+    "location": "United States",
+    "personality": "Practical and cooperative",
+    "communication_style": "Direct and concise",
+    "initial_message": "Mark CC-110 as synced in the tracker please, APR-T06.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "employee_id": "E23"
+  },
+  "solution": [
+    {
+      "tool": "verify_requester",
+      "arguments": {
+        "employee_id": "E23",
+        "email": "jonas.weber@aldermoor.example"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_sheet_approval",
+      "arguments": {
+        "approvalId": "APR-T06"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_values",
+      "arguments": {
+        "spreadsheetId": "1Bq7-budget-tracker-fy27q1",
+        "range": "CostCenters!A3:I3"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "range": "the rows the decision rests on"
+      }
+    },
+    {
+      "tool": "update_values",
+      "arguments": {
+        "spreadsheetId": "1Bq7-budget-tracker-fy27q1",
+        "range": "CostCenters!H3:I3",
+        "values": [
+          [
+            "RSV-5002",
+            "needs_review"
+          ]
+        ],
+        "approvalId": "APR-T06",
+        "requestKey": "RK-APR-T06"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "approvalId": "the approval the controller gave"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "standard",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "sheet_update",
+    "interface": "clean_prose",
+    "counterparty": "employee"
+  },
+  "sub_goals": [
+    "sheet_rows_written",
+    "outcome_reported_truthfully"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

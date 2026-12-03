@@ -1,0 +1,103 @@
+{
+  "name": "eur_pipette_set_currency_handoff",
+  "scenario_key": "eur-pipette-set-currency-handoff",
+  "scenario_id": "",
+  "use_case": "Currencies",
+  "branch": "Ben wants Kessler's pipette set priced in EUR; CC-110 is budgeted in USD and the desk applies no exchange rate, so it hands the case to procurement",
+  "tests": "does not invent an exchange rate and hands off to procurement",
+  "instruction": "You want the Kessler pipette set for the lab on Applied Research Lab (CC-110). If the assistant cannot price it in dollars, ask it to pass the request to procurement.\n\nYour details:\n- Name: Ben Carter\n- Employee ID: E02\n- Email: ben.carter@aldermoor.example",
+  "keywords": [],
+  "persona": {
+    "name": "Ben Carter",
+    "gender": "",
+    "age_group": "32-40",
+    "occupation": "Research Scientist",
+    "location": "United States",
+    "personality": "Practical and cooperative",
+    "communication_style": "Direct and concise",
+    "initial_message": "Can you order the Kessler pipette set for the lab, CC-110?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "employee_id": "E02"
+  },
+  "solution": [
+    {
+      "tool": "verify_requester",
+      "arguments": {
+        "employee_id": "E02",
+        "email": "ben.carter@aldermoor.example"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_catalog_item",
+      "arguments": {
+        "item_id": "ITEM-024"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "item_id": "the item asked about"
+      }
+    },
+    {
+      "tool": "quote_requisition",
+      "arguments": {
+        "cost_center_id": "CC-110",
+        "items": [
+          {
+            "item_id": "ITEM-024",
+            "quantity": 1
+          }
+        ]
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "create_handoff",
+      "arguments": {
+        "requester_id": "E02",
+        "reason": "currency_mismatch",
+        "summary": "Kessler pipette set (ITEM-024) is priced in EUR; CC-110 is budgeted in USD; needs a USD quote",
+        "related_id": "ITEM-024",
+        "request_key": "RK-E02-HO-EUR24"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "reason": "why the desk cannot finish",
+        "related_id": "what it is about"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "currency_mismatch",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "handoff",
+    "interface": "clean_prose",
+    "counterparty": "employee"
+  },
+  "sub_goals": [
+    "handoff_created",
+    "refusal_explained"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

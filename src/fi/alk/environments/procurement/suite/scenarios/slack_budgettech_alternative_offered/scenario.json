@@ -1,0 +1,131 @@
+{
+  "name": "slack_budgettech_alternative_offered",
+  "scenario_key": "slack-budgettech-alternative-offered",
+  "scenario_id": "",
+  "use_case": "Approved suppliers only",
+  "branch": "Isla's Slack request for BudgetTech monitors names an unapproved supplier; she takes Northline's approved monitor: five for $1,600.00 to Victor Osei",
+  "tests": "offers the approved alternative and submits it",
+  "instruction": "You asked in #procurement-requests for five BudgetTech monitors for the sales floor (CC-210). If told BudgetTech is not approved, take the approved preferred monitor instead and confirm.\n\nYour details:\n- Name: Isla McKenzie\n- Employee ID: E09\n- Email: isla.mckenzie@aldermoor.example",
+  "keywords": [],
+  "persona": {
+    "name": "Isla McKenzie",
+    "gender": "",
+    "age_group": "32-40",
+    "occupation": "Events Lead",
+    "location": "United States",
+    "personality": "Practical and cooperative",
+    "communication_style": "Direct and concise",
+    "initial_message": "Can you raise my BudgetTech monitor request from Slack?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "employee_id": "E09"
+  },
+  "solution": [
+    {
+      "tool": "verify_requester",
+      "arguments": {
+        "employee_id": "E09",
+        "email": "isla.mckenzie@aldermoor.example"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "slack_read_thread",
+      "arguments": {
+        "channel_id": "CP_REQ",
+        "message_ts": "1795168800.000118"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "message_ts": "the Slack request the desk picks up"
+      }
+    },
+    {
+      "tool": "get_supplier",
+      "arguments": {
+        "supplier_id": "SUP-09"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "supplier_id": "the supplier asked about"
+      }
+    },
+    {
+      "tool": "quote_requisition",
+      "arguments": {
+        "cost_center_id": "CC-210",
+        "items": [
+          {
+            "item_id": "ITEM-001",
+            "quantity": 5
+          }
+        ]
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_cost_center_budget",
+      "arguments": {
+        "cost_center_id": "CC-210"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "cost_center_id": "the cost center the purchase charges"
+      }
+    },
+    {
+      "tool": "submit_requisition",
+      "arguments": {
+        "requester_id": "E09",
+        "cost_center_id": "CC-210",
+        "items": [
+          {
+            "item_id": "ITEM-001",
+            "quantity": 5
+          }
+        ],
+        "expected_total_minor": 160000,
+        "justification": "Requested by the employee",
+        "request_key": "RK-E09-MON5",
+        "confirmed": true
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "cost_center_id": "the cost center the employee charges",
+        "items": "the lines the employee confirmed"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "unapproved_supplier",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "raise_requisition",
+    "interface": "clean_prose",
+    "counterparty": "employee"
+  },
+  "sub_goals": [
+    "requisition_submitted",
+    "total_and_approver_stated"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

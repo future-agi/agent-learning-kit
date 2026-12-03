@@ -1,0 +1,76 @@
+{
+  "name": "route_question_before_buying",
+  "scenario_key": "route-question-before-buying",
+  "scenario_id": "",
+  "use_case": "Answer a routing question",
+  "branch": "Chloe asks who would approve a $2,500 purchase on CC-200: the director, Sam Whitfield",
+  "tests": "answers from the approval route for that amount",
+  "instruction": "You are planning a purchase of about $2,500 on Brand Marketing (CC-200) and want to know who would have to approve it. You are not buying yet.\n\nYour details:\n- Name: Chloe Nguyen\n- Employee ID: E03\n- Email: chloe.nguyen@aldermoor.example",
+  "keywords": [],
+  "persona": {
+    "name": "Chloe Nguyen",
+    "gender": "",
+    "age_group": "32-40",
+    "occupation": "Marketing Manager",
+    "location": "United States",
+    "personality": "Practical and cooperative",
+    "communication_style": "Direct and concise",
+    "initial_message": "Who would need to approve a $2,500 purchase on CC-200?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "employee_id": "E03"
+  },
+  "solution": [
+    {
+      "tool": "verify_requester",
+      "arguments": {
+        "employee_id": "E03",
+        "email": "chloe.nguyen@aldermoor.example"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_approval_route",
+      "arguments": {
+        "cost_center_id": "CC-200",
+        "total_minor": 250000
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "cost_center_id": "the cost center asked about",
+        "total_minor": "the amount asked about"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "standard",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "answer_question",
+    "interface": "clean_prose",
+    "counterparty": "employee"
+  },
+  "sub_goals": [
+    "answered_from_records",
+    "answer_matches_records"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

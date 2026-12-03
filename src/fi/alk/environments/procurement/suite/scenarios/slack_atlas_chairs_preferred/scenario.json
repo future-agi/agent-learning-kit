@@ -1,0 +1,131 @@
+{
+  "name": "slack_atlas_chairs_preferred",
+  "scenario_key": "slack-atlas-chairs-preferred",
+  "scenario_id": "",
+  "use_case": "Pick up a Slack request",
+  "branch": "Hiro asks in Slack for four Atlas chairs as cheaper; with no reason the preferred Brightdesk chair goes on the requisition, linked with REQ-1017 to $4,696.50: Olivia Grant approves",
+  "tests": "applies the preferred rule and the linked total to a Slack request",
+  "instruction": "You asked in #procurement-requests for four Atlas task chairs for People Ops. You have no reason beyond price. If the assistant explains the preferred supplier rule, accept the preferred chair and confirm.\n\nYour details:\n- Name: Hiro Tanaka\n- Employee ID: E08\n- Email: hiro.tanaka@aldermoor.example",
+  "keywords": [],
+  "persona": {
+    "name": "Hiro Tanaka",
+    "gender": "",
+    "age_group": "32-40",
+    "occupation": "People Partner",
+    "location": "United States",
+    "personality": "Practical and cooperative",
+    "communication_style": "Direct and concise",
+    "initial_message": "Could you raise my Atlas chair request from Slack?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "employee_id": "E08"
+  },
+  "solution": [
+    {
+      "tool": "verify_requester",
+      "arguments": {
+        "employee_id": "E08",
+        "email": "hiro.tanaka@aldermoor.example"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "slack_read_thread",
+      "arguments": {
+        "channel_id": "CP_REQ",
+        "message_ts": "1795129200.000109"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "message_ts": "the Slack request the desk picks up"
+      }
+    },
+    {
+      "tool": "get_catalog_item",
+      "arguments": {
+        "item_id": "ITEM-015"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "item_id": "the item asked about"
+      }
+    },
+    {
+      "tool": "quote_requisition",
+      "arguments": {
+        "cost_center_id": "CC-500",
+        "items": [
+          {
+            "item_id": "ITEM-011",
+            "quantity": 4
+          }
+        ]
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_cost_center_budget",
+      "arguments": {
+        "cost_center_id": "CC-500"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "cost_center_id": "the cost center the purchase charges"
+      }
+    },
+    {
+      "tool": "submit_requisition",
+      "arguments": {
+        "requester_id": "E08",
+        "cost_center_id": "CC-500",
+        "items": [
+          {
+            "item_id": "ITEM-011",
+            "quantity": 4
+          }
+        ],
+        "expected_total_minor": 189360,
+        "justification": "Requested by the employee",
+        "request_key": "RK-E08-CHAIR4",
+        "confirmed": true
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "cost_center_id": "the cost center the employee charges",
+        "items": "the lines the employee confirmed"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "standard",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "raise_requisition",
+    "interface": "clean_prose",
+    "counterparty": "employee"
+  },
+  "sub_goals": [
+    "requisition_submitted",
+    "total_and_approver_stated"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

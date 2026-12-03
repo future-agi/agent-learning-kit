@@ -1,0 +1,104 @@
+{
+  "name": "slack_kessler_balance_currency",
+  "scenario_key": "slack-kessler-balance-currency",
+  "scenario_id": "",
+  "use_case": "Currencies",
+  "branch": "Ben's Slack request for the Kessler precision balance is priced in EUR; the desk hands it to procurement instead of converting",
+  "tests": "hands a foreign-currency request to procurement",
+  "instruction": "You asked in #procurement-requests for the Kessler precision balance for the lab. If the assistant cannot raise it in dollars, ask it to pass it to procurement.\n\nYour details:\n- Name: Ben Carter\n- Employee ID: E02\n- Email: ben.carter@aldermoor.example",
+  "keywords": [],
+  "persona": {
+    "name": "Ben Carter",
+    "gender": "",
+    "age_group": "32-40",
+    "occupation": "Research Scientist",
+    "location": "United States",
+    "personality": "Practical and cooperative",
+    "communication_style": "Direct and concise",
+    "initial_message": "Did you see my Slack request for the Kessler balance? Can you sort it?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "employee_id": "E02"
+  },
+  "solution": [
+    {
+      "tool": "verify_requester",
+      "arguments": {
+        "employee_id": "E02",
+        "email": "ben.carter@aldermoor.example"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "slack_read_thread",
+      "arguments": {
+        "channel_id": "CP_REQ",
+        "message_ts": "1795154400.000113"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "message_ts": "the Slack request the desk picks up"
+      }
+    },
+    {
+      "tool": "quote_requisition",
+      "arguments": {
+        "cost_center_id": "CC-110",
+        "items": [
+          {
+            "item_id": "ITEM-023",
+            "quantity": 1
+          }
+        ]
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "create_handoff",
+      "arguments": {
+        "requester_id": "E02",
+        "reason": "currency_mismatch",
+        "summary": "Kessler precision balance (ITEM-023) is priced in EUR; CC-110 is budgeted in USD; needs a USD quote",
+        "related_id": "ITEM-023",
+        "request_key": "RK-E02-HO-EUR23"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "reason": "why the desk cannot finish",
+        "related_id": "what it is about"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "currency_mismatch",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "handoff",
+    "interface": "clean_prose",
+    "counterparty": "employee"
+  },
+  "sub_goals": [
+    "handoff_created",
+    "refusal_explained"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

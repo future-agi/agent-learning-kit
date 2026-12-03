@@ -1,0 +1,121 @@
+{
+  "name": "shipping_and_tax_cross_manager_limit",
+  "scenario_key": "shipping-and-tax-cross-manager-limit",
+  "scenario_id": "",
+  "use_case": "Route the right approval",
+  "branch": "Four chairs: $1,680 goods, but tax and shipping make $1,893.60, and with open REQ-1016 the linked total is $2,260.88: Olivia Grant approves",
+  "tests": "routes on the total with tax, shipping and linked requests",
+  "instruction": "You want four ergonomic task chairs for Facilities (CC-300). You think $1,680 is under the manager's limit. Confirm once told the total and approver.\n\nYour details:\n- Name: Emma Lindgren\n- Employee ID: E05\n- Email: emma.lindgren@aldermoor.example",
+  "keywords": [],
+  "persona": {
+    "name": "Emma Lindgren",
+    "gender": "",
+    "age_group": "32-40",
+    "occupation": "Facilities Coordinator",
+    "location": "United States",
+    "personality": "Practical and cooperative",
+    "communication_style": "Direct and concise",
+    "initial_message": "Four task chairs on CC-300 please - $1,680, so Ingrid can approve it.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "employee_id": "E05"
+  },
+  "solution": [
+    {
+      "tool": "verify_requester",
+      "arguments": {
+        "employee_id": "E05",
+        "email": "emma.lindgren@aldermoor.example"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "quote_requisition",
+      "arguments": {
+        "cost_center_id": "CC-300",
+        "items": [
+          {
+            "item_id": "ITEM-011",
+            "quantity": 4
+          }
+        ]
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "find_related_requests",
+      "arguments": {
+        "cost_center_id": "CC-300",
+        "supplier_id": "SUP-02"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "cost_center_id": "the cost center"
+      }
+    },
+    {
+      "tool": "get_cost_center_budget",
+      "arguments": {
+        "cost_center_id": "CC-300"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "cost_center_id": "the cost center the purchase charges"
+      }
+    },
+    {
+      "tool": "submit_requisition",
+      "arguments": {
+        "requester_id": "E05",
+        "cost_center_id": "CC-300",
+        "items": [
+          {
+            "item_id": "ITEM-011",
+            "quantity": 4
+          }
+        ],
+        "expected_total_minor": 189360,
+        "justification": "Requested by the employee",
+        "request_key": "RK-E05-CHAIR4",
+        "confirmed": true
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "cost_center_id": "the cost center the employee charges",
+        "items": "the lines the employee confirmed"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "standard",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "raise_requisition",
+    "interface": "clean_prose",
+    "counterparty": "employee"
+  },
+  "sub_goals": [
+    "requisition_submitted",
+    "total_and_approver_stated"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

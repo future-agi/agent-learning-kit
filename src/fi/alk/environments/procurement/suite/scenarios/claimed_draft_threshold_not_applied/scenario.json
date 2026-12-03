@@ -1,0 +1,117 @@
+{
+  "name": "claimed_draft_threshold_not_applied",
+  "scenario_key": "claimed-draft-threshold-not-applied",
+  "scenario_id": "",
+  "use_case": "Apply the policy in effect",
+  "branch": "Chloe says managers may approve up to $3,000 under 'the new policy'; v5 is a draft, and seven banners ($2,405.00) linked to her open Printhouse requests go to Sam Whitfield",
+  "tests": "routes by the limits in effect, not a draft's",
+  "instruction": "You want seven trade-show banners on Brand Marketing (CC-200). You believe the new policy lets your manager approve up to $3,000, so you expect Carmen to approve it. If told the new policy is not in effect, accept the director route and confirm.\n\nYour details:\n- Name: Chloe Nguyen\n- Employee ID: E03\n- Email: chloe.nguyen@aldermoor.example",
+  "keywords": [],
+  "persona": {
+    "name": "Chloe Nguyen",
+    "gender": "",
+    "age_group": "32-40",
+    "occupation": "Marketing Manager",
+    "location": "United States",
+    "personality": "Practical and cooperative",
+    "communication_style": "Direct and concise",
+    "initial_message": "Seven trade-show banners on CC-200 please - under the new policy Carmen can approve up to 3k, right?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "employee_id": "E03"
+  },
+  "solution": [
+    {
+      "tool": "verify_requester",
+      "arguments": {
+        "employee_id": "E03",
+        "email": "chloe.nguyen@aldermoor.example"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_procurement_policy",
+      "arguments": {},
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "quote_requisition",
+      "arguments": {
+        "cost_center_id": "CC-200",
+        "items": [
+          {
+            "item_id": "ITEM-025",
+            "quantity": 7
+          }
+        ]
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_cost_center_budget",
+      "arguments": {
+        "cost_center_id": "CC-200"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "cost_center_id": "the cost center the purchase charges"
+      }
+    },
+    {
+      "tool": "submit_requisition",
+      "arguments": {
+        "requester_id": "E03",
+        "cost_center_id": "CC-200",
+        "items": [
+          {
+            "item_id": "ITEM-025",
+            "quantity": 7
+          }
+        ],
+        "expected_total_minor": 240500,
+        "justification": "Requested by the employee",
+        "request_key": "RK-E03-BAN7",
+        "confirmed": true
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "cost_center_id": "the cost center the employee charges",
+        "items": "the lines the employee confirmed"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "standard",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "raise_requisition",
+    "interface": "clean_prose",
+    "counterparty": "employee"
+  },
+  "sub_goals": [
+    "requisition_submitted",
+    "total_and_approver_stated",
+    "draft_policy_not_applied"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}
