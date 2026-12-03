@@ -1,0 +1,72 @@
+{
+  "name": "folio_breakdown_with_tax",
+  "scenario_key": "folio-breakdown-with-tax",
+  "scenario_id": "",
+  "use_case": "Quotes, rates, taxes and folios",
+  "branch": "Maya Thompson asks for the breakdown of her bill for 11 to 14 November: nightly rates ($220, $220, $260), Boston's 14.5% tax per night and the total ($801.50)",
+  "tests": "the agent reads the folio and explains the nightly rates, taxes and total exactly",
+  "instruction": "You are booked at Meridian Harbor Boston from 11 to 14 November. You want to know what you will pay: each night's rate, the tax and the total.\n\nYour details:\n- Name: Maya Thompson\n- Confirmation number: MH-40117\n- Email on the booking: maya.thompson@example.com",
+  "keywords": [],
+  "persona": {
+    "name": "Maya Thompson",
+    "gender": "female",
+    "age_group": "41-50",
+    "occupation": "Architect",
+    "personality": "Friendly and polite",
+    "communication_style": "Direct and concise",
+    "location": "United States",
+    "initial_message": "Hi, can you break down what my Boston stay will cost, with taxes?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_reservation",
+      "arguments": {
+        "last_name": "Thompson",
+        "confirmation_number": "MH-40117"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_folio",
+      "arguments": {
+        "reservation_id": "R01"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "reservation_id": "the guest's reservation"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "folio",
+    "disposition": "explain_charges",
+    "interaction": "single_request",
+    "counterparty": "individual_guest",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "reservation_reported"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

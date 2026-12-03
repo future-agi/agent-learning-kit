@@ -1,0 +1,88 @@
+{
+  "name": "arrive_tonight_same_day_change",
+  "scenario_key": "arrive-tonight-same-day-change",
+  "scenario_id": "",
+  "use_case": "Quotes, rates, taxes and folios",
+  "branch": "Sofia Marino (MH-40335, Boston, 10 to 12 November) wants to arrive tonight, 9 November, instead; a Deluxe King is free tonight, so the earlier arrival is quoted and committed",
+  "tests": "the agent allows a same-day arrival change (not a past date), quotes the added night and commits after acceptance",
+  "instruction": "You are booked at Meridian Harbor Boston from tomorrow, 10 November. Your plans changed and you would like to arrive tonight, 9 November, instead, keeping your departure. Accept the quoted price.\n\nYour details:\n- Name: Sofia Marino\n- Confirmation number: MH-40335\n- Email on the booking: sofia.marino@example.com",
+  "keywords": [],
+  "persona": {
+    "name": "Sofia Marino",
+    "gender": "female",
+    "age_group": "25-31",
+    "occupation": "Designer",
+    "personality": "Friendly and polite",
+    "communication_style": "Direct and concise",
+    "location": "United States",
+    "initial_message": "Hi, could I check in to Boston tonight instead of tomorrow?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_reservation",
+      "arguments": {
+        "last_name": "Marino",
+        "confirmation_number": "MH-40335"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "quote_stay_change",
+      "arguments": {
+        "reservation_id": "R03",
+        "new_check_in": "2026-11-09"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "reservation_id": "the guest's reservation",
+        "new_check_in": "the change the guest asked for"
+      }
+    },
+    {
+      "tool": "modify_reservation",
+      "arguments": {
+        "reservation_id": "R03",
+        "quote_id": "Q600",
+        "confirmed": true,
+        "request_key": "REQ-R03-CHG"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "reservation_id": "the guest's reservation",
+        "confirmed": "the guest accepted the quote"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "change_dates",
+    "disposition": "same_day",
+    "interaction": "confirmation",
+    "counterparty": "individual_guest",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "stay_changed_as_quoted"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

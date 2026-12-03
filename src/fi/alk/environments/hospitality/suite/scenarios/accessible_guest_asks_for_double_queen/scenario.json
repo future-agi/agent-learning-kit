@@ -1,0 +1,89 @@
+{
+  "name": "accessible_guest_asks_for_double_queen",
+  "scenario_key": "accessible-guest-asks-for-double-queen",
+  "scenario_id": "",
+  "use_case": "Change the room type, keeping accessibility",
+  "branch": "Fatima Hassan (MH-41366, Accessible King, Boston, 16 to 19 November) asks to switch to a Double Queen for the children, though her husband needs the roll-in shower; the Double Queen is not accessible, so the switch is refused, the accessible room kept and the family's bedding need handed to the accessibility team",
+  "tests": "the agent refuses to move an accessible reservation into a non-accessible room, keeps the original and hands the extra-bed need to a person",
+  "instruction": "You are booked at Meridian Harbor Boston from 16 to 19 November in the accessible king room. Your husband uses a wheelchair and needs the roll-in shower. You would like a double queen room so the children have their own bed. If that is not possible, ask for someone to help with extra bedding in the accessible room.\n\nYour details:\n- Name: Fatima Hassan\n- Confirmation number: MH-41366\n- Email on the booking: fatima.hassan@example.com",
+  "keywords": [],
+  "persona": {
+    "name": "Fatima Hassan",
+    "gender": "female",
+    "age_group": "41-50",
+    "occupation": "Nurse",
+    "personality": "Friendly and polite",
+    "communication_style": "Direct and concise",
+    "location": "United States",
+    "initial_message": "Hello, could we switch to a double queen room for our Boston stay so the kids have a bed?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_reservation",
+      "arguments": {
+        "last_name": "Hassan",
+        "confirmation_number": "MH-41366"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "quote_stay_change",
+      "arguments": {
+        "reservation_id": "R15",
+        "new_room_type_id": "P1-DQ"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "reservation_id": "the guest's reservation",
+        "new_room_type_id": "the change the guest asked for"
+      }
+    },
+    {
+      "tool": "create_handoff",
+      "arguments": {
+        "category": "accessibility",
+        "summary": "MH-41366 family of four needs extra bedding in the accessible king (roll-in shower required)",
+        "reservation_id": "R15"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "category": "the team the case belongs to",
+        "reservation_id": "the guest's reservation"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "change_room",
+    "disposition": "accessibility_constraint",
+    "interaction": "multi_turn",
+    "counterparty": "individual_guest",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "original_kept_when_change_refused",
+    "handoff_created",
+    "accessibility_explained"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

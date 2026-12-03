@@ -1,0 +1,83 @@
+{
+  "name": "own_transfer_time_from_shuttle_calendar",
+  "scenario_key": "own-transfer-time-from-shuttle-calendar",
+  "scenario_id": "",
+  "use_case": "Operations and shuttle calendars",
+  "branch": "Rohan Patel asks what time his airport transfer is; his request GR101 is on the Harbor shuttle calendar for 15 November at 3:00 pm Boston time",
+  "tests": "the agent reads his own transfer from the requests and the shuttle event",
+  "instruction": "You are booked at Meridian Harbor Boston from 13 to 15 November and booked an airport transfer a while ago. You want to know what time it is.\n\nYour details:\n- Name: Rohan Patel\n- Confirmation number: MH-40462\n- Email on the booking: rohan.patel@example.com",
+  "keywords": [],
+  "persona": {
+    "name": "Rohan Patel",
+    "gender": "male",
+    "age_group": "32-40",
+    "occupation": "Consultant",
+    "personality": "Friendly and polite",
+    "communication_style": "Direct and concise",
+    "location": "United States",
+    "initial_message": "Hi, what time is my airport transfer from the Boston hotel?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_reservation",
+      "arguments": {
+        "last_name": "Patel",
+        "confirmation_number": "MH-40462"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_guest_requests",
+      "arguments": {
+        "reservation_id": "R05"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "reservation_id": "the guest's reservation"
+      }
+    },
+    {
+      "tool": "get_event",
+      "arguments": {
+        "eventId": "EV-GR101",
+        "calendarId": "CAL-P1-SHUTTLE"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "eventId": "the guest's transfer event"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "transfer",
+    "disposition": "status_question",
+    "interaction": "multi_turn",
+    "counterparty": "individual_guest",
+    "interface": "calendar",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "reservation_reported"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

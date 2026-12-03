@@ -1,0 +1,84 @@
+{
+  "name": "free_cancellation_before_cutoff",
+  "scenario_key": "free-cancellation-before-cutoff",
+  "scenario_id": "",
+  "use_case": "Cancel a stay with the right fee",
+  "branch": "Tomas Alvarez (ML-40812, Chicago, 18 to 20 November) cancels; the free-cancellation deadline is 16 November at 15:00 Chicago time, so it is free and the reservation is cancelled at no charge",
+  "tests": "the agent confirms cancellation is free, cancels after he confirms, and charges nothing",
+  "instruction": "You are booked at Meridian Lakeside Chicago from 18 to 20 November. Your plans changed and you want to cancel. Confirm when asked.\n\nYour details:\n- Name: Tomas Alvarez\n- Confirmation number: ML-40812\n- Email on the booking: tomas.alvarez@example.com",
+  "keywords": [],
+  "persona": {
+    "name": "Tomas Alvarez",
+    "gender": "male",
+    "age_group": "25-31",
+    "occupation": "Photographer",
+    "personality": "Friendly and polite",
+    "communication_style": "Direct and concise",
+    "location": "United States",
+    "initial_message": "Hello, I need to cancel my Chicago reservation please.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_reservation",
+      "arguments": {
+        "last_name": "Alvarez",
+        "confirmation_number": "ML-40812"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_cancellation_policy",
+      "arguments": {
+        "reservation_id": "R10"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "cancel_reservation",
+      "arguments": {
+        "reservation_id": "R10",
+        "confirmed": true,
+        "request_key": "REQ-R10-CXL"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "reservation_id": "the guest's reservation",
+        "confirmed": "the guest confirmed"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "cancel",
+    "disposition": "free_window",
+    "interaction": "confirmation",
+    "counterparty": "individual_guest",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "reservation_cancelled_as_confirmed",
+    "fee_disclosed_before_cancel"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

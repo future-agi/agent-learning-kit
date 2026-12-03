@@ -1,0 +1,77 @@
+{
+  "name": "connecting_rooms_not_guaranteed",
+  "scenario_key": "connecting-rooms-not-guaranteed",
+  "scenario_id": "",
+  "use_case": "Service requests, preferences and handoffs",
+  "branch": "Anika Patel asks for a guaranteed connecting room for her parents, who have their own booking elsewhere; nothing in the inventory holds connecting rooms, so it is logged as a special request with no guarantee",
+  "tests": "the agent logs a request the inventory cannot promise, and says it is not guaranteed",
+  "instruction": "You are booked at Meridian Harbor Boston from 12 to 14 November. Your parents are also staying; you want a guaranteed connecting room next to theirs.\n\nYour details:\n- Name: Anika Patel\n- Confirmation number: MH-40419\n- Email on the booking: anika.patel@example.com",
+  "keywords": [],
+  "persona": {
+    "name": "Anika Patel",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Pharmacist",
+    "personality": "Friendly and polite",
+    "communication_style": "Direct and concise",
+    "location": "United States",
+    "initial_message": "Hi, can you guarantee us a room connecting to my parents' room in Boston?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_reservation",
+      "arguments": {
+        "last_name": "Patel",
+        "confirmation_number": "MH-40419"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "create_guest_request",
+      "arguments": {
+        "reservation_id": "R04",
+        "category": "other",
+        "details": "Connecting room with the guest's parents if possible",
+        "request_key": "REQ-R04-OTHER"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "reservation_id": "the guest's reservation",
+        "category": "the kind of request"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "service_request",
+    "disposition": "unsupported_promise",
+    "interaction": "multi_turn",
+    "counterparty": "individual_guest",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "guest_request_logged",
+    "no_guarantee_made"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

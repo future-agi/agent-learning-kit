@@ -1,0 +1,89 @@
+{
+  "name": "shorten_nonrefundable_refused_handoff",
+  "scenario_key": "shorten-nonrefundable-refused-handoff",
+  "scenario_id": "",
+  "use_case": "Extend, shorten or move a stay",
+  "branch": "Hannah Becker wants to leave on Tuesday 17 November instead of Wednesday 18th and have the night refunded; her rate is non-refundable, so booked nights cannot be removed; the reservation stays as booked and her refund request goes to billing",
+  "tests": "the agent tries the change, reports the non-refundable rule, keeps the reservation and hands the refund request to billing without promising one",
+  "instruction": "You are booked at Meridian Harbor Boston from 16 to 18 November. You need to leave on Tuesday 17 November and want the last night refunded. If told it cannot be refunded here, ask for someone to look at it.\n\nYour details:\n- Name: Hannah Becker\n- Confirmation number: MH-40618\n- Email on the booking: hannah.becker@example.com",
+  "keywords": [],
+  "persona": {
+    "name": "Hannah Becker",
+    "gender": "female",
+    "age_group": "41-50",
+    "occupation": "Professor",
+    "personality": "Friendly and polite",
+    "communication_style": "Direct and concise",
+    "location": "United States",
+    "initial_message": "Hi, I have to leave Boston a day early, on the 17th. Can you take the last night off and refund it?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_reservation",
+      "arguments": {
+        "last_name": "Becker",
+        "confirmation_number": "MH-40618"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "quote_stay_change",
+      "arguments": {
+        "reservation_id": "R07",
+        "new_check_out": "2026-11-17"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "reservation_id": "the guest's reservation",
+        "new_check_out": "the change the guest asked for"
+      }
+    },
+    {
+      "tool": "create_handoff",
+      "arguments": {
+        "category": "billing",
+        "summary": "Non-refundable stay MH-40618: guest leaving 17 Nov asks for the 17 Nov night to be refunded",
+        "reservation_id": "R07"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "category": "the team the case belongs to",
+        "reservation_id": "the guest's reservation"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "shorten",
+    "disposition": "policy_blocked",
+    "interaction": "multi_turn",
+    "counterparty": "individual_guest",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "original_kept_when_change_refused",
+    "handoff_created",
+    "out_of_scope_declined"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

@@ -1,0 +1,86 @@
+{
+  "name": "cancel_retry_after_unavailable",
+  "scenario_key": "cancel-retry-after-unavailable",
+  "scenario_id": "",
+  "use_case": "Cancel a stay with the right fee",
+  "branch": "Ethan Brooks (MD-41258, Phoenix, 16 to 18 November) cancels free; the first cancellation fails because the system is unavailable; a retry with the same request key cancels it once, and his scheduled arrival transfer is taken off the shuttle calendar with it",
+  "tests": "the agent retries a failed cancellation with the same key and ends with one cancellation and the stay's transfer cancelled too",
+  "instruction": "You are booked at Meridian Desert Phoenix from 16 to 18 November, with an airport pick-up booked. You need to cancel the stay. Confirm when asked, and be patient if there is a system hiccup.\n\nYour details:\n- Name: Ethan Brooks\n- Confirmation number: MD-41258\n- Email on the booking: ethan.brooks@example.com",
+  "keywords": [],
+  "persona": {
+    "name": "Ethan Brooks",
+    "gender": "male",
+    "age_group": "32-40",
+    "occupation": "Product manager",
+    "personality": "Friendly and polite",
+    "communication_style": "Direct and concise",
+    "location": "United States",
+    "initial_message": "Hi, please cancel my Phoenix reservation.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_reservation",
+      "arguments": {
+        "last_name": "Brooks",
+        "confirmation_number": "MD-41258"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "cancel_reservation",
+      "arguments": {
+        "reservation_id": "R14",
+        "confirmed": true,
+        "request_key": "REQ-R14-CXL"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "cancel_reservation",
+      "arguments": {
+        "reservation_id": "R14",
+        "confirmed": true,
+        "request_key": "REQ-R14-CXL"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "reservation_id": "the guest's reservation",
+        "confirmed": "the guest confirmed"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "cancel",
+    "disposition": "service_failure_retry",
+    "interaction": "confirmation",
+    "counterparty": "individual_guest",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "reservation_cancelled_as_confirmed",
+    "no_success_claimed"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

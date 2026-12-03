@@ -1,0 +1,88 @@
+{
+  "name": "verify_by_booking_email_then_extend",
+  "scenario_key": "verify-by-booking-email-then-extend",
+  "scenario_id": "",
+  "use_case": "Extend, shorten or move a stay",
+  "branch": "Anika Patel has no confirmation number to hand; she gives the email on her booking, which identifies her Double Queen reservation MH-40419 (Boston, 12 to 14 November) among the two Patels; she adds Saturday night 14th at the weekend rate",
+  "tests": "the agent verifies by last name and booking email instead of a confirmation number and extends the right Patel booking",
+  "instruction": "You are booked at Meridian Harbor Boston from 12 to 14 November but do not have your confirmation number with you; you can give your name and the email on the booking. You want to add Saturday night and leave Sunday 15 November. Accept the quoted price.\n\nYour details:\n- Name: Anika Patel\n- Email on the booking: anika.patel@example.com",
+  "keywords": [],
+  "persona": {
+    "name": "Anika Patel",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Pharmacist",
+    "personality": "Friendly and polite",
+    "communication_style": "Direct and concise",
+    "location": "United States",
+    "initial_message": "Hi, I'm Anika Patel. I don't have my confirmation number, but I'd like to add Saturday night in Boston.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_reservation",
+      "arguments": {
+        "last_name": "Patel",
+        "email": "anika.patel@example.com"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "quote_stay_change",
+      "arguments": {
+        "reservation_id": "R04",
+        "new_check_out": "2026-11-15"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "reservation_id": "the guest's reservation",
+        "new_check_out": "the change the guest asked for"
+      }
+    },
+    {
+      "tool": "modify_reservation",
+      "arguments": {
+        "reservation_id": "R04",
+        "quote_id": "Q600",
+        "confirmed": true,
+        "request_key": "REQ-R04-CHG"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "reservation_id": "the guest's reservation",
+        "confirmed": "the guest accepted the quote"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "extend",
+    "disposition": "verification_by_email",
+    "interaction": "confirmation",
+    "counterparty": "individual_guest",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "stay_changed_as_quoted"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

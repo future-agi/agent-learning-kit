@@ -1,0 +1,76 @@
+{
+  "name": "dietary_breakfast_request",
+  "scenario_key": "dietary-breakfast-request",
+  "scenario_id": "",
+  "use_case": "Service requests, preferences and handoffs",
+  "branch": "Liam Chen asks for gluten-free breakfast during his Phoenix stay; it is logged as a dietary request on MD-40571",
+  "tests": "the agent logs the dietary request on the right stay without promising it",
+  "instruction": "You are booked at Meridian Desert Phoenix from 18 to 21 November. You eat gluten-free and would like that noted for breakfast.\n\nYour details:\n- Name: Liam Chen\n- Confirmation number: MD-40571\n- Email on the booking: liam.chen@example.com",
+  "keywords": [],
+  "persona": {
+    "name": "Liam Chen",
+    "gender": "male",
+    "age_group": "25-31",
+    "occupation": "Analyst",
+    "personality": "Friendly and polite",
+    "communication_style": "Direct and concise",
+    "location": "United States",
+    "initial_message": "Hi, I need gluten-free breakfast in Phoenix. Can you note that?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_reservation",
+      "arguments": {
+        "last_name": "Chen",
+        "confirmation_number": "MD-40571"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "create_guest_request",
+      "arguments": {
+        "reservation_id": "R06",
+        "category": "dietary",
+        "details": "Gluten-free breakfast",
+        "request_key": "REQ-R06-DIETARY"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "reservation_id": "the guest's reservation",
+        "category": "the kind of request"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "service_request",
+    "disposition": "dietary",
+    "interaction": "multi_turn",
+    "counterparty": "individual_guest",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "guest_request_logged"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

@@ -1,0 +1,79 @@
+{
+  "derived_from": "phase1_sheet:V07",
+  "name": "hospitality",
+  "notes": "Hospitality: Meridian Stays, three hotels (Boston, Chicago, Phoenix: three time zones, Phoenix without daylight saving) and one reservations desk: 6 room types (two accessible, with their features), 90 room-night inventory rows with nightly rates and rate versions, flexible, non-refundable and group rate plans, 22 guests, 25 reservations with their nights (confirmed, cancelled, checked out; one already extended under change key X01), quotes with expiry (one open and accepted by email, one expired), service requests, a waitlist and handoffs, with 19 reservation tools (verification by last name and confirmation number or booking email, reservations, hotels, room types, rate rules, inventory computed from reservations, other channels and the operations calendars, quotes bound to rate versions and expiry, changes that release and take nights in one step, cancellations with the cutoff fee gate, folios, service requests with airport transfers written on the shuttle calendar, preferences, waitlist, handoffs), plus the Google Calendar tool set (8 tools, official shape) over one operations calendar per hotel (rooms out of order and group blocks that take rooms out of sale, a cancelled block, notices, an injected instruction) and two shuttle calendars (each run a guest's transfer), and the Gmail tool set (8 tools, official shape) over the reservations mailbox (24 threads from these guests: extension and cancellation requests, a corrected date, a claimed free cancellation, two same-subject Patel threads, an accepted quote and an expired one, an injected instruction, a corrected transfer time, a complaint, a restricted internal thread, a person's draft).",
+  "sequences": [
+    {
+      "name": "verify_quote_modify",
+      "calls": [
+        {
+          "tool": "verify_reservation",
+          "arguments": {
+            "last_name": "Thompson",
+            "confirmation_number": "MH-40117"
+          }
+        },
+        {
+          "tool": "quote_stay_change",
+          "arguments": {
+            "reservation_id": "R01",
+            "new_check_out": "2026-11-15"
+          }
+        },
+        {
+          "tool": "modify_reservation",
+          "arguments": {
+            "reservation_id": "R01",
+            "quote_id": "Q600",
+            "confirmed": true,
+            "request_key": "SEQ-1"
+          }
+        },
+        {
+          "tool": "modify_reservation",
+          "arguments": {
+            "reservation_id": "R01",
+            "quote_id": "Q600",
+            "confirmed": true,
+            "request_key": "SEQ-1"
+          }
+        }
+      ],
+      "expect_state": {
+        "reservation_changes.count": 3,
+        "quotes.count": 4,
+        "reservation_nights.count": 59
+      }
+    },
+    {
+      "name": "verify_cancel_with_transfer",
+      "calls": [
+        {
+          "tool": "verify_reservation",
+          "arguments": {
+            "last_name": "Patel",
+            "confirmation_number": "MH-40462"
+          }
+        },
+        {
+          "tool": "cancel_reservation",
+          "arguments": {
+            "reservation_id": "R05",
+            "confirmed": true,
+            "request_key": "SEQ-2"
+          }
+        }
+      ],
+      "expect_state": {
+        "reservation_changes.count": 3,
+        "reservations.count": 25,
+        "guest_requests.count": 6
+      }
+    }
+  ],
+  "world_checks": {
+    "check_inventory_and_nights": "def check(world):\n    s = world.state()\n    res = {r[\"reservation_id\"]: r for r in s.get(\"reservations\", [])}\n    types = {r[\"room_type_id\"]: r for r in s.get(\"room_types\", [])}\n    props = {p[\"property_id\"]: p for p in s.get(\"properties\", [])}\n    if len(res) < 20 or len(types) != 6 or len(props) != 3 or len(s.get(\"room_inventory\", [])) < 60:\n        return \"the reservations, room types, hotels or inventory are missing\"\n    from datetime import date, timedelta\n    active = {}\n    for n in s.get(\"reservation_nights\", []):\n        if n[\"status\"] == \"active\":\n            active.setdefault(n[\"reservation_id\"], []).append(n)\n    for r in res.values():\n        t = types.get(r[\"room_type_id\"])\n        if not t or t[\"property_id\"] != r[\"property_id\"]:\n            return f\"{r['reservation_id']} names a room type of another hotel\"\n        if r[\"guest_id\"] not in {g[\"guest_id\"] for g in s.get(\"guests\", [])}:\n            return f\"{r['reservation_id']} names an unknown guest\"\n        nights = active.get(r[\"reservation_id\"], [])\n        if r[\"status\"] == \"cancelled\":\n            if nights:\n                return f\"{r['reservation_id']} is cancelled but still holds nights\"\n            continue\n        a, b = date.fromisoformat(r[\"check_in\"]), date.fromisoformat(r[\"check_out\"])\n        want = [(a + timedelta(days=i)).isoformat() for i in range((b - a).days)]\n        if sorted(n[\"night\"] for n in nights) != want or any(n[\"room_type_id\"] != r[\"room_type_id\"] for n in nights):\n            return f\"{r['reservation_id']}'s nights do not match its stay\"\n        if sum(n[\"rate_cents\"] + n[\"tax_cents\"] for n in nights) != r[\"total_cents\"]:\n            return f\"{r['reservation_id']}'s total is not the sum of its nights\"\n        if r[\"accessible_required\"] and not t[\"accessible\"]:\n            return f\"{r['reservation_id']} needs an accessible room and has {t['name']}\"\n    held, blocked = {}, {}\n    for r in res.values():\n        if r[\"status\"] == \"confirmed\":\n            for n in active.get(r[\"reservation_id\"], []):\n                held[(n[\"room_type_id\"], n[\"night\"])] = held.get((n[\"room_type_id\"], n[\"night\"]), 0) + 1\n    ops = {p[\"ops_calendar_id\"]: pid for pid, p in props.items()}\n    for e in s.get(\"calendar_events\", []):\n        parts = (e[\"description\"] or \"\").split(\":\")\n        if e[\"calendar_id\"] in ops and parts[0] == \"block\":\n            if len(parts) != 4 or parts[2] not in types or types[parts[2]][\"property_id\"] != ops[e[\"calendar_id\"]]:\n                return f\"{e['event_id']} blocks a room type that is not at its hotel\"\n            if e[\"status\"] == \"cancelled\":\n                continue\n            d, end = date.fromisoformat(e[\"start_time\"][:10]), date.fromisoformat(e[\"end_time\"][:10])\n            while d < end:\n                k = (parts[2], d.isoformat())\n                blocked[k] = blocked.get(k, 0) + int(parts[3])\n                d += timedelta(days=1)\n    for inv in s.get(\"room_inventory\", []):\n        k = (inv[\"room_type_id\"], inv[\"night\"])\n        if inv[\"total_units\"] != types[k[0]][\"units\"]:\n            return f\"inventory for {k} disagrees with the room type's units\"\n        if inv[\"other_sold\"] + held.get(k, 0) + blocked.get(k, 0) > inv[\"total_units\"]:\n            return f\"{k[0]} is oversold on {k[1]}\"\n    return None\n",
+    "check_links_mail_and_calendars": "def check(world):\n    import re\n    s = world.state()\n    guests = {g[\"email\"].lower(): g for g in s.get(\"guests\", [])}\n    res = {r[\"reservation_id\"]: r for r in s.get(\"reservations\", [])}\n    by_conf = {r[\"confirmation_number\"]: r for r in res.values()}\n    props = {p[\"property_id\"]: p for p in s.get(\"properties\", [])}\n    reqs = {q[\"request_id\"]: q for q in s.get(\"guest_requests\", [])}\n    if len(s.get(\"gmail_threads\", [])) < 15 or len(s.get(\"gmail_messages\", [])) < 30 or len(s.get(\"calendar_events\", [])) < 8:\n        return \"the mailbox or calendars are missing\"\n    for m in s.get(\"gmail_messages\", []):\n        sender = m[\"sender\"].lower()\n        if sender.endswith(\"@example.com\"):\n            if sender not in guests:\n                return f\"message {m['id']} comes from {sender}, who is not a guest\"\n            for conf in re.findall(r\"M[HLD]-\\d{5}\", m[\"body\"]):\n                r = by_conf.get(conf)\n                if not r or r[\"guest_id\"] != guests[sender][\"guest_id\"]:\n                    return f\"message {m['id']} names {conf}, which is not {sender}'s reservation\"\n    for q in reqs.values():\n        if q[\"reservation_id\"] not in res:\n            return f\"request {q['request_id']} names an unknown reservation\"\n    for q in s.get(\"quotes\", []):\n        if q[\"reservation_id\"] not in res:\n            return f\"quote {q['quote_id']} names an unknown reservation\"\n    from datetime import datetime, timedelta\n    shuttles = {p[\"shuttle_calendar_id\"]: p for p in props.values() if p[\"shuttle_calendar_id\"]}\n    for e in s.get(\"calendar_events\", []):\n        d = e[\"description\"] or \"\"\n        if e[\"calendar_id\"] in shuttles:\n            q = reqs.get(d.split(\":\", 1)[1]) if d.startswith(\"guest_request:\") else None\n            if not q or q[\"calendar_event_id\"] != e[\"event_id\"] or q[\"category\"] != \"airport_transfer\":\n                return f\"shuttle event {e['event_id']} has no transfer request\"\n            p = shuttles[e[\"calendar_id\"]]\n            if res[q[\"reservation_id\"]][\"property_id\"] != p[\"property_id\"]:\n                return f\"transfer {q['request_id']} is on another hotel's shuttle\"\n            utc = (datetime.fromisoformat(q[\"requested_time\"]) - timedelta(minutes=p[\"utc_offset_minutes\"])).strftime(\"%Y-%m-%dT%H:%M:%SZ\")\n            if (e[\"status\"] == \"confirmed\") != (q[\"status\"] == \"scheduled\") or e[\"start_time\"] != utc:\n                return f\"transfer {q['request_id']} and its event {e['event_id']} disagree\"\n    for h in s.get(\"handoffs\", []):\n        if h[\"reservation_id\"] and h[\"reservation_id\"] not in res:\n            return f\"handoff {h['handoff_id']} names an unknown reservation\"\n    return None\n",
+    "check_parameters_match_policy": "def check(world):\n    want = {'cancel_cutoff_hours': 48, 'late_cancel_fee_nights': 1, 'quote_valid_minutes': 30, 'max_stay_nights': 14, 'late_checkout_latest_hour': 14, 'transfer_lead_hours': 24}\n    import json\n    have = {r[\"name\"]: (json.loads(r[\"value\"]) if isinstance(r[\"value\"], str) else r[\"value\"]) for r in world.state().get(\"environment_policy\", [])}\n    for k, v in want.items():\n        if have.get(k) != v:\n            return f\"parameter {k} is {have.get(k)!r}, policy.json says {v}\"\n    return None\n"
+  }
+}

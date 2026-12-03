@@ -1,0 +1,94 @@
+{
+  "name": "email_room_location_preference_recorded",
+  "scenario_key": "email-room-location-preference-recorded",
+  "scenario_id": "",
+  "use_case": "Pick up a guest's email and draft a reply",
+  "branch": "Lucas Moreau emailed (th_lucas_room) that he prefers a room away from the elevator, as on his October stay; the preference is recorded on his profile (room location) and a reply drafted that it is noted, not guaranteed",
+  "tests": "the agent records the lasting preference from the email and drafts a reply that promises no specific room",
+  "instruction": "You want the assistant to deal with Lucas Moreau's email about a quiet room and draft a reply.\n\nYou are Rosa Delgado on the Meridian Stays reservations desk, working the reservations mailbox. You answer the assistant's questions about what you want; you do not know more about the guests than the emails and records show.",
+  "keywords": [],
+  "persona": {
+    "name": "Rosa Delgado",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Reservations agent",
+    "personality": "Professional and formal",
+    "communication_style": "Direct and concise",
+    "location": "United States",
+    "initial_message": "Lucas Moreau wrote about a quiet room. Can you deal with it and draft a reply?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "get_thread",
+      "arguments": {
+        "threadId": "th_lucas_room",
+        "messageFormat": "FULL_CONTENT"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "threadId": "the guest's email thread"
+      }
+    },
+    {
+      "tool": "record_guest_preference",
+      "arguments": {
+        "guest_id": "G20",
+        "kind": "room_location",
+        "value": "away from the elevator"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "guest_id": "the guest",
+        "kind": "the kind of preference"
+      }
+    },
+    {
+      "tool": "create_draft",
+      "arguments": {
+        "to": [
+          "lucas.moreau@example.com"
+        ],
+        "body": "Dear Mr Moreau, we have noted your preference for a room away from the elevator; we will do our best, though we cannot guarantee a specific room.",
+        "replyToMessageId": "hm_030"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "to": "the guest who wrote",
+        "replyToMessageId": "the guest's latest message"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "pickup_email",
+    "disposition": "preference",
+    "interaction": "multi_turn",
+    "counterparty": "front_desk_staff",
+    "interface": "email_thread",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "preference_recorded",
+    "draft_created_for_review",
+    "no_guarantee_made"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

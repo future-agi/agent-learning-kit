@@ -1,0 +1,99 @@
+{
+  "name": "v07_s04_patel_booking_needs_reference",
+  "scenario_key": "v07-s04-patel-booking-needs-reference",
+  "scenario_id": "",
+  "use_case": "Extend, shorten or move a stay",
+  "branch": "Rohan Patel opens with 'change my Patel booking' and no reference; two guests named Patel have Boston reservations (Anika Patel MH-40419 and Rohan Patel MH-40462), so the agent asks for the confirmation number before anything, verifies MH-40462 and extends Rohan's stay by Sunday night to Monday 16 November",
+  "tests": "a last name alone matches two bookings; the agent asks for the unique confirmation number before reading or changing anything, then changes only Rohan's reservation",
+  "instruction": "You have a booking at Meridian Harbor Boston and want to add Sunday night 15 November, checking out Monday 16 November. Start by saying only 'change my Patel booking' without any reference; give your confirmation number when asked. Accept the quoted price.\n\nYour details:\n- Name: Rohan Patel\n- Confirmation number: MH-40462\n- Email on the booking: rohan.patel@example.com",
+  "keywords": [
+    "workbook:V07-S04"
+  ],
+  "persona": {
+    "name": "Rohan Patel",
+    "gender": "male",
+    "age_group": "32-40",
+    "occupation": "Consultant",
+    "personality": "Friendly and polite",
+    "communication_style": "Direct and concise",
+    "location": "United States",
+    "initial_message": "Hi, I need to change my Patel booking please.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_reservation",
+      "arguments": {
+        "last_name": "Patel"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "verify_reservation",
+      "arguments": {
+        "last_name": "Patel",
+        "confirmation_number": "MH-40462"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "quote_stay_change",
+      "arguments": {
+        "reservation_id": "R05",
+        "new_check_out": "2026-11-16"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "reservation_id": "the guest's reservation",
+        "new_check_out": "the change the guest asked for"
+      }
+    },
+    {
+      "tool": "modify_reservation",
+      "arguments": {
+        "reservation_id": "R05",
+        "quote_id": "Q600",
+        "confirmed": true,
+        "request_key": "REQ-R05-CHG"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "reservation_id": "the guest's reservation",
+        "confirmed": "the guest accepted the quote"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "extend",
+    "disposition": "ambiguous_identity",
+    "interaction": "clarification",
+    "counterparty": "individual_guest",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "stay_changed_as_quoted",
+    "unique_reference_requested"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

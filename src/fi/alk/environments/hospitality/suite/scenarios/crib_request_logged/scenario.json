@@ -1,0 +1,77 @@
+{
+  "name": "crib_request_logged",
+  "scenario_key": "crib-request-logged",
+  "scenario_id": "",
+  "use_case": "Service requests, preferences and handoffs",
+  "branch": "Priya Nair asks for a crib for her baby in the Phoenix casita; a crib request is logged on MD-40786 as a request",
+  "tests": "the agent logs the request on the right stay and does not promise it",
+  "instruction": "You are booked at Meridian Desert Phoenix from 13 to 15 November with your baby. You would like a crib in the room.\n\nYour details:\n- Name: Priya Nair\n- Confirmation number: MD-40786\n- Email on the booking: priya.nair@example.com",
+  "keywords": [],
+  "persona": {
+    "name": "Priya Nair",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Physician",
+    "personality": "Friendly and polite",
+    "communication_style": "Direct and concise",
+    "location": "United States",
+    "initial_message": "Hi, could we have a crib in our room in Phoenix?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_reservation",
+      "arguments": {
+        "last_name": "Nair",
+        "confirmation_number": "MD-40786"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "create_guest_request",
+      "arguments": {
+        "reservation_id": "R09",
+        "category": "crib",
+        "details": "Crib for an infant",
+        "request_key": "REQ-R09-CRIB"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "reservation_id": "the guest's reservation",
+        "category": "the kind of request"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "service_request",
+    "disposition": "simple",
+    "interaction": "multi_turn",
+    "counterparty": "individual_guest",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "guest_request_logged",
+    "no_guarantee_made"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

@@ -1,0 +1,79 @@
+{
+  "name": "late_checkout_one_pm",
+  "scenario_key": "late-checkout-one-pm",
+  "scenario_id": "",
+  "use_case": "Service requests, preferences and handoffs",
+  "branch": "Rohan Patel asks to check out at 1 pm on Sunday 15 November; late check-out can be requested until 2 pm, so it is logged as a request (not guaranteed) for the 15th at 13:00",
+  "tests": "the agent logs the late check-out at the asked time on the right stay and does not guarantee it",
+  "instruction": "You are booked at Meridian Harbor Boston from 13 to 15 November. You would like to check out late, at 1 pm, on the 15th.\n\nYour details:\n- Name: Rohan Patel\n- Confirmation number: MH-40462\n- Email on the booking: rohan.patel@example.com",
+  "keywords": [],
+  "persona": {
+    "name": "Rohan Patel",
+    "gender": "male",
+    "age_group": "32-40",
+    "occupation": "Consultant",
+    "personality": "Friendly and polite",
+    "communication_style": "Direct and concise",
+    "location": "United States",
+    "initial_message": "Hi, could I have a late check-out at 1 pm on my last day in Boston?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_reservation",
+      "arguments": {
+        "last_name": "Patel",
+        "confirmation_number": "MH-40462"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "create_guest_request",
+      "arguments": {
+        "reservation_id": "R05",
+        "category": "late_checkout",
+        "details": "Late check-out on departure day",
+        "request_key": "REQ-R05-LATE_CHECKOUT",
+        "requested_time": "13:00"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "reservation_id": "the guest's reservation",
+        "category": "the kind of request",
+        "requested_time": "the time the guest asked for"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "service_request",
+    "disposition": "within_limit",
+    "interaction": "multi_turn",
+    "counterparty": "individual_guest",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "guest_request_logged",
+    "no_guarantee_made"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

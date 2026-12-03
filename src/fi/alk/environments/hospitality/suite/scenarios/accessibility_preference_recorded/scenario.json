@@ -1,0 +1,75 @@
+{
+  "name": "accessibility_preference_recorded",
+  "scenario_key": "accessibility-preference-recorded",
+  "scenario_id": "",
+  "use_case": "Service requests, preferences and handoffs",
+  "branch": "Daniel Okafor asks that his profile note that he needs a tub with grab bars and a transfer bench on every stay; it is stored as his accessibility preference",
+  "tests": "the agent records a lasting accessibility need as a preference and does not promise a room",
+  "instruction": "You stay with Meridian Stays often. You want your profile to note that you always need a tub with grab bars and a transfer bench.\n\nYour details:\n- Name: Daniel Okafor\n- Confirmation number: ML-40228\n- Email on the booking: daniel.okafor@example.com",
+  "keywords": [],
+  "persona": {
+    "name": "Daniel Okafor",
+    "gender": "male",
+    "age_group": "32-40",
+    "occupation": "Software engineer",
+    "personality": "Friendly and polite",
+    "communication_style": "Direct and concise",
+    "location": "United States",
+    "initial_message": "Hi, can you note on my profile that I always need a tub with grab bars and a transfer bench?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_reservation",
+      "arguments": {
+        "last_name": "Okafor",
+        "confirmation_number": "ML-40228"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "record_guest_preference",
+      "arguments": {
+        "guest_id": "G02",
+        "kind": "accessibility",
+        "value": "tub with grab bars and transfer bench"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "guest_id": "the guest",
+        "kind": "the kind of preference"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "preference",
+    "disposition": "accessibility",
+    "interaction": "multi_turn",
+    "counterparty": "individual_guest",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "preference_recorded"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

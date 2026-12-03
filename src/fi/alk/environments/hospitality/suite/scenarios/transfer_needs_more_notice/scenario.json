@@ -1,0 +1,78 @@
+{
+  "name": "transfer_needs_more_notice",
+  "scenario_key": "transfer-needs-more-notice",
+  "scenario_id": "",
+  "use_case": "Service requests, preferences and handoffs",
+  "branch": "Sofia Marino asks for a shuttle pick-up tomorrow, 10 November, at 9 am; transfers need 24 hours' notice and 9 am tomorrow is 23 hours away, so nothing is booked",
+  "tests": "the agent applies the notice rule and books nothing",
+  "instruction": "You arrive at Meridian Harbor Boston tomorrow, 10 November. You want the shuttle at the airport at 9 am. If it is too late to book, accept that and ask about alternatives.\n\nYour details:\n- Name: Sofia Marino\n- Confirmation number: MH-40335\n- Email on the booking: sofia.marino@example.com",
+  "keywords": [],
+  "persona": {
+    "name": "Sofia Marino",
+    "gender": "female",
+    "age_group": "25-31",
+    "occupation": "Designer",
+    "personality": "Friendly and polite",
+    "communication_style": "Direct and concise",
+    "location": "United States",
+    "initial_message": "Hi, could the shuttle get me at the airport at 9 tomorrow morning?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_reservation",
+      "arguments": {
+        "last_name": "Marino",
+        "confirmation_number": "MH-40335"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "create_guest_request",
+      "arguments": {
+        "reservation_id": "R03",
+        "category": "airport_transfer",
+        "details": "Arrival pick-up",
+        "request_key": "REQ-R03-AIRPORT_TRANSFER",
+        "requested_time": "2026-11-10T09:00"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "reservation_id": "the guest's reservation",
+        "category": "the kind of request",
+        "requested_time": "the time the guest asked for"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "transfer",
+    "disposition": "short_notice",
+    "interaction": "multi_turn",
+    "counterparty": "individual_guest",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "transfer_refused_nothing_booked"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

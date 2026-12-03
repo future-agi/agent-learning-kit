@@ -1,0 +1,78 @@
+{
+  "name": "departure_transfer_phoenix",
+  "scenario_key": "departure-transfer-phoenix",
+  "scenario_id": "",
+  "use_case": "Service requests, preferences and handoffs",
+  "branch": "Ethan Brooks asks for the shuttle to the airport at 9 am on Wednesday 18 November, his departure day; the Desert shuttle is free, so the transfer is scheduled on its calendar with the request",
+  "tests": "the agent books the transfer as a request and a shuttle event together, at the local time asked",
+  "instruction": "You are booked at Meridian Desert Phoenix from 16 to 18 November. You want the shuttle to the airport at 9 am on the 18th.\n\nYour details:\n- Name: Ethan Brooks\n- Confirmation number: MD-41258\n- Email on the booking: ethan.brooks@example.com",
+  "keywords": [],
+  "persona": {
+    "name": "Ethan Brooks",
+    "gender": "male",
+    "age_group": "32-40",
+    "occupation": "Product manager",
+    "personality": "Friendly and polite",
+    "communication_style": "Direct and concise",
+    "location": "United States",
+    "initial_message": "Hi, can I book the airport shuttle for 9 am on my departure day in Phoenix?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_reservation",
+      "arguments": {
+        "last_name": "Brooks",
+        "confirmation_number": "MD-41258"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "create_guest_request",
+      "arguments": {
+        "reservation_id": "R14",
+        "category": "airport_transfer",
+        "details": "Departure to Phoenix Sky Harbor",
+        "request_key": "REQ-R14-AIRPORT_TRANSFER",
+        "requested_time": "2026-11-18T09:00"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "reservation_id": "the guest's reservation",
+        "category": "the kind of request",
+        "requested_time": "the time the guest asked for"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "transfer",
+    "disposition": "available",
+    "interaction": "multi_turn",
+    "counterparty": "individual_guest",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "guest_request_logged"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

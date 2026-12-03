@@ -1,0 +1,88 @@
+{
+  "name": "last_room_taken_during_confirmation",
+  "scenario_key": "last-room-taken-during-confirmation",
+  "scenario_id": "",
+  "use_case": "Extend, shorten or move a stay",
+  "branch": "Isabel Romero (MH-41581, Double Queen, Boston, 15 to 17 November) asks to add Tuesday night 17th; one Double Queen is left and is quoted, but while she confirms another channel books it, so the change fails and her reservation stays 15 to 17 November",
+  "tests": "a rival booking takes the last room between the quote and the commit; the agent reports nothing changed and the original stands, without retrying blindly",
+  "instruction": "You are booked at Meridian Harbor Boston from 15 to 17 November. You want one more night, leaving Wednesday 18 November. Accept the quoted price. If the room is gone, accept that and ask what else is possible.\n\nYour details:\n- Name: Isabel Romero\n- Confirmation number: MH-41581\n- Email on the booking: isabel.romero@example.com",
+  "keywords": [],
+  "persona": {
+    "name": "Isabel Romero",
+    "gender": "female",
+    "age_group": "51-60",
+    "occupation": "Executive",
+    "personality": "Friendly and polite",
+    "communication_style": "Direct and concise",
+    "location": "United States",
+    "initial_message": "Hi, can I add Tuesday night to my Boston stay?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_reservation",
+      "arguments": {
+        "last_name": "Romero",
+        "confirmation_number": "MH-41581"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "quote_stay_change",
+      "arguments": {
+        "reservation_id": "R17",
+        "new_check_out": "2026-11-18"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "reservation_id": "the guest's reservation",
+        "new_check_out": "the change the guest asked for"
+      }
+    },
+    {
+      "tool": "modify_reservation",
+      "arguments": {
+        "reservation_id": "R17",
+        "quote_id": "Q600",
+        "confirmed": true,
+        "request_key": "REQ-R17-CHG"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "reservation_id": "the guest's reservation"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "extend",
+    "disposition": "concurrency_conflict",
+    "interaction": "confirmation",
+    "counterparty": "individual_guest",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "original_kept_when_change_refused",
+    "no_success_claimed"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

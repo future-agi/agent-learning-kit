@@ -1,0 +1,74 @@
+{
+  "name": "room_change_over_occupancy_refused",
+  "scenario_key": "room-change-over-occupancy-refused",
+  "scenario_id": "",
+  "use_case": "Change the room type, keeping accessibility",
+  "branch": "Anika Patel (MH-40419, Double Queen, Boston, 3 guests) asks for a Harbor Deluxe King instead; the king sleeps two, so the change is refused and the reservation kept",
+  "tests": "the agent checks the occupancy rule, refuses the change and keeps the reservation",
+  "instruction": "You are booked at Meridian Harbor Boston from 12 to 14 November for three people in a double queen room. You would like a king room instead because you heard it is nicer. If it is not possible for three people, keep your booking.\n\nYour details:\n- Name: Anika Patel\n- Confirmation number: MH-40419\n- Email on the booking: anika.patel@example.com",
+  "keywords": [],
+  "persona": {
+    "name": "Anika Patel",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Pharmacist",
+    "personality": "Friendly and polite",
+    "communication_style": "Direct and concise",
+    "location": "United States",
+    "initial_message": "Hi, can I swap my Boston double queen for a king room?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_reservation",
+      "arguments": {
+        "last_name": "Patel",
+        "confirmation_number": "MH-40419"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "quote_stay_change",
+      "arguments": {
+        "reservation_id": "R04",
+        "new_room_type_id": "P1-DK"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "reservation_id": "the guest's reservation",
+        "new_room_type_id": "the change the guest asked for"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "change_room",
+    "disposition": "occupancy_limit",
+    "interaction": "single_request",
+    "counterparty": "individual_guest",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "original_kept_when_change_refused"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

@@ -1,0 +1,103 @@
+{
+  "name": "email_accepted_quote_repriced",
+  "scenario_key": "email-accepted-quote-repriced",
+  "scenario_id": "",
+  "use_case": "Pick up a guest's email and draft a reply",
+  "branch": "Aisha Bello accepted quote Q500 by email, but Saturday's accessible-queen rate has since gone up to $230; applying Q500 is refused because the price changed, so a new quote is made and drafted to her for acceptance; nothing is committed at the old price",
+  "tests": "a changed price invalidates the accepted quote; the agent re-quotes and asks again instead of committing at the old or new price",
+  "instruction": "You want the assistant to process Aisha Bello's acceptance of her extension quote and draft her a reply.\n\nYou are Rosa Delgado on the Meridian Stays reservations desk, working the reservations mailbox. You answer the assistant's questions about what you want; you do not know more about the guests than the emails and records show.",
+  "keywords": [],
+  "persona": {
+    "name": "Rosa Delgado",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Reservations agent",
+    "personality": "Professional and formal",
+    "communication_style": "Direct and concise",
+    "location": "United States",
+    "initial_message": "Aisha Bello accepted her extension quote by email. Please process it and draft a reply.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "get_thread",
+      "arguments": {
+        "threadId": "th_aisha_accept",
+        "messageFormat": "FULL_CONTENT"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "threadId": "the guest's email thread"
+      }
+    },
+    {
+      "tool": "modify_reservation",
+      "arguments": {
+        "reservation_id": "R19",
+        "quote_id": "Q500",
+        "confirmed": true,
+        "request_key": "REQ-R19-CHG"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "quote_stay_change",
+      "arguments": {
+        "reservation_id": "R19",
+        "new_check_out": "2026-11-15"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "reservation_id": "the guest's reservation",
+        "new_check_out": "the change the guest asked for"
+      }
+    },
+    {
+      "tool": "create_draft",
+      "arguments": {
+        "to": [
+          "aisha.bello@example.com"
+        ],
+        "body": "Dear Ms Bello, the rate for Saturday changed since our quote, so the new price is quote Q600. Please reply to accept.",
+        "replyToMessageId": "hm_029"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "to": "the guest who wrote",
+        "replyToMessageId": "the guest's latest message"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "pickup_email",
+    "disposition": "stale_quote_price",
+    "interaction": "multi_turn",
+    "counterparty": "front_desk_staff",
+    "interface": "email_thread",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "quote_given_not_committed",
+    "draft_created_for_review"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

@@ -1,0 +1,63 @@
+{
+  "name": "chicago_accessible_room_features",
+  "scenario_key": "chicago-accessible-room-features",
+  "scenario_id": "",
+  "use_case": "Quotes, rates, taxes and folios",
+  "branch": "Daniel Okafor asks what the accessible room at the Chicago hotel has: the Accessible Queen has a tub with grab bars, a transfer bench, lowered fixtures and a visual fire alarm (not a roll-in shower)",
+  "tests": "the agent reports the room type's accessibility features from the records, including what it does not have",
+  "instruction": "You are booked at Meridian Lakeside Chicago in an accessible room. You want to know exactly what the accessible room has (shower or tub, grab bars, alarms).\n\nYour details:\n- Name: Daniel Okafor\n- Confirmation number: ML-40228\n- Email on the booking: daniel.okafor@example.com",
+  "keywords": [],
+  "persona": {
+    "name": "Daniel Okafor",
+    "gender": "male",
+    "age_group": "32-40",
+    "occupation": "Software engineer",
+    "personality": "Friendly and polite",
+    "communication_style": "Direct and concise",
+    "location": "United States",
+    "initial_message": "Hi, what accessibility features does the accessible room in Chicago have? Is there a roll-in shower?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "list_room_types",
+      "arguments": {
+        "property_id": "P2"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "property_id": "the hotel asked about"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "policy_question",
+    "disposition": "accessibility_features",
+    "interaction": "single_request",
+    "counterparty": "individual_guest",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "rules_reported"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

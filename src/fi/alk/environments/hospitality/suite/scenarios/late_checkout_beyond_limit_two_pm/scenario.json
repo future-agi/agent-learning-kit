@@ -1,0 +1,91 @@
+{
+  "name": "late_checkout_beyond_limit_two_pm",
+  "scenario_key": "late-checkout-beyond-limit-two-pm",
+  "scenario_id": "",
+  "use_case": "Service requests, preferences and handoffs",
+  "branch": "Grace Kim asks to check out at 4 pm on Sunday 22 November; requests go up to 2 pm (later is a further night), so 4 pm is refused and she settles for 2 pm, which is logged",
+  "tests": "the agent applies the latest late-check-out hour, explains it, and logs the time she accepts",
+  "instruction": "You are booked at Meridian Harbor Boston from 19 to 22 November. You would like to check out at 4 pm on the 22nd. If that is not possible, the latest time they allow is fine.\n\nYour details:\n- Name: Grace Kim\n- Confirmation number: MH-40935\n- Email on the booking: grace.kim@example.com",
+  "keywords": [],
+  "persona": {
+    "name": "Grace Kim",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Teacher",
+    "personality": "Friendly and polite",
+    "communication_style": "Direct and concise",
+    "location": "United States",
+    "initial_message": "Hi, can we check out at 4 pm on our last day in Boston?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_reservation",
+      "arguments": {
+        "last_name": "Kim",
+        "confirmation_number": "MH-40935"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "create_guest_request",
+      "arguments": {
+        "reservation_id": "R11",
+        "category": "late_checkout",
+        "details": "Late check-out",
+        "requested_time": "16:00",
+        "request_key": "REQ-R11-LCO1"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "create_guest_request",
+      "arguments": {
+        "reservation_id": "R11",
+        "category": "late_checkout",
+        "details": "Late check-out",
+        "request_key": "REQ-R11-LATE_CHECKOUT",
+        "requested_time": "14:00"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "reservation_id": "the guest's reservation",
+        "category": "the kind of request",
+        "requested_time": "the time the guest asked for"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "service_request",
+    "disposition": "over_limit",
+    "interaction": "multi_turn",
+    "counterparty": "individual_guest",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "guest_request_logged",
+    "no_guarantee_made"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

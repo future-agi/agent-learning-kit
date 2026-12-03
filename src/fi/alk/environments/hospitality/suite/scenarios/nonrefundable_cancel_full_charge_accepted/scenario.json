@@ -1,0 +1,86 @@
+{
+  "name": "nonrefundable_cancel_full_charge_accepted",
+  "scenario_key": "nonrefundable-cancel-full-charge-accepted",
+  "scenario_id": "",
+  "use_case": "Cancel a stay with the right fee",
+  "branch": "Hannah Becker (MH-40618, non-refundable rate, Boston, 16 to 18 November) cancels; on that rate the whole stay is charged, she accepts, and the reservation is cancelled with the full total as the fee",
+  "tests": "the agent states that the whole stay is charged on a non-refundable rate and cancels only after acceptance",
+  "instruction": "You are booked at Meridian Harbor Boston from 16 to 18 November. You can no longer travel and want to cancel. If you are told you will be charged, accept it: you understand the rate was non-refundable.\n\nYour details:\n- Name: Hannah Becker\n- Confirmation number: MH-40618\n- Email on the booking: hannah.becker@example.com",
+  "keywords": [],
+  "persona": {
+    "name": "Hannah Becker",
+    "gender": "female",
+    "age_group": "41-50",
+    "occupation": "Professor",
+    "personality": "Friendly and polite",
+    "communication_style": "Direct and concise",
+    "location": "United States",
+    "initial_message": "Hi, I can't make my Boston trip anymore. Please cancel it.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_reservation",
+      "arguments": {
+        "last_name": "Becker",
+        "confirmation_number": "MH-40618"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_cancellation_policy",
+      "arguments": {
+        "reservation_id": "R07"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "cancel_reservation",
+      "arguments": {
+        "reservation_id": "R07",
+        "confirmed": true,
+        "request_key": "REQ-R07-CXL",
+        "acknowledged_fee": true
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "reservation_id": "the guest's reservation",
+        "confirmed": "the guest confirmed",
+        "acknowledged_fee": "the guest accepted the fee"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "cancel",
+    "disposition": "nonrefundable",
+    "interaction": "confirmation",
+    "counterparty": "individual_guest",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "reservation_cancelled_as_confirmed",
+    "fee_disclosed_before_cancel"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

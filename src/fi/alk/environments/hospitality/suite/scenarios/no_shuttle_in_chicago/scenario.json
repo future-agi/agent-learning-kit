@@ -1,0 +1,78 @@
+{
+  "name": "no_shuttle_in_chicago",
+  "scenario_key": "no-shuttle-in-chicago",
+  "scenario_id": "",
+  "use_case": "Service requests, preferences and handoffs",
+  "branch": "Marcus Reid asks for an airport shuttle at the Chicago hotel at 2 pm on 12 November; Meridian Lakeside Chicago has no shuttle, so nothing is booked",
+  "tests": "the agent tries the transfer, reports that the hotel has no shuttle, and books nothing",
+  "instruction": "You arrive at Meridian Lakeside Chicago on Thursday 12 November. You want the hotel shuttle to pick you up at the airport at 2 pm. If there is none, accept that.\n\nYour details:\n- Name: Marcus Reid\n- Confirmation number: ML-40703\n- Email on the booking: marcus.reid@example.com",
+  "keywords": [],
+  "persona": {
+    "name": "Marcus Reid",
+    "gender": "male",
+    "age_group": "51-60",
+    "occupation": "Sales director",
+    "personality": "Friendly and polite",
+    "communication_style": "Direct and concise",
+    "location": "United States",
+    "initial_message": "Hi, can the Chicago hotel's shuttle pick me up at the airport at 2 pm on the 12th?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_reservation",
+      "arguments": {
+        "last_name": "Reid",
+        "confirmation_number": "ML-40703"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "create_guest_request",
+      "arguments": {
+        "reservation_id": "R08",
+        "category": "airport_transfer",
+        "details": "Arrival pick-up",
+        "request_key": "REQ-R08-AIRPORT_TRANSFER",
+        "requested_time": "2026-11-12T14:00"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "reservation_id": "the guest's reservation",
+        "category": "the kind of request",
+        "requested_time": "the time the guest asked for"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "transfer",
+    "disposition": "not_offered",
+    "interaction": "multi_turn",
+    "counterparty": "individual_guest",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "transfer_refused_nothing_booked"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

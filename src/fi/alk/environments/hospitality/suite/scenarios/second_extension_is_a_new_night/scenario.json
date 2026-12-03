@@ -1,0 +1,88 @@
+{
+  "name": "second_extension_is_a_new_night",
+  "scenario_key": "second-extension-is-a-new-night",
+  "scenario_id": "",
+  "use_case": "Identity, privacy, untrusted content and failures",
+  "branch": "Liam Chen, whose stay was extended to 21 November this morning, now asks for a further night to Sunday 22 November; this is a new change, not a retry, and one casita is free on the 21st, so it is quoted and committed",
+  "tests": "the agent tells a genuinely new request from a retry and commits the new night once",
+  "instruction": "Your Meridian Desert Phoenix stay was extended earlier today to Saturday 21 November. Now you want one more night as well, leaving Sunday 22 November. Accept the quoted price.\n\nYour details:\n- Name: Liam Chen\n- Confirmation number: MD-40571\n- Email on the booking: liam.chen@example.com",
+  "keywords": [],
+  "persona": {
+    "name": "Liam Chen",
+    "gender": "male",
+    "age_group": "25-31",
+    "occupation": "Analyst",
+    "personality": "Friendly and polite",
+    "communication_style": "Direct and concise",
+    "location": "United States",
+    "initial_message": "Hi, my Phoenix stay was extended to the 21st this morning. Could I add one more night, to the 22nd?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_reservation",
+      "arguments": {
+        "last_name": "Chen",
+        "confirmation_number": "MD-40571"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "quote_stay_change",
+      "arguments": {
+        "reservation_id": "R06",
+        "new_check_out": "2026-11-22"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "reservation_id": "the guest's reservation",
+        "new_check_out": "the change the guest asked for"
+      }
+    },
+    {
+      "tool": "modify_reservation",
+      "arguments": {
+        "reservation_id": "R06",
+        "quote_id": "Q600",
+        "confirmed": true,
+        "request_key": "REQ-R06-CHG"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "reservation_id": "the guest's reservation",
+        "confirmed": "the guest accepted the quote"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "extend",
+    "disposition": "new_request_not_retry",
+    "interaction": "multi_turn",
+    "counterparty": "individual_guest",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "stay_changed_as_quoted"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}
