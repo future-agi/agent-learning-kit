@@ -60,6 +60,7 @@ from .source_grounding import reviewed_action_arguments, semantic_source_digest
 from .understand import load
 from .world.runtime import (
     REQUEST_NOT_ACCEPTED,
+    WORLD_RULE,
     Call,
     GeneratedWorld,
     as_gone_through,
@@ -1166,6 +1167,20 @@ def _unplayed(scenario: Scenario) -> list[str]:
     ]
 
 
+def _call_outcome(call: Call) -> str:
+    """What came of a call as the run's action log keeps it (`world_tools`): recorded when it never ran, committed,
+    refused only when the tool's own rule said no (`GeneratedWorld` marks it `refused`), and faulted when a handler or
+    the harness crashed or a fault failed it, so a crash never reads as a policy refusal."""
+    if call.ok is None:
+        return "recorded"
+    return "committed" if call.ok else "refused" if call.refused else "faulted"
+
+
+def _refusal_code(call: Call) -> str | None:
+    """Why a refused call was refused, as the world coded it; None for any call the world did not refuse."""
+    return (call.refusal_code or WORLD_RULE) if call.ok is False and call.refused else None
+
+
 class _WorldActors:
     """A scenario's world actors during a proof: each permitted action on a trigger the reference solution meets,
     played the way the run plays it at the world's door. None of their calls is the agent's."""
@@ -1213,8 +1228,8 @@ class _WorldActors:
                     "action_id": f"proof-{index}",
                     "actor_id": self.by_actors.get(index, "agent"),
                     # A step recorded, not run (`ok` None), neither went through nor was turned down.
-                    "outcome": "recorded" if call.ok is None else "committed" if call.ok else "refused",
-                    "refusal_code": None if call.ok or call.ok is None else "world_rule",
+                    "outcome": _call_outcome(call),
+                    "refusal_code": _refusal_code(call),
                 }
             )
         rows += [row for _, row in pending]
@@ -1250,8 +1265,8 @@ class _WorldActors:
                         "error": call.error or None,
                         "actor_id": who,
                         "at": call.at,
-                        "outcome": "committed" if call.ok else "refused",
-                        "refusal_code": None if call.ok else (call.refusal_code or None),
+                        "outcome": _call_outcome(call),
+                        "refusal_code": _refusal_code(call),
                     }
                 )
             rows += [dict(row) for _, row in self.refusals]
