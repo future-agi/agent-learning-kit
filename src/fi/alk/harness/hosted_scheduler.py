@@ -255,6 +255,8 @@ class CallOutcome:
     # The agent under test's own provider-reported usage, cost and latency; `None` when its
     # provider reports none (a black-box LiveKit or phone target).
     target_metrics: dict[str, Any] | None = None
+    # "text_rehearsal" when the agent was driven with text; `None` for a spoken call.
+    mode: str | None = None
     # A local path the judge can play; the artifacts above are ids the sandbox cannot read back.
     recording: str | None = None
     # The calls came from a trace this harness wrote (the world's `_alk_tool_trace`) and reading
@@ -433,6 +435,7 @@ class CallSummary:
     target_metrics: dict[str, Any] | None = None
     # Writes the world applied twice after the agent's answer was lost: the agent's failure, whatever the checks say.
     duplicate_commits: int = 0
+    mode: str | None = None
 
 
 @dataclass(frozen=True)
@@ -510,6 +513,11 @@ _CODE_DOMAIN: dict[str, FailureDomain] = {
     "worker_limits_not_enforced": FailureDomain.ENVIRONMENT,
     "world_usage": FailureDomain.SIMULATOR,
     "world_unavailable": FailureDomain.ENVIRONMENT,
+    # Text rehearsal's own endings: the agent's setup or the scenario cannot be driven with text,
+    # so another attempt would end the same way (never retried: _NOT_RUN_AGAIN).
+    "text_rehearsal_no_reply": FailureDomain.ENVIRONMENT,
+    "text_rehearsal_unsupported_transport": FailureDomain.ENVIRONMENT,
+    "text_rehearsal_call_actors_unsupported": FailureDomain.ENVIRONMENT,
     "state_too_large": FailureDomain.SIMULATOR,
     "call_failed": FailureDomain.INFRASTRUCTURE,
     # C3 §4.5 step 4: the engine's dispatch-ack ladder exhausting at +60s. Domain infrastructure,
@@ -528,6 +536,13 @@ _CODE_DOMAIN: dict[str, FailureDomain] = {
     "usage_check_failed": FailureDomain.PLATFORM_SYNC,
     "world_pool_exhausted": FailureDomain.INFRASTRUCTURE,
 }
+_NOT_RUN_AGAIN = frozenset(
+    {
+        "text_rehearsal_no_reply",
+        "text_rehearsal_unsupported_transport",
+        "text_rehearsal_call_actors_unsupported",
+    }
+)
 _RETRYABLE_CODES = frozenset(
     {"evidence_missing", "target_agent_stalled", "simulator_stalled"}
 )
@@ -2575,6 +2590,7 @@ class HostedScheduler:
             )
         except CallAborted as exc:
             call = self._call_summary(exc.partial)
+            code = _call_aborted_code(exc)
             # C3 §4.5 step 3: select the receipt code from the CallAborted's structured marker.
             # Ack-exhaustion -> `voice_dispatch_unacknowledged` (infrastructure, retried once on a
             # fresh world like `call_failed`); everything else stays the byte-unchanged
@@ -2583,9 +2599,10 @@ class HostedScheduler:
                 scenario,
                 world_index,
                 attempt,
-                _failure(_call_aborted_code(exc), str(exc)),
+                _failure(code, str(exc)),
                 sub_goals=_unjudged(scenario.sub_goals),
                 call=call,
+                retry=False if code in _NOT_RUN_AGAIN else None,
             )
         except Exception as exc:  # noqa: BLE001
             # B3: the call runner crashing outright (not a `CallAborted` it chose to raise) is the
@@ -3055,6 +3072,7 @@ class HostedScheduler:
             stop_reason=outcome.stop_reason,
             target_metrics=outcome.target_metrics,
             duplicate_commits=len(outcome.duplicates),
+            mode=outcome.mode,
         )
 
     def _fault(
