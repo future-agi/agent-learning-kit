@@ -76,8 +76,8 @@ def test_catalog_contains_four_authentic_public_benchmarks_and_canonical_fields(
     assert retail.name == "τ-bench · Retail"
     assert retail.upstream == "github.com/sierra-research/tau-bench"
     assert retail.license == "MIT"
-    assert retail.default_revision == "14bf0ef"
-    assert retail.latest_revision == "29c4a1d"
+    assert retail.default_revision == "59a200c"
+    assert retail.latest_revision == "59a200c"
     assert retail.grader_kind == "tau_bench_db_hash"
     assert retail.metric_name == "pass^k"
     assert retail.default_repeats == 4
@@ -106,7 +106,7 @@ def test_catalog_contains_four_authentic_public_benchmarks_and_canonical_fields(
     assert retail_dict["known_failure_task"] == "retail-17"
     assert retail_dict["determinism"] == "deterministic"
     assert retail_dict["llm_judged_checks"] == []
-    assert len(retail_dict["available_revisions"]) == 2
+    assert len(retail_dict["available_revisions"]) == 3
     assert len(retail_dict["subset_presets"]) == 1
 
     airline = specs["tau-bench-airline"]
@@ -123,8 +123,8 @@ def test_catalog_contains_four_authentic_public_benchmarks_and_canonical_fields(
     assert tau2.name == "τ²-bench"
     assert tau2.upstream == "github.com/sierra-research/tau2-bench"
     assert tau2.license == "MIT"
-    assert tau2.default_revision == "v0.2.0"
-    assert tau2.latest_revision == "v0.2.1"
+    assert tau2.default_revision == "c339866"
+    assert tau2.latest_revision == "c339866"
     assert tau2.grader_kind == "tau2_dual_control"
     assert tau2.default_splits == BenchmarkSplits(train=0, test=114)
     assert tau2.default_splits.test_only is True
@@ -154,6 +154,7 @@ def test_catalog_contains_four_authentic_public_benchmarks_and_canonical_fields(
         (r.revision, r.release_prefix, r.released_at)
         for r in retail.available_revisions
     ] == [
+        ("59a200c", "tau-59a200c-retail", "2025-08-17"),
         ("14bf0ef", "tau-1.0-retail", "2025-02-10"),
         ("29c4a1d", "tau-1.1-retail", "2025-06-18"),
     ]
@@ -161,12 +162,14 @@ def test_catalog_contains_four_authentic_public_benchmarks_and_canonical_fields(
         (r.revision, r.release_prefix, r.released_at)
         for r in airline.available_revisions
     ] == [
+        ("59a200c", "tau-59a200c-airline", "2025-08-17"),
         ("14bf0ef", "tau-1.0-airline", "2025-02-10"),
         ("29c4a1d", "tau-1.1-airline", "2025-06-18"),
     ]
     assert [
         (r.revision, r.release_prefix, r.released_at) for r in tau2.available_revisions
     ] == [
+        ("c339866", "tau2-c339866", "2025-08-17"),
         ("v0.2.0", "tau2-v0-2-0", "2025-06-01"),
         ("v0.2.1", "tau2-v0-2-1", "2025-09-15"),
     ]
@@ -845,12 +848,12 @@ def test_locked_release_sealing_rl_guards_digest_roundtrip_and_updates(
     assert update is not None
     assert update.available is True
     assert update.not_comparable is True
-    assert update.upstream_revision == "29c4a1d"
+    assert update.upstream_revision == "59a200c"
 
     no_update = check_upstream_update(
         "tau-bench-retail",
-        current_revision="29c4a1d",
-        current_release_id="tau-1.1-retail-deadbeef",
+        current_revision="59a200c",
+        current_release_id="tau-59a200c-retail-deadbeef",
     )
     assert no_update is None
 

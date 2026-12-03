@@ -831,6 +831,8 @@ def _run(args: Sequence[str]) -> int:
 def _bench(args: Sequence[str]) -> int:
     if args and args[0] == "public":
         return _public_benchmarks(args[1:])
+    if args and args[0] == "import-public":
+        return _bench_import_public(args[1:])
     parser = argparse.ArgumentParser(
         prog="agent-learn bench",
         description=(
@@ -1027,6 +1029,185 @@ def _parse_public_benchmark_outcomes(
                 )
         parsed[str(task_id)] = outcomes
     return parsed
+
+
+def _bench_import_public(args: Sequence[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="agent-learn bench import-public",
+        description=(
+            "Import a public benchmark from a pinned upstream checkout, verify live "
+            "world parity, and seal an executable locked benchmark release bundle."
+        ),
+    )
+    parser.add_argument("benchmark_id", help="Public benchmark ID.")
+    parser.add_argument(
+        "--upstream-source",
+        default=None,
+        help="Path to a pinned local upstream checkout (tau-bench or tau2-bench).",
+    )
+    parser.add_argument(
+        "--pinned-archive-url",
+        default=None,
+        help="Pinned HTTPS commit/tag archive URL (.tar.gz/.zip) for upstream source.",
+    )
+    parser.add_argument(
+        "--expected-sha256",
+        default=None,
+        help="Expected 64-hex SHA-256 digest required with --pinned-archive-url.",
+    )
+    parser.add_argument(
+        "--use-live-upstream",
+        action="store_true",
+        help="Explicitly require live upstream world parity (via --upstream-source, --pinned-archive-url, or env var).",
+    )
+    parser.add_argument(
+        "--allow-revision-mismatch",
+        action="store_true",
+        help="Explicitly allow parity/sealing when checkout git SHA differs from target revision.",
+    )
+    parser.add_argument(
+        "--bundle-dir",
+        default=None,
+        help="Output directory for executable release tarballs (environment_release.tar.gz, suite_release.tar.gz, release.json, proofs.json).",
+    )
+    parser.add_argument("--revision", default=None, help="Upstream revision to pin.")
+    parser.add_argument(
+        "--mode",
+        choices=["all", "subset"],
+        default="all",
+        help="Task selection mode.",
+    )
+    parser.add_argument(
+        "--subset-size", type=int, default=None, help="Subset task count."
+    )
+    parser.add_argument(
+        "--task-id",
+        action="append",
+        default=[],
+        help="Explicit task ID for subset mode; repeatable.",
+    )
+    parser.add_argument(
+        "--include-train-split",
+        action="store_true",
+        help="Include train split tasks (only for benchmarks with an upstream train split).",
+    )
+    parser.add_argument(
+        "--max-turns", type=int, default=None, help="Override max_turns."
+    )
+    parser.add_argument(
+        "--timeout-seconds",
+        type=float,
+        default=None,
+        help="Override timeout_seconds.",
+    )
+    parser.add_argument(
+        "--fix-parity",
+        action="store_true",
+        help="Apply parity fix action before sealing if parity fails.",
+    )
+    parser.add_argument(
+        "--repeats", type=int, default=None, help="Override metric repeats."
+    )
+    parser.add_argument(
+        "-o",
+        "--output",
+        default=None,
+        help="Write sealed LockedBenchmarkRelease JSON to this path.",
+    )
+    parser.add_argument(
+        "--json", action="store_true", dest="as_json", help="Emit JSON output."
+    )
+    parsed = parser.parse_args(list(args))
+
+    from fi.alk.bench import (
+        BenchError,
+        apply_parity_fix,
+        seal_public_benchmark_release,
+        select_benchmark_tasks,
+        verify_benchmark_parity,
+    )
+
+    try:
+        runtime_cfg: dict[str, Any] = {}
+        if parsed.max_turns is not None:
+            runtime_cfg["max_turns"] = parsed.max_turns
+        if parsed.timeout_seconds is not None:
+            runtime_cfg["timeout_seconds"] = parsed.timeout_seconds
+
+        explicit_live: bool | None = (
+            True
+            if parsed.use_live_upstream
+            or parsed.upstream_source is not None
+            or parsed.pinned_archive_url is not None
+            else False
+        )
+        report = verify_benchmark_parity(
+            parsed.benchmark_id,
+            runtime_config=runtime_cfg or None,
+            upstream_revision=parsed.revision,
+            upstream_source_path=parsed.upstream_source,
+            pinned_archive_url=parsed.pinned_archive_url,
+            expected_sha256=parsed.expected_sha256,
+            use_live_upstream=explicit_live,
+            allow_revision_mismatch=bool(parsed.allow_revision_mismatch),
+        )
+        effective_cfg: dict[str, Any] | None = runtime_cfg or None
+        if parsed.fix_parity and not report.is_matched and report.mismatch is not None:
+            effective_cfg = apply_parity_fix(
+                parsed.benchmark_id,
+                runtime_cfg,
+                report.mismatch,
+            )
+            report = verify_benchmark_parity(
+                parsed.benchmark_id,
+                runtime_config=effective_cfg,
+                upstream_revision=parsed.revision,
+                upstream_source_path=parsed.upstream_source,
+                pinned_archive_url=parsed.pinned_archive_url,
+                expected_sha256=parsed.expected_sha256,
+                use_live_upstream=explicit_live,
+                allow_revision_mismatch=bool(parsed.allow_revision_mismatch),
+            )
+        selection = select_benchmark_tasks(
+            parsed.benchmark_id,
+            mode=parsed.mode,
+            selected_task_ids=parsed.task_id or None,
+            subset_size=parsed.subset_size,
+            include_train_split=bool(parsed.include_train_split),
+        )
+        release = seal_public_benchmark_release(
+            parsed.benchmark_id,
+            parity_report=report,
+            upstream_revision=parsed.revision,
+            task_selection=selection,
+            runtime_config=effective_cfg,
+            repeats=parsed.repeats,
+            bundle_output_dir=parsed.bundle_dir,
+            upstream_source_path=parsed.upstream_source,
+            pinned_archive_url=parsed.pinned_archive_url,
+            expected_sha256=parsed.expected_sha256,
+            allow_revision_mismatch=bool(parsed.allow_revision_mismatch),
+        )
+        payload = release.to_dict()
+        if parsed.output:
+            out_path = Path(parsed.output).expanduser()
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(
+                json.dumps(payload, indent=2, sort_keys=True) + "\n",
+                encoding="utf-8",
+            )
+        if parsed.as_json:
+            print(json.dumps(payload, indent=2, sort_keys=True))
+        else:
+            print(
+                f"imported {release.release_id} ({release.digest}) "
+                f"[{release.benchmark_id}@{release.upstream_revision}] "
+                f"mode={report.verification_mode}"
+            )
+        return 0
+    except (BenchError, OSError, json.JSONDecodeError) as exc:
+        print(f"agent-learn bench import-public: {exc}", file=sys.stderr)
+        return 1
 
 
 def _public_benchmarks(args: Sequence[str]) -> int:

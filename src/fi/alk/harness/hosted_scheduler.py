@@ -284,6 +284,9 @@ class CallOutcome:
     # True when a capture surface the bundle declares could not be read for this call, so an
     # empty `calls` is not evidence that the agent made no tool call.
     tool_capture_failed: bool = False
+    # Structured per-trial benchmark artifacts (final_db_hash, outputs, env_assertion_results, etc.)
+    # populated for executable public benchmark world releases (tau_bench_world / tau2_bench_world).
+    benchmark_artifacts: dict[str, Any] | None = None
 
 
 class CallAborted(RuntimeError):
@@ -449,13 +452,77 @@ class ResultReceipt:
     scenario_id: str
     scenario_attempt: int
     world_index: int | None
-    status: str  # "passed" | "failed" | "errored" | "skipped"
+    status: str  # "passed" | "failed" | "errored" | "skipped" | "completed" | "pending_grade"
     sub_goals: tuple[SubGoalResult, ...]
     evaluations: tuple[Evaluation, ...]
     call: CallSummary | None
     failure: ReceiptFailure | None
     # Why a scenario was skipped, or a note on a graded trial (an actor that never reached the agent).
     reason: str | None = None
+    # Structured per-trial benchmark artifacts (included in to_payload() ONLY when not None).
+    benchmark_artifacts: dict[str, Any] | None = None
+
+    def to_payload(self) -> dict[str, Any]:
+        """Serialize receipt to a plain dict, omitting ``benchmark_artifacts`` when unset."""
+        payload: dict[str, Any] = {
+            "scenario_key": self.scenario_key,
+            "scenario_id": self.scenario_id,
+            "scenario_attempt": self.scenario_attempt,
+            "world_index": self.world_index,
+            "status": self.status,
+            "sub_goals": [
+                {
+                    "name": g.name,
+                    "held": g.held,
+                    "reason": g.reason,
+                    "judged": g.judged,
+                    "evidence": list(g.evidence),
+                    "subject": g.subject,
+                    "verdict": g.verdict,
+                }
+                for g in self.sub_goals
+            ],
+            "evaluations": [
+                {
+                    "name": e.name,
+                    "kind": e.kind,
+                    "reason": e.reason,
+                    "score": e.score,
+                    "passed": e.passed,
+                }
+                for e in self.evaluations
+            ],
+            "call": (
+                {
+                    "started_at": self.call.started_at,
+                    "ended_at": self.call.ended_at,
+                    "duration_ms": self.call.duration_ms,
+                    "turns": self.call.turns,
+                    "transcript_artifact": self.call.transcript_artifact,
+                    "recording_artifacts": list(self.call.recording_artifacts),
+                    "stop_reason": self.call.stop_reason,
+                    "target_metrics": self.call.target_metrics,
+                    "duplicate_commits": self.call.duplicate_commits,
+                }
+                if self.call is not None
+                else None
+            ),
+            "failure": (
+                {
+                    "domain": self.failure.domain,
+                    "stage": self.failure.stage,
+                    "code": self.failure.code,
+                    "message": self.failure.message,
+                }
+                if self.failure is not None
+                else None
+            ),
+        }
+        if self.reason is not None:
+            payload["reason"] = self.reason
+        if self.benchmark_artifacts is not None:
+            payload["benchmark_artifacts"] = dict(self.benchmark_artifacts)
+        return payload
 
 
 # --- outbound (this module's own minimal sink; see the module docstring's decoupling note) ----
@@ -1862,6 +1929,10 @@ class HostedScheduler:
         joint_judge: JointJudgeFn | None = None,
         worker_processes: dict[str, str] | None = None,
         worker_names: dict[str, str] | None = None,
+        benchmark_release_path: str | Path | None = None,
+        benchmark_suite_path: str | Path | None = None,
+        benchmark_agent_driver: Callable[..., Any] | None = None,
+        benchmark_user_simulator_driver: Callable[..., Any] | None = None,
     ) -> None:
         self._pool = pool
         # Each declared worker's name as its framework spells it in spans, {worker id: name}.
@@ -1869,6 +1940,14 @@ class HostedScheduler:
         # Each declared worker the app serves as its own process, {worker id: process name}: past its deadline the
         # call's watcher ends that process, so the worker is stopped, not only refused.
         self._worker_processes = dict(worker_processes or {})
+        self._benchmark_release_path: Path | None = (
+            Path(benchmark_release_path) if benchmark_release_path is not None else None
+        )
+        self._benchmark_suite_path: Path | None = (
+            Path(benchmark_suite_path) if benchmark_suite_path is not None else None
+        )
+        self._benchmark_agent_driver = benchmark_agent_driver
+        self._benchmark_user_simulator_driver = benchmark_user_simulator_driver
         self._world_factory = world_factory
         self._call_runner = call_runner
         self._outbound = outbound
@@ -2221,6 +2300,83 @@ class HostedScheduler:
 
         return await self._pool.lease(exclude=exclude, abandon=_abandon)
 
+    def _is_benchmark_world_run(self) -> bool:
+        if self._benchmark_release_path is None:
+            return False
+        from .benchmark_world_dispatch import is_benchmark_world_release
+
+        return is_benchmark_world_release(self._benchmark_release_path)
+
+    async def _run_benchmark_world_scenario(
+        self,
+        scenario: Scenario,
+        *,
+        attempt: int,
+        context: "_ScenarioContext",
+    ) -> ResultReceipt:
+        from .benchmark_world_dispatch import dispatch_benchmark_world_trial
+
+        world_index = 0
+        context.world_index = world_index
+        context.attempt = attempt
+        context.call = None
+        await self._emit(
+            self._outbound.scenario_started(
+                scenario_key=scenario.scenario_key,
+                world_index=world_index,
+                scenario_attempt=attempt,
+            ),
+            what="scenario_started",
+        )
+        if self._benchmark_agent_driver is None:
+            receipt = ResultReceipt(
+                scenario_key=scenario.scenario_key,
+                scenario_id=scenario.scenario_id,
+                scenario_attempt=attempt,
+                world_index=world_index,
+                status="errored",
+                sub_goals=(),
+                evaluations=(),
+                call=None,
+                failure=ReceiptFailure(
+                    domain="environment",
+                    stage="running",
+                    code="benchmark_agent_driver_missing",
+                    message="benchmark_agent_driver is required to execute benchmark world releases",
+                ),
+                reason="benchmark_agent_driver not configured",
+                benchmark_artifacts={
+                    "task_id": scenario.scenario_key,
+                    "errored": True,
+                    "error_reason": "benchmark_agent_driver not configured",
+                    "turns_used": 0,
+                    "turns": 0,
+                    "outputs": [],
+                    "tool_calls": [],
+                },
+            )
+            await self._emit(self._outbound.receipt(receipt), what="receipt")
+            return receipt
+
+        assert self._benchmark_release_path is not None
+        dispatched = await asyncio.to_thread(
+            dispatch_benchmark_world_trial,
+            self._benchmark_release_path,
+            scenario.scenario_key,
+            self._benchmark_agent_driver,
+            suite_path=self._benchmark_suite_path,
+            user_simulator_driver=self._benchmark_user_simulator_driver,
+            require_user_simulator_for_tau2=True,
+            expose_http_tool_door=True,
+            scenario_id=scenario.scenario_id,
+            scenario_attempt=attempt,
+            world_index=world_index,
+        )
+        receipt = dispatched["receipt"]
+        context.call = receipt.call
+        await self._emit(self._outbound.receipt(receipt), what="receipt")
+        return receipt
+
     async def _run_scenario(
         self,
         scenario: Scenario,
@@ -2233,6 +2389,13 @@ class HostedScheduler:
         abort_holder: list[ReceiptFailure | None],
         context: "_ScenarioContext",
     ) -> ResultReceipt | None:
+        if self._is_benchmark_world_run():
+            if abort_holder[0] is not None or self._cancel_requested():
+                return None
+            return await self._run_benchmark_world_scenario(
+                scenario, attempt=attempt, context=context
+            )
+
         if pre_leased is not None:
             world_index, runtime = pre_leased
         else:
@@ -3039,6 +3202,7 @@ class HostedScheduler:
             call=self._call_summary(call_outcome),
             failure=None,
             reason=note,
+            benchmark_artifacts=call_outcome.benchmark_artifacts,
         )
 
     @staticmethod
@@ -3102,6 +3266,53 @@ class _Retry:
     reason: str | None = None
 
 
+def maybe_dispatch_benchmark_world(
+    release_path_or_manifest: Any,
+    task_id: str,
+    agent_driver: Callable[..., Any],
+    *,
+    suite_archive: str | Path | None = None,
+    suite_path: str | Path | None = None,
+    max_turns: int | None = None,
+    expose_http_tool_door: bool = False,
+    nl_judge: Callable[..., Any] | None = None,
+    scenario_id: str | None = None,
+    scenario_attempt: int = 1,
+    world_index: int = 0,
+) -> dict[str, Any] | None:
+    """Route executable benchmark world releases (``tau_bench_world`` / ``tau2_bench_world``) to the benchmark dispatcher."""
+    from .benchmark_world_dispatch import (
+        dispatch_benchmark_world_trial,
+        is_benchmark_world_release,
+    )
+
+    if not is_benchmark_world_release(release_path_or_manifest):
+        return None
+    if isinstance(release_path_or_manifest, (str, Path)):
+        env_path: str | Path = release_path_or_manifest
+    elif isinstance(release_path_or_manifest, Mapping) and release_path_or_manifest.get(
+        "release_path"
+    ):
+        env_path = Path(str(release_path_or_manifest["release_path"]))
+    else:
+        raise ValueError(
+            "benchmark world dispatch requires a sealed release path or manifest containing 'release_path'"
+        )
+    return dispatch_benchmark_world_trial(
+        env_path,
+        task_id,
+        agent_driver,
+        suite_archive=suite_archive,
+        suite_path=suite_path,
+        max_turns=max_turns,
+        expose_http_tool_door=expose_http_tool_door,
+        nl_judge=nl_judge,
+        scenario_id=scenario_id,
+        scenario_attempt=scenario_attempt,
+        world_index=world_index,
+    )
+
+
 __all__ = [
     "CHECK_TIMEOUT_SECONDS",
     "READY_TIMEOUT_SECONDS",
@@ -3126,4 +3337,5 @@ __all__ = [
     "WorldFactory",
     "WorldPool",
     "WorldProvisioner",
+    "maybe_dispatch_benchmark_world",
 ]

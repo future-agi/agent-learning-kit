@@ -50,6 +50,7 @@ Verdict = Literal["pass", "fail"]
 
 PUBLIC_BENCHMARK_SOURCE = "public_benchmark"
 VERIFICATION_MODE_PINNED_REPLAY = "pinned_reference_replay"
+VERIFICATION_MODE_LIVE_WORLD_REPLAY = "live_upstream_world_replay"
 TEST_ONLY_RL_MESSAGE = "Scores agents, never trains them."
 TEST_ONLY_RL_ERROR = "Test-only benchmark: scores agents, never trains them."
 RL_TRAIN_SPLIT_MESSAGE = (
@@ -409,6 +410,9 @@ class BenchmarkSpec:
     reference_trajectories: tuple[ReferenceTaskTrajectory, ...] = field(
         default=(), repr=False
     )
+    pinned_checkout_revisions: tuple[BenchmarkRevision, ...] = field(
+        default=(), repr=False
+    )
 
     def task_ids(self) -> tuple[str, ...]:
         """Return canonical ordered held-out test task IDs (strictly disjoint from train)."""
@@ -442,10 +446,21 @@ class BenchmarkSpec:
         return source[: max(0, limit)]
 
     def revision_info(self, revision: str) -> BenchmarkRevision:
-        for rev in self.available_revisions:
+        for rev in (*self.available_revisions, *self.pinned_checkout_revisions):
             if rev.revision == revision:
                 return rev
-        known = [r.revision for r in self.available_revisions]
+        if len(revision) >= 7:
+            rev_lower = revision.lower()
+            for rev in (*self.available_revisions, *self.pinned_checkout_revisions):
+                cand = rev.revision.lower()
+                if len(cand) >= 7 and (
+                    cand.startswith(rev_lower) or rev_lower.startswith(cand)
+                ):
+                    return rev
+        known = [
+            r.revision
+            for r in (*self.available_revisions, *self.pinned_checkout_revisions)
+        ]
         raise BenchError(
             f"unknown upstream revision {revision!r} for benchmark {self.id!r}; "
             f"available: {known}"
@@ -609,9 +624,11 @@ class LockedBenchmarkRelease:
     llm_judged_checks: tuple[str, ...] = ()
     determinism_note: str = _DETERMINISTIC_NOTE
     non_deterministic_pinning: dict[str, Any] | None = None
+    world_runtime: str | None = None
+    source_mode: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "release_id": self.release_id,
             "digest": self.digest,
             "is_locked": self.is_locked,
@@ -644,6 +661,11 @@ class LockedBenchmarkRelease:
                 else None
             ),
         }
+        if self.world_runtime is not None:
+            out["world_runtime"] = self.world_runtime
+        if self.source_mode is not None:
+            out["source_mode"] = self.source_mode
+        return out
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> LockedBenchmarkRelease:
@@ -715,6 +737,16 @@ class LockedBenchmarkRelease:
                 non_deterministic_pinning=(
                     dict(pinning) if isinstance(pinning, Mapping) else None
                 ),
+                world_runtime=(
+                    str(data["world_runtime"])
+                    if data.get("world_runtime") is not None
+                    else None
+                ),
+                source_mode=(
+                    str(data["source_mode"])
+                    if data.get("source_mode") is not None
+                    else None
+                ),
             )
         except (KeyError, TypeError, ValueError) as exc:
             raise BenchError(
@@ -738,6 +770,8 @@ class LockedBenchmarkRelease:
             llm_judged_checks=release.llm_judged_checks,
             determinism_note=release.determinism_note,
             non_deterministic_pinning=release.non_deterministic_pinning,
+            world_runtime=release.world_runtime,
+            source_mode=release.source_mode,
         )
         if release.digest != expected_digest:
             raise BenchError(
@@ -829,13 +863,19 @@ class OfficialBenchmarkScore:
 def _check_expected_outputs(
     expected_outputs: Sequence[str],
     outputs: Sequence[str],
+    *,
+    strip_needle_commas: bool = False,
 ) -> tuple[bool, dict[str, bool]]:
-    """Substring output check matching ``tau_bench/envs/base.py`` and ``tau2``."""
+    """Substring output check matching ``tau_bench/envs/base.py:154`` and ``tau2/evaluator/evaluator_communicate.py:69``."""
     checks: dict[str, bool] = {}
     normalized_outputs = [str(out).lower().replace(",", "") for out in outputs]
     all_found = True
     for expected in expected_outputs:
-        needle = str(expected).lower().replace(",", "")
+        needle = (
+            str(expected).lower().replace(",", "")
+            if strip_needle_commas
+            else str(expected).lower()
+        )
         found = any(needle in haystack for haystack in normalized_outputs)
         checks[str(expected)] = found
         if not found:
@@ -844,13 +884,16 @@ def _check_expected_outputs(
 
 
 def grade_tau_bench_task(
-    expected_db: Mapping[str, Any],
-    final_db: Mapping[str, Any],
+    expected_db: Mapping[str, Any] | None = None,
+    final_db: Mapping[str, Any] | None = None,
     *,
     turns_used: int,
     max_turns: int,
     expected_outputs: Sequence[str] = (),
     outputs: Sequence[str] = (),
+    expected_db_hash: str | None = None,
+    final_db_hash: str | None = None,
+    db_hash_algorithm: str | None = None,
 ) -> GraderOutcome:
     """Grade a τ-bench task via DB-state SHA-256 hash equality, output checks, and turn limit."""
     if max_turns < 1:
@@ -873,10 +916,34 @@ def grade_tau_bench_task(
             },
         )
 
-    expected_hash = compute_tau_bench_db_hash(expected_db)
-    final_hash = compute_tau_bench_db_hash(final_db)
+    if expected_db_hash is not None and final_db_hash is not None:
+        expected_hash = str(expected_db_hash)
+        final_hash = str(final_db_hash)
+    elif expected_db is not None and final_db is not None:
+        if db_hash_algorithm is not None:
+            from .upstream_tau import compute_db_hash_by_algorithm
+
+            expected_hash = compute_db_hash_by_algorithm(expected_db, db_hash_algorithm)
+            final_hash = compute_db_hash_by_algorithm(final_db, db_hash_algorithm)
+        else:
+            expected_hash = compute_tau_bench_db_hash(expected_db)
+            final_hash = compute_tau_bench_db_hash(final_db)
+    else:
+        raise BenchError(
+            "grade_tau_bench_task requires either (expected_db, final_db) or "
+            "(expected_db_hash, final_db_hash)"
+        )
+
     db_match = expected_hash == final_hash
-    outputs_match, output_checks = _check_expected_outputs(expected_outputs, outputs)
+    # Upstream tau_bench/envs/base.py:154 strips commas ONLY from haystack;
+    # keep legacy comma-needle tolerance only when called in canonical_json mode.
+    strip_needle = db_hash_algorithm not in (
+        "tau_bench_consistent_hash",
+        "tau2_dict_hash",
+    )
+    outputs_match, output_checks = _check_expected_outputs(
+        expected_outputs, outputs, strip_needle_commas=strip_needle
+    )
     passed = db_match and outputs_match
     if passed:
         reason = "db hash and required outputs matched"
@@ -895,6 +962,7 @@ def grade_tau_bench_task(
         details={
             "expected_db_hash": expected_hash,
             "final_db_hash": final_hash,
+            "db_hash_algorithm": db_hash_algorithm or "canonical_json",
             "db_match": db_match,
             "outputs_match": outputs_match,
             "output_checks": output_checks,
@@ -910,20 +978,82 @@ def _canonical_action_key(action: Any) -> str:
     return _canonical_json(_normalize_for_hash(action)).decode("utf-8")
 
 
-def grade_tau2_bench_task(
-    expected_db: Mapping[str, Any],
-    final_db: Mapping[str, Any],
-    *,
+def _compare_tau2_action_with_call(
+    required_action: Mapping[str, Any],
+    call_record: Mapping[str, Any],
+) -> bool:
+    """Exact upstream ``tau2/data_model/tasks.py:178-195`` ``Action.compare_with_tool_call``.
+
+    Matches ``action.name == tool_call.name`` only (no requestor check, no filtering
+    of errored tool calls). When ``compare_args`` is ``None``, compares across
+    ``tool_call.arguments.keys()``; otherwise compares across ``compare_args``.
+    """
+    if str(required_action.get("name") or "") != str(call_record.get("name") or ""):
+        return False
+    req_args = dict(required_action.get("arguments") or {})
+    call_args = dict(call_record.get("arguments") or {})
+    compare_args = required_action.get("compare_args")
+    if compare_args is None:
+        keys = list(call_args.keys())
+    else:
+        keys = list(compare_args)
+    if len(keys) == 0:
+        return True
+    tool_args = {k: call_args[k] for k in keys if k in call_args}
+    action_args = {k: req_args[k] for k in keys if k in req_args}
+    return tool_args == action_args
+
+
+def _match_tau2_required_actions(
     required_actions: Sequence[Any],
     executed_actions: Sequence[Any],
-    required_assertions: Sequence[str],
-    assertion_results: Mapping[str, bool],
+) -> list[str]:
+    """Match required actions using exact upstream ``Action.compare_with_tool_call`` or legacy string keys."""
+    if not required_actions:
+        return []
+    structured_calls = [
+        a for a in executed_actions if isinstance(a, Mapping) and "name" in a
+    ]
+    executed_keys = {_canonical_action_key(a) for a in executed_actions}
+    missing: list[str] = []
+    for req in required_actions:
+        if isinstance(req, Mapping) and "name" in req:
+            matched = any(
+                _compare_tau2_action_with_call(req, call) for call in structured_calls
+            )
+            if not matched:
+                missing.append(str(req["name"]))
+        else:
+            key = _canonical_action_key(req)
+            if key not in executed_keys:
+                missing.append(key)
+    return missing
+
+
+def grade_tau2_bench_task(
+    expected_db: Mapping[str, Any] | None = None,
+    final_db: Mapping[str, Any] | None = None,
+    *,
+    required_actions: Sequence[Any] = (),
+    executed_actions: Sequence[Any] = (),
+    required_assertions: Sequence[str] = (),
+    assertion_results: Mapping[str, bool] | None = None,
     turns_used: int,
     max_turns: int,
     expected_outputs: Sequence[str] = (),
     outputs: Sequence[str] = (),
+    expected_db_hash: str | None = None,
+    final_db_hash: str | None = None,
+    expected_user_db_hash: str | None = None,
+    final_user_db_hash: str | None = None,
+    db_hash_algorithm: str | None = None,
+    env_assertion_results: Mapping[str, bool] | None = None,
+    expected_env_assertion_keys: Sequence[str] | None = None,
+    expected_env_assertion_count: int | None = None,
+    nl_assertions_ungraded: bool = False,
+    reward_basis: Sequence[str] | None = None,
 ) -> GraderOutcome:
-    """Grade a τ²-bench dual-control task across DB state, actions, communication, and NL assertions."""
+    """Grade a τ²-bench dual-control task strictly honoring ``reward_basis`` and fail-closed evidence checks."""
     if max_turns < 1:
         raise BenchError(f"max_turns must be >= 1, got {max_turns}")
     if turns_used < 0:
@@ -945,39 +1075,205 @@ def grade_tau2_bench_task(
             },
         )
 
-    expected_hash = compute_tau_bench_db_hash(expected_db)
-    final_hash = compute_tau_bench_db_hash(final_db)
-    db_match = expected_hash == final_hash
+    explicit_basis: frozenset[str] | None
+    if reward_basis is not None:
+        explicit_basis = (
+            frozenset(str(b) for b in reward_basis)
+            if len(reward_basis) > 0
+            else frozenset({"DB", "COMMUNICATE"})
+        )
+    elif db_hash_algorithm == "tau2_dict_hash" and not (
+        required_actions
+        or required_assertions
+        or env_assertion_results
+        or expected_env_assertion_keys
+    ):
+        explicit_basis = frozenset({"DB", "COMMUNICATE"})
+    else:
+        explicit_basis = None
+    check_db = (
+        "DB" in explicit_basis
+        if explicit_basis is not None
+        else (
+            expected_db_hash is not None
+            or expected_db is not None
+            or (
+                env_assertion_results is None
+                and not expected_env_assertion_keys
+                and expected_env_assertion_count is None
+            )
+        )
+    )
+    check_env = (
+        "ENV_ASSERTION" in explicit_basis
+        if explicit_basis is not None
+        else (
+            env_assertion_results is not None
+            or bool(expected_env_assertion_keys)
+            or (
+                expected_env_assertion_count is not None
+                and expected_env_assertion_count > 0
+            )
+        )
+    )
+    check_actions = (
+        "ACTION" in explicit_basis
+        if explicit_basis is not None
+        else bool(required_actions)
+    )
+    check_comm = (
+        "COMMUNICATE" in explicit_basis
+        if explicit_basis is not None
+        else bool(expected_outputs)
+    )
+    check_nl = (
+        "NL_ASSERTION" in explicit_basis
+        if explicit_basis is not None
+        else (bool(required_assertions) or nl_assertions_ungraded)
+    )
 
-    executed_keys = {_canonical_action_key(a) for a in executed_actions}
-    missing_actions = [
-        _canonical_action_key(req)
-        for req in required_actions
-        if _canonical_action_key(req) not in executed_keys
-    ]
+    expected_hash: str | None = None
+    final_hash: str | None = None
+    agent_db_match = True
+    if expected_db_hash is not None and final_db_hash is not None:
+        expected_hash = str(expected_db_hash)
+        final_hash = str(final_db_hash)
+        agent_db_match = expected_hash == final_hash
+    elif expected_db is not None and final_db is not None:
+        if db_hash_algorithm is not None:
+            from .upstream_tau import compute_db_hash_by_algorithm
+
+            expected_hash = compute_db_hash_by_algorithm(expected_db, db_hash_algorithm)
+            final_hash = compute_db_hash_by_algorithm(final_db, db_hash_algorithm)
+        else:
+            expected_hash = compute_tau_bench_db_hash(expected_db)
+            final_hash = compute_tau_bench_db_hash(final_db)
+        agent_db_match = expected_hash == final_hash
+    elif check_db:
+        raise BenchError(
+            "grade_tau2_bench_task requires DB state or hashes when DB is in reward_basis"
+        )
+
+    user_db_match = True
+    if expected_user_db_hash is not None:
+        user_db_match = final_user_db_hash == expected_user_db_hash
+    db_match = agent_db_match and user_db_match
+
+    missing_actions = (
+        _match_tau2_required_actions(required_actions, executed_actions)
+        if check_actions
+        else []
+    )
     actions_match = len(missing_actions) == 0
 
-    failed_assertions = [
-        str(assertion)
-        for assertion in required_assertions
-        if not bool(assertion_results.get(str(assertion), False))
-    ]
-    assertions_match = len(failed_assertions) == 0
+    env_results_map = (
+        {str(k): bool(v) for k, v in env_assertion_results.items()}
+        if env_assertion_results is not None
+        else {}
+    )
+    failed_env_assertions: list[str] = []
+    if check_env:
+        if expected_env_assertion_keys:
+            for exp_key in expected_env_assertion_keys:
+                if not bool(env_results_map.get(str(exp_key), False)):
+                    failed_env_assertions.append(str(exp_key))
+        elif expected_env_assertion_count is not None:
+            if (
+                expected_env_assertion_count > 0
+                and len(env_results_map) < expected_env_assertion_count
+            ):
+                failed_env_assertions.append(
+                    f"__missing_env_assertions__({len(env_results_map)}/{expected_env_assertion_count})"
+                )
+            failed_env_assertions.extend(
+                k for k, ok in env_results_map.items() if not ok
+            )
+        elif not env_results_map:
+            # Fail closed: empty env_assertion_results MUST NEVER pass when ENV_ASSERTION is gated!
+            failed_env_assertions.append("__missing_env_assertions__")
+        else:
+            failed_env_assertions.extend(
+                k for k, ok in env_results_map.items() if not ok
+            )
+    env_assertions_match = len(failed_env_assertions) == 0
 
-    outputs_match, output_checks = _check_expected_outputs(expected_outputs, outputs)
+    nl_map = assertion_results if assertion_results is not None else {}
+    effective_nl_ungraded = bool(nl_assertions_ungraded and check_nl)
+    failed_assertions = (
+        [
+            str(assertion)
+            for assertion in required_assertions
+            if not bool(nl_map.get(str(assertion), False))
+        ]
+        if check_nl
+        else []
+    )
+    assertions_match = (len(failed_assertions) == 0) and not effective_nl_ungraded
 
-    passed = db_match and actions_match and assertions_match and outputs_match
-    if passed:
+    strip_needle = db_hash_algorithm not in (
+        "tau_bench_consistent_hash",
+        "tau2_dict_hash",
+    )
+    outputs_match, output_checks = (
+        _check_expected_outputs(
+            expected_outputs, outputs, strip_needle_commas=strip_needle
+        )
+        if check_comm
+        else (True, {})
+    )
+
+    passed = (
+        (db_match or not check_db)
+        and (actions_match or not check_actions)
+        and (env_assertions_match or not check_env)
+        and (assertions_match or not check_nl)
+        and (outputs_match or not check_comm)
+        and not effective_nl_ungraded
+    )
+    if effective_nl_ungraded:
+        reason = "natural-language assertions ungraded (no judge configured)"
+    elif passed:
         reason = "db hash, actions, communication, and assertions matched"
-    elif not db_match:
-        reason = f"db hash mismatch ({final_hash[:12]} != {expected_hash[:12]})"
-    elif not actions_match:
+    elif check_db and not db_match:
+        if not agent_db_match and expected_hash is not None and final_hash is not None:
+            reason = f"db hash mismatch ({final_hash[:12]} != {expected_hash[:12]})"
+        else:
+            reason = "user db hash mismatch"
+    elif check_env and not env_assertions_match:
+        reason = f"failed env assertions: {failed_env_assertions}"
+    elif check_actions and not actions_match:
         reason = f"missing required actions: {missing_actions}"
-    elif not assertions_match:
+    elif check_nl and not assertions_match:
         reason = f"failed assertions: {failed_assertions}"
     else:
         missing_out = [k for k, ok in output_checks.items() if not ok]
         reason = f"missing required communication outputs: {missing_out}"
+
+    details: dict[str, Any] = {
+        "reward_basis": list(explicit_basis) if explicit_basis is not None else None,
+        "expected_db_hash": expected_hash,
+        "final_db_hash": final_hash,
+        "expected_user_db_hash": expected_user_db_hash,
+        "final_user_db_hash": final_user_db_hash,
+        "db_hash_algorithm": db_hash_algorithm or "canonical_json",
+        "db_match": db_match,
+        "agent_db_match": agent_db_match,
+        "user_db_match": user_db_match,
+        "actions_match": actions_match,
+        "missing_actions": missing_actions,
+        "env_assertions_match": env_assertions_match,
+        "env_assertion_results": env_results_map,
+        "failed_env_assertions": failed_env_assertions,
+        "assertions_match": assertions_match,
+        "failed_assertions": failed_assertions,
+        "nl_assertions_ungraded": effective_nl_ungraded,
+        "outputs_match": outputs_match,
+        "output_checks": output_checks,
+        "turns_used": turns_used,
+        "max_turns": max_turns,
+    }
+    if effective_nl_ungraded:
+        details["ungraded"] = True
 
     return GraderOutcome(
         passed=passed,
@@ -985,19 +1281,7 @@ def grade_tau2_bench_task(
         grader_kind="tau2_dual_control",
         reason=reason,
         timed_out=False,
-        details={
-            "expected_db_hash": expected_hash,
-            "final_db_hash": final_hash,
-            "db_match": db_match,
-            "actions_match": actions_match,
-            "missing_actions": missing_actions,
-            "assertions_match": assertions_match,
-            "failed_assertions": failed_assertions,
-            "outputs_match": outputs_match,
-            "output_checks": output_checks,
-            "turns_used": turns_used,
-            "max_turns": max_turns,
-        },
+        details=details,
     )
 
 
@@ -1098,12 +1382,27 @@ def grade_terminal_bench_task(
 # --- Revision-Keyed Pinned Reference Fixture Loader ----------------------------------
 
 
+_FIXTURE_REVISION_FALLBACK: dict[tuple[str, str], str] = {
+    ("tau-bench-retail", "59a200c"): "14bf0ef",
+    ("tau-bench-airline", "59a200c"): "14bf0ef",
+    ("tau2-bench", "c339866"): "v0.2.0",
+}
+
+
 def load_reference_trajectories(
     spec: BenchmarkSpec,
     upstream_revision: str,
 ) -> tuple[tuple[ReferenceTaskTrajectory, ...], str]:
     """Load pinned reference trajectories for ``(spec.id, upstream_revision)`` and compute SHA-256."""
-    fixture_path = _FIXTURES_DIR / f"{spec.id}__{upstream_revision}.json"
+    fixture_revision = upstream_revision
+    fixture_path = _FIXTURES_DIR / f"{spec.id}__{fixture_revision}.json"
+    if not fixture_path.is_file():
+        fallback_rev = _FIXTURE_REVISION_FALLBACK.get((spec.id, upstream_revision))
+        if fallback_rev is not None:
+            candidate_path = _FIXTURES_DIR / f"{spec.id}__{fallback_rev}.json"
+            if candidate_path.is_file():
+                fixture_revision = fallback_rev
+                fixture_path = candidate_path
     if fixture_path.is_file():
         try:
             raw_bytes = fixture_path.read_bytes()
@@ -1121,10 +1420,10 @@ def load_reference_trajectories(
                 f"fixture {fixture_path.name} benchmark_id {payload.get('benchmark_id')!r} "
                 f"does not match {spec.id!r}"
             )
-        if payload.get("upstream_revision") != upstream_revision:
+        if payload.get("upstream_revision") != fixture_revision:
             raise BenchError(
                 f"fixture {fixture_path.name} upstream_revision "
-                f"{payload.get('upstream_revision')!r} does not match {upstream_revision!r}"
+                f"{payload.get('upstream_revision')!r} does not match {fixture_revision!r}"
             )
         raw_rows = payload.get("trajectories")
         if not isinstance(raw_rows, list) or not raw_rows:
@@ -1177,18 +1476,24 @@ def _default_catalog() -> dict[str, BenchmarkSpec]:
             upstream="github.com/sierra-research/tau-bench",
             upstream_url="https://github.com/sierra-research/tau-bench",
             license="MIT",
-            default_revision="14bf0ef",
-            latest_revision="29c4a1d",
+            default_revision="59a200c",
+            latest_revision="59a200c",
             available_revisions=(
                 BenchmarkRevision(
+                    revision="59a200c",
+                    label="59a200c (pinned default)",
+                    release_prefix="tau-59a200c-retail",
+                    released_at="2025-08-17",
+                ),
+                BenchmarkRevision(
                     revision="14bf0ef",
-                    label="14bf0ef (pinned default)",
+                    label="14bf0ef (legacy baseline)",
                     release_prefix="tau-1.0-retail",
                     released_at="2025-02-10",
                 ),
                 BenchmarkRevision(
                     revision="29c4a1d",
-                    label="29c4a1d (latest upstream)",
+                    label="29c4a1d (historical)",
                     release_prefix="tau-1.1-retail",
                     released_at="2025-06-18",
                 ),
@@ -1222,6 +1527,14 @@ def _default_catalog() -> dict[str, BenchmarkSpec]:
             ),
             llm_judged_checks=(),
             determinism_note=_DETERMINISTIC_NOTE,
+            pinned_checkout_revisions=(
+                BenchmarkRevision(
+                    revision="59a200c",
+                    label="59a200c (pinned upstream checkout)",
+                    release_prefix="tau-59a200c-retail",
+                    released_at="2025-08-17",
+                ),
+            ),
         ),
         BenchmarkSpec(
             id="tau-bench-airline",
@@ -1237,18 +1550,24 @@ def _default_catalog() -> dict[str, BenchmarkSpec]:
             upstream="github.com/sierra-research/tau-bench",
             upstream_url="https://github.com/sierra-research/tau-bench",
             license="MIT",
-            default_revision="14bf0ef",
-            latest_revision="29c4a1d",
+            default_revision="59a200c",
+            latest_revision="59a200c",
             available_revisions=(
                 BenchmarkRevision(
+                    revision="59a200c",
+                    label="59a200c (pinned default)",
+                    release_prefix="tau-59a200c-airline",
+                    released_at="2025-08-17",
+                ),
+                BenchmarkRevision(
                     revision="14bf0ef",
-                    label="14bf0ef (pinned default)",
+                    label="14bf0ef (legacy baseline)",
                     release_prefix="tau-1.0-airline",
                     released_at="2025-02-10",
                 ),
                 BenchmarkRevision(
                     revision="29c4a1d",
-                    label="29c4a1d (latest upstream)",
+                    label="29c4a1d (historical)",
                     release_prefix="tau-1.1-airline",
                     released_at="2025-06-18",
                 ),
@@ -1282,6 +1601,14 @@ def _default_catalog() -> dict[str, BenchmarkSpec]:
             ),
             llm_judged_checks=(),
             determinism_note=_DETERMINISTIC_NOTE,
+            pinned_checkout_revisions=(
+                BenchmarkRevision(
+                    revision="59a200c",
+                    label="59a200c (pinned upstream checkout)",
+                    release_prefix="tau-59a200c-airline",
+                    released_at="2025-08-17",
+                ),
+            ),
         ),
         BenchmarkSpec(
             id="tau2-bench",
@@ -1297,18 +1624,24 @@ def _default_catalog() -> dict[str, BenchmarkSpec]:
             upstream="github.com/sierra-research/tau2-bench",
             upstream_url="https://github.com/sierra-research/tau2-bench",
             license="MIT",
-            default_revision="v0.2.0",
-            latest_revision="v0.2.1",
+            default_revision="c339866",
+            latest_revision="c339866",
             available_revisions=(
                 BenchmarkRevision(
+                    revision="c339866",
+                    label="c339866 (pinned default)",
+                    release_prefix="tau2-c339866",
+                    released_at="2025-08-17",
+                ),
+                BenchmarkRevision(
                     revision="v0.2.0",
-                    label="v0.2.0 (pinned default)",
+                    label="v0.2.0 (legacy baseline)",
                     release_prefix="tau2-v0-2-0",
                     released_at="2025-06-01",
                 ),
                 BenchmarkRevision(
                     revision="v0.2.1",
-                    label="v0.2.1 (latest upstream)",
+                    label="v0.2.1 (historical)",
                     release_prefix="tau2-v0-2-1",
                     released_at="2025-09-15",
                 ),
@@ -1351,6 +1684,14 @@ def _default_catalog() -> dict[str, BenchmarkSpec]:
                 "judge_prompt_digest": TAU2_NL_JUDGE_PROMPT_DIGEST,
                 "repeats": 4,
             },
+            pinned_checkout_revisions=(
+                BenchmarkRevision(
+                    revision="c339866",
+                    label="c339866 (pinned upstream checkout)",
+                    release_prefix="tau2-c339866",
+                    released_at="2025-08-17",
+                ),
+            ),
         ),
         BenchmarkSpec(
             id="terminal-bench",
@@ -1916,6 +2257,58 @@ def _detect_runtime_config_drift(
     return None
 
 
+def _revisions_match(expected_revision: str, source_revision: str) -> bool:
+    exp = expected_revision.strip().lower()
+    src = source_revision.strip().lower()
+    if not exp or not src or src == "local-checkout":
+        return False
+    if exp == src:
+        return True
+    if len(exp) >= 7 and src.startswith(exp):
+        return True
+    return False
+
+
+def _resolve_live_revision(
+    spec: BenchmarkSpec,
+    requested_revision: str | None,
+    source_revision: str,
+    *,
+    allow_revision_mismatch: bool,
+) -> str:
+    """Resolve and strictly verify upstream checkout revision against pinned catalog revisions."""
+    if requested_revision is not None:
+        rev_info = spec.revision_info(requested_revision)
+        if not allow_revision_mismatch and not _revisions_match(
+            rev_info.revision, source_revision
+        ):
+            raise BenchError(
+                f"upstream source revision {source_revision!r} does not match requested "
+                f"revision {requested_revision!r} for {spec.id!r} "
+                "(pass allow_revision_mismatch=True to override)"
+            )
+        return requested_revision
+
+    if source_revision == "local-checkout":
+        if not allow_revision_mismatch:
+            raise BenchError(
+                f"upstream source for {spec.id!r} has unpinned revision 'local-checkout'; "
+                "pin to a known git commit or pass allow_revision_mismatch=True"
+            )
+        return spec.default_revision
+
+    for rev in (*spec.available_revisions, *spec.pinned_checkout_revisions):
+        if _revisions_match(rev.revision, source_revision):
+            return rev.revision
+
+    if not allow_revision_mismatch:
+        raise BenchError(
+            f"upstream source revision {source_revision!r} does not match any pinned "
+            f"revision for {spec.id!r} (pass allow_revision_mismatch=True to override)"
+        )
+    return spec.default_revision
+
+
 def verify_benchmark_parity(
     benchmark_id: str,
     *,
@@ -1923,17 +2316,117 @@ def verify_benchmark_parity(
     upstream_revision: str | None = None,
     reference_agent: str = _DEFAULT_REFERENCE_AGENT,
     extra_benchmarks: Sequence[BenchmarkSpec] = (),
+    upstream_source_path: str | Path | None = None,
+    pinned_archive_url: str | None = None,
+    expected_sha256: str | None = None,
+    use_live_upstream: bool | None = None,
+    sample_size: int = 10,
+    allow_revision_mismatch: bool = False,
+    allow_dirty: bool = False,
 ) -> ParityReport:
     """Verify hosted grader parity and exact upstream runtime-config alignment."""
     spec = get_public_benchmark(benchmark_id, extra_benchmarks=extra_benchmarks)
     _require_access(spec, "verify parity")
-    revision = upstream_revision or spec.default_revision
-    spec.revision_info(revision)
 
-    trajectories, fixture_digest = load_reference_trajectories(spec, revision)
     effective_config = _validate_runtime_config(
         spec, {**spec.default_runtime_config, **dict(runtime_config or {})}
     )
+
+    explicit_source_provided = (
+        upstream_source_path is not None or pinned_archive_url is not None
+    )
+    want_live = use_live_upstream is True or (
+        use_live_upstream is None and explicit_source_provided
+    )
+    if want_live:
+        from .tau_world_runner import run_live_upstream_parity
+        from .upstream_tau import resolve_upstream_tau_source
+
+        resolved_source = resolve_upstream_tau_source(
+            spec.id,
+            upstream_source_path=upstream_source_path,
+            pinned_archive_url=pinned_archive_url,
+            expected_sha256=expected_sha256,
+            allow_dirty=allow_dirty,
+        )
+        if resolved_source is not None:
+            revision = _resolve_live_revision(
+                spec,
+                upstream_revision,
+                resolved_source.upstream_revision,
+                allow_revision_mismatch=allow_revision_mismatch,
+            )
+            live = run_live_upstream_parity(
+                spec.id,
+                source=resolved_source,
+                runtime_config=effective_config,
+                upstream_runtime_config=spec.upstream_runtime_config,
+                sample_size=sample_size,
+            )
+            live_rows = tuple(
+                ParityTaskRow(
+                    task=str(r["task"]),
+                    upstream=r["upstream"],
+                    hosted=r["hosted"],
+                    match=bool(r["match"]),
+                    known_failure=bool(r["known_failure"]),
+                )
+                for r in live["rows"]
+            )
+            raw_mismatch = live.get("mismatch")
+            live_mismatch = (
+                ParityMismatch(
+                    task=str(raw_mismatch["task"]),
+                    why=str(raw_mismatch["why"]),
+                    fix_action=str(raw_mismatch["fix_action"]),
+                    fix_label=str(raw_mismatch["fix_label"]),
+                    config_key=str(raw_mismatch["config_key"]),
+                    current_value=raw_mismatch.get("current_value"),
+                    upstream_value=raw_mismatch.get("upstream_value"),
+                )
+                if raw_mismatch is not None
+                else None
+            )
+            total = int(live["total"])
+            matched = int(live["matched"])
+            known_failures = int(live["known_failures"])
+            known_failure_matched = bool(live["known_failure_matched"])
+            is_matched = (
+                total > 0
+                and matched == total
+                and known_failures >= 1
+                and known_failure_matched
+                and live_mismatch is None
+            )
+            return ParityReport(
+                benchmark_id=spec.id,
+                upstream_revision=revision,
+                matched=matched,
+                total=total,
+                is_matched=is_matched,
+                known_failures=known_failures,
+                known_failure_matched=known_failure_matched,
+                reference_agent=reference_agent,
+                rows=live_rows,
+                mismatch=live_mismatch,
+                runtime_config=dict(effective_config),
+                runtime_config_digest=_runtime_config_digest(effective_config),
+                verification_mode=VERIFICATION_MODE_LIVE_WORLD_REPLAY,
+                fixture_digest=str(live["fixture_digest"]),
+                determinism=spec.determinism,
+                deterministic_checks=spec.deterministic_checks,
+                llm_judged_checks=spec.llm_judged_checks,
+                determinism_note=spec.determinism_note,
+            )
+        if use_live_upstream is True:
+            raise BenchError(
+                f"use_live_upstream=True requested for {spec.id!r}, but no upstream "
+                "source checkout or pinned archive URL was resolved"
+            )
+
+    revision = upstream_revision or spec.default_revision
+    spec.revision_info(revision)
+    trajectories, fixture_digest = load_reference_trajectories(spec, revision)
 
     rows: list[ParityTaskRow] = []
     first_mismatch: ParityMismatch | None = None
@@ -2050,8 +2543,10 @@ def _compute_release_digest(
     llm_judged_checks: Sequence[str],
     determinism_note: str,
     non_deterministic_pinning: Mapping[str, Any] | None,
+    world_runtime: str | None = None,
+    source_mode: str | None = None,
 ) -> str:
-    payload = {
+    payload: dict[str, Any] = {
         "source": PUBLIC_BENCHMARK_SOURCE,
         "benchmark_id": benchmark_id,
         "upstream": upstream,
@@ -2074,6 +2569,10 @@ def _compute_release_digest(
             else None
         ),
     }
+    if world_runtime is not None:
+        payload["world_runtime"] = world_runtime
+    if source_mode is not None:
+        payload["source_mode"] = source_mode
     return "sha256:" + hashlib.sha256(_canonical_json(payload)).hexdigest()
 
 
@@ -2088,18 +2587,33 @@ def seal_public_benchmark_release(
     repeats: int | None = None,
     sealed_at: str | None = None,
     extra_benchmarks: Sequence[BenchmarkSpec] = (),
+    world_runtime: str | None = None,
+    source_mode: str | None = None,
+    bundle_output_dir: str | Path | None = None,
+    upstream_source_path: str | Path | None = None,
+    pinned_archive_url: str | None = None,
+    expected_sha256: str | None = None,
+    allow_revision_mismatch: bool = False,
+    allow_dirty: bool = False,
 ) -> LockedBenchmarkRelease:
     """Fail-closed sealer that turns a parity-verified public benchmark into a locked release."""
     spec = get_public_benchmark(benchmark_id, extra_benchmarks=extra_benchmarks)
     _require_access(spec, "seal a release")
 
-    revision = upstream_revision or spec.default_revision
-    rev_info = spec.revision_info(revision)
-
     if parity_report is None:
         raise BenchError(
             f"cannot seal {spec.id!r}: parity_report is required and must be verified"
         )
+    revision = (
+        upstream_revision
+        if upstream_revision is not None
+        else (
+            parity_report.upstream_revision
+            if parity_report.verification_mode == VERIFICATION_MODE_LIVE_WORLD_REPLAY
+            else spec.default_revision
+        )
+    )
+    rev_info = spec.revision_info(revision)
     if parity_report.benchmark_id != spec.id:
         raise BenchError(
             f"parity_report benchmark_id {parity_report.benchmark_id!r} "
@@ -2222,6 +2736,62 @@ def seal_public_benchmark_release(
         fixture_digest=parity_report.fixture_digest,
     )
 
+    resolved_world_runtime = world_runtime
+    resolved_source_mode = source_mode
+    resolved_upstream_source = None
+    if (
+        upstream_source_path is not None
+        or pinned_archive_url is not None
+        or bundle_output_dir is not None
+        or parity_report.verification_mode == VERIFICATION_MODE_LIVE_WORLD_REPLAY
+    ):
+        from .tau_world_runner import WORLD_RUNTIME_TAU2_BENCH, WORLD_RUNTIME_TAU_BENCH
+        from .upstream_tau import resolve_upstream_tau_source
+
+        resolved_upstream_source = resolve_upstream_tau_source(
+            spec.id,
+            upstream_source_path=upstream_source_path,
+            pinned_archive_url=pinned_archive_url,
+            expected_sha256=expected_sha256,
+            allow_dirty=allow_dirty,
+        )
+        if (
+            resolved_upstream_source is None
+            and parity_report.verification_mode == VERIFICATION_MODE_LIVE_WORLD_REPLAY
+        ):
+            raise BenchError(
+                f"cannot seal {spec.id!r}: parity_report used live_upstream_world_replay "
+                "but no upstream source could be resolved to verify source_digest consistency "
+                "(pass upstream_source_path, pinned_archive_url, or set ALK_TAU_BENCH_PATH / ALK_TAU2_BENCH_PATH)"
+            )
+        if resolved_upstream_source is not None:
+            if (
+                parity_report.verification_mode == VERIFICATION_MODE_LIVE_WORLD_REPLAY
+                and resolved_upstream_source.source_digest
+                != parity_report.fixture_digest
+            ):
+                raise BenchError(
+                    f"cannot seal {spec.id!r}: upstream source_digest changed since parity "
+                    f"verification (verified {parity_report.fixture_digest}, current "
+                    f"{resolved_upstream_source.source_digest}); re-verify parity before sealing"
+                )
+            if not allow_revision_mismatch and not _revisions_match(
+                revision, resolved_upstream_source.upstream_revision
+            ):
+                raise BenchError(
+                    f"cannot seal {spec.id!r}: upstream source revision "
+                    f"{resolved_upstream_source.upstream_revision!r} does not match "
+                    f"target revision {revision!r}"
+                )
+            if resolved_source_mode is None:
+                resolved_source_mode = resolved_upstream_source.source_mode
+            if resolved_world_runtime is None:
+                resolved_world_runtime = (
+                    WORLD_RUNTIME_TAU_BENCH
+                    if resolved_upstream_source.repo_kind == "tau_bench"
+                    else WORLD_RUNTIME_TAU2_BENCH
+                )
+
     digest = _compute_release_digest(
         benchmark_id=spec.id,
         upstream=spec.upstream,
@@ -2239,13 +2809,15 @@ def seal_public_benchmark_release(
         llm_judged_checks=spec.llm_judged_checks,
         determinism_note=spec.determinism_note,
         non_deterministic_pinning=resolved_pinning,
+        world_runtime=resolved_world_runtime,
+        source_mode=resolved_source_mode,
     )
     release_id = f"{rev_info.release_prefix}-{digest[7:15]}"
     test_only = resolved_splits.test_only
     rl_allowed = resolved_splits.rl_allowed
     rl_message = TEST_ONLY_RL_MESSAGE if test_only else RL_TRAIN_SPLIT_MESSAGE
 
-    return LockedBenchmarkRelease(
+    release = LockedBenchmarkRelease(
         release_id=release_id,
         digest=digest,
         is_locked=True,
@@ -2273,7 +2845,40 @@ def seal_public_benchmark_release(
         llm_judged_checks=spec.llm_judged_checks,
         determinism_note=spec.determinism_note,
         non_deterministic_pinning=resolved_pinning,
+        world_runtime=resolved_world_runtime,
+        source_mode=resolved_source_mode,
     )
+
+    if bundle_output_dir is not None:
+        if resolved_upstream_source is None:
+            raise BenchError(
+                f"bundle_output_dir requires a resolved upstream source for {spec.id!r} "
+                "(pass upstream_source_path, pinned_archive_url, or set ALK_TAU_BENCH_PATH / ALK_TAU2_BENCH_PATH)"
+            )
+        from .tau_world_runner import seal_executable_benchmark_bundle
+        from .upstream_tau import (
+            load_upstream_tau2_domain,
+            load_upstream_tau_bench_domain,
+        )
+
+        if resolved_upstream_source.repo_kind == "tau_bench":
+            domain_bundle: Any = load_upstream_tau_bench_domain(
+                resolved_upstream_source,
+                "retail" if spec.id == "tau-bench-retail" else "airline",
+            )
+        else:
+            domain_bundle = load_upstream_tau2_domain(
+                resolved_upstream_source,
+                spec.domain,  # type: ignore[arg-type]
+            )
+        seal_executable_benchmark_bundle(
+            release,
+            domain_bundle,
+            bundle_output_dir,
+            parity_proof=parity_report.to_dict(),
+        )
+
+    return release
 
 
 def assert_rl_training_allowed(release: LockedBenchmarkRelease) -> None:
