@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import base64
 import re
+from collections.abc import Mapping, Sequence
+from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Literal, get_args
 
-from pydantic import Field, JsonValue, field_validator, model_validator
+from pydantic import Field, JsonValue, field_serializer, field_validator, model_validator
 
 from ..releases import (
     ToolDefinition,
@@ -15,24 +18,166 @@ from ..releases import (
     _TOOL_NAME_PATTERN,
 )
 
-# --- errors & runtimes ---------------------------------------------------------------------------
+# --- stages, not-read guarantees & errors --------------------------------------------------------
+
+InspectionStageId = Literal[
+    "resolve_digest",
+    "verify_access",
+    "detect_runtime",
+    "inspect_schema",
+]
+InspectionStageStatus = Literal["pending", "running", "done", "failed"]
+
+INSPECTION_STAGE_DEFS: tuple[tuple[InspectionStageId, str], ...] = (
+    ("resolve_digest", "Resolve pinned digest"),
+    ("verify_access", "Verify registry access"),
+    ("detect_runtime", "Detect supported runtime"),
+    ("inspect_schema", "Read schema, tools & personal data"),
+)
+
+
+class InspectionStage(_Strict):
+    id: InspectionStageId
+    label: str = Field(min_length=1)
+    status: InspectionStageStatus = "pending"
+    detail: str = ""
+
+
+class NotReadItem(_Strict):
+    id: str = Field(min_length=1)
+    label: str = Field(min_length=1)
+    detail: str = Field(min_length=1)
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def build_completed_stages(
+    details: Mapping[str, str] | None = None,
+) -> list[InspectionStage]:
+    notes = details or {}
+    return [
+        InspectionStage(
+            id=stage_id,
+            label=label,
+            status="done",
+            detail=notes.get(stage_id, ""),
+        )
+        for stage_id, label in INSPECTION_STAGE_DEFS
+    ]
+
+
+def build_failed_stages(
+    failed_stage: InspectionStageId,
+    detail: str = "",
+    done_details: Mapping[str, str] | None = None,
+) -> list[InspectionStage]:
+    notes = done_details or {}
+    stages: list[InspectionStage] = []
+    reached_failed = False
+    for stage_id, label in INSPECTION_STAGE_DEFS:
+        if stage_id == failed_stage:
+            stages.append(
+                InspectionStage(
+                    id=stage_id,
+                    label=label,
+                    status="failed",
+                    detail=detail,
+                )
+            )
+            reached_failed = True
+        elif not reached_failed:
+            stages.append(
+                InspectionStage(
+                    id=stage_id,
+                    label=label,
+                    status="done",
+                    detail=notes.get(stage_id, ""),
+                )
+            )
+        else:
+            stages.append(
+                InspectionStage(
+                    id=stage_id,
+                    label=label,
+                    status="pending",
+                    detail="",
+                )
+            )
+    return stages
+
+
+def default_not_read_items() -> list[NotReadItem]:
+    return [
+        NotReadItem(
+            id="raw_rows",
+            label="Table row values",
+            detail="Rows are counted for scale, never read, sampled, or stored.",
+        ),
+        NotReadItem(
+            id="secrets",
+            label="Runtime secrets & environment variables",
+            detail=(
+                "Inspection runs in a sealed cloud sandbox with no secrets injected "
+                "and no host environment forwarded."
+            ),
+        ),
+        NotReadItem(
+            id="network",
+            label="Live external services & network traffic",
+            detail="Inspection runs in a sealed --network=none sandbox; outbound calls are refused.",
+        ),
+        NotReadItem(
+            id="db_internals",
+            label="Database triggers, stored procedures & unindexed constraints",
+            detail=(
+                "Only declared tables, columns, primary/foreign keys, and basic CHECK/ENUM "
+                "constraints are inspected; triggers, stored procedures, and implicit constraints "
+                "are not covered."
+            ),
+        ),
+        NotReadItem(
+            id="runtime_routes",
+            label="Dynamic runtime routes, auth middleware & hidden business logic",
+            detail=(
+                "Only declared OpenAPI/MCP tool schemas are read; dynamic routes, auth middleware "
+                "outside the spec, and unexposed application side effects are not covered by this review."
+            ),
+        ),
+    ]
 
 
 class ContainerImageError(RuntimeError):
     """A container image inspection, proving, or sealing contract failure."""
 
-    def __init__(self, code: str, detail: str, *, retryable: bool = False) -> None:
+    def __init__(
+        self,
+        code: str,
+        detail: str,
+        *,
+        retryable: bool = False,
+        failed_stage: str | None = None,
+        stages: Sequence[InspectionStage] = (),
+    ) -> None:
         super().__init__(f"{code}: {detail}")
         self.code = code
         self.detail = detail
         self.retryable = retryable
+        self.failed_stage = failed_stage
+        self.stages = list(stages)
 
 
 class ContainerRuntime(str, Enum):
+    POSTGRES_REST = "postgres_rest"
+    MYSQL_REST = "mysql_rest"
     SQLITE_MCP = "sqlite_mcp"
 
 
+SUPPORTED_RUNTIMES_TEXT = ", ".join(r.value for r in ContainerRuntime)
+
 ProbeSource = Literal["docker", "fixture"]
+PersonalDataAction = Literal["replace_with_generated_data", "drop_column"]
 
 ProofCheckName = Literal[
     "starts_from_pinned_image",
@@ -43,9 +188,43 @@ ProofCheckName = Literal[
 
 REQUIRED_PROOF_CHECKS: frozenset[str] = frozenset(get_args(ProofCheckName))
 
+# --- ephemeral private registry credentials ------------------------------------------------------
+
+
+class RegistryAuth(_Strict):
+    """Ephemeral read-only private registry credentials; never logged or persisted."""
+
+    username: str = ""
+    token: str = Field(min_length=1, repr=False)
+
+    @field_validator("username", "token")
+    @classmethod
+    def _reject_control_chars(cls, value: str) -> str:
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+            raise ValueError("registry credential contains disallowed control characters")
+        return value
+
+    @field_serializer("token")
+    def _redact_token(self, _value: str) -> str:
+        return "***"
+
+    def __repr__(self) -> str:
+        return f"RegistryAuth(username={self.username!r}, token='***')"
+
+    def __str__(self) -> str:
+        return self.__repr__()
+
+    def docker_auth_b64(self) -> str:
+        raw = f"{self.username}:{self.token}".encode("utf-8")
+        return base64.b64encode(raw).decode("ascii")
+
+
 # --- validation patterns -------------------------------------------------------------------------
 
 SQL_IDENT_PATTERN = r"^[A-Za-z_][A-Za-z0-9_]*$"
+_SQL_TYPE_RE = re.compile(
+    r"^[A-Za-z][A-Za-z0-9_ ]*(?:\(\s*\d+(?:\s*,\s*\d+)?\s*\))?$"
+)
 _SHELL_META_RE = re.compile(r"[;&|`$()<>\"'\\!*?\[\]{}~#\s\x00-\x1f\x7f]")
 _PINNED_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 _OCI_NAME_RE = re.compile(
@@ -62,16 +241,22 @@ def validate_runtime(runtime: str | ContainerRuntime) -> ContainerRuntime:
     if isinstance(runtime, ContainerRuntime):
         return runtime
     if not isinstance(runtime, str):
+        detail = f"unsupported runtime {runtime!r}; supported: {SUPPORTED_RUNTIMES_TEXT}"
         raise ContainerImageError(
             "runtime_unsupported",
-            f"unsupported runtime {runtime!r}; supported: {', '.join(r.value for r in ContainerRuntime)}",
+            detail,
+            failed_stage="detect_runtime",
+            stages=build_failed_stages("detect_runtime", detail),
         )
     try:
         return ContainerRuntime(runtime.strip())
     except ValueError:
+        detail = f"unsupported runtime {runtime!r}; supported: {SUPPORTED_RUNTIMES_TEXT}"
         raise ContainerImageError(
             "runtime_unsupported",
-            f"unsupported runtime {runtime!r}; supported: {', '.join(r.value for r in ContainerRuntime)}",
+            detail,
+            failed_stage="detect_runtime",
+            stages=build_failed_stages("detect_runtime", detail),
         ) from None
 
 
@@ -88,43 +273,74 @@ def validate_release_name(name: str) -> str:
 def validate_pinned_image_ref(image_ref: str) -> str:
     """Enforce a pinned OCI image ref ``<registry/repo>@sha256:<64 lowercase hex>``."""
     if not isinstance(image_ref, str) or not image_ref:
-        raise ContainerImageError(
-            "image_ref_invalid", "image reference must be a non-empty string"
-        )
-    if image_ref.startswith("-") or _SHELL_META_RE.search(image_ref):
+        detail = "image reference must be a non-empty string"
         raise ContainerImageError(
             "image_ref_invalid",
-            "image reference contains disallowed whitespace, leading flag, or shell metacharacters",
+            detail,
+            failed_stage="resolve_digest",
+            stages=build_failed_stages("resolve_digest", detail),
+        )
+    if image_ref.startswith("-") or _SHELL_META_RE.search(image_ref):
+        detail = "image reference contains disallowed whitespace, leading flag, or shell metacharacters"
+        raise ContainerImageError(
+            "image_ref_invalid",
+            detail,
+            failed_stage="resolve_digest",
+            stages=build_failed_stages("resolve_digest", detail),
         )
     if ".." in image_ref or "//" in image_ref:
+        detail = "image reference contains disallowed path sequence"
         raise ContainerImageError(
-            "image_ref_invalid", "image reference contains disallowed path sequence"
+            "image_ref_invalid",
+            detail,
+            failed_stage="resolve_digest",
+            stages=build_failed_stages("resolve_digest", detail),
         )
     if "@" not in image_ref:
         if _OCI_NAME_RE.fullmatch(image_ref):
+            detail = (
+                f"image reference {image_ref!r} must be pinned with "
+                "@sha256:<64 lowercase hex chars>"
+            )
             raise ContainerImageError(
                 "image_ref_unpinned",
-                f"image reference {image_ref!r} must be pinned with @sha256:<64 lowercase hex chars>",
+                detail,
+                failed_stage="resolve_digest",
+                stages=build_failed_stages("resolve_digest", detail),
             )
+        detail = f"invalid image reference {image_ref!r}"
         raise ContainerImageError(
-            "image_ref_invalid", f"invalid image reference {image_ref!r}"
+            "image_ref_invalid",
+            detail,
+            failed_stage="resolve_digest",
+            stages=build_failed_stages("resolve_digest", detail),
         )
 
     parts = image_ref.split("@")
     if len(parts) != 2:
+        detail = f"image reference must contain exactly one '@': {image_ref!r}"
         raise ContainerImageError(
             "image_ref_invalid",
-            f"image reference must contain exactly one '@': {image_ref!r}",
+            detail,
+            failed_stage="resolve_digest",
+            stages=build_failed_stages("resolve_digest", detail),
         )
     name_part, digest_part = parts
     if not name_part or not _OCI_NAME_RE.fullmatch(name_part):
-        raise ContainerImageError(
-            "image_ref_invalid", f"invalid image repository name in {image_ref!r}"
-        )
-    if not _PINNED_DIGEST_RE.fullmatch(digest_part):
+        detail = f"invalid image repository name in {image_ref!r}"
         raise ContainerImageError(
             "image_ref_invalid",
-            f"image digest must match sha256:<64 lowercase hex chars>: {digest_part!r}",
+            detail,
+            failed_stage="resolve_digest",
+            stages=build_failed_stages("resolve_digest", detail),
+        )
+    if not _PINNED_DIGEST_RE.fullmatch(digest_part):
+        detail = f"image digest must match sha256:<64 lowercase hex chars>: {digest_part!r}"
+        raise ContainerImageError(
+            "image_ref_invalid",
+            detail,
+            failed_stage="resolve_digest",
+            stages=build_failed_stages("resolve_digest", detail),
         )
     return image_ref
 
@@ -151,6 +367,16 @@ class ColumnInfo(_Strict):
     nullable: bool = True
     primary_key: bool = False
     default: str | None = None
+
+    @field_validator("type")
+    @classmethod
+    def _validate_sql_type(cls, value: str) -> str:
+        cleaned = " ".join(value.strip().split())
+        if not cleaned:
+            return "TEXT"
+        if not _SQL_TYPE_RE.fullmatch(cleaned):
+            raise ValueError(f"invalid SQL column type: {value!r}")
+        return cleaned
 
 
 class TableInfo(_Strict):
@@ -203,7 +429,7 @@ class PersonalDataColumn(_Strict):
     table: str = Field(pattern=SQL_IDENT_PATTERN)
     column: str = Field(pattern=SQL_IDENT_PATTERN)
     kind: str = Field(min_length=1)
-    action: Literal["replace_with_generated_data"] = "replace_with_generated_data"
+    action: PersonalDataAction = "replace_with_generated_data"
 
 
 class ImageProbeOutput(_Strict):
@@ -215,6 +441,7 @@ class ImageProbeOutput(_Strict):
     tools: list[DiscoveredTool] = Field(default_factory=list)
     openapi_spec: dict[str, Any] | None = None
     mcp_tools: list[dict[str, Any]] | None = None
+    declared_runtime: str | None = None
     probe_source: ProbeSource = "fixture"
     resolved_image_digest: str | None = None
     errors: list[str] = Field(default_factory=list)
@@ -235,6 +462,9 @@ class ContainerImageInspection(_Strict):
     personal_data: list[PersonalDataColumn] = Field(default_factory=list)
     relationships: list[RelationshipInfo] = Field(default_factory=list)
     schema_sql: str = ""
+    stages: list[InspectionStage] = Field(default_factory=build_completed_stages)
+    not_read: list[NotReadItem] = Field(default_factory=default_not_read_items)
+    inspected_at: str = Field(default_factory=_utc_now_iso)
 
     @field_validator("image_ref")
     @classmethod

@@ -11,6 +11,7 @@ from typing import Any, Literal
 from ..releases import POLICY_TABLE
 from ..world.runtime import GeneratedWorld
 from ..world.snapshot import world_state_digest
+from .ddl_introspect import render_sqlite_schema_sql
 from .models import (
     ColumnInfo,
     ContainerImageError,
@@ -395,6 +396,118 @@ def build_handler_source(
     return header + _CREATE_HANDLER_BODY
 
 
+def _verify_world_schema_clean(
+    world: GeneratedWorld, expected_tables: set[str]
+) -> None:
+    """Verify untrusted schema_sql created ONLY expected empty tables."""
+    allowed_tables = expected_tables | {POLICY_TABLE, "sqlite_sequence"}
+    master_rows = world.store.query(
+        "SELECT type, name FROM sqlite_master ORDER BY type, name"
+    )
+    found_tables: set[str] = set()
+    for entry in master_rows:
+        obj_type = str(entry["type"])
+        obj_name = str(entry["name"])
+        if obj_type == "table" and obj_name in allowed_tables:
+            found_tables.add(obj_name)
+            continue
+        if obj_type == "index" and obj_name.startswith("sqlite_autoindex_"):
+            continue
+        raise ContainerImageError(
+            "image_schema_invalid",
+            f"disallowed SQLite object created by schema_sql: {obj_type} {obj_name!r}",
+        )
+    temp_rows = world.store.query(
+        "SELECT type, name FROM sqlite_temp_master ORDER BY type, name"
+    )
+    for entry in temp_rows:
+        obj_type = str(entry["type"])
+        obj_name = str(entry["name"])
+        raise ContainerImageError(
+            "image_schema_invalid",
+            f"disallowed temporary SQLite object created by schema_sql: {obj_type} {obj_name!r}",
+        )
+    tables_to_verify_empty = (
+        expected_tables | {POLICY_TABLE} | (found_tables & {"sqlite_sequence"})
+    )
+    for table_name in sorted(tables_to_verify_empty):
+        quoted_check = quote_sql_identifier(_safe_ident(table_name, label="table name"))
+        count_row = world.store.query(f"SELECT COUNT(*) AS cnt FROM {quoted_check}")
+        existing_count = int(count_row[0]["cnt"]) if count_row else 0
+        if existing_count != 0:
+            raise ContainerImageError(
+                "image_schema_invalid",
+                f"schema_sql must not pre-populate table {table_name!r} (found {existing_count} rows)",
+            )
+
+
+def effective_tables_and_schema(
+    inspection: ContainerImageInspection,
+) -> tuple[list[TableInfo], str]:
+    """Apply ``drop_column`` PII choices, refusing to drop structural PK/FK columns."""
+    dropped: set[tuple[str, str]] = {
+        (item.table, item.column)
+        for item in inspection.personal_data
+        if item.action == "drop_column"
+    }
+    if not dropped:
+        return list(inspection.tables), inspection.schema_sql
+
+    tables_by_name = {table.name: table for table in inspection.tables}
+    fk_columns: set[tuple[str, str]] = set()
+    for rel in inspection.relationships:
+        fk_columns.add((rel.from_table, rel.from_column))
+        fk_columns.add((rel.to_table, rel.to_column))
+
+    for table_name, col_name in sorted(dropped):
+        if (table_name, col_name) in fk_columns:
+            raise ContainerImageError(
+                "image_schema_invalid",
+                f"cannot drop foreign key column {table_name}.{col_name}",
+            )
+        table = tables_by_name.get(table_name)
+        if table is None or not table.columns:
+            continue
+        col_obj = next((c for c in table.columns if c.name == col_name), None)
+        if col_obj is None:
+            continue
+        pk_col = primary_key_column(table)
+        if col_obj.primary_key or col_obj.name == pk_col.name or len(table.columns) <= 1:
+            raise ContainerImageError(
+                "image_schema_invalid",
+                f"cannot drop primary key column {table_name}.{col_name}",
+            )
+
+    effective_tables = [
+        TableInfo(
+            name=table.name,
+            columns=[
+                col
+                for col in table.columns
+                if (table.name, col.name) not in dropped
+            ],
+            row_count=table.row_count,
+        )
+        for table in inspection.tables
+    ]
+
+    parsed_enums = _parse_check_enums(inspection.schema_sql)
+    check_enums_by_col: dict[tuple[str, str], list[str]] = {}
+    for table in effective_tables:
+        for col in table.columns:
+            if col.name.lower() in parsed_enums:
+                check_enums_by_col[(table.name, col.name)] = parsed_enums[
+                    col.name.lower()
+                ]
+
+    rebuilt_sql = render_sqlite_schema_sql(
+        [table.model_dump() for table in effective_tables],
+        [rel.model_dump() for rel in inspection.relationships],
+        check_enums_by_col,
+    )
+    return effective_tables, rebuilt_sql
+
+
 def materialize_synthetic_world(
     inspection: ContainerImageInspection,
     *,
@@ -402,61 +515,53 @@ def materialize_synthetic_world(
     seed_rows_per_table: int = 2,
 ) -> GeneratedWorld:
     """Build a fresh in-memory ``GeneratedWorld`` with synthetic non-PII rows & handlers."""
+    effective_tables, effective_schema_sql = effective_tables_and_schema(inspection)
+    has_dropped_columns = effective_schema_sql != inspection.schema_sql
+    expected_tables = {table.name for table in effective_tables}
+
+    # Always validate raw inspection.schema_sql first even when drop_column rebuilds DDL.
+    if has_dropped_columns and inspection.schema_sql.strip():
+        check_world = GeneratedWorld(":memory:", kind="sqlite")
+        try:
+            check_world.store.apply(
+                inspection.schema_sql.strip()
+                + "\n\n"
+                + f'CREATE TABLE IF NOT EXISTS "{POLICY_TABLE}" '
+                "(name TEXT PRIMARY KEY, value TEXT NOT NULL);"
+            )
+            _verify_world_schema_clean(check_world, expected_tables)
+        except sqlite3.Error as exc:
+            raise ContainerImageError(
+                "container_world_unmaterializable",
+                f"failed to materialize SQLite synthetic world: {exc}",
+            ) from exc
+        finally:
+            check_world.close()
+
     world = GeneratedWorld(":memory:", kind="sqlite")
     world.name = world_name
     try:
         schema_parts: list[str] = []
-        if inspection.schema_sql.strip():
-            schema_parts.append(inspection.schema_sql.strip())
+        if effective_schema_sql.strip():
+            schema_parts.append(effective_schema_sql.strip())
         schema_parts.append(
             f'CREATE TABLE IF NOT EXISTS "{POLICY_TABLE}" '
             "(name TEXT PRIMARY KEY, value TEXT NOT NULL);"
         )
         world.store.apply("\n\n".join(schema_parts))
-
-        # Verify untrusted schema_sql created ONLY expected empty tables (no triggers/views/pre-seeded PII).
-        expected_tables = {table.name for table in inspection.tables}
-        allowed_tables = expected_tables | {POLICY_TABLE, "sqlite_sequence"}
-        master_rows = world.store.query(
-            "SELECT type, name FROM sqlite_master ORDER BY type, name"
-        )
-        found_tables: set[str] = set()
-        for entry in master_rows:
-            obj_type = str(entry["type"])
-            obj_name = str(entry["name"])
-            if obj_type == "table" and obj_name in allowed_tables:
-                found_tables.add(obj_name)
-                continue
-            if obj_type == "index" and obj_name.startswith("sqlite_autoindex_"):
-                continue
-            raise ContainerImageError(
-                "image_schema_invalid",
-                f"disallowed SQLite object created by schema_sql: {obj_type} {obj_name!r}",
-            )
-        tables_to_verify_empty = (
-            expected_tables | {POLICY_TABLE} | (found_tables & {"sqlite_sequence"})
-        )
-        for table_name in sorted(tables_to_verify_empty):
-            quoted_check = quote_sql_identifier(
-                _safe_ident(table_name, label="table name")
-            )
-            count_row = world.store.query(f"SELECT COUNT(*) AS cnt FROM {quoted_check}")
-            existing_count = int(count_row[0]["cnt"]) if count_row else 0
-            if existing_count != 0:
-                raise ContainerImageError(
-                    "image_schema_invalid",
-                    f"schema_sql must not pre-populate table {table_name!r} (found {existing_count} rows)",
-                )
+        _verify_world_schema_clean(world, expected_tables)
 
         pii_map = {
-            (item.table, item.column): item.kind for item in inspection.personal_data
+            (item.table, item.column): item.kind
+            for item in inspection.personal_data
+            if item.action == "replace_with_generated_data"
         }
-        check_enums = _parse_check_enums(inspection.schema_sql)
+        check_enums = _parse_check_enums(effective_schema_sql)
         fk_parents: dict[tuple[str, str], tuple[str, str]] = {
             (rel.from_table, rel.from_column): (rel.to_table, rel.to_column)
             for rel in inspection.relationships
         }
-        tables_by_name = {table.name: table for table in inspection.tables}
+        tables_by_name = {table.name: table for table in effective_tables}
         ordered_tables = topological_table_order(
             list(tables_by_name.keys()),
             [
@@ -526,7 +631,7 @@ def materialize_synthetic_world(
         world.handlers = {
             tool.name: build_handler_source(
                 tool,
-                match_tool_table(tool, inspection.tables),
+                match_tool_table(tool, effective_tables),
                 fk_parents=fk_parents,
                 pii_map=pii_map,
                 check_enums=check_enums,

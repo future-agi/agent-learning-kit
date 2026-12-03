@@ -1580,11 +1580,13 @@ async def _chat(args: argparse.Namespace) -> int:
 async def _inspect_image(args: argparse.Namespace) -> int:
     """Inspect a pinned container image, optionally prove reset+grading, and seal a release."""
     try:
-        using_local_fixtures = bool(args.sqlite or args.openapi or args.mcp_tools)
+        using_local_fixtures = bool(
+            args.sqlite or args.ddl or args.openapi or args.mcp_tools
+        )
         if args.seal and using_local_fixtures:
             raise ContainerImageError(
                 "fixture_seal_refused",
-                "--seal requires real Docker container image inspection and cannot be used with local fixture flags (--sqlite/--openapi/--mcp-tools)",
+                "--seal requires real Docker container image inspection and cannot be used with local fixture flags (--sqlite/--ddl/--openapi/--mcp-tools)",
             )
         if args.seal:
             if not args.name:
@@ -1609,6 +1611,7 @@ async def _inspect_image(args: argparse.Namespace) -> int:
                 )
             runner = LocalFixtureProbeRunner(
                 sqlite_path=Path(args.sqlite) if args.sqlite else None,
+                ddl_path=Path(args.ddl) if args.ddl else None,
                 openapi_spec=openapi_spec,
                 mcp_tools=mcp_tools,
             )
@@ -1619,6 +1622,7 @@ async def _inspect_image(args: argparse.Namespace) -> int:
             args.runtime,
             runner=runner,
             db_path=args.db_path,
+            ddl_path=args.ddl_path,
             openapi_path=args.openapi_path,
             mcp_tools_path=args.mcp_tools_path,
         )
@@ -1639,7 +1643,15 @@ async def _inspect_image(args: argparse.Namespace) -> int:
             proof = await asyncio.to_thread(prove_container_world, inspection)
             payload["proof"] = proof.model_dump(mode="json")
             proof_passed = proof.all_passed
-    except (ContainerImageError, ReleaseError) as exc:
+    except ContainerImageError as exc:
+        err_payload: dict[str, Any] = {"error": exc.code, "detail": exc.detail}
+        if exc.failed_stage is not None:
+            err_payload["failed_stage"] = exc.failed_stage
+        if exc.stages:
+            err_payload["stages"] = [s.model_dump(mode="json") for s in exc.stages]
+        print(json.dumps(err_payload), file=sys.stderr)
+        return 1
+    except ReleaseError as exc:
         print(json.dumps({"error": exc.code, "detail": exc.detail}), file=sys.stderr)
         return 1
     except (OSError, ValueError) as exc:
@@ -1881,6 +1893,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="explicit SQLite file path inside the container image",
     )
     inspect_image.add_argument(
+        "--ddl-path",
+        default=None,
+        help="explicit SQL DDL/migration file or directory path inside the container image",
+    )
+    inspect_image.add_argument(
         "--openapi-path",
         default=None,
         help="explicit OpenAPI JSON file path inside the container image",
@@ -1894,6 +1911,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--sqlite",
         default=None,
         help="local SQLite database fixture path for offline inspection (cannot be combined with --seal)",
+    )
+    inspect_image.add_argument(
+        "--ddl",
+        default=None,
+        help="local SQL DDL/migration file or directory fixture path for offline inspection (cannot be combined with --seal)",
     )
     inspect_image.add_argument(
         "--openapi",

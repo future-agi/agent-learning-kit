@@ -16,6 +16,7 @@ _VALID_JSON_SCHEMA_TYPES = frozenset(
 )
 _MAX_SCHEMA_DEPTH = 4
 _MAX_SCHEMA_NODES = 500
+_MAX_REF_HOPS = 16
 
 
 def _canonical_tool_name(
@@ -42,18 +43,49 @@ def _canonical_tool_name(
 
 
 def _resolve_ref(
-    schema: Any, root: Mapping[str, Any], seen: frozenset[str] = frozenset()
+    schema: Any,
+    root: Mapping[str, Any],
+    seen: frozenset[str] = frozenset(),
+    budget: list[int] | None = None,
 ) -> tuple[dict[str, Any], frozenset[str]]:
     """Resolve local JSON Pointer ``$ref``s, returning ``(resolved, updated_seen)``.
 
-    Breaks cycles deterministically with ``{"type": "object"}``.
+    Caps hop chains at ``_MAX_REF_HOPS``, counts each resolution against ``budget``,
+    breaks cycles deterministically with ``{"type": "object"}``, and preserves
+    sibling ``description`` keys (OpenAPI 3.1 / JSON Schema 2020-12).
     """
     if not isinstance(schema, Mapping):
         return {"type": "string"}, seen
-    ref = schema.get("$ref")
-    if isinstance(ref, str) and ref.startswith("#/"):
-        if ref in seen:
-            return {"type": "object"}, seen
+
+    current: Mapping[str, Any] = schema
+    active_seen = seen
+    outer_description: str | None = None
+    remaining_hops = _MAX_REF_HOPS
+
+    while isinstance(current, Mapping) and isinstance(current.get("$ref"), str):
+        ref = current["$ref"]
+        if (
+            outer_description is None
+            and isinstance(current.get("description"), str)
+            and current["description"].strip()
+        ):
+            outer_description = current["description"].strip()
+
+        if not ref.startswith("#/"):
+            break
+        if ref in active_seen or remaining_hops <= 0:
+            fallback: dict[str, Any] = {"type": "object"}
+            if outer_description is not None:
+                fallback["description"] = outer_description
+            return fallback, active_seen
+        if budget is not None:
+            if budget[0] <= 0:
+                fallback = {"type": "object"}
+                if outer_description is not None:
+                    fallback["description"] = outer_description
+                return fallback, active_seen
+            budget[0] -= 1
+
         node: Any = root
         for segment in ref[2:].split("/"):
             segment = segment.replace("~1", "/").replace("~0", "~")
@@ -62,10 +94,19 @@ def _resolve_ref(
             else:
                 node = None
                 break
-        if isinstance(node, Mapping):
-            return _resolve_ref(node, root, seen | {ref})
-        return {"type": "object"}, seen | {ref}
-    return dict(schema), seen
+        active_seen = active_seen | {ref}
+        remaining_hops -= 1
+        if not isinstance(node, Mapping):
+            fallback = {"type": "object"}
+            if outer_description is not None:
+                fallback["description"] = outer_description
+            return fallback, active_seen
+        current = node
+
+    resolved = dict(current)
+    if outer_description is not None:
+        resolved["description"] = outer_description
+    return resolved, active_seen
 
 
 def _sanitize_json_schema(
@@ -83,7 +124,13 @@ def _sanitize_json_schema(
     if depth >= _MAX_SCHEMA_DEPTH:
         return {"type": "object"}
 
-    resolved, active_seen = _resolve_ref(schema, root, seen)
+    resolved, active_seen = _resolve_ref(schema, root, seen, budget=budget)
+    resolved_desc = (
+        resolved["description"].strip()
+        if isinstance(resolved.get("description"), str)
+        and resolved["description"].strip()
+        else None
+    )
 
     # Collapse single/multi-branch combinators into a cycle-safe, depth- and node-bounded schema.
     for combinator in ("allOf", "anyOf", "oneOf"):
@@ -112,10 +159,15 @@ def _sanitize_json_schema(
                     }
                     if merged_req:
                         out_all["required"] = merged_req
+                    if resolved_desc is not None:
+                        out_all["description"] = resolved_desc
                     return out_all
-                return _sanitize_json_schema(
+                single = _sanitize_json_schema(
                     branches[0], root, active_seen, depth + 1, budget
                 )
+                if resolved_desc is not None and "description" not in single:
+                    single["description"] = resolved_desc
+                return single
             sanitized_branches: list[JsonValue] = []
             for branch in branches:
                 if budget[0] <= 0:
@@ -123,7 +175,12 @@ def _sanitize_json_schema(
                 sanitized_branches.append(
                     _sanitize_json_schema(branch, root, active_seen, depth + 1, budget)
                 )
-            return {combinator: sanitized_branches or [{"type": "object"}]}
+            out_comb: dict[str, JsonValue] = {
+                combinator: sanitized_branches or [{"type": "object"}]
+            }
+            if resolved_desc is not None:
+                out_comb["description"] = resolved_desc
+            return out_comb
 
     out: dict[str, Any] = {}
     schema_type = resolved.get("type")
@@ -225,7 +282,7 @@ def parse_openapi_tools(spec: Mapping[str, Any]) -> list[DiscoveredTool]:
                 else []
             )
             for raw_param in [*shared_params, *op_params]:
-                param, param_seen = _resolve_ref(raw_param, spec)
+                param, param_seen = _resolve_ref(raw_param, spec, budget=op_budget)
                 param_in = str(param.get("in") or "")
                 param_name = str(param.get("name") or "").strip()
                 if not param_name:
@@ -269,7 +326,7 @@ def parse_openapi_tools(spec: Mapping[str, Any]) -> list[DiscoveredTool]:
 
             request_body = operation.get("requestBody")
             if isinstance(request_body, Mapping):
-                body, body_seen = _resolve_ref(request_body, spec)
+                body, body_seen = _resolve_ref(request_body, spec, budget=op_budget)
                 content = body.get("content")
                 if isinstance(content, Mapping):
                     media = content.get("application/json")

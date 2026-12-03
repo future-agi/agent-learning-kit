@@ -24,8 +24,10 @@ from .action_certification import (
 from .bundle import EnvironmentBundle, load_bundle, seal_bundle
 from .container_image import (
     ContainerImageError,
+    RegistryAuth,
     inspect_container_image,
     prove_container_world,
+    seal_container_suite,
     seal_container_world,
 )
 from .environment_plan import EnvironmentPlan, load_environment_plan
@@ -88,6 +90,7 @@ __all__ = [
     "HarnessStage",
     "LogicalType",
     "ProviderSource",
+    "RegistryAuth",
     "RepoSource",
     "RepairOwner",
     "Runtime",
@@ -120,6 +123,7 @@ __all__ = [
     "register_source",
     "resolve",
     "seal_bundle",
+    "seal_container_suite",
     "seal_container_world",
     "supported",
     "understand",

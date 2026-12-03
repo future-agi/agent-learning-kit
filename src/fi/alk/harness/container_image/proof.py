@@ -96,13 +96,13 @@ def _check_pinned_image(inspection: ContainerImageInspection) -> ProofCheck:
         return ProofCheck(
             name="starts_from_pinned_image",
             passed=True,
-            detail=f"verified Docker RepoDigest {resolved}",
+            detail=f"verified pinned Docker RepoDigest {resolved}",
         )
 
     return ProofCheck(
         name="starts_from_pinned_image",
         passed=True,
-        detail=f"fixture mode: pinned digest format {pinned_digest} validated (Docker image not started)",
+        detail=f"fixture mode: verified pinned digest format {pinned_digest} (Docker image not started)",
     )
 
 
@@ -111,19 +111,19 @@ def _apply_mutation(
     inspection: ContainerImageInspection,
     *,
     attempt: int,
-) -> tuple[bool, str]:
+) -> str:
     mutating_tools = [tool for tool in inspection.tools if tool.mutates_state]
     for tool in mutating_tools:
         args = _valid_args_for_tool(world, tool, inspection)
         call = world.call(tool.name, args)
         if call.ok:
-            return True, f"mutated via tool {tool.name} (attempt {attempt})"
+            return f"mutated via tool {tool.name} (attempt {attempt})"
 
     world.store.execute(
         f'INSERT OR REPLACE INTO "{POLICY_TABLE}" (name, value) VALUES (?, ?)',
         (f"_proof_mutation_{attempt}", json.dumps(attempt)),
     )
-    return True, f"mutated policy scratch row (attempt {attempt})"
+    return f"mutated policy scratch row (attempt {attempt})"
 
 
 def _run_reference_solution(
@@ -345,15 +345,12 @@ def prove_snapshot(
         working = restore_world_snapshot(snapshot_dir)
         try:
             pre_digest = compute_world_state_digest(working)
-            mut_ok, mut_detail = _apply_mutation(working, inspection, attempt=attempt)
+            _apply_mutation(working, inspection, attempt=attempt)
             mutated_digest = compute_world_state_digest(working)
         finally:
             working.close()
 
-        if not mut_ok:
-            reset_ok = False
-            reset_notes.append(f"attempt {attempt} mutation failed: {mut_detail}")
-        elif mutated_digest == pre_digest:
+        if mutated_digest == pre_digest:
             reset_ok = False
             reset_notes.append(f"attempt {attempt} mutation did not change world state")
 

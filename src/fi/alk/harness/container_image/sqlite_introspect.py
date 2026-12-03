@@ -14,7 +14,6 @@ from collections import defaultdict, deque
 from pathlib import Path
 from typing import Any
 
-SQL_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _VIRTUAL_TABLE_RE = re.compile(r"^\s*CREATE\s+VIRTUAL\s+TABLE\b", re.IGNORECASE)
 _VIRTUAL_SHADOW_SUFFIXES = (
     "_content",
@@ -27,49 +26,84 @@ _VIRTUAL_SHADOW_SUFFIXES = (
     "_stat",
 )
 _DEFAULT_SEARCH_ROOTS = ("/app", "/data", "/srv")
+_DEFAULT_DDL_ROOTS = (
+    "/docker-entrypoint-initdb.d",
+    "/app",
+    "/data",
+    "/srv",
+    "/migrations",
+    "/db",
+)
+_DDL_RUNTIMES = frozenset({"postgres_rest", "mysql_rest"})
 
 
-def require_sql_identifier(name: str, *, label: str = "identifier") -> str:
-    """Validate a SQL identifier strictly as ``^[A-Za-z_][A-Za-z0-9_]*$``."""
-    if not isinstance(name, str) or not SQL_IDENT_RE.fullmatch(name):
-        raise ValueError(f"invalid SQL {label}: {name!r}")
-    return name
+def _get_ddl_helpers() -> tuple[Any, Any] | None:
+    """Resolve DDL introspect helpers whether imported as a package or bundled in-container."""
+    discover = globals().get("discover_ddl_files")
+    introspect = globals().get("introspect_ddl_files")
+    if callable(discover) and callable(introspect):
+        return discover, introspect
+    try:
+        from .ddl_introspect import (
+            discover_ddl_files as pkg_discover,
+            introspect_ddl_files as pkg_introspect,
+        )
+
+        return pkg_discover, pkg_introspect
+    except ImportError:
+        return None
 
 
-def quote_sql_identifier(name: str) -> str:
-    require_sql_identifier(name)
-    return f'"{name}"'
+if "topological_table_order" not in globals():
+    try:
+        from .ddl_introspect import (
+            SQL_IDENT_RE,
+            quote_sql_identifier,
+            require_sql_identifier,
+            topological_table_order,
+        )
+    except ImportError:
+        SQL_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
+        def require_sql_identifier(name: str, *, label: str = "identifier") -> str:
+            """Validate a SQL identifier strictly as ``^[A-Za-z_][A-Za-z0-9_]*$``."""
+            if not isinstance(name, str) or not SQL_IDENT_RE.fullmatch(name):
+                raise ValueError(f"invalid SQL {label}: {name!r}")
+            return name
 
-def topological_table_order(
-    table_names: list[str], relationships: list[dict[str, str]]
-) -> list[str]:
-    """Order tables parent-first using FK edges, breaking ties/cycles alphabetically."""
-    known = set(table_names)
-    deps: dict[str, set[str]] = {name: set() for name in known}
-    children: dict[str, set[str]] = defaultdict(set)
-    for rel in relationships:
-        src = rel["from_table"]
-        dst = rel["to_table"]
-        if src in known and dst in known and src != dst:
-            deps[src].add(dst)
-            children[dst].add(src)
+        def quote_sql_identifier(name: str) -> str:
+            require_sql_identifier(name)
+            return f'"{name}"'
 
-    in_degree = {name: len(parents) for name, parents in deps.items()}
-    ready = deque(sorted(name for name, deg in in_degree.items() if deg == 0))
-    ordered: list[str] = []
-    while ready:
-        current = ready.popleft()
-        ordered.append(current)
-        for child in sorted(children.get(current, ())):
-            in_degree[child] -= 1
-            if in_degree[child] == 0:
-                ready.append(child)
-        ready = deque(sorted(ready))
+        def topological_table_order(
+            table_names: list[str], relationships: list[dict[str, str]]
+        ) -> list[str]:
+            """Order tables parent-first using FK edges, breaking ties/cycles alphabetically."""
+            known = set(table_names)
+            deps: dict[str, set[str]] = {name: set() for name in known}
+            children: dict[str, set[str]] = defaultdict(set)
+            for rel in relationships:
+                src = rel["from_table"]
+                dst = rel["to_table"]
+                if src in known and dst in known and src != dst:
+                    deps[src].add(dst)
+                    children[dst].add(src)
 
-    if len(ordered) < len(known):
-        ordered.extend(sorted(known - set(ordered)))
-    return ordered
+            in_degree = {name: len(parents) for name, parents in deps.items()}
+            ready = deque(sorted(name for name, deg in in_degree.items() if deg == 0))
+            ordered: list[str] = []
+            while ready:
+                current = ready.popleft()
+                ordered.append(current)
+                for child in sorted(children.get(current, ())):
+                    in_degree[child] -= 1
+                    if in_degree[child] == 0:
+                        ready.append(child)
+                ready = deque(sorted(ready))
+
+            if len(ordered) < len(known):
+                ordered.extend(sorted(known - set(ordered)))
+            return ordered
 
 
 def _is_virtual_shadow(table_name: str, virtual_tables: set[str]) -> bool:
@@ -202,7 +236,10 @@ def _find_first(roots: list[Path], patterns: tuple[str, ...]) -> Path | None:
 
 def probe_filesystem(config: dict[str, Any]) -> dict[str, Any]:
     """Run bounded, fail-loud read-only metadata discovery inside a container filesystem."""
-    raw_roots = config.get("search_roots") or list(_DEFAULT_SEARCH_ROOTS)
+    runtime = str(config.get("runtime") or "sqlite_mcp").strip()
+    is_ddl_runtime = runtime in _DDL_RUNTIMES
+    default_roots = _DEFAULT_DDL_ROOTS if is_ddl_runtime else _DEFAULT_SEARCH_ROOTS
+    raw_roots = config.get("search_roots") or list(default_roots)
     roots = [Path(r) for r in raw_roots]
     errors: list[str] = []
     tables: list[dict[str, Any]] = []
@@ -210,23 +247,65 @@ def probe_filesystem(config: dict[str, Any]) -> dict[str, Any]:
     schema_sql = ""
     openapi_spec: dict[str, Any] | None = None
     mcp_tools: list[dict[str, Any]] | None = None
+    declared_runtime: str | None = None
 
-    explicit_db = config.get("db_path")
-    db_file = (
-        Path(explicit_db)
-        if explicit_db
-        else _find_first(roots, ("*.sqlite", "*.sqlite3", "*.db"))
-    )
-    if explicit_db and (db_file is None or not db_file.is_file()):
-        errors.append(f"explicit db_path not found: {explicit_db}")
-    elif db_file is not None:
+    marker_file = _find_first(roots, ("alk_runtime.json", "runtime.json"))
+    if marker_file is not None:
         try:
-            extracted = introspect_sqlite_file(db_file)
-            tables = extracted["tables"]
-            relationships = extracted["relationships"]
-            schema_sql = extracted["schema_sql"]
-        except (OSError, ValueError, sqlite3.Error) as exc:
-            errors.append(f"sqlite introspection failed for {db_file}: {exc}")
+            marker_payload = json.loads(marker_file.read_text(encoding="utf-8"))
+            if isinstance(marker_payload, dict) and isinstance(
+                marker_payload.get("runtime"), str
+            ):
+                declared_runtime = marker_payload["runtime"].strip() or None
+        except (OSError, ValueError) as exc:
+            errors.append(f"failed to parse runtime marker {marker_file}: {exc}")
+
+    explicit_ddl = config.get("ddl_path")
+    if is_ddl_runtime or explicit_ddl:
+        helpers = _get_ddl_helpers()
+        if helpers is None:
+            errors.append("DDL introspector module unavailable for SQL DDL inspection")
+        else:
+            discover_fn, introspect_fn = helpers
+            ddl_targets: list[Path] = []
+            if explicit_ddl:
+                if isinstance(explicit_ddl, list):
+                    ddl_targets = [Path(p) for p in explicit_ddl]
+                else:
+                    ddl_targets = [Path(explicit_ddl)]
+                missing_ddl = [str(p) for p in ddl_targets if not p.exists()]
+                if missing_ddl:
+                    errors.append(
+                        f"explicit ddl_path not found: {', '.join(missing_ddl)}"
+                    )
+                    ddl_targets = []
+            else:
+                ddl_targets = discover_fn(roots)
+            if ddl_targets:
+                try:
+                    extracted = introspect_fn(ddl_targets)
+                    tables = extracted["tables"]
+                    relationships = extracted["relationships"]
+                    schema_sql = extracted["schema_sql"]
+                except (OSError, ValueError) as exc:
+                    errors.append(f"SQL DDL introspection failed: {exc}")
+    else:
+        explicit_db = config.get("db_path")
+        db_file = (
+            Path(explicit_db)
+            if explicit_db
+            else _find_first(roots, ("*.sqlite", "*.sqlite3", "*.db"))
+        )
+        if explicit_db and (db_file is None or not db_file.is_file()):
+            errors.append(f"explicit db_path not found: {explicit_db}")
+        elif db_file is not None:
+            try:
+                extracted = introspect_sqlite_file(db_file)
+                tables = extracted["tables"]
+                relationships = extracted["relationships"]
+                schema_sql = extracted["schema_sql"]
+            except (OSError, ValueError, sqlite3.Error) as exc:
+                errors.append(f"sqlite introspection failed for {db_file}: {exc}")
 
     explicit_openapi = config.get("openapi_path")
     openapi_file = (
@@ -274,6 +353,7 @@ def probe_filesystem(config: dict[str, Any]) -> dict[str, Any]:
         "schema_sql": schema_sql,
         "openapi_spec": openapi_spec,
         "mcp_tools": mcp_tools,
+        "declared_runtime": declared_runtime,
         "errors": errors,
     }
 
