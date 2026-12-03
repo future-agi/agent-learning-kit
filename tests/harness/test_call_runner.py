@@ -5016,15 +5016,38 @@ def test_a_retry_whose_flag_is_true_where_the_first_had_1_is_another_write():
     assert duplicate_commits(log) == []
 
 
+class _Refunds:
+    """A world that commits every refund it is asked for, and keeps who each call it ran was from."""
+
+    def __init__(self) -> None:
+        self.ran: list[str] = []
+
+    def run(self, call):
+        from fi.alk.harness.world_door import Executed
+
+        self.ran.append(call.actor)
+        return Executed(200, {"refund": 1})
+
+
+def _refund_door(**options: Any):
+    """A door on that world, its log kept in memory: two actors may refund, and the manager may approve too."""
+    from fi.alk.harness.world_door import DictRoster, MemoryLog, WorldDoor
+
+    log = MemoryLog()
+    roster = DictRoster(
+        {
+            "manager": {"permitted_actions": ["orders.refund", "orders.approve"], "on_behalf_of": None},
+            "priya": {"permitted_actions": ["orders.refund"], "on_behalf_of": None},
+        }
+    )
+    return WorldDoor(_Refunds(), log, roster, **options), log
+
+
 def test_an_agent_key_shaped_like_a_pre_run_key_is_still_graded_as_the_agent_s_write():
     from fi.alk.harness.actor_dispatch import ActorDispatcher
     from fi.alk.harness.call_runner import duplicate_commits, trial_state_changes
     from fi.alk.harness.world.handler_child import committed_writes, repeated_commits
-    from fi.alk.harness.world_door import DictRoster, Executed, MemoryLog, ToolCall, WorldDoor, is_pre_run
-
-    class _Refunds:
-        def run(self, call):
-            return Executed(200, {"refund": 1})
+    from fi.alk.harness.world_door import ToolCall, is_pre_run
 
     class _Log:
         def __init__(self, rows):
@@ -5038,11 +5061,7 @@ def test_an_agent_key_shaped_like_a_pre_run_key_is_still_graded_as_the_agent_s_w
                 and (outcome is None or row.get("outcome") == outcome)
             ]
 
-    log = MemoryLog()
-    door = WorldDoor(
-        _Refunds(),
-        log,
-        DictRoster({"manager": {"permitted_actions": ["orders.refund"], "on_behalf_of": None}}),
+    door, log = _refund_door(
         faults=lambda: [{"action": "orders.refund", "mode": "timeout_after_commit", "on_call": 1, "delay_seconds": 0}],
     )
     # The agent sends its own Idempotency-Key: each of these ends in `:h` and a number, and each is new, so all commit.
@@ -5068,6 +5087,120 @@ def test_an_agent_key_shaped_like_a_pre_run_key_is_still_graded_as_the_agent_s_w
     assert [one["who"] for one in changes] == ["agent"] and changes[0]["committed"] == 3
     # Actors' triggers see every agent row and never the pre-run one.
     assert [row["action_id"] for row in ActorDispatcher._agent_rows(rows)] == [row["action_id"] for row in agent]
+
+
+def test_an_approval_the_agent_asked_for_under_a_key_shaped_like_a_pre_run_key_is_on_the_approvals_line():
+    from fi.alk.harness.call_runner import approvals
+    from fi.alk.harness.world_door import ToolCall
+
+    door, log = _refund_door()
+    asked = door.enter(
+        ToolCall(action="orders.request_approval", name="request_approval", arguments={"order": 7}, key="r:h1")
+    )
+    # The manager answers the agent's request.
+    door.enter(
+        ToolCall(
+            action="orders.approve",
+            name="approve",
+            arguments={"order": 7},
+            actor="manager",
+            key="t:manager:0",
+            parent=asked.action_id,
+        )
+    )
+
+    [line] = approvals(log.rows())
+    assert line["request"]["action_id"] == asked.action_id
+    assert (line["decision"]["by"], line["decision"]["outcome"]) == ("manager", "committed")
+
+
+def test_a_record_the_agent_named_under_a_key_shaped_like_a_pre_run_key_is_shared_with_the_actor_on_it():
+    from fi.alk.harness.world_door import ToolCall
+
+    door, log = _refund_door()
+    door.enter(ToolCall(action="orders.refund", name="refund", arguments={"order_id": "1042"}, key="r:h1"))
+    door.enter(
+        ToolCall(action="orders.refund", name="refund", arguments={"order_id": "1042"}, actor="manager", key="t:manager:0")
+    )
+
+    [record] = cr.trial_shared_record_fields(log.rows(), _RETURNS_TOOLS, _KEYS)["shared_records"]
+    assert record["key"] == "order_id=1042"
+    assert [one["who"] for one in record["actions"]] == ["agent", "manager"]
+
+
+def test_an_actor_sees_the_agent_s_row_under_a_key_shaped_like_a_pre_run_key_and_never_another_actor_s_history():
+    from fi.alk.harness.actor_dispatch import ActorDispatcher
+    from fi.alk.harness.actors import Actor
+    from fi.alk.harness.world_door import ToolCall
+
+    async def act(*_args, **_kwargs):
+        return {}
+
+    door, log = _refund_door()
+    refund = {"action": "orders.refund", "name": "refund", "arguments": {"order": 7}}
+    door.enter(ToolCall(**refund, key="r:h1"))
+    # Priya's pre-run message, under the history key the dispatcher gives it, then a message of hers in the run.
+    door.enter(ToolCall(**refund, actor="priya", key="t:priya:h1"))
+    door.enter(ToolCall(**refund, actor="priya", key="t:priya:0"))
+    agent, history, later = log.rows()
+    assert [row["actor_id"] for row in (agent, history, later)] == ["agent", "priya", "priya"]
+    dispatcher = ActorDispatcher({}, [], act=act, trial_id="t", read_log=log.rows, seed="t")
+    manager = Actor(id="manager", name="Mia", permitted_actions=["orders.refund"])
+
+    assert dispatcher._sees(manager, agent)
+    # Another actor's pre-run message stays hidden; the same actor's message in the run is seen.
+    assert not dispatcher._sees(manager, history)
+    assert dispatcher._sees(manager, later)
+
+
+def test_an_agent_request_naming_an_actor_under_that_actor_s_history_key_is_logged_as_the_agent_s_own(
+    tmp_path, monkeypatch
+):
+    import http.client
+
+    from fi.alk.harness import tool_trace_proxy as proxy
+    from fi.alk.harness.actor_dispatch import ActorDispatcher
+    from fi.alk.harness.world_door import is_pre_run
+
+    door, log = _refund_door()
+    monkeypatch.setattr(proxy, "_door", lambda: door)
+    monkeypatch.setattr(proxy, "WORKER_CHANNELS_FILE", "")
+    monkeypatch.setattr(proxy, "ACTIONS_FILE", str(tmp_path / "actions.json"))
+    monkeypatch.setattr(proxy, "READ_ACTIONS", [])
+    statuses: list[int] = []
+
+    def post(headers: dict[str, str]) -> None:
+        # The request as the proxy's handler reads it: its headers parsed as the HTTP server parses them.
+        body = json.dumps({"order": 7}).encode()
+        sent = {"Content-Type": "application/json", "Content-Length": str(len(body)), **headers}
+        handler = object.__new__(proxy.Handler)
+        handler.headers = http.client.parse_headers(
+            io.BytesIO("".join(f"{name}: {value}\r\n" for name, value in sent.items()).encode() + b"\r\n")
+        )
+        handler.rfile = io.BytesIO(body)
+        handler.path, handler.command = "/orders/refund", "POST"
+        handler.wfile = io.BytesIO()
+        handler.send_response = statuses.append
+        handler.send_header = lambda *_args: None
+        handler.end_headers = lambda: None
+        handler._enter()
+
+    post({"X-ALK-Actor": "priya", "Idempotency-Key": "t:priya:h1"})
+    post({"Idempotency-Key": "t:priya:h1"})
+    refused, committed = log.rows()
+
+    assert statuses == [403, 200]
+    # Naming an actor it cannot prove it is: refused before the world saw it, and logged as the agent's.
+    assert (refused["actor_id"], refused["outcome"], refused["refusal_code"]) == ("agent", "refused", "identity_conflict")
+    assert door.executor.ran == ["agent"]
+    # Under that actor's own history key, the agent's call is the agent's: no row it makes is from before the run.
+    assert (committed["actor_id"], committed["idempotency_key"], committed["outcome"]) == (
+        "agent",
+        "t:priya:h1",
+        "committed",
+    )
+    assert not any(is_pre_run(row) for row in (refused, committed))
+    assert ActorDispatcher._agent_rows(log.rows()) == [refused, committed]
 
 
 @pytest.mark.parametrize(
