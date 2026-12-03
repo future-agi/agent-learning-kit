@@ -292,6 +292,39 @@ def test_task_tools_and_tools_agree_and_expose_no_routes() -> None:
     assert terminal not in {tool["name"] for tool in task_tools["tools"]}
 
 
+def test_tools_come_in_each_providers_format_with_the_terminal_tool_callable() -> None:
+    client = _client(_Releases())
+    sid = _open(client)
+    ors = client.get("/retail-returns/tools").json()
+    terminal = ors["terminal_tool"]["name"]
+    refund_schema = next(tool["input_schema"] for tool in ors["tools"] if tool["name"] == "refund")
+
+    openai = client.get("/retail-returns/task_tools?format=openai", headers={"X-Session-ID": sid}).json()
+    assert openai["format"] == "openai" and openai["terminal_tool"]["name"] == terminal
+    by_name = {tool["function"]["name"]: tool for tool in openai["tools"]}
+    assert set(by_name) == {"look_up_order", "refund", terminal}
+    assert by_name["refund"] == {
+        "type": "function",
+        "function": {"name": "refund", "description": "Refund an order", "parameters": refund_schema},
+    }
+    assert by_name[terminal]["function"]["parameters"] == {"type": "object", "properties": {}}
+
+    anthropic = client.get("/retail-returns/tools?format=anthropic").json()["tools"]
+    assert {tool["name"]: tool["input_schema"] for tool in anthropic}["refund"] == refund_schema
+    mcp = client.get("/tools?format=MCP").json()["tools"]
+    assert {tool["name"]: tool["inputSchema"] for tool in mcp}["refund"] == refund_schema
+    # The default stays the standard's own shape.
+    assert client.get("/retail-returns/tools?format=ors").json() == ors
+
+
+def test_an_unknown_tool_format_is_refused_with_the_supported_ones() -> None:
+    response = _client(_Releases()).get("/retail-returns/tools?format=gemini")
+    assert response.status_code == 400
+    detail = response.json()["detail"]
+    assert detail["error"] == "unknown_tool_format"
+    assert detail["supported"] == ["ors", "openai", "anthropic", "mcp"]
+
+
 def test_bare_paths_redirect_to_the_default_environment() -> None:
     """The reference client uses bare paths unless it is told an environment name."""
     client = _client(_Releases())

@@ -50,6 +50,7 @@ import warnings
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, Iterator, Mapping, Protocol
+from urllib.parse import quote
 
 import requests
 
@@ -337,14 +338,21 @@ class Episode:
             str(block.get("text") or "") for block in blocks if block.get("type") == "text"
         )
 
-    def tools(self) -> list[dict[str, Any]]:
-        """The tools this task permits, with their argument names."""
-        listing = self._listing()
+    def tools(self, format: str | None = None) -> list[dict[str, Any]]:  # noqa: A002
+        """The tools this task permits, with their argument schemas.
+
+        ``format`` asks for them in a model provider's shape: ``"openai"``, ``"anthropic"`` or
+        ``"mcp"`` (these include the tool that ends the episode, so the list can be passed to that
+        provider as it is). The default is the Open Reward Standard's own shape. An unknown format
+        raises ``TrainerError`` naming the supported ones.
+        """
+        listing = self._listing(format)
         return list(listing.get("tools") or [])
 
-    def _listing(self) -> Mapping[str, Any]:
+    def _listing(self, format: str | None = None) -> Mapping[str, Any]:  # noqa: A002
+        query = f"?format={quote(format)}" if format else ""
         status, body = self._transport.request(
-            "GET", f"{self._base}/{self._environment}/task_tools", headers=self._headers
+            "GET", f"{self._base}/{self._environment}/task_tools{query}", headers=self._headers
         )
         self._raise_for(status, body)
         listing = body if isinstance(body, Mapping) else {}
@@ -527,6 +535,9 @@ class Episode:
             return
         # Platform answers {error, message}; the sandbox's own routes answer {detail}.
         fields = body if isinstance(body, Mapping) else {}
+        if isinstance(fields.get("detail"), Mapping):
+            # A sandbox refusal with a code of its own, e.g. an unknown tool format.
+            fields = fields["detail"]
         code = fields.get("error")
         said = fields.get("message") or fields.get("detail") or (body if not fields else None)
         named = f"{code}: {said}" if code else said

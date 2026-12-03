@@ -734,3 +734,30 @@ def test_each_sub_goals_outcome_is_readable_beside_the_reward() -> None:
     with _open(transport) as open_episode:
         result = open_episode.finish()
     assert (result.reward, result.sub_goals) == (0.0, {"looked_up": True, "refunded": False})
+
+
+class _FormatTransport(_Transport):
+    """Answers the tools listing in the asked format, and refuses one it does not know."""
+
+    def request(self, method: str, url: str, *, headers: Mapping[str, str], json_body: Any = None) -> tuple[int, Any]:
+        if "/task_tools?format=" in url:
+            self.requests.append((method, url, json_body))
+            fmt = url.rsplit("=", 1)[1]
+            if fmt != "openai":
+                return 400, {"detail": {"error": "unknown_tool_format", "message": "unknown", "supported": ["ors", "openai"]}}
+            return 200, {
+                "format": "openai",
+                "tools": [{"type": "function", "function": {"name": "refund", "description": "", "parameters": {}}}],
+                "terminal_tool": {"name": TERMINAL, "arg": None, "description": ""},
+            }
+        return super().request(method, url, headers=headers, json_body=json_body)
+
+
+def test_tools_can_be_asked_for_in_a_providers_format() -> None:
+    transport = _FormatTransport()
+    with _open(transport) as ep:
+        assert ep.tools(format="openai")[0]["function"]["name"] == "refund"
+        with pytest.raises(TrainerError) as refused:
+            ep.tools(format="gemini")
+    assert refused.value.code == "unknown_tool_format"
+    assert any(url.endswith("/task_tools?format=openai") for _, url, _ in transport.requests)

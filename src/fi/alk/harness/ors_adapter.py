@@ -228,7 +228,46 @@ def _input_schema(tool: PublicTool) -> dict[str, Any]:
     return out
 
 
-def tools_response(tools: Sequence[PublicTool]) -> dict[str, Any]:
+# The shapes a trainer can ask its tools in. `ors` is the standard's own and the default.
+TOOL_FORMATS = ("ors", "openai", "anthropic", "mcp")
+_NO_ARGUMENTS = {"type": "object", "properties": {}}
+
+
+class UnknownToolFormat(ValueError):
+    """A format we do not produce; the message lists the ones we do."""
+
+    def __init__(self, asked: str) -> None:
+        super().__init__(f"unknown tool format {asked!r}; supported formats: {', '.join(TOOL_FORMATS)}")
+
+
+def _in_format(name: str, description: str, schema: Mapping[str, Any], fmt: str) -> dict[str, Any]:
+    if fmt == "openai":
+        return {"type": "function", "function": {"name": name, "description": description, "parameters": dict(schema)}}
+    if fmt == "mcp":
+        return {"name": name, "description": description, "inputSchema": dict(schema)}
+    return {"name": name, "description": description, "input_schema": dict(schema)}
+
+
+def tools_response(tools: Sequence[PublicTool], fmt: str | None = None) -> dict[str, Any]:
+    """The tools in the shape the trainer asked for: `ors` (the default), `openai`, `anthropic`
+    or `mcp`. An unknown format raises `UnknownToolFormat`, which names the supported ones.
+
+    The provider shapes carry the terminal tool inside `tools` as well, with no arguments, so the
+    list can be handed to that provider's API as it is; `terminal_tool` still names it.
+    """
+    fmt = (fmt or "ors").strip().lower()
+    if fmt not in TOOL_FORMATS:
+        raise UnknownToolFormat(fmt)
+    listing = _ors_tools_response(tools)
+    if fmt == "ors":
+        return listing
+    terminal = listing["terminal_tool"]
+    shaped = [_in_format(tool["name"], tool["description"], tool["input_schema"], fmt) for tool in listing["tools"]]
+    shaped.append(_in_format(terminal["name"], terminal["description"], _NO_ARGUMENTS, fmt))
+    return {"format": fmt, "tools": shaped, "terminal_tool": terminal}
+
+
+def _ors_tools_response(tools: Sequence[PublicTool]) -> dict[str, Any]:
     """`ListToolsOutput`: the published tools and the terminal tool.
 
     Each tool is exactly `{name, description, input_schema}`, because the reference client
