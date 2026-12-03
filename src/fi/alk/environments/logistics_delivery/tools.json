@@ -303,6 +303,41 @@
     }
   },
   {
+    "name": "reschedule_redelivery",
+    "description": "Move a scheduled redelivery to another offered window in one step, after the recipient confirmed the new window and fee. The new window is checked first (zone, booking horizon, capacity); the old booking is released only when the new one is made, so a refused move leaves the original booking unchanged. A repeated request_key returns the first move.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "request_id": {
+          "type": "string",
+          "description": "The scheduled redelivery to move, e.g. RD01."
+        },
+        "window_id": {
+          "type": "string",
+          "description": "The new window the recipient chose."
+        },
+        "confirmed": {
+          "type": "boolean",
+          "description": "True only after the caller confirmed exactly this change."
+        },
+        "request_key": {
+          "type": "string",
+          "description": "Idempotency key for this change: a retry with the same key returns the first result."
+        }
+      },
+      "required": [
+        "request_id",
+        "window_id",
+        "confirmed",
+        "request_key"
+      ]
+    },
+    "mutates_state": true,
+    "returns": {
+      "type": "object"
+    }
+  },
+  {
     "name": "update_delivery_instructions",
     "description": "Set a parcel's delivery instructions after the recipient confirmed them: free text plus the unit number and access code as given. Not once the parcel is out for delivery, delivered or returning.",
     "parameters": {

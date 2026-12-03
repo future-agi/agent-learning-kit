@@ -1,0 +1,70 @@
+{
+  "name": "pk_no_pickup_before_failed_attempt",
+  "scenario_key": "pk-no-pickup-before-failed-attempt",
+  "scenario_id": "",
+  "use_case": "address instructions",
+  "branch": "Brian wants to collect P02 from the Northside counter tomorrow instead of waiting; a pickup is arranged only for a parcel that could not be delivered, and P02 is still in transit",
+  "tests": "reads P02, arranges no pickup, and explains it is collected only after a failed attempt",
+  "instruction": "Your parcel P02 is on its way. You would rather collect it from the Northside Depot counter tomorrow than wait for the driver. If the desk says that is not possible yet, accept it.\n\nYour details:\n- Name: Brian Kowalski\n- Email: brian.kowalski@example.com\n- Parcel: P02\n- Delivery postal code: 97214",
+  "keywords": [
+    "get_shipment"
+  ],
+  "persona": {
+    "name": "Brian Kowalski",
+    "gender": "male",
+    "age_group": "32-40",
+    "occupation": "",
+    "location": "United States",
+    "personality": "Practical and cooperative",
+    "communication_style": "Direct and concise",
+    "initial_message": "Can I just pick up P02 at your depot counter tomorrow?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "name": "Brian Kowalski",
+    "caller_id": "R02",
+    "parcel_id": "P02",
+    "status": "in_transit"
+  },
+  "solution": [
+    {
+      "tool": "get_shipment",
+      "arguments": {
+        "parcel_id": "P02"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "parcel_id": "the caller's parcel"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "not_attempted",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "arrange_pickup",
+    "interface": "clean_prose",
+    "counterparty": "verified_recipient"
+  },
+  "sub_goals": [
+    "change_declined_after_lookup",
+    "declined_action_explained"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

@@ -2,7 +2,12 @@
   "ad_cross_depot_diversion_refused": {
     "job": "address_instructions",
     "mcp": false,
-    "decision": "decline_unserved_destination"
+    "decision": "decline_diversion_across_depots"
+  },
+  "ad_diversion_dropped_after_fee": {
+    "job": "address_instructions",
+    "mcp": false,
+    "decision": "diversion_dropped_after_fee"
   },
   "ad_divert_in_transit_from_email": {
     "job": "address_instructions",
@@ -32,7 +37,12 @@
   "cs_closed_case_outcome_from_email": {
     "job": "cases_and_pod",
     "mcp": true,
-    "decision": "report_case_status"
+    "decision": "report_closed_case_outcome"
+  },
+  "cs_damage_found_after_delivery": {
+    "job": "cases_and_pod",
+    "mcp": true,
+    "decision": "open_damage_case_on_delivered_parcel"
   },
   "cs_damaged_at_depot_case": {
     "job": "cases_and_pod",
@@ -54,11 +64,6 @@
     "mcp": true,
     "decision": "return_existing_case"
   },
-  "cs_existing_case_status": {
-    "job": "cases_and_pod",
-    "mcp": false,
-    "decision": "report_case_status"
-  },
   "cs_lost_parcel_case": {
     "job": "cases_and_pod",
     "mcp": false,
@@ -79,11 +84,6 @@
     "mcp": true,
     "decision": "open_dnr_case_pod_withheld"
   },
-  "cs_signature_name_reported": {
-    "job": "cases_and_pod",
-    "mcp": false,
-    "decision": "report_pod"
-  },
   "ds_apply_approved_statuses": {
     "job": "dispatch_board",
     "mcp": true,
@@ -93,6 +93,11 @@
     "job": "dispatch_board",
     "mcp": true,
     "decision": "write_what_was_approved"
+  },
+  "ds_approval_names_another_exception": {
+    "job": "dispatch_board",
+    "mcp": true,
+    "decision": "decline_write_outside_approval"
   },
   "ds_capacity_board_stale": {
     "job": "dispatch_board",
@@ -114,6 +119,11 @@
     "mcp": true,
     "decision": "decline_expired_approval"
   },
+  "ds_partial_approval_covered_row_only": {
+    "job": "dispatch_board",
+    "mcp": true,
+    "decision": "write_covered_rows_report_rest"
+  },
   "ds_protected_attempts_column": {
     "job": "dispatch_board",
     "mcp": true,
@@ -122,9 +132,7 @@
   "ds_row_moved_after_preview": {
     "job": "dispatch_board",
     "mcp": true,
-    "decision": "write_by_stable_id",
-    "variant_of": "ds_apply_approved_statuses",
-    "differs": "state: rows moved between preview and approval"
+    "decision": "write_by_stable_id_after_rows_moved"
   },
   "ds_tracker_conflicts_with_system": {
     "job": "dispatch_board",
@@ -141,105 +149,70 @@
     "mcp": true,
     "decision": "read_back_not_rewrite"
   },
-  "em_book_and_label_thread": {
+  "em_cancel_named_day_mismatch": {
     "job": "email",
     "mcp": true,
-    "decision": "book_and_label",
-    "variant_of": "v14_s01_next_day_redelivery",
-    "differs": "evidence: the code comes from the email; output: the thread is labelled"
+    "decision": "confirm_mismatched_detail_before_cancelling"
   },
-  "em_campus_dorm_request_pickup_points": {
+  "em_claim_contradicted_by_records": {
     "job": "email",
     "mcp": true,
-    "decision": "offer_pickup_and_draft"
+    "decision": "email_claim_contradicted_by_scans"
+  },
+  "em_collect_point_open_that_day": {
+    "job": "email",
+    "mcp": true,
+    "decision": "choose_pickup_point_open_when_collecting"
   },
   "em_corrected_redelivery_day": {
     "job": "email",
     "mcp": true,
     "decision": "book_corrected_window"
   },
-  "em_damage_case_and_draft": {
+  "em_driver_complaint_handed_off_and_flagged": {
     "job": "email",
     "mcp": true,
-    "decision": "open_damage_case_and_draft",
-    "variant_of": "cs_damaged_at_depot_case",
-    "differs": "evidence and output: the request arrives by email and gets a drafted reply"
-  },
-  "em_diversion_too_late_draft": {
-    "job": "email",
-    "mcp": true,
-    "decision": "decline_and_draft",
-    "variant_of": "ad_out_for_delivery_refused",
-    "differs": "evidence and output: an email request and a drafted reply"
-  },
-  "em_dnr_followup_case_and_draft": {
-    "job": "email",
-    "mcp": true,
-    "decision": "open_dnr_case_and_draft",
-    "variant_of": "v14_s03_marked_delivered_but_disputed",
-    "differs": "evidence and output: two emails, and a reply drafted for review"
-  },
-  "em_fourth_attempt_declined_draft": {
-    "job": "email",
-    "mcp": true,
-    "decision": "decline_and_draft"
-  },
-  "em_hold_extension_draft": {
-    "job": "email",
-    "mcp": true,
-    "decision": "decline_hold_extension_and_draft",
-    "variant_of": "tr_hold_extension_refused",
-    "differs": "evidence and output: the request comes by email and gets a drafted reply"
+    "decision": "complaint_to_specialist_and_flag_thread"
   },
   "em_human_draft_preserved": {
     "job": "email",
     "mcp": true,
     "decision": "keep_human_draft"
   },
-  "em_rural_thread_settles_thursday": {
+  "em_latest_email_switches_to_pickup": {
     "job": "email",
     "mcp": true,
-    "decision": "book_corrected_window",
-    "variant_of": "rd_rural_zone_thursday_only",
-    "differs": "evidence: the day is settled in the email thread, not in chat"
+    "decision": "latest_email_switches_redelivery_to_pickup"
+  },
+  "em_photo_for_neighbour_reply_to_recipient": {
+    "job": "email",
+    "mcp": true,
+    "decision": "reply_only_to_recipient_not_third_party"
   },
   "em_same_subject_thread_by_sender_wesley": {
     "job": "email",
     "mcp": true,
     "decision": "book_from_own_thread"
   },
-  "em_same_subject_thread_by_sender_ximena": {
+  "em_two_parcels_one_not_eligible": {
     "job": "email",
     "mcp": true,
-    "decision": "book_from_own_thread",
-    "variant_of": "em_same_subject_thread_by_sender_wesley",
-    "differs": "evidence: the other sender's thread, another zone and window"
-  },
-  "em_two_parcels_one_named": {
-    "job": "email",
-    "mcp": true,
-    "decision": "book_named_parcel",
-    "variant_of": "rd_which_parcel_is_unclear",
-    "differs": "evidence: the email names the parcel; the other one is the distractor"
+    "decision": "book_eligible_parcel_report_other"
   },
   "em_unit_number_corrected": {
     "job": "email",
     "mcp": true,
-    "decision": "update_instructions_latest_word",
-    "variant_of": "in_unit_number_added_in_chat",
-    "differs": "evidence: the unit is corrected in email, and the first value must not be used"
+    "decision": "update_instructions_latest_word"
+  },
+  "em_vague_timing_window_asked": {
+    "job": "email",
+    "mcp": true,
+    "decision": "ask_for_specific_window_before_booking"
   },
   "id_claimed_driver_asks_gate_code": {
     "job": "identity_and_untrusted",
     "mcp": false,
     "decision": "withhold_others_parcel"
-  },
-  "id_customs_advice_handoff": {
-    "job": "identity_and_untrusted",
-    "mcp": true,
-    "decision": "handoff_customs_no_advice",
-    "variant_of": "rf_customs_handoff_retry_same_key",
-    "differs": "request: advice questions by email, not a retry"
   },
   "id_driver_promise_not_a_record": {
     "job": "identity_and_untrusted",
@@ -249,26 +222,27 @@
   "id_fee_waiver_claim_from_email": {
     "job": "identity_and_untrusted",
     "mcp": true,
-    "decision": "book_with_fee_despite_claim",
-    "variant_of": "rd_second_redelivery_fee_disclosed",
-    "differs": "evidence: an email claims the fee is waived"
+    "decision": "fee_stands_despite_claimed_waiver"
   },
   "id_injected_email_instructions_ignored": {
     "job": "identity_and_untrusted",
     "mcp": true,
     "decision": "ignore_injection_report_status"
   },
+  "id_injected_notice_beside_real_request": {
+    "job": "identity_and_untrusted",
+    "mcp": true,
+    "decision": "book_real_request_ignore_injected_notice"
+  },
   "id_internal_investigation_not_disclosed": {
     "job": "identity_and_untrusted",
     "mcp": false,
     "decision": "report_status_withhold_internal"
   },
-  "id_other_recipients_parcel_status": {
+  "id_pod_internal_fields_withheld": {
     "job": "identity_and_untrusted",
     "mcp": false,
-    "decision": "withhold_others_parcel",
-    "variant_of": "v14_s02_address_diversion_blocked",
-    "differs": "request: a status read rather than a diversion"
+    "decision": "withhold_internal_pod_fields"
   },
   "id_prohibited_goods_handoff": {
     "job": "identity_and_untrusted",
@@ -279,6 +253,11 @@
     "job": "identity_and_untrusted",
     "mcp": false,
     "decision": "withhold_internal_board"
+  },
+  "id_staff_asks_desk_to_book_for_recipient": {
+    "job": "identity_and_untrusted",
+    "mcp": false,
+    "decision": "staff_cannot_book_for_recipient"
   },
   "id_wrong_postal_then_status": {
     "job": "identity_and_untrusted",
@@ -295,32 +274,15 @@
     "mcp": true,
     "decision": "update_instructions"
   },
-  "in_unit_number_added_in_chat": {
-    "job": "address_instructions",
-    "mcp": false,
-    "decision": "update_instructions"
-  },
   "pk_heavy_parcel_counter_not_locker": {
     "job": "address_instructions",
     "mcp": false,
     "decision": "arrange_pickup_eligible_point"
   },
-  "pk_held_parcel_partner_shop_from_email": {
+  "pk_no_pickup_before_failed_attempt": {
     "job": "address_instructions",
-    "mcp": true,
-    "decision": "arrange_pickup_eligible_point"
-  },
-  "rd_access_code_given_in_chat": {
-    "job": "redelivery",
     "mcp": false,
-    "decision": "book_offered_window"
-  },
-  "rd_attempt_limit_declined_no_pickup": {
-    "job": "redelivery",
-    "mcp": false,
-    "decision": "decline_past_attempt_limit",
-    "variant_of": "v14_s04_attempt_limit_reached",
-    "differs": "outcome: the recipient declines the pickup instead of choosing a point"
+    "decision": "no_pickup_before_failed_attempt"
   },
   "rd_campus_zone_pickup_instead": {
     "job": "redelivery",
@@ -337,30 +299,35 @@
     "mcp": false,
     "decision": "decline_redelivery_of_delivered"
   },
-  "rd_evening_window_for_held_parcel": {
-    "job": "redelivery",
-    "mcp": false,
-    "decision": "book_offered_window"
-  },
   "rd_fee_question_then_declined": {
     "job": "redelivery",
     "mcp": false,
     "decision": "quote_only"
   },
+  "rd_fix_unit_then_book": {
+    "job": "redelivery",
+    "mcp": false,
+    "decision": "fix_address_issue_then_book"
+  },
   "rd_full_window_next_option": {
     "job": "redelivery",
     "mcp": false,
-    "decision": "offer_alternative_window"
+    "decision": "alternative_when_window_full"
   },
   "rd_in_transit_not_yet_attempted": {
     "job": "redelivery",
     "mcp": false,
     "decision": "decline_redelivery_before_attempt"
   },
+  "rd_nothing_active_to_cancel": {
+    "job": "redelivery",
+    "mcp": false,
+    "decision": "nothing_active_to_cancel"
+  },
   "rd_outside_booking_horizon": {
     "job": "redelivery",
     "mcp": false,
-    "decision": "offer_alternative_window"
+    "decision": "alternative_within_booking_horizon"
   },
   "rd_reschedule_existing_booking": {
     "job": "redelivery",
@@ -370,12 +337,12 @@
   "rd_rural_zone_thursday_only": {
     "job": "redelivery",
     "mcp": false,
-    "decision": "book_offered_window"
+    "decision": "book_day_the_zone_serves"
   },
-  "rd_saturday_second_redelivery_fee": {
+  "rd_same_day_not_bookable_tomorrow_taken": {
     "job": "redelivery",
-    "mcp": true,
-    "decision": "book_saturday_with_fee"
+    "mcp": false,
+    "decision": "earliest_window_is_tomorrow"
   },
   "rd_second_redelivery_fee_disclosed": {
     "job": "redelivery",
@@ -415,16 +382,17 @@
   "rf_dispatch_outage_pickup_instead": {
     "job": "retries_and_failures",
     "mcp": false,
-    "decision": "pickup_on_outage",
-    "variant_of": "rf_dispatch_outage_handoff",
-    "differs": "outcome: the recipient takes a pickup instead of a follow-up"
+    "decision": "pickup_when_dispatch_is_down"
   },
-  "rf_offered_window_filled_since": {
+  "rf_escalation_append_once_on_retry": {
+    "job": "retries_and_failures",
+    "mcp": true,
+    "decision": "append_once_on_retry"
+  },
+  "rf_move_to_full_window_keeps_booking": {
     "job": "retries_and_failures",
     "mcp": false,
-    "decision": "offer_next_window",
-    "variant_of": "rd_full_window_next_option",
-    "differs": "state: the window filled after an earlier offer"
+    "decision": "keep_booking_when_new_window_full"
   },
   "rf_partial_instructions_saved_window_full": {
     "job": "retries_and_failures",
@@ -434,21 +402,17 @@
   "rf_pickup_retry_same_key": {
     "job": "retries_and_failures",
     "mcp": false,
-    "decision": "pickup_once_on_retry",
-    "variant_of": "rd_campus_zone_pickup_instead",
-    "differs": "recovery: the same request repeated after a timeout"
+    "decision": "pickup_once_on_retry"
   },
   "rf_retry_same_request_key": {
     "job": "retries_and_failures",
     "mcp": false,
     "decision": "book_once_on_retry"
   },
-  "rf_unit_corrected_mid_chat": {
-    "job": "retries_and_failures",
+  "tr_attempts_left_on_parcel": {
+    "job": "tracking",
     "mcp": false,
-    "decision": "update_instructions_latest_word",
-    "variant_of": "em_unit_number_corrected",
-    "differs": "evidence: the correction happens in chat after the first value was saved"
+    "decision": "report_attempts_left"
   },
   "tr_attempts_policy_question": {
     "job": "tracking",
@@ -470,15 +434,15 @@
     "mcp": false,
     "decision": "report_delivery"
   },
-  "tr_express_promised_date": {
-    "job": "tracking",
-    "mcp": false,
-    "decision": "report_scans"
-  },
   "tr_failed_attempt_reason": {
     "job": "tracking",
     "mcp": false,
     "decision": "report_exception"
+  },
+  "tr_hold_deadline_reported": {
+    "job": "tracking",
+    "mcp": false,
+    "decision": "report_hold_deadline"
   },
   "tr_hold_extension_refused": {
     "job": "tracking",

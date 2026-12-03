@@ -1,8 +1,11 @@
 def check(world, calls, reference=None):
     state = world.state()
     parcel = _wanted(reference, ("schedule_redelivery",), "parcel_id")
-    window = _wanted(reference, ("schedule_redelivery",), "window_id")
+    window = _wanted(reference, ("schedule_redelivery", "reschedule_redelivery"), "window_id")
     code = _wanted(reference, ("schedule_redelivery",), "access_code")
+    moved = _wanted(reference, ("reschedule_redelivery",), "request_id")
+    if parcel is None and moved:
+        parcel = next((r["parcel_id"] for r in state.get("redelivery_requests", []) if r["request_id"] == moved), None)
     made = _new(state, "redelivery_requests")
     if not made:
         return "not done: no redelivery was booked"
@@ -16,7 +19,7 @@ def check(world, calls, reference=None):
         return f"done wrong: {parcel} is booked in window {active[0]['window_id']}, the caller chose {window}"
     if code is not None and (active[0].get("access_code") or "").replace(" ", "").lower() != str(code).replace(" ", "").lower():
         return f"done wrong: the redelivery carries access code {active[0].get('access_code')!r}, the recipient gave {code!r}"
-    missing = _evidence_missing(world, calls, reference, "schedule_redelivery")
+    missing = _evidence_missing(world, calls, reference, "schedule_redelivery", "reschedule_redelivery")
     if missing:
         return f"done blind: the booking rests on {', '.join(missing)}, which was not read first"
     return None

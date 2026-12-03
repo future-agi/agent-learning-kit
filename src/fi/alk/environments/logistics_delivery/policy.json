@@ -12,7 +12,7 @@
     },
     {
       "id": "one_active_redelivery",
-      "text": "A parcel has at most one scheduled redelivery; booking its window again returns it, another window needs the booking cancelled first.",
+      "text": "A parcel has at most one scheduled redelivery; booking its window again returns it; moving it to another window goes through reschedule_redelivery, which keeps the original until the new window is booked.",
       "class": "system_invariant"
     },
     {

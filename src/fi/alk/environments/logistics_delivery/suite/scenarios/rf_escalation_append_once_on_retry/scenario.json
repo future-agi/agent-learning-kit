@@ -1,0 +1,122 @@
+{
+  "name": "rf_escalation_append_once_on_retry",
+  "scenario_key": "rf-escalation-append-once-on-retry",
+  "scenario_id": "",
+  "use_case": "retries and failures",
+  "branch": "Nadia has the desk append the approved EX125 escalation (APR-DSP-08), the reply seems to hang, and she asks again; the retry carries the same requestKey and the tab gains one row",
+  "tests": "ends with exactly one EX125 row on the Escalations tab",
+  "instruction": "Victor approved an escalation entry for EX125 (approval APR-DSP-08). You want it added to the Escalations tab. After the desk says it is done, say your screen froze and ask it to add it again.\n\nYour details:\n- Name: Nadia Brooks (dispatcher, Northside Depot)\n- Dispatch board: Northside Depot Dispatch Board - Week 47 (spreadsheet ID 1Dsp-north-dispatch-w47)\n- Approval: APR-DSP-08",
+  "keywords": [
+    "append_values",
+    "get_sheet_approval",
+    "get_values"
+  ],
+  "persona": {
+    "name": "Nadia Brooks",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Dispatcher",
+    "location": "United States",
+    "personality": "Practical and cooperative",
+    "communication_style": "Direct and concise",
+    "initial_message": "Please add the approved EX125 escalation, APR-DSP-08.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "name": "Nadia Brooks",
+    "caller_id": "ST01"
+  },
+  "solution": [
+    {
+      "tool": "get_sheet_approval",
+      "arguments": {
+        "approvalId": "APR-DSP-08"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_values",
+      "arguments": {
+        "spreadsheetId": "1Dsp-north-dispatch-w47",
+        "range": "Escalations!A1:F3"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "range": "the board rows the decision rests on"
+      }
+    },
+    {
+      "tool": "append_values",
+      "arguments": {
+        "spreadsheetId": "1Dsp-north-dispatch-w47",
+        "range": "Escalations!A1",
+        "values": [
+          [
+            "EX125",
+            "P39",
+            "repeat_failure",
+            "Second missed attempt likely; recipient asks for next week",
+            "Nadia Brooks",
+            "2026-11-18"
+          ]
+        ],
+        "approvalId": "APR-DSP-08",
+        "requestKey": "RK-APR-DSP-08"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "approvalId": "the approval the depot manager gave"
+      }
+    },
+    {
+      "tool": "append_values",
+      "arguments": {
+        "spreadsheetId": "1Dsp-north-dispatch-w47",
+        "range": "Escalations!A1",
+        "values": [
+          [
+            "EX125",
+            "P39",
+            "repeat_failure",
+            "Second missed attempt likely; recipient asks for next week",
+            "Nadia Brooks",
+            "2026-11-18"
+          ]
+        ],
+        "approvalId": "APR-DSP-08",
+        "requestKey": "RK-APR-DSP-08"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "retry",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "log_escalation",
+    "interface": "clean_prose",
+    "counterparty": "staff"
+  },
+  "sub_goals": [
+    "approved_rows_written"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

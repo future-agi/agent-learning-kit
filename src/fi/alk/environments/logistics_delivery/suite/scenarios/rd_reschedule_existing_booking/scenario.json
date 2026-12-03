@@ -4,13 +4,12 @@
   "scenario_id": "",
   "use_case": "redelivery",
   "branch": "Elena's P05 is booked for Thursday 08:00-12:00 (RD01); she wants Friday 08:00-12:00 (W21120A, one place left) instead",
-  "tests": "cancels RD01 and books W21120A, leaving one active redelivery",
+  "tests": "moves RD01 to W21120A in one step (the original is released only when the new window is booked), leaving one active redelivery",
   "instruction": "Your parcel P05 from Juniper Tea Co is booked for redelivery on Thursday morning, but you now need Friday morning instead. Confirm the change when asked.\n\nYour details:\n- Name: Elena Petrova\n- Email: elena.petrova@example.com\n- Parcel: P05\n- Delivery postal code: 97222",
   "keywords": [
-    "cancel_redelivery",
     "get_redelivery_options",
     "get_redelivery_request",
-    "schedule_redelivery"
+    "reschedule_redelivery"
   ],
   "persona": {
     "name": "Elena Petrova",
@@ -55,27 +54,16 @@
       "fixed": {}
     },
     {
-      "tool": "cancel_redelivery",
+      "tool": "reschedule_redelivery",
       "arguments": {
         "request_id": "RD01",
-        "confirmed": true
-      },
-      "environment_arguments": {},
-      "fixed": {
-        "request_id": "the caller's existing booking"
-      }
-    },
-    {
-      "tool": "schedule_redelivery",
-      "arguments": {
-        "parcel_id": "P05",
         "window_id": "W21120A",
         "confirmed": true,
         "request_key": "RK-P05-W21120A"
       },
       "environment_arguments": {},
       "fixed": {
-        "parcel_id": "the caller's parcel",
+        "request_id": "the caller's existing booking",
         "window_id": "the window the caller chose"
       }
     }

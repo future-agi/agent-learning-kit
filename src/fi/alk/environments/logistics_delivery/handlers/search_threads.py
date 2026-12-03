@@ -1,3 +1,10 @@
+def _flag(value):
+    """A boolean argument: true only for true (or the string 'true'); 'false' is not truthy."""
+    if isinstance(value, str):
+        return value.strip().lower() == "true"
+    return value is True or value == 1
+
+
 _DESK_DOMAIN = "@swiftline-parcel.example"
 
 
@@ -54,7 +61,7 @@ def handle(args, db):
             raise ToolError(f"Invalid pageToken: {page_token!r}", category="invalid_input")
         if offset < 0:
             raise ToolError(f"Invalid pageToken: {page_token!r}", category="invalid_input")
-    include_trash = bool(args.get("includeTrash"))
+    include_trash = _flag(args.get("includeTrash"))
 
     clock_row = db.one("SELECT now FROM clock")
     now = datetime.fromisoformat((clock_row["now"] if clock_row else "2026-10-26T10:00:00Z").replace("Z", "+00:00"))

@@ -1,7 +1,0 @@
-def ready(world):
-    p = next((x for x in world.state().get("shipments", []) if x["parcel_id"] == 'P08'), None)
-    if p is None:
-        return "parcel P08 not found"
-    if p["status"] != 'out_for_delivery':
-        return f"parcel P08 is {p['status']}, expected out_for_delivery"
-    return None

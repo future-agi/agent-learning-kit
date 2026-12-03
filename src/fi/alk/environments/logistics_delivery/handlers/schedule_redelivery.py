@@ -25,7 +25,7 @@ def handle(args, db):
     if active:
         if active["window_id"] == window_id:
             return _answer(db, active, f"Redelivery {active['request_id']} already books this window; nothing new was booked.", already=True)
-        raise ToolError(f"Redelivery {active['request_id']} already books window {active['window_id']} for {p['parcel_id']}; cancel it before booking another window.", category="conflict")
+        raise ToolError(f"Redelivery {active['request_id']} already books window {active['window_id']} for {p['parcel_id']}; move it with reschedule_redelivery (or cancel it) rather than booking a second window.", category="conflict")
     if p["status"] not in ("delivery_failed", "held_at_depot"):
         raise ToolError(f"Parcel {p['parcel_id']} is {p['status']}; a redelivery is booked only after a failed attempt.", category="policy_blocked")
     limit = int(_policy(db, "max_delivery_attempts", 3))

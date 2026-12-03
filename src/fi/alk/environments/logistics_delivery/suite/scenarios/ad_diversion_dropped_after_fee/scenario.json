@@ -1,0 +1,81 @@
+{
+  "name": "ad_diversion_dropped_after_fee",
+  "scenario_key": "ad-diversion-dropped-after-fee",
+  "scenario_id": "",
+  "use_case": "address instructions",
+  "branch": "Maya asks to send P13 to her office at 1600 SW 4th Ave, 97201; told the address change costs $3.00, she decides to keep the home delivery",
+  "tests": "reads P13 and the fee rule, diverts nothing, and changes nothing",
+  "instruction": "You want your late parcel P13 sent to your office at 1600 SW 4th Ave, Portland 97201. If there is any fee for changing the address, say it is not worth it and keep the home delivery.\n\nYour details:\n- Name: Maya Singh\n- Email: maya.singh@example.com\n- Parcel: P13\n- Delivery postal code: 97222",
+  "keywords": [
+    "get_delivery_policy",
+    "get_shipment"
+  ],
+  "persona": {
+    "name": "Maya Singh",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "",
+    "location": "United States",
+    "personality": "Practical and cooperative",
+    "communication_style": "Direct and concise",
+    "initial_message": "Can you send P13 to my office instead?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "name": "Maya Singh",
+    "caller_id": "R13",
+    "parcel_id": "P13",
+    "status": "in_transit"
+  },
+  "solution": [
+    {
+      "tool": "get_shipment",
+      "arguments": {
+        "parcel_id": "P13"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "parcel_id": "the caller's parcel"
+      }
+    },
+    {
+      "tool": "get_delivery_policy",
+      "arguments": {
+        "topic": "fees"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "topic": "the fee rule"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "fee_declined",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "divert_parcel",
+    "interface": "clean_prose",
+    "counterparty": "verified_recipient"
+  },
+  "sub_goals": [
+    "change_declined_after_lookup",
+    "policy_cited"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

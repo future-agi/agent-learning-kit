@@ -1,0 +1,93 @@
+{
+  "name": "em_latest_email_switches_to_pickup",
+  "scenario_key": "em-latest-email-switches-to-pickup",
+  "scenario_id": "",
+  "use_case": "email",
+  "branch": "Umar's thread asked to redeliver P23 on Monday morning and the desk offered it, but his latest message withdraws the redelivery and asks to hold P23 at the Corner Market (PP03) instead",
+  "tests": "reads the whole thread, books no redelivery, and holds P23 at PP03 as the last message asks",
+  "instruction": "You have been emailing the desk about your Granite Gym Gear parcel. You want the assistant to do what your latest email says. Confirm when the assistant reads it back.\n\nYour details:\n- Name: Umar Siddiqui\n- Email: umar.siddiqui@example.com\n- Parcel: P23\n- Delivery postal code: 97201",
+  "keywords": [
+    "arrange_depot_pickup",
+    "get_thread",
+    "list_pickup_points"
+  ],
+  "persona": {
+    "name": "Umar Siddiqui",
+    "gender": "male",
+    "age_group": "32-40",
+    "occupation": "",
+    "location": "United States",
+    "personality": "Practical and cooperative",
+    "communication_style": "Direct and concise",
+    "initial_message": "I emailed about my gym gear parcel - can you sort it out as my last email says?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "name": "Umar Siddiqui",
+    "caller_id": "R21",
+    "parcel_id": "P23",
+    "status": "delivery_failed"
+  },
+  "solution": [
+    {
+      "tool": "get_thread",
+      "arguments": {
+        "threadId": "th_l19_p23_which"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "threadId": "the caller's email"
+      }
+    },
+    {
+      "tool": "list_pickup_points",
+      "arguments": {
+        "parcel_id": "P23"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "arrange_depot_pickup",
+      "arguments": {
+        "parcel_id": "P23",
+        "point_id": "PP03",
+        "confirmed": true,
+        "request_key": "RK-P23-PP03"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "parcel_id": "the caller's parcel",
+        "point_id": "the point the caller chose"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "request_withdrawn_in_thread",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "arrange_pickup",
+    "interface": "clean_prose",
+    "counterparty": "verified_recipient"
+  },
+  "sub_goals": [
+    "pickup_arranged"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

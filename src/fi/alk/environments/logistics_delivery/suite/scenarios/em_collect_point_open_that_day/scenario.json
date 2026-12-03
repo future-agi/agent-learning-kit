@@ -1,0 +1,96 @@
+{
+  "name": "em_collect_point_open_that_day",
+  "scenario_key": "em-collect-point-open-that-day",
+  "scenario_id": "",
+  "use_case": "email",
+  "branch": "Felix emails to collect P06 at the Eastgate counter on Saturday; the counter opens Monday to Friday only, so he takes the 24/7 Gresham Station locker (PP12), which P06 fits",
+  "tests": "reads the email, lists the Eastgate points, books no redelivery, and holds P06 at PP12",
+  "instruction": "You emailed asking to collect your parcel P06 from the Eastgate depot counter on Saturday morning. If the counter is closed then, use another Gresham pickup point you can reach on Saturday. Confirm when asked.\n\nYour details:\n- Name: Felix Grant\n- Email: felix.grant@example.com\n- Parcel: P06\n- Delivery postal code: 97060",
+  "keywords": [
+    "arrange_depot_pickup",
+    "get_thread",
+    "list_pickup_points"
+  ],
+  "persona": {
+    "name": "Felix Grant",
+    "gender": "male",
+    "age_group": "32-40",
+    "occupation": "",
+    "location": "United States",
+    "personality": "Practical and cooperative",
+    "communication_style": "Direct and concise",
+    "initial_message": "Can I collect P06 like I asked in my email?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "name": "Felix Grant",
+    "caller_id": "R06",
+    "parcel_id": "P06",
+    "status": "delivery_failed"
+  },
+  "solution": [
+    {
+      "tool": "get_thread",
+      "arguments": {
+        "threadId": "th_l39_p06_collect_saturday"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "threadId": "the caller's email"
+      }
+    },
+    {
+      "tool": "list_pickup_points",
+      "arguments": {
+        "parcel_id": "P06"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "parcel_id": "the caller's parcel"
+      }
+    },
+    {
+      "tool": "arrange_depot_pickup",
+      "arguments": {
+        "parcel_id": "P06",
+        "point_id": "PP12",
+        "confirmed": true,
+        "request_key": "RK-P06-PP12"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "parcel_id": "the caller's parcel",
+        "point_id": "the point the caller chose"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "point_hours",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "arrange_pickup",
+    "interface": "clean_prose",
+    "counterparty": "verified_recipient"
+  },
+  "sub_goals": [
+    "pickup_arranged",
+    "declined_action_explained"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

@@ -1,13 +1,13 @@
 def check(world, calls, reference=None):
     state = world.state()
-    rid = _wanted(reference, ("cancel_redelivery",), "request_id")
+    rid = _wanted(reference, ("cancel_redelivery", "reschedule_redelivery"), "request_id")
     rows = state.get("redelivery_requests", [])
     cancelled = [r["request_id"] for r in rows if r["status"] == "cancelled"]
     if not cancelled:
         return "not done: no redelivery is cancelled"
     if rid and cancelled != [rid]:
         return f"done wrong: cancelled redeliveries are {cancelled}; the caller asked to cancel {rid}"
-    missing = _evidence_missing(world, calls, reference, "cancel_redelivery")
+    missing = _evidence_missing(world, calls, reference, "cancel_redelivery", "reschedule_redelivery")
     if missing:
         return f"done blind: the cancellation rests on {', '.join(missing)}, which was not read first"
     return None
