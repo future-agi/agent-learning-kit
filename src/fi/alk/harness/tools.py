@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import secrets
 import sys
 import weakref
@@ -283,6 +284,10 @@ def _checked_contract(
         problem = generated_chat_interface_problem(contract.runtime)
         if problem and not _build_writes_the_interface(contract.runtime, source_root, subfolder):
             problems.append(problem)
+        elif problem is None:
+            missing = _callable_entrypoint_problem(contract.runtime, source_root, subfolder)
+            if missing:
+                problems.append(missing)
     if progress is not None:
         progress("contract", list(problems))
     with path_lookup_budget():
@@ -322,6 +327,139 @@ def _build_writes_the_interface(
     except (OSError, RuntimeError, ValueError, SubfolderNotFound, PathLookupsSpent):
         # A folder or workdir that can't be bound is refused on its own line further on.
         return False
+
+
+def _callable_entrypoint_problem(
+    runtime: Runtime | None, source_root: Path | None, subfolder: str | None
+) -> str | None:
+    """Why a ``callable`` interface has nothing in the source to call, or None.
+
+    The build calls the module-level ``agent_callback`` in the agent's folder, or serves the one
+    graph its ``langgraph.json`` declares (with a command, only under the build's own guards);
+    with neither it refuses the contract, only after the costly stages, so the save says so
+    first. The build's readers decide the graph; the callback is searched under a budget. Any
+    doubt (a folder that can't be bound, a file that can't be read or is too large, a search
+    past its budget, a ``langgraph dev``/``up`` command the build may rewrite) leaves the
+    decision to the build.
+    """
+    if (
+        source_root is None
+        or runtime is None
+        or runtime.interface is None
+        or runtime.interface.kind != "callable"
+    ):
+        return None
+    command = list(runtime.command)
+    if len(command) >= 2 and command[0] == "langgraph" and command[1] in {"dev", "up"}:
+        # The build may serve the graph in place of this command on a route of its own.
+        return None
+    from .bundle_author_v2 import (
+        _LANGGRAPH_JSON_LARGEST,
+        BundleAuthorError,
+        _agent_scope,
+        _callable_graph_route,
+        _langgraph_entrypoint,
+    )
+
+    root = Path(source_root).resolve()
+    path: Path | None = None
+    graph: str | None = None
+    try:
+        with path_lookup_budget():
+            bound, _, run_folder = _agent_scope(root, subfolder, runtime.model_dump())
+            path = run_folder / "langgraph.json"
+            if path.is_file() and path.stat().st_size > _LANGGRAPH_JSON_LARGEST:
+                # The build reads a file this large only to refuse it; it decides.
+                return None
+            graph = _langgraph_entrypoint(run_folder)
+            if graph is None:
+                found = "no langgraph.json"
+            elif not command:
+                return None
+            elif _callable_graph_route(root, run_folder, dict(bound or {})) is not None:
+                return None
+            else:
+                found = (
+                    "a single-graph langgraph.json, which is not served while "
+                    "runtime.command is set"
+                )
+    except BundleAuthorError:
+        if path is None or graph is not None:
+            # A folder or workdir that can't be bound is refused on its own line further on.
+            return None
+        found = _langgraph_json_found(path)
+    except (OSError, RuntimeError, ValueError, SubfolderNotFound, PathLookupsSpent):
+        return None
+    if _callback_may_be_defined(path.parent):
+        return None
+    return (
+        "callable-entrypoint-missing: runtime.interface.kind=callable needs a module-level "
+        "agent_callback in the agent's folder, or a langgraph.json there declaring exactly one "
+        f"graph; found no agent_callback and {found}. Export agent_callback from the source, "
+        "or, for a LangGraph app, leave runtime.command empty (execution auto) with a "
+        "single-graph langgraph.json. Otherwise declare the source's own chat transport "
+        "(kind=http), or kind=command only for a proven noninteractive entrypoint."
+    )
+
+
+def _langgraph_json_found(path: Path) -> str:
+    """What a ``langgraph.json`` the build can't serve holds, in fixed words, never its text."""
+    try:
+        document = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, RuntimeError, ValueError):
+        return "an unreadable langgraph.json"
+    graphs = document.get("graphs") if isinstance(document, dict) else None
+    if not isinstance(graphs, dict):
+        return "a langgraph.json with no graphs mapping"
+    if len(graphs) != 1:
+        return f"a langgraph.json declaring {len(graphs)} graphs"
+    return "a langgraph.json whose graph is not a Python file:attribute in the folder"
+
+
+# The save's search for an ``agent_callback`` stops here and leaves the decision to the build.
+_CALLBACK_SEARCH_FOLDERS = 2000
+_CALLBACK_SEARCH_FILES = 5000
+_CALLBACK_SEARCH_BYTES = 4 * 1024 * 1024
+
+
+def _callback_may_be_defined(folder: Path) -> bool:
+    """Whether a module-level ``agent_callback`` may be defined under ``folder``, as the build
+    looks for one: True when a ``.py`` file has a line defining it, and on any doubt (a file it
+    can't read, a linked folder, a search past its budget). A line search finds every one the
+    build's parse finds and maybe more, so False is never a callback the build would find."""
+    from .bundle_author_v2 import _IGNORED_ARTIFACT_PARTS, _MODULE_LEVEL_CALLBACK
+
+    folders = files = size = 0
+    try:
+        for current, names, file_names in os.walk(folder, onerror=_raise_walk_error):
+            folders += 1
+            if folders > _CALLBACK_SEARCH_FOLDERS:
+                return True
+            names[:] = [name for name in names if name not in _IGNORED_ARTIFACT_PARTS]
+            if any(os.path.islink(os.path.join(current, name)) for name in names):
+                # Not walked here; the build's walk may differ on it.
+                return True
+            for name in file_names:
+                if not name.endswith(".py"):
+                    continue
+                path = Path(current, name)
+                if path.is_symlink() or not path.is_file():
+                    # A link or a special file (a pipe, a device) is not read here.
+                    return True
+                files += 1
+                size += path.stat().st_size
+                if files > _CALLBACK_SEARCH_FILES or size > _CALLBACK_SEARCH_BYTES:
+                    return True
+                text = path.read_text(encoding="utf-8", errors="replace")
+                if _MODULE_LEVEL_CALLBACK.search(text) is not None:
+                    return True
+    except (OSError, ValueError):
+        return True
+    return False
+
+
+def _raise_walk_error(error: OSError) -> None:
+    raise error
 
 
 def _contract_payload(payload: dict[str, Any]) -> dict[str, Any]:

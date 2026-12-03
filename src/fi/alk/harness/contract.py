@@ -634,8 +634,9 @@ class RuntimeInterface(BaseModel):
     kind: str = Field(
         default="",
         description="Generated chat supports http, callable, or command. Use callable only "
-        "for a source-exported agent_callback. Use command only for a noninteractive "
-        "entrypoint consuming JSON stdin, ALK_USER_MESSAGE, or ALK_MESSAGES_JSON and "
+        "for a source-exported module-level agent_callback, or for a langgraph.json that "
+        "declares exactly one graph with runtime.command left empty. Use command only for a "
+        "noninteractive entrypoint consuming JSON stdin, ALK_USER_MESSAGE, or ALK_MESSAGES_JSON and "
         "returning the chat response on stdout. Interactive CLIs, startup commands, ACP, "
         "and WebSocket are not supported generated chat ingress.",
     )
@@ -1049,8 +1050,9 @@ class Runtime(BaseModel):
     interface: RuntimeInterface | None = None
     tool_service: RuntimeToolService | None = Field(
         default=None,
-        description="For native execution only: the separate HTTP server the source ships for the agent's tools, "
-        "when the agent's command does not start it. A Compose selection starts its own services instead.",
+        description="The separate HTTP server the source ships for the agent's tools, when the agent's command "
+        "does not start it. Not available with Compose: a Compose selection starts its own services instead. "
+        "It needs neither execution native nor a runtime.command (auto with an empty command is fine).",
     )
 
     # The folder of the repository this agent lives in. The harness records it when the
@@ -1229,7 +1231,8 @@ def generated_chat_interface_problem(runtime: Runtime | None) -> str | None:
     return (
         f"{code}: inspect the source and declare runtime.interface.kind. Generated chat "
         "supports http with fi.alk, openai_chat, or json_template, and callable or command "
-        "with fi.alk. Callable requires a source-exported agent_callback. Declare command "
+        "with fi.alk. Callable requires a source-exported module-level agent_callback, or a "
+        "langgraph.json declaring exactly one graph with runtime.command left empty. Declare command "
         "only for a proven noninteractive entrypoint consuming JSON stdin, ALK_USER_MESSAGE, "
         "or ALK_MESSAGES_JSON and returning the chat response on stdout. An interactive CLI, "
         "startup command, ACP, or WebSocket is not supported generated chat ingress. "
