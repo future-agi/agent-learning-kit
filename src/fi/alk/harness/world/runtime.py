@@ -77,6 +77,9 @@ class Db:
     # in a database. Their code is the thing that shapes it, so the world holds it and does not
     # interpret it: freezing it is a serialisation, and restoring it is the reverse.
     state: Any = None
+    # What a framework keeps for one session (ADK's ``tool_context.state``), held by the world for its own life,
+    # which is one episode. Not written to the store, so no check grades it.
+    session: dict[str, Any] = field(default_factory=dict)
 
     def query(self, sql: str, params: Sequence[Any] = ()) -> list[dict[str, Any]]:
         return self.store.query(sql, params)
@@ -138,16 +141,29 @@ _ARGUMENTS_PARAMETER = {"args", "arguments", "params", "payload", "body", "data"
 
 def call_agent_tool(fn: Any, args: Mapping[str, Any], db: Any, *, state: bool = False) -> Any:
     """Call one of the agent's own tool functions the way its signature expects: keywords, or a route-style
-    ``(db, args)``, or the arguments dict alone."""
+    ``(db, args)``, or the arguments dict alone. A framework's tool object is called the way its framework calls it."""
     import inspect
+    from types import SimpleNamespace
 
     arguments = dict(args)
+    # A LangChain tool is an object run through its own invoke, which checks the arguments against its schema;
+    # one written async-only has no sync path, so its coroutine is settled by the handler.
+    if callable(getattr(fn, "invoke", None)) and hasattr(fn, "args_schema"):
+        if getattr(fn, "func", None) is None and getattr(fn, "coroutine", None) is not None:
+            return fn.ainvoke(arguments)
+        return fn.invoke(arguments)
+    # An object that cannot be called but carries the function it wraps (ADK's FunctionTool).
+    if not callable(fn) and callable(getattr(fn, "func", None)):
+        fn = fn.func
     if state:
         return fn(db.state, **arguments)
     try:
         signature = inspect.signature(fn)
     except (TypeError, ValueError):
         return fn(**arguments)
+    if "tool_context" in signature.parameters and "tool_context" not in arguments:
+        # ADK hands its ToolContext to a parameter of that name; its state is the world's session.
+        arguments["tool_context"] = SimpleNamespace(state=db.session)
     try:
         signature.bind(**arguments)
         return fn(**arguments)
@@ -534,6 +550,7 @@ class GeneratedWorld(EnvironmentAdapter):
         self.refusals = copy.deepcopy(type(self).refusals)
         self.answered_by_record = []
         self.state_object = copy.deepcopy(type(self).state_object)
+        self.session: dict[str, Any] = {}
         self.source_subfolder = ""
         self.database = str(database)
         # Where this agent's records live. Given rather than assumed, because the harness
@@ -746,7 +763,7 @@ class GeneratedWorld(EnvironmentAdapter):
                     self.handlers[name],
                     name,
                     args,
-                    Db(self.store, self.state_object),
+                    Db(self.store, self.state_object, self.session),
                     mode=mode,
                 )
             else:
@@ -757,7 +774,7 @@ class GeneratedWorld(EnvironmentAdapter):
                 handle = namespace.get("handle")
                 if not callable(handle):
                     raise RuntimeError("handler defines no handle(args, db)")
-                value = handle(args, Db(self.store, self.state_object))
+                value = handle(args, Db(self.store, self.state_object, self.session))
         except Exception as raised:
             self._kept = bool(getattr(raised, "keep_writes", False))
             if _is_refusal(raised, self.refusal_signature):
@@ -892,7 +909,7 @@ class GeneratedWorld(EnvironmentAdapter):
             if self.state_object is not None
             else None
         )
-        return {"store": store, "state": held}
+        return {"store": store, "state": held, "session": duplicate.deepcopy(self.session)}
 
     def revert(self, checkpoint: Any) -> None:
         """Put everything back as it was when the checkpoint was taken."""
@@ -909,6 +926,8 @@ class GeneratedWorld(EnvironmentAdapter):
             self.store.restore(held)
         if (checkpoint or {}).get("state") is not None:
             self.state_object = duplicate.deepcopy(checkpoint["state"])
+        if (checkpoint or {}).get("session") is not None:
+            self.session = duplicate.deepcopy(checkpoint["session"])
 
     def state(self) -> dict[str, Any]:
         """What the checks compare against after a run.
