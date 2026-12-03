@@ -1541,7 +1541,11 @@ class RecordExecutor:
             if not _breaks_a_rule(exc):
                 raise
             # The world's own rule (a unique key, a check, a missing parent) refuses it, as the agent's call would be.
-            return Executed(409, None, error=REFUSED_RECORD + str(exc).strip()[:REFUSED_RECORD_DETAIL_CHARS])
+            return Executed(
+                409,
+                None,
+                error=REFUSED_RECORD + str(exc).strip()[:REFUSED_RECORD_DETAIL_CHARS],
+            )
         if verb == "change" and isinstance(changed, int) and changed == 0:
             return Executed(404, None, error=f"no {collection} record matches")
         return Executed(200, {"changed": changed if isinstance(changed, int) else 1})
