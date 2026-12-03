@@ -77,7 +77,7 @@ from ..tools import brief as _brief
 from ..tools import schema
 from .kinds import for_contract
 from .mutate import UNDAMAGED, blind, unnoticed, unnoticed_in_place
-from .probe import ProbeReport, dirty_state, probe
+from .probe import ProbeReport, dirty_state, handler_crashes, probe
 from ..scenario import Step
 from .runtime import Call, GeneratedWorld
 from .snapshot import MANIFEST, read_manifest, restore, save
@@ -2405,6 +2405,12 @@ def world_tools(
             if native_runtime
             else _probed()
         )
+        if report is not None and (crashed := handler_crashes(report)):
+            return _err(
+                f"Not saved. {crashed}\nEach of these handlers raised on a valid call, so every "
+                "scenario that needs it would run against a tool that cannot work. A refusal is "
+                "fine; a crash is not. Fix the handler and save again."
+            )
         if not native_runtime and report.score < ACCEPTABLE and not data_free:
             return _err(
                 f"Not saved, the world does not hold up yet.\n{report.summary()}\n"
