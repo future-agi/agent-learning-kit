@@ -48,7 +48,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
-from typing import Any, Callable, Protocol, Sequence
+from typing import Any, Callable, Mapping, Protocol, Sequence
 from urllib.parse import quote as urlquote, urlsplit
 
 from pydantic import BaseModel, Field, JsonValue, PrivateAttr, ValidationError
@@ -2191,6 +2191,19 @@ class SpawnedWorldProcess:
     # surface it on the world's runtime metadata without re-rendering templates.
     dispatch_agent_name: str | None = None
     local_auth_values: dict[str, str] = field(default_factory=dict, repr=False)
+    # How a source process was started (its environment, secrets included, and directory), for code that must run as it
+    # does: the agent's sealed handlers (`ProcessRuntimeProvider.agent_process`). Empty for a managed engine.
+    environment: dict[str, str] = field(default_factory=dict, repr=False)
+    cwd: Path | None = None
+
+
+@dataclass(frozen=True)
+class AgentProcess:
+    """How a world's agent process was started: the environment it got (its venv first on `PATH`, its injected secrets)
+    and the directory it runs in."""
+
+    environment: Mapping[str, str] = field(repr=False)
+    cwd: Path
 
 
 def _agent_name_source_default(source_root: Path) -> str:
@@ -2960,6 +2973,8 @@ def spawn_source_process(
         # ``rendered`` here sent the simulator to one name while the worker registered another.
         dispatch_agent_name=env.get("LIVEKIT_AGENT_NAME") or None,
         local_auth_values=dict(local_auth_values or {}) if process.local_auth else {},
+        environment=env,
+        cwd=runtime_dir,
     )
 
 
@@ -9401,6 +9416,15 @@ class ProcessRuntimeProvider:
         import asyncio
 
         return await asyncio.to_thread(self._stop_process_sync, runtime, process_name)
+
+    def agent_process(self, runtime: EnvironmentRuntime) -> AgentProcess | None:
+        """How this world's agent process (the bundle's `control_service`) was last started, or None when the world has
+        no such process of its own."""
+        control = self._manifest.runtime.control_service if self._manifest is not None else None
+        handle = (self._world_handles.get(runtime.world_index) or {}).get(control or "")
+        if handle is None or handle.cwd is None:
+            return None
+        return AgentProcess(dict(handle.environment), handle.cwd)
 
     def _stop_process_sync(self, runtime: EnvironmentRuntime, process_name: str) -> bool:
         handle = (self._world_handles.get(runtime.world_index) or {}).get(process_name)

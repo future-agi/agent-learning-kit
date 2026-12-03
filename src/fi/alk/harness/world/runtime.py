@@ -24,6 +24,8 @@ from pathlib import Path
 from typing import Any, Collection, Mapping, Sequence
 
 from ..environment import EnvironmentAdapter, EnvironmentSnapshot, ToolExecutionResult
+# Defined beside the handler child, which runs them in the agent's own interpreter with nothing of ALK installed.
+from .handler_child import call_agent_tool, settled  # noqa: F401  # the sealed handlers import them from here
 
 # The stable refusal categories an agent can act on: a blocked policy is not an outage, and a
 # timeout with an unknown outcome is not a failure to retry blindly.
@@ -117,71 +119,6 @@ class Db:
         return self.store.add(collection, record)
 
 
-def settled(value: Any) -> Any:
-    """The value, with a coroutine run to completion first.
-
-    A tool the agent wrote may well be async: every framework-decorated tool is. Handlers here
-    are synchronous, and the build stage is itself inside a running event loop, so ``asyncio.run``
-    cannot be called directly. Running it on a worker thread gives it a loop of its own and keeps
-    the handler contract unchanged.
-    """
-    import asyncio
-    import inspect
-
-    if not inspect.isawaitable(value):
-        return value
-    from concurrent.futures import ThreadPoolExecutor
-
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        return pool.submit(asyncio.run, value).result()
-
-
-_ARGUMENTS_PARAMETER = {"args", "arguments", "params", "payload", "body", "data", "request", "input", "kwargs_dict"}
-
-
-def call_agent_tool(fn: Any, args: Mapping[str, Any], db: Any, *, state: bool = False) -> Any:
-    """Call one of the agent's own tool functions the way its signature expects: keywords, or a route-style
-    ``(db, args)``, or the arguments dict alone. A framework's tool object is called the way its framework calls it."""
-    import inspect
-    from types import SimpleNamespace
-
-    arguments = dict(args)
-    # A LangChain tool is an object run through its own invoke, which checks the arguments against its schema;
-    # one written async-only has no sync path, so its coroutine is settled by the handler.
-    if callable(getattr(fn, "invoke", None)) and hasattr(fn, "args_schema"):
-        if getattr(fn, "func", None) is None and getattr(fn, "coroutine", None) is not None:
-            return fn.ainvoke(arguments)
-        return fn.invoke(arguments)
-    # An object that cannot be called but carries the function it wraps (ADK's FunctionTool).
-    if not callable(fn) and callable(getattr(fn, "func", None)):
-        fn = fn.func
-    if state:
-        return fn(db.state, **arguments)
-    try:
-        signature = inspect.signature(fn)
-    except (TypeError, ValueError):
-        return fn(**arguments)
-    if "tool_context" in signature.parameters and "tool_context" not in arguments:
-        # ADK hands its ToolContext to a parameter of that name; its state is the world's session.
-        arguments["tool_context"] = SimpleNamespace(state=db.session)
-    try:
-        signature.bind(**arguments)
-        return fn(**arguments)
-    except TypeError:
-        pass
-    positional = [
-        one
-        for one in signature.parameters.values()
-        if one.kind in (one.POSITIONAL_ONLY, one.POSITIONAL_OR_KEYWORD) and one.name not in ("self", "cls")
-    ]
-    if len(positional) == 2 and positional[1].name in _ARGUMENTS_PARAMETER:
-        # The store's own connection when it has one, which is what such a function was written against.
-        return fn(getattr(getattr(db, "store", None), "connection", db), arguments)
-    if len(positional) == 1 and positional[0].name in _ARGUMENTS_PARAMETER:
-        return fn(arguments)
-    return fn(**arguments)
-
-
 def _is_refusal(raised: BaseException, refusal_signature: str = "") -> bool:
     """Whether an exception is the world saying no, rather than the world falling over.
 
@@ -211,6 +148,36 @@ def _is_refusal(raised: BaseException, refusal_signature: str = "") -> bool:
         re.search(rf"\b{re.escape(name)}\b", described) is not None
         for name in semantic_classes
     )
+
+
+def _import_roots(source_root: str) -> list[str]:
+    """Where the agent's code can be imported from: where it sits, and its package root."""
+    if not source_root:
+        return []
+    roots = [source_root]
+    here = Path(source_root)
+    # Bounded by the filesystem root: `parents` stops there, so a source outside any package
+    # simply never enters the loop.
+    while (here / "__init__.py").exists() and here.parent != here:
+        here = here.parent
+        if str(here) not in roots:
+            roots.append(str(here))
+    return roots
+
+
+def import_paths(source_root: str, subfolder: str = "") -> list[str]:
+    """The directories the agent's code is imported from, in the order they stand at the front of `sys.path`
+    (`GeneratedWorld.reach`): the agent's folder's roots first, when it has one, then the source's. A handler child
+    gets the same list, so the agent's code resolves the same in either process."""
+    roots = _import_roots(source_root)
+    if source_root and subfolder:
+        # Each goes in at the front in turn, so the folder itself, added last, ends up first.
+        roots += reversed(_import_roots(str(Path(source_root) / subfolder)))
+    order: list[str] = []
+    for path in roots:
+        if path not in order:
+            order.insert(0, path)
+    return order
 
 
 # A `refusal_code`: the service would not accept the request's shape (HTTP 422), so the action itself never ran.
@@ -609,30 +576,9 @@ class GeneratedWorld(EnvironmentAdapter):
         self.source_root = str(source_root or "")
         if subfolder:
             self.source_subfolder = subfolder
-        roots = self._import_roots(self.source_root)
-        if self.source_root and self.source_subfolder:
-            # Reversed, since each goes in at the front: the folder itself must end up first.
-            roots += reversed(
-                self._import_roots(str(Path(self.source_root) / self.source_subfolder))
-            )
-        for path in roots:
+        for path in reversed(import_paths(self.source_root, self.source_subfolder)):
             if path not in sys.path:
                 sys.path.insert(0, path)
-
-    @staticmethod
-    def _import_roots(source_root: str) -> list[str]:
-        """Where the agent's code can be imported from: where it sits, and its package root."""
-        if not source_root:
-            return []
-        roots = [source_root]
-        here = Path(source_root)
-        # Bounded by the filesystem root: `parents` stops there, so a source outside any package
-        # simply never enters the loop.
-        while (here / "__init__.py").exists() and here.parent != here:
-            here = here.parent
-            if str(here) not in roots:
-                roots.append(str(here))
-        return roots
 
     # -- EnvironmentAdapter ----------------------------------------------------------
 
@@ -754,27 +700,8 @@ class GeneratedWorld(EnvironmentAdapter):
         refused = record_refusal(self, name, args)
         if refused is not None:
             return self._record(refused)
-        from .handler_host import isolation_mode, run_handler
-
         try:
-            mode = isolation_mode() if self.isolated else None
-            if mode is not None:
-                value = run_handler(
-                    self.handlers[name],
-                    name,
-                    args,
-                    Db(self.store, self.state_object, self.session),
-                    mode=mode,
-                )
-            else:
-                namespace: dict[str, Any] = {"ToolError": ToolError, "json": json}
-                exec(
-                    compile(self.handlers[name], f"<handler:{name}>", "exec"), namespace
-                )
-                handle = namespace.get("handle")
-                if not callable(handle):
-                    raise RuntimeError("handler defines no handle(args, db)")
-                value = handle(args, Db(self.store, self.state_object, self.session))
+            value = self._handle(name, args, Db(self.store, self.state_object, self.session))
         except Exception as raised:
             self._kept = bool(getattr(raised, "keep_writes", False))
             if _is_refusal(raised, self.refusal_signature):
@@ -815,6 +742,22 @@ class GeneratedWorld(EnvironmentAdapter):
                 )
             )
         return self._record(Call(name=name, arguments=args, result=value))
+
+    def _handle(self, name: str, args: dict[str, Any], db: Db) -> Any:
+        """Run one tool's handler: its value, or what it raised. Where it runs is the world's business (in process, in
+        the isolated child for an environment's own handlers, in a handler child for an agent's); what the outcome
+        means is `_call`'s."""
+        from .handler_host import isolation_mode, run_handler
+
+        mode = isolation_mode() if self.isolated else None
+        if mode is not None:
+            return run_handler(self.handlers[name], name, args, db, mode=mode)
+        namespace: dict[str, Any] = {"ToolError": ToolError, "json": json}
+        exec(compile(self.handlers[name], f"<handler:{name}>", "exec"), namespace)
+        handle = namespace.get("handle")
+        if not callable(handle):
+            raise RuntimeError("handler defines no handle(args, db)")
+        return handle(args, db)
 
     def _refused_by_value(self, value: Any) -> bool:
         """Whether a returned value is this agent's way of saying no.

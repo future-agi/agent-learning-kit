@@ -36,7 +36,7 @@ from .contract import AgentContract
 from .privilege import IsolationMode, isolation_mode
 from .hosted_scheduler import WORKER_LIMITS_NOT_ENFORCED, CallAborted, CallCancelled, CallOutcome, Scenario, World
 from .outbound import ArtifactKind, format_rfc3339_millis
-from .process_runtime import EnvironmentRuntime
+from .process_runtime import AgentProcess, EnvironmentRuntime
 from .run.conversation import ChatActors, TargetConversationEnded, Transcript, converse
 from .scenario import Scenario as ConversationScenario
 from .source_folder import contract_folder
@@ -603,6 +603,7 @@ def tool_world(
             store=_HostedToolStore(attached),
             channel=handler_channel,
             tools=tools,
+            handlers=handler_sources(bundle_dir, contract),
             refusal_signature=contract.refusal_signature,
         )
     world = GeneratedWorld(store=_HostedToolStore(attached))
@@ -641,9 +642,13 @@ def handler_child_at(
     source_directory: Path | None,
     work_directory: Path,
     runtime: EnvironmentRuntime,
+    agent: AgentProcess | None = None,
 ) -> HandlerChild | None:
-    """`handler_child_for` from its parts, for a caller that runs no conversation context."""
-    if isolation_mode() is not IsolationMode.PER_USER:
+    """`handler_child_for` from its parts, for a caller that runs no conversation context. With `agent`, how the world's
+    agent process was started, there is a child under either isolation mode, run as that process ran (an RL episode:
+    nothing of the agent's runs in its own process there)."""
+    per_user = isolation_mode() is IsolationMode.PER_USER
+    if not per_user and agent is None:
         return None
     if runtime.metadata.get("observation_mode") == "native":
         return None
@@ -655,7 +660,7 @@ def handler_child_at(
         or not contract_path.is_file()
     ):
         return None
-    if endpoint.tool_address is None:
+    if per_user and endpoint.tool_address is None:
         # The world's own role is what the agent's code may use; without one (an authoring lane)
         # there is no safe address to hand it, so the conversation does not start.
         raise CallAborted(
@@ -666,14 +671,11 @@ def handler_child_at(
         contract_path.read_text(encoding="utf-8")
     )
     return start_handler_child(
-        handlers=handler_sources(bundle_dir, contract),
-        tools=[tool.model_dump(mode="json") for tool in contract.tools],
-        refusal_signature=contract.refusal_signature,
-        dsn=endpoint.tool_address,
         source=source_directory,
         work_directory=work_directory,
         world_index=runtime.world_index,
         subfolder=contract_folder(contract),
+        agent=agent,
     )
 
 

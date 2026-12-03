@@ -7,6 +7,11 @@ request to the parent. Messages are JSON lines in both directions, with the code
 never unpickles anything this process sends.
 
 The codec is also what the parent imports, so both sides encode values the same way.
+
+The same program runs an agent's sealed handlers (`fi.alk.harness.handler_child`), started with the agent's own
+interpreter: then it is given a socket's descriptor as its argument and the agent's import paths on stdin, talks over
+that socket, and stands in for `fi.alk.harness.world.runtime`, which the sealed handlers import and which the agent's
+interpreter does not have.
 """
 
 from __future__ import annotations
@@ -20,6 +25,7 @@ import inspect
 import json
 import os
 import random
+import socket
 import sys
 import uuid
 from collections.abc import Mapping, Sequence
@@ -38,13 +44,14 @@ _TAGS = (
     "$tuple",
     "$dict",
 )
+_PROTOCOL_IN = sys.stdin
 _PROTOCOL_OUT = sys.stdout
 
 
 def encode(value: Any) -> Any:
-    if value is None or isinstance(value, bool | int | float | str):
+    if value is None or isinstance(value, (bool, int, float, str)):
         return value
-    if isinstance(value, bytes | bytearray | memoryview):
+    if isinstance(value, (bytes, bytearray, memoryview)):
         return {"$bytes": base64.b64encode(bytes(value)).decode("ascii")}
     if isinstance(value, decimal.Decimal):
         return {"$decimal": str(value)}
@@ -58,7 +65,7 @@ def encode(value: Any) -> Any:
         return {"$uuid": str(value)}
     if isinstance(value, tuple):
         return {"$tuple": [encode(item) for item in value]}
-    if isinstance(value, list | set | frozenset):
+    if isinstance(value, (list, set, frozenset)):
         return [encode(item) for item in value]
     if isinstance(value, dict):
         encoded = {str(key): encode(item) for key, item in value.items()}
@@ -103,7 +110,7 @@ def _send(message: dict[str, Any]) -> None:
 
 
 def _receive() -> dict[str, Any] | None:
-    line = sys.stdin.readline()
+    line = _PROTOCOL_IN.readline()
     return json.loads(line) if line else None
 
 
@@ -114,6 +121,71 @@ class ToolError(Exception):
         super().__init__(message)
         self.message = message
         self.category = category
+
+
+def settled(value: Any) -> Any:
+    """The value, with a coroutine run to completion first.
+
+    A tool the agent wrote may well be async: every framework-decorated tool is. Handlers here
+    are synchronous, and the build stage is itself inside a running event loop, so ``asyncio.run``
+    cannot be called directly. Running it on a worker thread gives it a loop of its own and keeps
+    the handler contract unchanged.
+    """
+    import asyncio
+    import inspect
+
+    if not inspect.isawaitable(value):
+        return value
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(asyncio.run, value).result()
+
+
+_ARGUMENTS_PARAMETER = {"args", "arguments", "params", "payload", "body", "data", "request", "input", "kwargs_dict"}
+
+
+def call_agent_tool(fn: Any, args: Mapping[str, Any], db: Any, *, state: bool = False) -> Any:
+    """Call one of the agent's own tool functions the way its signature expects: keywords, or a route-style
+    ``(db, args)``, or the arguments dict alone. A framework's tool object is called the way its framework calls it."""
+    import inspect
+    from types import SimpleNamespace
+
+    arguments = dict(args)
+    # A LangChain tool is an object run through its own invoke, which checks the arguments against its schema;
+    # one written async-only has no sync path, so its coroutine is settled by the handler.
+    if callable(getattr(fn, "invoke", None)) and hasattr(fn, "args_schema"):
+        if getattr(fn, "func", None) is None and getattr(fn, "coroutine", None) is not None:
+            return fn.ainvoke(arguments)
+        return fn.invoke(arguments)
+    # An object that cannot be called but carries the function it wraps (ADK's FunctionTool).
+    if not callable(fn) and callable(getattr(fn, "func", None)):
+        fn = fn.func
+    if state:
+        return fn(db.state, **arguments)
+    try:
+        signature = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return fn(**arguments)
+    if "tool_context" in signature.parameters and "tool_context" not in arguments:
+        # ADK hands its ToolContext to a parameter of that name; its state is the world's session.
+        arguments["tool_context"] = SimpleNamespace(state=db.session)
+    try:
+        signature.bind(**arguments)
+        return fn(**arguments)
+    except TypeError:
+        pass
+    positional = [
+        one
+        for one in signature.parameters.values()
+        if one.kind in (one.POSITIONAL_ONLY, one.POSITIONAL_OR_KEYWORD) and one.name not in ("self", "cls")
+    ]
+    if len(positional) == 2 and positional[1].name in _ARGUMENTS_PARAMETER:
+        # The store's own connection when it has one, which is what such a function was written against.
+        return fn(getattr(getattr(db, "store", None), "connection", db), arguments)
+    if len(positional) == 1 and positional[0].name in _ARGUMENTS_PARAMETER:
+        return fn(arguments)
+    return fn(**arguments)
 
 
 class _DatabaseError(Exception):
@@ -453,8 +525,10 @@ def evaluate_authored(
 class _Db:
     """The handler's `db`: the same methods as the world's, each answered by the parent."""
 
-    def __init__(self) -> None:
+    def __init__(self, session: dict[str, Any] | None = None) -> None:
         self.state = None
+        # The world's per-episode session (ADK's `tool_context.state`), sent with each call and sent back after it.
+        self.session = {} if session is None else session
 
     def _ask(self, method: str, *args: Any, **kwargs: Any) -> Any:
         _send(
@@ -597,8 +671,24 @@ def _limit_memory() -> None:
         pass
 
 
+def _serve_agent(descriptor: int) -> None:
+    """Talk over the socket the parent handed down, with the agent's code importable as the parent's world would have it."""
+    global _PROTOCOL_IN, _PROTOCOL_OUT
+    init = json.load(sys.stdin)
+    sys.path[:0] = [path for path in init.get("import_paths") or [] if path not in sys.path]
+    # A sealed handler imports `call_agent_tool` and `settled` from the world's runtime; they are defined here.
+    sys.modules["fi.alk.harness.world.runtime"] = sys.modules[__name__]
+    channel = socket.socket(fileno=descriptor)
+    _PROTOCOL_IN = channel.makefile("r", encoding="utf-8")
+    _PROTOCOL_OUT = channel.makefile("w", encoding="utf-8")
+
+
 def main() -> None:
-    _limit_memory()
+    if len(sys.argv) > 1:
+        # The agent's own code runs here as it does in its own process: no address-space cap of ours.
+        _serve_agent(int(sys.argv[1]))
+    else:
+        _limit_memory()
     while (request := _receive()) is not None:
         if "authored" in request:
             authored = request["authored"]
@@ -626,6 +716,7 @@ def main() -> None:
             _send({"outcome": result})
             continue
         call = request["call"]
+        db = _Db(decode(call["session"]) if "session" in call else None)
         namespace: dict[str, Any] = {"ToolError": ToolError, "json": json}
         try:
             with (
@@ -638,14 +729,19 @@ def main() -> None:
                 if not callable(handle):
                     # The same error the world raises in process, so the outcome reads the same.
                     raise RuntimeError("handler defines no handle(args, db)")  # noqa: TRY004
-                value = handle(decode(call["args"]), _Db())
+                value = handle(decode(call["args"]), db)
         except Exception as exc:  # noqa: BLE001 - every failure is reported to the parent
-            _send({"raised": _raised(exc)})
+            _send({"raised": _raised(exc), **_session(call, db)})
             continue
         try:
-            _send({"result": encode(value)})
+            _send({"result": encode(value), **_session(call, db)})
         except (TypeError, ValueError) as exc:
-            _send({"raised": _raised(exc)})
+            _send({"raised": _raised(exc), **_session(call, db)})
+
+
+def _session(call: dict[str, Any], db: _Db) -> dict[str, Any]:
+    """The session as the handler left it, for a call that brought one."""
+    return {"session": encode(db.session)} if "session" in call else {}
 
 
 if __name__ == "__main__":

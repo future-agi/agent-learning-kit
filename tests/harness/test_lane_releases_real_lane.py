@@ -45,11 +45,20 @@ CONTRACT = {
     "tools": [
         {"name": "look_up_account", "args": ["account_id"], "arg_types": {"account_id": "str"}, "description": "Find an account."},
         {"name": "suspend_account", "args": ["account_id"], "arg_types": {"account_id": "str"}, "description": "Suspend an account."},
+        {"name": "read_mark", "args": ["account_id"], "arg_types": {"account_id": "str"}, "description": "Read an account's mark."},
     ],
     "tool_entrypoints": [
-        {"tool": name, "mode": "import", "module": "agent", "callable": "_account_status"} for name in ("look_up_account", "suspend_account")
+        *({"tool": name, "mode": "import", "module": "agent", "callable": "_account_status"} for name in ("look_up_account", "suspend_account")),
+        {"tool": "read_mark", "mode": "import", "module": "agent", "callable": "read_mark", "effect": "read"},
     ],
 }
+# The agent's own tool, which needs a package only its venv has (`cowsay`, which the harness lacks), a variable only its
+# process has (`AGENT_ONLY_MARK`) and its own database driver over the lane's `DATABASE_URL`.
+READ_MARK = (
+    "\n\ndef read_mark(account_id: str) -> str:\n"
+    "    import cowsay\n\n"
+    "    return f\"{os.environ['AGENT_ONLY_MARK']}|{cowsay.__name__}|{_account_status(account_id)}\"\n"
+)
 HANDLERS = {
     "look_up_account": (
         "def handle(args, db):\n"
@@ -61,6 +70,13 @@ HANDLERS = {
         "    db.execute('UPDATE accounts SET support_status = ? WHERE account_id = ?', ('suspended', args['account_id']))\n"
         "    return {'account_id': args['account_id'], 'support_status': 'suspended'}\n"
     ),
+    # As the build binds an agent's own tool (`world.tools._binding`).
+    "read_mark": (
+        "from agent import read_mark\n"
+        "from fi.alk.harness.world.runtime import call_agent_tool, settled\n\n"
+        "def handle(args, db):\n"
+        "    return settled(call_agent_tool(read_mark, args, db, state=False))\n"
+    ),
 }
 
 
@@ -70,12 +86,14 @@ def _source(root: Path) -> Path:
     shutil.copytree(EXAMPLE, source)
     compose = (source / "compose.yml").read_text()
     compose = re.sub(r"  cache:\n(?:    .*\n|      .*\n)+?(?=  agent:)", "", compose)
-    compose = compose.replace("      CACHE_URL: redis://cache:6379/2\n", "").replace("      cache:\n        condition: service_healthy\n", "")
+    compose = compose.replace("      CACHE_URL: redis://cache:6379/2\n", "      AGENT_ONLY_MARK: from-the-agents-env\n").replace("      cache:\n        condition: service_healthy\n", "")
     (source / "compose.yml").write_text(compose)
     agent = (source / "agent.py").read_text()
     agent = agent.replace('            pong = _redis_command("PING")\n', '            pong = "PONG"\n')
     agent = agent.replace('    accesses = _redis_command("INCR", f"account-access:{account_id}")\n', '    accesses = "1"\n')
+    agent = agent.replace('\n\nclass Handler(', READ_MARK + '\n\nclass Handler(')
     (source / "agent.py").write_text(agent)
+    (source / "requirements.txt").write_text((source / "requirements.txt").read_text() + "cowsay==6.1\n")
     return source
 
 
@@ -153,7 +171,7 @@ def test_a_built_environment_is_played_on_a_lane_the_real_provider_starts_and_re
         app = FastAPI()
         app.include_router(ors_router(releases))
         client = TestClient(app)
-        assert [tool.name for tool in releases.tools(ENV)] == ["look_up_account", "suspend_account"]
+        assert [tool.name for tool in releases.tools(ENV)] == ["look_up_account", "suspend_account", "read_mark"]
         # The reference, played through the routes, scores 1 and changes the lane's real database.
         sid = _episode(client)
         for name, arguments in (("look_up_account", {"account_id": "ACC-2048"}), ("suspend_account", {"account_id": "ACC-2048"})):
@@ -199,6 +217,31 @@ def test_a_lane_whose_reset_fails_is_re_provisioned_by_the_real_provider_and_ser
         for name, arguments in (("look_up_account", {"account_id": "ACC-2048"}), ("suspend_account", {"account_id": "ACC-2048"})):
             assert json.loads(_call(client, again, name, arguments))["ok"] is True
         assert _reward(client, again) == 1.0
+    finally:
+        releases.close()
+        asyncio.run(lanes.provider.close(work_directory=work))
+
+
+def test_an_agent_tool_that_needs_its_own_venv_and_environment_is_played_through_the_lane(staged, tmp_path):
+    """A sealed handler bound to the agent's own tool runs as the agent's process ran: the agent's venv (where `cowsay`
+    is, and the harness has none), its environment (`AGENT_ONLY_MARK`, `DATABASE_URL` to the lane's world), committed."""
+    import importlib.util
+
+    assert importlib.util.find_spec("cowsay") is None and "AGENT_ONLY_MARK" not in os.environ
+    authoring, source = staged
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "job.json").write_text(json.dumps({"job_id": "real-lane-agent-tool", "runtime": {"cpu_units": 4, "memory_mb": 4096}}))
+    lanes = asyncio.run(provision_lanes(authoring, source, work, instances=1))
+    releases = LaneReleases(authoring, lanes, name=ENV, source=source)
+    try:
+        app = FastAPI()
+        app.include_router(ors_router(releases))
+        client = TestClient(app)
+        sid = _episode(client)
+        answer = json.loads(_call(client, sid, "read_mark", {"account_id": "ACC-2048"}))
+        assert answer["ok"] is True, answer
+        assert "from-the-agents-env|cowsay|active" in json.dumps(answer)
     finally:
         releases.close()
         asyncio.run(lanes.provider.close(work_directory=work))

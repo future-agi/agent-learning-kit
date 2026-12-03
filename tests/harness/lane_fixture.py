@@ -31,7 +31,7 @@ from fi.alk.harness.certification import GenericHarnessArtifactStore
 from fi.alk.harness.contract import AgentContract
 from fi.alk.harness.hosted_entrypoint import ProcessWorldFactory
 from fi.alk.harness.lane_releases import BUNDLE, CERTIFICATIONS, Lanes
-from fi.alk.harness.process_runtime import EnvironmentRuntime, ProcessRuntimeError, RuntimeEndpoint, RuntimeState
+from fi.alk.harness.process_runtime import AgentProcess, EnvironmentRuntime, ProcessRuntimeError, RuntimeEndpoint, RuntimeState
 from fi.alk.harness.proofs import unprovable_entry
 from fi.alk.harness.tool_certification import certify_tool_inventory
 
@@ -305,6 +305,10 @@ class FakeProvider:
 
     async def healthy(self, lane: EnvironmentRuntime, *, work_directory: Path) -> bool:
         return lane.state is RuntimeState.READY
+
+    def agent_process(self, lane: EnvironmentRuntime) -> AgentProcess | None:
+        """The lane's agent as if it ran on the harness's own interpreter: its sealed handlers run in a child as it ran."""
+        return AgentProcess({"PATH": os.environ.get("PATH", ""), "LANG": "C.UTF-8"}, Path.cwd())
 
 
 class LaneSet:

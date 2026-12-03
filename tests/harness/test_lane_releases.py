@@ -9,8 +9,10 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import json
+import os
 import threading
 import time
+from pathlib import Path
 
 import pytest
 from fastapi import FastAPI
@@ -21,7 +23,8 @@ from fi.alk.harness.certification import GenericHarnessArtifactStore
 from fi.alk.harness import lane_releases
 from fi.alk.harness.lane_releases import CERTIFICATIONS, LaneReleases, _Lane
 from fi.alk.harness.ors_adapter import OrsError
-from fi.alk.harness.process_runtime import RuntimeState
+from fi.alk.harness.handler_child import ChildWorld
+from fi.alk.harness.process_runtime import AgentProcess, RuntimeState
 from fi.alk.harness.ors_routes import ors_router
 from fi.alk.harness.proofs import load_shown_proofs, proof_counts
 from fi.alk.harness.releases import ReleaseError
@@ -354,6 +357,42 @@ def test_every_way_an_episode_can_fail_to_open_gives_its_lane_back(built, lane_s
         made.open_episode(ENV, split=None, index=None, task=CANCEL).release()
     finally:
         made.close()
+
+
+@pytest.mark.parametrize("lane_set", [1], indirect=True)
+def test_a_handler_child_that_cannot_start_is_our_failure_told_without_a_secret_and_gives_the_lane_back(
+    built, lane_set, monkeypatch
+):
+    secret = "hunter2-lane-secret"
+    lanes = dataclasses.replace(lane_set.lanes, secrets={"OPENAI_API_KEY": ("target_provider", secret)})
+    made = LaneReleases(built.authoring, lanes, name=ENV, source=built.source, judge=_Judge())
+    try:
+        with monkeypatch.context() as broken:
+            # The agent's directory is gone, and its path carries a value the agent was started with.
+            broken.setattr(
+                lane_set.provider,
+                "agent_process",
+                lambda lane: AgentProcess({"PATH": os.environ["PATH"]}, Path("/nonexistent") / secret),
+            )
+            with pytest.raises(OrsError) as refused:
+                made.open_episode(ENV, split=None, index=None, task=CANCEL)
+        assert (refused.value.status, refused.value.code) == (503, "environment_failed")
+        assert refused.value.headers == {"Retry-After": "5"}
+        assert "its tools could not start" in refused.value.detail and secret not in refused.value.detail
+        # The lane is sound and back in the pool.
+        made.open_episode(ENV, split=None, index=None, task=CANCEL).release()
+    finally:
+        made.close()
+
+
+def test_an_episode_s_sealed_handlers_run_in_a_child_as_the_lane_s_agent_ran(releases):
+    episode = releases.open_episode(ENV, split=None, index=None, task=CANCEL)
+    try:
+        assert isinstance(episode.door.world, ChildWorld)
+        receipt = episode.step(action_id="a", tool="look_up_order", arguments={"order_id": "O-100"})
+        assert receipt.public.ok is True, receipt.public
+    finally:
+        episode.release()
 
 
 @pytest.mark.parametrize("lane_set", [1], indirect=True)

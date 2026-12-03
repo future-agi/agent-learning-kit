@@ -51,6 +51,9 @@ class _Chaos:
         self.in_flight = self.most_in_flight = 0
         self.stuck, self.calm, self.provisions = stuck, False, 0
 
+    def agent_process(self, lane):
+        return None  # no agent process: the lanes' handlers run as they always did here
+
     def _job(self, outcome):
         with self._guard:
             self.in_flight += 1

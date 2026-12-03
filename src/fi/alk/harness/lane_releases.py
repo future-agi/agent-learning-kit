@@ -525,8 +525,19 @@ class LaneReleases(Served):
             set_up(scenario, world)
         except RuntimeError as exc:
             raise TaskUnavailable(f"{task}: {exc}") from exc
-        # Under per-user isolation the handlers, and the agent code they import, run in a child of their own.
-        lease.child = handler_child_at(lanes.bundle, self._source, lanes.work, lane)
+        # The handlers, and the agent code they import, run in a child as the lane's agent process ran: its interpreter
+        # and packages, its environment and secrets. Nothing of the agent's runs in its own process in an episode.
+        agent = None if self._source is None else lanes.provider.agent_process(lane)
+        try:
+            lease.child = handler_child_at(lanes.bundle, self._source, lanes.work, lane, agent)
+        except Exception as exc:  # noqa: BLE001 - a child that cannot start is ours, never the trainer's
+            logger.warning("runtime lane %s: handler child did not start\n%s", lane.runtime_id, self._failure())
+            raise OrsError(
+                503,
+                f"{task}: its tools could not start: {redact(f'{type(exc).__name__}: {exc}', lanes.secrets)}"[:500],
+                code=ENVIRONMENT_FAILED,
+                headers={"Retry-After": str(RETRY_AFTER_SECONDS)},
+            ) from exc
         tools = tool_world(
             lanes.bundle, built.contract, lane, self._source, None if lease.child is None else HandlerChannel(lease.child.sock)
         )

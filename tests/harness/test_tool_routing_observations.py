@@ -793,7 +793,7 @@ def test_under_per_user_isolation_an_import_backed_tool_is_requested_through_its
     world_log = []
 
     class InChild:
-        def __init__(self, *, store, channel, tools, refusal_signature):
+        def __init__(self, *, store, channel, tools, handlers, refusal_signature):
             assert channel is not None
             self.calls = []
 

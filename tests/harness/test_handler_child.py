@@ -7,10 +7,13 @@ authoring probe ever imports the agent's code as the harness.
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import dataclasses
 import io
 import json
 import os
 import pwd
+import shutil
 import socket
 import subprocess
 import sys
@@ -35,11 +38,12 @@ from fi.alk.harness.hosted_scheduler import CallAborted
 from fi.alk.harness.job import HarnessJob
 from fi.alk.harness.privilege import IsolationMode
 from fi.alk.harness.process_runtime import (
+    AgentProcess,
     EnvironmentRuntime,
     RuntimeEndpoint,
     RuntimeState,
 )
-from fi.alk.harness.world.runtime import Call
+from fi.alk.harness.world.runtime import Db, ToolError
 from fi.simulate.runtime.spec import RuntimeIsolation
 
 _DSN = "postgresql://harness:secret@localhost:15432/w0"
@@ -190,15 +194,14 @@ def test_under_isolation_the_handlers_run_as_their_user_and_the_worker_never_get
     assert (kwargs["user"], kwargs["group"]) == (4444, 5555)
     assert kwargs["extra_groups"] == [] and kwargs["umask"] == 0o022
     assert kwargs["start_new_session"] is True
-    # No model credentials and no target secrets reach the child; the DSN arrives on stdin.
-    assert set(kwargs["env"]) <= {"PATH", "HOME", "TMPDIR", "LANG", "PYTHONPATH"}
+    # No model credentials and no target secrets reach the child, and no database address at all: the world's store is
+    # this side's, which the child reaches only by asking.
+    assert set(kwargs["env"]) <= {"PATH", "HOME", "TMPDIR", "LANG"}
     init = json.loads(child["process"].init_file.read_bytes())
-    # The world's own role, never the superuser, and only on stdin.
-    assert init["dsn"] == _WORLD_DSN
-    assert _WORLD_DSN not in json.dumps(kwargs["env"]) + str(child["argv"])
-    # A build without a folder sends the child what it always did.
-    assert set(init) == {"handlers", "tools", "refusal_signature", "dsn", "import_root"}
-    assert "lookup_account" in init["handlers"] and init["import_root"] == str(source)
+    assert init == {"import_paths": [str(source)]}
+    assert _WORLD_DSN not in json.dumps(kwargs["env"]) + str(child["argv"]) + json.dumps(init)
+    # The harness's interpreter, isolated: nothing of `PYTHONPATH`, nothing of the harness imported.
+    assert child["argv"][:3] == [sys.executable, "-I", "-c"]
     # The worker gets the child's socket and the mode, and never the source.
     payload = seen["payload"]
     assert payload["process_isolation"] == "per_user"
@@ -255,17 +258,17 @@ def test_a_worker_under_isolation_never_runs_the_handlers_itself(
     assert result["error"].startswith("chat_worker_refused:") is refused
 
 
-def test_arguments_too_large_to_send_fail_the_call_and_not_the_world():
+def test_arguments_too_large_to_send_are_refused_and_not_the_world_s_failure():
     parent_end, child_end = socket.socketpair()
     try:
-        call = HandlerChannel(parent_end).call(
-            "lookup_account", {"blob": "x" * handler_child.MAX_MESSAGE_BYTES}
-        )
+        with pytest.raises(ToolError, match="invalid_input: tool arguments exceed the handler message limit"):
+            HandlerChannel(parent_end).run(
+                "def handle(args, db):\n    return 1\n",
+                "lookup_account",
+                {"blob": "x" * handler_child.MAX_MESSAGE_BYTES},
+                Db(store=None),
+            )
 
-        assert (call.ok, call.error) == (
-            False,
-            "tool arguments exceed the handler message limit",
-        )
         child_end.setblocking(False)
         with pytest.raises(BlockingIOError):
             child_end.recv(1)  # nothing was sent
@@ -275,23 +278,35 @@ def test_arguments_too_large_to_send_fail_the_call_and_not_the_world():
 
 
 @pytest.mark.parametrize(
-    "reply", [b"[" * 200000, b"not json", b"[1]"], ids=["deep-nesting", "not-json", "not-an-object"]
+    "reply",
+    [b"[" * 200000 + b"\n", b"not json\n", b"[1]\n", b'{"neither": 1}\n', b'{"raised": 1}\n', b"", b"x" * (5 * 1024 * 1024)],
+    ids=["deep-nesting", "not-json", "not-an-object", "no-outcome", "bad-raised", "closed", "oversized"],
 )
 def test_a_reply_the_child_breaks_aborts_the_call_as_the_world_s_failure(reply):
     # The child runs the agent's code, which can write anything on its end of the socket.
     import threading
 
-    from fi.alk.harness.isolated_process import send_message
-
     parent_end, child_end = socket.socketpair()
     child_end.settimeout(10)
-    writer = threading.Thread(target=send_message, args=(child_end, reply), daemon=True)
+
+    def answer():
+        child_end.recv(65536)
+        with contextlib.suppress(OSError):  # an oversized reply is cut off by the parent's refusal
+            child_end.sendall(reply)
+            if not reply:
+                child_end.shutdown(socket.SHUT_WR)
+
+    writer = threading.Thread(target=answer, daemon=True)
     writer.start()
+    channel = HandlerChannel(parent_end)
     try:
         with pytest.raises(CallAborted, match="handler_child_failed") as aborted:
-            HandlerChannel(parent_end).call("lookup_account", {})
+            channel.run("def handle(args, db):\n    return 1\n", "lookup_account", {}, Db(store=None))
 
         assert aborted.value.code == "call_failed"
+        # The two ends no longer agree on what comes next: the channel stays failed.
+        with pytest.raises(CallAborted, match="handler_child_failed"):
+            channel.run("def handle(args, db):\n    return 1\n", "lookup_account", {}, Db(store=None))
     finally:
         parent_end.close()
         writer.join(timeout=10)
@@ -306,10 +321,6 @@ def test_a_sandbox_without_the_handlers_user_fails_closed(
 
     with pytest.raises(CallAborted, match="handler_user_unavailable") as raised:
         start_handler_child(
-            handlers={},
-            tools=[],
-            refusal_signature="",
-            dsn=_DSN,
             source=source,
             work_directory=context.work_directory,
             world_index=0,
@@ -335,10 +346,6 @@ def test_the_handler_child_starts_in_a_leaf_of_its_own_and_the_leaf_goes_with_it
     context, source = _bundle(tmp_path)
 
     child = start_handler_child(
-        handlers={},
-        tools=[],
-        refusal_signature="",
-        dsn=_DSN,
         source=source,
         work_directory=context.work_directory,
         world_index=0,
@@ -352,14 +359,11 @@ def test_the_handler_child_starts_in_a_leaf_of_its_own_and_the_leaf_goes_with_it
 def test_initialization_preserves_partial_writes(tmp_path, monkeypatch, spawned):
     write = os.write
     monkeypatch.setattr(handler_child.os, "write", lambda fd, data: write(fd, data[:7]))
-    child = start_handler_child(
-        handlers={"probe": "a" * 256}, tools=[], refusal_signature="", dsn=_DSN,
-        source=None, work_directory=tmp_path, world_index=0,
-    )
+    source = tmp_path / ("a" * 64)
+    source.mkdir()
+    child = start_handler_child(source=source, work_directory=tmp_path, world_index=0)
     try:
-        assert json.loads(spawned[0]["process"].init_file.read_bytes())["handlers"] == {
-            "probe": "a" * 256
-        }
+        assert json.loads(spawned[0]["process"].init_file.read_bytes()) == {"import_paths": [str(source)]}
     finally:
         child.close()
 
@@ -380,12 +384,11 @@ def test_initialization_failure_releases_resources(tmp_path, monkeypatch, reads_
     if not reads_nothing:
         child.wait(timeout=5)
     monkeypatch.setattr(handler_child.containment, "popen", lambda *a, **kw: (child, leaf))
+    # An init larger than the pipe holds, so a child that reads nothing blocks the write.
+    monkeypatch.setattr(handler_child, "import_paths", lambda root, subfolder="": ["a" * (2 * 1024 * 1024)])
     try:
         with pytest.raises(TimeoutError if reads_nothing else BrokenPipeError):
-            start_handler_child(
-                handlers={"probe": "a" * (2 * 1024 * 1024)}, tools=[], refusal_signature="",
-                dsn=_DSN, source=None, work_directory=tmp_path, world_index=0,
-            )
+            start_handler_child(source=tmp_path, work_directory=tmp_path, world_index=0)
         assert child.returncode is not None
         assert child.stdin.closed
         assert all(end.fileno() == -1 for end in ends)
@@ -436,8 +439,9 @@ def test_a_world_with_a_handler_channel_never_imports_the_agent_code(
     )
 
     class Channel:
-        def call(self, name, arguments):
-            return Call(name=name, arguments=dict(arguments), result={"from": "child"})
+        def run(self, source, name, arguments, db):
+            assert source.startswith(f"from {_AGENT_MODULE} import lookup_account")
+            return {"from": "child"}
 
     world = chat.tool_world(
         context.bundle_dir, contract, _runtime(), source, Channel()
@@ -445,7 +449,7 @@ def test_a_world_with_a_handler_channel_never_imports_the_agent_code(
     call = world.call("lookup_account", {"account_id": "A-1"})
 
     assert isinstance(world, ChildWorld)
-    assert call.result == {"from": "child"} and world.calls == [call]
+    assert call.ok and call.result == {"from": "child"} and world.calls == [call]
     # Checks read the rows as the world's own role: nothing of the world's runs with the harness's rights.
     assert _Store.dsns[-1].dsn() == _WORLD_DSN
     assert _AGENT_MODULE not in sys.modules
@@ -513,14 +517,12 @@ def test_the_authoring_probe_runs_the_handlers_in_the_child_under_isolation(
     assert _AGENT_MODULE not in sys.modules
 
 
-# --- the real boundary (Linux, as root, with a Postgres to talk to: the hosted proof) -----------
+# --- the real boundary ---------------------------------------------------------------------------------------------
 
 
 @pytest.mark.skipif(
-    sys.platform != "linux"
-    or os.geteuid() != 0
-    or not os.environ.get("ALK_TEST_POSTGRES_DSN"),
-    reason="needs Linux, the capabilities to change users and a Postgres",
+    sys.platform != "linux" or os.geteuid() != 0,
+    reason="needs Linux and the capabilities to change users",
 )
 def test_the_handler_child_runs_as_its_user_with_nothing_of_the_harness(per_user):
     try:
@@ -549,68 +551,22 @@ def test_the_handler_child_runs_as_its_user_with_nothing_of_the_harness(per_user
         "        held = type(exc).__name__\n"
         f"    return {{'uid': os.getuid(), 'caps': caps, 'held': held, 'imported': {_AGENT_MODULE}.IMPORTED}}\n"
     )
-    child = start_handler_child(
-        handlers={"probe": handler},
-        tools=[{"name": "probe"}],
-        refusal_signature="",
-        dsn=os.environ["ALK_TEST_POSTGRES_DSN"],
-        source=source,
-        work_directory=tmp_path / "work",
-        world_index=0,
-    )
+    child = start_handler_child(source=source, work_directory=tmp_path / "work", world_index=0)
     try:
-        call = HandlerChannel(child.sock).call("probe", {})
+        result = HandlerChannel(child.sock).run(handler, "probe", {}, Db(store=None))
     finally:
         child.close()
 
-    assert call.ok, call.error
-    assert call.result["uid"] == user.pw_uid
-    assert "CapEff:\t0000000000000000" in call.result["caps"]
-    assert ["Groups:"] in [line.split() for line in call.result["caps"]]
-    assert call.result["held"] == "PermissionError"
-    assert call.result["imported"] is True
+    assert result["uid"] == user.pw_uid
+    assert "CapEff:\t0000000000000000" in result["caps"]
+    assert ["Groups:"] in [line.split() for line in result["caps"]]
+    assert result["held"] == "PermissionError"
+    assert result["imported"] is True
     assert _AGENT_MODULE not in sys.modules
 
 
-def test_the_child_puts_the_agents_folder_on_the_path_as_the_worker_does(monkeypatch):
-    # A folder build imports its own modules by flat name; the child reaches the folder too.
-    reached: list[tuple[str, str]] = []
-    monkeypatch.setattr(
-        handler_child.GeneratedWorld,
-        "reach",
-        lambda self, root, subfolder="": reached.append((root, subfolder)),
-    )
-    monkeypatch.setattr(handler_child, "serve", lambda sock, world: None)
-    monkeypatch.setattr(
-        chat, "_HostedToolStore", lambda dsn: SimpleNamespace(key="store", start=lambda: None)
-    )
-    parent, child = socket.socketpair()
-    try:
-        monkeypatch.setattr(sys, "argv", ["handler_child", str(child.fileno())])
-        monkeypatch.setattr(
-            sys,
-            "stdin",
-            io.StringIO(
-                json.dumps({"dsn": "x", "import_root": "/src", "import_subfolder": "agents/a"})
-            ),
-        )
-        handler_child.main()
-    finally:
-        parent.close()
-
-    assert reached == [("/src", "agents/a")]
-
-
-def test_under_isolation_a_folder_build_s_handler_imports_its_sibling_by_flat_name(
-    per_user, tmp_path, monkeypatch, spawned
-):
-    # Both halves at once: the conversation sends the child the contract's folder, and the
-    # child, fed what was sent, runs a handler whose module imports a sibling by flat name.
-    import threading
-
-    monkeypatch.setattr(sys, "path", list(sys.path))
-    monkeypatch.setattr(sys, "modules", dict(sys.modules))
-    context, source = _bundle(tmp_path)
+def _folder_source(tmp_path: Path) -> tuple[Path, Path]:
+    source = tmp_path / "source"
     folder = source / "agents" / "a"
     folder.mkdir(parents=True)
     (folder / "flat_tools_th_handler_child.py").write_text(
@@ -619,6 +575,34 @@ def test_under_isolation_a_folder_build_s_handler_imports_its_sibling_by_flat_na
         "    return {'account_id': account_id, 'from': flat_sibling_th_handler_child.MARK}\n"
     )
     (folder / "flat_sibling_th_handler_child.py").write_text("MARK = 'sibling'\n")
+    return source, folder
+
+
+_FLAT_HANDLER = (
+    "from flat_tools_th_handler_child import lookup_account\n\n"
+    "def handle(args, db):\n"
+    "    return lookup_account(**args)\n"
+)
+
+
+def test_the_child_imports_the_agents_folder_by_flat_name_as_the_worker_does(tmp_path):
+    # A folder build imports its own modules by flat name; the child reaches the folder too.
+    source, _folder = _folder_source(tmp_path)
+    child = start_handler_child(source=source, work_directory=tmp_path / "work", world_index=0, subfolder="agents/a")
+    try:
+        value = HandlerChannel(child.sock).run(_FLAT_HANDLER, "lookup_account", {"account_id": "7"}, Db(store=None))
+    finally:
+        child.close()
+
+    assert value == {"account_id": "7", "from": "sibling"}
+    assert "flat_sibling_th_handler_child" not in sys.modules
+
+
+def test_under_isolation_a_folder_build_s_child_is_sent_the_folder_first(per_user, tmp_path, monkeypatch, spawned):
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    context, _ = _bundle(tmp_path)
+    source, folder = _folder_source(tmp_path / "folder-build")
+    context = dataclasses.replace(context, source_directory=source)
     (context.bundle_dir / "contract.json").write_text(
         json.dumps(
             {
@@ -626,42 +610,129 @@ def test_under_isolation_a_folder_build_s_handler_imports_its_sibling_by_flat_na
                 "one_liner": "Looks up accounts",
                 "modality": "chat",
                 "tools": [{"name": "lookup_account", "args": ["account_id"]}],
-                "runtime": {
-                    "language": "python",
-                    "workdir": "agents/a",
-                    "source_subfolder": "agents/a",
-                },
+                "runtime": {"language": "python", "workdir": "agents/a", "source_subfolder": "agents/a"},
             }
         )
     )
-    (context.bundle_dir / "handlers" / "lookup_account.py").write_text(
-        "from flat_tools_th_handler_child import lookup_account\n\n"
-        "def handle(args, db):\n"
-        "    return lookup_account(**args)\n"
-    )
+    (context.bundle_dir / "handlers" / "lookup_account.py").write_text(_FLAT_HANDLER)
     monkeypatch.setenv("AGENTCC_API_KEY", "model-key")
 
     _run_chat(context, monkeypatch)
 
     init = json.loads(spawned[0]["process"].init_file.read_bytes())
-    assert init["import_subfolder"] == "agents/a"
-    # The child, as the spawned process runs it (the switch to its user aside), fed that init.
-    monkeypatch.setattr(
-        chat,
-        "_HostedToolStore",
-        lambda dsn: SimpleNamespace(key="store", start=lambda: None, stop=lambda: None),
-    )
-    parent, child = socket.socketpair()
-    monkeypatch.setattr(sys, "argv", ["handler_child", str(child.fileno())])
-    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(init)))
-    thread = threading.Thread(target=handler_child.main, daemon=True)
-    thread.start()
+    assert init["import_paths"] == [str(folder), str(source)]
+
+
+class _Rows:
+    """A world's store with one table: what the handlers' `db` reads through this side."""
+
+    key = "rows"
+
+    def __init__(self) -> None:
+        self.asked: list[tuple[str, list]] = []
+
+    def start(self) -> None:
+        return None
+
+    def query(self, sql, params=()):
+        self.asked.append((sql, list(params)))
+        return [{"account_id": "A-1", "status": "active"}] if list(params) == ["A-1"] else []
+
+
+_WORLD_HANDLERS = {
+    "lookup_account": (
+        "def handle(args, db):\n"
+        "    rows = db.query('SELECT * FROM accounts WHERE account_id = ?', (args['account_id'],))\n"
+        "    if not rows:\n"
+        "        raise ToolError('no such account', category='not_found')\n"
+        "    return rows[0]\n"
+    ),
+    "remember": (
+        "from fi.alk.harness.world.runtime import call_agent_tool, settled\n\n"
+        "def remember(key, value, tool_context):\n"
+        "    tool_context.state[key] = value\n"
+        "    return {'kept': sorted(tool_context.state)}\n\n"
+        "def handle(args, db):\n"
+        "    return settled(call_agent_tool(remember, args, db, state=False))\n"
+    ),
+    "crash": "def handle(args, db):\n    raise TypeError(\"'StructuredTool' object is not callable\")\n",
+}
+
+
+def test_a_child_world_reads_this_side_s_store_keeps_its_session_and_classifies_each_outcome_here(tmp_path):
+    store = _Rows()
+    child = start_handler_child(source=None, work_directory=tmp_path, world_index=0)
     try:
-        call = HandlerChannel(parent).call("lookup_account", {"account_id": "7"})
+        world = ChildWorld(
+            store=store,
+            channel=HandlerChannel(child.sock),
+            tools=[{"name": name} for name in _WORLD_HANDLERS],
+            handlers=_WORLD_HANDLERS,
+            refusal_signature="",
+        )
+        found = world.call("lookup_account", {"account_id": "A-1"})
+        missing = world.call("lookup_account", {"account_id": "A-9"})
+        world.call("remember", {"key": "city", "value": "Lisbon"})
+        kept = world.call("remember", {"key": "date", "value": "May"})
+        crashed = world.call("crash", {})
     finally:
-        parent.close()
-        thread.join(10)
+        child.close()
 
-    assert call.ok, call.error
-    assert call.result == {"account_id": "7", "from": "sibling"}
+    assert found.ok and found.result == {"account_id": "A-1", "status": "active"}
+    assert store.asked[0] == ("SELECT * FROM accounts WHERE account_id = ?", ["A-1"])
+    # A refusal is the world saying no, with its category, as in process.
+    assert (missing.ok, missing.refused, missing.refusal_code) == (False, True, "world_rule")
+    assert missing.error == "not_found: no such account"
+    # ADK's `tool_context.state` is the world's session, carried across calls.
+    assert kept.result == {"kept": ["city", "date"]}
+    assert world.session == {"city": "Lisbon", "date": "May"}
+    # Anything else the handler raised is the world falling over, never a refusal.
+    assert (crashed.ok, crashed.refused) == (False, False) and crashed.error.startswith("TypeError")
+    assert world.calls == [found, missing, world.calls[2], kept, crashed]
 
+
+@pytest.mark.skipif(shutil.which("uv") is None, reason="needs uv to make the agent's own venv")
+def test_with_the_agent_s_process_named_the_child_runs_its_interpreter_environment_and_directory(tmp_path):
+    """The agent's packages are in its own venv, on an interpreter the harness does not run, and what its code reads from
+    the environment is in its process's alone: a sealed handler gets all of it, and the harness none."""
+    import importlib.util
+
+    venv = tmp_path / "agent-venv"
+    made = subprocess.run(["uv", "venv", "--python", "3.11", str(venv)], capture_output=True, text=True)
+    if made.returncode != 0:
+        pytest.skip(f"no Python 3.11 for uv: {made.stderr[-200:]}")
+    site = next(venv.glob("lib/python*/site-packages"))
+    (site / "agent_only_th_handler_child.py").write_text("MARK = 'from the agent venv'\n")
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "agent_tools_venv_th.py").write_text(
+        "import os, sys\n"
+        "import agent_only_th_handler_child\n\n"
+        "def read_mark(account_id):\n"
+        "    return {'package': agent_only_th_handler_child.MARK, 'env': os.environ['AGENT_ONLY_TH'],\n"
+        "            'python': list(sys.version_info[:2]), 'cwd': os.getcwd(), 'account_id': account_id}\n"
+    )
+    handler = (
+        "from agent_tools_venv_th import read_mark\n"
+        "from fi.alk.harness.world.runtime import call_agent_tool, settled\n\n"
+        "def handle(args, db):\n"
+        "    return settled(call_agent_tool(read_mark, args, db, state=False))\n"
+    )
+    directory = tmp_path / "agent-cwd"
+    directory.mkdir()
+    agent = AgentProcess({"PATH": f"{venv / 'bin'}{os.pathsep}{os.environ['PATH']}", "AGENT_ONLY_TH": "agent-env"}, directory)
+    child = start_handler_child(source=source, work_directory=tmp_path / "work", world_index=0, agent=agent)
+    try:
+        value = HandlerChannel(child.sock).run(handler, "read_mark", {"account_id": "A-1"}, Db(store=None))
+    finally:
+        child.close()
+
+    assert value == {
+        "package": "from the agent venv",
+        "env": "agent-env",
+        "python": [3, 11],
+        "cwd": os.path.realpath(directory),
+        "account_id": "A-1",
+    }
+    assert "AGENT_ONLY_TH" not in os.environ and sys.version_info[:2] != (3, 11)
+    assert importlib.util.find_spec("agent_only_th_handler_child") is None
