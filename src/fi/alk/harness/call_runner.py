@@ -1675,7 +1675,7 @@ def trial_state_changes(
     entries: dict[str, dict[str, Any]] = {}
     chosen = _ChosenActions(decisions)
     for row in log:
-        if is_pre_run(row.get("idempotency_key")):
+        if is_pre_run(row):
             # Written before the run: the trial's starting point, not a change made during it.
             continue
         if _unrecorded(row):
@@ -1839,7 +1839,7 @@ def trial_shared_record_fields(
     key_columns = set(keys)
     named: dict[str, dict[str, Any]] = {}
     for row in log:
-        if is_pre_run(row.get("idempotency_key")):
+        if is_pre_run(row):
             continue
         # As in `trial_state_changes`: the door writes actor_id "agent" for every agent-side row, workers included.
         who = str(row.get("actor_id") or AGENT)
@@ -1904,7 +1904,7 @@ def duplicate_commits(log: Sequence[Mapping[str, Any]], solution: Sequence[Any] 
         row
         for row in log
         if (row.get("actor_id") or AGENT) == AGENT
-        and not is_pre_run(row.get("idempotency_key"))
+        and not is_pre_run(row)
         and not is_read(row)
         and is_committed(row)
     ]
@@ -1978,7 +1978,7 @@ def approvals(log: list[dict[str, Any]], decisions: Sequence[dict[str, Any]] = (
     rows = [
         row
         for row in log
-        if not is_pre_run(row.get("idempotency_key")) and is_attempt(row)
+        if not is_pre_run(row) and is_attempt(row)
     ]
     # Each actor's actions as it chose them, in order: what says the verdict its logged row carries.
     sent_by: dict[str, list[dict[str, Any]]] = {}
@@ -2122,7 +2122,7 @@ def _agent_marks(
     rows = iter(
         row
         for row in log
-        if (row.get("actor_id") or AGENT) == AGENT and not is_pre_run(row.get("idempotency_key")) and is_attempt(row)
+        if (row.get("actor_id") or AGENT) == AGENT and not is_pre_run(row) and is_attempt(row)
     )
     marks = []
     for call in calls:

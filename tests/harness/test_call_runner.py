@@ -4337,7 +4337,7 @@ def test_a_record_one_participant_touched_is_not_shared() -> None:
 
 def test_write_comes_from_contract_effects_and_unknown_is_null() -> None:
     log = [
-        {**_row("issue_refund", "order_lookup", order_id="1"), "idempotency_key": "seed:h0"},
+        {**_row("issue_refund", order_id="1"), "actor_id": "priya", "idempotency_key": "t:priya:h0"},
         _row("issue_refund", "order_lookup", order_id="1"),
         _row("list_refunds", "refund", order_id="1"),
         _row("unknown_tool", "refund", order_id="1"),
@@ -4980,17 +4980,21 @@ def test_a_voice_trial_whose_in_process_tool_ran_past_a_door_that_went_down_miss
     assert "1 of the agent's calls ran without the world's door recording them" in outcome.missing_evidence["tool_calls"]
 
 
-def test_each_call_is_paired_with_its_own_row_past_a_door_mark_and_a_row_from_before_the_run(monkeypatch):
+def test_each_call_is_paired_with_its_own_row_past_a_door_mark_and_an_actor_s_row_whatever_key_the_agent_sent(
+    monkeypatch,
+):
     from types import SimpleNamespace
 
     from fi.alk.harness.world_door import EVIDENCE_INCOMPLETE
 
     log = [
-        {"name": "issue_refund", "actor_id": "agent", "action_id": "seed", "idempotency_key": "t:agent:h0",
+        {"name": "issue_refund", "actor_id": "priya", "action_id": "seed", "idempotency_key": "t:priya:h0",
          "outcome": "committed"},
         {"name": "issue_refund", "actor_id": "agent", "action_id": "mark", "refusal_code": EVIDENCE_INCOMPLETE,
          "outcome": "unrecorded"},
-        {"name": "issue_refund", "actor_id": "agent", "action_id": "a1", "outcome": "committed"},
+        # The agent's own key, shaped like a pre-run one: still the agent's row.
+        {"name": "issue_refund", "actor_id": "agent", "action_id": "a1", "idempotency_key": "r:h1",
+         "outcome": "committed"},
         {"name": "issue_refund", "actor_id": "agent", "action_id": "a2", "outcome": "refused"},
     ]
     monkeypatch.setattr(cr, "_find_postgres_endpoint", lambda runtime: SimpleNamespace(address="dsn"))
@@ -5010,6 +5014,78 @@ def test_a_retry_whose_flag_is_true_where_the_first_had_1_is_another_write():
         _logged("issue_refund", {"order": 7, "notify": True}),
     ]
     assert duplicate_commits(log) == []
+
+
+def test_an_agent_key_shaped_like_a_pre_run_key_is_still_graded_as_the_agent_s_write():
+    from fi.alk.harness.actor_dispatch import ActorDispatcher
+    from fi.alk.harness.call_runner import duplicate_commits, trial_state_changes
+    from fi.alk.harness.world.handler_child import committed_writes, repeated_commits
+    from fi.alk.harness.world_door import DictRoster, Executed, MemoryLog, ToolCall, WorldDoor, is_pre_run
+
+    class _Refunds:
+        def run(self, call):
+            return Executed(200, {"refund": 1})
+
+    class _Log:
+        def __init__(self, rows):
+            self.rows = rows
+
+        def events(self, actor_id=None, outcome=None):
+            return [
+                row
+                for row in self.rows
+                if (actor_id is None or (row.get("actor_id") or "agent") == actor_id)
+                and (outcome is None or row.get("outcome") == outcome)
+            ]
+
+    log = MemoryLog()
+    door = WorldDoor(
+        _Refunds(),
+        log,
+        DictRoster({"manager": {"permitted_actions": ["orders.refund"], "on_behalf_of": None}}),
+        faults=lambda: [{"action": "orders.refund", "mode": "timeout_after_commit", "on_call": 1, "delay_seconds": 0}],
+    )
+    # The agent sends its own Idempotency-Key: each of these ends in `:h` and a number, and each is new, so all commit.
+    for key in ("x:h3", "r:h1", "r:h2"):
+        door.enter(ToolCall(action="orders.refund", name="refund", arguments={"order": 7}, key=key))
+    # A pre-run session's message: an actor's row under the history key the dispatcher gives it.
+    door.enter(ToolCall(action="orders.refund", name="refund", arguments={"order": 7}, actor="manager", key="t:manager:h1"))
+    rows = log.rows()
+    agent = [row for row in rows if row["actor_id"] == "agent"]
+    [history] = [row for row in rows if row["actor_id"] == "manager"]
+    assert [row["outcome"] for row in agent] == ["committed"] * 3 and agent[0]["error"] == "response_lost"
+    assert history["outcome"] == "committed" and is_pre_run(history)
+    assert not any(is_pre_run(row) for row in agent)
+
+    # The check helpers see both later commits as repeats, and every write the agent made.
+    world = _Log(rows)
+    assert [one["later_action_id"] for one in repeated_commits(world)] == [row["action_id"] for row in agent[1:]]
+    assert [one["action_id"] for one in committed_writes(world)] == [row["action_id"] for row in agent]
+    # The scenario's duplicate rule finds both retries after the lost answer.
+    assert [one["repeat_action_id"] for one in duplicate_commits(rows)] == [row["action_id"] for row in agent[1:]]
+    # The agent's line counts all three; the pre-run message is the trial's starting point, on no one's line.
+    changes = trial_state_changes(rows, {})
+    assert [one["who"] for one in changes] == ["agent"] and changes[0]["committed"] == 3
+    # Actors' triggers see every agent row and never the pre-run one.
+    assert [row["action_id"] for row in ActorDispatcher._agent_rows(rows)] == [row["action_id"] for row in agent]
+
+
+@pytest.mark.parametrize(
+    "actor, key, pre_run",
+    [
+        ("priya", "t:priya:h1", True),
+        ("h", "t:h:h12", True),
+        ("agent", "r:h1", False),
+        (None, "r:h1", False),
+        ("agent", "t:priya:h1", False),
+        ("priya", "t:hr_manager:h1", False),
+    ],
+)
+def test_only_an_actor_s_row_under_its_own_history_key_is_from_before_the_run(actor, key, pre_run):
+    from fi.alk.harness.world_door import is_pre_run
+
+    # The agent picks its own key, so no key it sends makes its row history; nor does another actor's key.
+    assert is_pre_run({"actor_id": actor, "idempotency_key": key}) is pre_run
 
 
 def test_a_voice_trial_writes_a_fault_named_by_its_tool_as_that_tool_s_route_action(tmp_path, monkeypatch) -> None:
