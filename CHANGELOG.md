@@ -4,6 +4,14 @@ All notable release changes for Agent Learning Kit are tracked here.
 
 ## Unreleased
 
+- A hosted chat conversation whose lease the platform refuses (HTTP 401: expired, inactive or invalid) now ends
+  instead of calling the conversation endpoints again. Before, a turn kept polling for commands every half second
+  and the activity and event streams kept posting, each refused, until the process was stopped. The client logs the
+  refusal once and sends no further request, including a call that was already waiting to retry or a workspace
+  checkpoint that was being packed; the running turn is stopped, events still queued for it are dropped quietly,
+  and the process exits with the error.
+  `ConversationLeaseEnded` (in `fi.alk.harness.hosted_conversation`) is raised for it and is a
+  `ConversationTransportError` with `status` 401, so existing handlers still catch it.
 - Hosted Vapi and Retell runs keep their clones' tool and webhook URLs working for the whole attempt. The
   guest asked the platform for a public URL lasting a fixed 2 hours, and a clone keeps that URL for the run,
   so tool calls and webhooks failed in attempts that ran longer. It now asks for the rest of the attempt
