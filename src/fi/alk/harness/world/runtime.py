@@ -755,17 +755,13 @@ class GeneratedWorld(EnvironmentAdapter):
         """Run one tool's handler: its value, or what it raised. Where it runs is the world's business (in process, in
         the isolated child for an environment's own handlers, in a handler child for an agent's); what the outcome
         means is `_call`'s."""
+        from .handler_child import run_handler as run_in_process
         from .handler_host import isolation_mode, run_handler
 
         mode = isolation_mode() if self.isolated else None
         if mode is not None:
             return run_handler(self.handlers[name], name, args, db, mode=mode)
-        namespace: dict[str, Any] = {"ToolError": ToolError, "json": json}
-        exec(compile(self.handlers[name], f"<handler:{name}>", "exec"), namespace)
-        handle = namespace.get("handle")
-        if not callable(handle):
-            raise RuntimeError("handler defines no handle(args, db)")
-        return handle(args, db)
+        return run_in_process(self.handlers[name], name, args, db, refusal=ToolError)
 
     def _refused_by_value(self, value: Any) -> bool:
         """Whether a returned value is this agent's way of saying no.

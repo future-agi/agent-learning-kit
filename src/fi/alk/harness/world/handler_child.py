@@ -12,6 +12,17 @@ The same program runs an agent's sealed handlers (`fi.alk.harness.handler_child`
 interpreter: then it is given a socket's descriptor as its argument and the agent's import paths on stdin, talks over
 that socket, and stands in for `fi.alk.harness.world.runtime`, which the sealed handlers import and which the agent's
 interpreter does not have.
+
+A LiveKit agent's tools are methods of its `Agent` subclass that LiveKit calls during a live call, with `self` a running
+agent and a `RunContext`. An episode has no live call, so a sealed handler gets stand-ins (`_Episode`, `_RunContext`):
+constructing the tool-owning class gives one instance per episode, its constructor's userdata parameter filled; a
+context parameter gets `.userdata` (the agent's declared userdata type, built with no arguments or by a zero-argument
+function of its module returning one), `.session` (`.userdata`, no-op `say()` and `generate_reply()`),
+`.speech_handle` (never interrupted) and a no-op `disallow_interruptions()`. The instance's attributes and the userdata
+ride in the world's session between calls, so they persist within an episode, start fresh in the next and go back with
+the world's checkpoints. Nothing else of a live call exists here (audio, the room, the job context, a running session
+or workflow task): a tool that reaches for it fails the call as `OfflineUnsupported`, the world's failure, never the
+model's.
 """
 
 from __future__ import annotations
@@ -19,6 +30,7 @@ from __future__ import annotations
 import re
 import base64
 import contextlib
+import contextvars
 import datetime
 import decimal
 import inspect
@@ -185,6 +197,13 @@ def call_agent_tool(fn: Any, args: Mapping[str, Any], db: Any, *, state: bool = 
     # An object that cannot be called but carries the function it wraps (ADK's FunctionTool).
     if not callable(fn) and callable(getattr(fn, "func", None)):
         fn = fn.func
+    episode = _EPISODE.get() or _Episode("", {})
+    registered = getattr(getattr(fn, "__self__", None), "tools", None)
+    if not _is_livekit_tool(fn) and isinstance(registered, (list, tuple)):
+        # A method that builds a tool (`build_order_tool(items)`) is bound in place of the tool its agent registered.
+        fn = next((one for one in registered if _is_livekit_tool(one) and _tool_name(one) == episode.tool), fn)
+    if _is_livekit_tool(fn):
+        return _bound_call(fn, **_with_context(fn, arguments, episode))
     if state:
         return _bound_call(fn, db.state, **arguments)
     try:
@@ -236,6 +255,287 @@ def _bound_call(fn: Any, *args: Any, **kwargs: Any) -> Any:
         if unbound.__traceback__ is not None and unbound.__traceback__.tb_next is None:
             raise ToolError(f"the arguments do not fit the tool: {unbound}", category="invalid_input") from None
         raise
+
+
+# -- a LiveKit agent's tools without a live call (see the module's docstring) ----------------------------------------
+
+# Where the episode's framework objects ride in the world's session: pickled here, carried by the parent as bytes.
+_AGENT_KEY = "__alk_agent_episode__"
+_UNSET = object()
+
+
+class OfflineUnsupported(Exception):
+    """A tool reached for what only a live call has. The world's failure, never the model's; named without `Error` so
+    no refusal signature can claim it (`runtime._is_refusal`)."""
+
+
+def run_handler(source: str, name: str, args: Any, db: Any, *, refusal: type[Exception] = ToolError) -> Any:
+    """`handle(args, db)` of a handler's source, with `refusal` its `ToolError`. A class whose LiveKit tools it calls is
+    constructed once per episode (`_Episode`), which the world's session carries from call to call."""
+    import pickle
+
+    namespace: dict[str, Any] = {"ToolError": refusal, "json": json}
+    exec(compile(source, f"<handler:{name}>", "exec"), namespace)  # noqa: S102 - running it is what this is for
+    handle = namespace.get("handle")
+    if not callable(handle):
+        # The same error the world raises in process, so the outcome reads the same.
+        raise RuntimeError("handler defines no handle(args, db)")  # noqa: TRY004
+    held = db.session.get(_AGENT_KEY)
+    episode = _Episode(name, pickle.loads(held) if isinstance(held, bytes) else {})  # noqa: S301 - our own
+    for key, value in list(namespace.items()):
+        if isinstance(value, type) and any(_is_livekit_tool(one) for kind in value.__mro__ for one in vars(kind).values()):
+            namespace[key] = _Constructed(value, episode)
+    current = _EPISODE.set(episode)
+    try:
+        return handle(args, db)
+    finally:
+        _EPISODE.reset(current)
+        if episode.used:
+            db.session[_AGENT_KEY] = episode.dump()
+
+
+class _Episode:
+    """What a LiveKit session keeps for its agent between tool calls: the userdata, and each tool-owning instance's
+    attributes (those that pickle; the rest are as its constructor makes them)."""
+
+    def __init__(self, tool: str, held: Mapping[str, Any]) -> None:
+        self.tool = tool
+        self.userdata = held.get("userdata", _UNSET)
+        self.attributes: dict[str, dict[str, Any]] = dict(held.get("attributes") or {})
+        self.instances: dict[str, Any] = {}
+        # The userdata type the constructed classes' tools declare, for a context annotated without one.
+        self.kind: type | None = None
+        self.used = bool(held)
+
+    def build(self, kind: type, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
+        key = f"{kind.__module__}.{kind.__qualname__}"
+        if key not in self.instances:
+            self.kind = self.kind or _userdata_type(kind)
+            instance = kind(*args, **self._constructor_arguments(kind, args, kwargs))
+            instance.__dict__.update(self.attributes.get(key, {}))
+            self.instances[key], self.used = instance, True
+        return self.instances[key]
+
+    def _constructor_arguments(self, kind: type, args: tuple[Any, ...], kwargs: dict[str, Any]) -> dict[str, Any]:
+        """The handler's arguments, with a userdata parameter it left out filled: LiveKit agents are built in the
+        session's entrypoint, from what it holds."""
+        try:
+            signature = inspect.signature(kind)
+            given = signature.bind_partial(*args, **kwargs).arguments
+        except (TypeError, ValueError):
+            return kwargs
+        userdata = self.kind
+        filled = dict(kwargs)
+        left = []
+        for one in signature.parameters.values():
+            if one.name in given or one.default is not one.empty or one.kind in (one.VAR_POSITIONAL, one.VAR_KEYWORD):
+                continue
+            if one.name == "userdata" or (userdata is not None and _resolved(one.annotation, kind.__init__) is userdata):
+                filled[one.name] = self.userdata_of(userdata)
+            else:
+                left.append(one.name)
+        if left:
+            raise OfflineUnsupported(
+                f"{kind.__name__} cannot be constructed without a live call: it needs {', '.join(left)}, which the "
+                "binding does not give and no userdata provides"
+            )
+        return filled
+
+    def userdata_of(self, kind: type | None) -> Any:
+        if self.userdata is _UNSET:
+            built = _new_userdata(kind)
+            if isinstance(built, _Offline):
+                return built  # nothing to keep: every use of it fails
+            self.userdata, self.used = built, True
+        return self.userdata
+
+    def dump(self) -> bytes:
+        import pickle
+
+        attributes = dict(self.attributes)
+        for key, instance in self.instances.items():
+            attributes[key] = {name: value for name, value in vars(instance).items() if _pickles(value)}
+        held: dict[str, Any] = {"attributes": attributes}
+        if self.userdata is not _UNSET:
+            held["userdata"] = self.userdata
+        try:
+            return pickle.dumps(held)
+        except Exception as exc:  # noqa: BLE001 - whatever the agent's userdata holds
+            raise OfflineUnsupported(
+                f"the agent's userdata ({type(self.userdata).__name__}) cannot be kept between calls: {exc}"
+            ) from None
+
+
+# The episode of the handler running now on this thread (`run_handler`); None outside one.
+_EPISODE: contextvars.ContextVar[_Episode | None] = contextvars.ContextVar("alk_episode", default=None)
+
+
+class _Constructed:
+    """A tool-owning class as a sealed handler names it: calling it gives the episode's instance."""
+
+    def __init__(self, kind: type, episode: _Episode) -> None:
+        self._kind, self._episode = kind, episode
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        return self._episode.build(self._kind, args, kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._kind, name)
+
+
+class _Offline:
+    """Something of a live call's: reading what is not stood in for fails the call as ours."""
+
+    def __init__(self, what: str, why: str = "needs a live call, which an RL episode does not have") -> None:
+        self._what, self._why = what, why
+
+    def __getattr__(self, name: str) -> Any:
+        if name.startswith("__"):
+            raise AttributeError(name)
+        raise OfflineUnsupported(f"{self._what}.{name} {self._why}")
+
+
+class _SpeechHandle(_Offline):
+    interrupted = False
+    allow_interruptions = False
+
+    def done(self) -> bool:
+        return True
+
+    async def wait_for_playout(self) -> None:
+        return None
+
+
+class _Session(_Offline):
+    def __init__(self, userdata: Any) -> None:
+        super().__init__("session")
+        self.userdata = userdata
+
+    def say(self, *_args: Any, **_kwargs: Any) -> _SpeechHandle:
+        return _SpeechHandle("session.say()")
+
+    def generate_reply(self, *_args: Any, **_kwargs: Any) -> _SpeechHandle:
+        return _SpeechHandle("session.generate_reply()")
+
+
+class _RunContext(_Offline):
+    def __init__(self, userdata: Any) -> None:
+        super().__init__("ctx")
+        self.session = _Session(userdata)
+        self.speech_handle = _SpeechHandle("ctx.speech_handle")
+
+    @property
+    def userdata(self) -> Any:
+        return self.session.userdata
+
+    def disallow_interruptions(self) -> None:
+        return None
+
+    async def wait_for_playout(self) -> None:
+        return None
+
+
+def _is_livekit_tool(value: Any) -> bool:
+    return hasattr(value, "__livekit_tool_info") or hasattr(value, "__livekit_raw_tool_info")
+
+
+def _tool_name(tool: Any) -> str | None:
+    info = getattr(tool, "info", None) or getattr(tool, "__livekit_tool_info", None) or getattr(tool, "__livekit_raw_tool_info", None)
+    return getattr(info, "name", None)
+
+
+def _resolved(annotation: Any, owner: Any) -> Any:
+    """An annotation as its module reads it: a string one (`from __future__ import annotations`) evaluated there."""
+    if not isinstance(annotation, str):
+        return annotation
+    try:
+        return eval(annotation, getattr(inspect.unwrap(owner), "__globals__", {}))  # noqa: S307 - the agent's own
+    except Exception:  # noqa: BLE001 - a name its module imports only for type checking
+        return None
+
+
+def _is_context(annotation: Any) -> bool:
+    shown = annotation if isinstance(annotation, str) else getattr(annotation, "__name__", None) or repr(annotation)
+    return "RunContext" in shown
+
+
+def _context_userdata(annotation: Any, owner: Any) -> type | None:
+    """`Userdata` of a `RunContext[Userdata]` annotation."""
+    import typing
+
+    if not _is_context(annotation):
+        return None
+    found = typing.get_args(_resolved(annotation, owner))
+    return found[0] if found and isinstance(found[0], type) else None
+
+
+def _userdata_type(kind: type) -> type | None:
+    """The userdata type the class's tools declare on their context."""
+    for owner in kind.__mro__:
+        for one in vars(owner).values():
+            if not _is_livekit_tool(one):
+                continue
+            function = inspect.unwrap(one)
+            try:
+                parameters = inspect.signature(function).parameters.values()
+            except (TypeError, ValueError):
+                continue
+            for parameter in parameters:
+                if (found := _context_userdata(parameter.annotation, function)) is not None:
+                    return found
+    return None
+
+
+def _new_userdata(kind: type | None) -> Any:
+    """A fresh userdata: of no declared type a bag the tools fill; else the type built with no arguments, or by a
+    zero-argument function of its module that returns one."""
+    from types import SimpleNamespace
+
+    if kind is None:
+        return SimpleNamespace()
+    try:
+        return kind()
+    except TypeError:
+        pass
+    module = sys.modules.get(kind.__module__)
+    for value in vars(module).values() if module is not None else ():
+        if not inspect.isfunction(value) or value.__module__ != kind.__module__:
+            continue
+        signature = inspect.signature(value)
+        required = [one for one in signature.parameters.values() if one.default is one.empty]
+        if not required and _resolved(signature.return_annotation, value) is kind:
+            return settled(value())
+    return _Offline(
+        "ctx.userdata",
+        f"is unavailable: the agent's userdata {kind.__name__} needs arguments to be built, and its module has no "
+        "zero-argument function returning one",
+    )
+
+
+def _with_context(tool: Any, arguments: dict[str, Any], episode: _Episode) -> dict[str, Any]:
+    """The arguments as LiveKit passes them: a raw-schema tool's under `raw_arguments`, and a context stand-in for its
+    `RunContext` parameter."""
+    if hasattr(tool, "__livekit_raw_tool_info"):
+        arguments = {"raw_arguments": arguments}
+    try:
+        parameters = inspect.signature(tool).parameters.values()
+    except (TypeError, ValueError):
+        return arguments
+    for one in parameters:
+        if one.name not in arguments and (_is_context(one.annotation) or one.name in ("ctx", "context")):
+            kind = _context_userdata(one.annotation, tool) or episode.kind
+            arguments[one.name] = _RunContext(episode.userdata_of(kind))
+    return arguments
+
+
+def _pickles(value: Any) -> bool:
+    import pickle
+
+    try:
+        pickle.dumps(value)
+    except Exception:  # noqa: BLE001 - a lambda, a lock, a client: rebuilt by the constructor each call
+        return False
+    return True
 
 
 class _DatabaseError(Exception):
@@ -769,16 +1069,9 @@ def main() -> None:
             continue
         call = request["call"]
         db = _Db(decode(call["session"]) if "session" in call else None)
-        namespace: dict[str, Any] = {"ToolError": ToolError, "json": json}
         try:
             with open(os.devnull, "w", encoding="utf-8") as discarded, contextlib.redirect_stdout(discarded):
-                code = compile(call["source"], f"<handler:{call['name']}>", "exec")
-                exec(code, namespace)  # noqa: S102 - the isolated child exists to run it
-                handle = namespace.get("handle")
-                if not callable(handle):
-                    # The same error the world raises in process, so the outcome reads the same.
-                    raise RuntimeError("handler defines no handle(args, db)")  # noqa: TRY004
-                value = handle(decode(call["args"]), db)
+                value = run_handler(call["source"], call["name"], decode(call["args"]), db)
         except Exception as exc:  # noqa: BLE001 - every failure is reported to the parent
             _reply({"raised": _raised(exc)}, call, db)
             continue
