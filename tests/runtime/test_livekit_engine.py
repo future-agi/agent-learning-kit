@@ -6696,3 +6696,31 @@ def test_a_silent_caller_is_not_a_speech_fault_in_text_rehearsal() -> None:
 
     assert outcome.failure is not None
     assert outcome.failure.code == "conversation_silence_timeout"
+
+
+def test_a_turn_is_taken_back_only_when_no_text_was_heard() -> None:
+    class FailingReader(_FakeTranscriptionReader):
+        async def read_all(self) -> str:
+            raise ConnectionError("stream lost")
+
+    async def opened(reader: object, session: object) -> tuple[list[float], list[str]]:
+        turns: list[float] = []
+        errors: list[str] = []
+        await livekit._forward_target_transcription(
+            reader, session, turns_opened=turns, transcription_errors=errors
+        )
+        return turns, errors
+
+    blank, _ = asyncio.run(opened(_FakeTranscriptionReader("   "), _FakeReplySession()))
+    assert blank == []
+
+    lost, errors = asyncio.run(opened(FailingReader(""), _FakeReplySession()))
+    assert lost == [] and errors == ["target_transcription:ConnectionError"]
+
+    heard, errors = asyncio.run(
+        opened(
+            _FakeTranscriptionReader("Your order has shipped."),
+            _FakeReplySession(reply_error=ValueError("reply failed")),
+        )
+    )
+    assert len(heard) == 1 and errors == ["target_transcription:ValueError"]
