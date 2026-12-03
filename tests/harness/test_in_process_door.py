@@ -763,6 +763,33 @@ def test_a_bound_module_s_file_under_another_name_is_refused_under_route_mode(
     assert refusal(["python", "-m", "app"], in_src) == ""
 
 
+def test_a_src_module_beside_a_root_bound_module_of_its_name_is_composed(tmp_path):
+    """A bound module's file is the first one found from the start folder and then
+    the folders the source check reads, as the door's hook looks it up: with the
+    bound `tools.py` at the source root, a different `src/tools.py` is imported as
+    `src.tools` under its own name, and the start is composed."""
+    from fi.alk.harness.bundle_author_v2 import route_start_refusal
+
+    (tmp_path / "tools.py").write_text(
+        "def lookup_order(order_id):\n    return order_id\n"
+    )
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "tools.py").write_text("import tools\n\napp = object()\n")
+    at_root = [{**_ROUTE_BOUND[0], "module": "tools"}]
+
+    def refusal(command):
+        return route_start_refusal(command, at_root, source=tmp_path)
+
+    for command in (
+        ["uvicorn", "src.tools:app"],
+        ["python", "-m", "src.tools"],
+        ["python", "-m", "hypercorn", "src.tools:app"],
+    ):
+        assert refusal(command) == "", command
+    # The root file is still the bound module's own.
+    assert "from its file" in refusal(["python", "tools.py"])
+
+
 def test_a_bound_module_s_file_started_by_another_path_is_refused_under_route_mode(
     tmp_path,
 ):
@@ -801,6 +828,11 @@ def test_a_server_that_imports_the_app_from_another_folder_is_read_there(tmp_pat
     (tmp_path / "app" / "main.py").write_text(
         "def lookup_order(order_id):\n    return order_id\n"
     )
+    # An unrelated file that spells the bound name from the moved folder: the door's
+    # hook names the bound module from the folder the server starts in, before it
+    # moves, so the bound file is still the root one.
+    (tmp_path / "app" / "app").mkdir()
+    (tmp_path / "app" / "app" / "main.py").write_text("app = None\n")
     from_root = [{**_ROUTE_BOUND[0], "module": "app.main"}]
     in_folder = [{**_ROUTE_BOUND[0], "module": "main"}]
 
@@ -823,11 +855,35 @@ def test_a_server_that_imports_the_app_from_another_folder_is_read_there(tmp_pat
         ["gunicorn", "--chdir", "/srv/app", "main:app"],
         ["gunicorn", "--chdir", "../app", "main:app"],
         ["uvicorn", "main:app", "--app-dir"],
+        ["python", "-m", "gunicorn", "--chdir", "/srv/app", "main:app"],
+        ["python", "-m", "uvicorn", "main:app", "--app-dir", ".."],
+        ["python", "-m", "hypercorn", "--chdir", "/srv/app", "main:app"],
     ):
         assert "can't place" in refusal(command, from_root), command
     # Imported from the start folder by its own name, the module is composed.
     assert refusal(["gunicorn", "app.main:app"], from_root) == ""
     assert refusal(["uvicorn", "--app-dir", ".", "app.main:app"], from_root) == ""
+    # Bound by its name from the moved folder, which the hook reads on `sys.path`,
+    # the module's file imported there under another name is refused.
+    (tmp_path / "app" / "alias.py").symlink_to(tmp_path / "app" / "main.py")
+    for command in (
+        ["gunicorn", "--chdir", "app", "alias:app"],
+        ["uvicorn", "--app-dir", "app", "alias:app"],
+    ):
+        refused = refusal(command, in_folder)
+        assert "of bound module main as alias" in refused, command
+    # A module that is not a server: the same option names are its own arguments.
+    (tmp_path / "myagent.py").write_text(
+        "def lookup_order(order_id):\n    return order_id\n"
+    )
+    own = [{**_ROUTE_BOUND[0], "module": "myagent"}]
+    for command in (
+        ["python", "-m", "myagent", "--chdir", "/srv/data"],
+        ["python", "-m", "myagent", "--app-dir", ".."],
+        ["python", "-m", "myagent", "--pythonpath=/opt/lib"],
+        ["python", "-m", "myagent", "--chdir"],
+    ):
+        assert refusal(command, own) == "", command
 
 
 def test_a_module_named_from_the_job_s_agent_folder_is_read_from_that_folder(

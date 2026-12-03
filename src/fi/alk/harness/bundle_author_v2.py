@@ -2846,15 +2846,23 @@ def _module_files(module: str, base: Path) -> set[Path]:
 
 
 def _bound_module_files(
-    bound: list[dict[str, str]], tree: _StartTree
+    bound: list[dict[str, str]],
+    tree: _StartTree,
+    later: tuple[Path, ...] = (),
 ) -> dict[Path, set[str]]:
-    """The bound modules by their files: each found from the start folder, as Python
-    finds it there, and from the folders the source check reads (`tree.roots`)."""
+    """The bound modules by their files: each taken only from the first folder that
+    has a file for it, of the start folder (as Python finds it there), the folders
+    the source check reads (`tree.roots`, in its order) and then `later` (a folder a
+    server's options put on `sys.path`), as the door's hook stops at the nearest
+    folder where the name is a file."""
     files: dict[Path, set[str]] = {}
     for item in bound:
-        for base in (tree.start, *tree.roots):
-            for file in _module_files(item["module"], base):
+        for base in (tree.start, *tree.roots, *later):
+            found = _module_files(item["module"], base)
+            for file in found:
                 files.setdefault(file, set()).add(item["module"])
+            if found:
+                break
     return files
 
 
@@ -2872,12 +2880,20 @@ def _is_bound_file(
 
 
 def _misnamed_bound_import(
-    module: str, bound: list[dict[str, str]], tree: _StartTree
+    module: str,
+    bound: list[dict[str, str]],
+    tree: _StartTree,
+    start: Path | None = None,
 ) -> str:
-    """Why importing `module` from the start folder loads a bound module's file under
-    a name the door is not bound to; empty when it doesn't."""
-    files = _bound_module_files(bound, tree)
-    for file in sorted(_module_files(module, tree.start)):
+    """Why importing `module` from the start folder, or from `start` (a folder a
+    server's options name), loads a bound module's file under a name the door is
+    not bound to; empty when it doesn't. The bound modules' files are read from the
+    start folder as given, which the door's hook fixes when it is installed, before
+    a server changes into another; `start` is read after the source check's
+    folders, as the hook reads `sys.path`."""
+    later: tuple[Path, ...] = () if start is None else (start,)
+    files = _bound_module_files(bound, tree, later)
+    for file in sorted(_module_files(module, start or tree.start)):
         names = files.get(file, set())
         if names and module not in names:
             return (
@@ -2914,6 +2930,10 @@ _APP_MODULE = re.compile(r"([A-Za-z_][\w.]*):")
 # changes into `--chdir` and puts it and each of `--pythonpath` (comma-separated) on
 # `sys.path`; uvicorn puts `--app-dir` there.
 _IMPORT_FOLDER_OPTIONS = ("--chdir", "--app-dir", "--pythonpath")
+# The servers those options are read for when started as `python -m <server>`
+# (uvicorn and gunicorn also as their own programs): any other module's arguments
+# are its own.
+_APP_SERVERS = frozenset({"gunicorn", "uvicorn", "hypercorn"})
 
 
 def _import_folders(arguments: Sequence[str]) -> tuple[list[str], str]:
@@ -2942,11 +2962,17 @@ def _import_folders(arguments: Sequence[str]) -> tuple[list[str], str]:
 
 
 def _app_module_refusal(
-    arguments: Sequence[str], bound: list[dict[str, str]], tree: _StartTree
+    arguments: Sequence[str],
+    bound: list[dict[str, str]],
+    tree: _StartTree,
+    *,
+    server: bool = True,
 ) -> str:
-    """`_misnamed_bound_import` for each `module:app` a server is given, from each
-    folder it imports the app from."""
-    folders, refusal = _import_folders(arguments)
+    """`_misnamed_bound_import` for each `module:app` a start is given, from each
+    folder it imports the app from: for a `server`, the folders its options name;
+    for any other start, the start folder only. The bound modules' files stay those
+    of the start folder, where the door's hook reads them first."""
+    folders, refusal = _import_folders(arguments) if server else (["."], "")
     if refusal:
         return refusal
     for argument in arguments:
@@ -2960,7 +2986,8 @@ def _app_module_refusal(
                     f"it imports the app from {folder}, a folder compose can't place "
                     "in the agent's source"
                 )
-            if refusal := _misnamed_bound_import(named[1], bound, moved):
+            start = None if folder == "." else moved.start
+            if refusal := _misnamed_bound_import(named[1], bound, tree, start):
                 return refusal
     return ""
 
@@ -3108,7 +3135,8 @@ def _python_start_refusal(
                 return ""
             if refusal := _misnamed_bound_import(module, bound, tree):
                 return refusal
-            return _app_module_refusal(rest, bound, tree)
+            server = module.split(".")[0] in _APP_SERVERS
+            return _app_module_refusal(rest, bound, tree, server=server)
         if flag == "-c":
             if index + 2 != len(arguments):
                 return "it runs python -c code, which compose can't read"
