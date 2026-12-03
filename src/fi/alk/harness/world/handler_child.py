@@ -515,17 +515,45 @@ def _new_userdata(kind: type | None) -> Any:
 def _with_context(tool: Any, arguments: dict[str, Any], episode: _Episode) -> dict[str, Any]:
     """The arguments as LiveKit passes them: a raw-schema tool's under `raw_arguments`, and a context stand-in for its
     `RunContext` parameter."""
-    if hasattr(tool, "__livekit_raw_tool_info"):
-        arguments = {"raw_arguments": arguments}
+    raw = hasattr(tool, "__livekit_raw_tool_info")
     try:
-        parameters = inspect.signature(tool).parameters.values()
+        parameters = [one for one in inspect.signature(tool).parameters.values() if one.name not in ("self", "cls")]
     except (TypeError, ValueError):
-        return arguments
-    for one in parameters:
-        if one.name not in arguments and (_is_context(one.annotation) or one.name in ("ctx", "context")):
-            kind = _context_userdata(one.annotation, tool) or episode.kind
-            arguments[one.name] = _RunContext(episode.userdata_of(kind))
+        return {"raw_arguments": arguments} if raw else arguments
+    contexts = [one for one in parameters if one.name not in arguments and (_is_context(one.annotation) or one.name in ("ctx", "context"))]
+    arguments = {"raw_arguments": arguments} if raw else _validated(tool, arguments, [one for one in parameters if one not in contexts])
+    for one in contexts:
+        kind = _context_userdata(one.annotation, tool) or episode.kind
+        arguments[one.name] = _RunContext(episode.userdata_of(kind))
     return arguments
+
+
+def _validated(tool: Any, arguments: dict[str, Any], parameters: list[inspect.Parameter]) -> dict[str, Any]:
+    """The arguments checked and coerced against the tool's signature as LiveKit does before a call (a pydantic model of
+    its parameters): one that does not fit is the caller's mistake, refused as `invalid_input`. Names the signature does
+    not have are left for `_bound_call` to refuse."""
+    import typing
+
+    try:
+        import pydantic
+
+        hints = typing.get_type_hints(inspect.unwrap(tool), include_extras=True)
+    except Exception:  # noqa: BLE001 - no pydantic, or a hint only a type checker resolves: LiveKit could not check either
+        return arguments
+    fields = {
+        one.name: (hints.get(one.name, Any), ... if one.default is one.empty else one.default)
+        for one in parameters
+        if one.kind not in (one.VAR_POSITIONAL, one.VAR_KEYWORD)
+    }
+    try:
+        model = pydantic.create_model(f"{_tool_name(tool) or 'tool'}_arguments", **fields)
+    except Exception:  # noqa: BLE001 - a type pydantic cannot model: nothing to check against
+        return arguments
+    try:
+        checked = model.model_validate(arguments)
+    except pydantic.ValidationError as rejected:
+        raise ToolError(f"the arguments do not fit the tool: {rejected}", category="invalid_input") from None
+    return {name: getattr(checked, name) if name in fields else value for name, value in arguments.items()}
 
 
 def _pickles(value: Any) -> bool:
