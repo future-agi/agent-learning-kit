@@ -12293,3 +12293,179 @@ def test_a_stored_role_with_odd_spacing_still_matches_a_new_one(tmp_path):
     assert {one.id: one.role for one in load_actors(tmp_path).actors}[
         "ana"
     ] == "Store  manager"
+
+
+# --- Where a reported run links to on the platform ---------------------------------------------
+
+from fi.alk.harness import _links as _platform_links  # noqa: E402
+from fi.alk.harness import platform as _link_platform  # noqa: E402
+from fi.alk.harness import sandbox_server as _link_sandbox_server  # noqa: E402
+
+_LINK_AGENT = "3f2b8c1e-9d4a-4e7b-8c6f-1a2b3c4d5e6f"
+_LINK_OVERVIEW = f"/dashboard/agents/connected/{_LINK_AGENT}/overview"
+
+
+class _LinkRecording:
+    def __init__(self, provision=None, start=None):
+        self.provision_answer = provision or {}
+        self.start_answer = start or {}
+        self.provisioned = 0
+        self.started = 0
+
+    def provision(self, name, personas, modality="text"):
+        self.provisioned += 1
+        return {"run_test_id": "rt-1", **self.provision_answer}
+
+    def start(self, run_test_id, scenario_ids=None, **_selectors):
+        self.started += 1
+        return {"test_execution_id": f"te-{self.started}", **self.start_answer}
+
+    def batch(self, test_execution_id, count):
+        return {"call_execution_ids": [f"ce-{n}" for n in range(count)]}
+
+    def result(self, call_execution_id, payload):
+        return {"status": "ingested"}
+
+
+def test_platform_link_a_new_run_links_to_the_connected_agent_overview():
+    api = _LinkRecording(provision={"agent_definition_id": _LINK_AGENT})
+
+    reported, _ = _link_platform.begin([], name="s", platform=api)
+
+    assert reported.agent_definition_id == _LINK_AGENT
+    assert reported.url == _LINK_OVERVIEW
+
+
+def test_platform_link_the_platform_link_wins_when_it_is_a_plain_dashboard_path():
+    execution_link = "/dashboard/simulate/environments/env-1/runs/rt-1/te-1"
+    api = _LinkRecording(
+        provision={"agent_definition_id": _LINK_AGENT, "ui_url": _LINK_OVERVIEW},
+        start={"ui_url": execution_link},
+    )
+
+    reported, _ = _link_platform.begin([], name="s", platform=api)
+
+    assert reported.url == execution_link
+
+
+def test_platform_link_an_unsafe_platform_link_is_ignored():
+    for unsafe in (
+        "https://elsewhere.example/dashboard/x",
+        "//elsewhere.example/dashboard/x",
+        "/dashboard/../admin",
+        "/dashboard/x?next=https://elsewhere.example",
+        "/admin/agents",
+        "javascript:alert(1)",
+    ):
+        api = _LinkRecording(
+            provision={"agent_definition_id": _LINK_AGENT}, start={"ui_url": unsafe}
+        )
+        reported, _ = _link_platform.begin([], name="s", platform=api)
+        assert reported.url == _LINK_OVERVIEW, unsafe
+
+
+def test_platform_link_an_agent_id_that_is_not_a_uuid_is_never_put_in_a_link():
+    for bad in ("../../admin", "agent 1", f"{_LINK_AGENT}/../x", ""):
+        assert _platform_links.agent_overview_path(bad) == ""
+    api = _LinkRecording(provision={"agent_definition_id": "../../admin"})
+    reported, _ = _link_platform.begin([], name="s", platform=api)
+    assert reported.url == "/dashboard/simulate/test/rt-1/te-1"
+
+
+def test_platform_link_a_backend_without_an_agent_id_keeps_the_old_link():
+    reported, _ = _link_platform.begin([], name="s", platform=_LinkRecording())
+
+    assert reported.url == "/dashboard/simulate/test/rt-1/te-1"
+
+
+def test_platform_link_a_reused_session_keeps_its_agent_link(tmp_path):
+    api = _LinkRecording(provision={"agent_definition_id": _LINK_AGENT})
+    first = _link_platform.report([], [], name="s", platform=api)
+    _link_platform.remember(tmp_path, first)
+
+    saved = json.loads((tmp_path / "platform.json").read_text(encoding="utf-8"))
+    assert saved["agent_definition_id"] == _LINK_AGENT
+    assert saved["url"] == _LINK_OVERVIEW
+    assert _link_platform.remembered_agent(tmp_path) == _LINK_AGENT
+
+    second = _link_platform.report(
+        [],
+        [],
+        name="s",
+        run_test_id=_link_platform.remembered(tmp_path),
+        agent_definition_id=_link_platform.remembered_agent(tmp_path),
+        platform=api,
+    )
+    assert api.provisioned == 1
+    assert second.test_execution_id == "te-2"
+    assert second.url == _LINK_OVERVIEW
+
+
+def test_platform_link_a_session_saved_before_agent_ids_were_kept_has_none(tmp_path):
+    (tmp_path / "platform.json").write_text(
+        json.dumps({"run_test_id": "rt-1", "test_execution_id": "te-1"}),
+        encoding="utf-8",
+    )
+
+    assert _link_platform.remembered_agent(tmp_path) == ""
+
+
+def _link_simulation_output(run_root):
+    outputs = _link_sandbox_server._stage_outputs(run_root)
+    return next(item for item in outputs if item["kind"] == "simulation")
+
+
+def test_platform_link_the_hosted_card_links_to_the_connected_agent(tmp_path):
+    (tmp_path / "platform.json").write_text(
+        json.dumps(
+            {
+                "run_test_id": "11111111-1111-1111-1111-111111111111",
+                "test_execution_id": "22222222-2222-2222-2222-222222222222",
+                "agent_definition_id": _LINK_AGENT,
+                "url": "https://untrusted.example/ignored",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    card = _link_simulation_output(tmp_path)
+
+    assert card["id"] == "simulation"
+    assert card["data"]["url"] == _LINK_OVERVIEW
+    assert card["summary"] == "Open the connected agent on the platform"
+    assert "untrusted.example" not in json.dumps(card)
+
+
+def test_platform_link_the_hosted_card_refuses_an_agent_id_that_is_not_a_uuid(tmp_path):
+    (tmp_path / "platform.json").write_text(
+        json.dumps(
+            {
+                "run_test_id": "11111111-1111-1111-1111-111111111111",
+                "test_execution_id": "22222222-2222-2222-2222-222222222222",
+                "agent_definition_id": "../../admin",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    card = _link_simulation_output(tmp_path)
+
+    assert card["data"]["url"] == (
+        "/dashboard/simulate/test/11111111-1111-1111-1111-111111111111/"
+        "22222222-2222-2222-2222-222222222222"
+    )
+    assert card["summary"] == "Open this run in the simulation view"
+    assert "admin" not in json.dumps(card)
+
+
+def test_platform_link_an_unsafe_execution_link_keeps_the_provision_link():
+    provision_link = f"/dashboard/agents/connected/{_LINK_AGENT}/environments"
+    api = _LinkRecording(
+        provision={"agent_definition_id": _LINK_AGENT, "ui_url": provision_link},
+        start={"ui_url": "https://elsewhere.example/dashboard/x"},
+    )
+
+    reported, _ = _link_platform.begin([], name="s", platform=api)
+
+    assert reported.ui_url == provision_link
+    assert reported.url == provision_link
