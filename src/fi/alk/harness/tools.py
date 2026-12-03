@@ -1816,7 +1816,7 @@ def contract_tools(
                                 "items": {"type": "string"},
                                 "uniqueItems": True,
                             },
-                            "description": "Required environment names by selected process name. Native control process is agent. No values.",
+                            "description": Runtime.model_fields["required_environment"].description,
                         },
                         "compose_file": {
                             "type": "string",
