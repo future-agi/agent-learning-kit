@@ -29,9 +29,12 @@ from ..providers import secret_shapes
 from ..providers.agent import _log_redacted, _redact_text
 from .outbound import ArtifactKind, redact_outbound_text
 
-# The recorder cuts each value it writes at this many characters
-# (`simulation_worker_events._PAYLOAD_MAX`), and the cut is not marked on the line it uploads.
-_CUT = 4096
+# The lengths the kit cuts tool content to, with nothing added at the cut: a result or an error
+# (`call_runner._RESULT_TRUNCATE_CHARS`, and the local report's `run.simulation._calls_of`), and
+# each value the recorder writes (`simulation_worker_events._PAYLOAD_MAX`). A call's
+# `input_omitted`/`output_omitted` flag says a call was cut, not which value, so a value of one of
+# these lengths is read as cut.
+_CUTS = (2000, 4096)
 # A declared secret value shorter than this is not masked (`outbound._SHORTEST_REDACTABLE_SECRET`).
 _SHORTEST = 8
 # The fields of a call that hold what the tool was given and what it gave back.
@@ -115,13 +118,13 @@ def mask_artifact(
 
 def _value(text: str, secrets: tuple[str, ...], hits: _Hits) -> str:
     """The value rule on one string, after the end of a value the recorder cut is handled."""
-    masked = _cut_end(text, secrets, hits) if len(text) == _CUT else text
+    masked = _cut_end(text, secrets, hits) if len(text) in _CUTS else text
     masked = redact_outbound_text(masked, secrets, hits=hits)
     return text if masked == text else masked
 
 
 def _cut_end(text: str, secrets: tuple[str, ...], hits: _Hits) -> str:
-    """A value cut at `_CUT` characters, with what the cut left unrecognisable at its end masked:
+    """A value cut at one of `_CUTS` characters, with what the cut left unrecognisable at its end masked:
     a declared value's first 8 characters or more, an address whose userinfo the cut ends inside
     (masked from its scheme, as the span exporter does), and a key cut short."""
     for secret in secrets:
@@ -146,13 +149,30 @@ def _cut_end(text: str, secrets: tuple[str, ...], hits: _Hits) -> str:
     return secret_shapes.mask(text, spans, hits)
 
 
+class _RepeatedName(ValueError):
+    """JSON text that writes one name twice in an object: parsing keeps only the last."""
+
+
+def _no_repeats(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    names = [name for name, _ in pairs]
+    if len(set(names)) != len(names):
+        raise _RepeatedName
+    return dict(pairs)
+
+
+def _loads(text: str) -> Any:
+    """`json.loads`, raising `ValueError` where an object repeats a name: such text is cleaned as
+    text, so the value parsing would drop is cleaned too."""
+    return json.loads(text, object_pairs_hook=_no_repeats)
+
+
 def _json_inside(text: str) -> Any:
     """The object or list a string holds as JSON, or None."""
     start = text.lstrip()[:1]
     if start not in ("{", "["):
         return None
     try:
-        inner = json.loads(text)
+        inner = _loads(text)
     except ValueError:
         return None
     return inner if isinstance(inner, (dict, list)) else None
@@ -224,7 +244,7 @@ def _tool_trace(text: str, secrets: tuple[str, ...], hits: _Hits) -> str:
         if not line.strip():
             continue
         try:
-            parsed = json.loads(line)
+            parsed = _loads(line)
         except ValueError:
             lines[at] = _value(line, secrets, hits)
             continue
@@ -242,7 +262,7 @@ def _document(
 
     def handle(text: str, secrets: tuple[str, ...], hits: _Hits) -> str:
         try:
-            parsed = json.loads(text)
+            parsed = _loads(text)
         except ValueError:
             return _value(text, secrets, hits)
         if not isinstance(parsed, dict):
@@ -320,7 +340,7 @@ def _transcript(
 def _trace(text: str, secrets: tuple[str, ...], hits: _Hits) -> str:
     """A failure trace's content is the agent SDK's, not the kit's: both rules on every string."""
     try:
-        parsed = json.loads(text)
+        parsed = _loads(text)
     except ValueError:
         return _value(text, secrets, hits)
     walked = _walk(parsed, secrets, True, "", hits)

@@ -6283,8 +6283,11 @@ def test_an_upload_whose_masking_fails_is_refused_and_never_sent_raw(
     assert _MASKED_KEY not in "".join(said)
 
 
+@pytest.mark.parametrize(
+    "kind", [ob.ArtifactKind.TOOL_TRACE, ob.ArtifactKind.TRANSCRIPT]
+)
 def test_a_withheld_kind_is_refused_before_it_is_masked(
-    monkeypatch: pytest.MonkeyPatch,
+    kind: ob.ArtifactKind, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     transport = FakeTransport()
     adapter = _build_adapter(transport)
@@ -6295,14 +6298,37 @@ def test_a_withheld_kind_is_refused_before_it_is_masked(
 
     with mock.patch.object(he, "mask_artifact", side_effect=AssertionError("masked")):
         assert (
-            asyncio.run(
-                adapter.upload_artifact(
-                    b"{}", kind=ob.ArtifactKind.TOOL_TRACE, scenario_key="s1"
-                )
-            )
+            asyncio.run(adapter.upload_artifact(b"{}", kind=kind, scenario_key="s1"))
             is None
         )
 
     assert said == [
-        "error: artifact upload refused: kind=tool_trace forbidden at level=metadata-only"
+        f"error: artifact upload refused: kind={kind.value} forbidden at level=metadata-only"
     ]
+
+
+def test_an_upload_queued_to_try_again_holds_the_masked_bytes() -> None:
+    from types import SimpleNamespace
+
+    adapter = _build_adapter(FakeTransport())
+
+    class Busy:
+        def upload(self, *_args: Any, **_kwargs: Any) -> Any:
+            busy = ob.ChannelError(
+                ob.ChannelOutcome.RETRYABLE, None, "unavailable", "try later"
+            )
+            return SimpleNamespace(error=busy)
+
+    adapter._artifacts = Busy()
+    raw = json.dumps(
+        {"name": "fetch", "arguments": {"password": "plainpass1"}}
+    ).encode()
+
+    artifact_id = asyncio.run(
+        adapter.upload_artifact(raw, kind=ob.ArtifactKind.TOOL_TRACE, scenario_key="s1")
+    )
+
+    (queued, kind, _) = adapter._failed_uploads[artifact_id.removeprefix("sha256:")]
+    assert kind is ob.ArtifactKind.TOOL_TRACE
+    assert b"plainpass1" not in queued and b"[redacted]" in queued
+    assert hashlib.sha256(queued).hexdigest() == artifact_id.removeprefix("sha256:")

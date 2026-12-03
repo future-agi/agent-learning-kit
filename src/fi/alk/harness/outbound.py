@@ -261,8 +261,10 @@ UtcMillisDatetime = Annotated[datetime, AfterValidator(_require_utc_millis)]
 # way a bearer token appears in git/registry output) -- a bare userinfo token is masked outright
 # rather than left verbatim on the theory that "a username alone is not a secret," which is false
 # for a token.
+# The scheme is held to 64 characters: unbounded, every start in a long run of letters and digits
+# with no "://" would scan to its end, so the time grows with the square of the run's length.
 _USERINFO_PATTERN = re.compile(
-    r"([a-zA-Z][a-zA-Z0-9+.\-]*://)([^\s:/?#@]*)(:[^\s/?#]*)?@"
+    r"([a-zA-Z][a-zA-Z0-9+.\-]{0,63}://)([^\s:/?#@]*)(:[^\s/?#]*)?@"
 )
 
 

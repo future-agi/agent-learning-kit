@@ -334,7 +334,7 @@ def segments_of(result: Any) -> list[dict[str, Any]]:
                 row[when] = int(turn[when])
         rows.append(row)
     for call in getattr(result, "calls_detail", None) or []:
-        # Tool content is masked before it is written, and the result row is cut after (KS-43).
+        # Tool content is masked before it is written, and the result row is cut after.
         arguments = mask_call_content(call.get("arguments", {}))
         rows.append(
             {

@@ -20,6 +20,8 @@ from fi.alk.harness.artifact_masking import (
 from fi.alk.harness.outbound import ArtifactKind
 from fi.alk.harness.platform import segments_of
 from fi.alk.harness.run.conversation import Exchange, Transcript
+from fi.alk.harness.run.simulation import _calls_of
+from fi.alk.harness.world.runtime import Call
 from fi.alk.providers.agent import _redact_text
 
 # Invented values, built here so no whole one is written in the file.
@@ -289,6 +291,53 @@ def test_tool_content_that_is_not_json_is_masked_as_its_text() -> None:
     assert KEY not in masked["answer"] and masked["count"] == 3
 
 
+@pytest.mark.parametrize(
+    "result",
+    [
+        '{"token": "' + KEY + '", "token": "x"}',
+        '{"note": {"password": "plainpass1", "password": "x"}}',
+    ],
+)
+def test_json_text_that_repeats_a_name_is_cleaned_as_text(result: str) -> None:
+    (masked,) = _lines(
+        mask_artifact(_trace(_line(result=result)), ArtifactKind.TOOL_TRACE)
+    )
+
+    assert KEY not in masked["result"] and "plainpass1" not in masked["result"]
+
+
+def test_a_line_that_repeats_a_name_is_cleaned_as_text() -> None:
+    data = b'{"name": "a", "note": "' + KEY.encode() + b'", "note": "x"}'
+
+    assert KEY.encode() not in mask_artifact(data, ArtifactKind.TOOL_TRACE)
+
+
+def test_an_end_state_s_action_log_result_that_repeats_a_name_is_masked() -> None:
+    body = {
+        "schema": "futureagi.world-state.v1",
+        "tables": {},
+        "action_log": [
+            {"id": 1, "name": "a", "result": '{"token": "' + KEY + '", "token": "x"}'}
+        ],
+    }
+
+    data = mask_artifact(json.dumps(body).encode(), ArtifactKind.WORLD_STATE)
+
+    assert KEY.encode() not in data
+
+
+def test_a_long_unbroken_run_is_masked_in_time_linear_in_its_length() -> None:
+    import time
+
+    result = "ab12" * 50_000  # 200 KB of hex, no break
+    started = time.perf_counter()
+
+    data = mask_artifact(_trace(_line(result=result)), ArtifactKind.TOOL_TRACE)
+
+    assert time.perf_counter() - started < 2.0
+    assert _lines(data)[0]["result"] == result
+
+
 # -- Values the kit cut ------------------------------------------------------------------------
 
 
@@ -342,10 +391,58 @@ def test_a_declared_value_s_first_part_shorter_than_eight_ending_a_cut_value_is_
     assert masked["result"].endswith(DECLARED[:7])
 
 
-def test_the_cut_length_is_the_recorder_s() -> None:
-    from fi.alk.harness import artifact_masking, simulation_worker_events
+def test_the_cut_lengths_are_the_kit_s() -> None:
+    from fi.alk.harness import artifact_masking, call_runner, simulation_worker_events
 
-    assert artifact_masking._CUT == simulation_worker_events._PAYLOAD_MAX == CUT
+    assert artifact_masking._CUTS == (
+        call_runner._RESULT_TRUNCATE_CHARS,
+        simulation_worker_events._PAYLOAD_MAX,
+    )
+    assert (
+        len(_calls_of([Call(name="a", arguments={}, result="y" * 5000)])[0]["result"])
+        == 2000
+    )
+
+
+def _cut_by_the_kit_at(tail: str) -> str:
+    """A tool result the kit cut at 2,000 characters (`call_runner._structured`), whose cut
+    ends inside `tail`."""
+    from fi.alk.harness.call_runner import _structured
+
+    value = _structured(_cut_to(tail)[: 2000 - len(tail)] + tail + "z" * 300)
+    assert len(value) == 2000 and value.endswith(tail)
+    return value
+
+
+def test_a_key_shape_the_2000_cut_ends_inside_is_masked() -> None:
+    value = _cut_by_the_kit_at(" " + KEY[:20])
+
+    (masked,) = _lines(
+        mask_artifact(_trace(_line(result=value)), ArtifactKind.TOOL_TRACE)
+    )
+
+    assert KEY[:12] not in masked["result"]
+
+
+def test_a_declared_value_s_first_part_ending_the_2000_cut_is_masked() -> None:
+    value = _cut_by_the_kit_at(" " + DECLARED[:12])
+
+    (masked,) = _lines(
+        mask_artifact(_trace(_line(result=value)), ArtifactKind.TOOL_TRACE, (DECLARED,))
+    )
+
+    assert not masked["result"].endswith(DECLARED[:12])
+
+
+def test_the_local_result_row_cut_at_2000_inside_a_key_is_masked() -> None:
+    result = "x " * 990 + KEY + " and more"
+    assert result.index(KEY) < 2000 < result.index(KEY) + len(KEY)
+
+    (_, row) = segments_of(
+        _Result(_calls_of([Call(name="a", arguments={}, result=result)]))
+    )
+
+    assert KEY[:12] not in row["content"]
 
 
 def test_a_value_not_of_the_cut_length_is_not_read_as_cut() -> None:
