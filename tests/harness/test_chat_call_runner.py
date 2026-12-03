@@ -2667,7 +2667,9 @@ def test_a_chat_trial_in_a_browser_environment_says_when_its_browser_was_not_use
         state=RuntimeState.READY,
         endpoints={
             "target_http": RuntimeEndpoint(
-                capability="target_http", protocol="http", address="http://localhost:18080"
+                capability="target_http",
+                protocol="http",
+                address="http://localhost:18080",
             )
         },
         metadata={"browser": {"state": "started", "state_path": str(state)}},

@@ -113,21 +113,31 @@ def test_each_spawn_of_the_world_starts_a_new_browser_and_a_reset_never_keeps_th
     assert agent.terminated
 
 
-def test_a_reset_stops_the_last_browser_before_the_world_s_records_are_sealed_again(tmp_path, monkeypatch) -> None:
+def test_a_reset_stops_the_last_browser_before_the_world_s_records_are_sealed_again(
+    tmp_path, monkeypatch
+) -> None:
     # A page still open in the last trial's browser must not reach the world once its records are sealed again.
     manifest, freeze, context, made, _ = _browser_world(tmp_path)
     first = _spawn(manifest, freeze, context)
     [browser] = made
     order: list[str] = []
     stop = browser.stop
-    monkeypatch.setattr(browser, "stop", lambda: (order.append("browser stopped"), stop())[1])
+    monkeypatch.setattr(
+        browser, "stop", lambda: (order.append("browser stopped"), stop())[1]
+    )
     seal = pr._seal_world_store
-    monkeypatch.setattr(pr, "_seal_world_store", lambda *a, **k: (order.append("sealed"), seal(*a, **k))[1])
+    monkeypatch.setattr(
+        pr,
+        "_seal_world_store",
+        lambda *a, **k: (order.append("sealed"), seal(*a, **k))[1],
+    )
     _spawn(manifest, freeze, context, first.handles, keep_processes=True)
     assert order and order[0] == "browser stopped"
 
 
-@pytest.mark.parametrize("error", [OSError("no such file"), RuntimeError("did not open its DevTools port")])
+@pytest.mark.parametrize(
+    "error", [OSError("no such file"), RuntimeError("did not open its DevTools port")]
+)
 def test_a_browser_that_does_not_start_fails_the_spawn(tmp_path, error) -> None:
     manifest, freeze, context, _, _ = _browser_world(tmp_path)
 
@@ -135,13 +145,20 @@ def test_a_browser_that_does_not_start_fails_the_spawn(tmp_path, error) -> None:
         def start(self) -> None:
             raise error
 
-    context = dataclasses.replace(context, browser_factory=lambda world_index, log: _Broken())
+    context = dataclasses.replace(
+        context, browser_factory=lambda world_index, log: _Broken()
+    )
     with pytest.raises(pr.ProcessRuntimeError) as raised:
         _spawn(manifest, freeze, context)
-    assert (raised.value.code, raised.value.domain) == ("spawn_failed", pr.FailureDomain.INFRASTRUCTURE)
+    assert (raised.value.code, raised.value.domain) == (
+        "spawn_failed",
+        pr.FailureDomain.INFRASTRUCTURE,
+    )
 
 
-def test_a_browser_that_cannot_be_made_fails_the_spawn_as_the_platform_s(tmp_path) -> None:
+def test_a_browser_that_cannot_be_made_fails_the_spawn_as_the_platform_s(
+    tmp_path,
+) -> None:
     manifest, freeze, context, _, _ = _browser_world(tmp_path)
 
     def make(world_index, log):
@@ -150,10 +167,15 @@ def test_a_browser_that_cannot_be_made_fails_the_spawn_as_the_platform_s(tmp_pat
     context = dataclasses.replace(context, browser_factory=make)
     with pytest.raises(pr.ProcessRuntimeError) as raised:
         _spawn(manifest, freeze, context)
-    assert (raised.value.code, raised.value.domain) == ("spawn_failed", pr.FailureDomain.INFRASTRUCTURE)
+    assert (raised.value.code, raised.value.domain) == (
+        "spawn_failed",
+        pr.FailureDomain.INFRASTRUCTURE,
+    )
 
 
-def test_a_contract_that_cannot_be_read_is_logged_not_taken_silently_for_no_browser(tmp_path, caplog) -> None:
+def test_a_contract_that_cannot_be_read_is_logged_not_taken_silently_for_no_browser(
+    tmp_path, caplog
+) -> None:
     (tmp_path / "contract.json").write_text("{not json")
     assert br.contract_needs_browser(tmp_path) is False
     assert "contract" in caplog.text
@@ -167,7 +189,9 @@ def test_a_contract_that_cannot_be_read_is_logged_not_taken_silently_for_no_brow
     ],
     ids=["wrong-type", "broken-json"],
 )
-def test_a_contract_that_cannot_be_read_never_puts_its_content_in_the_log(tmp_path, caplog, text) -> None:
+def test_a_contract_that_cannot_be_read_never_puts_its_content_in_the_log(
+    tmp_path, caplog, text
+) -> None:
     # The contract is the customer's text: the log says where it is and which fields failed, never what they hold.
     (tmp_path / "contract.json").write_text(text)
     assert br.contract_needs_browser(tmp_path) is False
@@ -192,9 +216,7 @@ def test_the_world_s_runtime_says_what_became_of_its_browser(tmp_path) -> None:
     no_need = dataclasses.replace(context, needs_browser=False)
     assert br.browser_metadata(no_need, 0) == {"browser": {"state": "not_started"}}
     assert (
-        br.browser_metadata(
-            dataclasses.replace(context, browser_allowed_sites=None), 0
-        )
+        br.browser_metadata(dataclasses.replace(context, browser_allowed_sites=None), 0)
         == {}
     )
 
@@ -269,7 +291,9 @@ def _factory_context(tmp_path, *, resolver, require=False):
     chowned: list[tuple[str, int, int]] = []
 
     def runner(argv, *, cwd, env, log_path, user=None, group=None, **_):
-        launched.append({"argv": list(argv), "env": dict(env), "user": user, "group": group})
+        launched.append(
+            {"argv": list(argv), "env": dict(env), "user": user, "group": group}
+        )
         # Stands in for Chromium: it writes the port it chose into its profile.
         (Path(cwd) / "DevToolsActivePort").write_text("9333\n/devtools/browser/x\n")
         return FakeHandle()
@@ -281,7 +305,9 @@ def _factory_context(tmp_path, *, resolver, require=False):
             browser_factory=None,
             user_resolver=resolver,
             require_declared_user=require,
-            chown=lambda path, uid, gid, dir_fd=None: chowned.append((str(path), uid, gid)),
+            chown=lambda path, uid, gid, dir_fd=None: chowned.append(
+                (str(path), uid, gid)
+            ),
         ),
         launched,
         chowned,
@@ -305,13 +331,23 @@ def test_the_kit_runs_the_browser_as_the_agent_s_user_with_nothing_of_its_own(
     assert launch["argv"][0] == "/opt/alk-chromium"
     assert (launch["user"], launch["group"]) == (1234, 5678)
     assert set(launch["env"]) <= {"PATH", "HOME", "TMPDIR", "LANG", "FONTCONFIG_PATH"}
-    profile = next(one.split("=", 1)[1] for one in launch["argv"] if one.startswith("--user-data-dir="))
-    assert sorted(chowned) == sorted([(profile, 1234, 5678), (launch["env"]["TMPDIR"], 1234, 5678)])
+    profile = next(
+        one.split("=", 1)[1]
+        for one in launch["argv"]
+        if one.startswith("--user-data-dir=")
+    )
+    assert sorted(chowned) == sorted(
+        [(profile, 1234, 5678), (launch["env"]["TMPDIR"], 1234, 5678)]
+    )
     # Its state is where the kit writes and the agent's user does not.
-    assert browser.metadata()["state_path"] == str(tmp_path / "browser-state" / "w0.json")
+    assert browser.metadata()["state_path"] == str(
+        tmp_path / "browser-state" / "w0.json"
+    )
 
 
-def test_a_world_under_a_long_work_folder_starts_its_browser_on_linux(tmp_path, monkeypatch) -> None:
+def test_a_world_under_a_long_work_folder_starts_its_browser_on_linux(
+    tmp_path, monkeypatch
+) -> None:
     # A local run's work folder is a long temporary name; the browser's socket must not depend on it.
     monkeypatch.setattr(sys, "platform", "linux")
     monkeypatch.setattr(kit_browser, "chromium_binary", lambda: "/opt/alk-chromium")
@@ -326,12 +362,20 @@ def test_a_world_under_a_long_work_folder_starts_its_browser_on_linux(tmp_path, 
     finally:
         browser.close()
     [launch] = launched
-    assert len(os.fsencode(launch["env"]["TMPDIR"])) + len("/org.chromium.Chromium.XXXXXX/SingletonSocket") <= 107
+    assert (
+        len(os.fsencode(launch["env"]["TMPDIR"]))
+        + len("/org.chromium.Chromium.XXXXXX/SingletonSocket")
+        <= 107
+    )
 
 
-def test_a_hosted_world_with_no_agent_user_starts_no_browser(tmp_path, monkeypatch) -> None:
+def test_a_hosted_world_with_no_agent_user_starts_no_browser(
+    tmp_path, monkeypatch
+) -> None:
     monkeypatch.setattr(kit_browser, "chromium_binary", lambda: "/opt/alk-chromium")
-    context, launched, _ = _factory_context(tmp_path, resolver=lambda name: None, require=True)
+    context, launched, _ = _factory_context(
+        tmp_path, resolver=lambda name: None, require=True
+    )
     with pytest.raises(pr.ProcessRuntimeError) as raised:
         br.kit_browser_factory(context)
     assert raised.value.code == "spawn_failed"
@@ -344,7 +388,9 @@ def test_a_world_process_named_browser_keeps_its_folder_when_the_kit_s_browser_s
     import re
 
     monkeypatch.setattr(kit_browser, "chromium_binary", lambda: "/opt/alk-chromium")
-    context, _, _ = _factory_context(tmp_path, resolver=_fake_user_resolver({"svc-agent": (1234, 5678)}))
+    context, _, _ = _factory_context(
+        tmp_path, resolver=_fake_user_resolver({"svc-agent": (1234, 5678)})
+    )
     # A bundle may name a world process `browser`; its folder holds its own files and must outlive the kit's browser.
     theirs = pr.world_scratch_dir(context.work_directory, 0, "browser")
     theirs.mkdir(parents=True)
@@ -416,9 +462,13 @@ def test_a_provisioned_browser_world_gives_its_agent_the_browser_and_says_so(
     assert browser.closed
 
 
-def test_a_job_with_no_browser_sites_never_reads_the_contract(tmp_path, monkeypatch) -> None:
+def test_a_job_with_no_browser_sites_never_reads_the_contract(
+    tmp_path, monkeypatch
+) -> None:
     read: list[object] = []
-    monkeypatch.setattr(pr, "contract_needs_browser", lambda bundle_dir: read.append(bundle_dir) or True)
+    monkeypatch.setattr(
+        pr, "contract_needs_browser", lambda bundle_dir: read.append(bundle_dir) or True
+    )
     manifest = _manifest()
     source, bundle_dir = _provision_dirs(tmp_path)
     (tmp_path / "job.json").write_text(json.dumps({"metadata": {}}))
@@ -428,7 +478,9 @@ def test_a_job_with_no_browser_sites_never_reads_the_contract(tmp_path, monkeypa
     assert "browser" not in runtime.metadata
 
 
-def test_closing_the_provider_closes_every_world_s_browser(tmp_path, monkeypatch) -> None:
+def test_closing_the_provider_closes_every_world_s_browser(
+    tmp_path, monkeypatch
+) -> None:
     provider, _, made, _ = _browser_provider(tmp_path, monkeypatch)
     asyncio.run(provider.close(work_directory=tmp_path))
     assert made and all(browser.closed for browser in made)

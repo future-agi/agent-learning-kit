@@ -1773,11 +1773,20 @@ def trial_state_changes(
             asked = row_arguments(row.get("arguments"))
             asked = asked if isinstance(asked, dict) else {}
             # `via` names the environment's browser, when the call went through its proxy and not the agent's.
-            seen = {key: str(asked[key]) for key in ("host", "method", "tool", "via") if asked.get(key)}
+            seen = {
+                key: str(asked[key])
+                for key in ("host", "method", "tool", "via")
+                if asked.get(key)
+            }
             blocked = entry.setdefault("blocked", [])
             place = (seen.get("host"), seen.get("method"), seen.get("via"))
             same = next(
-                (one for one in blocked if (one.get("host"), one.get("method"), one.get("via")) == place), None
+                (
+                    one
+                    for one in blocked
+                    if (one.get("host"), one.get("method"), one.get("via")) == place
+                ),
+                None,
             )
             if same is None:
                 blocked.append({**seen, "count": 1})

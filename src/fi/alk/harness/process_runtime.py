@@ -5000,9 +5000,16 @@ def spawn_world(
                 agent_environment = None
                 if process.user == ProcessUser.SVC_AGENT:
                     if browser_environment is None:
-                        browser_environment = world_browser_environment(context, world_index, endpoints)
+                        browser_environment = world_browser_environment(
+                            context, world_index, endpoints
+                        )
                     agent_environment = {
-                        **(_egress_environment(context, world_index, endpoints, configuration_addresses) or {}),
+                        **(
+                            _egress_environment(
+                                context, world_index, endpoints, configuration_addresses
+                            )
+                            or {}
+                        ),
                         **browser_environment,
                     }
                 handle = spawn_source_process(
@@ -7770,7 +7777,9 @@ def _read_customer_code_environment(work_directory: Path) -> dict[str, str]:
     return dict(typed.customer_code_environment)
 
 
-def read_job_json(work_directory: Path, unknown: Callable[[str], ProcessRuntimeError]) -> Any | None:
+def read_job_json(
+    work_directory: Path, unknown: Callable[[str], ProcessRuntimeError]
+) -> Any | None:
     """`/work/job.json` as JSON, or None when there is none (a local run). One that cannot be read fails the spawn,
     with ``unknown`` saying which setting could not be told."""
     try:
@@ -8608,7 +8617,9 @@ class ProcessRuntimeProvider:
                 egress_allowed_hosts=_read_egress_allowed_hosts(work_directory),
                 browser_allowed_sites=browser_sites,
                 # Read only where the job has sites: a job with no browser never parses the contract for one.
-                needs_browser=contract_needs_browser(bundle_dir) if browser_sites is not None else False,
+                needs_browser=contract_needs_browser(bundle_dir)
+                if browser_sites is not None
+                else False,
                 runner=self._runner,
                 sync_run=self._sync_run,
                 prober=self._prober,

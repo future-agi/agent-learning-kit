@@ -72,7 +72,9 @@ def entry_admits(entry: str, host: str) -> bool:
     host = host.strip().strip("[]").lower().rstrip(".")
     entry = entry.strip().lower().rstrip(".")
     if entry.startswith("*."):
-        return bool(entry[2:]) and host.endswith(entry[1:]) and len(host) > len(entry) - 1
+        return (
+            bool(entry[2:]) and host.endswith(entry[1:]) and len(host) > len(entry) - 1
+        )
     return bool(entry) and host == entry
 
 
@@ -254,7 +256,9 @@ def _handler(proxy: EgressProxy) -> type[BaseHTTPRequestHandler]:
                 return
             self._pipe(upstream)
 
-        def _upstream(self, host: str, port: int | str, method: str) -> socket.socket | None:
+        def _upstream(
+            self, host: str, port: int | str, method: str
+        ) -> socket.socket | None:
             """A connection to an allowed host, or None once the client has its error: 403 when its address is one
             the proxy refuses, 502 when it cannot be reached, 400 when the address is this proxy's own, which would
             only relay the client back to itself."""
