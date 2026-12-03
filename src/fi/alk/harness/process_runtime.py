@@ -2831,7 +2831,11 @@ def spawn_source_process(
 
     try:
         config_environment = materialize_config_resources(
-            runtime_dir, process.config_files, process.directories, injected
+            runtime_dir,
+            process.config_files,
+            process.directories,
+            injected,
+            authoritative_endpoints,
         )
         if resolved_user is not None and (process.config_files or process.directories):
             user_files.own_tree(
@@ -3263,6 +3267,18 @@ def wait_for_dependency(
     # Only the control service is the agent: a helper service (tools-api, a generated proxy)
     # that crashes or stalls is no `agent_*` cause, so it reads unknown.
     is_agent = dependency_name == manifest.runtime.control_service
+    environment = (
+        dependency.environment if isinstance(dependency, SourceProcess) else {}
+    )
+    databases = {
+        f"{{{{{capability.configuration_name}}}}}"
+        for capability in manifest.capabilities.values()
+        if capability.protocol is CapabilityProtocol.POSTGRES
+    }
+    own = ", ".join(
+        sorted(name for name, value in environment.items() if value in databases)
+    )
+    given = f" (set by the environment to its own database: {own})" if own else ""
     probes = _readiness_probes_for_process(manifest, dependency_name)
     if probes:
         port = port_plan.port_for(dependency_name, world_index)
@@ -3301,7 +3317,7 @@ def wait_for_dependency(
                 raise ProcessRuntimeError(
                     "depends_on",
                     "spawn_failed",
-                    f"{dependency_name}: exited before readiness probe passed"
+                    f"{dependency_name}: exited before readiness probe passed{given}"
                     f"{_output_tail(spawned.handle, spawned.local_auth_values)}",
                     process=dependency_name,
                     domain=(
@@ -3323,7 +3339,7 @@ def wait_for_dependency(
             timeout_error=lambda: ProcessRuntimeError(
                 "depends_on",
                 "depends_on_timeout",
-                f"{dependency_name}: readiness probe did not pass within {combined_timeout}s",
+                f"{dependency_name}: readiness probe did not pass within {combined_timeout}s{given}",
                 process=dependency_name,
                 domain=FailureDomain.INFRASTRUCTURE,
                 cause=(
@@ -3366,7 +3382,7 @@ def wait_for_dependency(
             raise ProcessRuntimeError(
                 "depends_on",
                 "spawn_failed",
-                f"{dependency_name}: exited before started_check passed"
+                f"{dependency_name}: exited before started_check passed{given}"
                 f"{_output_tail(spawned.handle, spawned.local_auth_values)}",
                 process=dependency_name,
                 domain=FailureDomain.AGENT,
@@ -3384,7 +3400,7 @@ def wait_for_dependency(
             "depends_on",
             "depends_on_timeout",
             f"{dependency_name}: started_check did not pass within "
-            f"{started_check.timeout_seconds}s"
+            f"{started_check.timeout_seconds}s{given}"
             f"{_output_tail(spawned.handle, spawned.local_auth_values)}",
             process=dependency_name,
             domain=FailureDomain.INFRASTRUCTURE,
