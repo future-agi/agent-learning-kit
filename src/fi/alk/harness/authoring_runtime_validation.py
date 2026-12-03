@@ -197,11 +197,14 @@ def _write_runtime_evidence(
                 "No runtime SQL business tables were available for source invariants; "
                 "private application state is not certified by this check"
             )
+    one_world_at_a_time = (
+        world_isolation is CheckStatus.NOT_APPLICABLE and not external_provider and not native_observation
+    )
     if world_isolation is CheckStatus.NOT_RUN:
         limitations.append(
             "concurrent world isolation was not applicable or runtime parallelism was safely degraded"
         )
-    elif world_isolation is CheckStatus.NOT_APPLICABLE and not external_provider and not native_observation:
+    elif one_world_at_a_time:
         limitations.append(
             "concurrent world isolation is not applicable because the runtime runs one world at a "
             "time; reset equivalence remains certified"
@@ -259,6 +262,7 @@ def _write_runtime_evidence(
         limitations=tuple(limitations),
         process_isolation=isolation_mode().value,
         door_user=_door_user(manifest),
+        one_world_at_a_time=one_world_at_a_time,
     )
     store.write_runtime_evidence(evidence)
     store.write_tool_certification(tool_report)
@@ -396,6 +400,7 @@ def _write_generic_certificate(
             frameworks=installed_frameworks(source),
             process_isolation=evidence.process_isolation,
             door_user=evidence.door_user,
+            one_world_at_a_time=evidence.one_world_at_a_time,
         ),
         checks=_with_judge_check(evidence.checks, authoring),
         repairs=repairs,

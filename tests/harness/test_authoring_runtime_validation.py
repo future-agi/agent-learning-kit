@@ -1134,6 +1134,7 @@ def test_runtime_evidence_reads_generic_models_when_world_isolation_not_run(
     assert evidence.compiler_version == "futureagi.no-state-compiler.v1"
     assert evidence.checks.schema_and_seed is CheckStatus.PASSED
     assert evidence.checks.world_isolation is CheckStatus.NOT_RUN
+    assert evidence.one_world_at_a_time is False
     assert evidence.checks.source_invariants.value == invariants_status
     if invariants_status == "not_applicable":
         assert any("private application state" in item for item in evidence.limitations)
@@ -1243,6 +1244,59 @@ def test_external_provider_runtime_evidence_marks_state_checks_not_applicable(
     assert checks.source_invariants is CheckStatus.NOT_APPLICABLE
     assert checks.reset_equivalence is CheckStatus.NOT_APPLICABLE
     assert checks.world_isolation is CheckStatus.NOT_APPLICABLE
+    # An external provider's isolation is not applicable for another reason: it is not one world at a time.
+    assert captured["evidence"].one_world_at_a_time is False
+
+
+def test_one_world_at_a_time_is_recorded_as_a_field_not_only_as_a_sentence(tmp_path, monkeypatch) -> None:
+    from fi.alk.harness import certification
+
+    captured = {}
+
+    class Store:
+        def __init__(self, _root):
+            pass
+
+        def read_source_model(self):
+            return SimpleNamespace(fingerprint="sha256:" + "b" * 64, engine="none")
+
+        def read_world_ir(self):
+            return SimpleNamespace(fingerprint="sha256:" + "c" * 64)
+
+        def write_runtime_evidence(self, evidence):
+            captured["evidence"] = evidence
+
+        def write_tool_certification(self, _report):
+            pass
+
+        def write_action_certification(self, _report):
+            pass
+
+    monkeypatch.setattr(certification, "GenericHarnessArtifactStore", Store)
+    authoring = tmp_path / "authoring"
+    authoring.mkdir()
+    (authoring / "contract.json").write_text("{}", encoding="utf-8")
+    manifest = SimpleNamespace(
+        provenance=SimpleNamespace(source_digest="a" * 64),
+        digest="sha256:" + "d" * 64,
+    )
+
+    _write_runtime_evidence(
+        job=SimpleNamespace(),
+        authoring=authoring,
+        manifest=manifest,
+        count=1,
+        external_provider=False,
+        tool_report=SimpleNamespace(certified_or_runtime_only=1, total=1),
+        action_report=SimpleNamespace(passed=1, certified=1, executable=1, total=1),
+        reset_equivalence=CheckStatus.PASSED,
+        world_isolation=CheckStatus.NOT_APPLICABLE,
+        chat_ingress=CheckStatus.PASSED,
+    )
+
+    evidence = captured["evidence"]
+    assert evidence.one_world_at_a_time is True
+    assert any("one world at a time" in item for item in evidence.limitations)
 
 
 @pytest.mark.parametrize(
@@ -1278,6 +1332,7 @@ def test_generic_certificate_combines_runtime_evidence_and_repair_history(
                 source_invariants=source_invariants,
             ),
             limitations=("tool trajectories not run",),
+            one_world_at_a_time=True,
         )
     )
     controller = RepairController()
@@ -1306,6 +1361,7 @@ def test_generic_certificate_combines_runtime_evidence_and_repair_history(
     assert certificate.runtime.harness_version == "0.3.1"
     assert certificate.runtime.snapshot == "snapshot-r1"
     assert certificate.runtime.validation_attempts == 1
+    assert certificate.runtime.one_world_at_a_time is True
     assert certificate.checks.scenario_setup_ready == "2/2"
     assert certificate.checks.source_invariants is source_invariants
     assert (
