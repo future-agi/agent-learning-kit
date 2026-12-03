@@ -62,6 +62,12 @@ from fi.simulate.runtime import (
     new_run_id,
 )
 from fi.simulate.results.futureagi import target_provider_usage
+from fi.simulate.simulation.engines.livekit_text import (
+    ENDINGS as TEXT_REHEARSAL_ENDINGS,
+    REFUSED_BEFORE_DIAL,
+    TEXT_REHEARSAL,
+    asks_text_rehearsal,
+)
 from fi.simulate.runtime.report import SimulationReport
 from fi.simulate.runtime.run import TestCaseStatus
 from fi.simulate.runtime.runner import SimulationRunner
@@ -949,6 +955,7 @@ def _build_spec(
         agent_first_silence_seconds=60.0,
         run_seconds=run_seconds,
         agent_definition=provider_agent,
+        text_rehearsal=asks_text_rehearsal(simulator_config),
     )
 
 
@@ -6149,6 +6156,7 @@ class CallRunnerImpl:
                 if artifact_id is not None:
                     recording_artifacts.append(artifact_id)
 
+        text_rehearsal = asks_text_rehearsal(self._context.job.agent.config)
         base = CallOutcome(
             calls=calls,
             tool_capture_failed=capture_failed,
@@ -6172,7 +6180,16 @@ class CallRunnerImpl:
                 and case.result.metadata.get("stop_reason")
                 else None
             ),
-            target_metrics=_target_metrics(case),
+            # A text-rehearsal call sends no speed figure of any kind, the provider's included.
+            target_metrics=None if text_rehearsal else _target_metrics(case),
+            # What the call did: the engine says the mode only when it ran in it.
+            mode=(
+                TEXT_REHEARSAL
+                if case is not None
+                and case.result is not None
+                and case.result.metadata.get("mode") == TEXT_REHEARSAL
+                else None
+            ),
             evidence_collected=collected,
             world_actions=tuple(acted),
             duplicates=tuple(duplicates),
@@ -6180,7 +6197,11 @@ class CallRunnerImpl:
             world_failures=world_failure_reasons(trial_notices),
             missing_evidence=missing_evidence(trial_notices, records),
             actor_briefs={
-                **{str(one["id"]): str(one.get("brief") or "") for one in call_actors if one.get("brief")},
+                **{
+                    str(one["id"]): str(one.get("brief") or "")
+                    for one in call_actors
+                    if one.get("brief")
+                },
                 **(actor_briefs or {}),
             },
             call_actors=_with_world_actors(
@@ -6265,10 +6286,21 @@ class CallRunnerImpl:
                 safe_details = {
                     key: value
                     for key, value in (case.failure.details or {}).items()
-                    if key in {
-                        "operation", "exception_type", "provider_code", "http_status",
-                        "sip_status_code", "stop_reason", "turn_count", "minimum_turn_count",
-                        "close_reason", "error_type", "status_code",
+                    if key
+                    in {
+                        "operation",
+                        "exception_type",
+                        "provider_code",
+                        "http_status",
+                        "sip_status_code",
+                        "stop_reason",
+                        "turn_count",
+                        "minimum_turn_count",
+                        "close_reason",
+                        "error_type",
+                        "status_code",
+                        "caller_lines_sent",
+                        "caller_line_errors",
                     }
                 }
                 logger.warning(
@@ -6313,6 +6345,19 @@ class CallRunnerImpl:
                     case.failure.message,
                     partial=base,
                     code="target_agent_tool_failed",
+                )
+            if case.failure is not None and case.failure.code in TEXT_REHEARSAL_ENDINGS:
+                # Text rehearsal's own endings keep their code; one refused before any dial placed no call.
+                refused = case.failure.code in REFUSED_BEFORE_DIAL
+                if not refused:
+                    await record_voice_usage(
+                        outcome="failed",
+                        failure_domain=failure_domain_for_code(case.failure.code),
+                    )
+                raise CallAborted(
+                    case.failure.message,
+                    partial=None if refused else base,
+                    code=case.failure.code,
                 )
             await record_voice_usage(
                 outcome="failed",
