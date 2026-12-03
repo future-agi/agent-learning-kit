@@ -265,3 +265,58 @@ def test_a_call_that_does_not_fit_the_published_schema_is_refused_with_its_reaso
     assert door.calls == [] and episode.observe().sequence == 0
     episode.step(action_id="a3", tool="refund", arguments={"order_id": "o1", "amount": 10})
     assert len(door.calls) == 1
+
+
+def _published(**spec) -> Episode:
+    """An episode publishing one tool of an agent's contract, typed as the release publishes it."""
+    from fi.alk.harness.chat_call_runner import _tools
+    from fi.alk.harness.contract import AgentContract
+
+    contract = AgentContract.model_validate({"tools": [{"name": "tool", **spec}]})
+    (typed,) = _tools(contract)
+    return Episode(
+        episode_id="ep-1",
+        prompt="Use the tool.",
+        door=_Door(),
+        catalogue=_Catalogue([PublicTool(typed["name"], typed["description"], typed["parameters"])]),
+    )
+
+
+@pytest.mark.parametrize(
+    ("arg_type", "value"),
+    [
+        ("list[int]", [1, 2]),
+        ("dict[str, int]", {"a": 1}),
+        ("Optional[int]", None),
+        ("Optional[int]", 3),
+        ("Any", {"any": "thing"}),
+        ("Union[int, str]", "five"),
+        ("Point", {"x": 1, "y": 2}),
+        ("int", "5"),
+        ("float", "2.5"),
+    ],
+)
+def test_a_call_the_agent_s_own_tool_would_take_is_never_refused_by_the_published_schema(arg_type, value) -> None:
+    """The published schema says only what the contract knows: a parameterized, union, custom or unknown type constrains
+    nothing, and a number a tool's schema would coerce from a string passes on to it. The tool's own binding decides."""
+    episode = _published(args=["value"], arg_types={"value": arg_type}, arg_required=["value"])
+    episode.step(action_id="a1", tool="tool", arguments={"value": value})
+    assert len(episode.door.calls) == 1
+
+
+def test_an_argument_the_contract_does_not_require_may_be_left_out_or_null() -> None:
+    episode = _published(args=["order_id", "limit"], arg_types={"order_id": "str", "limit": "int"}, arg_required=["order_id"])
+    episode.step(action_id="a1", tool="tool", arguments={"order_id": "o1"})
+    episode.step(action_id="a2", tool="tool", arguments={"order_id": "o1", "limit": None})
+    assert len(episode.door.calls) == 2
+
+
+def test_a_missing_required_argument_or_a_wrong_scalar_type_is_still_the_policy_s_mistake() -> None:
+    episode = _published(args=["order_id", "limit"], arg_types={"order_id": "str", "limit": "int"}, arg_required=["order_id"])
+    with pytest.raises(ToolNotPermitted, match="order_id"):
+        episode.step(action_id="a1", tool="tool", arguments={"limit": 3})
+    with pytest.raises(ToolNotPermitted, match="order_id"):
+        episode.step(action_id="a2", tool="tool", arguments={"order_id": 100})
+    with pytest.raises(ToolNotPermitted, match="limit"):
+        episode.step(action_id="a3", tool="tool", arguments={"order_id": "o1", "limit": [3]})
+    assert episode.door.calls == []

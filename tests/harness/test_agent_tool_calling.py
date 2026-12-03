@@ -186,3 +186,95 @@ def test_reverting_a_world_reverts_what_an_adk_tool_remembered(tmp_path):
     assert world.call("memorize", {"key": "seat", "value": "aisle"}).ok
     world.revert(mark)
     assert world.call("recall", {"key": "seat"}).result == {"value": None}
+
+
+# -- binding against what is really called ----------------------------------------------------
+
+
+def _injects_user(fn):
+    """A decorator like an auth wrapper: the tool's own `user` parameter is filled by the wrapper, never the caller."""
+    import functools
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        return fn(*args, user="u-1", **kwargs)
+
+    return wrapper
+
+
+def test_a_decorator_that_fills_a_parameter_of_the_tool_s_is_called_not_refused():
+    ran = []
+
+    @_injects_user
+    def tool(order_id, user):
+        ran.append((order_id, user))
+        return {"order": order_id, "user": user}
+
+    assert call_agent_tool(tool, {"order_id": "o1"}, Db(store=None)) == {"order": "o1", "user": "u-1"}
+    assert ran == [("o1", "u-1")]
+
+
+def test_a_decorated_route_style_tool_is_still_called_with_db_and_args():
+    def plain(db, args):
+        return {"order": args["order_id"]}
+
+    import functools
+
+    wrapped = functools.wraps(plain)(lambda *a, **kw: plain(*a, **kw))
+    assert call_agent_tool(wrapped, {"order_id": "o1"}, Db(store=None)) == {"order": "o1"}
+
+
+def test_a_type_error_inside_the_body_is_a_crash_and_the_body_runs_once():
+    ran = []
+
+    def tool(order_id):
+        ran.append(order_id)
+        return order_id + 1
+
+    with pytest.raises(TypeError):
+        call_agent_tool(tool, {"order_id": "o1"}, Db(store=None))
+    assert ran == ["o1"]
+
+
+def test_a_state_first_tool_given_a_wrong_argument_is_refused_as_the_caller_s_mistake():
+    def tool(state, deal_id):
+        return (state, deal_id)
+
+    with pytest.raises(Exception, match="invalid_input: ") as refused:
+        call_agent_tool(tool, {"deal": 3}, Db(store=None, state="S"), state=True)
+    assert type(refused.value).__name__ == "ToolError" and refused.value.category == "invalid_input"
+
+
+def test_a_tool_whose_signature_cannot_be_read_is_refused_when_its_arguments_do_not_bind():
+    class Opaque:
+        __signature__ = "not a signature"
+
+        def __call__(self, deal_id):
+            return deal_id
+
+    assert call_agent_tool(Opaque(), {"deal_id": 3}, Db(store=None)) == 3
+    with pytest.raises(Exception, match="invalid_input: ") as refused:
+        call_agent_tool(Opaque(), {"deal": 3}, Db(store=None))
+    assert type(refused.value).__name__ == "ToolError" and refused.value.category == "invalid_input"
+
+
+def test_a_langchain_schema_whose_own_validator_is_broken_is_a_crash_not_the_caller_s_mistake(tmp_path):
+    pytest.importorskip("langchain_core")
+    world = _bound(
+        tmp_path,
+        "lc_broken_validator",
+        "from langchain_core.tools import StructuredTool\n"
+        "from pydantic import BaseModel, field_validator\n"
+        "class Args(BaseModel):\n"
+        "    symbol: str\n"
+        "    @field_validator('symbol')\n"
+        "    @classmethod\n"
+        "    def _broken(cls, value):\n"
+        "        return value + 1\n"
+        "def _quote(symbol: str) -> dict:\n"
+        "    return {'symbol': symbol}\n"
+        "get_quote = StructuredTool.from_function(_quote, name='get_quote', description='A quote.', args_schema=Args)\n",
+        "get_quote",
+    )
+    crashed = world.call("get_quote", {"symbol": "ACME"})
+    assert (crashed.ok, crashed.refused) == (False, False), crashed

@@ -8,7 +8,16 @@ from types import SimpleNamespace
 import pytest
 
 from fi.alk.harness.contract import AgentContract
-from fi.alk.harness.lane_releases import _LaneCatalogue, _Lease, _unplayable, declare_resources, default_lane_timeout
+from fi.alk.harness.lane_releases import (
+    _LaneCatalogue,
+    _Lease,
+    _unplayable,
+    _with_agent_values,
+    declare_resources,
+    default_lane_timeout,
+    redact,
+)
+from fi.alk.harness.process_runtime import AgentProcess
 from fi.alk.harness.proofs import unprovable_entry
 from fi.alk.harness.scenario import Scenario, Step
 
@@ -144,3 +153,31 @@ def test_a_job_json_the_platform_wrote_is_never_replaced_and_an_unreadable_memin
     other.mkdir()
     declare_resources(other, meminfo=tmp_path / "absent")
     assert not (other / "job.json").exists()
+
+
+def _cleaned(text: str, environment: dict[str, str]) -> str:
+    """`text` as a lane cleans a refusal of what the agent's process was started with."""
+    lane = SimpleNamespace(_local_auth_values={"ALK_LOCAL_AUTH": "local-token-abcdef123456"})
+    return redact(text, _with_agent_values({"KEY": ("model", "injected-secret-value")}, AgentProcess(environment, cwd="/"), lane))
+
+
+def test_an_agent_s_ordinary_settings_leave_a_refusal_as_it_was_written():
+    environment = {"PGHOST": "localhost", "PGUSER": "postgres", "WORKERS": '{"workers": 1}', "MODE": "line one\nlimit"}
+    text = "only 10 orders at a time: limit 10 on postgres at localhost"
+    assert _cleaned(text, environment) == text
+
+
+def test_a_secret_the_agent_was_started_with_never_reaches_a_refusal():
+    environment = {
+        "STRIPE_API_KEY": "sk-live-abcdef123456",
+        "DB_PASS": "hunter2hunter2",
+        "DATABASE_URL": "postgresql://app:pw-abcdef@db:5432/app",
+    }
+    text = (
+        "refused with sk-live-abcdef123456 and hunter2hunter2 via postgresql://app:pw-abcdef@db:5432/app, "
+        "token local-token-abcdef123456, injected injected-secret-value"
+    )
+    cleaned = _cleaned(text, environment)
+    for value in ("sk-live-abcdef123456", "hunter2hunter2", "pw-abcdef", "local-token-abcdef123456", "injected-secret-value"):
+        assert value not in cleaned, cleaned
+    assert cleaned.startswith("refused with ")
