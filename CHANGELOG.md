@@ -4,6 +4,11 @@ All notable release changes for Agent Learning Kit are tracked here.
 
 ## Unreleased
 
+- A row counts as written before the run only when it is an actor's, keyed `<trial>:<actor>:h<n>` with that
+  actor's own id. Before, any row whose idempotency key ended in `:h` and a number did, so an agent that sent such
+  a key in its `Idempotency-Key` header had those writes left out of its checks, duplicate commits, its line of
+  changes and actors' triggers. `is_pre_run` (in `fi.alk.harness.world_door`, and re-exported from
+  `fi.alk.harness.actors`) now takes the action-log row, with its `actor_id` and `idempotency_key`, not the key.
 - World seeding no longer fails with `seed_order_invalid` when a seeded table has a foreign key to
   itself, such as `parent_id` or `manager_id`. The Postgres and SQLite compilers now insert that
   table's rows so each row follows the rows it references in the same table, using every such key.
