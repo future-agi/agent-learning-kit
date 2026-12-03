@@ -2246,6 +2246,41 @@ def _left_by_a_world(pid: int) -> bool:
     return bool(re.search(r"/worlds/w\d+(/|$)", cwd))
 
 
+# Which contained execution (cgroup leaf) each world port was last started in, one file per port, shared by
+# every harness process in this sandbox. Under per-user isolation a world process runs as its declared user,
+# whose `/proc/<pid>/fd` and cwd the harness cannot read, so a leftover is invisible to `_port_holders`; the
+# leaf it was started in is the harness's own and says it is ours.
+_PORT_LEAF_REGISTRY = Path(os.environ.get("ALK_PORT_LEAF_REGISTRY", "/tmp/alk-world-port-leaves"))
+
+
+def record_port_leaf(port: int, leaf_path: Path) -> None:
+    """Remember the leaf a world process on `port` was started in. Never fails a start."""
+    try:
+        _PORT_LEAF_REGISTRY.mkdir(parents=True, exist_ok=True)
+        (_PORT_LEAF_REGISTRY / str(port)).write_text(str(leaf_path), encoding="utf-8")
+    except OSError as exc:
+        logger.warning("could not record the leaf for port %s: %s", port, exc)
+
+
+def _stop_recorded_leaf(port: int) -> bool:
+    """Kill the leaf recorded for `port` when it still holds processes; True when one was killed."""
+    try:
+        recorded = Path((_PORT_LEAF_REGISTRY / str(port)).read_text(encoding="utf-8").strip())
+    except OSError:
+        return False
+    try:
+        populated = "populated 1" in (recorded / "cgroup.events").read_text(encoding="utf-8")
+    except OSError:
+        return False
+    if not populated:
+        return False
+    try:
+        (recorded / "cgroup.kill").write_text("1", encoding="utf-8")
+    except OSError:
+        return False
+    return True
+
+
 def claim_world_port(
     port: int,
     *,
@@ -2278,6 +2313,19 @@ def claim_world_port(
                     os.kill(pid, signal.SIGKILL)
                 except OSError:
                     pass
+        deadline = time.monotonic() + wait_seconds
+        while time.monotonic() < deadline:
+            if not _port_listening(port):
+                return
+            time.sleep(0.1)
+    elif not [pid for pid in holders if not _left_by_a_world(pid)] and _stop_recorded_leaf(port):
+        # No holder this sandbox can see is someone else's, and the leaf an earlier start of this port
+        # ran in still holds processes: it is a world process the harness started that outlived its
+        # teardown (invisible here because it runs as its declared user). Its leaf is killed.
+        logger.warning(
+            "port %s for %s in world %s is held by a process in the leaf an earlier start used; stopped it",
+            port, process_name, world_index,
+        )
         deadline = time.monotonic() + wait_seconds
         while time.monotonic() < deadline:
             if not _port_listening(port):
@@ -3156,6 +3204,9 @@ def spawn_source_process(
             process=process.name,
             domain=FailureDomain.AGENT,
         ) from exc
+    leaf = getattr(handle, "leaf", None)
+    if leaf is not None:
+        record_port_leaf(port, leaf.path)
     return SpawnedWorldProcess(
         process_name=process.name,
         handle=handle,
