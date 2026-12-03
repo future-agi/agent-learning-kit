@@ -1,0 +1,301 @@
+"""A LiveKit agent's tools played in an RL episode, which has no live call: methods of its `Agent` subclass that take
+`self` and a `RunContext`, run through the agent's handler child as path A runs them.
+
+The agent here is LiveKit-shaped, not LiveKit: `lk_fake` copies livekit-agents 1.9's `FunctionTool` (a descriptor that
+binds to the instance and hides `self` from its signature) and `RawFunctionTool`, so the harness is tested without the
+package it must never import.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from fi.alk.harness import chat_call_runner as chat
+from fi.alk.harness.handler_child import ChildWorld, HandlerChannel, start_handler_child
+from fi.alk.harness.world_door import WORLD_UNREACHABLE, ToolCall
+
+_LK_FAKE = '''
+import functools, inspect
+from types import SimpleNamespace
+from typing import Generic, TypeVar
+
+T = TypeVar("T")
+
+
+class RunContext(Generic[T]):
+    pass
+
+
+class ToolError(Exception):
+    pass
+
+
+class _Tool:
+    def __init__(self, func, info, instance=None):
+        functools.update_wrapper(self, func)
+        self._func, self._info, self._instance = func, info, instance
+
+    @property
+    def info(self):
+        return self._info
+
+    def __get__(self, obj, objtype=None):
+        if obj is None:
+            return self
+        bound = type(self)(self._func, self._info, instance=obj)
+        signature = inspect.signature(self._func)
+        bound.__signature__ = signature.replace(parameters=list(signature.parameters.values())[1:])
+        return bound
+
+    def __call__(self, *args, **kwargs):
+        if self._instance is not None:
+            return self._func(self._instance, *args, **kwargs)
+        return self._func(*args, **kwargs)
+
+
+class FunctionTool(_Tool):
+    def __init__(self, func, info, instance=None):
+        super().__init__(func, info, instance)
+        setattr(self, "__livekit_tool_info", info)
+
+
+class RawFunctionTool(_Tool):
+    def __init__(self, func, info, instance=None):
+        super().__init__(func, info, instance)
+        setattr(self, "__livekit_raw_tool_info", info)
+
+
+def function_tool(func=None, *, raw_schema=None):
+    def make(f):
+        if raw_schema is not None:
+            return RawFunctionTool(f, SimpleNamespace(name=raw_schema["name"], raw_schema=raw_schema))
+        return FunctionTool(f, SimpleNamespace(name=f.__name__))
+    return make(func) if func is not None else make
+
+
+class Agent:
+    def __init__(self, *, instructions, tools=()):
+        self.instructions = instructions
+        own = [getattr(self, name) for name, value in vars(type(self)).items() if isinstance(value, _Tool)]
+        self._tools = [*tools, *own]
+
+    @property
+    def tools(self):
+        return list(self._tools)
+'''
+
+_DESK_AGENT = '''
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+from lk_fake import Agent, RunContext, ToolError, function_tool
+
+
+@dataclass
+class Desk:
+    booked: list = field(default_factory=list)
+    listings: int = 0
+
+
+@dataclass
+class Userdata:
+    desk: Desk
+
+
+async def new_userdata() -> Userdata:
+    return Userdata(desk=Desk())
+
+
+class DeskAgent(Agent):
+    def __init__(self, *, userdata: Userdata) -> None:
+        self._listed = {}
+        self._clock = lambda: "09:00"  # never pickles: the constructor makes it again each call
+        super().__init__(instructions="front desk", tools=[self.build_note_tool(userdata)])
+
+    @function_tool
+    async def list_slots(self, ctx: RunContext[Userdata], day: str) -> str:
+        self._listed = {f"S-{day}": day}
+        ctx.userdata.desk.listings += 1
+        return ",".join(self._listed)
+
+    @function_tool
+    async def book(self, ctx: RunContext[Userdata], slot_id: str) -> str | None:
+        if slot_id not in self._listed:
+            raise ToolError(f"slot {slot_id} was not listed")
+        ctx.disallow_interruptions()
+        if ctx.speech_handle.interrupted:
+            return None
+        ctx.session.say("one moment")
+        ctx.userdata.desk.booked.append(slot_id)
+        return f"booked {slot_id} at {self._clock()}"
+
+    @function_tool
+    async def bookings(self, context: RunContext) -> list:
+        return list(context.userdata.desk.booked)
+
+    @function_tool
+    async def hang_up(self, ctx: RunContext[Userdata]) -> str:
+        await ctx.room.disconnect()
+        return "bye"
+
+    @function_tool(raw_schema={"name": "lookup_policy", "parameters": {"type": "object"}})
+    async def lookup_policy(self, raw_arguments: dict, ctx: RunContext) -> str:
+        return f"{raw_arguments['topic']} after {ctx.userdata.desk.listings} listing(s)"
+
+    def build_note_tool(self, userdata: Userdata):
+        @function_tool
+        async def note(ctx: RunContext[Userdata], text: str) -> str:
+            ctx.userdata.desk.booked.append(f"note:{text}")
+            return "noted"
+
+        return note
+
+
+class ClockAgent(Agent):
+    def __init__(self, *, timezone: str) -> None:
+        super().__init__(instructions="clock")
+
+    @function_tool
+    async def now(self) -> str:
+        return "noon"
+'''
+
+
+def _handler(agent: str, attribute: str) -> str:
+    """A sealed handler as `tools._binding` writes a construct-mode one with no factory."""
+    return (
+        f"from desk_agent import {agent}\n"
+        "from fi.alk.harness.world.runtime import call_agent_tool, settled\n\n"
+        "def handle(args, db):\n"
+        f"    instance = {agent}()\n"
+        f"    return settled(call_agent_tool(instance.{attribute}, args, db, state=False))\n"
+    )
+
+
+_HANDLERS = {
+    "list_slots": _handler("DeskAgent", "list_slots"),
+    "book": _handler("DeskAgent", "book"),
+    "bookings": _handler("DeskAgent", "bookings"),
+    "hang_up": _handler("DeskAgent", "hang_up"),
+    "lookup_policy": _handler("DeskAgent", "lookup_policy"),
+    "note": _handler("DeskAgent", "build_note_tool"),
+    "now": _handler("ClockAgent", "now"),
+}
+
+
+class _Store:
+    key = "none"
+
+    def start(self) -> None:
+        return None
+
+    def freeze(self) -> None:
+        return None
+
+    def restore(self, _held) -> None:
+        return None
+
+
+@pytest.fixture
+def source(tmp_path: Path) -> Path:
+    folder = tmp_path / "agent"
+    folder.mkdir()
+    (folder / "lk_fake.py").write_text(_LK_FAKE)
+    (folder / "desk_agent.py").write_text(_DESK_AGENT)
+    return folder
+
+
+@pytest.fixture
+def episode(source: Path, tmp_path: Path):
+    """Each call opens one episode: a handler child and a world of its own, as `lane_releases` opens them."""
+    children = []
+
+    def open_episode() -> ChildWorld:
+        child = start_handler_child(source=source, work_directory=tmp_path / f"work{len(children)}", world_index=0)
+        children.append(child)
+        return ChildWorld(
+            store=_Store(),
+            channel=HandlerChannel(child.sock),
+            tools=[{"name": name} for name in _HANDLERS],
+            handlers=_HANDLERS,
+            refusal_signature="",
+        )
+
+    yield open_episode
+    for child in children:
+        child.close()
+
+
+def test_a_method_tool_gets_self_and_a_context_and_both_persist_within_the_episode(episode):
+    world = episode()
+    listed = world.call("list_slots", {"day": "mon"})
+    booked = world.call("book", {"slot_id": "S-mon"})
+    noted = world.call("note", {"text": "window seat"})
+    kept = world.call("bookings", {})
+
+    assert listed.ok and listed.result == "S-mon"
+    # `self._listed` from list_slots, read by book through a handler that constructs the agent again; the clock, which
+    # never pickles, is the constructor's.
+    assert booked.ok and booked.result == "booked S-mon at 09:00"
+    # A method that builds a tool is bound in place of the tool its agent registered under the called name.
+    assert noted.ok and noted.result == "noted"
+    # The userdata, built by the module's own zero-argument function, is the one every tool saw.
+    assert kept.ok and kept.result == ["S-mon", "note:window seat"]
+
+
+def test_the_next_episode_starts_with_a_fresh_agent_and_userdata(episode):
+    first = episode()
+    first.call("list_slots", {"day": "mon"})
+    assert first.call("book", {"slot_id": "S-mon"}).ok
+
+    second = episode()
+    refused = second.call("book", {"slot_id": "S-mon"})
+    assert (refused.ok, refused.refused, refused.refusal_code) == (False, True, "world_rule")
+    assert "slot S-mon was not listed" in refused.error
+    assert second.call("bookings", {}).result == []
+
+
+def test_reverting_the_world_undoes_what_the_tools_did_to_self_and_the_userdata(episode):
+    world = episode()
+    world.call("list_slots", {"day": "mon"})
+    mark = world.checkpoint()
+    world.call("list_slots", {"day": "tue"})
+    assert world.call("book", {"slot_id": "S-tue"}).ok
+
+    world.revert(mark)
+
+    assert world.call("bookings", {}).result == []
+    assert world.call("book", {"slot_id": "S-tue"}).refused
+    assert world.call("book", {"slot_id": "S-mon"}).ok
+
+
+def test_a_raw_schema_tool_gets_its_arguments_whole_and_the_episode_s_userdata(episode):
+    world = episode()
+    world.call("list_slots", {"day": "mon"})
+    policy = world.call("lookup_policy", {"topic": "parking"})
+    assert policy.ok and policy.result == "parking after 1 listing(s)"
+
+
+def test_what_only_a_live_call_has_fails_the_call_as_the_world_s_never_the_model_s(episode):
+    world = episode()
+    # The contract says the agent refuses with RuntimeError; still no refusal.
+    world.refusal_signature = "raises RuntimeError or AttributeError when a slot is gone"
+    hung_up = world.call("hang_up", {})
+    unbuilt = world.call("now", {})
+
+    assert (hung_up.ok, hung_up.refused) == (False, False)
+    assert hung_up.error.startswith("OfflineUnsupported: ctx.room needs a live call")
+    # A constructor argument no binding gives and no userdata provides is ours to fail, with what was missing.
+    assert (unbuilt.ok, unbuilt.refused) == (False, False)
+    assert "ClockAgent cannot be constructed without a live call: it needs timezone" in unbuilt.error
+    outcome = chat.chat_door(world, None, {}, []).enter(ToolCall(action="hang_up", name="hang_up", arguments={}))
+    assert (outcome.outcome, outcome.refusal_code) == ("faulted", WORLD_UNREACHABLE)
+
+
+def test_the_arguments_the_model_gets_wrong_are_still_its_own_mistake(episode):
+    world = episode()
+    wrong = world.call("list_slots", {"weekday": "mon"})
+    assert (wrong.ok, wrong.refused) == (False, True) and wrong.error.startswith("invalid_input: ")
