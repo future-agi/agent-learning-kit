@@ -327,6 +327,23 @@ def test_published_tools_carry_the_releases_own_argument_schema() -> None:
     assert body["input_schema"]["properties"]["category"]["type"] == "string"
 
 
+def test_an_object_argument_keeps_its_own_fields_and_which_are_required() -> None:
+    nested = {
+        "type": "object",
+        "properties": {
+            "address": {
+                "type": "object",
+                "properties": {"city": {"type": "string"}, "zip": {"type": "string"}},
+                "required": ["city"],
+            }
+        },
+    }
+    body = tools_response([PublicTool("ship", "Ship an order", ("address",), nested)])["tools"][0]
+    address = body["input_schema"]["properties"]["address"]
+    assert address["properties"] == {"city": {"type": "string"}, "zip": {"type": "string"}}
+    assert address["required"] == ["city"]
+
+
 def test_a_missing_required_argument_is_named_and_nothing_runs() -> None:
     door = _Door()
     session = _new(SessionStore())

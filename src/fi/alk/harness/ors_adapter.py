@@ -192,6 +192,11 @@ def terminal_tool_name(published: Iterable[str]) -> str:
     return name
 
 
+# What an argument's schema keeps: enough for an object argument to keep its own fields and
+# which of them are required, and for a list argument to keep its items' shape.
+_ARGUMENT_SCHEMA_KEYS = ("type", "description", "enum", "items", "properties", "required", "additionalProperties")
+
+
 def _input_schema(tool: PublicTool) -> dict[str, Any]:
     """The tool's arguments as the release declares them: types, descriptions and which are
     required, so a trainer's model can call it right first time. Names only when the release
@@ -201,7 +206,7 @@ def _input_schema(tool: PublicTool) -> dict[str, Any]:
     out: dict[str, Any] = {
         "type": "object",
         "properties": {
-            name: {k: v for k, v in dict(properties.get(name) or {}).items() if k in ("type", "description", "enum", "items")}
+            name: {k: v for k, v in dict(properties.get(name) or {}).items() if k in _ARGUMENT_SCHEMA_KEYS}
             for name in tool.arguments
         },
     }

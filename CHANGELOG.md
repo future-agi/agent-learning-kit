@@ -4,6 +4,11 @@ All notable release changes for Agent Learning Kit are tracked here.
 
 ## Unreleased
 
+- RL training sessions: each published tool's listing carries its arguments' schema (types,
+  descriptions, which are required, and the fields of an object argument); a call with a missing or
+  wrongly typed argument is refused with the reason, and nothing runs; the terminal result says how
+  the episode ended (`ended`); and `fi.alk.trainer` waits out a full organization (429 with
+  `Retry-After`) and adds `start_run` and `run_episodes` for "train my model".
 - A voice agent's built-in suite evals now send `agent_prompt` only when the contract save copied the
   agent's instructions whole (the new `system_prompt_copied`): the lines the reading named in the
   source, as written, or a provider agent's whole prompt from its own definition. The provider's
