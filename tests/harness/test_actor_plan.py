@@ -41,18 +41,24 @@ def _sent_to(sent, result=None):
 
 
 @pytest.mark.parametrize(
-    "key, pre_run",
+    "actor, key, pre_run",
     [
-        ("t:priya:h1", True),
-        ("t:hr_manager:0", False),
-        ("t:hr_manager:l2", False),
-        ("t:h:h12", True),
-        (None, False),
+        ("priya", "t:priya:h1", True),
+        ("hr_manager", "t:hr_manager:0", False),
+        ("hr_manager", "t:hr_manager:l2", False),
+        ("h", "t:h:h12", True),
+        ("priya", None, False),
+        # The agent picks its own key: no key it sends makes its row history.
+        ("agent", "r:h1", False),
+        (None, "r:h1", False),
+        ("agent", "t:priya:h1", False),
+        # Another actor's history key on this actor's row is not this actor's history.
+        ("priya", "t:hr_manager:h1", False),
     ],
 )
-def test_only_a_key_ending_in_h_and_a_number_is_a_pre_run_row(key, pre_run):
+def test_only_an_actor_s_own_key_ending_in_h_and_a_number_is_a_pre_run_row(actor, key, pre_run):
     # An actor whose id starts with "h" (hr_manager) is never read as history.
-    assert is_pre_run(key) is pre_run
+    assert is_pre_run({"actor_id": actor, "idempotency_key": key}) is pre_run
 
 
 def test_hr_manager_s_actions_stay_in_the_trial_s_changes():

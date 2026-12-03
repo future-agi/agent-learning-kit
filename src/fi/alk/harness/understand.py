@@ -61,6 +61,11 @@ def _named_provider_profile() -> dict[str, Any] | None:
     return profile if isinstance(profile, dict) else {}
 
 
+def provider_prompt() -> str:
+    """The prompt of the connected agent the build named (a Vapi, Retell, LiveKit or phone agent), or ""."""
+    return str((_named_provider_profile() or {}).get("system_prompt") or "")
+
+
 def profile_in_force(source: AgentSource) -> dict[str, Any] | None:
     """The provider definition this reading is shown, if any: a source-free provider's own, or
     the one the build named beside a repository."""

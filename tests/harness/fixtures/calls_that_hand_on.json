@@ -1,0 +1,682 @@
+{
+ "in CrewAI's span": [
+  {
+   "lines": "c1 W1",
+   "alone": "Order 1 W1",
+   "observed": "Order 1 W1",
+   "listed": "Order 1 W1",
+   "joined": "Order 1 W1",
+   "joined list": "Order 1 W1",
+   "joined observed": "Order 1 W1"
+  },
+  {
+   "lines": "c1 W1",
+   "alone": "Order 1 W1",
+   "observed": "Order 1 W1",
+   "listed": "Order 1 W1",
+   "joined": "Order 1 W1",
+   "joined list": "Order 1 W1",
+   "joined observed": "Order 1 W1"
+  }
+ ],
+ "in CrewAI's span, before another of it": [
+  {
+   "lines": "c1 W1, c1 ",
+   "alone": "Order 1, Order 1 W1",
+   "observed": "Order 1",
+   "listed": "Order 1",
+   "joined": "Order 1, Order 1 W1",
+   "joined list": "Order 1",
+   "joined observed": "Order 1"
+  },
+  {
+   "lines": "c1 W1, c1 ",
+   "alone": "Order 1, Order 1 W1 not graded",
+   "observed": "Order 1",
+   "listed": "Order 1",
+   "joined": "Order 1, Order 1 W1 not graded",
+   "joined list": "Order 1",
+   "joined observed": "Order 1"
+  }
+ ],
+ "in the other's, first": [
+  {
+   "lines": "l W1, c1 ",
+   "alone": " W1, Order 1",
+   "observed": " W1, Order 1",
+   "listed": " W1, Order 1",
+   "joined": " W1, Order 1",
+   "joined list": "Order 1",
+   "joined observed": "Order 1"
+  },
+  {
+   "lines": "l W1, c1 ",
+   "alone": " W1 not graded, Order 1",
+   "observed": " W1 not graded, Order 1",
+   "listed": " W1 not graded, Order 1",
+   "joined": " W1 not graded, Order 1",
+   "joined list": "Order 1",
+   "joined observed": "Order 1"
+  }
+ ],
+ "in the other's, after it": [
+  {
+   "lines": "c1 , l W1",
+   "alone": " W1, Order 1",
+   "observed": " W1, Order 1",
+   "listed": " W1, Order 1",
+   "joined": " W1, Order 1",
+   "joined list": "Order 1",
+   "joined observed": "Order 1"
+  },
+  {
+   "lines": "c1 , l W1",
+   "alone": " W1 not graded, Order 1",
+   "observed": " W1 not graded, Order 1",
+   "listed": " W1 not graded, Order 1",
+   "joined": " W1 not graded, Order 1",
+   "joined list": "Order 1",
+   "joined observed": "Order 1"
+  }
+ ],
+ "in both": [
+  {
+   "lines": "c1 W1, l W2",
+   "alone": " W2, Order 1 W1",
+   "observed": " W2, Order 1 W1",
+   "listed": " W2, Order 1 W1",
+   "joined": " W2, Order 1 W1",
+   "joined list": "Order 1 W1",
+   "joined observed": "Order 1 W1"
+  },
+  {
+   "lines": "c1 W1, l W2",
+   "alone": " W2, Order 1 W1",
+   "observed": " W2, Order 1 W1",
+   "listed": " W2, Order 1 W1",
+   "joined": " W2, Order 1 W1",
+   "joined list": "Order 1 W1",
+   "joined observed": "Order 1 W1"
+  }
+ ],
+ "in both, the other's first": [
+  {
+   "lines": "l W1, c1 W2",
+   "alone": " W1, Order 1 W2",
+   "observed": " W1, Order 1 W2",
+   "listed": " W1, Order 1 W2",
+   "joined": " W1, Order 1 W2",
+   "joined list": "Order 1 W2",
+   "joined observed": "Order 1 W2"
+  },
+  {
+   "lines": "l W1, c1 W2",
+   "alone": " W1, Order 1 W2",
+   "observed": " W1, Order 1 W2",
+   "listed": " W1, Order 1 W2",
+   "joined": " W1, Order 1 W2",
+   "joined list": "Order 1 W2",
+   "joined observed": "Order 1 W2"
+  }
+ ],
+ "in two of CrewAI's, one in the other": [
+  {
+   "lines": "c2 W1, c W2, l ",
+   "alone": ",  W2, Order 2 W1",
+   "observed": ", Order 1",
+   "listed": ", Order 1 W2",
+   "joined": ",  W2, Order 2 W1",
+   "joined list": "Order 1 W2",
+   "joined observed": "Order 1"
+  },
+  {
+   "lines": "c2 W1, c W2, l ",
+   "alone": ",  W2 not graded, Order 2 W1 not graded",
+   "observed": ", Order 1",
+   "listed": ", Order 1",
+   "joined": ",  W2 not graded, Order 2 W1 not graded",
+   "joined list": "Order 1 W2",
+   "joined observed": "Order 1"
+  }
+ ],
+ "in the outer of two of CrewAI's": [
+  {
+   "lines": "c2 , c W1, l ",
+   "alone": ",  W1, Order 2",
+   "observed": ", Order 1",
+   "listed": ", Order 1 W1",
+   "joined": ",  W1, Order 2",
+   "joined list": "Order 1 W1",
+   "joined observed": "Order 1"
+  },
+  {
+   "lines": "c2 , c W1, l ",
+   "alone": ",  W1 not graded, Order 2",
+   "observed": ", Order 1",
+   "listed": ", Order 1",
+   "joined": ",  W1 not graded, Order 2",
+   "joined list": "Order 1 W1",
+   "joined observed": "Order 1"
+  }
+ ],
+ "in the other's, after two of CrewAI's": [
+  {
+   "lines": "c2 , l W1",
+   "alone": " W1, Order 2",
+   "observed": " W1, Order 1",
+   "listed": "Order 1 W1",
+   "joined": " W1, Order 2",
+   "joined list": "Order 1 W1",
+   "joined observed": "Order 1"
+  },
+  {
+   "lines": "c2 , l W1",
+   "alone": " W1 not graded, Order 2",
+   "observed": " W1 not graded, Order 1",
+   "listed": "Order 1 W1",
+   "joined": " W1 not graded, Order 2",
+   "joined list": "Order 1 W1",
+   "joined observed": "Order 1"
+  }
+ ],
+ "in the other's, between two of CrewAI's": [
+  {
+   "lines": "c1 , l W1, c1 ",
+   "alone": " W1, Order 1, Order 1",
+   "observed": ", Order 1",
+   "listed": ", Order 1",
+   "joined": " W1, Order 1, Order 1",
+   "joined list": "Order 1",
+   "joined observed": "Order 1"
+  },
+  {
+   "lines": "c1 , l W1, c1 ",
+   "alone": " W1 not graded, Order 1, Order 1",
+   "observed": ", Order 1",
+   "listed": ", Order 1",
+   "joined": " W1 not graded, Order 1, Order 1",
+   "joined list": "Order 1",
+   "joined observed": "Order 1"
+  }
+ ],
+ "in one that never ends": [
+  {
+   "lines": "c1 W1",
+   "alone": "Order 1 W1",
+   "observed": "Order 1 W1",
+   "listed": "Order 1 W1",
+   "joined": "Order 1 W1",
+   "joined list": "Order 1 W1",
+   "joined observed": "Order 1 W1"
+  },
+  {
+   "lines": "c1 W1",
+   "alone": "Order 1 W1",
+   "observed": "Order 1 W1",
+   "listed": "Order 1 W1",
+   "joined": "Order 1 W1",
+   "joined list": "Order 1 W1",
+   "joined observed": "Order 1 W1"
+  }
+ ],
+ "in one that never ends, after it": [
+  {
+   "lines": "c1 , l W1",
+   "alone": " W1, Order 1",
+   "observed": " W1, Order 1",
+   "listed": " W1, Order 1",
+   "joined": " W1, Order 1",
+   "joined list": "Order 1",
+   "joined observed": "Order 1"
+  },
+  {
+   "lines": "c1 , l W1",
+   "alone": " W1 not graded, Order 1",
+   "observed": " W1 not graded, Order 1",
+   "listed": " W1 not graded, Order 1",
+   "joined": " W1 not graded, Order 1",
+   "joined list": "Order 1",
+   "joined observed": "Order 1"
+  }
+ ],
+ "in CrewAI's that never ends": [
+  {
+   "lines": "c W1",
+   "alone": " W1",
+   "observed": "Order 1 W1",
+   "listed": "Order 1 W1",
+   "joined": " W1",
+   "joined list": "Order 1 W1",
+   "joined observed": "Order 1 W1"
+  },
+  {
+   "lines": "c W1",
+   "alone": " W1",
+   "observed": "Order 1 W1",
+   "listed": "Order 1 W1",
+   "joined": " W1",
+   "joined list": "Order 1 W1",
+   "joined observed": "Order 1 W1"
+  }
+ ],
+ "still out": [
+  {
+   "lines": "c1 , l W1",
+   "alone": " W1, Order 1",
+   "observed": " W1, Order 1",
+   "listed": " W1, Order 1",
+   "joined": " W1, Order 1",
+   "joined list": "Order 1",
+   "joined observed": "Order 1"
+  },
+  {
+   "lines": "c1 , l W1",
+   "alone": " W1 not graded, Order 1",
+   "observed": " W1 not graded, Order 1",
+   "listed": " W1 not graded, Order 1",
+   "joined": " W1 not graded, Order 1",
+   "joined list": "Order 1",
+   "joined observed": "Order 1"
+  }
+ ],
+ "still out, in CrewAI's that outlives the other's": [
+  {
+   "lines": "c W1, l ",
+   "alone": ",  W1",
+   "observed": ", Order 1",
+   "listed": ", Order 1 W1",
+   "joined": ",  W1",
+   "joined list": "Order 1 W1",
+   "joined observed": "Order 1 W1"
+  },
+  {
+   "lines": "c W1, l ",
+   "alone": ",  W1 not graded",
+   "observed": ", Order 1",
+   "listed": ", Order 1",
+   "joined": ",  W1 not graded",
+   "joined list": "Order 1 W1",
+   "joined observed": "Order 1 W1"
+  }
+ ],
+ "a pass in CrewAI's span": [
+  {
+   "lines": "c1 Billing!",
+   "alone": "Order 1 Billing!",
+   "observed": "Order 1 Billing!",
+   "listed": "Order 1 Billing!",
+   "joined": "Order 1 Billing!",
+   "joined list": "Order 1 Billing!",
+   "joined observed": "Order 1 Billing!"
+  },
+  {
+   "lines": "c1 Billing!",
+   "alone": "Order 1 Billing!",
+   "observed": "Order 1 Billing!",
+   "listed": "Order 1 Billing!",
+   "joined": "Order 1 Billing!",
+   "joined list": "Order 1 Billing!",
+   "joined observed": "Order 1 Billing!"
+  }
+ ],
+ "a pass in the other's": [
+  {
+   "lines": "c1 , l Billing",
+   "alone": " Billing, Order 1",
+   "observed": " Billing, Order 1",
+   "listed": " Billing, Order 1",
+   "joined": " Billing, Order 1",
+   "joined list": "Order 1",
+   "joined observed": "Order 1"
+  },
+  {
+   "lines": "c1 , l Billing",
+   "alone": " Billing not graded, Order 1",
+   "observed": " Billing not graded, Order 1",
+   "listed": " Billing not graded, Order 1",
+   "joined": " Billing not graded, Order 1",
+   "joined list": "Order 1",
+   "joined observed": "Order 1"
+  }
+ ],
+ "a transfer that the other's span names": [
+  {
+   "lines": "c1 ",
+   "alone": "Order 1",
+   "observed": "Order 1",
+   "listed": "Order 1",
+   "joined": "Order 1",
+   "joined list": "Order 1",
+   "joined observed": "Order 1"
+  },
+  {
+   "lines": "c1 ",
+   "alone": "Order 1",
+   "observed": "Order 1",
+   "listed": "Order 1",
+   "joined": "Order 1",
+   "joined list": "Order 1",
+   "joined observed": "Order 1"
+  }
+ ],
+ "a transfer that CrewAI's names": [
+  {
+   "lines": "c1 Billing!",
+   "alone": "Order 1 Billing!",
+   "observed": "Order 1 Billing!",
+   "listed": "Order 1 Billing!",
+   "joined": "Order 1 Billing!",
+   "joined list": "Order 1 Billing!",
+   "joined observed": "Order 1 Billing!"
+  },
+  {
+   "lines": "c1 Billing!",
+   "alone": "Order 1 Billing!",
+   "observed": "Order 1 Billing!",
+   "listed": "Order 1 Billing!",
+   "joined": "Order 1 Billing!",
+   "joined list": "Order 1 Billing!",
+   "joined observed": "Order 1 Billing!"
+  }
+ ],
+ "the worker's own call of the tool": [
+  {
+   "lines": "c2  in c1, c1 W1",
+   "alone": "Order 1 W1, Order 2 placed",
+   "observed": "Order 1 W1",
+   "listed": "Order 1 W1",
+   "joined": "Order 1 W1, Order 2 placed",
+   "joined list": "Order 1 W1",
+   "joined observed": "Order 1 W1"
+  },
+  {
+   "lines": "c2  in c1, c1 W1",
+   "alone": "Order 1 W1 not graded, Order 2 placed",
+   "observed": "Order 1 W1",
+   "listed": "Order 1 W1",
+   "joined": "Order 1 W1 not graded, Order 2 placed",
+   "joined list": "Order 1 W1",
+   "joined observed": "Order 1 W1"
+  }
+ ],
+ "a worker that makes a call": [
+  {
+   "lines": "lB  in c1, c1 W1",
+   "alone": "Order 1 W1, RB placed",
+   "observed": "Order 1 W1, RB placed",
+   "listed": "Order 1 W1, RB placed",
+   "joined": "Order 1 W1, RB placed",
+   "joined list": "Order 1 W1",
+   "joined observed": "Order 1 W1"
+  },
+  {
+   "lines": "lB  in c1, c1 W1",
+   "alone": "Order 1 W1, RB placed",
+   "observed": "Order 1 W1, RB placed",
+   "listed": "Order 1 W1, RB placed",
+   "joined": "Order 1 W1, RB placed",
+   "joined list": "Order 1 W1",
+   "joined observed": "Order 1 W1"
+  }
+ ],
+ "a worker in the other's that makes a call": [
+  {
+   "lines": "c1 , l W1, lB  in l",
+   "alone": " W1, Order 1, RB placed",
+   "observed": " W1, Order 1, RB placed",
+   "listed": " W1, Order 1, RB placed",
+   "joined": " W1, Order 1, RB placed",
+   "joined list": "Order 1",
+   "joined observed": "Order 1"
+  },
+  {
+   "lines": "c1 , l W1, lB  in l",
+   "alone": " W1 not graded, Order 1, RB placed",
+   "observed": " W1 not graded, Order 1, RB placed",
+   "listed": " W1 not graded, Order 1, RB placed",
+   "joined": " W1 not graded, Order 1, RB placed",
+   "joined list": "Order 1",
+   "joined observed": "Order 1"
+  }
+ ],
+ "beside a call that hands nothing on": [
+  {
+   "lines": "c1 W1, c2 ",
+   "alone": "Order 1 W1, Order 2",
+   "observed": "Order 1 W1",
+   "listed": "Order 1 W1",
+   "joined": "Order 1 W1, Order 2",
+   "joined list": "Order 1 W1",
+   "joined observed": "Order 1 W1"
+  },
+  {
+   "lines": "c1 W1, c2 ",
+   "alone": "Order 1 W1 not graded, Order 2",
+   "observed": "Order 1 W1",
+   "listed": "Order 1 W1",
+   "joined": "Order 1 W1 not graded, Order 2",
+   "joined list": "Order 1 W1",
+   "joined observed": "Order 1 W1"
+  }
+ ],
+ "beside a call of the other's own": [
+  {
+   "lines": "c1 W1, l2 ",
+   "alone": "Order 1 W1, Order 2",
+   "observed": "Order 1, Order 2",
+   "listed": "Order 1 W1, Order 2",
+   "joined": "Order 1 W1, Order 2",
+   "joined list": "Order 1 W1",
+   "joined observed": "Order 1 W1"
+  },
+  {
+   "lines": "c1 W1, l2 ",
+   "alone": "Order 1 W1 not graded, Order 2",
+   "observed": "Order 1, Order 2",
+   "listed": "Order 1, Order 2",
+   "joined": "Order 1 W1 not graded, Order 2",
+   "joined list": "Order 1 W1",
+   "joined observed": "Order 1 W1"
+  }
+ ],
+ "nothing handed on": [
+  {
+   "lines": "c1 ",
+   "alone": "Order 1",
+   "observed": "Order 1",
+   "listed": "Order 1",
+   "joined": "Order 1",
+   "joined list": "Order 1",
+   "joined observed": "Order 1"
+  },
+  {
+   "lines": "c1 ",
+   "alone": "Order 1",
+   "observed": "Order 1",
+   "listed": "Order 1",
+   "joined": "Order 1",
+   "joined list": "Order 1",
+   "joined observed": "Order 1"
+  }
+ ],
+ "the other's kept its own": [
+  {
+   "lines": "c1 ",
+   "alone": "Order 1",
+   "observed": "Order 1",
+   "listed": "Order 1",
+   "joined": "Order 1",
+   "joined list": "Order 1",
+   "joined observed": "Order 1"
+  },
+  {
+   "lines": "c1 ",
+   "alone": "Order 1",
+   "observed": "Order 1",
+   "listed": "Order 1",
+   "joined": "Order 1",
+   "joined list": "Order 1",
+   "joined observed": "Order 1"
+  }
+ ],
+ "three of CrewAI's in one": [
+  {
+   "lines": "c1 , c2 , c3 ",
+   "alone": "1, 2, 3",
+   "observed": "Order 1",
+   "listed": "Order 1",
+   "joined": "1, 2, 3",
+   "joined list": "Order 1",
+   "joined observed": "Order 1"
+  },
+  {
+   "lines": "c1 , c2 , c3 ",
+   "alone": "1, 2, 3",
+   "observed": "Order 1",
+   "listed": "Order 1",
+   "joined": "1, 2, 3",
+   "joined list": "Order 1",
+   "joined observed": "Order 1"
+  }
+ ],
+ "the other's never ends": [
+  {
+   "lines": "c1 ",
+   "alone": "Order 1",
+   "observed": "Order 1",
+   "listed": "Order 1",
+   "joined": "Order 1",
+   "joined list": "Order 1",
+   "joined observed": "Order 1"
+  },
+  {
+   "lines": "c1 ",
+   "alone": "Order 1",
+   "observed": "Order 1",
+   "listed": "Order 1",
+   "joined": "Order 1",
+   "joined list": "Order 1",
+   "joined observed": "Order 1"
+  }
+ ],
+ "the other's failed": [
+  {
+   "lines": "c1 ",
+   "alone": "Order 1",
+   "observed": "Order 1",
+   "listed": "Order 1",
+   "joined": "Order 1",
+   "joined list": "Order 1",
+   "joined observed": "Order 1"
+  },
+  {
+   "lines": "c1 ",
+   "alone": "Order 1",
+   "observed": "Order 1",
+   "listed": "Order 1",
+   "joined": "Order 1",
+   "joined list": "Order 1",
+   "joined observed": "Order 1"
+  }
+ ],
+ "CrewAI's failed": [
+  {
+   "lines": "c ",
+   "alone": "",
+   "observed": "Order 1",
+   "listed": "Order 1",
+   "joined": "",
+   "joined list": "Order 1",
+   "joined observed": "Order 1"
+  },
+  {
+   "lines": "c ",
+   "alone": "",
+   "observed": "Order 1",
+   "listed": "Order 1",
+   "joined": "",
+   "joined list": "Order 1",
+   "joined observed": "Order 1"
+  }
+ ],
+ "two of CrewAI's, one in the other": [
+  {
+   "lines": "c2 , l ",
+   "alone": ", Order 2",
+   "observed": ", Order 1",
+   "listed": "Order 1",
+   "joined": ", Order 2",
+   "joined list": "Order 1",
+   "joined observed": "Order 1"
+  },
+  {
+   "lines": "c2 , l ",
+   "alone": ", Order 2",
+   "observed": ", Order 1",
+   "listed": "Order 1",
+   "joined": ", Order 2",
+   "joined list": "Order 1",
+   "joined observed": "Order 1"
+  }
+ ],
+ "a lone span that kept nothing, beside": [
+  {
+   "lines": "c1 , l , c2 W1, c1 ",
+   "alone": ", Order 1, R1, R2 W1",
+   "observed": ", Order 1",
+   "listed": ", Order 1",
+   "joined": ", Order 1, R1, R2 W1",
+   "joined list": "Order 1",
+   "joined observed": "Order 1"
+  },
+  {
+   "lines": "c1 , l , c2 W1, c1 ",
+   "alone": ", Order 1, R1, R2 W1 not graded",
+   "observed": ", Order 1",
+   "listed": ", Order 1",
+   "joined": ", Order 1, R1, R2 W1 not graded",
+   "joined list": "Order 1",
+   "joined observed": "Order 1"
+  }
+ ],
+ "a lone span that kept nothing, and a pass": [
+  {
+   "lines": "l , c1 Billing!, c2 , c0 ",
+   "alone": ", Order 1 Billing!, Order 2, R0",
+   "observed": ", Order 1 Billing!",
+   "listed": ", Order 1 Billing!",
+   "joined": ", Order 1 Billing!, Order 2, R0",
+   "joined list": "Order 1 Billing!",
+   "joined observed": "Order 1 Billing!"
+  },
+  {
+   "lines": "l , c1 Billing!, c2 , c0 ",
+   "alone": ", Order 1 Billing! not graded, Order 2, R0",
+   "observed": ", Order 1 Billing!",
+   "listed": ", Order 1 Billing!",
+   "joined": ", Order 1 Billing! not graded, Order 2, R0",
+   "joined list": "Order 1 Billing!",
+   "joined observed": "Order 1 Billing!"
+  }
+ ],
+ "a worker named when it ends": [
+  {
+   "lines": "c1 , l run",
+   "alone": " run, Order 1",
+   "observed": " run, Order 1",
+   "listed": " run, Order 1",
+   "joined": " run, Order 1",
+   "joined list": "Order 1",
+   "joined observed": "Order 1"
+  },
+  {
+   "lines": "c1 , l run",
+   "alone": " run not graded, Order 1",
+   "observed": " run not graded, Order 1",
+   "listed": " run not graded, Order 1",
+   "joined": " run not graded, Order 1",
+   "joined list": "Order 1",
+   "joined observed": "Order 1"
+  }
+ ]
+}

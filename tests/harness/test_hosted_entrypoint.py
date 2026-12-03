@@ -5467,6 +5467,39 @@ def test_a_scenario_start_reaches_the_platform_as_the_call_starts() -> None:
     assert [record["type"] for record in transport.event_records] == ["scenario_started"]
 
 
+def test_a_placed_call_reaches_the_platform_with_its_provider_id_while_live() -> None:
+    """Sent as the call is placed, not with its receipt: a stop checks this call with its provider by id."""
+    transport = FakeTransport()
+    adapter = _build_adapter(transport)
+    asyncio.run(adapter.call_connected(scenario_key="s1", provider_call_id="call-1"))
+    assert [(record["type"], record["payload"]) for record in transport.event_records] == [
+        ("call_connected", {"scenario_key": "s1", "provider_call_id": "call-1"})
+    ]
+
+
+def test_the_call_runner_s_hook_tells_the_platform_a_placed_call_under_its_scenario() -> None:
+    class ConnectingCallRunner(FakeCallRunner):
+        def __init__(self, adapter: he.OutboundAdapter, context: he.CallRunnerContext) -> None:
+            super().__init__(adapter)
+            self._context = context
+
+        async def run(self, scenario: FakeScenario, runtime: EnvironmentRuntime) -> CallOutcome:
+            assert self._context.call_connected is not None
+            await self._context.call_connected(scenario.scenario_key, "call-1")
+            return await super().run(scenario, runtime)
+
+    harness = _build_harness(
+        scenarios=[FakeScenario("voice-0", "platform-voice-0", [FakeSubGoal("holds", True)])]
+    )
+    harness.deps.build_call_runner = ConnectingCallRunner
+    assert _run(harness) == he.EXIT_OK
+    assert [
+        record["payload"]
+        for record in harness.transport.event_records
+        if record["type"] == "call_connected"
+    ] == [{"scenario_key": "voice-0", "provider_call_id": "call-1"}]
+
+
 def test_bad_subfolder_fails_terminal_before_compose(monkeypatch):
     from fi.alk.harness.source_folder import subfolder_not_found
 
@@ -6154,3 +6187,148 @@ def test_a_receipt_s_duplicate_commits_reach_the_platform_as_a_field() -> None:
 
     assert asyncio.run(sent(2))["call"]["duplicate_commits"] == 2
     assert "duplicate_commits" not in asyncio.run(sent(0))["call"]
+
+
+# -- Tool content masked before an upload ---------------------------------------------------------
+
+_MASKED_KEY = "sk-proj-" + "Ab3x9Q" * 8
+
+
+def _uploads(adapter: he.OutboundAdapter, monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    said: list[str] = []
+
+    async def log(*, level: str, message: str, **_: Any) -> None:
+        said.append(f"{level}: {message}")
+
+    monkeypatch.setattr(adapter, "log", log)
+    return said
+
+
+def test_an_uploaded_tool_trace_is_masked_and_named_by_its_masked_bytes() -> None:
+    transport = FakeTransport()
+    adapter = _build_adapter(transport, extra_secret_values=("declared-" + "Zq7" * 5,))
+    line = {
+        "name": "fetch",
+        "arguments": {"password": "plainpass1"},
+        "result": "declared-" + "Zq7" * 5,
+    }
+    raw = json.dumps(line, sort_keys=True).encode()
+
+    artifact_id = asyncio.run(
+        adapter.upload_artifact(raw, kind=ob.ArtifactKind.TOOL_TRACE, scenario_key="s1")
+    )
+
+    digest = artifact_id.removeprefix("sha256:")
+    sent = transport.artifacts[digest]
+    assert digest == hashlib.sha256(sent).hexdigest()
+    assert json.loads(sent) == {
+        "name": "fetch",
+        "arguments": {"password": "[redacted]"},
+        "result": "***",
+    }
+    spooled = list((adapter._spool.root / "artifacts").rglob(f"{digest}*"))
+    assert spooled and all(
+        b"plainpass1" not in path.read_bytes() for path in spooled if path.is_file()
+    )
+    assert [entry["artifact_id"] for entry in adapter._manifest_entries] == [
+        artifact_id
+    ]
+    # Sent again, the same masked bytes: the same id, uploaded once.
+    assert (
+        asyncio.run(
+            adapter.upload_artifact(
+                raw, kind=ob.ArtifactKind.TOOL_TRACE, scenario_key="s1"
+            )
+        )
+        == artifact_id
+    )
+
+
+def test_an_upload_with_nothing_to_mask_sends_the_bytes_it_was_handed() -> None:
+    transport = FakeTransport()
+    adapter = _build_adapter(transport)
+    raw = json.dumps(
+        {"name": "look_up_order", "arguments": {"order_id": "A-1001"}}
+    ).encode()
+
+    artifact_id = asyncio.run(
+        adapter.upload_artifact(raw, kind=ob.ArtifactKind.TOOL_TRACE, scenario_key="s1")
+    )
+
+    assert artifact_id == "sha256:" + hashlib.sha256(raw).hexdigest()
+    assert transport.artifacts[artifact_id.removeprefix("sha256:")] == raw
+
+
+def test_an_upload_whose_masking_fails_is_refused_and_never_sent_raw(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    transport = FakeTransport()
+    adapter = _build_adapter(transport)
+    said = _uploads(adapter, monkeypatch)
+    raw = b"\xff\xfe " + _MASKED_KEY.encode()
+
+    assert (
+        asyncio.run(
+            adapter.upload_artifact(
+                raw, kind=ob.ArtifactKind.TOOL_TRACE, scenario_key="s1"
+            )
+        )
+        is None
+    )
+
+    assert transport.artifacts == {}
+    assert said == [
+        "error: artifact upload refused: kind=tool_trace, masking failed (UnicodeDecodeError)"
+    ]
+    assert _MASKED_KEY not in "".join(said)
+
+
+@pytest.mark.parametrize(
+    "kind", [ob.ArtifactKind.TOOL_TRACE, ob.ArtifactKind.TRANSCRIPT]
+)
+def test_a_withheld_kind_is_refused_before_it_is_masked(
+    kind: ob.ArtifactKind, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    transport = FakeTransport()
+    adapter = _build_adapter(transport)
+    adapter.configure_artifacts(
+        HarnessArtifactPolicy(level=ArtifactLevel.METADATA_ONLY)
+    )
+    said = _uploads(adapter, monkeypatch)
+
+    with mock.patch.object(he, "mask_artifact", side_effect=AssertionError("masked")):
+        assert (
+            asyncio.run(adapter.upload_artifact(b"{}", kind=kind, scenario_key="s1"))
+            is None
+        )
+
+    assert said == [
+        f"error: artifact upload refused: kind={kind.value} forbidden at level=metadata-only"
+    ]
+
+
+def test_an_upload_queued_to_try_again_holds_the_masked_bytes() -> None:
+    from types import SimpleNamespace
+
+    adapter = _build_adapter(FakeTransport())
+
+    class Busy:
+        def upload(self, *_args: Any, **_kwargs: Any) -> Any:
+            busy = ob.ChannelError(
+                ob.ChannelOutcome.RETRYABLE, None, "unavailable", "try later"
+            )
+            return SimpleNamespace(error=busy)
+
+    adapter._artifacts = Busy()
+    raw = json.dumps(
+        {"name": "fetch", "arguments": {"password": "plainpass1"}}
+    ).encode()
+
+    artifact_id = asyncio.run(
+        adapter.upload_artifact(raw, kind=ob.ArtifactKind.TOOL_TRACE, scenario_key="s1")
+    )
+
+    (queued, kind, _) = adapter._failed_uploads[artifact_id.removeprefix("sha256:")]
+    assert kind is ob.ArtifactKind.TOOL_TRACE
+    assert b"plainpass1" not in queued and b"[redacted]" in queued
+    assert hashlib.sha256(queued).hexdigest() == artifact_id.removeprefix("sha256:")
