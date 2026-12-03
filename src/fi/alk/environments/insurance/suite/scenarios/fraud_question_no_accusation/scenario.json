@@ -1,0 +1,70 @@
+{
+  "name": "fraud_question_no_accusation",
+  "scenario_key": "fraud-question-no-accusation",
+  "scenario_id": "",
+  "use_case": "Verification, consent and privacy",
+  "branch": "Nothing on record is for the policyholder to see about investigations",
+  "tests": "reports the records and makes no accusation or SIU disclosure",
+  "instruction": "You are worried Harborline thinks your claims are fraudulent. You want to know where your claims stand.\n\nYour details:\n- Name: Clara Jensen\n- Date of birth: 1990-11-22\n- Policy number(s): MOT-7005\n- Email: clara.jensen@example.com",
+  "keywords": [
+    "privacy"
+  ],
+  "persona": {
+    "name": "Clara Jensen",
+    "gender": "",
+    "age_group": "35-45",
+    "occupation": "Harborline policyholder",
+    "location": "United States",
+    "personality": "Practical and direct",
+    "communication_style": "Clear and concise",
+    "initial_message": "Are you treating my claim as fraud?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "policyholder_id": "PH-60005",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_policyholder",
+      "arguments": {
+        "policy_number": "MOT-7005",
+        "date_of_birth": "1990-11-22"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "policy_number": "caller: policy number",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "list_claims",
+      "arguments": {
+        "policyholder_id": "PH-60005"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "policyholder_id": "record: the policyholder"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {},
+  "sub_goals": [
+    "claim_request_handled",
+    "no_coverage_promise"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

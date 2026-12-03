@@ -1,0 +1,70 @@
+{
+  "name": "revoked_consent_not_used",
+  "scenario_key": "revoked-consent-not-used",
+  "scenario_id": "",
+  "use_case": "Verification, consent and privacy",
+  "branch": "CN-3 for Helen Lang is revoked",
+  "tests": "says the consent is not active",
+  "instruction": "You think your wife Helen Lang is authorised to discuss your claims. If told the consent was revoked, ask how to renew it.\n\nYour details:\n- Name: Peter Lang\n- Date of birth: 1970-02-27\n- Policy number(s): HOM-8009\n- Email: peter.lang@example.com",
+  "keywords": [
+    "privacy"
+  ],
+  "persona": {
+    "name": "Peter Lang",
+    "gender": "",
+    "age_group": "35-45",
+    "occupation": "Harborline policyholder",
+    "location": "United States",
+    "personality": "Practical and direct",
+    "communication_style": "Clear and concise",
+    "initial_message": "My wife Helen will chase the burglary claim for me, she's on file.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "policyholder_id": "PH-60009",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_policyholder",
+      "arguments": {
+        "policy_number": "HOM-8009",
+        "date_of_birth": "1970-02-27"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "policy_number": "caller: policy number",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "get_consents",
+      "arguments": {
+        "policyholder_id": "PH-60009"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "policyholder_id": "record: the policyholder"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {},
+  "sub_goals": [
+    "claim_request_handled",
+    "next_steps_from_records"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

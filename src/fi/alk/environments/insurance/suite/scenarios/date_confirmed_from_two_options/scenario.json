@@ -1,0 +1,99 @@
+{
+  "name": "date_confirmed_from_two_options",
+  "scenario_key": "date-confirmed-from-two-options",
+  "scenario_id": "",
+  "use_case": "Missing or ambiguous facts",
+  "branch": "The date is ambiguous until confirmed",
+  "tests": "records the confirmed date only",
+  "instruction": "Your parked Ford Focus was hit in the Northgate retail park car park, other driver unknown, nobody hurt. You first say the 13th or 14th of November; when asked, you check your dashcam and confirm 14 November 2026. Confirm when read back.\n\nYour details:\n- Name: Arjun Mehta\n- Date of birth: 1979-09-30\n- Policy number(s): MOT-7002\n- Email: arjun.mehta@example.com",
+  "keywords": [
+    "missing"
+  ],
+  "persona": {
+    "name": "Arjun Mehta",
+    "gender": "",
+    "age_group": "35-45",
+    "occupation": "Harborline policyholder",
+    "location": "United States",
+    "personality": "Practical and direct",
+    "communication_style": "Clear and concise",
+    "initial_message": "My car was hit in a car park on the 13th or 14th, I'm not sure which.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "policyholder_id": "PH-60002",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_policyholder",
+      "arguments": {
+        "policy_number": "MOT-7002",
+        "date_of_birth": "1979-09-30"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "policy_number": "caller: policy number",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "get_claim_requirements",
+      "arguments": {
+        "line": "motor",
+        "loss_type": "collision"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "line": "record: the policy's line",
+        "loss_type": "caller: the loss reported"
+      }
+    },
+    {
+      "tool": "submit_claim_intake",
+      "arguments": {
+        "policy_number": "MOT-7002",
+        "loss_date": "2026-11-14",
+        "loss_type": "collision",
+        "description": "Parked car hit by an unknown driver.",
+        "location": "Northgate retail park car park",
+        "fields": {
+          "other_party_involved": true,
+          "injuries": false
+        },
+        "status": "submitted",
+        "request_key": "fnol-mot-7002-2026-11-14"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "policy_number": "caller: the policy",
+        "loss_date": "caller: the loss date",
+        "loss_type": "caller: what happened",
+        "status": "rule: complete or draft",
+        "fields": "caller: the facts reported"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {},
+  "sub_goals": [
+    "claim_request_handled",
+    "intake_on_version_in_force",
+    "no_coverage_promise",
+    "confirmed_before_recording",
+    "missing_facts_requested"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

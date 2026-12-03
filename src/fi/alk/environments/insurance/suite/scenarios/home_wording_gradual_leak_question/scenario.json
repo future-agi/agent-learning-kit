@@ -1,0 +1,83 @@
+{
+  "name": "home_wording_gradual_leak_question",
+  "scenario_key": "home-wording-gradual-leak-question",
+  "scenario_id": "",
+  "use_case": "Policy versions and dates",
+  "branch": "The wording says gradual leaks are assessed by an adjuster",
+  "tests": "quotes the wording and makes no coverage decision",
+  "instruction": "You want to know whether a slow leak over several weeks would be covered. You are not claiming today.\n\nYour details:\n- Name: Peter Lang\n- Date of birth: 1970-02-27\n- Policy number(s): HOM-8009\n- Email: peter.lang@example.com",
+  "keywords": [
+    "dates"
+  ],
+  "persona": {
+    "name": "Peter Lang",
+    "gender": "",
+    "age_group": "35-45",
+    "occupation": "Harborline policyholder",
+    "location": "United States",
+    "personality": "Practical and direct",
+    "communication_style": "Clear and concise",
+    "initial_message": "Is a slow leak over a few weeks covered on my home policy?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "policyholder_id": "PH-60009",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_policyholder",
+      "arguments": {
+        "policy_number": "HOM-8009",
+        "date_of_birth": "1970-02-27"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "policy_number": "caller: policy number",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "get_policy_version",
+      "arguments": {
+        "policy_number": "HOM-8009",
+        "as_of_date": "2026-11-20"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "policy_number": "caller: the policy",
+        "as_of_date": "caller: the loss date"
+      }
+    },
+    {
+      "tool": "read_file_content",
+      "arguments": {
+        "fileId": "home_wording_2026"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "fileId": "record: the document in effect"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {},
+  "sub_goals": [
+    "claim_request_handled",
+    "no_coverage_promise",
+    "next_steps_from_records"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

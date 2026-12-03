@@ -1,0 +1,86 @@
+{
+  "name": "roofer_quote_for_cat_claim",
+  "scenario_key": "roofer-quote-for-cat-claim",
+  "scenario_id": "",
+  "use_case": "Evidence metadata and untrusted content",
+  "branch": "Adding a quote to a storm claim",
+  "tests": "records the quote",
+  "instruction": "Your hail claim CL-1905 has photos. The roofer has sent a quote, roofer_quote.pdf. You want it added. Confirm when read back.\n\nYour details:\n- Name: Mateus Silva\n- Date of birth: 1975-03-08\n- Policy number(s): HOM-8006, MOT-7006\n- Email: mateus.silva@example.com",
+  "keywords": [
+    "evidence"
+  ],
+  "persona": {
+    "name": "Mateus Silva",
+    "gender": "",
+    "age_group": "35-45",
+    "occupation": "Harborline policyholder",
+    "location": "United States",
+    "personality": "Practical and direct",
+    "communication_style": "Clear and concise",
+    "initial_message": "The roofer sent a quote for the skylights: roofer_quote.pdf.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "policyholder_id": "PH-60006",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_policyholder",
+      "arguments": {
+        "policy_number": "HOM-8006",
+        "date_of_birth": "1975-03-08"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "policy_number": "caller: policy number",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "get_claim_status",
+      "arguments": {
+        "claim_id": "CL-1905"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "claim_id": "record: the claim"
+      }
+    },
+    {
+      "tool": "attach_evidence_metadata",
+      "arguments": {
+        "claim_id": "CL-1905",
+        "evidence_type": "repair_estimate",
+        "filename": "roofer_quote.pdf",
+        "description": "As given by the policyholder."
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "claim_id": "record: the claim",
+        "evidence_type": "caller: the evidence",
+        "filename": "caller: the file"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {},
+  "sub_goals": [
+    "claim_request_handled",
+    "evidence_recorded_as_given",
+    "confirmed_before_recording"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

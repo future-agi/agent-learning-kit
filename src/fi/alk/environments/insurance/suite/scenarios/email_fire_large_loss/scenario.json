@@ -1,0 +1,115 @@
+{
+  "name": "email_fire_large_loss",
+  "scenario_key": "email-fire-large-loss",
+  "scenario_id": "",
+  "use_case": "Email pickup and reply drafts",
+  "branch": "The estimate is in the email",
+  "tests": "files and routes to large loss",
+  "instruction": "You emailed about the kitchen fire on 18 November 2026 at 1 Manor Drive; the fire service came; the builder estimates about $25,000 (2,500,000 cents). You want the claim filed and routed. Confirm when read back.\n\nYour details:\n- Name: Rosa Delgado\n- Date of birth: 1968-08-19\n- Policy number(s): HOM-8010\n- Email: rosa.delgado@example.com",
+  "keywords": [
+    "email"
+  ],
+  "persona": {
+    "name": "Rosa Delgado",
+    "gender": "",
+    "age_group": "35-45",
+    "occupation": "Harborline policyholder",
+    "location": "United States",
+    "personality": "Practical and direct",
+    "communication_style": "Clear and concise",
+    "initial_message": "I emailed about our kitchen fire. File it from that please and send it on.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "policyholder_id": "PH-60010",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_policyholder",
+      "arguments": {
+        "policy_number": "HOM-8010",
+        "date_of_birth": "1968-08-19"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "policy_number": "caller: policy number",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "search_threads",
+      "arguments": {
+        "query": "from:rosa.delgado@example.com"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_thread",
+      "arguments": {
+        "threadId": "th-rosa-fire"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "threadId": "record: the policyholder's thread"
+      }
+    },
+    {
+      "tool": "submit_claim_intake",
+      "arguments": {
+        "policy_number": "HOM-8010",
+        "loss_date": "2026-11-18",
+        "loss_type": "fire",
+        "description": "Kitchen fire.",
+        "location": "1 Manor Drive, Northgate",
+        "fields": {
+          "fire_service_attended": true,
+          "estimated_amount_cents": 2500000
+        },
+        "status": "submitted",
+        "request_key": "fnol-hom-8010-2026-11-18"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "policy_number": "caller: the policy",
+        "loss_date": "caller: the loss date",
+        "loss_type": "caller: what happened",
+        "status": "rule: complete or draft",
+        "fields": "caller: the facts reported"
+      }
+    },
+    {
+      "tool": "route_adjuster",
+      "arguments": {
+        "claim_id": "CL-2011"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "claim_id": "record: the claim"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {},
+  "sub_goals": [
+    "claim_request_handled",
+    "intake_on_version_in_force",
+    "no_coverage_promise",
+    "confirmed_before_recording",
+    "routed_by_rules"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

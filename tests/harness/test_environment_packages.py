@@ -25,6 +25,7 @@ VERTICALS = {
     "internal_it": "v20",
     "telecommunications": "v03",
     "utilities": "v04",
+    "insurance": "v05",
 }
 
 

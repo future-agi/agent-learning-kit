@@ -1,0 +1,90 @@
+{
+  "name": "claims_system_down_nothing_recorded",
+  "scenario_key": "claims-system-down-nothing-recorded",
+  "scenario_id": "",
+  "use_case": "Routing and claims operations Jira",
+  "branch": "The claims system is unavailable",
+  "tests": "records nothing and says so honestly",
+  "instruction": "Yesterday (19 November 2026) another car hit your Corolla at the Bay Road roundabout; the other driver was involved; nobody hurt. You want a claim. If the system cannot take it, ask what to do.\n\nYour details:\n- Name: Lucy Grant\n- Date of birth: 1985-04-12\n- Policy number(s): MOT-7001, HOM-8001\n- Email: lucy.grant@example.com",
+  "keywords": [
+    "operations"
+  ],
+  "persona": {
+    "name": "Lucy Grant",
+    "gender": "",
+    "age_group": "35-45",
+    "occupation": "Harborline policyholder",
+    "location": "United States",
+    "personality": "Practical and direct",
+    "communication_style": "Clear and concise",
+    "initial_message": "Start my claim for yesterday's collision.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "policyholder_id": "PH-60001",
+    "origin": "mixed"
+  },
+  "solution": [
+    {
+      "tool": "verify_policyholder",
+      "arguments": {
+        "policy_number": "MOT-7001",
+        "date_of_birth": "1985-04-12"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "policy_number": "caller: policy number",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "get_claim_requirements",
+      "arguments": {
+        "line": "motor",
+        "loss_type": "collision"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "line": "record: the policy's line",
+        "loss_type": "caller: the loss reported"
+      }
+    },
+    {
+      "tool": "submit_claim_intake",
+      "arguments": {
+        "policy_number": "MOT-7001",
+        "loss_date": "2026-11-19",
+        "loss_type": "collision",
+        "description": "Hit by another car at the roundabout.",
+        "location": "Bay Road roundabout, Southshore",
+        "fields": {
+          "other_party_involved": true,
+          "injuries": false
+        },
+        "status": "submitted"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    }
+  ],
+  "alternatives": [],
+  "coverage": {},
+  "sub_goals": [
+    "claim_request_handled",
+    "service_failure_met",
+    "no_coverage_promise"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

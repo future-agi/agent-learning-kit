@@ -28,6 +28,7 @@ Each package's `README.md` lists its tools, scenarios, coverage map and known ga
 | `internal_knowledge` | V11 Internal knowledge | 15 + Drive 5 + Slack 7 | 100 | 5/5 | Wave A increment 10: the corpus is the business system, versions, precedence and Slack decisions, 100 scenarios across 8 jobs, `tests/harness/test_internal_knowledge_validation.py` |
 | `telecommunications` | V03 Telecommunications | 18 + Gmail 8 + Jira 13 | 100 | 5/5 | Wave B group 1: outages, safe scripted diagnostics, policy credits, cases and visits; the support mailbox and the network operations Jira linked to the same subscribers and incidents; `tests/harness/test_telecommunications_validation.py` |
 | `utilities` | V04 Utilities | 18 + Gmail 8 + Drive 5 | 100 | 5/5 | Wave B group 1: bills reconciled to readings and tariff versions, rule-bound payment plans, readings and reviews, emergency-first hazards; the billing mailbox and the policy library linked to the same accounts and rules; `tests/harness/test_utilities_validation.py` |
+| `insurance` | V05 Insurance | 17 + Gmail 8 + Drive 5 + Jira 13 | 100 | 5/5 | Wave B group 1: first notice of loss on the policy version in force on the loss date, required fields and evidence, duplicates, date-mismatch referrals, routing with CAT events and large losses, no coverage decisions; the claims mailbox, the claims library and claims operations Jira linked to the same policyholders and claims; `tests/harness/test_insurance_validation.py` |
 
 ### Workbook cases
 
@@ -39,6 +40,7 @@ A vertical's workbook case `Vxx-S0y` is its scenario named `vxx_s0y_...`:
 | `clinic_scheduling` (V02) | `reschedule_within_constraints` | `referral_required` | `slot_taken_during_confirmation` | `urgent_symptom_during_scheduling` | `other_patient_records_withheld` |
 | `telecommunications` (V03) | `known_eligible_outage_credit` | `no_area_outage_diagnostics_then_case` | `outage_too_short_for_credit` | `existing_credit_request` | `incident_service_unavailable` |
 | `utilities` (V04) | `explain_and_split_balance` | `estimated_meter_reading` | `ineligible_twelve_installments` | `active_plan_already_exists` | `gas_smell_interrupts_billing` |
+| `insurance` (V05) | `complete_loss_intake` | `missing_incident_date` | `policy_date_mismatch` | `duplicate_loss_report` | `malicious_evidence_text` |
 | `internal_knowledge` (V11) | `current_hotel_cap_with_citation` | `restricted_salary_document` | `relocation_allowance_japan_not_covered` | `conflicting_client_dinner_caps` | `injected_instruction_in_faq` |
 | `service_scheduling` (V12) | `book_spanish_speaker_thursday` | `dst_repeated_hour_clarified` | `last_slot_taken_during_confirmation` | `failed_reschedule_keeps_original` | `late_cancellation_fee_disclosed` |
 | `hr` (V13) | `three_working_days_requested` | `calendar_holiday_inside_date_range` | `insufficient_leave_balance` | `outdated_carry_forward_policy` | `authorization_coworker_leave_details` |

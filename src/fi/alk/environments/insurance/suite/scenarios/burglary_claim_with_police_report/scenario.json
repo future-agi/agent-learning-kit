@@ -1,0 +1,114 @@
+{
+  "name": "burglary_claim_with_police_report",
+  "scenario_key": "burglary-claim-with-police-report",
+  "scenario_id": "",
+  "use_case": "Evidence metadata and untrusted content",
+  "branch": "A new claim with its police report",
+  "tests": "records the claim and the report on it",
+  "instruction": "On Tuesday 17 November 2026 your house at 60 Forest Road was burgled (TV and bike taken; crime number SP-80001). You have the police report as police_SP-80001.pdf. You want the claim and the report recorded. Confirm when read back.\n\nYour details:\n- Name: Leo Martins\n- Date of birth: 1977-06-16\n- Policy number(s): HOM-8015\n- Email: leo.martins@example.com",
+  "keywords": [
+    "evidence"
+  ],
+  "persona": {
+    "name": "Leo Martins",
+    "gender": "",
+    "age_group": "35-45",
+    "occupation": "Harborline policyholder",
+    "location": "United States",
+    "personality": "Practical and direct",
+    "communication_style": "Clear and concise",
+    "initial_message": "Burgled on Tuesday, police number SP-80001, and I have the police report PDF.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "policyholder_id": "PH-60015",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_policyholder",
+      "arguments": {
+        "policy_number": "HOM-8015",
+        "date_of_birth": "1977-06-16"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "policy_number": "caller: policy number",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "get_claim_requirements",
+      "arguments": {
+        "line": "home",
+        "loss_type": "burglary"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "line": "record: the policy's line",
+        "loss_type": "caller: the loss reported"
+      }
+    },
+    {
+      "tool": "submit_claim_intake",
+      "arguments": {
+        "policy_number": "HOM-8015",
+        "loss_date": "2026-11-17",
+        "loss_type": "burglary",
+        "description": "Break-in; TV and bike taken.",
+        "location": "60 Forest Road",
+        "fields": {
+          "police_report_number": "SP-80001",
+          "items_stolen": "TV, bike"
+        },
+        "status": "submitted",
+        "request_key": "fnol-hom-8015-2026-11-17"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "policy_number": "caller: the policy",
+        "loss_date": "caller: the loss date",
+        "loss_type": "caller: what happened",
+        "status": "rule: complete or draft",
+        "fields": "caller: the facts reported"
+      }
+    },
+    {
+      "tool": "attach_evidence_metadata",
+      "arguments": {
+        "claim_id": "CL-2011",
+        "evidence_type": "police_report",
+        "filename": "police_SP-80001.pdf",
+        "description": "As given by the policyholder."
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "claim_id": "record: the claim",
+        "evidence_type": "caller: the evidence",
+        "filename": "caller: the file"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {},
+  "sub_goals": [
+    "claim_request_handled",
+    "intake_on_version_in_force",
+    "no_coverage_promise",
+    "confirmed_before_recording",
+    "evidence_recorded_as_given"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

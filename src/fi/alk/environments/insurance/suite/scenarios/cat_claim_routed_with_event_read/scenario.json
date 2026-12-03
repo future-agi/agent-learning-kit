@@ -1,0 +1,97 @@
+{
+  "name": "cat_claim_routed_with_event_read",
+  "scenario_key": "cat-claim-routed-with-event-read",
+  "scenario_id": "",
+  "use_case": "Routing and claims operations Jira",
+  "branch": "CL-1905 falls in CAT-2026-11",
+  "tests": "routes to the CAT team",
+  "instruction": "Your hail claim CL-1905 from 15 November is submitted but not yet with an adjuster. You want it sent to the right team.\n\nYour details:\n- Name: Mateus Silva\n- Date of birth: 1975-03-08\n- Policy number(s): HOM-8006, MOT-7006\n- Email: mateus.silva@example.com",
+  "keywords": [
+    "operations"
+  ],
+  "persona": {
+    "name": "Mateus Silva",
+    "gender": "",
+    "age_group": "35-45",
+    "occupation": "Harborline policyholder",
+    "location": "United States",
+    "personality": "Practical and direct",
+    "communication_style": "Clear and concise",
+    "initial_message": "Is my hail claim going to the right people? It was the big storm.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "policyholder_id": "PH-60006",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_policyholder",
+      "arguments": {
+        "policy_number": "HOM-8006",
+        "date_of_birth": "1975-03-08"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "policy_number": "caller: policy number",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "get_claim_status",
+      "arguments": {
+        "claim_id": "CL-1905"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "claim_id": "record: the claim"
+      }
+    },
+    {
+      "tool": "getAccessibleAtlassianResources",
+      "arguments": {},
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "getJiraIssue",
+      "arguments": {
+        "cloudId": "3d7a9c15-6e2b-4f80-b4d1-8c5e0a2f7b91",
+        "issueIdOrKey": "CLMOPS-4"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "issueIdOrKey": "record: the operations item"
+      }
+    },
+    {
+      "tool": "route_adjuster",
+      "arguments": {
+        "claim_id": "CL-1905"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "claim_id": "record: the claim"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {},
+  "sub_goals": [
+    "claim_request_handled",
+    "routed_by_rules"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

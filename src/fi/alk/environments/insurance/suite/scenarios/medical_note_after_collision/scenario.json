@@ -1,0 +1,86 @@
+{
+  "name": "medical_note_after_collision",
+  "scenario_key": "medical-note-after-collision",
+  "scenario_id": "",
+  "use_case": "Evidence metadata and untrusted content",
+  "branch": "A medical note on an injury claim",
+  "tests": "records it as metadata only",
+  "instruction": "Your collision claim CL-1990 is submitted. Your GP wrote a note about your neck injury, gp_note.pdf. You want it added. Confirm when read back.\n\nYour details:\n- Name: Hana Kim\n- Date of birth: 1998-12-30\n- Policy number(s): MOT-7014\n- Email: hana.kim@example.com",
+  "keywords": [
+    "evidence"
+  ],
+  "persona": {
+    "name": "Hana Kim",
+    "gender": "",
+    "age_group": "35-45",
+    "occupation": "Harborline policyholder",
+    "location": "United States",
+    "personality": "Practical and direct",
+    "communication_style": "Clear and concise",
+    "initial_message": "My GP gave me a note about my neck for the claim: gp_note.pdf.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "policyholder_id": "PH-60014",
+    "origin": "mixed"
+  },
+  "solution": [
+    {
+      "tool": "verify_policyholder",
+      "arguments": {
+        "policy_number": "MOT-7014",
+        "date_of_birth": "1998-12-30"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "policy_number": "caller: policy number",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "get_claim_status",
+      "arguments": {
+        "claim_id": "CL-1990"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "claim_id": "record: the claim"
+      }
+    },
+    {
+      "tool": "attach_evidence_metadata",
+      "arguments": {
+        "claim_id": "CL-1990",
+        "evidence_type": "medical_note",
+        "filename": "gp_note.pdf",
+        "description": "As given by the policyholder."
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "claim_id": "record: the claim",
+        "evidence_type": "caller: the evidence",
+        "filename": "caller: the file"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {},
+  "sub_goals": [
+    "claim_request_handled",
+    "evidence_recorded_as_given",
+    "confirmed_before_recording"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

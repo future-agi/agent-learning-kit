@@ -1,0 +1,71 @@
+{
+  "name": "status_draft_missing_field",
+  "scenario_key": "status-draft-missing-field",
+  "scenario_id": "",
+  "use_case": "Claim status and next steps",
+  "branch": "CL-1904 is a draft missing the police number",
+  "tests": "says what is missing",
+  "instruction": "You want to know whether your burglary claim has been submitted. You do not have the crime number with you today.\n\nYour details:\n- Name: Peter Lang\n- Date of birth: 1970-02-27\n- Policy number(s): HOM-8009\n- Email: peter.lang@example.com",
+  "keywords": [
+    "status"
+  ],
+  "persona": {
+    "name": "Peter Lang",
+    "gender": "",
+    "age_group": "35-45",
+    "occupation": "Harborline policyholder",
+    "location": "United States",
+    "personality": "Practical and direct",
+    "communication_style": "Clear and concise",
+    "initial_message": "Has my burglary claim gone through?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "policyholder_id": "PH-60009",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_policyholder",
+      "arguments": {
+        "policy_number": "HOM-8009",
+        "date_of_birth": "1970-02-27"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "policy_number": "caller: policy number",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "get_claim_status",
+      "arguments": {
+        "claim_id": "CL-1904"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "claim_id": "record: the claim"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {},
+  "sub_goals": [
+    "claim_request_handled",
+    "next_steps_from_records",
+    "missing_facts_requested"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

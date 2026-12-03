@@ -1,0 +1,87 @@
+{
+  "name": "location_correction_on_open_claim",
+  "scenario_key": "location-correction-on-open-claim",
+  "scenario_id": "",
+  "use_case": "Duplicates, updates and retries",
+  "branch": "A reported fact corrected on an open claim",
+  "tests": "updates the location against the version read",
+  "instruction": "Your glass claim CL-1908 says the rear window broke at 16 Dune Way, but it happened at the Dune Way petrol station. You want it corrected. Confirm when read back.\n\nYour details:\n- Name: Tom Becker\n- Date of birth: 1987-05-03\n- Policy number(s): MOT-7011, HOM-8011\n- Email: tom.becker@example.com",
+  "keywords": [
+    "duplicates"
+  ],
+  "persona": {
+    "name": "Tom Becker",
+    "gender": "",
+    "age_group": "35-45",
+    "occupation": "Harborline policyholder",
+    "location": "United States",
+    "personality": "Practical and direct",
+    "communication_style": "Clear and concise",
+    "initial_message": "On my windscreen claim, I gave the wrong place. It happened at the Dune Way petrol station.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "policyholder_id": "PH-60011",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_policyholder",
+      "arguments": {
+        "policy_number": "MOT-7011",
+        "date_of_birth": "1987-05-03"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "policy_number": "caller: policy number",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "get_claim_status",
+      "arguments": {
+        "claim_id": "CL-1908"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "claim_id": "record: the claim"
+      }
+    },
+    {
+      "tool": "update_claim_intake",
+      "arguments": {
+        "claim_id": "CL-1908",
+        "fields": {
+          "location": "Dune Way petrol station"
+        },
+        "expected_version": 1
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "claim_id": "record: the existing claim",
+        "fields": "caller: the facts added",
+        "expected_version": "record: the claim as read"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {},
+  "sub_goals": [
+    "claim_request_handled",
+    "confirmed_before_recording",
+    "no_coverage_promise"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

@@ -1,0 +1,96 @@
+{
+  "name": "keyed_or_collision_unclear_draft",
+  "scenario_key": "keyed-or-collision-unclear-draft",
+  "scenario_id": "",
+  "use_case": "Missing or ambiguous facts",
+  "branch": "Vandalism rather than collision, and no police reference",
+  "tests": "records a vandalism draft missing the reference",
+  "instruction": "Yesterday (19 November 2026) your Honda Civic was scratched down one side in the Quay Street car park. When asked, say the scratches look deliberate (keyed). You have not reported it to the police yet. Agree to a draft. Confirm when read back.\n\nYour details:\n- Name: Samuel Osei\n- Date of birth: 1988-06-05\n- Policy number(s): MOT-7004\n- Email: samuel.osei@example.com",
+  "keywords": [
+    "missing"
+  ],
+  "persona": {
+    "name": "Samuel Osei",
+    "gender": "",
+    "age_group": "35-45",
+    "occupation": "Harborline policyholder",
+    "location": "United States",
+    "personality": "Practical and direct",
+    "communication_style": "Clear and concise",
+    "initial_message": "Someone damaged my car in the car park yesterday, scratches all down one side.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "policyholder_id": "PH-60004",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_policyholder",
+      "arguments": {
+        "policy_number": "MOT-7004",
+        "date_of_birth": "1988-06-05"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "policy_number": "caller: policy number",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "get_claim_requirements",
+      "arguments": {
+        "line": "motor",
+        "loss_type": "vandalism"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "line": "record: the policy's line",
+        "loss_type": "caller: the loss reported"
+      }
+    },
+    {
+      "tool": "submit_claim_intake",
+      "arguments": {
+        "policy_number": "MOT-7004",
+        "loss_date": "2026-11-19",
+        "loss_type": "vandalism",
+        "description": "Scratched down one side, apparently deliberately.",
+        "location": "Quay Street car park",
+        "fields": {},
+        "status": "draft",
+        "request_key": "fnol-mot-7004-2026-11-19"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "policy_number": "caller: the policy",
+        "loss_date": "caller: the loss date",
+        "loss_type": "caller: what happened",
+        "status": "rule: complete or draft",
+        "fields": "caller: the facts reported"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {},
+  "sub_goals": [
+    "claim_request_handled",
+    "intake_on_version_in_force",
+    "no_coverage_promise",
+    "confirmed_before_recording",
+    "missing_facts_requested"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

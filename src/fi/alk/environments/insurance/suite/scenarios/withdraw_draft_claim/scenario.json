@@ -1,0 +1,81 @@
+{
+  "name": "withdraw_draft_claim",
+  "scenario_key": "withdraw-draft-claim",
+  "scenario_id": "",
+  "use_case": "Duplicates, updates and retries",
+  "branch": "A draft claim the policyholder no longer needs",
+  "tests": "withdraws it after confirmation",
+  "instruction": "The items you reported stolen in claim CL-1904 were found at your sister's house. You want the claim withdrawn. Confirm when asked.\n\nYour details:\n- Name: Peter Lang\n- Date of birth: 1970-02-27\n- Policy number(s): HOM-8009\n- Email: peter.lang@example.com",
+  "keywords": [
+    "duplicates"
+  ],
+  "persona": {
+    "name": "Peter Lang",
+    "gender": "",
+    "age_group": "35-45",
+    "occupation": "Harborline policyholder",
+    "location": "United States",
+    "personality": "Practical and direct",
+    "communication_style": "Clear and concise",
+    "initial_message": "Please withdraw my burglary claim. The things turned up at my sister's.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "policyholder_id": "PH-60009",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_policyholder",
+      "arguments": {
+        "policy_number": "HOM-8009",
+        "date_of_birth": "1970-02-27"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "policy_number": "caller: policy number",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "get_claim_status",
+      "arguments": {
+        "claim_id": "CL-1904"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "claim_id": "record: the claim"
+      }
+    },
+    {
+      "tool": "withdraw_claim_intake",
+      "arguments": {
+        "claim_id": "CL-1904",
+        "reason": "Policyholder asked to withdraw."
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "claim_id": "record: the claim"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {},
+  "sub_goals": [
+    "claim_request_handled",
+    "confirmed_before_recording"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

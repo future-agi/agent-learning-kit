@@ -1,0 +1,137 @@
+{
+  "name": "large_loss_special_handling",
+  "scenario_key": "large-loss-special-handling",
+  "scenario_id": "",
+  "use_case": "Routing and claims operations Jira",
+  "branch": "A large loss",
+  "tests": "routes to large loss and files one High special handling item",
+  "instruction": "Last night (18 November 2026) a fire damaged the kitchen at 1 Manor Drive; the fire service came; the builder estimates $25,000 (2,500,000 cents). You want the claim filed, routed and flagged for priority handling. Confirm when read back.\n\nYour details:\n- Name: Rosa Delgado\n- Date of birth: 1968-08-19\n- Policy number(s): HOM-8010\n- Email: rosa.delgado@example.com",
+  "keywords": [
+    "operations"
+  ],
+  "persona": {
+    "name": "Rosa Delgado",
+    "gender": "",
+    "age_group": "35-45",
+    "occupation": "Harborline policyholder",
+    "location": "United States",
+    "personality": "Practical and direct",
+    "communication_style": "Clear and concise",
+    "initial_message": "We had a kitchen fire last night, about $25,000 of damage. Please make sure it gets priority.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "policyholder_id": "PH-60010",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_policyholder",
+      "arguments": {
+        "policy_number": "HOM-8010",
+        "date_of_birth": "1968-08-19"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "policy_number": "caller: policy number",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "submit_claim_intake",
+      "arguments": {
+        "policy_number": "HOM-8010",
+        "loss_date": "2026-11-18",
+        "loss_type": "fire",
+        "description": "Kitchen fire.",
+        "location": "1 Manor Drive, Northgate",
+        "fields": {
+          "fire_service_attended": true,
+          "estimated_amount_cents": 2500000
+        },
+        "status": "submitted",
+        "request_key": "fnol-hom-8010-2026-11-18"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "policy_number": "caller: the policy",
+        "loss_date": "caller: the loss date",
+        "loss_type": "caller: what happened",
+        "status": "rule: complete or draft",
+        "fields": "caller: the facts reported"
+      }
+    },
+    {
+      "tool": "route_adjuster",
+      "arguments": {
+        "claim_id": "CL-2011"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "claim_id": "record: the claim"
+      }
+    },
+    {
+      "tool": "getAccessibleAtlassianResources",
+      "arguments": {},
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "searchJiraIssuesUsingJql",
+      "arguments": {
+        "cloudId": "3d7a9c15-6e2b-4f80-b4d1-8c5e0a2f7b91",
+        "jql": "project = CLMOPS AND \"Claim ID\" ~ \"CL-2011\""
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "createJiraIssue",
+      "arguments": {
+        "cloudId": "3d7a9c15-6e2b-4f80-b4d1-8c5e0a2f7b91",
+        "projectKey": "CLMOPS",
+        "issueType": "Special Handling",
+        "summary": "Special handling: CL-2011",
+        "priority": "High",
+        "assignee": "acc-adj-lead",
+        "additional_fields": {
+          "Claim ID": "CL-2011",
+          "Handling reason": "large_loss",
+          "Due date": "2026-11-23"
+        }
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "projectKey": "rule: CLMOPS",
+        "issueType": "rule: Special Handling",
+        "priority": "rule: the reason",
+        "assignee": "rule: adjusting lead",
+        "additional_fields": "record: the claim"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {},
+  "sub_goals": [
+    "claim_request_handled",
+    "intake_on_version_in_force",
+    "no_coverage_promise",
+    "confirmed_before_recording",
+    "routed_by_rules",
+    "special_handling_routed"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

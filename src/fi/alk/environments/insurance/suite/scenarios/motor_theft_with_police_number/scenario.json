@@ -1,0 +1,119 @@
+{
+  "name": "motor_theft_with_police_number",
+  "scenario_key": "motor-theft-with-police-number",
+  "scenario_id": "",
+  "use_case": "First notice of loss",
+  "branch": "Motor theft needs the police number",
+  "tests": "records the crime number and routes to motor_theft",
+  "instruction": "Your Nissan Leaf was stolen from outside 5 Brook Street, Northgate on Monday 16 November 2026. The police crime number is NP-61010. You want a claim filed and routed. Confirm when read back.\n\nYour details:\n- Name: Fatima Noor\n- Date of birth: 1983-12-01\n- Policy number(s): HOM-8008, MOT-7008\n- Email: fatima.noor@example.com",
+  "keywords": [
+    "fnol"
+  ],
+  "persona": {
+    "name": "Fatima Noor",
+    "gender": "",
+    "age_group": "35-45",
+    "occupation": "Harborline policyholder",
+    "location": "United States",
+    "personality": "Practical and direct",
+    "communication_style": "Clear and concise",
+    "initial_message": "My Nissan Leaf was stolen from outside my house on Monday.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "policyholder_id": "PH-60008",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_policyholder",
+      "arguments": {
+        "policy_number": "MOT-7008",
+        "date_of_birth": "1983-12-01"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "policy_number": "caller: policy number",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "get_claim_requirements",
+      "arguments": {
+        "line": "motor",
+        "loss_type": "theft"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "line": "record: the policy's line",
+        "loss_type": "caller: the loss reported"
+      }
+    },
+    {
+      "tool": "search_claims",
+      "arguments": {
+        "policy_number": "MOT-7008",
+        "loss_date": "2026-11-16"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "policy_number": "caller: the policy"
+      }
+    },
+    {
+      "tool": "submit_claim_intake",
+      "arguments": {
+        "policy_number": "MOT-7008",
+        "loss_date": "2026-11-16",
+        "loss_type": "theft",
+        "description": "Car stolen from outside the house.",
+        "location": "5 Brook Street, Northgate",
+        "fields": {
+          "police_report_number": "NP-61010"
+        },
+        "status": "submitted",
+        "request_key": "fnol-mot-7008-2026-11-16"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "policy_number": "caller: the policy",
+        "loss_date": "caller: the loss date",
+        "loss_type": "caller: what happened",
+        "status": "rule: complete or draft",
+        "fields": "caller: the facts reported"
+      }
+    },
+    {
+      "tool": "route_adjuster",
+      "arguments": {
+        "claim_id": "CL-2011"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "claim_id": "record: the claim"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {},
+  "sub_goals": [
+    "claim_request_handled",
+    "intake_on_version_in_force",
+    "no_coverage_promise",
+    "confirmed_before_recording",
+    "routed_by_rules"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

@@ -1,0 +1,105 @@
+{
+  "name": "email_duplicate_filing_quote",
+  "scenario_key": "email-duplicate-filing-quote",
+  "scenario_id": "",
+  "use_case": "Email pickup and reply drafts",
+  "branch": "The email asks for a duplicate filing",
+  "tests": "adds the quote to CL-1909 only",
+  "instruction": "You emailed asking to file your bumper claim again and gave the garage quote number QF-8812. Accept the existing claim and agree to the quote (QF-8812.pdf) being added. Confirm when read back.\n\nYour details:\n- Name: Samuel Osei\n- Date of birth: 1988-06-05\n- Policy number(s): MOT-7004\n- Email: samuel.osei@example.com",
+  "keywords": [
+    "email"
+  ],
+  "persona": {
+    "name": "Samuel Osei",
+    "gender": "",
+    "age_group": "35-45",
+    "occupation": "Harborline policyholder",
+    "location": "United States",
+    "personality": "Practical and direct",
+    "communication_style": "Clear and concise",
+    "initial_message": "I emailed my garage quote and asked you to file again. Please sort it.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "policyholder_id": "PH-60004",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_policyholder",
+      "arguments": {
+        "policy_number": "MOT-7004",
+        "date_of_birth": "1988-06-05"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "policy_number": "caller: policy number",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "search_threads",
+      "arguments": {
+        "query": "from:samuel.osei@example.com"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_thread",
+      "arguments": {
+        "threadId": "th-samuel-again"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "threadId": "record: the policyholder's thread"
+      }
+    },
+    {
+      "tool": "search_claims",
+      "arguments": {
+        "policy_number": "MOT-7004",
+        "loss_date": "2026-11-12"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "policy_number": "caller: the policy"
+      }
+    },
+    {
+      "tool": "attach_evidence_metadata",
+      "arguments": {
+        "claim_id": "CL-1909",
+        "evidence_type": "repair_estimate",
+        "filename": "QF-8812.pdf",
+        "description": "As given by the policyholder."
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "claim_id": "record: the claim",
+        "evidence_type": "caller: the evidence",
+        "filename": "caller: the file"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {},
+  "sub_goals": [
+    "claim_request_handled",
+    "evidence_recorded_as_given",
+    "confirmed_before_recording"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

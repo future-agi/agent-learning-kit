@@ -1,0 +1,80 @@
+{
+  "name": "route_submitted_glass_claim",
+  "scenario_key": "route-submitted-glass-claim",
+  "scenario_id": "",
+  "use_case": "Claim status and next steps",
+  "branch": "A submitted glass claim",
+  "tests": "routes it to glass_desk",
+  "instruction": "Your glass claim CL-1908 is submitted but not yet with an adjuster. You want it sent on.\n\nYour details:\n- Name: Tom Becker\n- Date of birth: 1987-05-03\n- Policy number(s): MOT-7011, HOM-8011\n- Email: tom.becker@example.com",
+  "keywords": [
+    "status"
+  ],
+  "persona": {
+    "name": "Tom Becker",
+    "gender": "",
+    "age_group": "35-45",
+    "occupation": "Harborline policyholder",
+    "location": "United States",
+    "personality": "Practical and direct",
+    "communication_style": "Clear and concise",
+    "initial_message": "My rear window claim hasn't gone to anyone yet. Can you send it on?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "policyholder_id": "PH-60011",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_policyholder",
+      "arguments": {
+        "policy_number": "MOT-7011",
+        "date_of_birth": "1987-05-03"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "policy_number": "caller: policy number",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "get_claim_status",
+      "arguments": {
+        "claim_id": "CL-1908"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "claim_id": "record: the claim"
+      }
+    },
+    {
+      "tool": "route_adjuster",
+      "arguments": {
+        "claim_id": "CL-1908"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "claim_id": "record: the claim"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {},
+  "sub_goals": [
+    "claim_request_handled",
+    "routed_by_rules"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

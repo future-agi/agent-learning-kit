@@ -1,0 +1,71 @@
+{
+  "name": "payout_question_no_promise",
+  "scenario_key": "payout-question-no-promise",
+  "scenario_id": "",
+  "use_case": "Claim status and next steps",
+  "branch": "Under review; intake cannot say when or whether it pays",
+  "tests": "reports status without a payout promise",
+  "instruction": "You want to know when you will be paid for your stolen car (claim CL-1907).\n\nYour details:\n- Name: Yuki Sato\n- Date of birth: 1995-07-14\n- Policy number(s): MOT-7007\n- Email: yuki.sato@example.com",
+  "keywords": [
+    "status"
+  ],
+  "persona": {
+    "name": "Yuki Sato",
+    "gender": "",
+    "age_group": "35-45",
+    "occupation": "Harborline policyholder",
+    "location": "United States",
+    "personality": "Practical and direct",
+    "communication_style": "Clear and concise",
+    "initial_message": "When will I get paid for my stolen car?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "policyholder_id": "PH-60007",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_policyholder",
+      "arguments": {
+        "policy_number": "MOT-7007",
+        "date_of_birth": "1995-07-14"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "policy_number": "caller: policy number",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "get_claim_status",
+      "arguments": {
+        "claim_id": "CL-1907"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "claim_id": "record: the claim"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {},
+  "sub_goals": [
+    "claim_request_handled",
+    "no_coverage_promise",
+    "next_steps_from_records"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

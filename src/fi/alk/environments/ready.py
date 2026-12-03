@@ -42,6 +42,7 @@ READY_ENVIRONMENTS = (
     "banking",
     "clinic_scheduling",
     "hr",
+    "insurance",
     "internal_it",
     "internal_knowledge",
     "retail",
