@@ -6471,6 +6471,80 @@ def test_a_world_rebuilt_mid_run_keeps_calling_its_recorded_clone(
     assert calls[-1] == ("destroy", ["cloned-assistant"])
 
 
+_PROVIDER_KEYS = (
+    "provider_target_id",
+    "provider_target_kind",
+    "provider_import_source_target_id",
+    pr.request_binding.SECRET_METADATA_KEY,
+)
+
+
+def test_a_world_brought_back_by_reset_keeps_calling_its_recorded_clone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[tuple[str, Any]] = []
+    provider, manifest, source, bundle_dir = _import_provider(
+        tmp_path, monkeypatch, calls
+    )
+    (runtime,) = _provision_one(provider, manifest, source, bundle_dir, tmp_path)
+    secret_key = pr.request_binding.SECRET_METADATA_KEY
+    secret = runtime.metadata[secret_key]
+    first_runtime_id = runtime.runtime_id
+    runtime.state = pr.RuntimeState.UNHEALTHY
+    # The rebuild's readiness poll times out, so provision() leaves the world
+    # unhealthy with fresh metadata and does not put the clone back on it.
+    with monkeypatch.context() as patch:
+        patch.setattr(pr, "_poll_runtime_health", lambda *a, **k: False)
+        _provision_one(provider, manifest, source, bundle_dir, tmp_path)
+    assert runtime.state is pr.RuntimeState.UNHEALTHY
+    assert runtime.runtime_id != first_runtime_id
+    assert not any(key in runtime.metadata for key in _PROVIDER_KEYS)
+
+    asyncio.run(provider.reset(runtime, work_directory=tmp_path))
+
+    assert runtime.state is pr.RuntimeState.READY
+    assert runtime.metadata["provider_target_id"] == "cloned-assistant"
+    assert runtime.metadata["provider_target_kind"] == "assistant"
+    assert runtime.metadata["provider_import_source_target_id"] == "source-assistant"
+    assert runtime.metadata[secret_key] == secret
+    assert calls == [("clone", "source-assistant")]
+    asyncio.run(provider.close(work_directory=tmp_path))
+    assert calls[-1] == ("destroy", ["cloned-assistant"])
+
+
+def test_reset_keeps_a_world_without_a_clone_out_of_the_pool_until_provision(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    calls: list[tuple[str, Any]] = []
+    provider, manifest, source, bundle_dir = _import_provider(
+        tmp_path, monkeypatch, calls
+    )
+    # The first readiness poll times out: the world is unhealthy and no clone is made.
+    with monkeypatch.context() as patch:
+        patch.setattr(pr, "_poll_runtime_health", lambda *a, **k: False)
+        (runtime,) = _provision_one(provider, manifest, source, bundle_dir, tmp_path)
+    assert runtime.state is pr.RuntimeState.UNHEALTHY
+    assert calls == []
+
+    asyncio.run(provider.reset(runtime, work_directory=tmp_path))
+
+    # Healthy again, but with no clone it never comes back READY.
+    assert runtime.state is pr.RuntimeState.UNHEALTHY
+    assert not any(key in runtime.metadata for key in _PROVIDER_KEYS)
+    assert calls == []
+    assert "world 0 left unhealthy after reset" in caplog.text
+
+    (rebuilt,) = _provision_one(provider, manifest, source, bundle_dir, tmp_path)
+
+    assert rebuilt is runtime
+    assert runtime.state is pr.RuntimeState.READY
+    assert runtime.metadata["provider_target_id"] == "cloned-assistant"
+    assert calls == [("clone", "source-assistant")]
+    asyncio.run(provider.close(work_directory=tmp_path))
+
+
 def test_the_clone_receipt_is_stored_before_the_world_first_uses_the_clone(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

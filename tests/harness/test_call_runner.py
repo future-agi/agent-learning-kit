@@ -1499,34 +1499,40 @@ def test_provider_import_without_its_clone_never_calls_the_source_target(
     assert placed == []
 
 
-def test_a_bundle_that_imports_its_target_calls_the_clone_in_any_job_mode(
-    tmp_path: Path,
+_BUNDLE_TARGET_SPECS = {
+    "provider_import": {
+        "type": "vapi",
+        "source_target_id": "source-assistant",
+        "public_capability": "tools",
+    },
+    "provider_lifecycle": {"type": "vapi", "public_capability": "tools"},
+}
+
+
+def _write_bundle_target(bundle_dir: Path, key: str) -> None:
+    (bundle_dir / "manifest.json").write_text(
+        json.dumps({"metadata": {key: _BUNDLE_TARGET_SPECS[key]}}),
+        encoding="utf-8",
+    )
+
+
+@pytest.mark.parametrize("mode", [None, ProviderExecutionMode.CONNECT_ONLY])
+@pytest.mark.parametrize("key", sorted(_BUNDLE_TARGET_SPECS))
+def test_a_bundle_that_provisions_its_target_calls_the_clone_in_any_job_mode(
+    tmp_path: Path, key: str, mode: ProviderExecutionMode | None
 ) -> None:
-    # A release bundle declares its import whatever mode the job was submitted in.
+    # A release bundle declares its target whatever mode the job was submitted in.
     _job_obj, context = _context(
         tmp_path=tmp_path,
         connector="vapi",
-        mode=ProviderExecutionMode.CONNECT_ONLY,
+        mode=mode,
         config={
             cr.LIVEKIT_URL_CONFIG_KEY: "wss://custom.livekit.cloud",
             "assistant_id": "source-assistant",
         },
         secrets={**_ALL_SECRETS, "VAPI_API_KEY": "provider-key"},
     )
-    (context.bundle_dir / "manifest.json").write_text(
-        json.dumps(
-            {
-                "metadata": {
-                    "provider_import": {
-                        "type": "vapi",
-                        "source_target_id": "source-assistant",
-                        "public_capability": "tools",
-                    }
-                }
-            }
-        ),
-        encoding="utf-8",
-    )
+    _write_bundle_target(context.bundle_dir, key)
     _write_scenario_doc(context.bundle_dir, scenario_key="provider-import-call")
     placed: list[Any] = []
 
@@ -1547,6 +1553,51 @@ def test_a_bundle_that_imports_its_target_calls_the_clone_in_any_job_mode(
 
     definition = placed[0].environment.config["agent_definition"]
     assert definition["target"]["assistant_id"] == "cloned-assistant"
+
+
+@pytest.mark.parametrize(
+    ("connector", "target_key"), [("vapi", "assistant_id"), ("retell", "agent_id")]
+)
+def test_a_phone_dial_on_a_bundle_that_imports_its_target_dials_the_number(
+    tmp_path: Path, connector: str, target_key: str
+) -> None:
+    # A phone dial reaches the number, so a world with no clone still places it.
+    _job_obj, context = _context(
+        tmp_path=tmp_path,
+        connector=connector,
+        mode=ProviderExecutionMode.CONNECT_ONLY,
+        config={
+            "phone_number": "+14155551234",
+            "target_system_prompt": "You help callers book appointments.",
+            target_key: "source-assistant",
+        },
+        secrets={"VAPI_API_KEY": "test-vapi", "RETELL_API_KEY": "test-retell"},
+        simulator_secrets={
+            "LIVEKIT_URL": "wss://platform-livekit.example",
+            "LIVEKIT_API_KEY": "platform-livekit-key",
+            "LIVEKIT_API_SECRET": "platform-livekit-secret",
+            "DEEPGRAM_API_KEY": "platform-deepgram-key",
+            "GEMINI_API_KEY": "platform-gemini-key",
+            "SIP_OUTBOUND_TRUNK_ID": "trunk-platform",
+            "SIP_OUTBOUND_FROM_NUMBER": "+14155550000",
+        },
+    )
+    _write_bundle_target(context.bundle_dir, "provider_import")
+    _write_scenario_doc(context.bundle_dir, scenario_key="phone-call")
+    placed: list[Any] = []
+
+    async def place_call(spec):
+        placed.append(spec)
+        return _report()
+
+    runner = cr.CallRunnerImpl(
+        FakeAdapter(), context, place_call=place_call, environ={}
+    )
+    _run(runner, _FakeScenario("phone-call"), _runtime())
+
+    transport = placed[0].environment.config["agent_definition"]["transport"]
+    assert transport["kind"] == "sip_outbound"
+    assert transport["sip_call_to"] == "+14155551234"
 
 
 def test_scenario_attempt_counter_increments_per_scenario_key_across_retries(

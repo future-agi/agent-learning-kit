@@ -9497,13 +9497,28 @@ class ProcessRuntimeProvider:
         healthy_now = _poll_runtime_health(
             self._manifest, current, prober=self._context.prober
         )
-        current.state = RuntimeState.READY if healthy_now else RuntimeState.UNHEALTHY
-        # A world that comes back READY here keeps calling its recorded clone.
-        if (
-            current.state is RuntimeState.READY
-            and world_index in self._provider_receipts
-        ):
+        # READY is set last, once the world names its provider clone (when the bundle
+        # declares one): a raise on the way leaves it UNHEALTHY, never READY.
+        current.state = RuntimeState.UNHEALTHY
+        if not healthy_now:
+            return
+        if world_index in self._provider_receipts:
+            # A world that comes back READY here keeps calling its recorded clone.
             self._publish_provider_target(world_index, current)
+        elif (
+            self._provider_spec() is not None
+            or self._provider_import_spec() is not None
+        ):
+            # No clone was ever made for this world: its provision ended unhealthy,
+            # and only provision() makes one. The world stays out of the pool, so
+            # the scheduler's next provision() rebuilds it and makes the clone.
+            logger.warning(
+                "world %s left unhealthy after reset: it has no provider clone yet; "
+                "the next provision makes one",
+                world_index,
+            )
+            return
+        current.state = RuntimeState.READY
 
     async def clone_world_database(
         self, runtime: EnvironmentRuntime, name: str
