@@ -2253,29 +2253,98 @@ def _left_by_a_world(pid: int) -> bool:
 _PORT_LEAF_REGISTRY = Path(os.environ.get("ALK_PORT_LEAF_REGISTRY", "/tmp/alk-world-port-leaves"))
 
 
-def record_port_leaf(port: int, leaf_path: Path) -> None:
-    """Remember the leaf a world process on `port` was started in. Never fails a start."""
+# A leaf this harness made: `<harness cgroup>/alk-<harness pid>/<n>` (`containment.Containment.leaf`). A recorded
+# path of any other shape is never killed.
+_CONTAINMENT_LEAF = re.compile(r"alk-\d+/\d+$")
+
+
+def _registry_entry(port: int) -> dict[str, Any] | None:
+    try:
+        entry = json.loads((_PORT_LEAF_REGISTRY / str(port)).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(entry, dict) or not (entry.get("leaf") is None or isinstance(entry.get("leaf"), str)):
+        return None
+    return entry
+
+
+def record_port_leaf(port: int, leaf_path: Path | None) -> None:
+    """Remember which harness process started a world process on `port`, and the leaf it runs in (None without
+    containment). Never fails a start."""
     try:
         _PORT_LEAF_REGISTRY.mkdir(parents=True, exist_ok=True)
-        (_PORT_LEAF_REGISTRY / str(port)).write_text(str(leaf_path), encoding="utf-8")
+        (_PORT_LEAF_REGISTRY / str(port)).write_text(
+            json.dumps(
+                {"leaf": str(leaf_path) if leaf_path is not None else None, "owner": os.getpid(), "released": False}
+            ),
+            encoding="utf-8",
+        )
     except OSError as exc:
-        logger.warning("could not record the leaf for port %s: %s", port, exc)
+        logger.warning("could not record the start on port %s: %s", port, exc)
 
 
-def _stop_recorded_leaf(port: int) -> bool:
-    """Kill the leaf recorded for `port` when it still holds processes; True when one was killed."""
+def release_port_leaf(port: int, leaf_path: Path | None) -> None:
+    """Mark the world process on `port` (started in `leaf_path`) as torn down: whatever still holds the port
+    afterwards outlived its teardown. An entry since rewritten by another start is left alone."""
+    entry = _registry_entry(port)
+    if entry is None or entry.get("leaf") != (str(leaf_path) if leaf_path is not None else None):
+        return
+    if entry.get("owner") != os.getpid():
+        return
     try:
-        recorded = Path((_PORT_LEAF_REGISTRY / str(port)).read_text(encoding="utf-8").strip())
+        (_PORT_LEAF_REGISTRY / str(port)).write_text(json.dumps({**entry, "released": True}), encoding="utf-8")
+    except OSError as exc:
+        logger.warning("could not mark the leaf for port %s released: %s", port, exc)
+
+
+def _process_alive(pid: Any) -> bool:
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
     except OSError:
         return False
+    return True
+
+
+def _leaf_populated(leaf: Path) -> bool:
     try:
-        populated = "populated 1" in (recorded / "cgroup.events").read_text(encoding="utf-8")
+        return "populated 1" in (leaf / "cgroup.events").read_text(encoding="utf-8")
     except OSError:
         return False
-    if not populated:
-        return False
+
+
+def _recorded_holder(port: int) -> tuple[str, Path | None]:
+    """What the registry says about `port`'s holder.
+
+    ``("leftover", leaf)``: a world process the harness started outlived its world: its pass let the world go
+    (released), or is this very process (a new start of the same world replaces it), or has exited.
+    ``("live", None)``: a running world of another, still running, pass: it is never stopped.
+    ``("unknown", None)``: no usable record, or the recorded leaf is empty or not one of ours.
+    """
+    entry = _registry_entry(port)
+    if entry is None:
+        return "unknown", None
+    owner = entry.get("owner")
+    leftover = entry.get("released") is True or owner == os.getpid() or not _process_alive(owner)
+    if not leftover:
+        return "live", None
+    recorded = entry.get("leaf")
+    if recorded is None:
+        return "leftover", None
+    leaf = Path(recorded)
+    if not _CONTAINMENT_LEAF.search(str(leaf)) or not _leaf_populated(leaf):
+        return "leftover", None
+    return "leftover", leaf
+
+
+def _kill_leaf(leaf: Path) -> bool:
     try:
-        (recorded / "cgroup.kill").write_text("1", encoding="utf-8")
+        (leaf / "cgroup.kill").write_text("1", encoding="utf-8")
     except OSError:
         return False
     return True
@@ -2298,10 +2367,31 @@ def claim_world_port(
     """
     if not _port_listening(port):
         return
+
+    def _freed() -> bool:
+        deadline = time.monotonic() + wait_seconds
+        while time.monotonic() < deadline:
+            if not _port_listening(port):
+                return True
+            time.sleep(0.1)
+        return not _port_listening(port)
+
+    verdict, leaf = _recorded_holder(port)
     holders = _port_holders(port)
-    stale = [pid for pid in holders if _left_by_a_world(pid)]
-    if holders and len(stale) == len(holders):
-        for pid in stale:
+    foreign = [pid for pid in holders if not _left_by_a_world(pid)]
+    if verdict == "live":
+        # A running world of another pass in this sandbox holds it: never stopped, whatever it looks like.
+        raise ProcessRuntimeError(
+            "spawn",
+            "spawn_failed",
+            f"{process_name} in world {world_index} needs port {port}, but a running world of another pass "
+            "in this sandbox holds it",
+            process=process_name,
+            domain=FailureDomain.INFRASTRUCTURE,
+        )
+    if holders and not foreign:
+        # Every holder this sandbox can see runs from a world directory: a leftover. Its group is stopped.
+        for pid in holders:
             logger.warning(
                 "port %s for %s in world %s is held by pid %s left by a world (%s); stopping it",
                 port, process_name, world_index, pid, _process_command(pid),
@@ -2313,24 +2403,19 @@ def claim_world_port(
                     os.kill(pid, signal.SIGKILL)
                 except OSError:
                     pass
-        deadline = time.monotonic() + wait_seconds
-        while time.monotonic() < deadline:
-            if not _port_listening(port):
-                return
-            time.sleep(0.1)
-    elif not [pid for pid in holders if not _left_by_a_world(pid)] and _stop_recorded_leaf(port):
-        # No holder this sandbox can see is someone else's, and the leaf an earlier start of this port
-        # ran in still holds processes: it is a world process the harness started that outlived its
-        # teardown (invisible here because it runs as its declared user). Its leaf is killed.
+        if leaf is not None:
+            _kill_leaf(leaf)
+        if _freed():
+            return
+    elif not foreign and leaf is not None and _kill_leaf(leaf):
+        # No holder is visible (it runs as its declared user, whose /proc this harness cannot read), and
+        # the leaf an earlier start of this port used still holds processes the harness started and let go.
         logger.warning(
-            "port %s for %s in world %s is held by a process in the leaf an earlier start used; stopped it",
-            port, process_name, world_index,
+            "port %s for %s in world %s is held by a leftover in the leaf an earlier start used (%s); stopped it",
+            port, process_name, world_index, leaf,
         )
-        deadline = time.monotonic() + wait_seconds
-        while time.monotonic() < deadline:
-            if not _port_listening(port):
-                return
-            time.sleep(0.1)
+        if _freed():
+            return
     described = ", ".join(f"pid {pid} ({_process_command(pid) or 'unknown command'})" for pid in holders)
     # `spawn_failed` is §2f's closed code for a process that could not be started; the message
     # carries which port and which holder.
@@ -2353,6 +2438,9 @@ def _release_world_ports(handles: dict[str, "SpawnedWorldProcess"]) -> None:
         world_index = getattr(spawned, "world_index", None)
         if not isinstance(port, int) or world_index is None:
             continue
+        # This pass let the world go: whatever still holds its port from here on is a leftover.
+        leaf = getattr(getattr(spawned, "handle", None), "leaf", None)
+        release_port_leaf(port, leaf.path if leaf is not None else None)
         try:
             claim_world_port(port, process_name=name, world_index=world_index)
         except ProcessRuntimeError as exc:
@@ -3204,9 +3292,9 @@ def spawn_source_process(
             process=process.name,
             domain=FailureDomain.AGENT,
         ) from exc
-    leaf = getattr(handle, "leaf", None)
-    if leaf is not None:
-        record_port_leaf(port, leaf.path)
+    if runner is default_process_runner:
+        leaf = getattr(handle, "leaf", None)
+        record_port_leaf(port, leaf.path if leaf is not None else None)
     return SpawnedWorldProcess(
         process_name=process.name,
         handle=handle,
