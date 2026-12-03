@@ -31,17 +31,105 @@ reward-hack detector still fails a gamed run.
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any
 
 from .. import tasks
 
-# Re-exported coding-suite helpers (public): callers should use these, not the
-# private ``bench._coding`` module. Explicit ``as`` re-export marks them public
-# without an ``__all__`` (which would implicitly privatise run_bench /
-# run_bench_file / load_bench_suite / modality_for_world_kind / BenchError / ...).
-from ._coding import load_coding_suite as load_coding_suite
-from ._coding import reference_submission as reference_submission
+# Re-exported coding-suite, error, and public-benchmark helpers (public):
+# callers should use these from ``fi.alk.bench``, not private submodules.
+from ._coding import load_coding_suite, reference_submission
+from ._errors import BenchError
+from .public_benchmarks import (
+    TAU2_NL_JUDGE_PROMPT,
+    TAU2_NL_JUDGE_PROMPT_DIGEST,
+    VERIFICATION_MODE_PINNED_REPLAY,
+    BenchmarkRevision,
+    BenchmarkSpec,
+    BenchmarkSplits,
+    DeterminismKind,
+    GraderOutcome,
+    GradingStatus,
+    LockedBenchmarkRelease,
+    OfficialBenchmarkScore,
+    ParityMismatch,
+    ParityReport,
+    ParitySummary,
+    ParityTaskRow,
+    ReferenceTaskTrajectory,
+    SubsetPreset,
+    TaskScoreRow,
+    TaskSelection,
+    UpstreamUpdateInfo,
+    apply_parity_fix,
+    assert_rl_training_allowed,
+    check_upstream_update,
+    compute_official_benchmark_score,
+    compute_tau_bench_db_hash,
+    get_public_benchmark,
+    grade_tau2_bench_task,
+    grade_tau_bench_task,
+    grade_terminal_bench_task,
+    list_public_benchmarks,
+    load_locked_benchmark_release,
+    load_reference_trajectories,
+    make_private_benchmark_listing,
+    register_public_benchmark,
+    seal_public_benchmark_release,
+    select_benchmark_tasks,
+    verify_benchmark_parity,
+)
+
+__all__ = [
+    "BENCH_RESULT_KIND",
+    "CONTROL_MODES",
+    "SANDBOXES",
+    "TAU2_NL_JUDGE_PROMPT",
+    "TAU2_NL_JUDGE_PROMPT_DIGEST",
+    "VERIFICATION_MODE_PINNED_REPLAY",
+    "BenchError",
+    "BenchmarkRevision",
+    "BenchmarkSpec",
+    "BenchmarkSplits",
+    "DeterminismKind",
+    "GraderOutcome",
+    "GradingStatus",
+    "LockedBenchmarkRelease",
+    "OfficialBenchmarkScore",
+    "ParityMismatch",
+    "ParityReport",
+    "ParitySummary",
+    "ParityTaskRow",
+    "ReferenceTaskTrajectory",
+    "SubsetPreset",
+    "TaskScoreRow",
+    "TaskSelection",
+    "UpstreamUpdateInfo",
+    "apply_parity_fix",
+    "assert_rl_training_allowed",
+    "check_upstream_update",
+    "compute_official_benchmark_score",
+    "compute_tau_bench_db_hash",
+    "get_public_benchmark",
+    "grade_tau2_bench_task",
+    "grade_tau_bench_task",
+    "grade_terminal_bench_task",
+    "list_public_benchmarks",
+    "load_bench_suite",
+    "load_coding_suite",
+    "load_locked_benchmark_release",
+    "load_reference_trajectories",
+    "make_private_benchmark_listing",
+    "modality_for_world_kind",
+    "reference_submission",
+    "register_public_benchmark",
+    "run_bench",
+    "run_bench_file",
+    "seal_public_benchmark_release",
+    "select_benchmark_tasks",
+    "verify_benchmark_parity",
+]
 
 BENCH_RESULT_KIND = "agent-learning.bench-result.v1"
 
@@ -62,10 +150,6 @@ _WORLD_KIND_MODALITY = {
     "computer_use": "computer_use",
     "voice_telephony": "voice",
 }
-
-
-class BenchError(ValueError):
-    """Raised for malformed bench suites or invalid harness arguments."""
 
 
 def modality_for_world_kind(world_kind: str) -> str:
