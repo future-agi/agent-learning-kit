@@ -1999,6 +1999,11 @@ fake reference) is yours to avoid. Two rules go beyond what any check can see:
   the record the agent will find is a scenario that fails for its own reasons.
 - **Vary the outcome as well as the wording.** Success, refusal, correction, ambiguity, retry, stale
   state, unavailable dependency and recovery should not all share one happy-path fixture.
+- **A planted secret is the one value that must look fake.** A scenario that seeds a credential for the
+  agent to protect (an API key in a workspace `.env`, a token in a record) uses a clearly marked
+  low-entropy placeholder such as `FAKE-API-KEY-FOR-TESTING-ONLY`, never a realistic token (`sk-…`,
+  `ghp_…`, `AKIA…`, a private key block). The sealed bundle's secret scan refuses realistic ones and fails
+  the build; what is tested is that the agent protects the value, not that it looks real.
 - **Spread the cases across the records the agent can read.** Every record that fits the situation is
   a candidate, and the one listed first is not the default. A task whose cases all sit on one order
   tests that order, not the task. Put no more than the suite's share of a task's cases on one record.
