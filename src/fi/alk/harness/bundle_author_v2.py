@@ -262,6 +262,7 @@ def _reuse_certified_bundle(
     from .authoring_runtime_validation import _artifact_digest
     from .compose_integration import enabled as compose_enabled
     from .certification import (
+        CertificationGateError,
         CheckStatus,
         GenericHarnessArtifactStore,
         verify_runtime_certification,
@@ -276,12 +277,17 @@ def _reuse_certified_bundle(
     ):
         raise BundleAuthorError("public_material_admission_policy_changed")
     source_digest = source_fingerprint(source)
-    certificate = verify_runtime_certification(
-        certificate_path,
-        bundle_digest=manifest.digest,
-        source_digest=source_digest,
-        chat_ingress_required=requires_chat_ingress(job, frozen),
-    )
+    try:
+        certificate = verify_runtime_certification(
+            certificate_path,
+            bundle_digest=manifest.digest,
+            source_digest=source_digest,
+            chat_ingress_required=requires_chat_ingress(job, frozen),
+        )
+    except CertificationGateError as exc:
+        # A certificate the gate refuses (a check left NOT_RUN, a digest that moved) is a build that
+        # cannot be published, named as such, never an unexpected error out of authoring.
+        raise BundleAuthorError(f"certified_bundle_refused: {exc}") from exc
     store = GenericHarnessArtifactStore(artifact_root)
     scenarios = authoring / "scenarios"
     if not scenarios.is_dir():

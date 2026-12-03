@@ -1176,9 +1176,8 @@ def test_fixed_port_single_world_marks_concurrent_isolation_not_applicable() -> 
     ids=["asked_for_one_world", "fell_back_to_one_world"],
 )
 def test_one_world_at_a_time_has_no_concurrent_isolation_to_certify(build_output) -> None:
-    # A one-world certificate recorded NOT_RUN here, which the reuse gate refuses: an in-process agent's
-    # build crashed its guest (certification_incomplete: world_isolation) whenever self-repair re-entered
-    # authoring, and every retried attempt crashed the same way.
+    # One world at a time has no concurrent boundary: NOT_APPLICABLE (with its limitation) is what the
+    # certificate gate accepts, NOT_RUN is what it refuses.
     assert _world_isolation_status(build_output) is CheckStatus.NOT_APPLICABLE
 
 

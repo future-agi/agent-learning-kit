@@ -115,8 +115,7 @@ def _world_isolation_status(build_output: dict):
         return CheckStatus.PASSED
     # One world runs at a time, whether asked for (parallel worlds 1) or enforced (a fixed port, a
     # second world that would not start): there is no concurrent boundary to certify, and the
-    # conformance gate only runs above one world. NOT_RUN here would be refused by the reuse gate
-    # (`verify_runtime_certification`), crashing the guest when self-repair re-enters authoring.
+    # conformance gate only runs above one world.
     if build_output.get("effective_parallelism") == 1:
         return CheckStatus.NOT_APPLICABLE
     return CheckStatus.NOT_RUN
