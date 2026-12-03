@@ -1,0 +1,80 @@
+{
+  "name": "explain_late_fee_line",
+  "scenario_key": "explain-late-fee-line",
+  "scenario_id": "",
+  "use_case": "Bill explanation and reconciliation",
+  "branch": "A late payment fee for the overdue September bill",
+  "tests": "identifies the late fee and the overdue September bill",
+  "instruction": "Your October bill has an extra $15.00 line. You want to know what it is.\n\nYour details:\n- Name: Leila Farouk\n- Account number: UA-50005\n- Postcode: NV5 1JK\n- Email: leila.farouk@example.com",
+  "keywords": [
+    "bills"
+  ],
+  "persona": {
+    "name": "Leila Farouk",
+    "gender": "",
+    "age_group": "35-45",
+    "occupation": "Northvale Energy customer",
+    "location": "United States",
+    "personality": "Practical and direct",
+    "communication_style": "Clear and concise",
+    "initial_message": "What's this $15 extra on my October bill?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "account_number": "UA-50005",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_account",
+      "arguments": {
+        "account_number": "UA-50005",
+        "postcode": "NV5 1JK"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number",
+        "postcode": "caller: postcode"
+      }
+    },
+    {
+      "tool": "get_bill_lines",
+      "arguments": {
+        "bill_id": "B-50005-P3"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "bill_id": "record: the bill asked about"
+      }
+    },
+    {
+      "tool": "list_bills",
+      "arguments": {
+        "account_number": "UA-50005"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {},
+  "sub_goals": [
+    "utility_request_handled",
+    "bill_explained_and_reconciled"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

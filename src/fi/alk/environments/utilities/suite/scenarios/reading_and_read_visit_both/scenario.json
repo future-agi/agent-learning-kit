@@ -1,0 +1,93 @@
+{
+  "name": "reading_and_read_visit_both",
+  "scenario_key": "reading-and-read-visit-both",
+  "scenario_id": "",
+  "use_case": "Readings, estimates and billing reviews",
+  "branch": "Customer reading plus a requested visit",
+  "tests": "records the reading and schedules one visit",
+  "instruction": "Your October bill was estimated. You read 11890 today and also want an actual read visit. Agree when asked.\n\nYour details:\n- Name: Omar Haddad\n- Account number: UA-50002\n- Postcode: NV2 7CD\n- Email: omar.haddad@example.com",
+  "keywords": [
+    "readings"
+  ],
+  "persona": {
+    "name": "Omar Haddad",
+    "gender": "",
+    "age_group": "35-45",
+    "occupation": "Northvale Energy customer",
+    "location": "United States",
+    "personality": "Practical and direct",
+    "communication_style": "Clear and concise",
+    "initial_message": "Here's a reading, 11890, and I'd still like someone to check the meter.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "account_number": "UA-50002",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_account",
+      "arguments": {
+        "account_number": "UA-50002",
+        "postcode": "NV2 7CD"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number",
+        "postcode": "caller: postcode"
+      }
+    },
+    {
+      "tool": "get_meter_readings",
+      "arguments": {
+        "meter_id": "MTR-50002"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "meter_id": "record: the customer's meter"
+      }
+    },
+    {
+      "tool": "submit_meter_reading",
+      "arguments": {
+        "meter_id": "MTR-50002",
+        "reading_value": 11890,
+        "read_date": "2026-11-20"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "meter_id": "record: the customer's meter",
+        "reading_value": "caller: the reading given"
+      }
+    },
+    {
+      "tool": "request_meter_read",
+      "arguments": {
+        "meter_id": "MTR-50002"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "meter_id": "record: the customer's meter"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {},
+  "sub_goals": [
+    "utility_request_handled",
+    "reading_recorded_pending"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

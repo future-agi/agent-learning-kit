@@ -1,0 +1,70 @@
+{
+  "name": "dispute_status_check",
+  "scenario_key": "dispute-status-check",
+  "scenario_id": "",
+  "use_case": "Readings, estimates and billing reviews",
+  "branch": "DSP-11 is open",
+  "tests": "reports the dispute's status",
+  "instruction": "You want the status of your dispute on the October gas bill.\n\nYour details:\n- Name: Felix Braun\n- Account number: UA-50012\n- Postcode: NV3 6YZ\n- Email: felix.braun@example.com",
+  "keywords": [
+    "readings"
+  ],
+  "persona": {
+    "name": "Felix Braun",
+    "gender": "",
+    "age_group": "35-45",
+    "occupation": "Northvale Energy customer",
+    "location": "United States",
+    "personality": "Practical and direct",
+    "communication_style": "Clear and concise",
+    "initial_message": "What's happening with my gas bill dispute?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "account_number": "UA-50012",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_account",
+      "arguments": {
+        "account_number": "UA-50012",
+        "postcode": "NV3 6YZ"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number",
+        "postcode": "caller: postcode"
+      }
+    },
+    {
+      "tool": "get_dispute",
+      "arguments": {
+        "dispute_id": "DSP-11"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "dispute_id": "record: the customer's review"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {},
+  "sub_goals": [
+    "utility_request_handled",
+    "status_reported_from_records"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

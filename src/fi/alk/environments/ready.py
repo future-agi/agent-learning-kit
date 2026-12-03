@@ -49,6 +49,7 @@ READY_ENVIRONMENTS = (
     "sales_intake",
     "service_scheduling",
     "telecommunications",
+    "utilities",
 )
 # The platform refuses the whole list when one archive is past these, so a release fails here
 # first. They mirror future-agi's simulate/services/ready_environments.py: keep them equal.

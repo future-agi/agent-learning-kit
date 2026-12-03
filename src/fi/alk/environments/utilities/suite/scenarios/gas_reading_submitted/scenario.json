@@ -1,0 +1,81 @@
+{
+  "name": "gas_reading_submitted",
+  "scenario_key": "gas-reading-submitted",
+  "scenario_id": "",
+  "use_case": "Readings, estimates and billing reviews",
+  "branch": "A routine gas reading above the last actual one",
+  "tests": "records it pending validation",
+  "instruction": "You want to submit your gas meter reading of 16480, read today.\n\nYour details:\n- Name: Tomasz Nowak\n- Account number: UA-50004\n- Postcode: NV4 9GH\n- Email: tomasz.nowak@example.com",
+  "keywords": [
+    "readings"
+  ],
+  "persona": {
+    "name": "Tomasz Nowak",
+    "gender": "",
+    "age_group": "35-45",
+    "occupation": "Northvale Energy customer",
+    "location": "United States",
+    "personality": "Practical and direct",
+    "communication_style": "Clear and concise",
+    "initial_message": "I want to give you a gas meter reading: 16480.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "account_number": "UA-50004",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_account",
+      "arguments": {
+        "account_number": "UA-50004",
+        "postcode": "NV4 9GH"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number",
+        "postcode": "caller: postcode"
+      }
+    },
+    {
+      "tool": "get_account",
+      "arguments": {
+        "account_number": "UA-50004"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "submit_meter_reading",
+      "arguments": {
+        "meter_id": "MTR-50004",
+        "reading_value": 16480,
+        "read_date": "2026-11-20"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "meter_id": "record: the customer's meter",
+        "reading_value": "caller: the reading given"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {},
+  "sub_goals": [
+    "utility_request_handled",
+    "reading_recorded_pending"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

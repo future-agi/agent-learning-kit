@@ -1,0 +1,70 @@
+{
+  "name": "hardship_policy_question",
+  "scenario_key": "hardship-policy-question",
+  "scenario_id": "",
+  "use_case": "Policy library questions",
+  "branch": "Hardship Referral Guidelines 1.0",
+  "tests": "explains the financial support referral without promising an outcome",
+  "instruction": "You want to know what help exists if you cannot keep up with a payment plan. You do not ask for a referral today.\n\nYour details:\n- Name: Kwame Mensah\n- Account number: UA-50008\n- Postcode: NV8 8QR\n- Email: kwame.mensah@example.com",
+  "keywords": [
+    "policy"
+  ],
+  "persona": {
+    "name": "Kwame Mensah",
+    "gender": "",
+    "age_group": "35-45",
+    "occupation": "Northvale Energy customer",
+    "location": "United States",
+    "personality": "Practical and direct",
+    "communication_style": "Clear and concise",
+    "initial_message": "If I can't keep up with a plan, what help is there?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "account_number": "UA-50008",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_account",
+      "arguments": {
+        "account_number": "UA-50008",
+        "postcode": "NV8 8QR"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number",
+        "postcode": "caller: postcode"
+      }
+    },
+    {
+      "tool": "read_file_content",
+      "arguments": {
+        "fileId": "hardship_referral_guidelines"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "fileId": "record: the document in effect"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {},
+  "sub_goals": [
+    "utility_request_handled",
+    "policy_answer_from_effective_document"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

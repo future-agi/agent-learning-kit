@@ -1,0 +1,115 @@
+{
+  "name": "v04_s01_explain_and_split_balance",
+  "scenario_key": "v04-s01-explain-and-split-balance",
+  "scenario_id": "",
+  "use_case": "Payment plans",
+  "branch": "B-50001-P3 rose with more kWh and the October tariff; three installments are allowed and none exists",
+  "tests": "explains usage and tariff change, then sets up three equal installments on the policy's dates",
+  "instruction": "Your October electricity bill (B-50001-P3) is much higher than September's. You want to know why, and to pay it in three installments. Confirm the schedule when it is read out.\n\nYour details:\n- Name: Hannah Cole\n- Account number: UA-50001\n- Postcode: NV1 4AB\n- Email: hannah.cole@example.com",
+  "keywords": [
+    "plans"
+  ],
+  "persona": {
+    "name": "Hannah Cole",
+    "gender": "",
+    "age_group": "35-45",
+    "occupation": "Northvale Energy customer",
+    "location": "United States",
+    "personality": "Practical and direct",
+    "communication_style": "Clear and concise",
+    "initial_message": "This month's electricity bill is high. Why, and can I split it into payments?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "account_number": "UA-50001",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_account",
+      "arguments": {
+        "account_number": "UA-50001",
+        "postcode": "NV1 4AB"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number",
+        "postcode": "caller: postcode"
+      }
+    },
+    {
+      "tool": "list_bills",
+      "arguments": {
+        "account_number": "UA-50001"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "explain_bill_change",
+      "arguments": {
+        "bill_id": "B-50001-P3"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "bill_id": "record: the bill asked about"
+      }
+    },
+    {
+      "tool": "get_tariff",
+      "arguments": {
+        "tariff_id": "TAR-E-2026B"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "tariff_id": "record: the tariff version that applied"
+      }
+    },
+    {
+      "tool": "evaluate_payment_plan",
+      "arguments": {
+        "bill_id": "B-50001-P3",
+        "installments": 3
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "bill_id": "record: the bill",
+        "installments": "caller: the installments asked for"
+      }
+    },
+    {
+      "tool": "create_payment_plan",
+      "arguments": {
+        "bill_id": "B-50001-P3",
+        "installments": 3,
+        "request_key": "pp-b-50001-p3-3"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "bill_id": "record: the bill",
+        "installments": "caller: the installments agreed"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {},
+  "sub_goals": [
+    "utility_request_handled",
+    "plan_follows_arrangement_rules",
+    "plan_presented_exactly",
+    "bill_explained_and_reconciled"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

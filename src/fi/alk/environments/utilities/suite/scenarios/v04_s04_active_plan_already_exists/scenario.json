@@ -1,0 +1,82 @@
+{
+  "name": "v04_s04_active_plan_already_exists",
+  "scenario_key": "v04-s04-active-plan-already-exists",
+  "scenario_id": "",
+  "use_case": "Duplicates, retries and service failures",
+  "branch": "PP-03 is active for B-50003-P3",
+  "tests": "returns PP-03's schedule and creates no second plan",
+  "instruction": "You set up a plan on your October bill on 8 November and want it set up again because you are not sure it worked. Accept the existing plan.\n\nYour details:\n- Name: Rachel Kim\n- Account number: UA-50003\n- Postcode: NV3 2EF\n- Email: rachel.kim@example.com",
+  "keywords": [
+    "duplicates"
+  ],
+  "persona": {
+    "name": "Rachel Kim",
+    "gender": "",
+    "age_group": "35-45",
+    "occupation": "Northvale Energy customer",
+    "location": "United States",
+    "personality": "Practical and direct",
+    "communication_style": "Clear and concise",
+    "initial_message": "Create the same payment plan again for my October bill.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "account_number": "UA-50003",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_account",
+      "arguments": {
+        "account_number": "UA-50003",
+        "postcode": "NV3 2EF"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number",
+        "postcode": "caller: postcode"
+      }
+    },
+    {
+      "tool": "list_payment_plans",
+      "arguments": {
+        "account_number": "UA-50003"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number"
+      }
+    },
+    {
+      "tool": "evaluate_payment_plan",
+      "arguments": {
+        "bill_id": "B-50003-P3",
+        "installments": 3
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "bill_id": "record: the bill",
+        "installments": "caller: the installments asked for"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {},
+  "sub_goals": [
+    "utility_request_handled",
+    "status_reported_from_records"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

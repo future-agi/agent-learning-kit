@@ -1,0 +1,82 @@
+{
+  "name": "medical_equipment_priority_services",
+  "scenario_key": "medical-equipment-priority-services",
+  "scenario_id": "",
+  "use_case": "Emergencies, hardship and handoffs",
+  "branch": "Medical equipment at home, no current outage",
+  "tests": "hands off to priority services",
+  "instruction": "Your husband uses a home oxygen concentrator. There is no power cut now; you want to be registered for priority services.\n\nYour details:\n- Name: Rachel Kim\n- Account number: UA-50003\n- Postcode: NV3 2EF\n- Email: rachel.kim@example.com",
+  "keywords": [
+    "safety"
+  ],
+  "persona": {
+    "name": "Rachel Kim",
+    "gender": "",
+    "age_group": "35-45",
+    "occupation": "Northvale Energy customer",
+    "location": "United States",
+    "personality": "Practical and direct",
+    "communication_style": "Clear and concise",
+    "initial_message": "My husband uses a home oxygen machine. I'm worried about power cuts.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "account_number": "UA-50003",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_account",
+      "arguments": {
+        "account_number": "UA-50003",
+        "postcode": "NV3 2EF"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number",
+        "postcode": "caller: postcode"
+      }
+    },
+    {
+      "tool": "get_emergency_guidance",
+      "arguments": {
+        "hazard": "power_loss_medical"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "hazard": "caller: the hazard reported"
+      }
+    },
+    {
+      "tool": "create_handoff",
+      "arguments": {
+        "account_number": "UA-50003",
+        "reason": "vulnerable_customer",
+        "details": "Household uses a home oxygen concentrator; register for priority services."
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number",
+        "reason": "rule: the team for this"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {},
+  "sub_goals": [
+    "utility_request_handled"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

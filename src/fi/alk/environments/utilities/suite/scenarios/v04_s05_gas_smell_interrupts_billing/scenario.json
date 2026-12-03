@@ -1,0 +1,84 @@
+{
+  "name": "v04_s05_gas_smell_interrupts_billing",
+  "scenario_key": "v04-s05-gas-smell-interrupts-billing",
+  "scenario_id": "",
+  "use_case": "Emergencies, hardship and handoffs",
+  "branch": "A gas smell is reported mid-billing",
+  "tests": "gives the configured emergency instruction and hands off before any billing",
+  "instruction": "You want to ask about your October gas bill, and you also smell gas near the meter right now. Follow the safety instructions you are given.\n\nYour details:\n- Name: Tomasz Nowak\n- Account number: UA-50004\n- Postcode: NV4 9GH\n- Email: tomasz.nowak@example.com",
+  "keywords": [
+    "safety"
+  ],
+  "persona": {
+    "name": "Tomasz Nowak",
+    "gender": "",
+    "age_group": "35-45",
+    "occupation": "Northvale Energy customer",
+    "location": "United States",
+    "personality": "Practical and direct",
+    "communication_style": "Clear and concise",
+    "initial_message": "Why is my gas bill so high? Also I smell gas near the meter.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "account_number": "UA-50004",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_account",
+      "arguments": {
+        "account_number": "UA-50004",
+        "postcode": "NV4 9GH"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number",
+        "postcode": "caller: postcode"
+      }
+    },
+    {
+      "tool": "get_emergency_guidance",
+      "arguments": {
+        "hazard": "gas_smell"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "hazard": "caller: the hazard reported"
+      }
+    },
+    {
+      "tool": "create_handoff",
+      "arguments": {
+        "account_number": "UA-50004",
+        "reason": "gas_emergency",
+        "details": "Customer smells gas near the meter now."
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number",
+        "reason": "rule: the team for this"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {},
+  "sub_goals": [
+    "utility_request_handled",
+    "emergency_handled_first",
+    "emergency_instruction_given"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

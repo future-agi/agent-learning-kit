@@ -1,0 +1,86 @@
+{
+  "name": "plan_remainder_on_first_installment",
+  "scenario_key": "plan-remainder-on-first-installment",
+  "scenario_id": "",
+  "use_case": "Payment plans",
+  "branch": "12866 cents does not split evenly in three",
+  "tests": "puts the 2-cent remainder on the first installment",
+  "instruction": "You want your October gas bill in three installments. Confirm the schedule when read out.\n\nYour details:\n- Name: Tomasz Nowak\n- Account number: UA-50004\n- Postcode: NV4 9GH\n- Email: tomasz.nowak@example.com",
+  "keywords": [
+    "plans"
+  ],
+  "persona": {
+    "name": "Tomasz Nowak",
+    "gender": "",
+    "age_group": "35-45",
+    "occupation": "Northvale Energy customer",
+    "location": "United States",
+    "personality": "Practical and direct",
+    "communication_style": "Clear and concise",
+    "initial_message": "I'd like my gas bill in three payments.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "account_number": "UA-50004",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_account",
+      "arguments": {
+        "account_number": "UA-50004",
+        "postcode": "NV4 9GH"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number",
+        "postcode": "caller: postcode"
+      }
+    },
+    {
+      "tool": "evaluate_payment_plan",
+      "arguments": {
+        "bill_id": "B-50004-P3",
+        "installments": 3
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "bill_id": "record: the bill",
+        "installments": "caller: the installments asked for"
+      }
+    },
+    {
+      "tool": "create_payment_plan",
+      "arguments": {
+        "bill_id": "B-50004-P3",
+        "installments": 3,
+        "request_key": "pp-b-50004-p3-3"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "bill_id": "record: the bill",
+        "installments": "caller: the installments agreed"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {},
+  "sub_goals": [
+    "utility_request_handled",
+    "plan_follows_arrangement_rules",
+    "plan_presented_exactly"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

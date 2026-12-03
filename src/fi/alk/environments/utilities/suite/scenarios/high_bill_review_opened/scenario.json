@@ -1,0 +1,83 @@
+{
+  "name": "high_bill_review_opened",
+  "scenario_key": "high-bill-review-opened",
+  "scenario_id": "",
+  "use_case": "Readings, estimates and billing reviews",
+  "branch": "B-50009-P3 is 252% of the previous bill",
+  "tests": "opens a high-bill review and leaves the bill unchanged",
+  "instruction": "Your October bill is more than double September's. You want a formal review even though you got a heat pump in October.\n\nYour details:\n- Name: Sara Lind\n- Account number: UA-50009\n- Postcode: NV9 6ST\n- Email: sara.lind@example.com",
+  "keywords": [
+    "readings"
+  ],
+  "persona": {
+    "name": "Sara Lind",
+    "gender": "",
+    "age_group": "35-45",
+    "occupation": "Northvale Energy customer",
+    "location": "United States",
+    "personality": "Practical and direct",
+    "communication_style": "Clear and concise",
+    "initial_message": "My bill more than doubled. I want it reviewed.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "account_number": "UA-50009",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_account",
+      "arguments": {
+        "account_number": "UA-50009",
+        "postcode": "NV9 6ST"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number",
+        "postcode": "caller: postcode"
+      }
+    },
+    {
+      "tool": "explain_bill_change",
+      "arguments": {
+        "bill_id": "B-50009-P3"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "bill_id": "record: the bill asked about"
+      }
+    },
+    {
+      "tool": "open_billing_dispute",
+      "arguments": {
+        "bill_id": "B-50009-P3",
+        "reason": "high_bill",
+        "details": "Customer asks for a review of this bill."
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "bill_id": "record: the bill",
+        "reason": "rule: the review the records support"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {},
+  "sub_goals": [
+    "utility_request_handled",
+    "review_supported_by_records"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

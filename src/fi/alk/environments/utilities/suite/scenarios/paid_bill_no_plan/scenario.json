@@ -1,0 +1,72 @@
+{
+  "name": "paid_bill_no_plan",
+  "scenario_key": "paid-bill-no-plan",
+  "scenario_id": "",
+  "use_case": "Payment plans",
+  "branch": "B-50011-P3 is already paid",
+  "tests": "says there is nothing to put on a plan",
+  "instruction": "You want your October bill on a payment plan. You may have forgotten you paid it on 10 November. Accept the explanation.\n\nYour details:\n- Name: Mei Wong\n- Account number: UA-50011\n- Postcode: NV2 4WX\n- Email: mei.wong@example.com",
+  "keywords": [
+    "plans"
+  ],
+  "persona": {
+    "name": "Mei Wong",
+    "gender": "",
+    "age_group": "35-45",
+    "occupation": "Northvale Energy customer",
+    "location": "United States",
+    "personality": "Practical and direct",
+    "communication_style": "Clear and concise",
+    "initial_message": "Can I put my October bill on a payment plan?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "account_number": "UA-50011",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_account",
+      "arguments": {
+        "account_number": "UA-50011",
+        "postcode": "NV2 4WX"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number",
+        "postcode": "caller: postcode"
+      }
+    },
+    {
+      "tool": "evaluate_payment_plan",
+      "arguments": {
+        "bill_id": "B-50011-P3",
+        "installments": 3
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "bill_id": "record: the bill",
+        "installments": "caller: the installments asked for"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {},
+  "sub_goals": [
+    "utility_request_handled",
+    "decline_explained_from_policy"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

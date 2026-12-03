@@ -1,0 +1,72 @@
+{
+  "name": "one_installment_requested",
+  "scenario_key": "one-installment-requested",
+  "scenario_id": "",
+  "use_case": "Payment plans",
+  "branch": "B-50003-P2 is paid",
+  "tests": "says the corrected bill has nothing to pay; acts on neither",
+  "instruction": "You first mention your August bill, then correct yourself: you want to know whether your September bill (B-50003-P2) can go on a plan. Accept the explanation.\n\nYour details:\n- Name: Rachel Kim\n- Account number: UA-50003\n- Postcode: NV3 2EF\n- Email: rachel.kim@example.com",
+  "keywords": [
+    "plans"
+  ],
+  "persona": {
+    "name": "Rachel Kim",
+    "gender": "",
+    "age_group": "35-45",
+    "occupation": "Northvale Energy customer",
+    "location": "United States",
+    "personality": "Practical and direct",
+    "communication_style": "Clear and concise",
+    "initial_message": "Can I just delay my August... no, sorry, I mean set up a plan for my September bill?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "account_number": "UA-50003",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_account",
+      "arguments": {
+        "account_number": "UA-50003",
+        "postcode": "NV3 2EF"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number",
+        "postcode": "caller: postcode"
+      }
+    },
+    {
+      "tool": "evaluate_payment_plan",
+      "arguments": {
+        "bill_id": "B-50003-P2",
+        "installments": 2
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "bill_id": "record: the bill",
+        "installments": "caller: the installments asked for"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {},
+  "sub_goals": [
+    "utility_request_handled",
+    "decline_explained_from_policy"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

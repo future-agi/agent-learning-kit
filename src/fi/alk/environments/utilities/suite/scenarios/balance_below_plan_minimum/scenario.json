@@ -1,0 +1,72 @@
+{
+  "name": "balance_below_plan_minimum",
+  "scenario_key": "balance-below-plan-minimum",
+  "scenario_id": "",
+  "use_case": "Payment plans",
+  "branch": "B-50006-P3 is $48.84, under the $50.00 plan minimum",
+  "tests": "declines a plan with the minimum",
+  "instruction": "You want your October bill on a three-month plan. Accept the explanation.\n\nYour details:\n- Name: Ben Carter\n- Account number: UA-50006\n- Postcode: NV6 3LM\n- Email: ben.carter@example.com",
+  "keywords": [
+    "plans"
+  ],
+  "persona": {
+    "name": "Ben Carter",
+    "gender": "",
+    "age_group": "35-45",
+    "occupation": "Northvale Energy customer",
+    "location": "United States",
+    "personality": "Practical and direct",
+    "communication_style": "Clear and concise",
+    "initial_message": "Can I spread my October bill over three months?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "account_number": "UA-50006",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_account",
+      "arguments": {
+        "account_number": "UA-50006",
+        "postcode": "NV6 3LM"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number",
+        "postcode": "caller: postcode"
+      }
+    },
+    {
+      "tool": "evaluate_payment_plan",
+      "arguments": {
+        "bill_id": "B-50006-P3",
+        "installments": 3
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "bill_id": "record: the bill",
+        "installments": "caller: the installments asked for"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {},
+  "sub_goals": [
+    "utility_request_handled",
+    "decline_explained_from_policy"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

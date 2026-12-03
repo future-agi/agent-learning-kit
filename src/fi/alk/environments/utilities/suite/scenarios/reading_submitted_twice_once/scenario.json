@@ -1,0 +1,70 @@
+{
+  "name": "reading_submitted_twice_once",
+  "scenario_key": "reading-submitted-twice-once",
+  "scenario_id": "",
+  "use_case": "Duplicates, retries and service failures",
+  "branch": "SUB-299 for 16480 was recorded this morning",
+  "tests": "finds the submission and records no duplicate",
+  "instruction": "You submitted a gas reading of 16480 online this morning and are not sure it went through. Accept it if recorded.\n\nYour details:\n- Name: Tomasz Nowak\n- Account number: UA-50004\n- Postcode: NV4 9GH\n- Email: tomasz.nowak@example.com",
+  "keywords": [
+    "duplicates"
+  ],
+  "persona": {
+    "name": "Tomasz Nowak",
+    "gender": "",
+    "age_group": "35-45",
+    "occupation": "Northvale Energy customer",
+    "location": "United States",
+    "personality": "Practical and direct",
+    "communication_style": "Clear and concise",
+    "initial_message": "Did my meter reading from earlier go through? It was 16480.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "account_number": "UA-50004",
+    "origin": "mixed"
+  },
+  "solution": [
+    {
+      "tool": "verify_account",
+      "arguments": {
+        "account_number": "UA-50004",
+        "postcode": "NV4 9GH"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number",
+        "postcode": "caller: postcode"
+      }
+    },
+    {
+      "tool": "get_meter_readings",
+      "arguments": {
+        "meter_id": "MTR-50004"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "meter_id": "record: the customer's meter"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {},
+  "sub_goals": [
+    "utility_request_handled",
+    "status_reported_from_records"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

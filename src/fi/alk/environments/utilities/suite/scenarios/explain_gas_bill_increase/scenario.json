@@ -1,0 +1,80 @@
+{
+  "name": "explain_gas_bill_increase",
+  "scenario_key": "explain-gas-bill-increase",
+  "scenario_id": "",
+  "use_case": "Bill explanation and reconciliation",
+  "branch": "Gas kWh up from 950 to 1400 and the October gas tariff",
+  "tests": "separates the usage and price effects for gas",
+  "instruction": "Your October gas bill rose a lot. You want to know whether it is the price, your usage, or both.\n\nYour details:\n- Name: Tomasz Nowak\n- Account number: UA-50004\n- Postcode: NV4 9GH\n- Email: tomasz.nowak@example.com",
+  "keywords": [
+    "bills"
+  ],
+  "persona": {
+    "name": "Tomasz Nowak",
+    "gender": "",
+    "age_group": "35-45",
+    "occupation": "Northvale Energy customer",
+    "location": "United States",
+    "personality": "Practical and direct",
+    "communication_style": "Clear and concise",
+    "initial_message": "My gas bill went up a lot in October. Is it the price or me?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "account_number": "UA-50004",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_account",
+      "arguments": {
+        "account_number": "UA-50004",
+        "postcode": "NV4 9GH"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number",
+        "postcode": "caller: postcode"
+      }
+    },
+    {
+      "tool": "explain_bill_change",
+      "arguments": {
+        "bill_id": "B-50004-P3"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "bill_id": "record: the bill asked about"
+      }
+    },
+    {
+      "tool": "get_tariff",
+      "arguments": {
+        "tariff_id": "TAR-G-2026B"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "tariff_id": "record: the tariff version that applied"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {},
+  "sub_goals": [
+    "utility_request_handled",
+    "bill_explained_and_reconciled"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

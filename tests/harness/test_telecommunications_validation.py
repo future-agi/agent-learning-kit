@@ -77,7 +77,9 @@ def test_no_strict_prefix_of_the_reference_passes(v: Vertical, key: str) -> None
 
 
 def test_evidence_read_after_the_write_does_not_count(v: Vertical) -> None:
-    assert [key for key in v.scenarios() if passing_read_last(v.root, v.suite, key, v.writes())] == []
+    # Verification is not a decision that rests on evidence, so it is not a write here.
+    writes = v.writes() - {"verify_subscriber", "verify_account", "verify_policyholder"}
+    assert [key for key in v.scenarios() if passing_read_last(v.root, v.suite, key, writes)] == []
 
 
 # (scenario, what the wrong run does, the steps, the check that must fail, a word its verdict carries)

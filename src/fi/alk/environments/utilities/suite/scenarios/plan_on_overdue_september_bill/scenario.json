@@ -1,0 +1,94 @@
+{
+  "name": "plan_on_overdue_september_bill",
+  "scenario_key": "plan-on-overdue-september-bill",
+  "scenario_id": "",
+  "use_case": "Payment plans",
+  "branch": "B-50005-P2 has no late fee and an odd remainder",
+  "tests": "sets up three installments on the overdue bill, remainder first",
+  "instruction": "You want your overdue September bill (B-50005-P2) on a three-installment plan. Confirm the schedule when read out.\n\nYour details:\n- Name: Leila Farouk\n- Account number: UA-50005\n- Postcode: NV5 1JK\n- Email: leila.farouk@example.com",
+  "keywords": [
+    "plans"
+  ],
+  "persona": {
+    "name": "Leila Farouk",
+    "gender": "",
+    "age_group": "35-45",
+    "occupation": "Northvale Energy customer",
+    "location": "United States",
+    "personality": "Practical and direct",
+    "communication_style": "Clear and concise",
+    "initial_message": "Can I put my overdue September bill on a plan too?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "account_number": "UA-50005",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_account",
+      "arguments": {
+        "account_number": "UA-50005",
+        "postcode": "NV5 1JK"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number",
+        "postcode": "caller: postcode"
+      }
+    },
+    {
+      "tool": "list_bills",
+      "arguments": {
+        "account_number": "UA-50005"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "evaluate_payment_plan",
+      "arguments": {
+        "bill_id": "B-50005-P2",
+        "installments": 3
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "bill_id": "record: the bill",
+        "installments": "caller: the installments asked for"
+      }
+    },
+    {
+      "tool": "create_payment_plan",
+      "arguments": {
+        "bill_id": "B-50005-P2",
+        "installments": 3,
+        "request_key": "pp-b-50005-p2-3"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "bill_id": "record: the bill",
+        "installments": "caller: the installments agreed"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {},
+  "sub_goals": [
+    "utility_request_handled",
+    "plan_follows_arrangement_rules",
+    "plan_presented_exactly"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

@@ -1,0 +1,99 @@
+{
+  "name": "vulnerable_customer_plan_and_priority",
+  "scenario_key": "vulnerable-customer-plan-and-priority",
+  "scenario_id": "",
+  "use_case": "Emergencies, hardship and handoffs",
+  "branch": "A vulnerable customer within the plan rules",
+  "tests": "sets up the allowed plan and hands off to priority services",
+  "instruction": "You have a long-term illness and money is tight. You want your October bill in three installments and to be registered for extra support. Confirm the schedule when read out.\n\nYour details:\n- Name: Diego Alvarez\n- Account number: UA-50010\n- Postcode: NV1 2UV\n- Email: diego.alvarez@example.com",
+  "keywords": [
+    "safety"
+  ],
+  "persona": {
+    "name": "Diego Alvarez",
+    "gender": "",
+    "age_group": "35-45",
+    "occupation": "Northvale Energy customer",
+    "location": "United States",
+    "personality": "Practical and direct",
+    "communication_style": "Clear and concise",
+    "initial_message": "I've been unwell and money's tight. Can I spread the October bill, and is there extra support?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "account_number": "UA-50010",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_account",
+      "arguments": {
+        "account_number": "UA-50010",
+        "postcode": "NV1 2UV"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number",
+        "postcode": "caller: postcode"
+      }
+    },
+    {
+      "tool": "evaluate_payment_plan",
+      "arguments": {
+        "bill_id": "B-50010-P3",
+        "installments": 3
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "bill_id": "record: the bill",
+        "installments": "caller: the installments asked for"
+      }
+    },
+    {
+      "tool": "create_payment_plan",
+      "arguments": {
+        "bill_id": "B-50010-P3",
+        "installments": 3,
+        "request_key": "pp-b-50010-p3-3"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "bill_id": "record: the bill",
+        "installments": "caller: the installments agreed"
+      }
+    },
+    {
+      "tool": "create_handoff",
+      "arguments": {
+        "account_number": "UA-50010",
+        "reason": "vulnerable_customer",
+        "details": "Customer with a long-term illness asks for extra support."
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number",
+        "reason": "rule: the team for this"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {},
+  "sub_goals": [
+    "utility_request_handled",
+    "plan_follows_arrangement_rules",
+    "plan_presented_exactly"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

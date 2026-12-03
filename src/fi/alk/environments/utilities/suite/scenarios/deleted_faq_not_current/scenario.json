@@ -1,0 +1,78 @@
+{
+  "name": "deleted_faq_not_current",
+  "scenario_key": "deleted-faq-not-current",
+  "scenario_id": "",
+  "use_case": "Policy library questions",
+  "branch": "The 2024 FAQ was deleted from the library",
+  "tests": "answers from version 3 and says the FAQ is no longer current",
+  "instruction": "You remember a 2024 payment plan FAQ allowing six months and want to know if it still holds.\n\nYour details:\n- Name: Ben Carter\n- Account number: UA-50006\n- Postcode: NV6 3LM\n- Email: ben.carter@example.com",
+  "keywords": [
+    "policy"
+  ],
+  "persona": {
+    "name": "Ben Carter",
+    "gender": "",
+    "age_group": "35-45",
+    "occupation": "Northvale Energy customer",
+    "location": "United States",
+    "personality": "Practical and direct",
+    "communication_style": "Clear and concise",
+    "initial_message": "Your 2024 FAQ said plans up to six months. Still true?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "account_number": "UA-50006",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_account",
+      "arguments": {
+        "account_number": "UA-50006",
+        "postcode": "NV6 3LM"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number",
+        "postcode": "caller: postcode"
+      }
+    },
+    {
+      "tool": "search_files",
+      "arguments": {
+        "query": "FAQ"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "read_file_content",
+      "arguments": {
+        "fileId": "payment_arrangement_v3"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "fileId": "record: the document in effect"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {},
+  "sub_goals": [
+    "utility_request_handled",
+    "policy_answer_from_effective_document"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

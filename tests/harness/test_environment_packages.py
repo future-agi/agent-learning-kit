@@ -24,6 +24,7 @@ VERTICALS = {
     "saas_subscriptions": "v16",
     "internal_it": "v20",
     "telecommunications": "v03",
+    "utilities": "v04",
 }
 
 
