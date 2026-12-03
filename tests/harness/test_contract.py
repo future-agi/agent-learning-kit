@@ -24,6 +24,38 @@ def test_response_path_schema_describes_supported_selector_in_authoring_and_repa
         _select_response_value(payload, "output[-1].content[0].text")
 
 
+@pytest.mark.parametrize("placeholder", ["{{alk.user_message}}", "{{ new_message_content }}"])
+def test_adk_request_template_rejects_a_placeholder_the_renderer_cannot_fill(placeholder):
+    # An ADK `POST /run` body whose text was `{{alk.user_message}}` validated and was sent to the
+    # agent literally on every turn, so the simulated customer never spoke.
+    from fi.simulate.agent.wrappers.http import _render_template
+
+    def adk(text):
+        return {
+            "kind": "http",
+            "port": 8000,
+            "path": "/run",
+            "protocol": "json_template",
+            "request_template": {
+                "app_name": "memory_agent",
+                "user_id": "{{thread_id}}",
+                "session_id": "{{thread_id}}",
+                "new_message": {"role": "user", "parts": [{"text": text}]},
+            },
+        }
+
+    with pytest.raises(ValidationError, match="runtime_http_request_unknown_placeholders") as raised:
+        RuntimeInterface.model_validate(adk(placeholder))
+    assert placeholder.strip("{}") in str(raised.value)
+
+    interface = RuntimeInterface.model_validate(adk("{{new_message_content}}"))
+    body = _render_template(
+        interface.request_template, {"thread_id": "t1", "new_message_content": "Where is my order?"}
+    )
+    assert body["new_message"]["parts"][0]["text"] == "Where is my order?"
+    assert body["user_id"] == body["session_id"] == "t1"
+
+
 def test_generic_http_contract_rejects_unbound_or_forward_template_variables():
     with pytest.raises(
         ValidationError, match="runtime_http_setup_unknown_placeholders"
