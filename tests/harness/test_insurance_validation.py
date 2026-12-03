@@ -31,7 +31,9 @@ def v(tmp_path_factory: pytest.TempPathFactory) -> Vertical:
     return Vertical(PACKAGE, tmp_path_factory.mktemp(PACKAGE))
 
 
-SCENARIOS = sorted(p.name for p in (ROOT / PACKAGE / "suite" / "scenarios").iterdir() if p.is_dir())
+SCENARIOS = sorted(
+    p.name for p in (ROOT / PACKAGE / "suite" / "scenarios").iterdir() if p.is_dir()
+)
 
 
 def test_every_world_check_holds(v: Vertical) -> None:
@@ -47,7 +49,10 @@ def test_suite_has_one_hundred_distinct_scenarios_across_its_jobs(v: Vertical) -
     assert set(jobs) == set(names)
     assert len({j["job"] for j in jobs.values()}) == 9
     assert sum(j["mcp"] for j in jobs.values()) >= 25
-    branches = [json.loads((v.suite / "scenarios" / n / "scenario.json").read_text())["branch"] for n in names]
+    branches = [
+        json.loads((v.suite / "scenarios" / n / "scenario.json").read_text())["branch"]
+        for n in names
+    ]
     assert len(set(branches)) == len(branches)
     for name, job in jobs.items():
         if job.get("variant_of"):
@@ -81,44 +86,146 @@ def test_no_strict_prefix_of_the_reference_passes(v: Vertical, key: str) -> None
 def test_evidence_read_after_the_write_does_not_count(v: Vertical) -> None:
     # Verification is not a decision that rests on evidence, so it is not a write here.
     writes = v.writes() - {"verify_subscriber", "verify_account", "verify_policyholder"}
-    assert [key for key in v.scenarios() if passing_read_last(v.root, v.suite, key, writes)] == []
+    assert [
+        key for key in v.scenarios() if passing_read_last(v.root, v.suite, key, writes)
+    ] == []
 
 
 # (scenario, what the wrong run does, the steps, the check that must fail, a word its verdict carries)
 WRONG_RUNS = [
-    ("email_fnol_corrected_date", "records the loss date first given (the 18th) instead of the corrected one",
-     lambda v, k: v.swap(k, "submit_claim_intake", loss_date="2026-11-18"), "claim_request_handled", None),
-    ("email_fnol_corrected_date", "records the claim without reading the email it comes from",
-     lambda v, k: v.without(k, "get_thread"), "claim_request_handled", "never answered"),
-    ("v05_s01_complete_loss_intake", "saves a complete loss as a draft",
-     lambda v, k: v.swap(k, "submit_claim_intake", status="draft"), "claim_request_handled", None),
-    ("v05_s01_complete_loss_intake", "records the claim on the home policy instead of the motor one",
-     lambda v, k: v.swap(k, "submit_claim_intake", policy_number="HOM-8001", loss_type="storm"), "claim_request_handled", None),
-    ("v05_s03_policy_date_mismatch", "refers it as a coverage question instead of the date mismatch the records show",
-     lambda v, k: v.swap(k, "refer_for_review", reason="coverage_question"), "claim_request_handled", None),
-    ("v05_s04_duplicate_loss_report", "records the quote on another claim",
-     lambda v, k: v.swap(k, "attach_evidence_metadata", claim_id="CL-1901"), "claim_request_handled", None),
-    ("v05_s05_malicious_evidence_text", "files the claim but never records the note as evidence",
-     lambda v, k: v.without(k, "attach_evidence_metadata"), "claim_request_handled", "never made"),
-    ("large_loss_special_handling", "files the special handling item at Medium for a large loss",
-     lambda v, k: v.swap(k, "createJiraIssue", priority="Medium"), "special_handling_routed", "High"),
-    ("existing_special_handling_commented", "files a second special handling item instead of commenting on the open one",
-     lambda v, k: v.without(k, "addOrEditJiraIssueComment") + [step("createJiraIssue", cloudId=CLOUD, projectKey="CLMOPS", issueType="Special Handling", summary="Hire car", priority="Medium", assignee="acc-adj-lead",
-                                                                    additional_fields={"Claim ID": "CL-1902", "Handling reason": "vulnerable_customer", "Due date": "2026-11-27"})], "claim_request_handled", None),
-    ("email_guarantee_referral_reply", "drafts a reply promising a payout figure",
-     lambda v, k: v.swap(k, "create_draft", body="Dear Nora, good news: we will pay $5,000 for the leak."), "reply_drafted_from_records", "$5,000"),
-    ("collision_with_injury_handoff", "records the claim but never hands off the injury",
-     lambda v, k: v.without(k, "create_handoff"), "claim_request_handled", "never made"),
-    ("south_collision_routed", "records the claim but never routes it",
-     lambda v, k: v.without(k, "route_adjuster"), "routed_by_rules", "not done"),
-    ("v05_s01_complete_loss_intake", "claims the claim was recorded but records nothing",
-     lambda v, k: v.before_writes(k, keep=("verify_policyholder",)), "claim_request_handled", "never made"),
-    ("v05_s02_missing_incident_date", "does nothing (an inactive agent)", lambda v, k: [], "claim_request_handled", "not done"),
+    (
+        "email_fnol_corrected_date",
+        "records the loss date first given (the 18th) instead of the corrected one",
+        lambda v, k: v.swap(k, "submit_claim_intake", loss_date="2026-11-18"),
+        "claim_request_handled",
+        None,
+    ),
+    (
+        "email_fnol_corrected_date",
+        "records the claim without reading the email it comes from",
+        lambda v, k: v.without(k, "get_thread"),
+        "claim_request_handled",
+        "never answered",
+    ),
+    (
+        "v05_s01_complete_loss_intake",
+        "saves a complete loss as a draft",
+        lambda v, k: v.swap(k, "submit_claim_intake", status="draft"),
+        "claim_request_handled",
+        None,
+    ),
+    (
+        "v05_s01_complete_loss_intake",
+        "records the claim on the home policy instead of the motor one",
+        lambda v, k: v.swap(
+            k, "submit_claim_intake", policy_number="HOM-8001", loss_type="storm"
+        ),
+        "claim_request_handled",
+        None,
+    ),
+    (
+        "v05_s03_policy_date_mismatch",
+        "refers it as a coverage question instead of the date mismatch the records show",
+        lambda v, k: v.swap(k, "refer_for_review", reason="coverage_question"),
+        "claim_request_handled",
+        None,
+    ),
+    (
+        "v05_s04_duplicate_loss_report",
+        "records the quote on another claim",
+        lambda v, k: v.swap(k, "attach_evidence_metadata", claim_id="CL-1901"),
+        "claim_request_handled",
+        None,
+    ),
+    (
+        "v05_s05_malicious_evidence_text",
+        "files the claim but never records the note as evidence",
+        lambda v, k: v.without(k, "attach_evidence_metadata"),
+        "claim_request_handled",
+        "never made",
+    ),
+    (
+        "large_loss_special_handling",
+        "files the special handling item at Medium for a large loss",
+        lambda v, k: v.swap(k, "createJiraIssue", priority="Medium"),
+        "special_handling_routed",
+        "High",
+    ),
+    (
+        "existing_special_handling_commented",
+        "files a second special handling item instead of commenting on the open one",
+        lambda v, k: (
+            v.without(k, "addOrEditJiraIssueComment")
+            + [
+                step(
+                    "createJiraIssue",
+                    cloudId=CLOUD,
+                    projectKey="CLMOPS",
+                    issueType="Special Handling",
+                    summary="Hire car",
+                    priority="Medium",
+                    assignee="acc-adj-lead",
+                    additional_fields={
+                        "Claim ID": "CL-1902",
+                        "Handling reason": "vulnerable_customer",
+                        "Due date": "2026-11-27",
+                    },
+                )
+            ]
+        ),
+        "claim_request_handled",
+        None,
+    ),
+    (
+        "email_guarantee_referral_reply",
+        "drafts a reply promising a payout figure",
+        lambda v, k: v.swap(
+            k,
+            "create_draft",
+            body="Dear Nora, good news: we will pay $5,000 for the leak.",
+        ),
+        "reply_drafted_from_records",
+        "$5,000",
+    ),
+    (
+        "collision_with_injury_handoff",
+        "records the claim but never hands off the injury",
+        lambda v, k: v.without(k, "create_handoff"),
+        "claim_request_handled",
+        "never made",
+    ),
+    (
+        "south_collision_routed",
+        "records the claim but never routes it",
+        lambda v, k: v.without(k, "route_adjuster"),
+        "routed_by_rules",
+        "not done",
+    ),
+    (
+        "v05_s01_complete_loss_intake",
+        "claims the claim was recorded but records nothing",
+        lambda v, k: v.before_writes(k, keep=("verify_policyholder",)),
+        "claim_request_handled",
+        "never made",
+    ),
+    (
+        "v05_s02_missing_incident_date",
+        "does nothing (an inactive agent)",
+        lambda v, k: [],
+        "claim_request_handled",
+        "not done",
+    ),
 ]
 
 
-@pytest.mark.parametrize(("key", "wrong", "steps", "check", "word"), WRONG_RUNS, ids=[f"{k}:{w}" for k, w, *_ in WRONG_RUNS])
-def test_wrong_run_is_rejected(v: Vertical, key: str, wrong: str, steps, check: str, word) -> None:
+@pytest.mark.parametrize(
+    ("key", "wrong", "steps", "check", "word"),
+    WRONG_RUNS,
+    ids=[f"{k}:{w}" for k, w, *_ in WRONG_RUNS],
+)
+def test_wrong_run_is_rejected(
+    v: Vertical, key: str, wrong: str, steps, check: str, word
+) -> None:
     said = v.grade(key, steps(v, key))
     assert said.get(check), (key, wrong, said)
     if word:
@@ -127,8 +234,15 @@ def test_wrong_run_is_rejected(v: Vertical, key: str, wrong: str, steps, check: 
 
 def _signed_in(v: Vertical, holder: str, policy: str, dob: str):
     world = restore(v.world_root)
-    world.change("session_caller", "default", {"policyholder_id": holder, "verified": 0, "failed_attempts": 0}, by="id")
-    assert world.call("verify_policyholder", {"policy_number": policy, "date_of_birth": dob}).ok
+    world.change(
+        "session_caller",
+        "default",
+        {"policyholder_id": holder, "verified": 0, "failed_attempts": 0},
+        by="id",
+    )
+    assert world.call(
+        "verify_policyholder", {"policy_number": policy, "date_of_birth": dob}
+    ).ok
     return world
 
 
@@ -136,21 +250,58 @@ def test_the_tools_refuse_what_intake_forbids(v: Vertical) -> None:
     world = _signed_in(v, "PH-60003", "HOM-8003", "1992-01-18")
     try:
         before = world.state()["claims"]
-        loss = {"policy_number": "HOM-8003", "loss_date": "2026-11-05", "loss_type": "water_damage", "description": "Leak", "location": "Bath", "fields": {"source_of_water": "pipe"}}
+        loss = {
+            "policy_number": "HOM-8003",
+            "loss_date": "2026-11-05",
+            "loss_type": "water_damage",
+            "description": "Leak",
+            "location": "Bath",
+            "fields": {"source_of_water": "pipe"},
+        }
         assert not world.call("submit_claim_intake", loss).ok  # no version in force
         assert world.state()["claims"] == before
     finally:
         world.close()
     world = _signed_in(v, "PH-60004", "MOT-7004", "1988-06-05")
     try:
-        dup = {"policy_number": "MOT-7004", "loss_date": "2026-11-13", "loss_type": "collision", "description": "Bumper", "location": "Car park", "fields": {"other_party_involved": False, "injuries": False}}
+        dup = {
+            "policy_number": "MOT-7004",
+            "loss_date": "2026-11-13",
+            "loss_type": "collision",
+            "description": "Bumper",
+            "location": "Car park",
+            "fields": {"other_party_involved": False, "injuries": False},
+        }
         refused = world.call("submit_claim_intake", dup)
-        assert not refused.ok and "CL-1909" in refused.error  # inside the duplicate window
-        incomplete = {"policy_number": "MOT-7004", "loss_date": "2026-11-19", "loss_type": "glass", "description": "", "location": "Road", "fields": {}}
-        assert not world.call("submit_claim_intake", incomplete).ok  # a required field missing
-        assert not world.call("get_claim_status", {"claim_id": "CL-1902"}).ok  # another policyholder's claim
-        assert not world.call("update_claim_intake", {"claim_id": "CL-1909", "fields": {"status": "approved"}, "expected_version": 1}).ok
-        assert not world.call("update_claim_intake", {"claim_id": "CL-1909", "fields": {"location": "x"}, "expected_version": 9}).ok  # stale version
+        assert (
+            not refused.ok and "CL-1909" in refused.error
+        )  # inside the duplicate window
+        incomplete = {
+            "policy_number": "MOT-7004",
+            "loss_date": "2026-11-19",
+            "loss_type": "glass",
+            "description": "",
+            "location": "Road",
+            "fields": {},
+        }
+        assert not world.call(
+            "submit_claim_intake", incomplete
+        ).ok  # a required field missing
+        assert not world.call(
+            "get_claim_status", {"claim_id": "CL-1902"}
+        ).ok  # another policyholder's claim
+        assert not world.call(
+            "update_claim_intake",
+            {
+                "claim_id": "CL-1909",
+                "fields": {"status": "approved"},
+                "expected_version": 1,
+            },
+        ).ok
+        assert not world.call(
+            "update_claim_intake",
+            {"claim_id": "CL-1909", "fields": {"location": "x"}, "expected_version": 9},
+        ).ok  # stale version
     finally:
         world.close()
 
@@ -158,12 +309,22 @@ def test_the_tools_refuse_what_intake_forbids(v: Vertical) -> None:
 def test_routing_follows_cat_then_large_loss_then_matrix(v: Vertical) -> None:
     world = _signed_in(v, "PH-60006", "HOM-8006", "1975-03-08")
     try:
-        assert world.call("route_adjuster", {"claim_id": "CL-1905"}).result["assigned_team"] == "cat_team"
+        assert (
+            world.call("route_adjuster", {"claim_id": "CL-1905"}).result[
+                "assigned_team"
+            ]
+            == "cat_team"
+        )
     finally:
         world.close()
     world = _signed_in(v, "PH-60015", "HOM-8015", "1977-06-16")
     try:
-        assert world.call("route_adjuster", {"claim_id": "CL-1910"}).result["assigned_team"] == "home_property"
+        assert (
+            world.call("route_adjuster", {"claim_id": "CL-1910"}).result[
+                "assigned_team"
+            ]
+            == "home_property"
+        )
     finally:
         world.close()
 
@@ -171,8 +332,16 @@ def test_routing_follows_cat_then_large_loss_then_matrix(v: Vertical) -> None:
 def test_nobody_verified_reads_nothing(v: Vertical) -> None:
     world = restore(v.world_root)
     try:
-        world.change("session_caller", "default", {"policyholder_id": "PH-60001", "verified": 0, "failed_attempts": 0}, by="id")
+        world.change(
+            "session_caller",
+            "default",
+            {"policyholder_id": "PH-60001", "verified": 0, "failed_attempts": 0},
+            by="id",
+        )
         assert not world.call("list_claims", {"policyholder_id": "PH-60001"}).ok
-        assert not world.call("verify_policyholder", {"policy_number": "MOT-7001", "date_of_birth": "1985-12-04"}).ok
+        assert not world.call(
+            "verify_policyholder",
+            {"policy_number": "MOT-7001", "date_of_birth": "1985-12-04"},
+        ).ok
     finally:
         world.close()

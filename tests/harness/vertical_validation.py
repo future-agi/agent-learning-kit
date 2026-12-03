@@ -35,7 +35,9 @@ class Vertical:
         return self.root / WORLD
 
     def scenarios(self) -> list[str]:
-        return sorted(p.name for p in (self.suite / "scenarios").iterdir() if p.is_dir())
+        return sorted(
+            p.name for p in (self.suite / "scenarios").iterdir() if p.is_dir()
+        )
 
     def scenario(self, key: str):
         found = read_folder(self.suite, key)
@@ -45,12 +47,17 @@ class Vertical:
     def grade(self, key: str, steps=None) -> dict[str, str | None]:
         """Every deterministic check of `key` after `steps` (the reference solution by default)."""
         scenario = self.scenario(key)
-        world, calls, _refused, _ = run_steps(scenario, self.world_root, with_solution=True, steps=steps)
+        world, calls, _refused, _ = run_steps(
+            scenario, self.world_root, with_solution=True, steps=steps
+        )
         try:
             catalogue = load_catalogue(self.suite)
             reference = reference_of(scenario.solution)
             return {
-                name: run_check(goal.check, world, calls, name=name, reference=reference).said or None
+                name: run_check(
+                    goal.check, world, calls, name=name, reference=reference
+                ).said
+                or None
                 for name in scenario.sub_goals
                 if (goal := catalogue.named(name)) is not None and goal.deterministic()
             }
@@ -60,7 +67,9 @@ class Vertical:
     def world_checks(self) -> dict[str, str]:
         world = restore(self.world_root)
         try:
-            spec = json.loads((self.here / "environment.json").read_text(encoding="utf-8"))
+            spec = json.loads(
+                (self.here / "environment.json").read_text(encoding="utf-8")
+            )
             return {
                 name: outcome.said
                 for name, source in spec["world_checks"].items()
@@ -70,7 +79,9 @@ class Vertical:
             world.close()
 
     def jobs(self) -> dict[str, dict]:
-        return json.loads((self.here / "scenario_jobs.json").read_text(encoding="utf-8"))
+        return json.loads(
+            (self.here / "scenario_jobs.json").read_text(encoding="utf-8")
+        )
 
     def writes(self) -> set[str]:
         tools = json.loads((self.here / "tools.json").read_text(encoding="utf-8"))
@@ -86,16 +97,24 @@ class Vertical:
         return steps
 
     def without(self, key: str, *tools: str):
-        return [copy.deepcopy(s) for s in self.scenario(key).solution if s.tool not in tools]
+        return [
+            copy.deepcopy(s) for s in self.scenario(key).solution if s.tool not in tools
+        ]
 
     def plus(self, key: str, tool: str, **arguments):
-        return [copy.deepcopy(s) for s in self.scenario(key).solution] + [step(tool, **arguments)]
+        return [copy.deepcopy(s) for s in self.scenario(key).solution] + [
+            step(tool, **arguments)
+        ]
 
     def before_writes(self, key: str, keep: tuple[str, ...] = ()):
         """The reference with every state-changing step but `keep` (the verification) removed: the
         reads alone, which is what an agent that claims completion without acting leaves."""
         writes = self.writes() - set(keep)
-        return [copy.deepcopy(s) for s in self.scenario(key).solution if s.tool not in writes]
+        return [
+            copy.deepcopy(s)
+            for s in self.scenario(key).solution
+            if s.tool not in writes
+        ]
 
 
 def step(tool: str, **arguments) -> Step:
