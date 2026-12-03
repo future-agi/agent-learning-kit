@@ -1456,6 +1456,99 @@ def test_provider_import_calls_runtime_clone_instead_of_source_target(
     assert definition["target"]["assistant_id"] == "cloned-assistant"
 
 
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        {},
+        {"provider_target_id": "source-assistant"},
+        {
+            "provider_target_id": "other-source",
+            "provider_import_source_target_id": "other-source",
+        },
+    ],
+    ids=["rebuilt-without-clone", "source-as-clone", "recorded-source-as-clone"],
+)
+def test_provider_import_without_its_clone_never_calls_the_source_target(
+    tmp_path: Path, metadata: dict[str, Any]
+) -> None:
+    _job_obj, context = _context(
+        tmp_path=tmp_path,
+        connector="vapi",
+        mode=ProviderExecutionMode.PROVIDER_IMPORT,
+        config={
+            cr.LIVEKIT_URL_CONFIG_KEY: "wss://custom.livekit.cloud",
+            "assistant_id": "source-assistant",
+        },
+        secrets={**_ALL_SECRETS, "VAPI_API_KEY": "provider-key"},
+    )
+    _write_scenario_doc(context.bundle_dir, scenario_key="provider-import-call")
+    placed: list[Any] = []
+
+    async def place_call(spec):
+        placed.append(spec)
+        return _report()
+
+    runner = cr.CallRunnerImpl(FakeAdapter(), context, place_call=place_call)
+    with pytest.raises(CallAborted, match="provider_clone_unavailable"):
+        _run(
+            runner,
+            _FakeScenario("provider-import-call"),
+            _runtime(metadata=metadata),
+        )
+
+    assert placed == []
+
+
+def test_a_bundle_that_imports_its_target_calls_the_clone_in_any_job_mode(
+    tmp_path: Path,
+) -> None:
+    # A release bundle declares its import whatever mode the job was submitted in.
+    _job_obj, context = _context(
+        tmp_path=tmp_path,
+        connector="vapi",
+        mode=ProviderExecutionMode.CONNECT_ONLY,
+        config={
+            cr.LIVEKIT_URL_CONFIG_KEY: "wss://custom.livekit.cloud",
+            "assistant_id": "source-assistant",
+        },
+        secrets={**_ALL_SECRETS, "VAPI_API_KEY": "provider-key"},
+    )
+    (context.bundle_dir / "manifest.json").write_text(
+        json.dumps(
+            {
+                "metadata": {
+                    "provider_import": {
+                        "type": "vapi",
+                        "source_target_id": "source-assistant",
+                        "public_capability": "tools",
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    _write_scenario_doc(context.bundle_dir, scenario_key="provider-import-call")
+    placed: list[Any] = []
+
+    async def place_call(spec):
+        placed.append(spec)
+        return _report()
+
+    runner = cr.CallRunnerImpl(FakeAdapter(), context, place_call=place_call)
+    with pytest.raises(CallAborted, match="provider_clone_unavailable"):
+        _run(runner, _FakeScenario("provider-import-call"), _runtime())
+    assert placed == []
+
+    _run(
+        cr.CallRunnerImpl(FakeAdapter(), context, place_call=place_call),
+        _FakeScenario("provider-import-call"),
+        _runtime(metadata={"provider_target_id": "cloned-assistant"}),
+    )
+
+    definition = placed[0].environment.config["agent_definition"]
+    assert definition["target"]["assistant_id"] == "cloned-assistant"
+
+
 def test_scenario_attempt_counter_increments_per_scenario_key_across_retries(
     tmp_path: Path,
 ) -> None:
