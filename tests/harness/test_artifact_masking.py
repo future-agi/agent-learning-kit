@@ -764,6 +764,37 @@ def test_a_failure_trace_is_masked_by_both_rules_everywhere() -> None:
     }
 
 
+def test_a_failure_trace_masks_a_number_wherever_the_cleaner_masks_its_text() -> None:
+    declared = "8675309123"
+    trace = {
+        "request": {
+            "headers": {"password": _digits(_fewest_digits_masked_under("password"))}
+        },
+        "account": int(declared),
+        "started_at": 1764740000.25,
+        "attempts": 3,
+    }
+
+    masked = json.loads(
+        mask_artifact(json.dumps(trace).encode(), ArtifactKind.TRACE, (declared,))
+    )
+
+    assert masked == {
+        "request": {"headers": {"password": "[redacted]"}},
+        "account": "***",
+        "started_at": 1764740000.25,
+        "attempts": 3,
+    }
+
+
+def test_a_failure_trace_s_ordinary_numbers_are_sent_as_they_came() -> None:
+    data = json.dumps(
+        {"started_at": 1764740000.25, "attempts": 3, "ok": False}
+    ).encode()
+
+    assert mask_artifact(data, ArtifactKind.TRACE, ("8675309123",)) is data
+
+
 # -- Against the span exporter -----------------------------------------------------------------
 
 

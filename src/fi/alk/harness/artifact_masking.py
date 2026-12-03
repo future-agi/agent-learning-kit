@@ -13,9 +13,9 @@ Two rules, both the cleaner's:
 - The named rule, on the strings inside a call's arguments, result and error only: a value is
   masked whole where the cleaner masks it written as `{"<name>": "<value>"}` and keeps it written
   alone (`named_secret`).
-- Inside a call's arguments, result and error, a number is masked where the cleaner masks its
-  text: under its name, written as `{"<name>": <number>}`, or by the value rule on its digits. A
-  masked number is written as the masked text.
+- Inside a call's arguments, result and error, and anywhere in a failure trace, a number is
+  masked where the cleaner masks its text: under its name, written as `{"<name>": <number>}`, or
+  by the value rule on its digits. A masked number is written as the masked text.
 
 Documents are parsed by kind and cleaned string by string, so JSON stays JSON. A string that holds
 a JSON object or list is walked and written back only if something in it changed. Other numbers,
@@ -57,7 +57,7 @@ MASKING: dict[ArtifactKind, str] = {
         "masked: tool calls, tool answers, actor and world records and notices; "
         "the conversation's own text is sent as it is"
     ),
-    ArtifactKind.TRACE: "masked: every string, by both rules",
+    ArtifactKind.TRACE: "masked: every string and number, by both rules",
     ArtifactKind.RECORDING_COMBINED: "sent as it is: audio",
     ArtifactKind.RECORDING_STEREO: "sent as it is: audio",
     ArtifactKind.RECORDING_CUSTOMER: "sent as it is: audio",
@@ -207,8 +207,8 @@ def _walk(
     numbers: bool,
 ) -> Any:
     """`node` with every string cleaned; the named rule where `named`, and numbers masked where
-    `numbers` (inside a call's arguments, result and error). Returns `node` itself when nothing in
-    it changed."""
+    `numbers` (inside a call's arguments, result and error, and in a failure trace). Returns `node`
+    itself when nothing in it changed."""
     if isinstance(node, str):
         if named and node and named_secret(key, node):
             hits.append("named value")
@@ -381,12 +381,13 @@ def _transcript(
 
 
 def _trace(text: str, secrets: tuple[str, ...], hits: _Hits) -> str:
-    """A failure trace's content is the agent SDK's, not the kit's: both rules on every string."""
+    """A failure trace's content is the agent SDK's, not the kit's: its calls can sit under any
+    name, so both rules run on every string and number."""
     try:
         parsed = _loads(text)
     except ValueError:
         return _value(text, secrets, hits)
-    walked = _walk(parsed, secrets, True, "", hits, numbers=False)
+    walked = _walk(parsed, secrets, True, "", hits, numbers=True)
     if walked is parsed:
         return text
     ending = text[len(text.rstrip()) :]
