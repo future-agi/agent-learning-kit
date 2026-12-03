@@ -4416,6 +4416,217 @@ def test_non_utf8_setup_file_is_contained_as_a_typed_failure_not_an_escape() -> 
     asyncio.run(scenario())
 
 
+class ProviderCleanupProvisioner(FakeProvisioner):
+    """Records, on one timeline, when the provider targets are deleted and the pool closed."""
+
+    def __init__(self, order: list[str], left: list[str] | None = None) -> None:
+        super().__init__(instances=1)
+        self.order = order
+        self.left = left or []
+
+    async def destroy_provider_targets(self) -> list[str]:
+        async with self._serialized("destroy_provider_targets"):
+            self.order.append("provider_targets_destroyed")
+            return list(self.left)
+
+    async def close(self, *, work_directory: Path) -> None:
+        await super().close(work_directory=work_directory)
+        self.order.append("pool_closed")
+
+
+async def _run_with_tracked_terminal(harness: Harness, order: list[str]) -> int:
+    original_emit = he.OutboundAdapter.emit_terminal
+
+    async def tracking_emit(self: he.OutboundAdapter, **kwargs: Any) -> bool:
+        order.append("terminal_emitted")
+        return await original_emit(self, **kwargs)
+
+    he.OutboundAdapter.emit_terminal = tracking_emit  # type: ignore[method-assign]
+    try:
+        return await he.run_job(
+            harness.job_path, harness.source, harness.output, deps=harness.deps
+        )
+    finally:
+        he.OutboundAdapter.emit_terminal = original_emit  # type: ignore[method-assign]
+
+
+def test_cancel_deletes_provider_targets_before_the_canceled_terminal() -> None:
+    # The platform may delete a stopped run's sandbox once the canceled terminal arrives, without
+    # waiting for the guest to close its pool: the clones in the customer's provider account go
+    # first.
+    async def scenario() -> None:
+        order: list[str] = []
+        scenarios = [
+            FakeScenario("first", "platform-first", [FakeSubGoal("holds", True)]),
+            FakeScenario("second", "platform-second", [FakeSubGoal("holds", True)]),
+        ]
+        harness = _build_harness(
+            scenarios=scenarios, cancel_on_scenario="first", instances=1
+        )
+        provisioner = ProviderCleanupProvisioner(order)
+        harness.deps.build_provider = lambda _capabilities, _transport: provisioner
+
+        code = await _run_with_tracked_terminal(harness, order)
+
+        assert code == he.EXIT_OK
+        terminals = harness.transport.terminal_events()
+        assert len(terminals) == 1
+        assert terminals[0]["payload"]["stage"] == "canceled"
+        assert order == ["provider_targets_destroyed", "terminal_emitted", "pool_closed"]
+        assert provisioner.overlaps == []
+
+    asyncio.run(scenario())
+
+
+def test_cancel_reports_provider_resources_it_could_not_delete_before_the_terminal() -> None:
+    async def scenario() -> None:
+        order: list[str] = []
+        scenarios = [
+            FakeScenario("first", "platform-first", [FakeSubGoal("holds", True)]),
+            FakeScenario("second", "platform-second", [FakeSubGoal("holds", True)]),
+        ]
+        harness = _build_harness(
+            scenarios=scenarios, cancel_on_scenario="first", instances=1
+        )
+        provisioner = ProviderCleanupProvisioner(order, left=["w0 assistant cloned-1"])
+        harness.deps.build_provider = lambda _capabilities, _transport: provisioner
+
+        code = await _run_with_tracked_terminal(harness, order)
+
+        assert code == he.EXIT_OK
+        records = harness.transport.event_records
+        log_index = next(
+            index
+            for index, record in enumerate(records)
+            if record.get("type") == "log"
+            and "provider_cleanup_incomplete" in record["payload"]["message"]
+        )
+        terminal_index = next(
+            index for index, record in enumerate(records) if record.get("type") == "terminal"
+        )
+        assert log_index < terminal_index
+        assert "w0 assistant cloned-1" in records[log_index]["payload"]["message"]
+
+    asyncio.run(scenario())
+
+
+def test_a_completed_run_still_emits_the_terminal_before_closing_the_pool() -> None:
+    # Only a canceled run deletes the provider targets ahead of its terminal; on every other
+    # terminal the platform waits for the guest, and the pool's own close deletes them.
+    async def scenario() -> None:
+        order: list[str] = []
+        scenarios = [
+            FakeScenario("first", "platform-first", [FakeSubGoal("holds", True)]),
+        ]
+        harness = _build_harness(scenarios=scenarios, instances=1)
+        provisioner = ProviderCleanupProvisioner(order)
+        harness.deps.build_provider = lambda _capabilities, _transport: provisioner
+
+        code = await _run_with_tracked_terminal(harness, order)
+
+        assert code == he.EXIT_OK
+        assert harness.transport.terminal_events()[0]["payload"]["stage"] == "completed"
+        assert order == ["terminal_emitted", "pool_closed"]
+
+    asyncio.run(scenario())
+
+
+def test_world_pool_provider_cleanup_waits_out_a_running_reconcile_and_closes_the_pool() -> (
+    None
+):
+    # A reconcile already provisioning could make a world a new clone after the cleanup; the
+    # cleanup waits it out, closes the pool to new leases and reconciles first, and the pool's
+    # own close waits for the cleanup rather than overlapping it.
+    from fi.alk.harness.hosted_scheduler import NoWorldsAvailable
+
+    async def scenario() -> None:
+        release_provision = asyncio.Event()
+        seen: list[str] = []
+
+        class BlockingProvisioner(FakeProvisioner):
+            async def provision(
+                self,
+                bundle: Any,
+                *,
+                source: Path,
+                bundle_dir: Path,
+                work_directory: Path,
+                contract: Any | None = None,
+                instances: int = 1,
+            ) -> list[EnvironmentRuntime]:
+                if self.provision_calls >= 1:  # the reconcile's, not start()'s
+                    await release_provision.wait()
+                    seen.append("reconcile_provisioned")
+                return await super().provision(
+                    bundle,
+                    source=source,
+                    bundle_dir=bundle_dir,
+                    work_directory=work_directory,
+                    contract=contract,
+                    instances=instances,
+                )
+
+            async def destroy_provider_targets(self) -> list[str]:
+                async with self._serialized("destroy_provider_targets"):
+                    reconcile = pool._reconcile_task
+                    seen.append(
+                        "destroy_after_reconcile"
+                        if reconcile is None or reconcile.done()
+                        else "destroy_during_reconcile"
+                    )
+                    await asyncio.sleep(0.05)
+                    seen.append("destroy_done")
+                    return ["w0 assistant cloned-1"]
+
+            async def close(self, *, work_directory: Path) -> None:
+                seen.append("close")
+                await super().close(work_directory=work_directory)
+
+        fake = BlockingProvisioner(instances=1)
+        work = Path(tempfile.mkdtemp(prefix="pool-provider-cleanup-"))
+        pool = WorldPool(
+            fake,
+            bundle=None,
+            source=work,
+            bundle_dir=work,
+            work_directory=work,
+            instances=1,
+        )
+        await pool.start()
+        world_index, _ = await pool.lease()
+        await pool.mark_unhealthy(world_index, cause="boom")  # a reconcile starts provisioning
+        await asyncio.sleep(0.05)
+        assert pool._reconcile_task is not None and not pool._reconcile_task.done()
+
+        cleanup = asyncio.create_task(pool.destroy_provider_targets())
+        await asyncio.sleep(0.05)
+        assert seen == []  # still waiting for the reconcile's provision
+        try:
+            await asyncio.wait_for(pool.lease(), timeout=1.0)
+        except NoWorldsAvailable as exc:
+            assert exc.reason == "closed"
+        else:
+            raise AssertionError("expected NoWorldsAvailable(reason='closed')")
+        close = asyncio.create_task(pool.close())
+        await asyncio.sleep(0.05)
+        assert not fake.closed
+
+        release_provision.set()
+        assert await asyncio.wait_for(cleanup, timeout=2.0) == ["w0 assistant cloned-1"]
+        await asyncio.wait_for(close, timeout=2.0)
+
+        assert seen == [
+            "reconcile_provisioned",
+            "destroy_after_reconcile",
+            "destroy_done",
+            "close",
+        ]
+        assert fake.provision_calls == 2
+        assert fake.overlaps == []
+
+    asyncio.run(scenario())
+
+
 TESTS = [
     test_resolve_parallelism_reads_the_raw_value_without_clamping,
     test_out_of_range_parallelism_is_rejected_by_preflight_not_clamped,
@@ -4488,6 +4699,10 @@ TESTS = [
     test_module_level_sys_exit_zero_in_setup_is_contained_as_a_typed_failure,
     test_module_level_sys_exit_three_in_setup_does_not_hijack_the_guests_exit_code,
     test_non_utf8_setup_file_is_contained_as_a_typed_failure_not_an_escape,
+    test_cancel_deletes_provider_targets_before_the_canceled_terminal,
+    test_cancel_reports_provider_resources_it_could_not_delete_before_the_terminal,
+    test_a_completed_run_still_emits_the_terminal_before_closing_the_pool,
+    test_world_pool_provider_cleanup_waits_out_a_running_reconcile_and_closes_the_pool,
 ]
 
 

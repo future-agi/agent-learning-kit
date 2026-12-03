@@ -1111,6 +1111,9 @@ class WorldPool:
         self._teardown_task: asyncio.Task[None] | None = None  # the shared, retry-safe
         # teardown -- see close()'s own comment for why idempotency lives here now, not on
         # `_closed`.
+        # The shared provider-target cleanup `destroy_provider_targets()` starts; shared and
+        # shielded for the same reason as `_teardown_task`.
+        self._provider_cleanup_task: asyncio.Task[list[str]] | None = None
 
     def call_file(self, world_index: int) -> Path:
         return simulation_call_file(self._work_directory, world_index)
@@ -1603,9 +1606,47 @@ class WorldPool:
         # (possibly by-then-finished) task instead of no-op'ing.
         await asyncio.shield(teardown_task)
 
+    async def destroy_provider_targets(self) -> list[str]:
+        """Delete the provider targets (clones in the customer's provider account) made for
+        this pool's worlds now, ahead of `close()`, when the provisioner can.
+
+        A stopped run's sandbox can be deleted as soon as its terminal event arrives, so the
+        entrypoint calls this before it sends that event. The pool is closed for new leases and
+        reconciles first, and a provision already running is waited out, so no world gets a new
+        clone afterwards. Shielded like `close()`: a caller's timeout never frees the provider
+        lock under a cleanup still running. Returns what could not be deleted.
+        """
+        if getattr(self._provisioner, "destroy_provider_targets", None) is None:
+            return []
+        async with self._state_lock:
+            if not self._closed:
+                self._closed = True
+                self._closing = True
+                self._state_lock.notify_all()
+            if self._provider_cleanup_task is None:
+                self._provider_cleanup_task = asyncio.create_task(
+                    self._destroy_provider_targets()
+                )
+            cleanup_task = self._provider_cleanup_task
+        return await asyncio.shield(cleanup_task)
+
+    async def _destroy_provider_targets(self) -> list[str]:
+        # Optional on the provisioner, like `stop_process`: not part of `WorldProvisioner`.
+        destroy = getattr(self._provisioner, "destroy_provider_targets")
+        async with self._state_lock:
+            task = self._reconcile_task
+        if task is not None:
+            await asyncio.gather(task, return_exceptions=True)
+        async with self._provider_lock:
+            return list(await destroy())
+
     async def _teardown(self) -> None:
         async with self._state_lock:
             task = self._reconcile_task
+            cleanup_task = self._provider_cleanup_task
+        if cleanup_task is not None:
+            # A provider-target cleanup still running holds the provider until it ends.
+            await asyncio.gather(cleanup_task, return_exceptions=True)
         if task is not None:
             # §4.5b: do NOT cancel-then-close.
             # `ProcessRuntimeProvider.provision`/`reset`/`healthy` are `asyncio.to_thread` —
