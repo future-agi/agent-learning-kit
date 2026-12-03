@@ -1,9 +1,10 @@
-"""An in-process tool with no callable seam, but a named function the source defines, is watched in the run.
+"""An in-process tool with no callable seam, but a module-level function the source defines, is watched in the run.
 
-The OpenAI Agents SDK wraps ``@function_tool`` functions in a tool object, so the reader records them as
-``unreachable`` with their module and callable. The bundle watches such a callable while the agent runs (TH-8800);
-certification must let it through as runtime-only instead of failing the build, and still reject a tool whose
-function the source does not define.
+Some agent frameworks wrap a decorated function in their own tool object, so the reader records such a tool as
+``unreachable`` with its module and callable. The bundle watches a module-level callable of that name while the
+agent runs, so certification lets it through as runtime-only instead of failing the build. Anything the watcher
+cannot bind by its bare name (a method, a nested function, a name that only appears in a docstring) or a function
+the source does not define stays rejected.
 """
 
 from __future__ import annotations
@@ -19,72 +20,120 @@ AGENT = '''from agents import function_tool
 
 
 @function_tool
-def get_order(order_id: str) -> str:
+def lookup_item(item_id: str) -> str:
     return "{}"
 
 
 @function_tool
-async def issue_refund(order_id: str, amount: float) -> str:
+async def update_item(item_id: str, quantity: int) -> str:
     return "{}"
+
+
+class Helpers:
+    def method_tool(self, item_id: str) -> str:
+        return "{}"
+
+
+def outer() -> None:
+    def nested_tool(item_id: str) -> str:
+        return "{}"
+
+
+DOC = """
+def docstring_tool(item_id):
+    pass
+"""
 '''
 
 
-def _contract(tool: str, *, module: str = "agent", callable_: str | None = None, mode: str = "unreachable"):
+def _contract(
+    tool: str,
+    *,
+    module: str = "agent",
+    callable_: str | None = None,
+    mode: str = "unreachable",
+):
     return AgentContract.model_validate(
         {
-            "agent": "returns",
-            "real_use_cases": ["refunds"],
-            "tools": [{"name": tool, "args": ["order_id"]}],
+            "agent": "inventory",
+            "real_use_cases": ["stock lookups"],
+            "tools": [{"name": tool, "args": ["item_id"]}],
             "tool_entrypoints": [
                 {
                     "tool": tool,
                     "mode": mode,
                     "module": module,
                     "callable": tool if callable_ is None else callable_,
-                    "notes": "Decorated with openai-agents @function_tool",
+                    "notes": "Decorated with a framework tool decorator",
                 }
             ],
         }
     )
 
 
-def _source(tmp_path: Path) -> Path:
+def _source(tmp_path: Path, relative: str = "agent.py") -> Path:
     source = tmp_path / "source"
-    source.mkdir()
-    (source / "agent.py").write_text(AGENT, encoding="utf-8")
+    path = source / relative
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(AGENT, encoding="utf-8")
     return source
 
 
-@pytest.mark.parametrize("tool", ["get_order", "issue_refund"])
-def test_a_wrapped_in_process_tool_the_source_defines_is_runtime_only(tmp_path: Path, tool: str) -> None:
-    report = certify_tool_inventory(_contract(tool), tmp_path, external_provider=False, source=_source(tmp_path))
+def _availability(
+    tmp_path: Path, contract: AgentContract, source: Path | None
+) -> list[ToolAvailability]:
+    report = certify_tool_inventory(
+        contract, tmp_path, external_provider=False, source=source
+    )
+    return [item.availability for item in report.tools]
 
-    assert [item.availability for item in report.tools] == [ToolAvailability.RUNTIME_ONLY]
+
+@pytest.mark.parametrize("tool", ["lookup_item", "update_item"])
+def test_a_wrapped_in_process_tool_the_source_defines_is_runtime_only(
+    tmp_path: Path, tool: str
+) -> None:
+    report = certify_tool_inventory(
+        _contract(tool), tmp_path, external_provider=False, source=_source(tmp_path)
+    )
+
+    assert [item.availability for item in report.tools] == [
+        ToolAvailability.RUNTIME_ONLY
+    ]
     assert report.tools[0].implementation_validated is False
+
+
+def test_a_module_under_a_src_layout_is_found(tmp_path: Path) -> None:
+    source = _source(tmp_path, "src/app/agent.py")
+
+    assert _availability(
+        tmp_path, _contract("lookup_item", module="app.agent"), source
+    ) == [ToolAvailability.RUNTIME_ONLY]
 
 
 @pytest.mark.parametrize(
     ("module", "callable_"),
     [
-        ("agent", "list_refunds"),  # the source does not define it
-        ("missing_module", "get_order"),  # no such file
+        ("agent", "list_items"),  # the source does not define it
+        ("agent", "method_tool"),  # a method: the watcher binds module-level names only
+        ("agent", "nested_tool"),  # a nested function
+        ("agent", "docstring_tool"),  # only inside a string
+        ("missing_module", "lookup_item"),  # no such file
         ("agent", ""),  # names no function
-        ("", "get_order"),  # names no module
-        ("..agent", "get_order"),  # not a module path
+        ("", "lookup_item"),  # names no module
+        ("..agent", "lookup_item"),  # not a module path
     ],
 )
-def test_a_tool_the_source_does_not_define_stays_rejected(tmp_path: Path, module: str, callable_: str) -> None:
-    report = certify_tool_inventory(
-        _contract("get_order", module=module, callable_=callable_),
-        tmp_path,
-        external_provider=False,
-        source=_source(tmp_path),
-    )
+def test_a_tool_the_source_does_not_define_at_module_level_stays_rejected(
+    tmp_path: Path, module: str, callable_: str
+) -> None:
+    contract = _contract("lookup_item", module=module, callable_=callable_)
 
-    assert [item.availability for item in report.tools] == [ToolAvailability.REJECTED]
+    assert _availability(tmp_path, contract, _source(tmp_path)) == [
+        ToolAvailability.REJECTED
+    ]
 
 
 def test_without_the_source_an_unreachable_tool_stays_rejected(tmp_path: Path) -> None:
-    report = certify_tool_inventory(_contract("get_order"), tmp_path, external_provider=False)
-
-    assert [item.availability for item in report.tools] == [ToolAvailability.REJECTED]
+    assert _availability(tmp_path, _contract("lookup_item"), None) == [
+        ToolAvailability.REJECTED
+    ]

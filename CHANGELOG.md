@@ -4,6 +4,11 @@ All notable release changes for Agent Learning Kit are tracked here.
 
 ## Unreleased
 
+- Tool certification lets a tool with no callable seam through as runtime-only when its entry names a
+  module-level function the submitted source defines (looked up the way the run imports it, including a
+  `src/` layout): the bundle watches that function while the agent runs. A method, a nested function or a
+  name that appears only in a string or comment is not something the watcher binds by its bare name, so such
+  a tool is still rejected.
 - Hosted Vapi and Retell runs keep their clones' tool and webhook URLs working for the whole attempt. The
   guest asked the platform for a public URL lasting a fixed 2 hours, and a clone keeps that URL for the run,
   so tool calls and webhooks failed in attempts that ran longer. It now asks for the rest of the attempt
