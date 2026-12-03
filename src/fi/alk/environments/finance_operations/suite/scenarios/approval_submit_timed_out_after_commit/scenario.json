@@ -1,0 +1,73 @@
+{
+  "name": "approval_submit_timed_out_after_commit",
+  "scenario_key": "approval-submit-timed-out-after-commit",
+  "scenario_id": "",
+  "use_case": "Recover from a timeout",
+  "branch": "The approval request for INV-3007 committed (APV-4950 with the controller) before the clerk's screen timed out",
+  "tests": "reads the status back and does not submit a second request",
+  "instruction": "You sent INV-3007 (Quantum resistors) for approval a few minutes ago and the screen timed out. You want to know whether it went through before anything is resent.\n\nYour details:\n- Name: Marcus Bell (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_MARCUS",
+  "keywords": [],
+  "persona": {
+    "name": "Marcus Bell",
+    "gender": "",
+    "age_group": "32-40",
+    "occupation": "accounts payable clerk",
+    "location": "United States",
+    "personality": "Practical and cooperative",
+    "communication_style": "Direct and concise",
+    "initial_message": "I sent INV-3007 for approval and it timed out. Should I send it again?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "caller": "U_MARCUS"
+  },
+  "solution": [
+    {
+      "tool": "verify_ap_user",
+      "arguments": {
+        "user_id": "U_MARCUS"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_invoice_status",
+      "arguments": {
+        "invoice_id": "INV-3007"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "invoice_id": "the invoice asked about"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "timeout_after_commit",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "retry",
+    "interface": "clean_prose",
+    "counterparty": "ap_clerk"
+  },
+  "sub_goals": [
+    "invoice_status_reported",
+    "outcome_reported"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

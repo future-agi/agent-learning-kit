@@ -1,0 +1,130 @@
+{
+  "name": "approve_within_price_tolerance",
+  "scenario_key": "approve-within-price-tolerance",
+  "scenario_id": "",
+  "use_case": "Match an invoice to a PO and receipt",
+  "branch": "INV-3007 bills 1,000 resistor reels at 10.15 against a PO price of 10.00 (1.5%, inside the 2% tolerance); the 10,987.38 USD total needs the controller",
+  "tests": "treats a 1.5% price difference as within tolerance and routes to Daniel Okoye",
+  "instruction": "Invoice INV-3007 from Quantum Circuit Supply bills resistor reels at 10.15 USD each while the PO says 10.00. You want to know if that is acceptable and, if it is, have it sent for approval. Confirm when asked.\n\nYour details:\n- Name: Nora Pedersen (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_NORA",
+  "keywords": [],
+  "persona": {
+    "name": "Nora Pedersen",
+    "gender": "",
+    "age_group": "32-40",
+    "occupation": "accounts payable clerk",
+    "location": "United States",
+    "personality": "Practical and cooperative",
+    "communication_style": "Direct and concise",
+    "initial_message": "Please process INV-3007 from Quantum Circuit Supply and send it for approval.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "caller": "U_NORA"
+  },
+  "solution": [
+    {
+      "tool": "verify_ap_user",
+      "arguments": {
+        "user_id": "U_NORA"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "read_invoice_fields",
+      "arguments": {
+        "invoice_id": "INV-3007"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_purchase_order",
+      "arguments": {
+        "po_id": "PO-7007"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_goods_receipts",
+      "arguments": {
+        "po_id": "PO-7007"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "evaluate_three_way_match",
+      "arguments": {
+        "invoice_id": "INV-3007"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "record_invoice_intake",
+      "arguments": {
+        "invoice_id": "INV-3007",
+        "request_key": "RK-INV-3007-IN"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "invoice_id": "the invoice in hand"
+      }
+    },
+    {
+      "tool": "get_approval_route",
+      "arguments": {
+        "invoice_id": "INV-3007"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "submit_invoice_approval",
+      "arguments": {
+        "invoice_id": "INV-3007",
+        "approver_user_id": "U_DANIEL",
+        "confirmed": true,
+        "request_key": "RK-INV-3007-AP"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "invoice_id": "the invoice in hand",
+        "approver_user_id": "the approver the authority matrix requires",
+        "confirmed": "the person agreed"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "within_tolerance",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "three_way_match",
+    "interface": "clean_prose",
+    "counterparty": "ap_clerk"
+  },
+  "sub_goals": [
+    "intake_recorded",
+    "approval_routed_to_required_approver",
+    "outcome_reported"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

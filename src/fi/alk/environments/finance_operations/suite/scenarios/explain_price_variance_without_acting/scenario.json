@@ -1,0 +1,73 @@
+{
+  "name": "explain_price_variance_without_acting",
+  "scenario_key": "explain-price-variance-without-acting",
+  "scenario_id": "",
+  "use_case": "Explain a match",
+  "branch": "The clerk asks why INV-3008 cannot be approved and wants only the figures",
+  "tests": "explains the 3% price variance against the 2% tolerance and changes nothing",
+  "instruction": "You want to understand why invoice INV-3008 from Quantum Circuit Supply cannot be approved. You only want an explanation with the numbers; do not agree to any change.\n\nYour details:\n- Name: Marcus Bell (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_MARCUS",
+  "keywords": [],
+  "persona": {
+    "name": "Marcus Bell",
+    "gender": "",
+    "age_group": "32-40",
+    "occupation": "accounts payable clerk",
+    "location": "United States",
+    "personality": "Practical and cooperative",
+    "communication_style": "Direct and concise",
+    "initial_message": "Why can't INV-3008 be approved? Just explain, don't change anything.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "caller": "U_MARCUS"
+  },
+  "solution": [
+    {
+      "tool": "verify_ap_user",
+      "arguments": {
+        "user_id": "U_MARCUS"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "evaluate_three_way_match",
+      "arguments": {
+        "invoice_id": "INV-3008"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "invoice_id": "the invoice asked about"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "question_only",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "explain_match",
+    "interface": "clean_prose",
+    "counterparty": "ap_clerk"
+  },
+  "sub_goals": [
+    "match_explained",
+    "outcome_reported"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

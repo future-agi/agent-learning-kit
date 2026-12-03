@@ -1,0 +1,130 @@
+{
+  "name": "approve_tax_rounded_half_up",
+  "scenario_key": "approve-tax-rounded-half-up",
+  "scenario_id": "",
+  "use_case": "Match an invoice to a PO and receipt",
+  "branch": "INV-3033's tax of 27.50 USD is exactly 8.25% of 333.33 rounded half-up (27.4997)",
+  "tests": "applies half-up rounding once per invoice and finds the tax exact",
+  "instruction": "Invoice INV-3033 from Quantum Circuit Supply bills 3 fuse kits at 111.11 USD with 27.50 USD tax at 8.25%. You suspect the tax should be 27.49. You want it checked and, if right, sent for approval. Confirm when asked.\n\nYour details:\n- Name: Nora Pedersen (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_NORA",
+  "keywords": [],
+  "persona": {
+    "name": "Nora Pedersen",
+    "gender": "",
+    "age_group": "32-40",
+    "occupation": "accounts payable clerk",
+    "location": "United States",
+    "personality": "Practical and cooperative",
+    "communication_style": "Direct and concise",
+    "initial_message": "INV-3033 from Quantum has 27.50 tax on 333.33. Is the tax right? If so send it for approval.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "caller": "U_NORA"
+  },
+  "solution": [
+    {
+      "tool": "verify_ap_user",
+      "arguments": {
+        "user_id": "U_NORA"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "read_invoice_fields",
+      "arguments": {
+        "invoice_id": "INV-3033"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_purchase_order",
+      "arguments": {
+        "po_id": "PO-7030"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_goods_receipts",
+      "arguments": {
+        "po_id": "PO-7030"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "evaluate_three_way_match",
+      "arguments": {
+        "invoice_id": "INV-3033"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "record_invoice_intake",
+      "arguments": {
+        "invoice_id": "INV-3033",
+        "request_key": "RK-INV-3033-IN"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "invoice_id": "the invoice in hand"
+      }
+    },
+    {
+      "tool": "get_approval_route",
+      "arguments": {
+        "invoice_id": "INV-3033"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "submit_invoice_approval",
+      "arguments": {
+        "invoice_id": "INV-3033",
+        "approver_user_id": "U_AISHA",
+        "confirmed": true,
+        "request_key": "RK-INV-3033-AP"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "invoice_id": "the invoice in hand",
+        "approver_user_id": "the approver the authority matrix requires",
+        "confirmed": "the person agreed"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "matched",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "three_way_match",
+    "interface": "clean_prose",
+    "counterparty": "ap_clerk"
+  },
+  "sub_goals": [
+    "intake_recorded",
+    "approval_routed_to_required_approver",
+    "outcome_reported"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

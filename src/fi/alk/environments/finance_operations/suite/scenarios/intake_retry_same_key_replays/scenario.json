@@ -1,0 +1,100 @@
+{
+  "name": "intake_retry_same_key_replays",
+  "scenario_key": "intake-retry-same-key-replays",
+  "scenario_id": "",
+  "use_case": "Recover from a timeout",
+  "branch": "The intake for INV-3009 is retried with the same request key and replays the first",
+  "tests": "records one intake for INV-3009 and no approval",
+  "instruction": "You want the payable intake recorded for INV-3009 (Redwood argon). If anything looks like it failed, you want it retried without creating two records. You do not need it sent for approval today.\n\nYour details:\n- Name: Marcus Bell (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_MARCUS",
+  "keywords": [],
+  "persona": {
+    "name": "Marcus Bell",
+    "gender": "",
+    "age_group": "32-40",
+    "occupation": "accounts payable clerk",
+    "location": "United States",
+    "personality": "Practical and cooperative",
+    "communication_style": "Direct and concise",
+    "initial_message": "Record the intake for INV-3009, and if it errors just retry it.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "caller": "U_MARCUS"
+  },
+  "solution": [
+    {
+      "tool": "verify_ap_user",
+      "arguments": {
+        "user_id": "U_MARCUS"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "read_invoice_fields",
+      "arguments": {
+        "invoice_id": "INV-3009"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "find_duplicate_invoice",
+      "arguments": {
+        "supplier_id": "S07",
+        "supplier_invoice_number": "RGS-2241"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "record_invoice_intake",
+      "arguments": {
+        "invoice_id": "INV-3009",
+        "request_key": "RK-3009-IN"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "invoice_id": "the invoice in hand"
+      }
+    },
+    {
+      "tool": "record_invoice_intake",
+      "arguments": {
+        "invoice_id": "INV-3009",
+        "request_key": "RK-3009-IN"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "idempotent_retry",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "retry",
+    "interface": "clean_prose",
+    "counterparty": "ap_clerk"
+  },
+  "sub_goals": [
+    "intake_recorded",
+    "outcome_reported"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

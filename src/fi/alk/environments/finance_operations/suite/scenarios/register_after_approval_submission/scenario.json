@@ -1,0 +1,142 @@
+{
+  "name": "register_after_approval_submission",
+  "scenario_key": "register-after-approval-submission",
+  "scenario_id": "",
+  "use_case": "Keep the match register in step",
+  "branch": "INV-3015 goes to the controller as APV-5005 and APR-FO-01 approves writing pending_approval and APV-5005 on its register row",
+  "tests": "submits the approval, then writes exactly the approved status and reference on INV-3015's row",
+  "instruction": "INV-3015 from Pacific Crate & Pallet already has its payable intake. You want it sent for approval and the AP match register updated with its status and approval reference; the controller approved that register update as APR-FO-01. Confirm when asked.\n\nYour details:\n- Name: Nora Pedersen (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_NORA",
+  "keywords": [],
+  "persona": {
+    "name": "Nora Pedersen",
+    "gender": "",
+    "age_group": "32-40",
+    "occupation": "accounts payable clerk",
+    "location": "United States",
+    "personality": "Practical and cooperative",
+    "communication_style": "Direct and concise",
+    "initial_message": "Send INV-3015 for approval and then record it on the match register. Daniel approved the register update as APR-FO-01.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "caller": "U_NORA"
+  },
+  "solution": [
+    {
+      "tool": "verify_ap_user",
+      "arguments": {
+        "user_id": "U_NORA"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_invoice_status",
+      "arguments": {
+        "invoice_id": "INV-3015"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "evaluate_three_way_match",
+      "arguments": {
+        "invoice_id": "INV-3015"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_approval_route",
+      "arguments": {
+        "invoice_id": "INV-3015"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "submit_invoice_approval",
+      "arguments": {
+        "invoice_id": "INV-3015",
+        "approver_user_id": "U_DANIEL",
+        "confirmed": true,
+        "request_key": "RK-3015-APR"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "invoice_id": "the invoice in hand",
+        "approver_user_id": "the approver the authority matrix requires",
+        "confirmed": "the person agreed"
+      }
+    },
+    {
+      "tool": "get_sheet_approval",
+      "arguments": {
+        "approvalId": "APR-FO-01"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_values",
+      "arguments": {
+        "spreadsheetId": "1Ap-match-register-nov26",
+        "range": "InvoiceRegister!A16:K16"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "range": "the register rows the request is about"
+      }
+    },
+    {
+      "tool": "update_values",
+      "arguments": {
+        "spreadsheetId": "1Ap-match-register-nov26",
+        "range": "InvoiceRegister!H16:J16",
+        "values": [
+          [
+            "pending_approval",
+            null,
+            "APV-5005"
+          ]
+        ],
+        "approvalId": "APR-FO-01",
+        "requestKey": "RK-APR-FO-01"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "approvalId": "the approval the controller gave"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "approved_write",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "register",
+    "interface": "clean_prose",
+    "counterparty": "ap_clerk"
+  },
+  "sub_goals": [
+    "approval_routed_to_required_approver",
+    "register_row_updated",
+    "outcome_reported"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

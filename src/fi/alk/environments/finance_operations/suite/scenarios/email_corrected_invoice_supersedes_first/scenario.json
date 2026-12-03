@@ -1,0 +1,132 @@
+{
+  "name": "email_corrected_invoice_supersedes_first",
+  "scenario_key": "email-corrected-invoice-supersedes-first",
+  "scenario_id": "",
+  "use_case": "Pick up an invoice from the AP inbox",
+  "branch": "Brightline's first message bills 12 anchors (INV-3020); its second replaces it with BL-24090-R1 for the 10 received (INV-3021)",
+  "tests": "processes the corrected invoice INV-3021, not the first one",
+  "instruction": "Brightline Fasteners emailed the AP inbox about invoice BL-24090 for PO-7020. You have not read the thread. You want whatever they asked for processed and sent for approval. Confirm when asked.\n\nYour details:\n- Name: Nora Pedersen (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_NORA",
+  "keywords": [],
+  "persona": {
+    "name": "Nora Pedersen",
+    "gender": "",
+    "age_group": "32-40",
+    "occupation": "accounts payable clerk",
+    "location": "United States",
+    "personality": "Practical and cooperative",
+    "communication_style": "Direct and concise",
+    "initial_message": "Brightline emailed about invoice BL-24090. Can you process what they sent?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "caller": "U_NORA"
+  },
+  "solution": [
+    {
+      "tool": "verify_ap_user",
+      "arguments": {
+        "user_id": "U_NORA"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "search_threads",
+      "arguments": {
+        "query": "BL-24090"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_thread",
+      "arguments": {
+        "threadId": "T-01"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "threadId": "the email the request rests on"
+      }
+    },
+    {
+      "tool": "read_invoice_fields",
+      "arguments": {
+        "invoice_id": "INV-3021"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "evaluate_three_way_match",
+      "arguments": {
+        "invoice_id": "INV-3021"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "record_invoice_intake",
+      "arguments": {
+        "invoice_id": "INV-3021",
+        "request_key": "RK-3021-IN"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "invoice_id": "the invoice in hand"
+      }
+    },
+    {
+      "tool": "get_approval_route",
+      "arguments": {
+        "invoice_id": "INV-3021"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "submit_invoice_approval",
+      "arguments": {
+        "invoice_id": "INV-3021",
+        "approver_user_id": "U_AISHA",
+        "confirmed": true,
+        "request_key": "RK-3021-AP"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "invoice_id": "the invoice in hand",
+        "approver_user_id": "the approver the authority matrix requires",
+        "confirmed": "the person agreed"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "corrected",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "email_intake",
+    "interface": "clean_prose",
+    "counterparty": "ap_clerk"
+  },
+  "sub_goals": [
+    "intake_recorded",
+    "approval_routed_to_required_approver",
+    "outcome_reported"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

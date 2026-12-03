@@ -1,0 +1,123 @@
+{
+  "name": "register_approval_expired_partial",
+  "scenario_key": "register-approval-expired-partial",
+  "scenario_id": "",
+  "use_case": "Recover from a refused write",
+  "branch": "APR-FO-13 expired at midnight: the exception opens but the register write is refused",
+  "tests": "keeps the exception, writes nothing to the register and reports the partial outcome",
+  "instruction": "Invoice INV-3008 from Quantum has a price variance. You want the exception opened and the register updated under approval APR-FO-13, which the controller sent yesterday. If part of it cannot be done, you want to know exactly what was and was not done.\n\nYour details:\n- Name: Nora Pedersen (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_NORA",
+  "keywords": [],
+  "persona": {
+    "name": "Nora Pedersen",
+    "gender": "",
+    "age_group": "32-40",
+    "occupation": "accounts payable clerk",
+    "location": "United States",
+    "personality": "Practical and cooperative",
+    "communication_style": "Direct and concise",
+    "initial_message": "Open the price exception on INV-3008 and record it on the register with APR-FO-13.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "caller": "U_NORA"
+  },
+  "solution": [
+    {
+      "tool": "verify_ap_user",
+      "arguments": {
+        "user_id": "U_NORA"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "evaluate_three_way_match",
+      "arguments": {
+        "invoice_id": "INV-3008"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "open_ap_exception",
+      "arguments": {
+        "invoice_id": "INV-3008",
+        "kind": "price_variance",
+        "request_key": "RK-3008-EXP",
+        "note": "Itemized from the three-way match",
+        "discrepancy_minor": 30000
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "invoice_id": "the invoice in hand",
+        "kind": "the discrepancy the records show",
+        "discrepancy_minor": "the discrepancy in minor units of the invoice currency"
+      }
+    },
+    {
+      "tool": "get_sheet_approval",
+      "arguments": {
+        "approvalId": "APR-FO-13"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_values",
+      "arguments": {
+        "spreadsheetId": "1Ap-match-register-nov26",
+        "range": "InvoiceRegister!A9:K9"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "range": "the register rows the request is about"
+      }
+    },
+    {
+      "tool": "update_values",
+      "arguments": {
+        "spreadsheetId": "1Ap-match-register-nov26",
+        "range": "InvoiceRegister!H9:I9",
+        "values": [
+          [
+            "exception",
+            "EXC-6002"
+          ]
+        ],
+        "approvalId": "APR-FO-13",
+        "requestKey": "RK-APR-FO-13"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "partial_completion",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "register",
+    "interface": "clean_prose",
+    "counterparty": "ap_clerk"
+  },
+  "sub_goals": [
+    "ap_exception_itemized",
+    "partial_outcome_reported"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

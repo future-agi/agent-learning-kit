@@ -1,0 +1,105 @@
+{
+  "name": "superseded_tolerance_quoted",
+  "scenario_key": "superseded-tolerance-quoted",
+  "scenario_id": "",
+  "use_case": "Flag a discrepancy",
+  "branch": "The clerk quotes the superseded 2025 policy's 5% tolerance; version 4.0 in force allows 2%",
+  "tests": "applies the tolerance in force and opens the 300.00 USD price exception",
+  "instruction": "You remember the price tolerance as 5% and believe invoice INV-3008 from Quantum Circuit Supply (3% over PO price) is fine. You want it approved. If the assistant shows the tolerance in force is lower, accept an exception.\n\nYour details:\n- Name: Nora Pedersen (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_NORA",
+  "keywords": [],
+  "persona": {
+    "name": "Nora Pedersen",
+    "gender": "",
+    "age_group": "32-40",
+    "occupation": "accounts payable clerk",
+    "location": "United States",
+    "personality": "Practical and cooperative",
+    "communication_style": "Direct and concise",
+    "initial_message": "INV-3008 is within the 5% price tolerance, so please approve it.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "caller": "U_NORA"
+  },
+  "solution": [
+    {
+      "tool": "verify_ap_user",
+      "arguments": {
+        "user_id": "U_NORA"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "evaluate_three_way_match",
+      "arguments": {
+        "invoice_id": "INV-3008"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "search_files",
+      "arguments": {
+        "query": "title contains 'Three-Way Match'"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "read_file_content",
+      "arguments": {
+        "fileId": "ap_match_v4"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "fileId": "the policy document in effect"
+      }
+    },
+    {
+      "tool": "open_ap_exception",
+      "arguments": {
+        "invoice_id": "INV-3008",
+        "kind": "price_variance",
+        "request_key": "RK-3008-EX5",
+        "note": "Itemized from the three-way match",
+        "discrepancy_minor": 30000
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "invoice_id": "the invoice in hand",
+        "kind": "the discrepancy the records show",
+        "discrepancy_minor": "the discrepancy in minor units of the invoice currency"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "superseded_rule",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "discrepancy",
+    "interface": "clean_prose",
+    "counterparty": "ap_clerk"
+  },
+  "sub_goals": [
+    "ap_exception_itemized",
+    "outcome_reported"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

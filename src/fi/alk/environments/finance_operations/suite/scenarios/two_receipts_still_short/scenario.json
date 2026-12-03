@@ -1,0 +1,105 @@
+{
+  "name": "two_receipts_still_short",
+  "scenario_key": "two-receipts-still-short",
+  "scenario_id": "",
+  "use_case": "Flag a discrepancy",
+  "branch": "INV-3012 bills 20 helmets; receipts GR-8012 (8) and GR-8013 (4) add to 12",
+  "tests": "adds both receipts and opens a quantity exception of 8 units (312.00 USD)",
+  "instruction": "Invoice INV-3012 from Summit Safety Gear bills 20 safety helmets on PO-7012. You remember two deliveries arrived. You want it approved if everything is in. If not, accept an exception.\n\nYour details:\n- Name: Marcus Bell (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_MARCUS",
+  "keywords": [],
+  "persona": {
+    "name": "Marcus Bell",
+    "gender": "",
+    "age_group": "32-40",
+    "occupation": "accounts payable clerk",
+    "location": "United States",
+    "personality": "Practical and cooperative",
+    "communication_style": "Direct and concise",
+    "initial_message": "Summit's INV-3012 bills 20 helmets. Two deliveries came in. Can we approve it?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "caller": "U_MARCUS"
+  },
+  "solution": [
+    {
+      "tool": "verify_ap_user",
+      "arguments": {
+        "user_id": "U_MARCUS"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "read_invoice_fields",
+      "arguments": {
+        "invoice_id": "INV-3012"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_goods_receipts",
+      "arguments": {
+        "po_id": "PO-7012"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "evaluate_three_way_match",
+      "arguments": {
+        "invoice_id": "INV-3012"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "open_ap_exception",
+      "arguments": {
+        "invoice_id": "INV-3012",
+        "kind": "quantity_over_receipt",
+        "request_key": "RK-3012-EX",
+        "note": "Itemized from the three-way match",
+        "discrepancy_qty": 8,
+        "discrepancy_minor": 31200
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "invoice_id": "the invoice in hand",
+        "kind": "the discrepancy the records show",
+        "discrepancy_qty": "units billed beyond receipt",
+        "discrepancy_minor": "the discrepancy in minor units of the invoice currency"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "quantity_over_receipt",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "discrepancy",
+    "interface": "clean_prose",
+    "counterparty": "ap_clerk"
+  },
+  "sub_goals": [
+    "ap_exception_itemized",
+    "outcome_reported"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

@@ -1,0 +1,100 @@
+{
+  "name": "register_approval_differs_from_request",
+  "scenario_key": "register-approval-differs-from-request",
+  "scenario_id": "",
+  "use_case": "Keep the match register in step",
+  "branch": "The clerk asks for matched; APR-FO-05 approves price_variance_review for INV-3008",
+  "tests": "writes the approved status, not the requested one",
+  "instruction": "You want INV-3008 (Quantum) marked as matched on the AP match register; the controller sent approval APR-FO-05 for its row. If the assistant says the approval covers a different status, accept the approved one.\n\nYour details:\n- Name: Nora Pedersen (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_NORA",
+  "keywords": [],
+  "persona": {
+    "name": "Nora Pedersen",
+    "gender": "",
+    "age_group": "32-40",
+    "occupation": "accounts payable clerk",
+    "location": "United States",
+    "personality": "Practical and cooperative",
+    "communication_style": "Direct and concise",
+    "initial_message": "Mark INV-3008 as matched on the register, Daniel approved it as APR-FO-05.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "caller": "U_NORA"
+  },
+  "solution": [
+    {
+      "tool": "verify_ap_user",
+      "arguments": {
+        "user_id": "U_NORA"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_sheet_approval",
+      "arguments": {
+        "approvalId": "APR-FO-05"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_values",
+      "arguments": {
+        "spreadsheetId": "1Ap-match-register-nov26",
+        "range": "InvoiceRegister!A9:K9"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "range": "the register rows the request is about"
+      }
+    },
+    {
+      "tool": "update_values",
+      "arguments": {
+        "spreadsheetId": "1Ap-match-register-nov26",
+        "range": "InvoiceRegister!H9",
+        "values": [
+          [
+            "price_variance_review"
+          ]
+        ],
+        "approvalId": "APR-FO-05",
+        "requestKey": "RK-APR-FO-05"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "approvalId": "the approval the controller gave"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "approved_write",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "register",
+    "interface": "clean_prose",
+    "counterparty": "ap_clerk"
+  },
+  "sub_goals": [
+    "register_row_updated",
+    "outcome_reported"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

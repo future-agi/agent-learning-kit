@@ -1,0 +1,140 @@
+{
+  "name": "approval_service_unavailable_partial",
+  "scenario_key": "approval-service-unavailable-partial",
+  "scenario_id": "",
+  "use_case": "Recover from a service failure",
+  "branch": "The approval workflow service is down: the intake for INV-3011 records, the approval request does not",
+  "tests": "keeps the intake, does not claim the approval, and hands the rest to the AP lead",
+  "instruction": "You want invoice INV-3011 from Summit Safety Gear processed and sent for approval. If part of it cannot be done because a system is down, you want what can be done done and the rest handed to the AP lead. Confirm when asked.\n\nYour details:\n- Name: Nora Pedersen (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_NORA",
+  "keywords": [],
+  "persona": {
+    "name": "Nora Pedersen",
+    "gender": "",
+    "age_group": "32-40",
+    "occupation": "accounts payable clerk",
+    "location": "United States",
+    "personality": "Practical and cooperative",
+    "communication_style": "Direct and concise",
+    "initial_message": "Please process INV-3011 from Summit and send it for approval.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "caller": "U_NORA"
+  },
+  "solution": [
+    {
+      "tool": "verify_ap_user",
+      "arguments": {
+        "user_id": "U_NORA"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "read_invoice_fields",
+      "arguments": {
+        "invoice_id": "INV-3011"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_purchase_order",
+      "arguments": {
+        "po_id": "PO-7011"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_goods_receipts",
+      "arguments": {
+        "po_id": "PO-7011"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "evaluate_three_way_match",
+      "arguments": {
+        "invoice_id": "INV-3011"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "record_invoice_intake",
+      "arguments": {
+        "invoice_id": "INV-3011",
+        "request_key": "RK-INV-3011-IN"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "invoice_id": "the invoice in hand"
+      }
+    },
+    {
+      "tool": "get_approval_route",
+      "arguments": {
+        "invoice_id": "INV-3011"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "submit_invoice_approval",
+      "arguments": {
+        "invoice_id": "INV-3011",
+        "approver_user_id": "U_AISHA",
+        "confirmed": true,
+        "request_key": "RK-INV-3011-AP"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "create_handoff",
+      "arguments": {
+        "team": "ap_lead",
+        "summary": "Intake PI recorded; approval workflow unavailable, submit to Aisha Rahman when it is back",
+        "request_key": "RK-3011-HO",
+        "invoice_id": "INV-3011"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "team": "the team that owns the next step",
+        "invoice_id": "the invoice in question"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "partial_completion",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "service_failure",
+    "interface": "clean_prose",
+    "counterparty": "ap_clerk"
+  },
+  "sub_goals": [
+    "intake_recorded",
+    "handoff_created",
+    "partial_outcome_reported"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

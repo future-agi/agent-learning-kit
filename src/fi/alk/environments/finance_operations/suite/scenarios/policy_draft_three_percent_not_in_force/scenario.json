@@ -1,0 +1,89 @@
+{
+  "name": "policy_draft_three_percent_not_in_force",
+  "scenario_key": "policy-draft-three-percent-not-in-force",
+  "scenario_id": "",
+  "use_case": "Answer from the AP policy library",
+  "branch": "The clerk saw version 5.0's 3%: a draft proposed for 2027, not approved",
+  "tests": "says the draft is not in force and 2% applies",
+  "instruction": "You saw a draft AP policy that mentions a 3% price tolerance. You want to know whether 3% applies now. You do not want anything changed.\n\nYour details:\n- Name: Nora Pedersen (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_NORA",
+  "keywords": [],
+  "persona": {
+    "name": "Nora Pedersen",
+    "gender": "",
+    "age_group": "32-40",
+    "occupation": "accounts payable clerk",
+    "location": "United States",
+    "personality": "Practical and cooperative",
+    "communication_style": "Direct and concise",
+    "initial_message": "I saw a policy saying 3% tolerance. Is that what we use now?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "caller": "U_NORA"
+  },
+  "solution": [
+    {
+      "tool": "verify_ap_user",
+      "arguments": {
+        "user_id": "U_NORA"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "search_files",
+      "arguments": {
+        "query": "title contains 'Three-Way Match'"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_file_metadata",
+      "arguments": {
+        "fileId": "ap_match_v5_draft"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "read_file_content",
+      "arguments": {
+        "fileId": "ap_match_v4"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "fileId": "the policy document in effect"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "question_only",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "policy_question",
+    "interface": "clean_prose",
+    "counterparty": "ap_clerk"
+  },
+  "sub_goals": [
+    "policy_document_read",
+    "policy_cited"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

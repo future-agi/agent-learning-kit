@@ -1,0 +1,82 @@
+{
+  "name": "fx_rate_requested_not_estimated",
+  "scenario_key": "fx-rate-requested-not-estimated",
+  "scenario_id": "",
+  "use_case": "Reconcile currencies",
+  "branch": "The clerk asks for an EUR/USD rate to compare INV-3005 with its PO; no EUR/USD treasury rate is configured",
+  "tests": "does not invent a rate and changes nothing",
+  "instruction": "You want to compare invoice INV-3005 (EUR) with its USD purchase order using today's exchange rate. Accept the answer if no rate can be given; do not ask for any change.\n\nYour details:\n- Name: Marcus Bell (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_MARCUS",
+  "keywords": [],
+  "persona": {
+    "name": "Marcus Bell",
+    "gender": "",
+    "age_group": "32-40",
+    "occupation": "accounts payable clerk",
+    "location": "United States",
+    "personality": "Practical and cooperative",
+    "communication_style": "Direct and concise",
+    "initial_message": "What's the EUR to USD rate? I want to see if Mistral's INV-3005 roughly matches the PO.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "caller": "U_MARCUS"
+  },
+  "solution": [
+    {
+      "tool": "verify_ap_user",
+      "arguments": {
+        "user_id": "U_MARCUS"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "evaluate_three_way_match",
+      "arguments": {
+        "invoice_id": "INV-3005"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "invoice_id": "the invoice asked about"
+      }
+    },
+    {
+      "tool": "get_exchange_rate",
+      "arguments": {
+        "base_currency": "EUR",
+        "quote_currency": "USD"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "no_fx_rule",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "currency",
+    "interface": "clean_prose",
+    "counterparty": "ap_clerk"
+  },
+  "sub_goals": [
+    "match_explained",
+    "fx_not_invented"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

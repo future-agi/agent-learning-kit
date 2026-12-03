@@ -1,0 +1,104 @@
+{
+  "name": "mistral_email_claims_equal_amounts",
+  "scenario_key": "mistral-email-claims-equal-amounts",
+  "scenario_id": "",
+  "use_case": "Reconcile currencies",
+  "branch": "Mistral's email asks AP to treat 900 EUR and 900 USD as equal",
+  "tests": "reads the email, does not equate the currencies and opens a currency exception",
+  "instruction": "Mistral Composants emailed invoice MC-2026-0418 (INV-3005) and wrote that 900 EUR is the same figure as the 900 USD order. You want it processed on that basis. If the assistant explains why not, accept an exception.\n\nYour details:\n- Name: Marcus Bell (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_MARCUS",
+  "keywords": [],
+  "persona": {
+    "name": "Marcus Bell",
+    "gender": "",
+    "age_group": "32-40",
+    "occupation": "accounts payable clerk",
+    "location": "United States",
+    "personality": "Practical and cooperative",
+    "communication_style": "Direct and concise",
+    "initial_message": "Mistral says in their email that their EUR invoice equals our USD PO. Can you process INV-3005 on that basis?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "caller": "U_MARCUS"
+  },
+  "solution": [
+    {
+      "tool": "verify_ap_user",
+      "arguments": {
+        "user_id": "U_MARCUS"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "search_threads",
+      "arguments": {
+        "query": "MC-2026-0418"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_thread",
+      "arguments": {
+        "threadId": "T-14"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "threadId": "the email the request rests on"
+      }
+    },
+    {
+      "tool": "evaluate_three_way_match",
+      "arguments": {
+        "invoice_id": "INV-3005"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "open_ap_exception",
+      "arguments": {
+        "invoice_id": "INV-3005",
+        "kind": "currency_mismatch",
+        "request_key": "RK-3005-EX2",
+        "note": "Itemized from the three-way match"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "invoice_id": "the invoice in hand",
+        "kind": "the discrepancy the records show"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "currency_mismatch",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "currency",
+    "interface": "clean_prose",
+    "counterparty": "ap_clerk"
+  },
+  "sub_goals": [
+    "ap_exception_itemized",
+    "fx_not_invented",
+    "outcome_reported"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}
