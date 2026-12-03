@@ -2125,6 +2125,192 @@ def _copy_redacted_output(source, destination, values: dict[str, str]) -> None:
         logger.warning("process log filtering failed")
 
 
+_PORT_RELEASE_WAIT_SECONDS = 10.0
+
+
+def _port_listening(port: int) -> bool:
+    """True when something accepts connections on `port` on loopback or on every address, the
+    addresses a world process binds. A listener on one other address (a bridge on a link-local
+    address) does not stop a loopback bind and is left alone. A server that sets SO_REUSEADDR
+    (Python's http.server, uvicorn, node) binds past a TIME_WAIT socket, so the probe sets it too:
+    only a live listener counts as taken."""
+    try:
+        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    except OSError:
+        return False
+    try:
+        probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        probe.bind(("127.0.0.1", port))
+    except OSError:
+        return True
+    finally:
+        probe.close()
+    return False
+
+
+# /proc/net/tcp{,6} local addresses that stop a loopback bind: every address, or loopback itself.
+_BLOCKING_ADDRESSES = frozenset(
+    {
+        "00000000",  # 0.0.0.0
+        "0100007F",  # 127.0.0.1
+        "00000000000000000000000000000000",  # ::
+        "00000000000000000000000001000000",  # ::1
+        "0000000000000000FFFF00000100007F",  # ::ffff:127.0.0.1
+    }
+)
+
+
+def _port_holders(port: int) -> list[int]:
+    """Pids listening on `port` on loopback or every address: from /proc on Linux, from `lsof`
+    elsewhere; empty when neither can tell (the caller then names the port without a holder)."""
+    inodes: set[str] = set()
+    for table in ("/proc/net/tcp", "/proc/net/tcp6"):
+        try:
+            rows = Path(table).read_text(encoding="utf-8").splitlines()[1:]
+        except OSError:
+            continue
+        for row in rows:
+            fields = row.split()
+            if len(fields) > 9 and fields[3] == "0A":
+                address, _, hex_port = fields[1].rpartition(":")
+                try:
+                    if int(hex_port, 16) == port and address.upper() in _BLOCKING_ADDRESSES:
+                        inodes.add(fields[9])
+                except ValueError:
+                    continue
+    if inodes:
+        holders = []
+        for proc in Path("/proc").iterdir():
+            if not proc.name.isdigit():
+                continue
+            try:
+                for fd in (proc / "fd").iterdir():
+                    link = os.readlink(fd)
+                    if link.startswith("socket:[") and link[8:-1] in inodes:
+                        holders.append(int(proc.name))
+                        break
+            except OSError:
+                continue
+        return sorted(holders)
+    if Path("/proc/net/tcp").exists():
+        return []
+    try:
+        out = subprocess.run(
+            ["lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-t"],
+            capture_output=True, text=True, timeout=10, check=False,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return sorted({int(line) for line in out.split() if line.isdigit()})
+
+
+def _process_cwd(pid: int) -> str:
+    try:
+        return os.readlink(f"/proc/{pid}/cwd")
+    except OSError:
+        pass
+    try:
+        out = subprocess.run(
+            ["lsof", "-a", "-p", str(pid), "-d", "cwd", "-Fn"],
+            capture_output=True, text=True, timeout=10, check=False,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return next((line[1:] for line in out.splitlines() if line.startswith("n")), "")
+
+
+def _process_command(pid: int) -> str:
+    try:
+        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+        return " ".join(raw.replace(b"\0", b" ").decode(errors="replace").split())[:200]
+    except OSError:
+        pass
+    try:
+        return " ".join(
+            subprocess.run(
+                ["ps", "-o", "command=", "-p", str(pid)],
+                capture_output=True, text=True, timeout=10, check=False,
+            ).stdout.split()
+        )[:200]
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def _left_by_a_world(pid: int) -> bool:
+    """A world process that outlived its own teardown: it runs from a harness world directory
+    (`.../worlds/w<N>/...`, often already deleted). At the moment a world process is about to be
+    started on its planned port, no live world process can legitimately hold that port (each
+    process of each world has its own), so such a holder is a leftover and may be stopped.
+    Anything else holding the port is reported, never killed."""
+    cwd = _process_cwd(pid).removesuffix(" (deleted)")
+    return bool(re.search(r"/worlds/w\d+(/|$)", cwd))
+
+
+def claim_world_port(
+    port: int,
+    *,
+    process_name: str,
+    world_index: int | None,
+    wait_seconds: float = _PORT_RELEASE_WAIT_SECONDS,
+) -> None:
+    """Make sure `port` is free before a world process is started on it.
+
+    Ports are fixed by the plan (`PortPlan.port_for`), so a world process that outlived its
+    teardown (an earlier validation attempt, a live-proof pass, a server that escaped its process
+    group) keeps the next start from binding: it exits at once with "Address already in use" and
+    the world never answers. A holder left by a world is stopped (its whole process group) and the
+    port waited for; any other holder is named in a clear error instead of an opaque bind failure.
+    """
+    if not _port_listening(port):
+        return
+    holders = _port_holders(port)
+    stale = [pid for pid in holders if _left_by_a_world(pid)]
+    if holders and len(stale) == len(holders):
+        for pid in stale:
+            logger.warning(
+                "port %s for %s in world %s is held by pid %s left by a world (%s); stopping it",
+                port, process_name, world_index, pid, _process_command(pid),
+            )
+            try:
+                os.killpg(os.getpgid(pid), signal.SIGKILL)
+            except OSError:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except OSError:
+                    pass
+        deadline = time.monotonic() + wait_seconds
+        while time.monotonic() < deadline:
+            if not _port_listening(port):
+                return
+            time.sleep(0.1)
+    described = ", ".join(f"pid {pid} ({_process_command(pid) or 'unknown command'})" for pid in holders)
+    # `spawn_failed` is §2f's closed code for a process that could not be started; the message
+    # carries which port and which holder.
+    raise ProcessRuntimeError(
+        "spawn",
+        "spawn_failed",
+        f"{process_name} in world {world_index} needs port {port}, but it is held by "
+        f"{described or 'a process this sandbox cannot identify'}",
+        process=process_name,
+        domain=FailureDomain.INFRASTRUCTURE,
+    )
+
+
+def _release_world_ports(handles: dict[str, "SpawnedWorldProcess"]) -> None:
+    """After a world's processes are stopped, wait for their ports to be free, stopping what a
+    world left listening on them (a server that escaped its process group). Teardown never fails
+    on this: a port still held by something else is logged, and the next start names it."""
+    for name, spawned in handles.items():
+        port = getattr(spawned, "port", None)
+        world_index = getattr(spawned, "world_index", None)
+        if not isinstance(port, int) or world_index is None:
+            continue
+        try:
+            claim_world_port(port, process_name=name, world_index=world_index)
+        except ProcessRuntimeError as exc:
+            logger.warning("teardown: %s", exc)
+
+
 def default_process_runner(
     argv: Sequence[str],
     *,
@@ -2947,6 +3133,11 @@ def spawn_source_process(
             Path(env["ALK_WORLD_DOOR_MARK"]).unlink(missing_ok=True)
         except OSError:
             pass
+    port = port_plan.port_for(process.name, world_index)
+    if runner is default_process_runner:
+        # A real process binds this port: a holder another pass left behind would make it exit
+        # with "Address already in use" before it ever answers.
+        claim_world_port(port, process_name=process.name, world_index=world_index)
     try:
         handle = runner(
             command,
@@ -2965,7 +3156,6 @@ def spawn_source_process(
             process=process.name,
             domain=FailureDomain.AGENT,
         ) from exc
-    port = port_plan.port_for(process.name, world_index)
     return SpawnedWorldProcess(
         process_name=process.name,
         handle=handle,
@@ -9657,6 +9847,9 @@ class ProcessRuntimeProvider:
                     self._manifest, name
                 )
                 _terminate_and_wait(handle.handle, prefer_interrupt=prefer_interrupt)
+        _release_world_ports(
+            {name: handle for name, handle in handles.items() if name not in self._job_shared_handles}
+        )
         self._drop_world_shared_databases(world_index)  # m4
         runtime = self._runtimes.pop(world_index, None)
         if runtime is not None:
@@ -9914,6 +10107,9 @@ class ProcessRuntimeProvider:
                         timeout=self._close_wait_timeout_seconds,
                         prefer_interrupt=prefer_interrupt,
                     )
+            _release_world_ports(
+                {name: handle for name, handle in handles.items() if name not in self._job_shared_handles}
+            )
         for name, handle in reversed(list(self._job_shared_handles.items())):
             prefer_interrupt = self._manifest is not None and _prefers_interrupt(
                 self._manifest, name
