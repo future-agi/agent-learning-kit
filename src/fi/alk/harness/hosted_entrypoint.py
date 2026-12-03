@@ -43,6 +43,7 @@ from . import observability
 from . import outbound as ob
 from . import user_files
 from .actors import ACTOR_RULES_FILE, ACTORS_FILE
+from .artifact_masking import mask_artifact
 from .backends import GOOGLE_ADK_APPROVAL_ENV
 from .bundle_v2 import BUNDLE_V2_MANIFEST, BundleV2Error, EnvironmentBundleV2, RuntimeKindV2, load_bundle_v2
 from .compose_broker import BrokerError, ComposeBrokerClient
@@ -1791,17 +1792,14 @@ class OutboundAdapter:
         `ArtifactManifestEntry.artifact_id`) — never the bare hex `ArtifactsClient.upload` itself
         takes, which is a different, easy-to-mix-up shape (this module's own report notes it). An upload the platform
         did not take still returns its id and is queued (`retry_failed_uploads`); it is acked only once taken."""
-        digest = hashlib.sha256(data).hexdigest()
-        if digest in self._uploaded_digests:
-            return f"sha256:{digest}"
-        if self.is_fenced:
-            return None
         # guest-side level admission + budget, both BEFORE the transport is ever touched
-        # ("the guest enforces it first").
+        # ("the guest enforces it first"). A withheld kind is refused before it is masked.
         forbidden = _ARTIFACT_LEVEL_FORBIDDEN_KINDS.get(
             self._artifacts_policy.level, frozenset()
         )
         if kind in forbidden:
+            if self.is_fenced:
+                return None
             await self.log(
                 level="error",
                 message=(
@@ -1809,6 +1807,29 @@ class OutboundAdapter:
                     f"level={self._artifacts_policy.level.value}"
                 ),
             )
+            return None
+        # Tool content is masked before the digest, so the id, the offline copy, the manifest
+        # and the upload are all of the masked bytes. Bytes that can't be masked are not sent.
+        # Off the event loop: a large trace takes a measurable fraction of a second.
+        try:
+            data = await asyncio.to_thread(
+                mask_artifact, data, kind, self._extra_secret_values
+            )
+        except Exception as exc:  # noqa: BLE001 -- any failure refuses the upload
+            if self.is_fenced:
+                return None
+            await self.log(
+                level="error",
+                message=(
+                    f"artifact upload refused: kind={kind.value}, masking failed "
+                    f"({type(exc).__name__})"
+                ),
+            )
+            return None
+        digest = hashlib.sha256(data).hexdigest()
+        if digest in self._uploaded_digests:
+            return f"sha256:{digest}"
+        if self.is_fenced:
             return None
         # check-and-reserve atomically, before the actual (slow, concurrency-safe) upload --
         # see the lock's own comment in __init__. A failed upload below leaves the reservation in

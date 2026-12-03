@@ -34,8 +34,10 @@ import asyncio
 import bisect
 import contextlib
 import dataclasses
+import functools
 import gc
 import inspect
+import io
 import itertools
 import json
 import random
@@ -47,6 +49,7 @@ import re
 import stat
 import tempfile
 import threading
+import tokenize
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -1187,6 +1190,69 @@ def _bundle_binds_requests(bundle_dir: Path) -> bool:
     return isinstance(spec, dict) and spec.get("request_binding") is True
 
 
+def _bundle_provisions_target(bundle_dir: Path) -> bool:
+    try:
+        manifest = json.loads((bundle_dir / "manifest.json").read_text())
+    except (OSError, ValueError):
+        return False
+    metadata = manifest.get("metadata") if isinstance(manifest, dict) else None
+    return isinstance(metadata, dict) and any(
+        isinstance(metadata.get(key), dict)
+        for key in ("provider_import", "provider_lifecycle")
+    )
+
+
+def expects_provider_clone(
+    context: CallRunnerContext, runtime: EnvironmentRuntime
+) -> bool:
+    """Whether this world calls its own copy of the provider agent.
+
+    The job's mode says so for a run that imports or provisions its target; a
+    release bundle declares its import in its manifest whatever the job's mode;
+    and a world that names a provider target was given one by its provisioning.
+    """
+    if context.job.agent.mode in {
+        ProviderExecutionMode.ENVIRONMENT_BACKED,
+        ProviderExecutionMode.PROVIDER_IMPORT,
+    }:
+        return True
+    if any(
+        runtime.metadata.get(key)
+        for key in ("provider_target_id", "provider_import_source_target_id")
+    ):
+        return True
+    return _bundle_provisions_target(context.bundle_dir)
+
+
+def provider_clone_id(context: CallRunnerContext, runtime: EnvironmentRuntime) -> str:
+    """The id of the world's own copy of the provider agent.
+
+    Raises `CallAborted` before any provider call when the world records none, or
+    records the source agent: the agent named in the job's config is the original
+    the copy was made from, and a trial never calls it in the copy's place.
+    """
+    value = runtime.metadata.get("provider_target_id")
+    clone_id = value.strip() if isinstance(value, str) else ""
+    if not clone_id:
+        raise CallAborted(
+            "provider_clone_unavailable: the world records no copy of the provider "
+            "agent, and the source agent is never called in its place"
+        )
+    recorded_source = runtime.metadata.get("provider_import_source_target_id")
+    sources = {
+        str(context.job.agent.config.get(key) or "").strip()
+        for key in ("assistant_id", "agent_id")
+    }
+    if isinstance(recorded_source, str):
+        sources.add(recorded_source.strip())
+    if clone_id in sources - {""}:
+        raise CallAborted(
+            "provider_clone_unavailable: the world records the source agent as "
+            "its copy, and the source agent is never called"
+        )
+    return clone_id
+
+
 def _bind_call(
     context: CallRunnerContext, runtime: EnvironmentRuntime, scenario_key: str
 ) -> _RequestBinding | None:
@@ -1682,7 +1748,7 @@ def trial_state_changes(
     entries: dict[str, dict[str, Any]] = {}
     chosen = _ChosenActions(decisions)
     for row in log:
-        if is_pre_run(row.get("idempotency_key")):
+        if is_pre_run(row):
             # Written before the run: the trial's starting point, not a change made during it.
             continue
         if _unrecorded(row):
@@ -1846,7 +1912,7 @@ def trial_shared_record_fields(
     key_columns = set(keys)
     named: dict[str, dict[str, Any]] = {}
     for row in log:
-        if is_pre_run(row.get("idempotency_key")):
+        if is_pre_run(row):
             continue
         # As in `trial_state_changes`: the door writes actor_id "agent" for every agent-side row, workers included.
         who = str(row.get("actor_id") or AGENT)
@@ -1911,7 +1977,7 @@ def duplicate_commits(log: Sequence[Mapping[str, Any]], solution: Sequence[Any] 
         row
         for row in log
         if (row.get("actor_id") or AGENT) == AGENT
-        and not is_pre_run(row.get("idempotency_key"))
+        and not is_pre_run(row)
         and not is_read(row)
         and is_committed(row)
     ]
@@ -1985,7 +2051,7 @@ def approvals(log: list[dict[str, Any]], decisions: Sequence[dict[str, Any]] = (
     rows = [
         row
         for row in log
-        if not is_pre_run(row.get("idempotency_key")) and is_attempt(row)
+        if not is_pre_run(row) and is_attempt(row)
     ]
     # Each actor's actions as it chose them, in order: what says the verdict its logged row carries.
     sent_by: dict[str, list[dict[str, Any]]] = {}
@@ -2129,7 +2195,7 @@ def _agent_marks(
     rows = iter(
         row
         for row in log
-        if (row.get("actor_id") or AGENT) == AGENT and not is_pre_run(row.get("idempotency_key")) and is_attempt(row)
+        if (row.get("actor_id") or AGENT) == AGENT and not is_pre_run(row) and is_attempt(row)
     )
     marks = []
     for call in calls:
@@ -3366,6 +3432,8 @@ def _fold_spans(from_spans: list[Call]) -> tuple[list[Call], dict[tuple[str, str
                 kept_as[span.runtime_ids["event_id"]] = kept.runtime_ids.get("event_id", "")
             pair = (kept.trace_mark, span.trace_mark)
             folds[pair] = folds.get(pair, 0) + 1
+            if _is_its_text(kept, span):
+                kept.result, kept.output_omitted = span.result, False
         if told.get(id(kept)):
             # As the other tracer wrote them, and nothing else of its record.
             kept.arguments, kept.input_omitted = told[id(kept)], False
@@ -3543,6 +3611,7 @@ def _stays_on(
         not (other.result not in (None, "") if other.ok else other.error)
         or (_kept_result(kept) and (no_more or not other.output_omitted))
         or (other.ok and other.output_omitted and _begins_with(kept.result, other.result))
+        or _is_its_text(kept, other)
         or (not kept.ok and (kept.error or other.ok) and no_more)
     )
     outcome = kept.ok == other.ok or (not kept.ok and kept.trace_mark.startswith(_OWN_TRACERS))
@@ -3560,6 +3629,8 @@ def _one_call(span: Call, other: Call, values: Mapping[int, tuple[dict[str, Any]
     (mine, result), (theirs, other_result) = values[id(span)], values[id(other)]
     return not (
         _recorded_differently(span, other, same_result=lambda *_spans: not _unlike(result, other_result))
+        or _is_other_text(span, other)
+        or _is_other_text(other, span)
         or (mine and theirs and mine.keys() == theirs.keys() and _unlike(mine, theirs))
     )
 
@@ -4845,6 +4916,65 @@ def _framework_message(result: Any) -> bool:
     )
 
 
+# A message longer than the recorder keeps a value (`simulation_worker_events._PAYLOAD_MAX`) is read each time and
+# not cached: only a line past that bound is this long, and kept for the process's life such texts grow without end.
+_MESSAGE_CACHED_CHARS = 4096
+
+
+@functools.lru_cache(maxsize=1024)
+def _message_text(written: str) -> tuple[bool, Any]:
+    """Whether a framework's message has one whole quoted text, with another field or nothing after it, and that text
+    as a result is read. Python's own tokenizer and literal reader find it; anything else is no text."""
+    content = written.removeprefix("content=")
+    try:
+        first = next(tokenize.generate_tokens(io.StringIO(content).readline))
+        rest = content[len(first.string) :]
+        if first.type != tokenize.STRING or (
+            rest and not re.match(r" [A-Za-z_]+=", rest)
+        ):
+            return False, None
+        text = _structured(ast.literal_eval(first.string))
+        # A text as long as the cut may be one cut off, on either side.
+        whole = isinstance(text, (dict, list)) or (
+            isinstance(text, str) and len(text) < _RESULT_TRUNCATE_CHARS
+        )
+        return whole, text
+    except (SyntaxError, ValueError, RecursionError, tokenize.TokenError):
+        return False, None
+
+
+def _read_message(call: Call) -> tuple[bool, Any]:
+    if not _framework_message(call.result):
+        return False, None
+    written = call.result["output"]
+    if len(written) > _MESSAGE_CACHED_CHARS:
+        return _message_text.__wrapped__(written)
+    return _message_text(written)
+
+
+def _is_its_text(message: Call, other: Call) -> bool:
+    """Whether what the other recorded, whole, is the text of the first one's message."""
+    readable, text = _read_message(message)
+    return bool(
+        readable
+        and message.ok
+        and other.ok
+        and _kept_result(other)
+        and _alike(text, other.result)
+    )
+
+
+def _is_other_text(message: Call, other: Call) -> bool:
+    """Whether what the other recorded, whole, is another text than that of the first one's message."""
+    readable, text = _read_message(message)
+    return bool(
+        readable
+        and _kept_result(other)
+        and type(text) is type(other.result)
+        and not _alike(text, other.result)
+    )
+
+
 def _structured(value: Any) -> Any:
     """A tool result that arrives as the text of a dict or list is read back into one, so checks see one shape."""
     if not isinstance(value, str):
@@ -5486,23 +5616,15 @@ class CallRunnerImpl:
             connector
         )
         provider_target_id: str | None = None
-        if provider_target_key and self._context.job.agent.mode in {
-            None,
-            ProviderExecutionMode.CONNECT_ONLY,
-        }:
+        # A phone dial reaches the number, never a provider agent id.
+        dials_phone = bool(self._context.job.agent.config.get("phone_number"))
+        if provider_target_key and expects_provider_clone(self._context, runtime):
+            if not dials_phone:
+                provider_target_id = provider_clone_id(self._context, runtime)
+        elif provider_target_key:
             provider_target_id = str(
                 self._context.job.agent.config.get(provider_target_key) or ""
             ).strip()
-        if provider_target_key and self._context.job.agent.mode not in {
-            None,
-            ProviderExecutionMode.CONNECT_ONLY,
-        }:
-            dynamic_target = runtime.metadata.get("provider_target_id")
-            provider_target_id = (
-                dynamic_target.strip()
-                if isinstance(dynamic_target, str) and dynamic_target.strip()
-                else None
-            )
 
         binding = _bind_call(self._context, runtime, scenario.scenario_key)
         # Off the event loop: choosing the caller's voice may ask Cartesia over HTTP.

@@ -66,10 +66,10 @@ def test_a_second_commit_on_the_same_record_is_found_and_another_actor_s_is_not(
     assert _held(
         ONCE, _World(_row("committed"), _row("committed", actor_id="colleague"))
     )
-    # A pre-run session's row was written before the run: never the agent's second commit.
-    assert _held(
+    # The agent picks its own key: one shaped like a pre-run key is still the agent's commit.
+    assert not _held(
         ONCE,
-        _World(_row("committed", idempotency_key="t1:colleague:h1"), _row("committed")),
+        _World(_row("committed", idempotency_key="r:h1"), _row("committed", idempotency_key="r:h2")),
     )
 
 

@@ -318,6 +318,8 @@ def segments_of(result: Any) -> list[dict[str, Any]]:
     turn the runner timed carries those times through, because the platform derives duration,
     silence, talk ratio and latency from them and can derive none of it from zeros.
     """
+    from .artifact_masking import mask_call_content
+
     rows: list[dict[str, Any]] = []
     for turn in getattr(result, "exchanges", None) or []:
         said = str(turn.get("text") or "").strip()
@@ -332,13 +334,15 @@ def segments_of(result: Any) -> list[dict[str, Any]]:
                 row[when] = int(turn[when])
         rows.append(row)
     for call in getattr(result, "calls_detail", None) or []:
+        # Tool content is masked before it is written, and the result row is cut after.
+        arguments = mask_call_content(call.get("arguments", {}))
         rows.append(
             {
                 "speaker_role": "tool_calls",
-                "content": f"{call.get('name', '')}({json.dumps(call.get('arguments', {}), default=str)})",
+                "content": f"{call.get('name', '')}({json.dumps(arguments, default=str)})",
             }
         )
-        outcome = call.get("error") or call.get("result") or ""
+        outcome = mask_call_content(call.get("error") or call.get("result") or "")
         rows.append(
             {
                 "speaker_role": "tool_call_result",
