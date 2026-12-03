@@ -2368,16 +2368,21 @@ def release_port_leaf(port: int, leaf_path: Path | None, handle: Any = None) -> 
     """Mark the world process on `port` (started in `leaf_path`, or as `handle`) as torn down: whatever still
     holds the port afterwards outlived its teardown. An entry since rewritten by another start is left alone.
 
-    A stopped process's handle has dropped its leaf (`wait` closes it), so the start is matched by its handle
-    first and the leaf it was recorded with is used."""
+    A stopped process's handle has dropped its leaf (`wait` closes it), so a start is matched by its handle when
+    one is given, and the leaf it was recorded with is used."""
     leaf = str(leaf_path) if leaf_path is not None else None
     with _STARTED_HERE_LOCK:
         started = _STARTED_HERE.get(port)
-        if started is not None and (
-            (handle is not None and started.handle is handle) or started.leaf == leaf
-        ):
+        # A handle names its start exactly; the leaf is compared only when there is no handle. Without
+        # containment every leaf is None, so a stale handle compared by leaf would release a newer start.
+        matched = started is not None and (
+            started.handle is handle if handle is not None else started.leaf == leaf
+        )
+        if started is not None and matched:
             leaf = started.leaf
             del _STARTED_HERE[port]
+    if handle is not None and not matched:
+        return
     entry = _registry_entry(port)
     if entry is None or entry.get("leaf") != leaf or entry.get("owner") != os.getpid():
         return
@@ -2591,7 +2596,11 @@ def _release_world_ports(handles: dict[str, "SpawnedWorldProcess"]) -> None:
             continue
         # This pass let the world go: whatever still holds its port from here on is a leftover.
         leaf = getattr(getattr(spawned, "handle", None), "leaf", None)
-        release_port_leaf(port, leaf.path if leaf is not None else None, getattr(spawned, "handle", None))
+        release_port_leaf(
+            port,
+            leaf.path if leaf is not None else None,
+            getattr(spawned, "handle", None),
+        )
         try:
             claim_world_port(port, process_name=name, world_index=world_index)
         except ProcessRuntimeError as exc:

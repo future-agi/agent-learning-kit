@@ -607,3 +607,19 @@ def test_a_teardown_releases_a_world_whose_stopped_handle_dropped_its_leaf(
 
     assert _read(sandbox)["released"] is True
     assert PORT not in process_runtime._STARTED_HERE
+
+
+def test_a_stale_teardown_never_releases_a_newer_start_on_the_same_port_without_containment(
+    sandbox: dict, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Without containment every leaf is None: only the handle tells the two starts apart.
+    stale, newer = _Handle(running=False), _Handle(running=True)
+    record_port_leaf(PORT, None, stale)
+    record_port_leaf(PORT, None, newer)
+    monkeypatch.setattr(process_runtime, "claim_world_port", lambda *_args, **_kwargs: None)
+
+    process_runtime._release_world_ports({"agent": SimpleNamespace(port=PORT, world_index=0, handle=stale)})
+
+    assert _read(sandbox)["released"] is False
+    assert process_runtime._STARTED_HERE[PORT].handle is newer
+    assert process_runtime._recorded_holder(PORT) == ("live", None)
