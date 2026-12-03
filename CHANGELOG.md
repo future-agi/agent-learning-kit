@@ -4,6 +4,13 @@ All notable release changes for Agent Learning Kit are tracked here.
 
 ## Unreleased
 
+- A run reported to the platform now links to its connected agent,
+  `/dashboard/agents/connected/{agent_definition_id}/overview`, instead of the old simulation view
+  (`/dashboard/simulate/test/...`), which is being retired. When the platform sends its own link for the
+  run (`ui_url`, a plain `/dashboard/` path) that is used instead. `platform.json` now keeps
+  `agent_definition_id`, so later runs in the same session keep the link; sessions saved before this, and
+  backends that return no agent id, keep the old link. The hosted live-run card uses the same link and
+  accepts only a UUID-shaped agent id from `platform.json`.
 - A hosted chat conversation whose lease the platform refuses (HTTP 401: expired, inactive or invalid) now ends
   instead of calling the conversation endpoints again. Before, a turn kept polling for commands every half second
   and the activity and event streams kept posting, each refused, until the process was stopped. The client logs the
