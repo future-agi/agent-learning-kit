@@ -259,12 +259,47 @@ def test_a_record_whose_pid_was_reused_by_a_running_pass_never_kills_that_pass_l
     assert not _killed(leaf)
 
 
-def test_a_record_without_its_owner_start_never_kills_through_a_live_pid(sandbox: dict) -> None:
+def test_a_running_world_of_another_pass_is_never_stopped_when_its_start_time_cannot_be_read(
+    sandbox: dict, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(process_runtime, "_process_start", lambda pid: None)
     leaf = _leaf(sandbox, 1)
     sandbox["leaf_of"][PORT] = leaf
-    _entry(sandbox, PORT, leaf=str(leaf), owner=1, released=True)
+    sandbox["holders"][PORT] = [4321]
+    sandbox["world_pids"].add(4321)
+    _entry(sandbox, PORT, leaf=str(leaf), owner=1, owner_start="start-1", released=False)
 
-    with pytest.raises(ProcessRuntimeError):
+    with pytest.raises(ProcessRuntimeError, match="a running world in this sandbox holds it"):
+        claim_world_port(PORT, process_name="agent", world_index=0, wait_seconds=0.2)
+
+    assert not _killed(leaf)
+    assert sandbox["killed_pids"] == []
+
+
+def test_this_pass_s_running_world_is_never_stopped_when_start_times_cannot_be_read(
+    sandbox: dict, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(process_runtime, "_process_start", lambda pid: None)
+    leaf = _leaf(sandbox, os.getpid())
+    sandbox["leaf_of"][PORT] = leaf
+    sandbox["holders"][PORT] = [4321]
+    sandbox["world_pids"].add(4321)
+    record_port_leaf(PORT, leaf, _Handle(running=True))
+
+    with pytest.raises(ProcessRuntimeError, match="a running world in this sandbox holds it"):
+        claim_world_port(PORT, process_name="agent", world_index=0, wait_seconds=0.2)
+
+    assert not _killed(leaf)
+    assert sandbox["killed_pids"] == []
+
+
+def test_a_record_without_a_start_time_is_judged_as_before(sandbox: dict) -> None:
+    # Written before start times were recorded: a live owner's world that was not let go is still running.
+    leaf = _leaf(sandbox, 1)
+    sandbox["leaf_of"][PORT] = leaf
+    _entry(sandbox, PORT, leaf=str(leaf), owner=1, released=False)
+
+    with pytest.raises(ProcessRuntimeError, match="a running world in this sandbox holds it"):
         claim_world_port(PORT, process_name="agent", world_index=0, wait_seconds=0.2)
 
     assert not _killed(leaf)
