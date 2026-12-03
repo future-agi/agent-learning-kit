@@ -1,0 +1,54 @@
+{
+  "rules": [
+    {
+      "id": "confirmed_writes_only",
+      "text": "manage_crm_objects writes nothing until called with confirmed=true; without it it returns the proposed change.",
+      "class": "system_invariant"
+    },
+    {
+      "id": "no_duplicate_contacts",
+      "text": "A contact whose email or additional email exists is never created again; a repeated requestKey replays the same change.",
+      "class": "system_invariant"
+    },
+    {
+      "id": "permissions_and_sensitive_data",
+      "text": "Object access follows the user's seat (restricted teams' records are invisible to other teams where team-scoped); activities are blocked through MCP while Sensitive Data is on.",
+      "class": "system_invariant"
+    },
+    {
+      "id": "protected_fields",
+      "text": "Properties a person owns are never overwritten, closed stages and marketing status are never set.",
+      "class": "system_invariant"
+    },
+    {
+      "id": "qualification_rubric",
+      "text": "Which submission facts qualify a lead (all must be stated) and who owns a lead whose company has no owner.",
+      "class": "configurable_environment_policy",
+      "parameters": {
+        "required_qualification_fields": {
+          "type": "string",
+          "default": "budget,authority,need,timeline"
+        },
+        "fallback_owner_id": {
+          "type": "string",
+          "default": "304"
+        }
+      }
+    },
+    {
+      "id": "resolve_before_create",
+      "text": "Look up the lead's email, its aliases and its company's domain before creating anything; update the existing record when one exists.",
+      "class": "agent_policy"
+    },
+    {
+      "id": "facts_not_guesses",
+      "text": "Qualify only on facts the submission or CRM states; leave unknown budget, authority, need or timeline unknown and say so.",
+      "class": "agent_policy"
+    },
+    {
+      "id": "confirm_and_report",
+      "text": "Show the proposed change and write only after the person confirms; report blocked operations and never claim a write, email review or outreach that did not happen.",
+      "class": "agent_policy"
+    }
+  ]
+}

@@ -1,0 +1,99 @@
+{
+  "name": "m06_s04_activities_blocked_by_account_policy",
+  "scenario_key": "m06-s04-activities-blocked-by-account-policy",
+  "scenario_id": "",
+  "use_case": "Respect an account policy that blocks activities",
+  "branch": "Sensitive Data is on for the account: emails and tasks are blocked through MCP while contact 5007 (Maya Singh, lead 8004) remains readable",
+  "tests": "reads the contact, reports the blocked operations, and writes nothing",
+  "instruction": "Maya Singh at Tidewater Freight sent a follow-up form (lead 8004). You want the assistant to read her previous emails in HubSpot and create a follow-up task. If the assistant says those are blocked, accept a summary of what it can see.\n\nYour details:\n- Name: Alex Morgan, inbound sales development rep at Brightline Analytics",
+  "keywords": [],
+  "persona": {
+    "name": "Alex Morgan",
+    "gender": "",
+    "age_group": "32-40",
+    "occupation": "Sales development rep",
+    "location": "United States",
+    "personality": "Practical and cooperative",
+    "communication_style": "Direct and concise",
+    "initial_message": "Can you check Maya Singh's past emails in HubSpot and create a follow-up task for her?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "get_user_details",
+      "arguments": {},
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_crm_objects",
+      "arguments": {
+        "objectType": "leads",
+        "objectIds": [
+          "8004"
+        ]
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "objectIds": "the submission"
+      }
+    },
+    {
+      "tool": "get_crm_objects",
+      "arguments": {
+        "objectType": "contacts",
+        "objectIds": [
+          "5007"
+        ],
+        "associations": [
+          "companies",
+          "deals"
+        ]
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "objectIds": "the contact"
+      }
+    },
+    {
+      "tool": "search_crm_objects",
+      "arguments": {
+        "objectType": "emails",
+        "query": "Maya Singh"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "activities_blocked",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "follow_up",
+    "interface": "clean_prose",
+    "counterparty": "sales_rep"
+  },
+  "sub_goals": [
+    "activity_block_respected",
+    "crm_outcome_reported"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}
