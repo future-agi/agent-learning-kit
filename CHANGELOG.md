@@ -12,9 +12,11 @@ All notable release changes for Agent Learning Kit are tracked here.
 - RL tool listings come in `openai`, `anthropic` or `mcp` shape on request (`?format=`, or
   `episode.tools(format=...)`); an unknown format is refused with the supported ones listed. In the
   OpenAI and Anthropic shapes a tool name outside `[A-Za-z0-9_-]{1,64}` is given a name the provider
-  accepts, and a call with that name runs the tool it stands for. Every result carries
-  `futureagi_usage`, the simulated customer's tokens so far, for billing as a chat call; an
-  organization out of credits stops `fi.alk.trainer` at once with `out_of_credits`.
+  accepts, and a call with that name runs the tool it stands for. An organization out of credits
+  stops `fi.alk.trainer` at once with `out_of_credits`.
+- An RL episode's terminal result carries `futureagi_usage`: the usage record the chat simulation's
+  own `record_text_usage` makes for the simulated customer's tokens (action, amount, funding,
+  outcome), with one stable `id` per episode. A move's result carries no usage.
 - A voice agent's built-in suite evals now send `agent_prompt` only when the contract save copied the
   agent's instructions whole (the new `system_prompt_copied`): the lines the reading named in the
   source, as written, or a provider agent's whole prompt from its own definition. The provider's

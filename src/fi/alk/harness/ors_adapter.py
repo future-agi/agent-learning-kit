@@ -37,6 +37,7 @@ import json
 import re
 import uuid
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 
@@ -517,13 +518,14 @@ def terminal_output(
     blocks: Sequence[Mapping[str, Any]] = (),
     *,
     ended: str | None = None,
-    simulator_tokens: int | None = None,
+    usage: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """The terminal tool's result: the reward, `finished`, and what the reward means.
 
     `reward` is null for an ungraded trial. A client reading only the standard's fields sees
     that null and nothing more, so `futureagi_grading` in `metadata` is what tells it whether to
-    keep the sample. `futureagi_usage` says what the episode used, when it is known.
+    keep the sample. `futureagi_usage` is the episode's usage record, as a chat simulation call
+    records it (see `_usage_record`), when there is a customer.
     """
     metadata: dict[str, Any] = {
         # How the episode stopped (completed, step_limit, customer_done, ...), apart from its verdict.
@@ -532,8 +534,8 @@ def terminal_output(
             **({"ended": ended} if ended else {}),
         }
     }
-    if simulator_tokens is not None:
-        metadata[USAGE_FIELD] = {"action": "text_call", "amount": int(simulator_tokens)}
+    if usage is not None:
+        metadata[USAGE_FIELD] = dict(usage)
     return run_tool_success(
         [dict(block) for block in blocks],
         metadata=metadata,
@@ -542,12 +544,56 @@ def terminal_output(
     )
 
 
-def _simulator_tokens(episode: Episode) -> int | None:
-    """The simulated customer's model use over the episode, or None with no customer."""
+class _RecordedUsage:
+    """Takes the one record `_record_text_usage` makes, instead of journaling and posting it:
+    the RL sandbox has no hosted attempt to post to, so the record rides on the terminal result."""
+
+    def __init__(self) -> None:
+        self.record_kwargs: dict[str, Any] | None = None
+
+    def record(self, **kwargs: Any) -> None:
+        self.record_kwargs = kwargs
+
+
+def _usage_record(episode: Episode) -> dict[str, Any] | None:
+    """The episode's usage record, made by the chat simulation's own `_record_text_usage`, so
+    the action, amount and outcome follow the chat rule. None with no simulated customer."""
+    import asyncio
+    import concurrent.futures
+
+    from .chat_call_runner import record_text_usage
+    from .run.conversation import Transcript
+    from .usage import simulator_funding
+
     tokens = getattr(getattr(episode, "customer", None), "simulator_tokens", None)
     if tokens is None:
         return None
-    return int(tokens[0] or 0) + int(tokens[1] or 0)
+    transcript = Transcript(
+        simulator_input_tokens=int(tokens[0] or 0),
+        simulator_output_tokens=int(tokens[1] or 0),
+    )
+    recorded = _RecordedUsage()
+    record = record_text_usage(
+        recorded,
+        scenario_key=str(episode.episode_id),
+        started=datetime.now(timezone.utc),
+        funding=simulator_funding(),
+        transcript=transcript,
+        failure=None,
+    )
+    # The route may already run an event loop on this thread, so run the coroutine on its own loop.
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        pool.submit(asyncio.run, record).result()
+    kwargs = recorded.record_kwargs
+    if kwargs is None:
+        return None
+    occurred = kwargs.get("occurred_at")
+    return {
+        # The id the platform's usage serializer requires: one per episode, so a replay is one record.
+        "id": str(uuid.uuid5(uuid.NAMESPACE_URL, f"rl-episode:{episode.episode_id}")),
+        **{key: value for key, value in kwargs.items() if key != "occurred_at"},
+        "occurred_at": occurred.isoformat() if occurred is not None else None,
+    }
 
 
 def call_events(
@@ -632,16 +678,7 @@ def _run_tool(
         # The conversation is over, so this line is the episode's last: grade now and
         # put the reward on it, as a stock client expects, rather than refusing its next call.
         return _finish(session, episode, grade, blocks)
-    return run_tool_success(blocks, metadata=_usage_so_far(episode))
-
-
-def _usage_so_far(episode: Episode) -> dict[str, Any] | None:
-    """`futureagi_usage` on a move's result: the episode's use so far, so the platform can bill an
-    episode a trainer abandons before the terminal tool for what actually ran. None with no customer."""
-    tokens = _simulator_tokens(episode)
-    if tokens is None:
-        return None
-    return {USAGE_FIELD: {"action": "text_call", "amount": tokens}}
+    return run_tool_success(blocks)
 
 
 def _finish(
@@ -662,7 +699,7 @@ def _finish(
         decision,
         blocks,
         ended=getattr(ended, "value", ended),
-        simulator_tokens=_simulator_tokens(episode),
+        usage=_usage_record(episode),
     )
 
 

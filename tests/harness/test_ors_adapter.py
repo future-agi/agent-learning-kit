@@ -7,6 +7,7 @@ the pinned reference client: where a test asserts something the spec does not st
 from __future__ import annotations
 
 import json
+import uuid
 
 import pytest
 
@@ -638,7 +639,9 @@ class _MeteredCustomer:
         pass
 
 
-def test_the_terminal_result_carries_the_customers_tokens_for_billing() -> None:
+def test_the_terminal_result_carries_the_chat_calls_own_usage_record() -> None:
+    """The record is what the chat simulation's `record_text_usage` makes for 120 + 30 simulator
+    tokens: a completed, platform-funded text_call of 150, with a stable id per episode."""
     store = SessionStore()
     session = _new(store)
     episode = Episode(
@@ -649,13 +652,16 @@ def test_the_terminal_result_carries_the_customers_tokens_for_billing() -> None:
         customer=_MeteredCustomer(),  # type: ignore[arg-type]
     )
     create_episode(session, episode)
-    metadata = _result(_terminal(session))["output"]["metadata"]
-    assert metadata["futureagi_usage"] == {"action": "text_call", "amount": 150}
+    usage = _result(_terminal(session))["output"]["metadata"]["futureagi_usage"]
+    assert usage["action"] == "text_call"
+    assert usage["amount"] == 150
+    assert (usage["scenario_key"], usage["outcome"], usage["failure_domain"]) == ("ep-1", "completed", None)
+    assert usage["funding"] in {"platform", "customer"}
+    assert usage["occurred_at"]
+    assert usage["id"] == str(uuid.uuid5(uuid.NAMESPACE_URL, "rl-episode:ep-1"))
 
 
-def test_each_move_reports_the_use_so_far_so_an_abandoned_episode_can_be_billed() -> (
-    None
-):
+def test_a_move_result_carries_no_usage() -> None:
     store = SessionStore()
     session = _new(store)
     episode = Episode(
@@ -670,10 +676,7 @@ def test_each_move_reports_the_use_so_far_so_an_abandoned_episode_can_be_billed(
         "output"
     ]
     assert output["finished"] is False
-    assert output["metadata"]["futureagi_usage"] == {
-        "action": "text_call",
-        "amount": 150,
-    }
+    assert "futureagi_usage" not in (output.get("metadata") or {})
 
 
 def test_an_episode_without_a_customer_reports_no_usage() -> None:
