@@ -693,10 +693,14 @@ def handler_child_at(
 
 
 def _tools(contract: AgentContract) -> list[dict[str, Any]]:
+    """Each tool as it is published, saying only what the contract knows: an argument is required when the contract
+    records it so, and typed only when its type is a plain one. An episode refuses whatever this schema refuses
+    (`Episode.step`), so it must never refuse what the agent's own tool would take."""
     values: list[dict[str, Any]] = []
     for spec in contract.tools:
+        required = [argument for argument in spec.arg_required if argument in spec.args]
         properties = {
-            argument: {"type": _json_type(spec.arg_types.get(argument, "string"))}
+            argument: _json_type(spec.arg_types.get(argument), optional=argument not in required)
             for argument in spec.args
         }
         values.append(
@@ -706,24 +710,37 @@ def _tools(contract: AgentContract) -> list[dict[str, Any]]:
                 "parameters": {
                     "type": "object",
                     "properties": properties,
-                    "required": list(spec.args),
+                    "required": required,
                 },
             }
         )
     return values
 
 
-def _json_type(declared: str) -> str:
-    normalized = str(declared or "").lower()
-    if any(mark in normalized for mark in ("int", "float", "number")):
-        return "number"
-    if "bool" in normalized:
-        return "boolean"
-    if any(mark in normalized for mark in ("list", "array", "sequence")):
-        return "array"
-    if any(mark in normalized for mark in ("dict", "map", "object")):
-        return "object"
-    return "string"
+# The JSON types a plain annotation takes from a call. A number or a flag also takes the string a tool's schema coerces
+# ("5"); a parameterized, union, custom or unknown annotation constrains nothing.
+_JSON_TYPES = {
+    "str": ["string"],
+    "string": ["string"],
+    "int": ["integer", "string"],
+    "integer": ["integer", "string"],
+    "float": ["number", "string"],
+    "number": ["number", "string"],
+    "bool": ["boolean", "string"],
+    "boolean": ["boolean", "string"],
+    "list": ["array"],
+    "array": ["array"],
+    "dict": ["object"],
+    "object": ["object"],
+}
+
+
+def _json_type(declared: str | None, *, optional: bool) -> dict[str, Any]:
+    types = _JSON_TYPES.get(str(declared or "").strip().lower())
+    if types is None:
+        return {}
+    types = [*types, "null"] if optional else types
+    return {"type": types[0] if len(types) == 1 else types}
 
 
 def _tool_call(call: dict[str, Any], index: int) -> tuple[str, dict[str, Any], str]:

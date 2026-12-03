@@ -165,12 +165,17 @@ def test_the_published_tools_are_the_drivable_ones_with_their_typed_schemas(rele
     assert set(tools) == {"look_up_order", "cancel_order", "issue_refund"}, "add_note takes a path parameter"
     assert tools["issue_refund"].input_schema == {
         "type": "object",
-        "properties": {"order_id": {"type": "string"}, "amount": {"type": "number"}},
+        "properties": {"order_id": {"type": "string"}, "amount": {"type": ["number", "string"]}},
         "required": ["order_id", "amount"],
     }
     client = _client(releases)
     wire = {tool["name"]: tool["input_schema"] for tool in client.get(f"/{ENV}/tools").json()["tools"]}
-    assert wire["cancel_order"]["properties"] == {"order_id": {"type": "string"}, "reason": {"type": "string"}}
+    # The contract records no required argument for it: each may be left out or null, and the tool decides.
+    assert wire["cancel_order"] == {
+        "type": "object",
+        "properties": {"order_id": {"type": ["string", "null"]}, "reason": {"type": ["string", "null"]}},
+        "required": [],
+    }
 
 
 def test_a_roster_is_the_split_and_a_mismatch_is_attempt(built, lane_set):

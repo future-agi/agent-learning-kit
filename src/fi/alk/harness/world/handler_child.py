@@ -175,7 +175,9 @@ def call_agent_tool(fn: Any, args: Mapping[str, Any], db: Any, *, state: bool = 
         if callable(check):
             try:
                 check(arguments)
-            except Exception as rejected:  # noqa: BLE001 - whatever the framework's schema raises
+            except Exception as rejected:  # noqa: BLE001 - only the schema's own rejection is the caller's mistake
+                if not any(base.__name__ == "ValidationError" for base in type(rejected).__mro__):
+                    raise  # a validator that is itself broken is the tool falling over
                 raise ToolError(f"the arguments do not fit the tool: {rejected}", category="invalid_input") from None
         if getattr(fn, "func", None) is None and getattr(fn, "coroutine", None) is not None:
             return fn.ainvoke(arguments)
@@ -184,18 +186,19 @@ def call_agent_tool(fn: Any, args: Mapping[str, Any], db: Any, *, state: bool = 
     if not callable(fn) and callable(getattr(fn, "func", None)):
         fn = fn.func
     if state:
-        return fn(db.state, **arguments)
+        return _bound_call(fn, db.state, **arguments)
     try:
+        # As the function was written, past its decorators: what its arguments are called, and how it takes them.
         signature = inspect.signature(fn)
     except (TypeError, ValueError):
-        return fn(**arguments)
+        return _bound_call(fn, **arguments)
     if "tool_context" in signature.parameters and "tool_context" not in arguments:
         # ADK hands its ToolContext to a parameter of that name; its state is the world's session. A minimal stand-in:
         # it has `.state` and nothing else of ADK's ToolContext.
         arguments["tool_context"] = SimpleNamespace(state=db.session)
     try:
         signature.bind(**arguments)
-    except TypeError as unbound:
+    except TypeError:
         positional = [
             one
             for one in signature.parameters.values()
@@ -206,8 +209,33 @@ def call_agent_tool(fn: Any, args: Mapping[str, Any], db: Any, *, state: bool = 
             return fn(getattr(getattr(db, "store", None), "connection", db), arguments)
         if len(positional) == 1 and positional[0].name in _ARGUMENTS_PARAMETER:
             return fn(arguments)
-        raise ToolError(f"the arguments do not fit the tool: {unbound}", category="invalid_input") from None
-    return fn(**arguments)
+        # A decorator may take less than the function it wraps (it fills `user` itself): what is called decides.
+    return _bound_call(fn, **arguments)
+
+
+def _bound_call(fn: Any, *args: Any, **kwargs: Any) -> Any:
+    """`fn` called once with these, refused as `invalid_input` when the callable itself (not the function its decorator
+    wraps) will not take them. A TypeError from inside its body is its own."""
+    import inspect
+
+    try:
+        signature = inspect.signature(fn, follow_wrapped=False)
+    except (TypeError, ValueError):
+        signature = None
+    if signature is not None:
+        try:
+            signature.bind(*args, **kwargs)
+        except TypeError as unbound:
+            raise ToolError(f"the arguments do not fit the tool: {unbound}", category="invalid_input") from None
+        return fn(*args, **kwargs)
+    try:
+        return fn(*args, **kwargs)
+    except TypeError as unbound:
+        # shortcut: with no signature to read, a TypeError raised before any frame of the callable's ran is taken as
+        # its arguments not binding; a C callable's own TypeError reads the same, upgrade if one is ever a tool.
+        if unbound.__traceback__ is not None and unbound.__traceback__.tb_next is None:
+            raise ToolError(f"the arguments do not fit the tool: {unbound}", category="invalid_input") from None
+        raise
 
 
 class _DatabaseError(Exception):

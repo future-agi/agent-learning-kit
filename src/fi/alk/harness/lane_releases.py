@@ -46,6 +46,7 @@ import logging
 import concurrent.futures
 import enum
 import os
+import re
 import shutil
 import threading
 import traceback
@@ -53,6 +54,7 @@ import uuid
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Mapping, Sequence
+from urllib.parse import urlsplit
 
 from fi.alk.splits import TEST, TRAIN, Task, category, plan
 
@@ -169,22 +171,43 @@ class Lanes:
     secrets: Mapping[str, tuple[str, str]] = field(default_factory=dict, repr=False)
 
 
+# Purpose of a value the agent's process was started with (`_with_agent_values`), as against an injected secret.
+_AGENT_VALUE = "agent_process"
+# An environment variable named like one of these holds a secret.
+_SECRET_NAME = re.compile(r"KEY|TOKEN|SECRET|PASS|CREDENTIAL|AUTH|DSN|PRIVATE")
+
+
 def redact(text: str, secrets: Mapping[str, tuple[str, str]] | None) -> str:
     """`text` without the injected secret values, as a hosted run's diagnostics are cleaned (`sanitize_diagnostic`). A failed
-    process's own output reaches a failure's text, and it may print what it was handed."""
+    process's own output reaches a failure's text, and it may print what it was handed. A value of the agent's process
+    is cleaned only where it appears whole: cut into lines or JSON leaves, it would garble the text."""
     if not secrets:
         return text
-    return sanitize_diagnostic(text, {alias: value for alias, (_, value) in secrets.items()}, limit=max(8192, 4 * len(text)))
+    for value in sorted({value for purpose, value in secrets.values() if purpose == _AGENT_VALUE}, key=len, reverse=True):
+        text = text.replace(value, "<redacted>")
+    injected = {alias: value for alias, (purpose, value) in secrets.items() if purpose != _AGENT_VALUE}
+    return sanitize_diagnostic(text, injected, limit=max(8192, 4 * len(text)))
 
 
 def _with_agent_values(
     secrets: Mapping[str, tuple[str, str]], agent: AgentProcess | None, lane: EnvironmentRuntime
 ) -> dict[str, tuple[str, str]]:
-    """The injected secrets, and every value the agent's process was started with (its local auth token among them):
-    its code runs in the handler child with all of them, and may quote any in a refusal. Short values (a flag, a
-    port) are left, since cleaning them would garble the text and they hide nothing."""
-    values = {**(agent.environment if agent is not None else {}), **lane._local_auth_values}
-    return {**secrets, **{f"agent:{name}": ("agent_process", value) for name, value in values.items() if len(value) >= 8}}
+    """The injected secrets, the lane's local auth tokens, and each value the agent's process was started with that is a
+    secret by its name or a URL carrying credentials: its code runs in the handler child with all of them, and may quote
+    any in a refusal. Its ordinary settings (a host, a user name, a flag) are left, and so is any short value."""
+    environment = agent.environment if agent is not None else {}
+    values = {
+        **{name: value for name, value in environment.items() if _SECRET_NAME.search(name.upper()) or _has_userinfo(value)},
+        **lane._local_auth_values,
+    }
+    return {**secrets, **{f"agent:{name}": (_AGENT_VALUE, value) for name, value in values.items() if len(value) >= 8}}
+
+
+def _has_userinfo(value: str) -> bool:
+    try:
+        return "://" in value and urlsplit(value).username is not None
+    except ValueError:
+        return False
 
 
 def declare_resources(work: Path, *, meminfo: Path = Path("/proc/meminfo")) -> None:
@@ -519,7 +542,7 @@ class LaneReleases(Served):
             # The reset never ran: the lane is as it was and goes back to the pool; the trainer retries.
             raise _busy("the runtime is still finishing an earlier job; try again") from None
         except Exception as exc:  # noqa: BLE001 - a reset that raised or hung, or a world that would not open on the lane
-            logger.warning("runtime lane %s: reset failed\n%s", lane.runtime_id, self._failure())
+            logger.warning("runtime lane %s: reset failed\n%s", lane.runtime_id, self._failure(lane))
             late, healthy = isinstance(exc, _JobTimedOut), False
         if not healthy:
             lease.sound = False
@@ -538,13 +561,13 @@ class LaneReleases(Served):
         # The handlers, and the agent code they import, run in a child as the lane's agent process ran: its interpreter
         # and packages, its environment and secrets. Nothing of the agent's runs in its own process in an episode.
         agent = None if self._source is None else lanes.provider.agent_process(lane)
-        secrets = _with_agent_values(lanes.secrets, agent, lane)
+        secrets = self._lane_secrets(lane)
         try:
             if self._source is not None and agent is None:
                 raise RuntimeError("the lane's agent process is unknown, and its code runs only as that process ran")
             lease.child = handler_child_at(lanes.bundle, self._source, lanes.work, lane, agent)
         except Exception as exc:  # noqa: BLE001 - a child that cannot start is ours, never the trainer's
-            logger.warning("runtime lane %s: handler child did not start\n%s", lane.runtime_id, self._failure())
+            logger.warning("runtime lane %s: handler child did not start\n%s", lane.runtime_id, self._failure(lane))
             raise OrsError(
                 503,
                 f"{task}: its tools could not start: {redact(f'{type(exc).__name__}: {exc}', secrets)}"[:500],
@@ -606,7 +629,7 @@ class LaneReleases(Served):
             self._move(lane, _Lane.REPAIRING, _Lane.OWED)
             return False
         except Exception as exc:  # noqa: BLE001 - a lane that cannot be rebuilt stays dead
-            logger.warning("runtime lane %s: re-provision failed\n%s", lane.runtime_id, self._failure())
+            logger.warning("runtime lane %s: re-provision failed\n%s", lane.runtime_id, self._failure(lane))
             if isinstance(exc, _JobTimedOut):
                 return True
         self._move(lane, _Lane.REPAIRING, _Lane.FREE if lane.state is RuntimeState.READY else _Lane.DEAD)
@@ -643,7 +666,7 @@ class LaneReleases(Served):
             self._move(lane, _Lane.REPAIRING, was)
             return False
         except Exception as exc:  # noqa: BLE001 - a lane that cannot be probed stays out
-            logger.warning("runtime lane %s: health check failed\n%s", lane.runtime_id, self._failure())
+            logger.warning("runtime lane %s: health check failed\n%s", lane.runtime_id, self._failure(lane))
             if isinstance(exc, _JobTimedOut):
                 return True
             sound = False
@@ -655,9 +678,14 @@ class LaneReleases(Served):
         state = self._state[lane.world_index]
         return state in (_Lane.OWED, _Lane.CHECK) or (state is _Lane.DEAD and lane.state is RuntimeState.READY)
 
-    def _failure(self) -> str:
+    def _lane_secrets(self, lane: EnvironmentRuntime) -> dict[str, tuple[str, str]]:
+        """What `lane`'s failure text is cleaned of: the injected secrets and the agent's own (`_with_agent_values`)."""
+        lanes = self._lanes
+        return _with_agent_values(lanes.secrets, None if self._source is None else lanes.provider.agent_process(lane), lane)
+
+    def _failure(self, lane: EnvironmentRuntime) -> str:
         """The exception being handled, as a log would show it, without a secret the agent was started with."""
-        return redact(traceback.format_exc(), self._lanes.secrets)
+        return redact(traceback.format_exc(), self._lane_secrets(lane))
 
     async def _reprovision(self, lane: EnvironmentRuntime) -> None:
         # The provider rebuilds only a world it believes unhealthy, and a reset that raised left the state as it was.

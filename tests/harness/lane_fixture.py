@@ -51,7 +51,13 @@ CONTRACT = {
     "real_use_cases": ["cancel an order", "refund a damaged item"],
     "runtime": {"language": "python", "interface": {"kind": "openai_chat", "protocol": "openai", "include_tools": False}},
     "tools": [
-        {"name": "look_up_order", "args": ["order_id"], "arg_types": {"order_id": "str"}, "description": "Find an order."},
+        {
+            "name": "look_up_order",
+            "args": ["order_id"],
+            "arg_types": {"order_id": "str"},
+            "arg_required": ["order_id"],
+            "description": "Find an order.",
+        },
         {
             "name": "cancel_order",
             "args": ["order_id", "reason"],
@@ -62,6 +68,7 @@ CONTRACT = {
             "name": "issue_refund",
             "args": ["order_id", "amount"],
             "arg_types": {"order_id": "str", "amount": "float"},
+            "arg_required": ["order_id", "amount"],
             "description": "Refund an order.",
         },
         {"name": "add_note", "args": ["order_id", "note"], "arg_types": {"order_id": "str", "note": "str"}},

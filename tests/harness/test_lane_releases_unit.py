@@ -27,7 +27,12 @@ CONTRACT = AgentContract.model_validate(
         "real_use_cases": ["refund"],
         "tools": [
             {"name": "look_up", "args": ["order_id"], "arg_types": {"order_id": "str"}, "description": "Find an order."},
-            {"name": "refund", "args": ["order_id", "amount"], "arg_types": {"order_id": "str", "amount": "float"}},
+            {
+                "name": "refund",
+                "args": ["order_id", "amount"],
+                "arg_types": {"order_id": "str", "amount": "float"},
+                "arg_required": ["order_id", "amount"],
+            },
             {"name": "say", "args": ["text"]},
             {"name": "note", "args": ["order_id"]},
         ],
@@ -47,7 +52,9 @@ def test_the_catalogue_publishes_drivable_tools_typed_and_names_a_call_as_the_ho
     published = {tool.name: tool for tool in catalogue.published()}
     assert list(published) == ["look_up", "refund", "say", "say_"], "note is not drivable, and the speech tool moves off `say`"
     assert catalogue.speech_tool == "say_"
-    assert published["refund"].input_schema["properties"] == {"order_id": {"type": "string"}, "amount": {"type": "number"}}
+    # Typed as the contract records it: a number also as the string a tool's schema coerces.
+    assert published["refund"].input_schema["properties"] == {"order_id": {"type": "string"}, "amount": {"type": ["number", "string"]}}
+    assert published["refund"].input_schema["required"] == ["order_id", "amount"]
     # A route names the call (`<service>.<action>`); a tool with none is its own name. The effect is the contract's.
     assert (catalogue.world_action("refund"), catalogue.world_action("look_up")) == ("refunds.issue", "look_up")
     assert (catalogue.effect("refund"), catalogue.effect("look_up"), catalogue.effect("say")) == ("write", "read", "")
