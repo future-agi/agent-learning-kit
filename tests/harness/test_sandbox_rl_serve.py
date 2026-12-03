@@ -330,6 +330,7 @@ def test_the_lane_provider_is_given_the_secrets_as_a_hosted_run_gives_them_and_t
         lane_releases.provision_lanes(built.authoring, built.source, work, instances=1, secrets={"OPENAI_API_KEY": ("target_provider", "sk-x")})
     )
     assert seen["secret_purpose_map"] == {"OPENAI_API_KEY": "target_provider"}
+    assert seen["provider_targets"] is False, "the trainer is the agent: path A creates no provider target"
     assert seen["values"] == {"OPENAI_API_KEY": "sk-x"} and seen["mode"] == 0o600
     assert not seen["secrets_path"].exists(), "no secret stays on disk once the provider has been through"
 
