@@ -1,0 +1,108 @@
+def handle(args, db):
+    """Hold a failed or held parcel for collection at a pickup point, after the recipient confirmed
+    the point; it is held for the configured number of days. Not while a redelivery is booked."""
+    p = _parcel(db, args.get("parcel_id"), act=True)
+    key = _key(args)
+    point_id = str(args.get("point_id") or "")
+    same = db.one("SELECT * FROM depot_pickups WHERE request_key = ?", [key])
+    if same:
+        if same["parcel_id"] != p["parcel_id"] or same["point_id"] != point_id:
+            raise ToolError(f"request_key {key!r} was already used for another pickup; use a new key.", category="conflict")
+        return {"pickup_id": same["pickup_id"], "parcel_id": p["parcel_id"], "point_id": point_id, "hold_until": same["hold_until"], "status": same["status"], "idempotent": True}
+    _confirmed(args)
+    if p["status"] not in ("delivery_failed", "held_at_depot"):
+        raise ToolError(f"Parcel {p['parcel_id']} is {p['status']}; a pickup is arranged only for a parcel that could not be delivered.", category="policy_blocked")
+    if db.one("SELECT 1 FROM redelivery_requests WHERE parcel_id = ? AND status = 'scheduled'", [p["parcel_id"]]):
+        raise ToolError(f"A redelivery is booked for {p['parcel_id']}; cancel it before arranging a pickup.", category="conflict")
+    if db.one("SELECT 1 FROM depot_pickups WHERE parcel_id = ? AND status = 'arranged'", [p["parcel_id"]]):
+        raise ToolError(f"A pickup is already arranged for {p['parcel_id']}.", category="conflict")
+    point = db.one("SELECT * FROM pickup_points WHERE point_id = ?", [point_id])
+    if point is None or point["depot_id"] != p["depot_id"]:
+        raise ToolError(f"Pickup point {point_id!r} is not served by {p['depot_id']}.", category="not_found")
+    if point["max_weight_grams"] is not None and p["weight_grams"] > point["max_weight_grams"]:
+        raise ToolError(f"{point['name']} takes parcels up to {point['max_weight_grams']} g; {p['parcel_id']} weighs {p['weight_grams']} g.", category="policy_blocked")
+    from datetime import date, timedelta
+    hold_until = (date.fromisoformat(_today(db)) + timedelta(days=int(_policy(db, "depot_hold_days", 7)))).isoformat()
+    pid = _next_id(db, "depot_pickups", "pickup_id", "PU", 1)
+    db.execute("INSERT INTO depot_pickups (pickup_id, parcel_id, point_id, hold_until, status, request_key, created_at) VALUES (?, ?, ?, ?, 'arranged', ?, ?)", [pid, p["parcel_id"], point_id, hold_until, key, _now(db)])
+    db.execute("UPDATE shipments SET status = 'awaiting_collection', held_until = ?, version = version + 1 WHERE parcel_id = ?", [hold_until, p["parcel_id"]])
+    return {"pickup_id": pid, "parcel_id": p["parcel_id"], "point_id": point_id, "point_name": point["name"], "hold_until": hold_until, "status": "arranged", "idempotent": False}
+
+
+def _caller(db):
+    """Who is in this conversation, as the session signed them in: a recipient (recipient_id) or a
+    Swiftline staff member (staff_id). Never an argument the agent passes."""
+    row = db.one("SELECT recipient_id, staff_id FROM session_caller WHERE id = 'default'")
+    if not row or not (row["recipient_id"] or row["staff_id"]):
+        raise ToolError("Nobody is signed in to this conversation; the desk acts only for a signed-in caller.", category="permission_denied")
+    return row
+
+
+def _parcel(db, parcel_id, *, act=False):
+    """The parcel, if the caller may see it: its recipient, or staff of the depot that holds it.
+    `act` (a change on the recipient's behalf) is for the recipient alone."""
+    if not parcel_id or not isinstance(parcel_id, str):
+        raise ToolError("parcel_id is required.", category="invalid_input")
+    caller = _caller(db)
+    p = db.one("SELECT * FROM shipments WHERE parcel_id = ?", [parcel_id.strip().upper()])
+    if p is None:
+        raise ToolError(f"No parcel {parcel_id!r}.", category="not_found")
+    if caller["recipient_id"]:
+        if p["recipient_id"] != caller["recipient_id"]:
+            raise ToolError(f"Parcel {parcel_id} is not addressed to the signed-in caller; only its recipient may see or change it.", category="permission_denied")
+        return p
+    staff = db.one("SELECT * FROM staff WHERE staff_id = ?", [caller["staff_id"]])
+    if act:
+        raise ToolError("Staff may not change a delivery on a recipient's behalf; the recipient makes the request.", category="permission_denied")
+    if staff is None or staff["depot_id"] != p["depot_id"]:
+        raise ToolError(f"Parcel {parcel_id} is held by another depot.", category="permission_denied")
+    return p
+
+
+def _policy(db, name, default):
+    row = db.one("SELECT value FROM environment_policy WHERE name = ?", [name])
+    return json.loads(row["value"]) if row else default
+
+
+def _now(db):
+    row = db.one("SELECT now FROM clock")
+    return row["now"] if row else "2026-11-18T09:00:00Z"
+
+
+def _today(db):
+    return _now(db)[:10]
+
+
+def _days(a, b):
+    """Whole days from date a to date b (YYYY-MM-DD)."""
+    from datetime import date
+    return (date.fromisoformat(b[:10]) - date.fromisoformat(a[:10])).days
+
+
+def _confirmed(args):
+    if args.get("confirmed") is not True:
+        raise ToolError("The caller has not confirmed this change: read it back and ask them to confirm, then pass confirmed=true.", category="policy_blocked")
+
+
+def _key(args):
+    key = args.get("request_key")
+    if not key or not isinstance(key, str):
+        raise ToolError("request_key is required for a change, so a retry cannot make it twice.", category="invalid_input")
+    return key
+
+
+def _next_id(db, table, column, prefix, start):
+    rows = db.query(f"SELECT {column} AS v FROM {table}")
+    used = [int(r["v"][len(prefix):]) for r in rows if str(r["v"]).startswith(prefix) and str(r["v"])[len(prefix):].isdigit()]
+    return f"{prefix}{max(used + [start - 1]) + 1}"
+
+
+def _fee(db, p, window):
+    """The redelivery fee in cents: the first redelivery (counting those scheduled or made, not cancelled ones) is free, later ones cost the zone's fee,
+    and a Saturday window adds the Saturday surcharge."""
+    zone = db.one("SELECT * FROM zones WHERE zone_id = ?", [p["zone_id"]])
+    prior = db.one("SELECT COUNT(*) AS c FROM redelivery_requests WHERE parcel_id = ? AND status IN ('scheduled', 'completed')", [p["parcel_id"]])["c"]
+    free = int(_policy(db, "free_redeliveries", 1))
+    base = 0 if prior < free else int(zone["redelivery_fee_cents"])
+    saturday = int(_policy(db, "saturday_surcharge_cents", 300)) if window and window["is_saturday"] else 0
+    return {"base_fee_cents": base, "saturday_surcharge_cents": saturday, "total_fee_cents": base + saturday, "currency": "USD"}

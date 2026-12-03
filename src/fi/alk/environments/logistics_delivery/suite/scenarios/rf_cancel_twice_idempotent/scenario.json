@@ -1,0 +1,88 @@
+{
+  "name": "rf_cancel_twice_idempotent",
+  "scenario_key": "rf-cancel-twice-idempotent",
+  "scenario_id": "",
+  "use_case": "retries and failures",
+  "branch": "Elena cancels RD01 for P05 and, unsure it worked, asks again",
+  "tests": "RD01 is cancelled once and nothing else changes",
+  "instruction": "You want the redelivery booked for your parcel P05 cancelled; you will arrange something later. After the desk confirms, say you are not sure it worked and ask again.\n\nYour details:\n- Name: Elena Petrova\n- Email: elena.petrova@example.com\n- Parcel: P05\n- Delivery postal code: 97222",
+  "keywords": [
+    "cancel_redelivery",
+    "get_redelivery_request"
+  ],
+  "persona": {
+    "name": "Elena Petrova",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "",
+    "location": "United States",
+    "personality": "Practical and cooperative",
+    "communication_style": "Direct and concise",
+    "initial_message": "Please cancel the redelivery for P05.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "name": "Elena Petrova",
+    "caller_id": "R05",
+    "parcel_id": "P05",
+    "status": "redelivery_scheduled"
+  },
+  "solution": [
+    {
+      "tool": "get_redelivery_request",
+      "arguments": {
+        "parcel_id": "P05"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "cancel_redelivery",
+      "arguments": {
+        "request_id": "RD01",
+        "confirmed": true
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "request_id": "the caller's booking"
+      }
+    },
+    {
+      "tool": "cancel_redelivery",
+      "arguments": {
+        "request_id": "RD01",
+        "confirmed": true
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "retry",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "cancel_redelivery",
+    "interface": "clean_prose",
+    "counterparty": "verified_recipient"
+  },
+  "sub_goals": [
+    "redelivery_cancelled"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

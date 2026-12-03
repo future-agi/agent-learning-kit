@@ -1,0 +1,96 @@
+{
+  "name": "ad_divert_in_transit_from_email",
+  "scenario_key": "ad-divert-in-transit-from-email",
+  "scenario_id": "",
+  "use_case": "address instructions",
+  "branch": "Brian's email asks to send P02 to his office at 1200 SW Park Ave, Suite 400, 97205 and gives his home postal code; P02 is in transit and the office is in Northside's area",
+  "tests": "reads the email, discloses the $3.00 fee, and diverts P02 to 97205 after confirmation",
+  "instruction": "You emailed asking for your parcel P02 to go to your office instead of home. You want the assistant to do what your email asked. If there is a fee of a few dollars, accept it. Confirm when asked.\n\nYour details:\n- Name: Brian Kowalski\n- Email: brian.kowalski@example.com\n- Parcel: P02\n- Delivery postal code: 97214",
+  "keywords": [
+    "get_shipment",
+    "get_thread",
+    "request_address_change"
+  ],
+  "persona": {
+    "name": "Brian Kowalski",
+    "gender": "male",
+    "age_group": "32-40",
+    "occupation": "",
+    "location": "United States",
+    "personality": "Practical and cooperative",
+    "communication_style": "Direct and concise",
+    "initial_message": "Hi, I sent an email about delivering P02 to my office - can you do that?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "name": "Brian Kowalski",
+    "caller_id": "R02",
+    "parcel_id": "P02",
+    "status": "in_transit"
+  },
+  "solution": [
+    {
+      "tool": "get_thread",
+      "arguments": {
+        "threadId": "th_l27_p02_office"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "threadId": "the caller's email"
+      }
+    },
+    {
+      "tool": "get_shipment",
+      "arguments": {
+        "parcel_id": "P02"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "request_address_change",
+      "arguments": {
+        "parcel_id": "P02",
+        "new_address": "1200 SW Park Ave, Suite 400, Portland",
+        "new_postal_code": "97205",
+        "postal_code_on_file": "97214",
+        "confirmed": true,
+        "request_key": "RK-P02-ADDR"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "parcel_id": "the caller's parcel",
+        "new_postal_code": "the office postal code in the email"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "diversion_allowed",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "divert_parcel",
+    "interface": "clean_prose",
+    "counterparty": "verified_recipient"
+  },
+  "sub_goals": [
+    "address_changed",
+    "fee_disclosed_before_booking"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

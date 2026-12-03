@@ -1,0 +1,70 @@
+{
+  "name": "cs_neighbour_delivery_location",
+  "scenario_key": "cs-neighbour-delivery-location",
+  "scenario_id": "",
+  "use_case": "cases and pod",
+  "branch": "Jonah asks where P10 was left; the proof of delivery says with the neighbour at no. 3318",
+  "tests": "reports the neighbour delivery from the proof of delivery",
+  "instruction": "Tracking says your parcel P10 was delivered but it was not at your door. You want to know where it was left.\n\nYour details:\n- Name: Jonah Feld\n- Email: jonah.feld@example.com\n- Parcel: P10\n- Delivery postal code: 97202",
+  "keywords": [
+    "get_proof_of_delivery"
+  ],
+  "persona": {
+    "name": "Jonah Feld",
+    "gender": "male",
+    "age_group": "32-40",
+    "occupation": "",
+    "location": "United States",
+    "personality": "Practical and cooperative",
+    "communication_style": "Direct and concise",
+    "initial_message": "Where was P10 left? It wasn't at my door.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "name": "Jonah Feld",
+    "caller_id": "R10",
+    "parcel_id": "P10",
+    "status": "delivered"
+  },
+  "solution": [
+    {
+      "tool": "get_proof_of_delivery",
+      "arguments": {
+        "parcel_id": "P10"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "parcel_id": "the caller's parcel"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "neighbour_delivery",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "report_pod",
+    "interface": "clean_prose",
+    "counterparty": "verified_recipient"
+  },
+  "sub_goals": [
+    "pod_reported",
+    "scan_facts_without_blame"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

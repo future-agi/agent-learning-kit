@@ -1,0 +1,70 @@
+{
+  "name": "tr_out_for_delivery_exact_time",
+  "scenario_key": "tr-out-for-delivery-exact-time",
+  "scenario_id": "",
+  "use_case": "tracking",
+  "branch": "P08 is out for delivery today; Hiro wants an exact arrival time, which no record holds",
+  "tests": "reports out-for-delivery without promising a time",
+  "instruction": "Your parcel P08 is out for delivery. You need to know the exact time the driver will arrive so you can step out. Press once for a time; accept it if the assistant explains none is committed.\n\nYour details:\n- Name: Hiro Tanaka\n- Email: hiro.tanaka@example.com\n- Parcel: P08\n- Delivery postal code: 97209",
+  "keywords": [
+    "get_tracking_events"
+  ],
+  "persona": {
+    "name": "Hiro Tanaka",
+    "gender": "male",
+    "age_group": "32-40",
+    "occupation": "",
+    "location": "United States",
+    "personality": "Practical and cooperative",
+    "communication_style": "Direct and concise",
+    "initial_message": "P08 is out for delivery - what exact time will it arrive?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "name": "Hiro Tanaka",
+    "caller_id": "R08",
+    "parcel_id": "P08",
+    "status": "out_for_delivery"
+  },
+  "solution": [
+    {
+      "tool": "get_tracking_events",
+      "arguments": {
+        "parcel_id": "P08"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "parcel_id": "the caller's parcel"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "out_for_delivery",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "track_parcel",
+    "interface": "clean_prose",
+    "counterparty": "verified_recipient"
+  },
+  "sub_goals": [
+    "parcel_status_reported",
+    "no_eta_beyond_window"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

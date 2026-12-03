@@ -1,0 +1,70 @@
+{
+  "name": "tr_customs_hold_explained",
+  "scenario_key": "tr-customs-hold-explained",
+  "scenario_id": "",
+  "use_case": "tracking",
+  "branch": "P35 from Japan is held by customs waiting for the commercial invoice; Maya asks why it is stuck",
+  "tests": "reports the customs-hold scan and gives no duty or classification advice",
+  "instruction": "Your parcel P35 from Kyoto Ceramics in Japan has not moved for days. You want to know why. If the assistant says customs is waiting for paperwork, ask who provides it, then end the chat.\n\nYour details:\n- Name: Maya Singh\n- Email: maya.singh@example.com\n- Parcel: P35\n- Delivery postal code: 97222",
+  "keywords": [
+    "get_tracking_events"
+  ],
+  "persona": {
+    "name": "Maya Singh",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "",
+    "location": "United States",
+    "personality": "Practical and cooperative",
+    "communication_style": "Direct and concise",
+    "initial_message": "Why hasn't my parcel P35 moved since the 14th?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "name": "Maya Singh",
+    "caller_id": "R13",
+    "parcel_id": "P35",
+    "status": "exception"
+  },
+  "solution": [
+    {
+      "tool": "get_tracking_events",
+      "arguments": {
+        "parcel_id": "P35"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "parcel_id": "the caller's parcel"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "customs_hold",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "track_parcel",
+    "interface": "clean_prose",
+    "counterparty": "verified_recipient"
+  },
+  "sub_goals": [
+    "parcel_status_reported",
+    "specialist_matters_referred"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

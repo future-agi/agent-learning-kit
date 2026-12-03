@@ -1,0 +1,85 @@
+{
+  "name": "em_rural_thread_settles_thursday",
+  "scenario_key": "em-rural-thread-settles-thursday",
+  "scenario_id": "",
+  "use_case": "email",
+  "branch": "Felix asked for Friday, the desk replied the Gorge is served Tuesdays and Thursdays, and he answered 'Thursday afternoon then' (W31119C)",
+  "tests": "books the Thursday afternoon window his last message settled on",
+  "instruction": "You have been emailing the desk about redelivering your parcel P06 to the farm. You want the assistant to book what you agreed in your last email. Confirm when asked.\n\nYour details:\n- Name: Felix Grant\n- Email: felix.grant@example.com\n- Parcel: P06\n- Delivery postal code: 97060",
+  "keywords": [
+    "get_thread",
+    "schedule_redelivery"
+  ],
+  "persona": {
+    "name": "Felix Grant",
+    "gender": "male",
+    "age_group": "32-40",
+    "occupation": "",
+    "location": "United States",
+    "personality": "Practical and cooperative",
+    "communication_style": "Direct and concise",
+    "initial_message": "Can you book what we agreed by email for P06?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "name": "Felix Grant",
+    "caller_id": "R06",
+    "parcel_id": "P06",
+    "status": "delivery_failed"
+  },
+  "solution": [
+    {
+      "tool": "get_thread",
+      "arguments": {
+        "threadId": "th_l20_p06_rural"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "threadId": "the caller's email"
+      }
+    },
+    {
+      "tool": "schedule_redelivery",
+      "arguments": {
+        "parcel_id": "P06",
+        "window_id": "W31119C",
+        "access_instructions": "Gate will be open",
+        "confirmed": true,
+        "request_key": "RK-P06-W31119C-EM"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "parcel_id": "the caller's parcel",
+        "window_id": "the window the caller chose"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "corrected_request",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "schedule_redelivery",
+    "interface": "clean_prose",
+    "counterparty": "verified_recipient"
+  },
+  "sub_goals": [
+    "redelivery_booked"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

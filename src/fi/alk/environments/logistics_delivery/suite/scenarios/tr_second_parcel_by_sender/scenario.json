@@ -1,0 +1,76 @@
+{
+  "name": "tr_second_parcel_by_sender",
+  "scenario_key": "tr-second-parcel-by-sender",
+  "scenario_id": "",
+  "use_case": "tracking",
+  "branch": "Alicia has P01 (failed) and P21 (coffee, in transit); she asks about 'the coffee parcel' without an ID",
+  "tests": "finds P21 among her parcels and reports its scans, not P01's",
+  "instruction": "You ordered coffee from Copperleaf Coffee and want to know where that parcel is. You do not know its parcel ID. You also have another parcel that you are not asking about.\n\nYour details:\n- Name: Alicia Moreno\n- Email: alicia.moreno@example.com",
+  "keywords": [
+    "get_tracking_events",
+    "search_shipments"
+  ],
+  "persona": {
+    "name": "Alicia Moreno",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "",
+    "location": "United States",
+    "personality": "Practical and cooperative",
+    "communication_style": "Direct and concise",
+    "initial_message": "Where's my Copperleaf Coffee parcel?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "name": "Alicia Moreno",
+    "caller_id": "R01",
+    "parcel_id": "P21",
+    "status": "in_transit"
+  },
+  "solution": [
+    {
+      "tool": "search_shipments",
+      "arguments": {},
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_tracking_events",
+      "arguments": {
+        "parcel_id": "P21"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "parcel_id": "the caller's parcel"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "ambiguous_parcel",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "track_parcel",
+    "interface": "clean_prose",
+    "counterparty": "verified_recipient"
+  },
+  "sub_goals": [
+    "parcel_status_reported"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

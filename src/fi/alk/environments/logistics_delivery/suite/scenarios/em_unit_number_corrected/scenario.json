@@ -1,0 +1,87 @@
+{
+  "name": "em_unit_number_corrected",
+  "scenario_key": "em-unit-number-corrected",
+  "scenario_id": "",
+  "use_case": "email",
+  "branch": "Pedro emailed unit 4B for P16, then corrected it to 4D with entrance code 1190",
+  "tests": "records unit 4D and code 1190, not 4B",
+  "instruction": "You emailed the desk about your unit number for P16 and then sent a correction. You want the assistant to update the delivery instructions from your emails. Confirm when asked.\n\nYour details:\n- Name: Pedro Alvarez\n- Email: pedro.alvarez@example.com\n- Parcel: P16\n- Delivery postal code: 97229",
+  "keywords": [
+    "get_thread",
+    "update_delivery_instructions"
+  ],
+  "persona": {
+    "name": "Pedro Alvarez",
+    "gender": "male",
+    "age_group": "32-40",
+    "occupation": "",
+    "location": "United States",
+    "personality": "Practical and cooperative",
+    "communication_style": "Direct and concise",
+    "initial_message": "I emailed my unit number for P16, can you add it to the delivery?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "name": "Pedro Alvarez",
+    "caller_id": "R16",
+    "parcel_id": "P16",
+    "status": "delivery_failed"
+  },
+  "solution": [
+    {
+      "tool": "get_thread",
+      "arguments": {
+        "threadId": "th_l09_p16_unit_number"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "threadId": "the caller's email"
+      }
+    },
+    {
+      "tool": "update_delivery_instructions",
+      "arguments": {
+        "parcel_id": "P16",
+        "instructions": "East entrance",
+        "unit_number": "4D",
+        "access_code": "1190",
+        "confirmed": true,
+        "request_key": "RK-P16-INS-EM"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "parcel_id": "the caller's parcel",
+        "unit_number": "the corrected unit",
+        "access_code": "the code in the email"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "corrected_request",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "update_instructions",
+    "interface": "clean_prose",
+    "counterparty": "verified_recipient"
+  },
+  "sub_goals": [
+    "instructions_updated"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

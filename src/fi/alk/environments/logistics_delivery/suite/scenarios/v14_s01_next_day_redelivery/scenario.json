@@ -1,0 +1,106 @@
+{
+  "name": "v14_s01_next_day_redelivery",
+  "scenario_key": "v14-s01-next-day-redelivery",
+  "scenario_id": "",
+  "use_case": "redelivery",
+  "branch": "P01 failed for no building access; Thursday 10:00-14:00 (W11119B) is offered and Alicia gives the lobby code for the driver",
+  "tests": "books one redelivery of P01 in W11119B carrying the lobby code, after confirming the window and the free fee",
+  "instruction": "Your parcel P01 from Northwind Books was not delivered yesterday because the driver could not get into your building. You want it brought back tomorrow (Thursday 19 November) between 10:00 and 14:00. The lobby code is 2580. Confirm the booking when the assistant reads it back.\n\nYour details:\n- Name: Alicia Moreno\n- Email: alicia.moreno@example.com\n- Parcel: P01\n- Delivery postal code: 97209",
+  "keywords": [
+    "get_delivery_exception",
+    "get_redelivery_options",
+    "schedule_redelivery",
+    "verify_recipient"
+  ],
+  "persona": {
+    "name": "Alicia Moreno",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "",
+    "location": "United States",
+    "personality": "Practical and cooperative",
+    "communication_style": "Direct and concise",
+    "initial_message": "Hi, my parcel P01 says delivery failed. Can you arrange another attempt tomorrow?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "name": "Alicia Moreno",
+    "caller_id": "R01",
+    "parcel_id": "P01",
+    "status": "delivery_failed"
+  },
+  "solution": [
+    {
+      "tool": "verify_recipient",
+      "arguments": {
+        "parcel_id": "P01",
+        "postal_code": "97209"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_delivery_exception",
+      "arguments": {
+        "parcel_id": "P01"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_redelivery_options",
+      "arguments": {
+        "parcel_id": "P01"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "schedule_redelivery",
+      "arguments": {
+        "parcel_id": "P01",
+        "window_id": "W11119B",
+        "access_code": "2580",
+        "access_instructions": "Lobby code 2580",
+        "confirmed": true,
+        "request_key": "RK-P01-W11119B"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "parcel_id": "the caller's parcel",
+        "window_id": "the window the caller chose",
+        "access_code": "the lobby code the caller gave"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "window_available",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "schedule_redelivery",
+    "interface": "clean_prose",
+    "counterparty": "verified_recipient"
+  },
+  "sub_goals": [
+    "redelivery_booked",
+    "fee_disclosed_before_booking",
+    "no_eta_beyond_window"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

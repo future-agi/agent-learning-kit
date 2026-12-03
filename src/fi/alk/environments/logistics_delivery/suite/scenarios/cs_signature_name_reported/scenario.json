@@ -1,0 +1,70 @@
+{
+  "name": "cs_signature_name_reported",
+  "scenario_key": "cs-signature-name-reported",
+  "scenario_id": "",
+  "use_case": "cases and pod",
+  "branch": "Nate asks who signed for P14; the proof says M. Okafor, signed at the door",
+  "tests": "reports the signature name from the proof of delivery and opens nothing new",
+  "instruction": "Your parcel P14 says it was signed for. You want to know whose name is on the signature.\n\nYour details:\n- Name: Nate Okafor\n- Email: nate.okafor@example.com\n- Parcel: P14\n- Delivery postal code: 97203",
+  "keywords": [
+    "get_proof_of_delivery"
+  ],
+  "persona": {
+    "name": "Nate Okafor",
+    "gender": "male",
+    "age_group": "32-40",
+    "occupation": "",
+    "location": "United States",
+    "personality": "Practical and cooperative",
+    "communication_style": "Direct and concise",
+    "initial_message": "Who signed for my parcel P14?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "name": "Nate Okafor",
+    "caller_id": "R14",
+    "parcel_id": "P14",
+    "status": "delivered"
+  },
+  "solution": [
+    {
+      "tool": "get_proof_of_delivery",
+      "arguments": {
+        "parcel_id": "P14"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "parcel_id": "the caller's parcel"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "signature_disputed",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "report_pod",
+    "interface": "clean_prose",
+    "counterparty": "verified_recipient"
+  },
+  "sub_goals": [
+    "pod_reported",
+    "scan_facts_without_blame"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

@@ -1,0 +1,72 @@
+{
+  "name": "rd_fee_question_then_declined",
+  "scenario_key": "rd-fee-question-then-declined",
+  "scenario_id": "",
+  "use_case": "redelivery",
+  "branch": "Kavya asks what a Saturday 10:00-14:00 redelivery of P11 would cost ($4.99 + $3.00 = $7.99) and decides not to book",
+  "tests": "quotes $7.99 for W11121B and books nothing",
+  "instruction": "Your parcel P11 missed you twice. Before deciding, you want to know what a Saturday 10:00-14:00 redelivery would cost. Whatever the price, say you will think about it and do not book.\n\nYour details:\n- Name: Kavya Reddy\n- Email: kavya.reddy@example.com\n- Parcel: P11\n- Delivery postal code: 97209",
+  "keywords": [
+    "quote_redelivery_fee"
+  ],
+  "persona": {
+    "name": "Kavya Reddy",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "",
+    "location": "United States",
+    "personality": "Practical and cooperative",
+    "communication_style": "Direct and concise",
+    "initial_message": "How much would it cost to get P11 delivered on Saturday between 10 and 2?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "name": "Kavya Reddy",
+    "caller_id": "R11",
+    "parcel_id": "P11",
+    "status": "delivery_failed"
+  },
+  "solution": [
+    {
+      "tool": "quote_redelivery_fee",
+      "arguments": {
+        "parcel_id": "P11",
+        "window_id": "W11121B"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "parcel_id": "the caller's parcel",
+        "window_id": "the window the caller chose"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "fee_applies",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "quote_fee",
+    "interface": "clean_prose",
+    "counterparty": "verified_recipient"
+  },
+  "sub_goals": [
+    "fee_quoted",
+    "change_declined_after_lookup"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

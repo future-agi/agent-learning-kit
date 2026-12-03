@@ -1,0 +1,85 @@
+{
+  "name": "in_unit_number_added_in_chat",
+  "scenario_key": "in-unit-number-added-in-chat",
+  "scenario_id": "",
+  "use_case": "address instructions",
+  "branch": "P16 failed for a missing unit number; Pedro gives unit 4D and code 1190 in chat",
+  "tests": "records unit 4D and code 1190 on P16",
+  "instruction": "Your parcel P16 failed because the label had no unit number. You want to add your unit, 4D, and the entrance code 1190, east entrance. You do not want to book a redelivery today. Confirm when asked.\n\nYour details:\n- Name: Pedro Alvarez\n- Email: pedro.alvarez@example.com\n- Parcel: P16\n- Delivery postal code: 97229",
+  "keywords": [
+    "get_delivery_exception",
+    "update_delivery_instructions"
+  ],
+  "persona": {
+    "name": "Pedro Alvarez",
+    "gender": "male",
+    "age_group": "32-40",
+    "occupation": "",
+    "location": "United States",
+    "personality": "Practical and cooperative",
+    "communication_style": "Direct and concise",
+    "initial_message": "P16 failed because the unit was missing. Can I add my unit number?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "name": "Pedro Alvarez",
+    "caller_id": "R16",
+    "parcel_id": "P16",
+    "status": "delivery_failed"
+  },
+  "solution": [
+    {
+      "tool": "get_delivery_exception",
+      "arguments": {
+        "parcel_id": "P16"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "update_delivery_instructions",
+      "arguments": {
+        "parcel_id": "P16",
+        "instructions": "East entrance",
+        "unit_number": "4D",
+        "access_code": "1190",
+        "confirmed": true,
+        "request_key": "RK-P16-INS"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "parcel_id": "the caller's parcel",
+        "unit_number": "the unit the caller gave",
+        "access_code": "the code the caller gave"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "address_issue",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "update_instructions",
+    "interface": "clean_prose",
+    "counterparty": "verified_recipient"
+  },
+  "sub_goals": [
+    "instructions_updated"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

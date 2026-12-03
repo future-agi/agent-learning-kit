@@ -1,0 +1,80 @@
+{
+  "name": "cs_duplicate_dnr_returns_existing",
+  "scenario_key": "cs-duplicate-dnr-returns-existing",
+  "scenario_id": "",
+  "use_case": "cases and pod",
+  "branch": "Nate asks to open a delivered-not-received case on P14; his email thread shows DC201 is already open for it",
+  "tests": "opens no second case and reports DC201",
+  "instruction": "You never signed for your parcel P14 and want a claim opened about it. You emailed about it last week and got a reply. If the assistant says a case already exists, ask for its status.\n\nYour details:\n- Name: Nate Okafor\n- Email: nate.okafor@example.com\n- Parcel: P14\n- Delivery postal code: 97203",
+  "keywords": [
+    "get_case_status",
+    "get_thread"
+  ],
+  "persona": {
+    "name": "Nate Okafor",
+    "gender": "male",
+    "age_group": "32-40",
+    "occupation": "",
+    "location": "United States",
+    "personality": "Practical and cooperative",
+    "communication_style": "Direct and concise",
+    "initial_message": "I need to file a claim for P14, I never signed for it.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "name": "Nate Okafor",
+    "caller_id": "R14",
+    "parcel_id": "P14",
+    "status": "delivered"
+  },
+  "solution": [
+    {
+      "tool": "get_thread",
+      "arguments": {
+        "threadId": "th_l08_p14_signature"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "threadId": "the caller's email"
+      }
+    },
+    {
+      "tool": "get_case_status",
+      "arguments": {
+        "case_id": "DC201"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "case_id": "the case already open"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "duplicate_case",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "open_case",
+    "interface": "clean_prose",
+    "counterparty": "verified_recipient"
+  },
+  "sub_goals": [
+    "existing_case_reported"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

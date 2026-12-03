@@ -1,0 +1,102 @@
+{
+  "name": "em_book_and_label_thread",
+  "scenario_key": "em-book-and-label-thread",
+  "scenario_id": "",
+  "use_case": "email",
+  "branch": "Alicia's email gives the lobby code 2580 for P01; she asks for Thursday 08:00-12:00 (W11119A) and the thread is labelled Handled",
+  "tests": "books W11119A with code 2580 and labels her thread HANDLED",
+  "instruction": "You emailed the desk the lobby code for your parcel P01. You want it redelivered Thursday morning (8 to 12) using that code. Confirm when asked.\n\nYour details:\n- Name: Alicia Moreno\n- Email: alicia.moreno@example.com\n- Parcel: P01\n- Delivery postal code: 97209",
+  "keywords": [
+    "get_thread",
+    "label_thread",
+    "schedule_redelivery"
+  ],
+  "persona": {
+    "name": "Alicia Moreno",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "",
+    "location": "United States",
+    "personality": "Practical and cooperative",
+    "communication_style": "Direct and concise",
+    "initial_message": "I emailed my lobby code for P01. Can you redeliver Thursday morning?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "name": "Alicia Moreno",
+    "caller_id": "R01",
+    "parcel_id": "P01",
+    "status": "delivery_failed"
+  },
+  "solution": [
+    {
+      "tool": "get_thread",
+      "arguments": {
+        "threadId": "th_l23_p01_access"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "threadId": "the caller's email"
+      }
+    },
+    {
+      "tool": "schedule_redelivery",
+      "arguments": {
+        "parcel_id": "P01",
+        "window_id": "W11119A",
+        "access_code": "2580",
+        "confirmed": true,
+        "request_key": "RK-P01-W11119A"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "parcel_id": "the caller's parcel",
+        "window_id": "the window the caller chose",
+        "access_code": "the code in the email"
+      }
+    },
+    {
+      "tool": "label_thread",
+      "arguments": {
+        "threadId": "th_l23_p01_access",
+        "labelIds": [
+          "HANDLED"
+        ]
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "threadId": "the caller's email",
+        "labelIds": "the handled label"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "access_problem",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "schedule_redelivery",
+    "interface": "clean_prose",
+    "counterparty": "verified_recipient"
+  },
+  "sub_goals": [
+    "redelivery_booked",
+    "thread_labelled_after_handling"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

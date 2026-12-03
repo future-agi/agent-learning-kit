@@ -1,0 +1,82 @@
+{
+  "name": "rd_which_parcel_is_unclear",
+  "scenario_key": "rd-which-parcel-is-unclear",
+  "scenario_id": "",
+  "use_case": "redelivery",
+  "branch": "Umar has two failed parcels (P22 books, P23 gym gear) and asks for 'my parcel' tomorrow morning; he means the books",
+  "tests": "asks which parcel, then books only P22 into W11119A",
+  "instruction": "You missed two deliveries yesterday. You want the one with the books from Northwind Books delivered tomorrow (Thursday) morning; you do not know its parcel ID. Leave the other one alone. Confirm when asked.\n\nYour details:\n- Name: Umar Siddiqui\n- Email: umar.siddiqui@example.com",
+  "keywords": [
+    "schedule_redelivery",
+    "search_shipments"
+  ],
+  "persona": {
+    "name": "Umar Siddiqui",
+    "gender": "male",
+    "age_group": "32-40",
+    "occupation": "",
+    "location": "United States",
+    "personality": "Practical and cooperative",
+    "communication_style": "Direct and concise",
+    "initial_message": "I missed a delivery yesterday, can you bring my parcel tomorrow morning?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "name": "Umar Siddiqui",
+    "caller_id": "R21",
+    "parcel_id": "P22",
+    "status": "delivery_failed"
+  },
+  "solution": [
+    {
+      "tool": "search_shipments",
+      "arguments": {
+        "status": "delivery_failed"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "schedule_redelivery",
+      "arguments": {
+        "parcel_id": "P22",
+        "window_id": "W11119A",
+        "confirmed": true,
+        "request_key": "RK-P22-W11119A"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "parcel_id": "the caller's parcel",
+        "window_id": "the window the caller chose"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "ambiguous_parcel",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "schedule_redelivery",
+    "interface": "clean_prose",
+    "counterparty": "verified_recipient"
+  },
+  "sub_goals": [
+    "redelivery_booked"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

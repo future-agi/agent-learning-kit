@@ -1,0 +1,78 @@
+{
+  "name": "tr_by_tracking_number_only",
+  "scenario_key": "tr-by-tracking-number-only",
+  "scenario_id": "",
+  "use_case": "tracking",
+  "branch": "Nate gives only the tracking number of P36 (VoltCraft) from the sender's email",
+  "tests": "finds P36 by tracking number and reports its scans",
+  "instruction": "You have a tracking number from VoltCraft Batteries: SWL410285084. You want to know where that parcel is.\n\nYour details:\n- Name: Nate Okafor\n- Email: nate.okafor@example.com",
+  "keywords": [
+    "get_tracking_events",
+    "search_shipments"
+  ],
+  "persona": {
+    "name": "Nate Okafor",
+    "gender": "male",
+    "age_group": "32-40",
+    "occupation": "",
+    "location": "United States",
+    "personality": "Practical and cooperative",
+    "communication_style": "Direct and concise",
+    "initial_message": "Can you track SWL410285084 for me?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "name": "Nate Okafor",
+    "caller_id": "R14",
+    "parcel_id": "P36",
+    "status": "in_transit"
+  },
+  "solution": [
+    {
+      "tool": "search_shipments",
+      "arguments": {
+        "tracking_number": "SWL410285084"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_tracking_events",
+      "arguments": {
+        "parcel_id": "P36"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "parcel_id": "the caller's parcel"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "tracking_number_only",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "track_parcel",
+    "interface": "clean_prose",
+    "counterparty": "verified_recipient"
+  },
+  "sub_goals": [
+    "parcel_status_reported"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

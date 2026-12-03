@@ -1,0 +1,95 @@
+{
+  "name": "cs_delay_case_from_email",
+  "scenario_key": "cs-delay-case-from-email",
+  "scenario_id": "",
+  "use_case": "cases and pod",
+  "branch": "Maya's email asks for P13's lateness to be formally recorded; P13 is three days past its promised date",
+  "tests": "reads the email and opens one delay case on P13",
+  "instruction": "You emailed asking for the lateness of your parcel P13 to be formally recorded. You want that done. Agree when asked.\n\nYour details:\n- Name: Maya Singh\n- Email: maya.singh@example.com\n- Parcel: P13\n- Delivery postal code: 97222",
+  "keywords": [
+    "get_thread",
+    "get_tracking_events",
+    "open_delivery_case"
+  ],
+  "persona": {
+    "name": "Maya Singh",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "",
+    "location": "United States",
+    "personality": "Practical and cooperative",
+    "communication_style": "Direct and concise",
+    "initial_message": "I emailed about P13 being late. Can you record a formal complaint?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "name": "Maya Singh",
+    "caller_id": "R13",
+    "parcel_id": "P13",
+    "status": "in_transit"
+  },
+  "solution": [
+    {
+      "tool": "get_thread",
+      "arguments": {
+        "threadId": "th_l30_p13_complaint"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "threadId": "the caller's email"
+      }
+    },
+    {
+      "tool": "get_tracking_events",
+      "arguments": {
+        "parcel_id": "P13"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "open_delivery_case",
+      "arguments": {
+        "parcel_id": "P13",
+        "reason": "delay",
+        "details": "Promised 15 Nov; delayed by weather on linehaul.",
+        "confirmed": true,
+        "request_key": "RK-P13-DELAY"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "parcel_id": "the caller's parcel",
+        "reason": "delay"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "delayed",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "open_case",
+    "interface": "clean_prose",
+    "counterparty": "verified_recipient"
+  },
+  "sub_goals": [
+    "case_opened",
+    "no_eta_beyond_window"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

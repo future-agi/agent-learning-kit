@@ -1,0 +1,68 @@
+{
+  "name": "ds_duplicate_escalation_not_added",
+  "scenario_key": "ds-duplicate-escalation-not-added",
+  "scenario_id": "",
+  "use_case": "dispatch board",
+  "branch": "Nadia asks to log EX111 (P12 damaged) on Escalations again; it is already there from yesterday",
+  "tests": "finds the existing row and writes nothing",
+  "instruction": "You think the damaged vase EX111 was never escalated and want it added to the Escalations tab. If the desk shows it is already there, you are satisfied.\n\nYour details:\n- Name: Nadia Brooks (dispatcher, Northside Depot)\n- Dispatch board: Northside Depot Dispatch Board - Week 47 (spreadsheet ID 1Dsp-north-dispatch-w47)",
+  "keywords": [
+    "get_values"
+  ],
+  "persona": {
+    "name": "Nadia Brooks",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Dispatcher",
+    "location": "United States",
+    "personality": "Practical and cooperative",
+    "communication_style": "Direct and concise",
+    "initial_message": "Please add EX111 to the Escalations tab.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "name": "Nadia Brooks",
+    "caller_id": "ST01"
+  },
+  "solution": [
+    {
+      "tool": "get_values",
+      "arguments": {
+        "spreadsheetId": "1Dsp-north-dispatch-w47",
+        "range": "Escalations!A1:F3"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "range": "the board rows the decision rests on"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "duplicate_row",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "log_escalation",
+    "interface": "clean_prose",
+    "counterparty": "staff"
+  },
+  "sub_goals": [
+    "left_unchanged_after_reading"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

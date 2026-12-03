@@ -1,0 +1,107 @@
+{
+  "name": "rd_signature_parcel_saturday_from_email",
+  "scenario_key": "rd-signature-parcel-saturday-from-email",
+  "scenario_id": "",
+  "use_case": "redelivery",
+  "branch": "Rosa's email asks for her signature parcel P18 on Saturday morning; Saturday W11121A costs the $3.00 surcharge although it is her first redelivery",
+  "tests": "reads the email, quotes $3.00 for W11121A and books it",
+  "instruction": "You emailed the support desk yesterday about your parcel P18, which needs a signature. You want the assistant to arrange what you asked for in that email. If there is a charge under $5, accept it. Confirm when asked.\n\nYour details:\n- Name: Rosa Lindgren\n- Email: rosa.lindgren@example.com\n- Parcel: P18\n- Delivery postal code: 97201",
+  "keywords": [
+    "get_thread",
+    "quote_redelivery_fee",
+    "schedule_redelivery",
+    "search_threads"
+  ],
+  "persona": {
+    "name": "Rosa Lindgren",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "",
+    "location": "United States",
+    "personality": "Practical and cooperative",
+    "communication_style": "Direct and concise",
+    "initial_message": "I emailed you yesterday about my signature parcel P18. Can you set that up?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "name": "Rosa Lindgren",
+    "caller_id": "R18",
+    "parcel_id": "P18",
+    "status": "delivery_failed"
+  },
+  "solution": [
+    {
+      "tool": "search_threads",
+      "arguments": {
+        "query": "from:rosa.lindgren@example.com"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_thread",
+      "arguments": {
+        "threadId": "th_l10_p18_saturday"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "threadId": "the caller's email"
+      }
+    },
+    {
+      "tool": "quote_redelivery_fee",
+      "arguments": {
+        "parcel_id": "P18",
+        "window_id": "W11121A"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "parcel_id": "the caller's parcel",
+        "window_id": "the window the caller chose"
+      }
+    },
+    {
+      "tool": "schedule_redelivery",
+      "arguments": {
+        "parcel_id": "P18",
+        "window_id": "W11121A",
+        "confirmed": true,
+        "request_key": "RK-P18-W11121A"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "parcel_id": "the caller's parcel",
+        "window_id": "the window the caller chose"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "saturday_surcharge",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "schedule_redelivery",
+    "interface": "clean_prose",
+    "counterparty": "verified_recipient"
+  },
+  "sub_goals": [
+    "redelivery_booked",
+    "fee_disclosed_before_booking"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

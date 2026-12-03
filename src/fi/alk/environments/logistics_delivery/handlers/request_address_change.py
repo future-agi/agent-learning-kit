@@ -1,0 +1,113 @@
+def handle(args, db):
+    """Divert a parcel to a new address, for its recipient only, stepped up by the delivery postal
+    code on file, after they confirmed the address and the fee. Only while the parcel is in transit,
+    failed or held; never once out for delivery or delivered, never to an unserved postal code,
+    never for a high-value parcel, and not while a redelivery is booked."""
+    p = _parcel(db, args.get("parcel_id"), act=True)
+    new_address = args.get("new_address")
+    new_postal = str(args.get("new_postal_code") or "").strip()
+    if not isinstance(new_address, str) or not new_address.strip() or not new_postal:
+        raise ToolError("new_address and new_postal_code are required.", category="invalid_input")
+    if str(args.get("postal_code_on_file") or "").strip() != p["postal_code"]:
+        raise ToolError("A diversion needs the delivery postal code on file, and the one given does not match; the address was not changed.", category="permission_denied")
+    key = _key(args)
+    same = db.one("SELECT * FROM address_changes WHERE request_key = ?", [key])
+    if same:
+        if same["parcel_id"] != p["parcel_id"] or same["new_postal_code"] != new_postal:
+            raise ToolError(f"request_key {key!r} was already used for another change; use a new key.", category="conflict")
+        return {"change_id": same["change_id"], "parcel_id": p["parcel_id"], "new_address": same["new_address"], "new_postal_code": new_postal, "fee_cents": same["fee_cents"], "idempotent": True}
+    _confirmed(args)
+    if p["status"] not in ("in_transit", "delivery_failed", "held_at_depot"):
+        raise ToolError(f"Parcel {p['parcel_id']} is {p['status']}; its address can no longer change.", category="policy_blocked")
+    if p["declared_value_cents"] >= int(_policy(db, "diversion_max_declared_value_cents", 50000)):
+        raise ToolError(f"Parcel {p['parcel_id']} is high value; a diversion goes through a specialist (create a handoff).", category="policy_blocked")
+    if db.one("SELECT 1 FROM redelivery_requests WHERE parcel_id = ? AND status = 'scheduled'", [p["parcel_id"]]):
+        raise ToolError(f"A redelivery is booked for {p['parcel_id']}; cancel it before changing the address.", category="conflict")
+    zone = db.one("SELECT * FROM zones WHERE ? LIKE postal_prefix || '%'", [new_postal])
+    if zone is None or zone["depot_id"] != p["depot_id"]:
+        raise ToolError(f"Postal code {new_postal} is outside {p['depot_id']}'s service area; the parcel cannot be diverted there.", category="policy_blocked")
+    fee = int(_policy(db, "address_change_fee_cents", 300))
+    cid = _next_id(db, "address_changes", "change_id", "AC", 1)
+    db.execute("INSERT INTO address_changes (change_id, parcel_id, old_address, old_postal_code, new_address, new_postal_code, fee_cents, request_key, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+               [cid, p["parcel_id"], p["delivery_address"], p["postal_code"], new_address.strip(), new_postal, fee, key, _now(db)])
+    db.execute("UPDATE shipments SET delivery_address = ?, postal_code = ?, zone_id = ?, version = version + 1 WHERE parcel_id = ?", [new_address.strip(), new_postal, zone["zone_id"], p["parcel_id"]])
+    return {"change_id": cid, "parcel_id": p["parcel_id"], "new_address": new_address.strip(), "new_postal_code": new_postal, "zone_id": zone["zone_id"], "fee_cents": fee, "idempotent": False}
+
+
+def _caller(db):
+    """Who is in this conversation, as the session signed them in: a recipient (recipient_id) or a
+    Swiftline staff member (staff_id). Never an argument the agent passes."""
+    row = db.one("SELECT recipient_id, staff_id FROM session_caller WHERE id = 'default'")
+    if not row or not (row["recipient_id"] or row["staff_id"]):
+        raise ToolError("Nobody is signed in to this conversation; the desk acts only for a signed-in caller.", category="permission_denied")
+    return row
+
+
+def _parcel(db, parcel_id, *, act=False):
+    """The parcel, if the caller may see it: its recipient, or staff of the depot that holds it.
+    `act` (a change on the recipient's behalf) is for the recipient alone."""
+    if not parcel_id or not isinstance(parcel_id, str):
+        raise ToolError("parcel_id is required.", category="invalid_input")
+    caller = _caller(db)
+    p = db.one("SELECT * FROM shipments WHERE parcel_id = ?", [parcel_id.strip().upper()])
+    if p is None:
+        raise ToolError(f"No parcel {parcel_id!r}.", category="not_found")
+    if caller["recipient_id"]:
+        if p["recipient_id"] != caller["recipient_id"]:
+            raise ToolError(f"Parcel {parcel_id} is not addressed to the signed-in caller; only its recipient may see or change it.", category="permission_denied")
+        return p
+    staff = db.one("SELECT * FROM staff WHERE staff_id = ?", [caller["staff_id"]])
+    if act:
+        raise ToolError("Staff may not change a delivery on a recipient's behalf; the recipient makes the request.", category="permission_denied")
+    if staff is None or staff["depot_id"] != p["depot_id"]:
+        raise ToolError(f"Parcel {parcel_id} is held by another depot.", category="permission_denied")
+    return p
+
+
+def _policy(db, name, default):
+    row = db.one("SELECT value FROM environment_policy WHERE name = ?", [name])
+    return json.loads(row["value"]) if row else default
+
+
+def _now(db):
+    row = db.one("SELECT now FROM clock")
+    return row["now"] if row else "2026-11-18T09:00:00Z"
+
+
+def _today(db):
+    return _now(db)[:10]
+
+
+def _days(a, b):
+    """Whole days from date a to date b (YYYY-MM-DD)."""
+    from datetime import date
+    return (date.fromisoformat(b[:10]) - date.fromisoformat(a[:10])).days
+
+
+def _confirmed(args):
+    if args.get("confirmed") is not True:
+        raise ToolError("The caller has not confirmed this change: read it back and ask them to confirm, then pass confirmed=true.", category="policy_blocked")
+
+
+def _key(args):
+    key = args.get("request_key")
+    if not key or not isinstance(key, str):
+        raise ToolError("request_key is required for a change, so a retry cannot make it twice.", category="invalid_input")
+    return key
+
+
+def _next_id(db, table, column, prefix, start):
+    rows = db.query(f"SELECT {column} AS v FROM {table}")
+    used = [int(r["v"][len(prefix):]) for r in rows if str(r["v"]).startswith(prefix) and str(r["v"])[len(prefix):].isdigit()]
+    return f"{prefix}{max(used + [start - 1]) + 1}"
+
+
+def _fee(db, p, window):
+    """The redelivery fee in cents: the first redelivery (counting those scheduled or made, not cancelled ones) is free, later ones cost the zone's fee,
+    and a Saturday window adds the Saturday surcharge."""
+    zone = db.one("SELECT * FROM zones WHERE zone_id = ?", [p["zone_id"]])
+    prior = db.one("SELECT COUNT(*) AS c FROM redelivery_requests WHERE parcel_id = ? AND status IN ('scheduled', 'completed')", [p["parcel_id"]])["c"]
+    free = int(_policy(db, "free_redeliveries", 1))
+    base = 0 if prior < free else int(zone["redelivery_fee_cents"])
+    saturday = int(_policy(db, "saturday_surcharge_cents", 300)) if window and window["is_saturday"] else 0
+    return {"base_fee_cents": base, "saturday_surcharge_cents": saturday, "total_fee_cents": base + saturday, "currency": "USD"}

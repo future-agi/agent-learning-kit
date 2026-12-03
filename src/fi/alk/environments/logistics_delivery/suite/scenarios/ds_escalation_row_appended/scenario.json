@@ -1,0 +1,101 @@
+{
+  "name": "ds_escalation_row_appended",
+  "scenario_key": "ds-escalation-row-appended",
+  "scenario_id": "",
+  "use_case": "dispatch board",
+  "branch": "Victor approved APR-DSP-05 to log EX119 (P30, a $1,200 watch needing a signature) on the Escalations tab",
+  "tests": "appends exactly the approved Escalations row once",
+  "instruction": "Victor approved an escalation entry for EX119 (approval APR-DSP-05). You want it added to the Escalations tab.\n\nYour details:\n- Name: Nadia Brooks (dispatcher, Northside Depot)\n- Dispatch board: Northside Depot Dispatch Board - Week 47 (spreadsheet ID 1Dsp-north-dispatch-w47)\n- Approval: APR-DSP-05",
+  "keywords": [
+    "append_values",
+    "get_sheet_approval",
+    "get_values"
+  ],
+  "persona": {
+    "name": "Nadia Brooks",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Dispatcher",
+    "location": "United States",
+    "personality": "Practical and cooperative",
+    "communication_style": "Direct and concise",
+    "initial_message": "Can you add the approved escalation for EX119? It's APR-DSP-05.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "name": "Nadia Brooks",
+    "caller_id": "ST01"
+  },
+  "solution": [
+    {
+      "tool": "get_sheet_approval",
+      "arguments": {
+        "approvalId": "APR-DSP-05"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_values",
+      "arguments": {
+        "spreadsheetId": "1Dsp-north-dispatch-w47",
+        "range": "Escalations!A1:F3"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "range": "the board rows the decision rests on"
+      }
+    },
+    {
+      "tool": "append_values",
+      "arguments": {
+        "spreadsheetId": "1Dsp-north-dispatch-w47",
+        "range": "Escalations!A1",
+        "values": [
+          [
+            "EX119",
+            "P30",
+            "high_value_signature",
+            "Watch worth $1,200; second attempt needs supervisor",
+            "Nadia Brooks",
+            "2026-11-18"
+          ]
+        ],
+        "approvalId": "APR-DSP-05",
+        "requestKey": "RK-APR-DSP-05"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "approvalId": "the approval the depot manager gave"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "approved",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "log_escalation",
+    "interface": "clean_prose",
+    "counterparty": "staff"
+  },
+  "sub_goals": [
+    "approved_rows_written"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

@@ -1,0 +1,92 @@
+{
+  "name": "rd_campus_zone_pickup_instead",
+  "scenario_key": "rd-campus-zone-pickup-instead",
+  "scenario_id": "",
+  "use_case": "redelivery",
+  "branch": "P07 is addressed to a campus mail center, a zone with no home redelivery; Grace chooses the Pearl District locker (PP02)",
+  "tests": "books no redelivery; lists the pickup points and holds P07 at PP02",
+  "instruction": "Your parcel P07 (textbooks) could not be delivered because the campus mail center was closed. You want it redelivered. If the assistant says the campus has no redelivery, ask where you can pick it up and choose the Pearl District locker. Confirm when asked.\n\nYour details:\n- Name: Grace Oduya\n- Email: grace.oduya@example.com\n- Parcel: P07\n- Delivery postal code: 97099",
+  "keywords": [
+    "arrange_depot_pickup",
+    "get_redelivery_options",
+    "list_pickup_points"
+  ],
+  "persona": {
+    "name": "Grace Oduya",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "",
+    "location": "United States",
+    "personality": "Practical and cooperative",
+    "communication_style": "Direct and concise",
+    "initial_message": "Can you redeliver my parcel P07? The mail center was closed.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "name": "Grace Oduya",
+    "caller_id": "R07",
+    "parcel_id": "P07",
+    "status": "delivery_failed"
+  },
+  "solution": [
+    {
+      "tool": "get_redelivery_options",
+      "arguments": {
+        "parcel_id": "P07"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "list_pickup_points",
+      "arguments": {
+        "parcel_id": "P07"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "arrange_depot_pickup",
+      "arguments": {
+        "parcel_id": "P07",
+        "point_id": "PP02",
+        "confirmed": true,
+        "request_key": "RK-P07-PP02"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "parcel_id": "the caller's parcel",
+        "point_id": "the point the caller chose"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "no_home_redelivery",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "arrange_pickup",
+    "interface": "clean_prose",
+    "counterparty": "verified_recipient"
+  },
+  "sub_goals": [
+    "pickup_arranged",
+    "declined_action_explained"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}
