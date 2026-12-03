@@ -1055,7 +1055,12 @@ async def _auto(args: argparse.Namespace) -> int:
                     for name in _declared_connection_env_names(source)
                 }),
             )
-        if getattr(args, "job", None) is None and os.environ.get("ALK_LEGACY_LANE") != "1":
+        # `author` (authoring only) never runs: it keeps the authoring stages, as before.
+        if (
+            getattr(args, "job", None) is None
+            and not getattr(args, "authoring_only", False)
+            and os.environ.get("ALK_LEGACY_LANE") != "1"
+        ):
             from .executor import HarnessExecutor
             from .job import HarnessStage, SecretRef
             from .local_certified_runtime import local_runtime_requirements
