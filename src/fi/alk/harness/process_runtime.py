@@ -7921,6 +7921,39 @@ def _load_and_delete_secrets(
     return values, purposes
 
 
+def _recorded_clones(
+    receipt: ProviderProvisionReceipt,
+    context: ProviderContext,
+    spec: ProviderImportSpec,
+) -> ProviderProvisionReceipt | None:
+    """The receipt narrowed to the clones this run created, or None if it has none.
+
+    Only owned resources recorded for this attempt and world are kept. The source
+    agent, and the source response engine a Retell clone was copied from, are
+    never kept, whatever the receipt says about them.
+    """
+    if (
+        receipt.provider is not spec.type
+        or receipt.attempt_id != context.attempt_id
+        or receipt.world_id != context.world_id
+    ):
+        return None
+    sources = {spec.source_target_id}
+    for key in ("source_target_id", "source_response_engine_id"):
+        value = receipt.metadata.get(key)
+        if isinstance(value, str) and value.strip():
+            sources.add(value.strip())
+    owned = [
+        resource
+        for resource in receipt.resources
+        if resource.owned and resource.id.strip() not in sources
+    ]
+    if not owned:
+        return None
+    # A copy, not a new receipt: validating one would refuse a dropped source target.
+    return receipt.model_copy(update={"resources": owned})
+
+
 # --- §4 provision / close: the stateful RuntimeProvider adapter -----------------------------------
 
 
@@ -8765,12 +8798,10 @@ class ProcessRuntimeProvider:
         if spec is None and import_spec is None:
             return
         if world_index in self._provider_receipts:
-            # A rebuilt world gets fresh metadata but keeps its clone, which still sends the
-            # secret it was created with.
-            existing = self._provider_contexts.get(world_index)
-            if existing is not None and existing.tool_secret:
-                key = request_binding.SECRET_METADATA_KEY
-                runtime.metadata[key] = existing.tool_secret
+            # A rebuilt world gets fresh metadata but keeps its clone, which still
+            # sends the secret it was created with: both are read back from the
+            # stored receipt, so the world never falls back to the source agent.
+            self._publish_provider_target(world_index, runtime)
             return
         if self._context is None or self._manifest is None:
             raise ProcessRuntimeError(
@@ -8886,8 +8917,7 @@ class ProcessRuntimeProvider:
             ) from exc
         self._provider_receipts[world_index] = receipt
         self._provider_contexts[world_index] = context
-        runtime.metadata["provider_target_id"] = receipt.target.id
-        runtime.metadata["provider_target_kind"] = receipt.target.kind
+        self._publish_provider_target(world_index, runtime)
 
     def _ensure_imported_provider_target(
         self,
@@ -8942,13 +8972,52 @@ class ProcessRuntimeProvider:
                 str(exc),
                 domain=FailureDomain.ENVIRONMENT,
             ) from exc
+        # Stored the moment the clone exists, before anything calls it, with the
+        # agent it was copied from: a rebuild reads the clone back from here, and
+        # cleanup never deletes that source agent.
+        metadata = {**receipt.metadata, "source_target_id": spec.source_target_id}
+        receipt = receipt.model_copy(update={"metadata": metadata})
         self._provider_receipts[world_index] = receipt
         self._provider_contexts[world_index] = context
-        runtime.metadata["provider_target_id"] = receipt.target.id
+        self._publish_provider_target(world_index, runtime)
+
+    def _publish_provider_target(
+        self, world_index: int, runtime: EnvironmentRuntime
+    ) -> None:
+        """Put the world's recorded provider target on its runtime metadata.
+
+        Read from the stored receipt, never from the job's config: a world rebuilt
+        mid-run starts with fresh metadata, and must keep calling the clone made for
+        it rather than the source agent that clone was copied from.
+        """
+        receipt = self._provider_receipts.get(world_index)
+        context = self._provider_contexts.get(world_index)
+        import_spec = self._provider_import_spec()
+        source_id = import_spec.source_target_id if import_spec is not None else None
+        target_id = receipt.target.id.strip() if receipt is not None else ""
+        if receipt is None or context is None or not target_id:
+            raise ProcessRuntimeError(
+                "provider_import" if import_spec is not None else "provider_lifecycle",
+                "spawn_failed",
+                f"provider_clone_unavailable: world {world_index} has no recorded "
+                "provider target",
+                domain=FailureDomain.ENVIRONMENT,
+            )
+        if source_id is not None and target_id == source_id:
+            raise ProcessRuntimeError(
+                "provider_import",
+                "spawn_failed",
+                f"provider_clone_unavailable: world {world_index} recorded the "
+                "source agent as its clone",
+                domain=FailureDomain.ENVIRONMENT,
+            )
+        runtime.metadata["provider_target_id"] = target_id
         runtime.metadata["provider_target_kind"] = receipt.target.kind
-        runtime.metadata["provider_import_source_target_id"] = spec.source_target_id
-        if tool_secret is not None:
-            runtime.metadata[request_binding.SECRET_METADATA_KEY] = tool_secret
+        if source_id is not None:
+            runtime.metadata["provider_import_source_target_id"] = source_id
+        if context.tool_secret:
+            key = request_binding.SECRET_METADATA_KEY
+            runtime.metadata[key] = context.tool_secret
 
     def _lifecycle_user(
         self, process: SourceProcess, lifecycle_directory: Path
@@ -8982,15 +9051,28 @@ class ProcessRuntimeProvider:
         spec = self._provider_spec()
         import_spec = self._provider_import_spec()
         if receipt is None or context is None or self._context is None:
+            if spec is not None or import_spec is not None:
+                logger.warning(
+                    "provider cleanup skipped for world %s: no recorded clone",
+                    world_index,
+                )
             return
         if import_spec is not None:
+            clones = _recorded_clones(receipt, context, import_spec)
+            if clones is None:
+                logger.warning(
+                    "provider cleanup skipped for world %s: the receipt records no "
+                    "clone made by this run",
+                    world_index,
+                )
+                return
             secret_name = (
                 "VAPI_API_KEY" if import_spec.type.value == "vapi" else "RETELL_API_KEY"
             )
             try:
                 destroy_imported_target(
                     import_spec,
-                    receipt=receipt,
+                    receipt=clones,
                     api_key=self._secret_values.get(secret_name, ""),
                 )
             except ProviderImportError as exc:
@@ -9437,7 +9519,28 @@ class ProcessRuntimeProvider:
         healthy_now = _poll_runtime_health(
             self._manifest, current, prober=self._context.prober
         )
-        current.state = RuntimeState.READY if healthy_now else RuntimeState.UNHEALTHY
+        # READY is set last, once the world names its provider clone (when the bundle
+        # declares one): a raise on the way leaves it UNHEALTHY, never READY.
+        current.state = RuntimeState.UNHEALTHY
+        if not healthy_now:
+            return
+        if world_index in self._provider_receipts:
+            # A world that comes back READY here keeps calling its recorded clone.
+            self._publish_provider_target(world_index, current)
+        elif (
+            self._provider_spec() is not None
+            or self._provider_import_spec() is not None
+        ):
+            # No clone was ever made for this world: its provision ended unhealthy,
+            # and only provision() makes one. The world stays out of the pool, so
+            # the scheduler's next provision() rebuilds it and makes the clone.
+            logger.warning(
+                "world %s left unhealthy after reset: it has no provider clone yet; "
+                "the next provision makes one",
+                world_index,
+            )
+            return
+        current.state = RuntimeState.READY
 
     async def clone_world_database(
         self, runtime: EnvironmentRuntime, name: str

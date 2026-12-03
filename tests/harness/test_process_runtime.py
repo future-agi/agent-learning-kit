@@ -6461,6 +6461,272 @@ def test_provider_import_is_cloned_after_readiness_and_destroyed_from_receipt(
     ]
 
 
+def _import_provider(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    calls: list[tuple[str, Any]],
+    *,
+    target_id: str = "cloned-assistant",
+    also_owned: tuple[str, ...] = (),
+) -> tuple[Any, Any, Path, Path]:
+    """A request-bound world importing `source-assistant`. The fake clone records
+    `target_id` and `also_owned` as owned; the fake cleanup records the ids it is
+    given to delete."""
+
+    def clone(spec, *, context, api_key):
+        calls.append(("clone", spec.source_target_id))
+        return ProviderProvisionReceipt(
+            schema_version="1",
+            provider="vapi",
+            attempt_id=context.attempt_id,
+            world_id=context.world_id,
+            target=ProviderTarget(kind="assistant", id=target_id),
+            resources=[
+                ProviderResource(kind="assistant", id=one, owned=True)
+                for one in (target_id, *also_owned)
+            ],
+            cleanup=ProviderCleanupReceipt(idempotency_key=context.idempotency_key),
+        )
+
+    def destroy(spec, *, receipt, api_key):
+        calls.append(("destroy", [resource.id for resource in receipt.resources]))
+
+    monkeypatch.setattr(pr, "clone_provider_target", clone)
+    monkeypatch.setattr(pr, "destroy_imported_target", destroy)
+    manifest = _manifest(
+        lambda body: {
+            **body,
+            "metadata": {
+                "provider_import": {
+                    "type": "vapi",
+                    "source_target_id": "source-assistant",
+                    "public_capability": "tools",
+                    "request_binding": True,
+                    "admission": "per_tool",
+                }
+            },
+        }
+    )
+    source, bundle_dir = _provision_dirs(tmp_path)
+    secrets_path = tmp_path / "secrets.json"
+    secrets_path.write_text(
+        json.dumps({"VAPI_API_KEY": "test-secret"}), encoding="utf-8"
+    )
+    provider = _sql_spy_provider(
+        secrets_path=secrets_path,
+        secret_purpose_map={"VAPI_API_KEY": "target_provider"},
+        public_url_resolver=lambda port, _ttl: f"https://signed.example/{port}",
+    )
+    return provider, manifest, source, bundle_dir
+
+
+def test_a_world_rebuilt_mid_run_keeps_calling_its_recorded_clone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[tuple[str, Any]] = []
+    provider, manifest, source, bundle_dir = _import_provider(
+        tmp_path, monkeypatch, calls
+    )
+    (runtime,) = _provision_one(provider, manifest, source, bundle_dir, tmp_path)
+    secret_key = pr.request_binding.SECRET_METADATA_KEY
+    secret = runtime.metadata[secret_key]
+    first_runtime_id = runtime.runtime_id
+    runtime.state = pr.RuntimeState.UNHEALTHY
+
+    (rebuilt,) = _provision_one(provider, manifest, source, bundle_dir, tmp_path)
+
+    # The rebuild replaced the world's metadata; the clone is read back from the
+    # receipt, never made again and never swapped for the source agent.
+    assert rebuilt is runtime
+    assert rebuilt.runtime_id != first_runtime_id
+    assert rebuilt.metadata["provider_target_id"] == "cloned-assistant"
+    assert rebuilt.metadata["provider_target_kind"] == "assistant"
+    assert rebuilt.metadata["provider_import_source_target_id"] == "source-assistant"
+    assert rebuilt.metadata[secret_key] == secret
+    assert calls == [("clone", "source-assistant")]
+    asyncio.run(provider.close(work_directory=tmp_path))
+    assert calls[-1] == ("destroy", ["cloned-assistant"])
+
+
+_PROVIDER_KEYS = (
+    "provider_target_id",
+    "provider_target_kind",
+    "provider_import_source_target_id",
+    pr.request_binding.SECRET_METADATA_KEY,
+)
+
+
+def test_a_world_brought_back_by_reset_keeps_calling_its_recorded_clone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[tuple[str, Any]] = []
+    provider, manifest, source, bundle_dir = _import_provider(
+        tmp_path, monkeypatch, calls
+    )
+    (runtime,) = _provision_one(provider, manifest, source, bundle_dir, tmp_path)
+    secret_key = pr.request_binding.SECRET_METADATA_KEY
+    secret = runtime.metadata[secret_key]
+    first_runtime_id = runtime.runtime_id
+    runtime.state = pr.RuntimeState.UNHEALTHY
+    # The rebuild's readiness poll times out, so provision() leaves the world
+    # unhealthy with fresh metadata and does not put the clone back on it.
+    with monkeypatch.context() as patch:
+        patch.setattr(pr, "_poll_runtime_health", lambda *a, **k: False)
+        _provision_one(provider, manifest, source, bundle_dir, tmp_path)
+    assert runtime.state is pr.RuntimeState.UNHEALTHY
+    assert runtime.runtime_id != first_runtime_id
+    assert not any(key in runtime.metadata for key in _PROVIDER_KEYS)
+
+    asyncio.run(provider.reset(runtime, work_directory=tmp_path))
+
+    assert runtime.state is pr.RuntimeState.READY
+    assert runtime.metadata["provider_target_id"] == "cloned-assistant"
+    assert runtime.metadata["provider_target_kind"] == "assistant"
+    assert runtime.metadata["provider_import_source_target_id"] == "source-assistant"
+    assert runtime.metadata[secret_key] == secret
+    assert calls == [("clone", "source-assistant")]
+    asyncio.run(provider.close(work_directory=tmp_path))
+    assert calls[-1] == ("destroy", ["cloned-assistant"])
+
+
+def test_reset_keeps_a_world_without_a_clone_out_of_the_pool_until_provision(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    calls: list[tuple[str, Any]] = []
+    provider, manifest, source, bundle_dir = _import_provider(
+        tmp_path, monkeypatch, calls
+    )
+    # The first readiness poll times out: the world is unhealthy and no clone is made.
+    with monkeypatch.context() as patch:
+        patch.setattr(pr, "_poll_runtime_health", lambda *a, **k: False)
+        (runtime,) = _provision_one(provider, manifest, source, bundle_dir, tmp_path)
+    assert runtime.state is pr.RuntimeState.UNHEALTHY
+    assert calls == []
+
+    asyncio.run(provider.reset(runtime, work_directory=tmp_path))
+
+    # Healthy again, but with no clone it never comes back READY.
+    assert runtime.state is pr.RuntimeState.UNHEALTHY
+    assert not any(key in runtime.metadata for key in _PROVIDER_KEYS)
+    assert calls == []
+    assert "world 0 left unhealthy after reset" in caplog.text
+
+    (rebuilt,) = _provision_one(provider, manifest, source, bundle_dir, tmp_path)
+
+    assert rebuilt is runtime
+    assert runtime.state is pr.RuntimeState.READY
+    assert runtime.metadata["provider_target_id"] == "cloned-assistant"
+    assert calls == [("clone", "source-assistant")]
+    asyncio.run(provider.close(work_directory=tmp_path))
+
+
+def test_the_clone_receipt_is_stored_before_the_world_first_uses_the_clone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[tuple[str, Any]] = []
+    provider, manifest, source, bundle_dir = _import_provider(
+        tmp_path, monkeypatch, calls
+    )
+    publish = provider._publish_provider_target
+    seen: list[tuple[str, Any, Any]] = []
+
+    def publish_after_reading_the_store(world_index, runtime):
+        receipt = provider._provider_receipts[world_index]
+        seen.append(
+            (
+                receipt.target.id,
+                receipt.metadata["source_target_id"],
+                runtime.metadata.get("provider_target_id"),
+            )
+        )
+        publish(world_index, runtime)
+
+    monkeypatch.setattr(
+        provider, "_publish_provider_target", publish_after_reading_the_store
+    )
+
+    (runtime,) = _provision_one(provider, manifest, source, bundle_dir, tmp_path)
+
+    # Stored with its source while the world did not yet name any provider target.
+    assert seen == [("cloned-assistant", "source-assistant", None)]
+    assert runtime.metadata["provider_target_id"] == "cloned-assistant"
+    asyncio.run(provider.close(work_directory=tmp_path))
+
+
+def test_cleanup_deletes_only_the_clones_the_receipt_records_never_the_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[tuple[str, Any]] = []
+    provider, manifest, source, bundle_dir = _import_provider(
+        tmp_path, monkeypatch, calls, also_owned=("source-assistant", "cloned-tool")
+    )
+    _provision_one(provider, manifest, source, bundle_dir, tmp_path)
+
+    asyncio.run(provider.close(work_directory=tmp_path))
+
+    assert calls == [
+        ("clone", "source-assistant"),
+        ("destroy", ["cloned-assistant", "cloned-tool"]),
+    ]
+
+
+def test_a_clone_that_is_the_source_agent_fails_and_is_never_deleted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[tuple[str, Any]] = []
+    provider, manifest, source, bundle_dir = _import_provider(
+        tmp_path, monkeypatch, calls, target_id="source-assistant"
+    )
+
+    with pytest.raises(pr.ProcessRuntimeError, match="provider_clone_unavailable"):
+        _provision_one(provider, manifest, source, bundle_dir, tmp_path)
+
+    assert "provider_target_id" not in provider._runtimes[0].metadata
+    asyncio.run(provider.close(work_directory=tmp_path))
+    assert calls == [("clone", "source-assistant")]
+
+
+def test_cleanup_without_a_recorded_clone_deletes_nothing_and_says_so(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    calls: list[tuple[str, Any]] = []
+    provider, manifest, source, bundle_dir = _import_provider(
+        tmp_path, monkeypatch, calls
+    )
+    _provision_one(provider, manifest, source, bundle_dir, tmp_path)
+    provider._provider_receipts.clear()
+
+    provider._teardown_world(0)
+
+    assert calls == [("clone", "source-assistant")]
+    assert "provider cleanup skipped for world 0: no recorded clone" in caplog.text
+    asyncio.run(provider.close(work_directory=tmp_path))
+
+
+def test_cleanup_of_a_receipt_from_another_world_deletes_nothing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    calls: list[tuple[str, Any]] = []
+    provider, manifest, source, bundle_dir = _import_provider(
+        tmp_path, monkeypatch, calls
+    )
+    _provision_one(provider, manifest, source, bundle_dir, tmp_path)
+    receipt = provider._provider_receipts[0]
+    provider._provider_receipts[0] = receipt.model_copy(update={"world_id": "7"})
+
+    provider._teardown_world(0)
+
+    assert calls == [("clone", "source-assistant")]
+    assert "records no clone made by this run" in caplog.text
+    asyncio.run(provider.close(work_directory=tmp_path))
+
+
 def test_provision_fixed_port_at_w1_records_no_degrade(tmp_path: Path) -> None:
     """`fixed_port` forces `effective_instances=1` regardless of `instances` —
     at `instances=1` that's not a degrade, since requested==effective already. A prior bug copied
