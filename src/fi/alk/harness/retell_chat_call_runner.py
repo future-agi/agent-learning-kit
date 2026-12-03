@@ -31,7 +31,9 @@ from .call_runner import (
     _find_postgres_endpoint,
     _served_tools,
     _upload_tool_trace,
+    expects_provider_clone,
     graded_calls,
+    provider_clone_id,
 )
 from .chat_call_runner import (
     HostedChatTarget,
@@ -340,11 +342,12 @@ class RetellChatCallRunner:
             raise CallAborted(
                 "chat_contract_unavailable: bundle/contract.json is absent"
             )
-        agent_id = str(
-            runtime.metadata.get("provider_target_id")
-            or self._context.job.agent.config.get("agent_id")
-            or ""
-        ).strip()
+        # A world with its own copy of the agent chats with that copy only: the
+        # agent_id in the job's config is the source it was copied from.
+        if expects_provider_clone(self._context, runtime):
+            agent_id = provider_clone_id(self._context, runtime)
+        else:
+            agent_id = str(self._context.job.agent.config.get("agent_id") or "").strip()
         api_key = self._context.target_provider_secret_values.get(
             RETELL_API_KEY_ALIAS, ""
         )

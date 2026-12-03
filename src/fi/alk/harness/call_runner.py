@@ -1183,6 +1183,69 @@ def _bundle_binds_requests(bundle_dir: Path) -> bool:
     return isinstance(spec, dict) and spec.get("request_binding") is True
 
 
+def _bundle_provisions_target(bundle_dir: Path) -> bool:
+    try:
+        manifest = json.loads((bundle_dir / "manifest.json").read_text())
+    except (OSError, ValueError):
+        return False
+    metadata = manifest.get("metadata") if isinstance(manifest, dict) else None
+    return isinstance(metadata, dict) and any(
+        isinstance(metadata.get(key), dict)
+        for key in ("provider_import", "provider_lifecycle")
+    )
+
+
+def expects_provider_clone(
+    context: CallRunnerContext, runtime: EnvironmentRuntime
+) -> bool:
+    """Whether this world calls its own copy of the provider agent.
+
+    The job's mode says so for a run that imports or provisions its target; a
+    release bundle declares its import in its manifest whatever the job's mode;
+    and a world that names a provider target was given one by its provisioning.
+    """
+    if context.job.agent.mode in {
+        ProviderExecutionMode.ENVIRONMENT_BACKED,
+        ProviderExecutionMode.PROVIDER_IMPORT,
+    }:
+        return True
+    if any(
+        runtime.metadata.get(key)
+        for key in ("provider_target_id", "provider_import_source_target_id")
+    ):
+        return True
+    return _bundle_provisions_target(context.bundle_dir)
+
+
+def provider_clone_id(context: CallRunnerContext, runtime: EnvironmentRuntime) -> str:
+    """The id of the world's own copy of the provider agent.
+
+    Raises `CallAborted` before any provider call when the world records none, or
+    records the source agent: the agent named in the job's config is the original
+    the copy was made from, and a trial never calls it in the copy's place.
+    """
+    value = runtime.metadata.get("provider_target_id")
+    clone_id = value.strip() if isinstance(value, str) else ""
+    if not clone_id:
+        raise CallAborted(
+            "provider_clone_unavailable: the world records no copy of the provider "
+            "agent, and the source agent is never called in its place"
+        )
+    recorded_source = runtime.metadata.get("provider_import_source_target_id")
+    sources = {
+        str(context.job.agent.config.get(key) or "").strip()
+        for key in ("assistant_id", "agent_id")
+    }
+    if isinstance(recorded_source, str):
+        sources.add(recorded_source.strip())
+    if clone_id in sources - {""}:
+        raise CallAborted(
+            "provider_clone_unavailable: the world records the source agent as "
+            "its copy, and the source agent is never called"
+        )
+    return clone_id
+
+
 def _bind_call(
     context: CallRunnerContext, runtime: EnvironmentRuntime, scenario_key: str
 ) -> _RequestBinding | None:
@@ -5546,23 +5609,15 @@ class CallRunnerImpl:
             connector
         )
         provider_target_id: str | None = None
-        if provider_target_key and self._context.job.agent.mode in {
-            None,
-            ProviderExecutionMode.CONNECT_ONLY,
-        }:
+        # A phone dial reaches the number, never a provider agent id.
+        dials_phone = bool(self._context.job.agent.config.get("phone_number"))
+        if provider_target_key and expects_provider_clone(self._context, runtime):
+            if not dials_phone:
+                provider_target_id = provider_clone_id(self._context, runtime)
+        elif provider_target_key:
             provider_target_id = str(
                 self._context.job.agent.config.get(provider_target_key) or ""
             ).strip()
-        if provider_target_key and self._context.job.agent.mode not in {
-            None,
-            ProviderExecutionMode.CONNECT_ONLY,
-        }:
-            dynamic_target = runtime.metadata.get("provider_target_id")
-            provider_target_id = (
-                dynamic_target.strip()
-                if isinstance(dynamic_target, str) and dynamic_target.strip()
-                else None
-            )
 
         binding = _bind_call(self._context, runtime, scenario.scenario_key)
         # Off the event loop: choosing the caller's voice may ask Cartesia over HTTP.

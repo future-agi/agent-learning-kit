@@ -21,7 +21,8 @@ from test_world_call_transactions import pg_world  # noqa: F401 - a fixture
 from fi.alk.harness import retell_chat_call_runner as retell
 from fi.alk.harness import chat_call_runner as chat
 from fi.alk.harness.chat_call_runner import HostedChatTarget
-from fi.alk.harness.hosted_scheduler import CallCancelled
+from fi.alk.harness.hosted_scheduler import CallAborted, CallCancelled
+from fi.alk.harness.job import ProviderExecutionMode
 from fi.alk.harness.process_runtime import EnvironmentRuntime, RuntimeState
 from fi.alk.harness.retell_chat_call_runner import (
     RetellChatEnded,
@@ -301,6 +302,83 @@ def test_retell_chat_uses_authored_scenario_document_for_selected_trial(
 
     assert looked_up == ["one"]
     assert outcome.messages[-1]["content"] == "Your account is active."
+
+
+def _imported_retell_chat(tmp_path, monkeypatch):
+    """A Retell chat runner for a job that imports `source-agent` into each world,
+    and the agent ids it opened chats with."""
+    base = _context(tmp_path)
+    agent = base.job.agent.model_copy(
+        update={
+            "mode": ProviderExecutionMode.PROVIDER_IMPORT,
+            "config": {"agent_id": "source-agent"},
+        }
+    )
+    context = replace(base, job=base.job.model_copy(update={"agent": agent}))
+    opened: list[str] = []
+
+    class Wrapper:
+        def __init__(self, **kwargs):
+            opened.append(kwargs["agent_id"])
+
+        async def call(self, _input):
+            return AgentResponse(content="Your account is active.")
+
+        async def aclose(self):
+            return
+
+    monkeypatch.setattr(retell, "RetellChatWrapper", Wrapper)
+    monkeypatch.setattr(retell, "tool_world", lambda *_args: _ToolWorld())
+    monkeypatch.setattr(retell, "_drive_conversation", _single_exchange)
+    return retell.RetellChatCallRunner(_Adapter(), context), opened
+
+
+def _rebuilt_world(metadata: dict[str, Any]) -> EnvironmentRuntime:
+    return EnvironmentRuntime(
+        runtime_id="runtime-2",
+        world_index=0,
+        bundle_digest="sha256:" + "a" * 64,
+        state=RuntimeState.READY,
+        metadata=metadata,
+    )
+
+
+_TRIAL = SimpleNamespace(
+    scenario_key="one", source_scenario_key="one", scenario_id="scenario-1"
+)
+
+
+def test_a_rebuilt_world_with_its_clone_chats_with_the_clone(
+    tmp_path, monkeypatch
+) -> None:
+    runner, opened = _imported_retell_chat(tmp_path, monkeypatch)
+    world = _rebuilt_world(
+        {
+            "provider_target_id": "cloned-agent",
+            "provider_import_source_target_id": "source-agent",
+        }
+    )
+
+    outcome = asyncio.run(runner.run(_TRIAL, world))
+
+    assert opened == ["cloned-agent"]
+    assert outcome.messages[-1]["content"] == "Your account is active."
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [{}, {"provider_target_id": "source-agent"}],
+    ids=["rebuilt-without-clone", "source-as-clone"],
+)
+def test_a_world_without_its_clone_fails_the_trial_and_never_calls_the_source(
+    tmp_path, monkeypatch, metadata
+) -> None:
+    runner, opened = _imported_retell_chat(tmp_path, monkeypatch)
+
+    with pytest.raises(CallAborted, match="provider_clone_unavailable"):
+        asyncio.run(runner.run(_TRIAL, _rebuilt_world(metadata)))
+
+    assert opened == []
 
 
 def _bound_run(tmp_path, monkeypatch, read_trace, reported=("find_orders",)):
