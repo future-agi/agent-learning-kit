@@ -475,9 +475,13 @@ def _checked_against_source(
                             "fewer than 16 letters"
                         )
             stage_ended("prompt_copy", "model")
-            # Where the model's path resolved, so the check made again below costs no lookups.
+            # Where the model's path resolved and its file's syntax tree, so the check made again
+            # below costs no lookups and no parse.
             resolved_paths: dict[str, Path | None] = {}
-            if cited := model_problems(contract, source_root, resolved_paths=resolved_paths):
+            trees: dict = {}
+            if cited := model_problems(
+                contract, source_root, resolved_paths=resolved_paths, trees=trees
+            ):
                 model = contract.model
                 setting = model.setting.strip() if model is not None else ""
                 # Refused twice: the reader said the model comes from a setting, so the name is
@@ -496,6 +500,7 @@ def _checked_against_source(
                             source_root,
                             beside=refused_name,
                             resolved_paths=resolved_paths,
+                            trees=trees,
                         ):
                             contract.model = None
                     else:

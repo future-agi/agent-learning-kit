@@ -5,6 +5,14 @@ All notable release changes for Agent Learning Kit are tracked here.
 ## Unreleased
 
 - The platform's review of a Build from scratch design can send the person's changes with their approval. The design question offers `design_edits` (the proposal's digest, the editable sections and a 2000 character rule limit); an approve answer carrying `design_edits` removes or rewords items by section and index, applied in full or refused in full on a stale digest or a bad change. The builder is told what was removed or reworded and to drop what depended on it, the summary included. On a design built from reviewed sources, a rule or record an approved source case rests on cannot be removed or reworded (`design_edit_source_locked`): it changes in the source review. When changes are refused, the `question_answered` event carries `design_edits_refused` (`code` and `message`) so the platform can tell the person why. Plain answers behave as before.
+- In cloud chat simulations, the agent's own earlier replies reach it as `assistant` messages again. From the
+  second turn on, every message in `AgentInput.messages` had the role `user`, so wrappers that forward the
+  history sent the model a conversation with no assistant turns, and that conversation was the one graded.
+  A turn where the simulated customer said nothing now ends the call with a status ("completed" after at
+  least one answer, else "failed") instead of leaving it ongoing until the platform timed it out.
+- Each trial now reads only its own tool calls from the agent's tool-call trace, also when per-user isolation keeps
+  the harness from removing that trace between trials. Before, every trial after the first in a world read the
+  earlier trials' calls too, counted them against its own door rows, and was graded unmeasured.
 - The contract's `model` takes a `setting`: the environment variable the code reads the model from
   (`OPENAI_MODEL` in `os.getenv("OPENAI_MODEL", "gpt-4o")` or `process.env.OPENAI_MODEL ?? "gpt-4o"`),
   with `name` then only the default written for it. The save checks that the cited statement reads
@@ -14,6 +22,9 @@ All notable release changes for Agent Learning Kit are tracked here.
   `extension.model_source` (`setting`, `path`, `line`), so the platform can say where the model is
   set instead of showing the default as the model in use. A model with no setting is stored as
   before, with the same setup hash.
+- The model check no longer takes a plain word a Python call gives to `metavar=` for an environment
+  variable: the default of `p.add_argument("--model", metavar="MODEL", default="gpt-4o")` is recorded
+  as the model, with no setting.
 - A voice agent's built-in suite evals now send `agent_prompt` only when the contract save copied the
   agent's instructions whole (the new `system_prompt_copied`): the lines the reading named in the
   source, as written, or a provider agent's whole prompt from its own definition. The provider's

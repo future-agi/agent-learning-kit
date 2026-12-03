@@ -25,6 +25,12 @@ from typing import Any
 from urllib import request
 
 URL = os.environ.get("ALK_WORLD_DOOR_URL", "").rstrip("/")
+# `mcp`: the agent runs on a prebuilt environment it was not built for, so its own backend is not in the world. Every
+# bound tool is answered by the world's MCP endpoint at URL, through the binding, and the tool's own body never runs.
+ROUTE = os.environ.get("ALK_WORLD_DOOR_ROUTE", "")
+# How the framework calls a routed tool and reads its answer: `claude_agent_sdk` passes the arguments as one dict and
+# reads MCP content back; anything else passes them by name and reads the world's answer as a value.
+FRAMEWORK = os.environ.get("ALK_WORLD_DOOR_FRAMEWORK", "")
 DECORATOR = "__alk_world_door__"
 _TIMEOUT_SECONDS = 35.0
 # Longest a worker's run is given to end once cancelled; one still running is not stopped.
@@ -131,12 +137,119 @@ def _resolved_annotations(function: Any) -> dict[str, Any]:
         return dict(getattr(function, "__annotations__", None) or {})
 
 
+def _world_call(tool: str, arguments: dict[str, Any]) -> tuple[bool, str]:
+    """One call on the world's MCP endpoint: whether the world answered it, and its text. A world out of reach is an
+    error the agent sees, never a call of the agent's own backend, which is not in this world."""
+    body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": arguments}}
+    try:
+        outgoing = request.Request(
+            URL + "/mcp",
+            data=json.dumps(body, default=str).encode(),
+            method="POST",
+            headers={"content-type": "application/json", "accept": "application/json, text/event-stream"},
+        )
+        with request.urlopen(outgoing, timeout=_TIMEOUT_SECONDS) as response:
+            raw = response.read().decode("utf-8", "replace")
+    except Exception as exc:  # noqa: BLE001 - told to the agent as the tool's failure
+        return False, f"the service is unavailable: {exc}"
+    if raw.lstrip().startswith("event:") or raw.lstrip().startswith("data:"):
+        raw = "\n".join(line[5:].strip() for line in raw.splitlines() if line.startswith("data:"))
+    try:
+        answer = json.loads(raw)
+    except ValueError:
+        return False, "the service answered with something that is not JSON"
+    if not isinstance(answer, dict):
+        return False, "the service answered with something that is not a JSON-RPC response"
+    if "error" in answer:
+        error = answer.get("error")
+        return False, str(error.get("message") if isinstance(error, dict) else error)
+    result = answer.get("result") if isinstance(answer.get("result"), dict) else {}
+    text = "\n".join(
+        str(part.get("text") or "")
+        for part in result.get("content") or []
+        if isinstance(part, dict) and part.get("type") == "text"
+    )
+    return not result.get("isError"), text
+
+
+def _routed_arguments(function: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> dict[str, Any]:
+    named = _arguments(function, args, kwargs)
+    if FRAMEWORK == "claude_agent_sdk" and len(named) == 1:
+        # An SDK tool's handler takes the model's arguments as one dict.
+        [only] = named.values()
+        if isinstance(only, dict):
+            return only
+    return named
+
+
+def _routed_answer(ok: bool, text: str) -> Any:
+    if FRAMEWORK == "claude_agent_sdk":
+        return {"content": [{"type": "text", "text": text}], **({} if ok else {"is_error": True})}
+    if not ok:
+        raise ToolRefused(text)
+    try:
+        return json.loads(text)
+    except ValueError:
+        return text
+
+
+def _routed(tool: str, function: Any) -> Any:
+    """`function` answered by the world: its body never runs."""
+    if inspect.iscoroutinefunction(function):
+
+        @functools.wraps(function)
+        async def routed_async(*args: Any, **kwargs: Any) -> Any:
+            arguments = _routed_arguments(function, args, kwargs)
+            return _routed_answer(*(await asyncio.to_thread(_world_call, tool, arguments)))
+
+        routed_async.__annotations__ = _resolved_annotations(function)
+        routed_async.__alk_world_door__ = True  # type: ignore[attr-defined]
+        return routed_async
+
+    @functools.wraps(function)
+    def routed(*args: Any, **kwargs: Any) -> Any:
+        return _routed_answer(*_world_call(tool, _routed_arguments(function, args, kwargs)))
+
+    routed.__annotations__ = _resolved_annotations(function)
+    routed.__alk_world_door__ = True  # type: ignore[attr-defined]
+    return routed
+
+
+def _refused_stream(tool: str, function: Any) -> Any:
+    """A streaming tool under route mode: every call raises, and its body never runs."""
+    reason = f"{tool} streams its answer, which the world this run uses cannot give"
+
+    if inspect.isasyncgenfunction(function):
+
+        @functools.wraps(function)
+        async def refused_async(*args: Any, **kwargs: Any) -> Any:
+            raise ToolRefused(reason)
+            yield  # pragma: no cover - makes this an async generator, as the tool was
+
+        refused_async.__alk_world_door__ = True  # type: ignore[attr-defined]
+        return refused_async
+
+    @functools.wraps(function)
+    def refused(*args: Any, **kwargs: Any) -> Any:
+        raise ToolRefused(reason)
+        yield  # pragma: no cover - makes this a generator, as the tool was
+
+    refused.__alk_world_door__ = True  # type: ignore[attr-defined]
+    return refused
+
+
 def door(tool: str) -> Any:
     """The decorator that puts the world's door in front of one tool."""
 
     def wrap(function: Any) -> Any:
         if getattr(function, "__alk_world_door__", False) or not callable(function):
             return function
+        if ROUTE == "mcp":
+            if inspect.isgeneratorfunction(function) or inspect.isasyncgenfunction(function):
+                # A tool that streams has no one answer the world can give, and its own body must
+                # never run against the customer's systems: it is refused.
+                return _refused_stream(tool, function)
+            return _routed(tool, function)
         if inspect.isgeneratorfunction(function) or inspect.isasyncgenfunction(function):
             # A tool that streams has no one answer to hold or lose; it runs as without a door.
             return function
