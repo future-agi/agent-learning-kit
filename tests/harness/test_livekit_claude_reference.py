@@ -449,6 +449,9 @@ def test_requirements_and_python_version_are_pinned() -> None:
     assert_pins(
         EXAMPLE,
         [
+            # The plugin's own range: the SDK from 1.0 builds on another HTTP library
+            # than the httpx client the plugin hands it.
+            "anthropic>=0.41,<1",
             "livekit-agents==1.8.3",
             "livekit-plugins-anthropic==1.8.3",
             "livekit-plugins-cartesia==1.8.3",

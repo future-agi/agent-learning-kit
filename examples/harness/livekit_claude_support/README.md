@@ -51,6 +51,11 @@ don't go through a model gateway.
 
 Install with `pip install -r requirements.txt` on Python 3.12.
 
+The Anthropic SDK is pinned to `>=0.41,<1`, the range livekit-plugins-anthropic 1.8.3 itself
+asks for. The plugin hands the SDK an `httpx.AsyncClient`, and the SDK from 1.0 on is built on
+a different HTTP library, so a newer SDK would fail every call as it starts. The pin makes
+that limit visible here, not only inside the plugin's metadata.
+
 ## Known limits
 
 - A call end to end needs all three providers' keys. Reading the agent doesn't need any of
