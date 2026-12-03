@@ -151,6 +151,18 @@ def recited_sources(scenario: Scenario, contract: RuleSource | None) -> list[dic
     return out if changed else None
 
 
+_DOCUMENT_TEXTS: dict[str, str | None] = {}
+
+
+def _document_text(path: Path, digest: str) -> str | None:
+    """A cited PDF's or Word file's text, parsed once per content digest; None when it cannot be read."""
+    if digest not in _DOCUMENT_TEXTS:
+        from .design.documents import document_text
+
+        _DOCUMENT_TEXTS[digest] = document_text(path)
+    return _DOCUMENT_TEXTS[digest]
+
+
 def resolve_sources(
     scenario: Scenario, contract: RuleSource | None, world_root: Path, source_root: Path | None = None
 ) -> list[SourceResult]:
@@ -184,7 +196,14 @@ def resolve_sources(
                     entry["origin"] = origin
                 text = path.read_bytes()
                 entry["matched_digest"] = "sha256:" + hashlib.sha256(text).hexdigest()
-                if normalise(quote) not in normalise(text.decode("utf-8", errors="replace")):
+                written: str | None = text.decode("utf-8", errors="replace")
+                if text.startswith((b"%PDF-", b"PK\x03\x04")):
+                    # A PDF or Word file holds its words compressed: read them as a document is read, once per
+                    # file's bytes however many citations name it.
+                    written = _document_text(path, entry["matched_digest"])
+                if written is None:
+                    entry.update(resolved=False, problem=f"{path.name} could not be read")
+                elif normalise(quote) not in normalise(written):
                     entry.update(resolved=False, problem=f"{path.name} does not contain the quoted words")
                 elif origin == "agent_source" and _holds_a_secret(quote):
                     entry.update(

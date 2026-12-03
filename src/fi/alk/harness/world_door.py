@@ -19,6 +19,19 @@ from urllib import error, request
 
 # The agent under test in the action log; no actor takes this id.
 AGENT = "agent"
+# `<trial>:<actor>:h<n>`, matched at its end only so an actor id starting with `h` is never read as one.
+_PRE_RUN_KEY = re.compile(r":h[0-9]+$")
+
+
+def is_pre_run(row: Mapping[str, Any]) -> bool:
+    """Whether an action-log row was written before the run started (a pre-run session's message): an actor's row
+    keyed `<trial>:<actor>:h<n>` with its own id. The agent picks its own key, so none of its rows is ever one."""
+    actor = str(row.get("actor_id") or AGENT)
+    key = str(row.get("idempotency_key") or "")
+    found = _PRE_RUN_KEY.search(key)
+    return actor != AGENT and found is not None and key[: found.start()].endswith(f":{actor}")
+
+
 OUTCOMES = ("committed", "refused", "faulted", "duplicate")
 # The HTTP answer a committed key gave, replayed as it was to a retry: status, content type and the raw body (base64).
 Response = dict[str, Any]

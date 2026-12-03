@@ -1421,6 +1421,9 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
         3, "writes the generated contract.json, the seed SQL and the bundle manifest"),
     ("fi.alk.harness.releases", "compose_bundle", "Path.rename"): (
         1, "moves the finished staging directory into place"),
+    ("fi.alk.harness.releases", "compose_bundle", "_code_agent_process"): (
+        1, "plans a code agent's own process from its source; writes nothing, the contract.json it "
+        "gets is the composed one written above"),
     ("fi.alk.harness.authoring_entrypoint", "_prepare_source_data_invariants",
      "prune_invariant_scopes"): (1, _READS + " (the invariants file)"),
     ("fi.alk.harness.authoring_runtime_validation", "_validate_and_repair",
@@ -1523,15 +1526,16 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
     # of a file that is not the contract.
     ("fi.alk.harness.bundle_author_v2", "author_bundle_v2", "shutil.copy2"): (6, _COPIES),
     ("fi.alk.harness.bundle_author_v2", "author_bundle_v2", "write_text"): (
-        6, _COPIES + " (one writes the parsed authoring body back as written; door.json is the door's "
-        "sealed outcome, read from the plan and the tool modes)"),
+        7, _COPIES + " (one writes the parsed authoring body back as written; door.json is the door's "
+        "sealed outcome, read from the plan and the tool modes; one writes the reviewed-source pin)"),
     ("fi.alk.harness.bundle_author_v2", "reseal_scenarios", "Path.rename"): (2, _COPIES),
     ("fi.alk.harness.bundle_author_v2", "reseal_scenarios", "_carry_contract"): (1, _COPIES),
     ("fi.alk.harness.bundle_author_v2", "reseal_scenarios", "_copy_scenarios"): (1, _COPIES),
     ("fi.alk.harness.bundle_author_v2", "reseal_scenarios", "_recertify_scenarios"): (1, _COPIES),
     ("fi.alk.harness.bundle_author_v2", "reseal_scenarios", "shutil.copy2"): (1, _COPIES),
     ("fi.alk.harness.bundle_author_v2", "reseal_scenarios", "shutil.copytree"): (1, _COPIES),
-    ("fi.alk.harness.bundle_author_v2", "reseal_scenarios", "write_text"): (1, _COPIES),
+    # Two: the copied contract, and the reviewed-source pin a reseal carries forward.
+    ("fi.alk.harness.bundle_author_v2", "reseal_scenarios", "write_text"): (2, _COPIES),
     ("fi.alk.harness.compose_integration", "compile_bundle", "Path.rename"): (1, _COPIES),
     ("fi.alk.harness.compose_integration", "compile_bundle", "_compile_source_tool_handlers"): (
         1, _COPIES),
@@ -1614,6 +1618,17 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
     ("fi.alk.harness.reading_result", "classify", "model_error"): (2, _FAILURE),
     ("fi.alk.harness.reading_result", "classify", "write_reading_failure"): (1, _FAILURE),
     ("fi.alk.harness.reading_result", "document", "write_reading_failure"): (2, _FAILURE),
+    # A reviewed addition reads contract.json and writes scenarios beside it, never the contract.
+    ("fi.alk.harness.reviewed_append", "author", "_write_slice"): (
+        1, "the scenario writer, which writes scenario folders into the sandbox workspace"),
+    ("fi.alk.harness.reviewed_append", "author", "write_folder"): (
+        1, "writes each added scenario's folder into the output"),
+    ("fi.alk.harness.reviewed_append", "author", "write_index"): (
+        1, "writes the added scenarios' index into the output"),
+    ("fi.alk.harness.reviewed_append", "author", "write_text"): (
+        3, "writes reviewed-source.json, added-sub-goals.json and proofs.json"),
+    ("fi.alk.harness.reviewed_append", "author", "write_bytes"): (
+        1, "copies the judge's source verdicts into the output for the platform's reseal"),
     ("fi.alk.harness.retell_chat_call_runner", "RetellChatCallRunner._run",
      "_drive_conversation"): (1, _TRACE),
     ("fi.alk.harness.sandbox_server", "LocalSandbox.rerun", "_claim_secret_files"): (

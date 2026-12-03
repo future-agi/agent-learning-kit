@@ -5467,6 +5467,39 @@ def test_a_scenario_start_reaches_the_platform_as_the_call_starts() -> None:
     assert [record["type"] for record in transport.event_records] == ["scenario_started"]
 
 
+def test_a_placed_call_reaches_the_platform_with_its_provider_id_while_live() -> None:
+    """Sent as the call is placed, not with its receipt: a stop checks this call with its provider by id."""
+    transport = FakeTransport()
+    adapter = _build_adapter(transport)
+    asyncio.run(adapter.call_connected(scenario_key="s1", provider_call_id="call-1"))
+    assert [(record["type"], record["payload"]) for record in transport.event_records] == [
+        ("call_connected", {"scenario_key": "s1", "provider_call_id": "call-1"})
+    ]
+
+
+def test_the_call_runner_s_hook_tells_the_platform_a_placed_call_under_its_scenario() -> None:
+    class ConnectingCallRunner(FakeCallRunner):
+        def __init__(self, adapter: he.OutboundAdapter, context: he.CallRunnerContext) -> None:
+            super().__init__(adapter)
+            self._context = context
+
+        async def run(self, scenario: FakeScenario, runtime: EnvironmentRuntime) -> CallOutcome:
+            assert self._context.call_connected is not None
+            await self._context.call_connected(scenario.scenario_key, "call-1")
+            return await super().run(scenario, runtime)
+
+    harness = _build_harness(
+        scenarios=[FakeScenario("voice-0", "platform-voice-0", [FakeSubGoal("holds", True)])]
+    )
+    harness.deps.build_call_runner = ConnectingCallRunner
+    assert _run(harness) == he.EXIT_OK
+    assert [
+        record["payload"]
+        for record in harness.transport.event_records
+        if record["type"] == "call_connected"
+    ] == [{"scenario_key": "voice-0", "provider_call_id": "call-1"}]
+
+
 def test_bad_subfolder_fails_terminal_before_compose(monkeypatch):
     from fi.alk.harness.source_folder import subfolder_not_found
 
