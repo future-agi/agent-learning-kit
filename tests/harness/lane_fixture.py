@@ -188,7 +188,7 @@ class Built:
     bundle: Path
 
 
-def build(root: Path) -> Built:
+def build(root: Path, contract: dict[str, Any] = CONTRACT) -> Built:
     """The sealed bundle, authoring tree and source of the orders agent, built as a hosted build seals them."""
     from test_bundle_author_v2 import _job
 
@@ -204,7 +204,7 @@ def build(root: Path) -> Built:
     (authoring / "handlers").mkdir(parents=True)
     for name, text in HANDLERS.items():
         (authoring / "handlers" / f"{name}.py").write_text(text, encoding="utf-8")
-    (authoring / "contract.json").write_text(json.dumps(CONTRACT), encoding="utf-8")
+    (authoring / "contract.json").write_text(json.dumps(contract), encoding="utf-8")
     _write_scenarios(authoring)
     bundle = authoring / BUNDLE
     author_bundle_v2(source=source, job=_job(connector="http"), authoring=authoring, output=bundle)
@@ -218,6 +218,14 @@ def build(root: Path) -> Built:
     }
     (authoring / "scenario-proofs.json").write_text(json.dumps(proofs), encoding="utf-8")
     return Built(root, authoring, source, bundle)
+
+
+# The same agent as a provider hosts it (a connect-only environment): no tool is bound to its code, and no agent process
+# runs beside the world. Only the tools service's route is drivable then.
+AGENTLESS = {
+    **CONTRACT,
+    "tool_entrypoints": [entry for entry in CONTRACT["tool_entrypoints"] if entry["mode"] not in {"import", "construct"}],
+}
 
 
 # --- the lanes -------------------------------------------------------------------------------------------------------

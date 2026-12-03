@@ -6025,6 +6025,47 @@ def test_environment_backed_provider_is_created_exposed_and_destroyed(
     assert lifecycle_calls == ["provision", "destroy"]
 
 
+def test_without_provider_targets_a_provider_backed_world_starts_with_no_provider_lifecycle(
+    tmp_path: Path,
+) -> None:
+    """Path A: the trainer is the agent, so no provider target is created, nor a public URL asked for, nor one destroyed."""
+    lifecycle: list[list[str]] = []
+
+    def lifecycle_run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess:
+        if "provider.py" in argv:
+            lifecycle.append(argv)
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    manifest = _manifest(
+        lambda body: {
+            **body,
+            "metadata": {
+                "provider_lifecycle": {
+                    "type": "vapi",
+                    "scope": "world",
+                    "process": "agent",
+                    "public_capability": "tools",
+                    "provision": {"command": ["python", "provider.py", "provision"]},
+                    "destroy": {"command": ["python", "provider.py", "destroy"]},
+                    "required_secrets": ["VAPI_API_KEY"],
+                }
+            },
+        }
+    )
+    source, bundle_dir = _provision_dirs(tmp_path)
+    (source / "provider.py").write_text("# lifecycle", encoding="utf-8")
+    provider = _sql_spy_provider(secrets_path=tmp_path / "secrets.json", sync_run=lifecycle_run, provider_targets=False)
+
+    runtimes = asyncio.run(
+        provider.provision(
+            manifest, source=source, bundle_dir=bundle_dir, work_directory=tmp_path, instances=1, require_declared_user=False
+        )
+    )
+    assert runtimes[0].state is pr.RuntimeState.READY and "provider_target_id" not in runtimes[0].metadata
+    asyncio.run(provider.close(work_directory=tmp_path))
+    assert lifecycle == []
+
+
 def _vapi_receipt(context: dict[str, Any]) -> str:
     return json.dumps(
         {

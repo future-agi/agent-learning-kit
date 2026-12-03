@@ -268,6 +268,7 @@ async def provision_lanes(
             where["secrets_path"] = secrets_file
         provider = ProcessRuntimeProvider(
             secret_purpose_map={alias: purpose for alias, (purpose, _) in (secrets or {}).items()},
+            provider_targets=False,  # the trainer is the agent: nothing calls a provider-hosted one
             **where,
             **hosted_user_resolution(),
         )
@@ -563,7 +564,11 @@ class LaneReleases(Served):
         agent = None if self._source is None else lanes.provider.agent_process(lane)
         secrets = self._lane_secrets(lane)
         try:
-            if self._source is not None and agent is None:
+            # Only a tool bound to the agent's code needs its process; a world with none (a provider-hosted agent) has none.
+            if agent is None and any(
+                (entry := built.contract.entry_for(tool)) is not None and entry.mode in {"import", "construct"}
+                for tool in built.contract.tool_names()
+            ):
                 raise RuntimeError("the lane's agent process is unknown, and its code runs only as that process ran")
             lease.child = handler_child_at(lanes.bundle, self._source, lanes.work, lane, agent)
         except Exception as exc:  # noqa: BLE001 - a child that cannot start is ours, never the trainer's

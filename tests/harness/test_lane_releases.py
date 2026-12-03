@@ -435,6 +435,26 @@ def test_without_the_lane_s_agent_process_an_episode_fails_loud_and_never_runs_t
         made.close()
 
 
+def test_with_no_agent_process_a_world_whose_handlers_bind_none_of_the_agent_s_code_serves_and_grades(
+    tmp_path_factory, monkeypatch
+):
+    # A connect-only environment: the provider hosts the agent, so the lane has no agent process.
+    agentless = fixture.build(tmp_path_factory.mktemp("agentless"), fixture.AGENTLESS)
+    lane_set = fixture.LaneSet(agentless, 1, tmp_path_factory.mktemp("agentless-work"))
+    monkeypatch.setattr(lane_set.provider, "agent_process", lambda lane: None)
+    made = _releases(agentless, lane_set)
+    try:
+        client = _client(made)
+        sid, opened = _open(client, REFUND)
+        assert opened.status_code == 200, opened.text
+        assert all(result["ok"] for result in _play(client, sid, _solution(made, REFUND)))
+        output = _reward(client, sid)
+        assert output["reward"] == 1.0 and output["metadata"]["futureagi_grading"]["graded"] is True, output
+    finally:
+        made.close()
+        lane_set.close()
+
+
 @pytest.mark.parametrize("lane_set", [1], indirect=True)
 def test_a_value_the_agent_s_process_was_started_with_never_reaches_the_trainer_in_a_refusal(built, lane_set, monkeypatch):
     made = _releases(built, lane_set)
