@@ -270,7 +270,7 @@ class ActorDispatcher:
             row
             for row in log
             if (row.get("actor_id") or AGENT) == AGENT
-            and not is_pre_run(row.get("idempotency_key"))
+            and not is_pre_run(row)
             and is_attempt(row)
         ]
 
@@ -325,9 +325,7 @@ class ActorDispatcher:
     def _sees(self, actor: Actor, row: dict[str, Any]) -> bool:
         """Whether an action in the log is one this actor can see: never its own or a pre-run row; one addressed to it;
         or one taken where it can act itself (the same action, by the agent or another actor)."""
-        if (row.get("actor_id") or AGENT) == actor.id or is_pre_run(
-            row.get("idempotency_key")
-        ):
+        if (row.get("actor_id") or AGENT) == actor.id or is_pre_run(row):
             return False
         return contacts(row.get("arguments"), actor) or any(
             same_action(row, one) for one in actor.permitted_actions
