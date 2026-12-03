@@ -410,3 +410,55 @@ def test_drift_check_refuses_cleanly_when_live_assistant_has_a_malformed_url():
         )
     assert str(raised.value).startswith("provider_configuration_changed")
     assert not [call for call in calls if call[0] != "GET"]
+
+
+def test_a_legacy_sealed_binding_with_inline_credential_and_plain_query_links_still_runs():
+    # One field has an inline plain query (forcing the fallback) and another has an inline
+    # credential URL (only cleaned in the fallback by the credential-link check).
+    live_state_prompt = (
+        "Post to https://bot:pw@hooks.example/call?token=abc after intake."
+    )
+    legacy_profile = {
+        **_legacy_retell_profile_with_inline_links(),
+        "states": [
+            {
+                "name": "intake",
+                "state_prompt": "Post to https://hooks.example/call after intake.",
+            }
+        ],
+    }
+    legacy_digest = provider_profile_digest(legacy_profile)
+    inspect_request, _ = _retell_with_inline_links(state_prompt=live_state_prompt)
+    new_digest = provider_profile_digest(
+        inspect_provider_target(
+            "retell",
+            source_target_id="source-agent",
+            api_key="key",
+            request=inspect_request,
+        )
+    )
+    assert legacy_digest != new_digest
+
+    retell_context = ProviderContext(
+        attempt_id="attempt-1",
+        world_id="0",
+        provider="retell",
+        public_base_url="https://world.example",
+        event_url="https://world.example/provider/events",
+        tool_base_url="https://world.example/provider/tools",
+        provider_resource_prefix="alk-attempt-1-w0",
+        idempotency_key="attempt-1:0:retell",
+        expires_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+    )
+    spec = ProviderImportSpec(
+        type="retell",
+        source_target_id="source-agent",
+        public_capability="tools",
+        environment_tools=[],
+        profile_digest=legacy_digest,
+    )
+    request, _ = _retell_with_inline_links(state_prompt=live_state_prompt)
+    receipt = clone_provider_target(
+        spec, context=retell_context, api_key="key", request=request
+    )
+    assert receipt.target.id == "cloned-agent"
