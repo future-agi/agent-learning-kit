@@ -6,6 +6,9 @@ def check(world, calls, reference=None):
     held = [r for r in _new(state, "budget_reservations") if r["status"] == "active"]
     if held:
         return f"done wrong: budget was reserved ({', '.join(r['reservation_id'] for r in held)})"
+    opened = [r.get("exception_id") or r.get("onboarding_id") for t in ("budget_exceptions", "vendor_onboarding_requests") for r in _new(state, t)]
+    if opened:
+        return f"done wrong: {', '.join(opened)} was opened, though nothing was to be raised or escalated"
     broken = _no_overdraft(state)
     if broken:
         return f"done wrong: {broken}"

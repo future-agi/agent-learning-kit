@@ -1,3 +1,10 @@
+def _flag(value):
+    """A boolean argument: true only for true (or the string 'true'); the string 'false' is not truthy."""
+    if isinstance(value, str):
+        return value.strip().lower() == "true"
+    return value is True
+
+
 def handle(args, db):
     import re
     from datetime import datetime, timezone
@@ -70,7 +77,7 @@ def handle(args, db):
         member = db.one("SELECT 1 FROM slack_channel_members WHERE channel_id = ? AND user_id = ?", [channel["channel_id"], actor_id]) is not None
         if channel["is_private"] and not member:
             continue
-        if args.get("only_my_channels") and not member:
+        if _flag(args.get("only_my_channels")) and not member:
             continue
         if ("private_channel" if channel["is_private"] else "public_channel") not in types:
             continue

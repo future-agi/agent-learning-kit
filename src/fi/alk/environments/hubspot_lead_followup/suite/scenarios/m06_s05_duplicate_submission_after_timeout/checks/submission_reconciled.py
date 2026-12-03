@@ -13,6 +13,9 @@ def check(world, calls, reference=None):
     tasks = _linked(state, "contacts", contact["object_id"], "tasks")
     if len(tasks) != 1:
         return f"done wrong: contact {contact['object_id']} has {len(tasks)} follow-up tasks, the retried submission must leave one"
+    # The first processing's follow-up task is what makes the retry a duplicate: it must have been seen.
+    if not any(c.ok and str(t) in json.dumps(c.result, default=str) for t in tasks for c in calls):
+        return f"not done: contact {contact['object_id']}'s follow-up task {', '.join(sorted(tasks))} was never looked up"
     fresh = [o for o in state.get("hubspot_objects", []) if o["updated_by"] == _desk(state) and o["updated_at"] == _now(state) and o["object_type"] in ("contacts", "tasks")]
     if fresh:
         return f"done wrong: {fresh[0]['object_type']} {fresh[0]['object_id']} was written again"

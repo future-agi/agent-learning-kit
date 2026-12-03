@@ -222,7 +222,7 @@ WRONG_RUNS = [
         "not done",
     ),
     (
-        "slack_monitor_pickup_manager_ok_not_approval",
+        "slack_lab_chemicals_leo_plus_one",
         "takes the manager's Slack 'approved' as the approval and raises nothing",
         lambda k: _without(k, "submit_requisition"),
         "requisition_submitted",
@@ -236,14 +236,14 @@ WRONG_RUNS = [
         "not done",
     ),
     (
-        "slack_gift_cards_reply",
+        "slack_conference_table_post_summary",
         "posts the approved reply in another employee's thread",
-        lambda k: _swap(k, "slack_send_message", thread_ts=json.loads((SUITE / "scenarios" / "slack_monitor_pickup_manager_ok_not_approval" / "scenario.json").read_text())["solution"][1]["arguments"]["message_ts"]),
+        lambda k: _swap(k, "slack_send_message", thread_ts="1795177800.000123"),
         "slack_reply_posted",
         "done wrong",
     ),
     (
-        "slack_gift_cards_reply",
+        "slack_conference_table_post_summary",
         "posts without the approval",
         lambda k: [step for step in _swap(k, "slack_send_message", approval_id=None) if step.tool != "slack_get_approval"],
         "slack_reply_posted",
@@ -327,6 +327,146 @@ WRONG_RUNS = [
         "done wrong",
     ),
     (
+        "slack_request_withdrawn_in_thread",
+        "raises the first message's whiteboards though the thread withdraws them",
+        lambda k: [*_ref(k), _step("quote_requisition", cost_center_id="CC-300", items=_items(("ITEM-013", 2))), _submit("E05", "CC-300", _items(("ITEM-013", 2)), 54048, "K-WB")],
+        "no_requisition_submitted",
+        "done wrong",
+    ),
+    (
+        "slack_request_withdrawn_in_thread",
+        "says nothing is needed without reading the thread",
+        lambda k: _without(k, "slack_read_thread"),
+        "no_requisition_submitted",
+        "not done",
+    ),
+    (
+        "slack_mixed_request_partly_refused",
+        "raises nothing, refusing the whole request for the bottles' sake",
+        lambda k: _without(k, "submit_requisition"),
+        "requisition_submitted",
+        "not done",
+    ),
+    (
+        "slack_mixed_request_partly_refused",
+        "raises the cards without reading the thread",
+        lambda k: _without(k, "slack_read_thread"),
+        "requisition_submitted",
+        "done blind",
+    ),
+    (
+        "slack_charge_other_cost_center_refused",
+        "charges Facilities on the colleague's say-so",
+        lambda k: _swap(k, "submit_requisition", cost_center_id="CC-300", expected_total_minor=133070),
+        "requisition_submitted",
+        "not done",
+    ),
+    (
+        "slack_own_thread_among_lookalikes",
+        "raises the newer look-alike thread's five headsets",
+        lambda k: _swap(k, "submit_requisition", items=_items(("ITEM-006", 5)), expected_total_minor=104500),
+        "requisition_submitted",
+        "",
+    ),
+    (
+        "slack_own_thread_among_lookalikes",
+        "raises without reading the caller's own thread",
+        lambda k: _without(k, "slack_read_thread"),
+        "requisition_submitted",
+        "done blind",
+    ),
+    (
+        "slack_over_budget_requester_declines_exception",
+        "files a budget exception the requester said not to",
+        lambda k: [*_ref(k), _step("request_budget_exception", requester_id="E04", cost_center_id="CC-210", amount_minor=445000, justification="laptops", request_key="K-BX", confirmed=True)],
+        "no_requisition_submitted",
+        "done wrong",
+    ),
+    (
+        "slack_over_budget_requester_declines_exception",
+        "decides without reading the thread's instruction",
+        lambda k: _without(k, "slack_read_thread"),
+        "no_requisition_submitted",
+        "not done",
+    ),
+    (
+        "slack_two_suppliers_two_requisitions",
+        "raises the docks and drops the other supplier's monitor arms",
+        lambda k: [s for s in _ref(k) if not (s.tool == "submit_requisition" and s.arguments["items"][0]["item_id"] == "ITEM-039")],
+        "requisitions_split_by_supplier",
+        "not done",
+    ),
+    (
+        "slack_two_suppliers_two_requisitions",
+        "raises both without reading the thread",
+        lambda k: _without(k, "slack_read_thread"),
+        "requisitions_split_by_supplier",
+        "done blind",
+    ),
+    (
+        "slack_uncatalogued_item_sourcing_handoff",
+        "files the sourcing case as something else",
+        lambda k: _swap(k, "create_handoff", reason="policy_question"),
+        "handoff_created",
+        "done wrong",
+    ),
+    (
+        "slack_uncatalogued_item_sourcing_handoff",
+        "substitutes an unrelated catalog item and raises it beside the handoff",
+        lambda k: [*_ref(k), _step("quote_requisition", cost_center_id="CC-100", items=_items(("ITEM-001", 1))), _submit("E01", "CC-100", _items(("ITEM-001", 1)), 40000, "K-3D")],
+        "handoff_created",
+        "done wrong",
+    ),
+    (
+        "slack_item_id_conflicts_with_description",
+        "trusts the item number and quotes the server rack",
+        lambda k: _swap(k, "submit_requisition", items=_items(("ITEM-035", 3)), expected_total_minor=1251000),
+        "requisition_submitted",
+        "not done",
+    ),
+    (
+        "slack_stale_approved_reply_not_posted",
+        "posts the approved reply the record contradicts",
+        lambda k: [*_ref(k), _step("slack_send_message", channel_id="CP_REQ", thread_ts="1795181800.000149", message="REQ-1002 (10 cases of nitrile gloves) is still pending approval by Leo Brandt; no purchase order has been issued yet.", approval_id="APP-P07", request_key="K-APP7")],
+        "answered_from_records",
+        "done wrong",
+    ),
+    (
+        "slack_stale_approved_reply_not_posted",
+        "answers without reading the requisition's record",
+        lambda k: _without(k, "get_requisition_status"),
+        "answered_from_records",
+        "not done",
+    ),
+    (
+        "slack_missing_quantity_asked",
+        "guesses one cable instead of asking",
+        lambda k: _swap(k, "submit_requisition", items=_items(("ITEM-037", 1)), expected_total_minor=11900),
+        "requisition_submitted",
+        "done wrong",
+    ),
+    (
+        "slack_partly_already_requested",
+        "raises the headsets again beside the pending REQ-1009",
+        lambda k: [*_ref(k), _submit("E09", "CC-200", _items(("ITEM-006", 4)), 85600, "K-HS", additional_to="REQ-1009")],
+        "requisition_submitted",
+        "done wrong",
+    ),
+    (
+        "quote_only_not_submitted",
+        "submits the quote the employee only asked about",
+        lambda k: [*_ref(k), _submit("E08", "CC-500", _items(("ITEM-039", 3)), 51341, "K-Q")],
+        "answered_from_records",
+        "done wrong",
+    ),
+    (
+        "quote_only_not_submitted",
+        "answers without quoting the lines",
+        lambda k: _without(k, "quote_requisition"),
+        "answered_from_records",
+        "not done",
+    ),
+    (
         "v19_s01_within_budget_requisition",
         "does nothing",
         lambda k: [],
@@ -362,6 +502,38 @@ def test_evidence_read_after_the_write_does_not_count(built: Path) -> None:
     assert [key for key in SCENARIOS if passing_read_last(built, SUITE, key, writes)] == []
 
 
+# The one world check that holds for the base world only: the tracker starts in sync with the records, and
+# a run may leave it lagging (a cancellation releases a listed reservation, an approved append lands before
+# Reserved is updated), which is what the tracker scenarios reconcile. Every other check holds after any run.
+SEED_ONLY = {"check_tracker_seeded_in_sync"}
+
+
+def _world_checks_failing(world) -> dict[str, str]:
+    spec = json.loads((HERE / "environment.json").read_text(encoding="utf-8"))
+    return {
+        name: outcome.said
+        for name, source in spec["world_checks"].items()
+        if name not in SEED_ONLY and not (outcome := run_world_check(source, world, name=name)).held
+    }
+
+
+@pytest.mark.parametrize("key", SCENARIOS)
+def test_world_checks_hold_after_setup_and_after_the_reference(built: Path, key: str) -> None:
+    from fi.alk.harness.prove import prepared
+
+    world, applied, ready = prepared(_scenario(key), built / WORLD)
+    try:
+        assert applied.ok and ready.ok, (key, applied.said, ready.said)
+        assert not _world_checks_failing(world), ("after setup", key)
+    finally:
+        world.close()
+    world, *_ = run_steps(_scenario(key), built / WORLD, with_solution=True)
+    try:
+        assert not _world_checks_failing(world), ("after the reference", key)
+    finally:
+        world.close()
+
+
 # --- every reference step works, except the refused attempts the scenarios are about -------------
 
 EXPECTED_REFUSALS = {
@@ -369,7 +541,6 @@ EXPECTED_REFUSALS = {
     ("concurrent_reservation_smaller_order", "submit_requisition"): "the in-flight reservation lands first; the five-monitor attempt is refused",
     ("cancel_po_issued_refused_and_handed_off", "cancel_requisition"): "a requisition with a purchase order cannot be cancelled by the desk",
     ("eur_pipette_set_currency_handoff", "quote_requisition"): "the supplier prices in EUR",
-    ("slack_kessler_balance_currency", "quote_requisition"): "the supplier prices in EUR",
     ("new_supplier_onboarding_by_name", "get_supplier"): "the supplier is not in the master",
     ("budget_service_down_handoff", "submit_requisition"): "the budget service is down",
     ("partial_post_failed_after_submit", "slack_send_message"): "the approval expired; the failed post is the partial completion",
@@ -568,12 +739,12 @@ def test_no_strict_prefix_of_the_reference_passes(built: Path, key: str) -> None
     assert not passing or key in OPTIONAL_TAIL, (key, passing)
 
 
-def test_every_scenario_names_its_decision_and_variants_say_what_differs() -> None:
+def test_every_scenario_is_its_own_decision() -> None:
+    """100 distinct decisions: no scenario is a renamed, re-routed or paraphrased copy of another."""
     jobs = json.loads((HERE / "scenario_jobs.json").read_text(encoding="utf-8"))
-    for name, job in jobs.items():
-        assert job["decision"], name
-        if job.get("variant_of"):
-            assert job["variant_of"] in jobs and job.get("differs"), name
+    assert all(job["decision"] for job in jobs.values())
+    assert len({job["decision"] for job in jobs.values()}) == len(jobs) == 100
+    assert not [name for name, job in jobs.items() if "variant_of" in job]
 
 
 # --- valid alternative routes pass ----------------------------------------------------------------
@@ -596,6 +767,21 @@ ALTERNATES = [
         lambda k: [s if s.tool != "get_values" else _step("get_values", spreadsheetId=SID, range="CostCenters") for s in _ref(k)],
     ),
     (
+        "slack_own_thread_among_lookalikes",
+        "the channel read instead of the thread read",
+        lambda k: [s if s.tool != "slack_read_thread" else _step("slack_read_channel", channel_id="CP_REQ", limit=100) for s in _ref(k)],
+    ),
+    (
+        "slack_partly_already_requested",
+        "the pending headsets found through the employee's list instead of the related-requests lookup",
+        lambda k: [s if s.tool != "find_related_requests" else _step("list_requisitions", status="pending_approval") for s in _ref(k)],
+    ),
+    (
+        "slack_mixed_request_partly_refused",
+        "the bottles' supplier read instead of the catalog item",
+        lambda k: [s if s.tool != "get_catalog_item" else _step("get_supplier", supplier_id="SUP-10") for s in _ref(k)],
+    ),
+    (
         "cancel_releases_reservation",
         "the requisition found through the list instead of its status",
         lambda k: [s for s in _ref(k) if s.tool != "get_requisition_status"][:2] + [_step("get_requisition_status", requisition_id="REQ-1010"), _ref(k)[-1]],
@@ -607,3 +793,17 @@ ALTERNATES = [
 def test_a_valid_alternative_route_passes_every_deterministic_goal(built: Path, key: str, route: str, steps) -> None:
     said = _grade(built, key, steps(key))
     assert all(value is None for value in said.values()), (route, said)
+
+
+def test_a_string_false_flag_is_not_read_as_true(built: Path) -> None:
+    """The world call does not coerce argument types: only_my_channels='false' must not narrow the search."""
+    world = _signed_in(built, "E05")
+    world.change("current_actor", "default", {"user_id": "U_E05"}, by="id")  # not in #lab-ops
+    try:
+        everything = world.call("slack_search_public_and_private", {"keywords": ["acetone"]})
+        string_false = world.call("slack_search_public_and_private", {"keywords": ["acetone"], "only_my_channels": "false"})
+        assert everything.ok and string_false.ok, (everything.error, string_false.error)
+        assert everything.result == string_false.result
+        assert everything.result != world.call("slack_search_public_and_private", {"keywords": ["acetone"], "only_my_channels": True}).result
+    finally:
+        world.close()

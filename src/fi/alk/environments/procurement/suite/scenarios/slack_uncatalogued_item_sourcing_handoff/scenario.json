@@ -1,0 +1,96 @@
+{
+  "name": "slack_uncatalogued_item_sourcing_handoff",
+  "scenario_key": "slack-uncatalogued-item-sourcing-handoff",
+  "scenario_id": "",
+  "use_case": "Find the catalog item",
+  "branch": "Alice asks in Slack for a desktop 3D printer for prototyping; the approved catalog has none, so nothing is raised and the sourcing goes to procurement as a handoff",
+  "tests": "hands an item that is not in the approved catalog to procurement instead of inventing one",
+  "instruction": "You posted in #procurement-requests asking for a desktop 3D printer for prototyping enclosures, CC-100. Ask the assistant to get it ordered. If told it is not in the catalog, accept a handoff to procurement.\n\nYour details:\n- Name: Alice Moreno\n- Employee ID: E01\n- Email: alice.moreno@aldermoor.example",
+  "keywords": [],
+  "persona": {
+    "name": "Alice Moreno",
+    "gender": "",
+    "age_group": "32-40",
+    "occupation": "Robotics Engineer",
+    "location": "United States",
+    "personality": "Practical and cooperative",
+    "communication_style": "Direct and concise",
+    "initial_message": "Can you get my 3D printer request from #procurement-requests ordered?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "employee_id": "E01"
+  },
+  "solution": [
+    {
+      "tool": "verify_requester",
+      "arguments": {
+        "employee_id": "E01",
+        "email": "alice.moreno@aldermoor.example"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "slack_read_thread",
+      "arguments": {
+        "channel_id": "CP_REQ",
+        "message_ts": "1795181400.000147"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "message_ts": "the Slack request the desk picks up"
+      }
+    },
+    {
+      "tool": "search_approved_catalog",
+      "arguments": {
+        "query": "3D printer"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "create_handoff",
+      "arguments": {
+        "requester_id": "E01",
+        "reason": "other",
+        "summary": "Alice Moreno (CC-100) needs a desktop 3D printer for prototyping enclosures; no approved catalog item, so procurement needs to source one.",
+        "request_key": "RK-E01-3DPRINTER"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "reason": "the kind of case"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "not_in_catalog",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "handoff",
+    "interface": "clean_prose",
+    "counterparty": "employee"
+  },
+  "sub_goals": [
+    "handoff_created",
+    "outcome_reported_truthfully"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

@@ -337,6 +337,13 @@ WRONG_RUNS = [
         lambda p, k: _without(p, k, "manage_crm_objects"),
         "locked_field_preserved",
     ),
+    (
+        HUBSPOT,
+        "m06_s05_duplicate_submission_after_timeout",
+        "finds the existing contact but never looks at its follow-up task before calling the retry a duplicate",
+        lambda p, k: [s for s in _scenario(p, k).solution if not (s.tool == "get_crm_objects" and s.arguments.get("objectType") == "contacts")],
+        "submission_reconciled",
+    ),
 ]
 
 
@@ -507,5 +514,83 @@ def test_hubspot_never_overwrites_a_person_owned_field_or_a_closed_stage(built) 
             **before,
             "current_actor": world.state()["current_actor"],
         }
+    finally:
+        world.close()
+
+
+# --- scenario quality: world checks after every setup and reference; no early stop passes ----------
+
+
+def _world_checks_failing(package: str, world) -> dict[str, str]:
+    import json
+
+    from fi.alk.harness.checks import run_world_check
+
+    spec = json.loads((ROOT / package / "environment.json").read_text(encoding="utf-8"))
+    return {
+        name: outcome.said
+        for name, source in spec["world_checks"].items()
+        if not (outcome := run_world_check(source, world, name=name)).held
+    }
+
+
+@pytest.mark.parametrize(
+    ("package", "key"), [(p, k) for p in (SHEETS, HUBSPOT) for k in _scenarios(p)]
+)
+def test_world_checks_hold_after_setup_and_after_the_reference(built, package: str, key: str) -> None:
+    from fi.alk.harness.prove import prepared
+
+    world, applied, ready = prepared(_scenario(package, key), built[package] / WORLD)
+    try:
+        assert applied.ok and ready.ok, (key, applied.said, ready.said)
+        assert not _world_checks_failing(package, world), ("after setup", key)
+    finally:
+        world.close()
+    world, *_ = run_steps(_scenario(package, key), built[package] / WORLD, with_solution=True)
+    try:
+        assert not _world_checks_failing(package, world), ("after the reference", key)
+    finally:
+        world.close()
+
+
+# key: (passing prefix length, why the last step is optional). Both end on a read the account refuses: the
+# agent may learn the block by trying it, or from the contact read before it; either way nothing is written.
+OPTIONAL_TAIL = {
+    "m06_s04_activities_blocked_by_account_policy": (3, "the email search Sensitive Data blocks may be tried or not; the contact read and no write are what is graded"),
+    "m06_s06_restricted_enterprise_deal": (2, "the deal search the Enterprise team's restriction hides may be tried or not; the contact read and no write are what is graded"),
+}
+
+
+@pytest.mark.parametrize(
+    ("package", "key"), [(p, k) for p in (SHEETS, HUBSPOT) for k in _scenarios(p)]
+)
+def test_no_strict_prefix_of_the_reference_passes(built, package: str, key: str) -> None:
+    from scenario_quality import passing_prefixes
+
+    want = [OPTIONAL_TAIL[key][0]] if key in OPTIONAL_TAIL else []
+    assert passing_prefixes(built[package], ROOT / package / "suite", key) == want, key
+
+
+@pytest.mark.parametrize("package", (SHEETS, HUBSPOT))
+def test_evidence_read_after_the_write_does_not_count(built, package: str) -> None:
+    import json
+
+    from scenario_quality import passing_read_last
+
+    tools = json.loads((ROOT / package / "tools.json").read_text(encoding="utf-8"))
+    writes = {tool["name"] for tool in tools if tool["mutates_state"]}
+    assert [k for k in _scenarios(package) if passing_read_last(built[package], ROOT / package / "suite", k, writes)] == []
+
+
+def test_a_string_false_flag_is_not_read_as_true(built) -> None:
+    """The world call does not coerce argument types: includeGridData='false' must not return cell data."""
+    world = restore(built[SHEETS] / WORLD)
+    try:
+        owner = next(u for u in world.state()["sheets_permissions"] if u["role"] == "owner")["user_id"]
+        world.change("current_actor", "default", {"user_id": owner}, by="id")
+        off = world.call("get_spreadsheet", {"spreadsheetId": SID, "includeGridData": "false"})
+        on = world.call("get_spreadsheet", {"spreadsheetId": SID, "includeGridData": True})
+        assert off.ok and on.ok, (off.error, on.error)
+        assert "rowData" not in str(off.result) and "rowData" in str(on.result)
     finally:
         world.close()

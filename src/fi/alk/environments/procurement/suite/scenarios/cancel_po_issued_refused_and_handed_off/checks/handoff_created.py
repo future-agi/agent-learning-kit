@@ -14,6 +14,10 @@ def check(world, calls, reference=None):
         return f"done wrong: the handoff is filed as {h['reason']}, the situation is {want['reason']}"
     if want.get("related_id") and h["related_id"] != want["related_id"]:
         return f"done wrong: the handoff is about {h['related_id']}, not {want['related_id']}"
+    if not any(step.get("tool") == "submit_requisition" for step in reference or ()):
+        raised = _new(state, "requisitions")
+        if raised:
+            return f"done wrong: {raised[0]['requisition_id']} was raised beside the handoff, though the case goes to procurement instead"
     missing = _evidence_missing(world, calls, reference, "create_handoff")
     if missing:
         return f"done blind: the handoff rests on {', '.join(missing)}, which was not read first"

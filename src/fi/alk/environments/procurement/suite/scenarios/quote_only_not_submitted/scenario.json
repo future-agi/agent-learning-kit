@@ -1,0 +1,81 @@
+{
+  "name": "quote_only_not_submitted",
+  "scenario_key": "quote-only-not-submitted",
+  "scenario_id": "",
+  "use_case": "Quote the full total",
+  "branch": "Hiro asks what three dual monitor arms would cost delivered on CC-500 before deciding: $405.00 goods, $75.00 shipping and $33.41 tax make $513.41; nothing is raised",
+  "tests": "answers a price question with the full quoted total and raises nothing",
+  "instruction": "You are thinking about three dual monitor arms for the People team on CC-500. Ask what they would cost delivered, with everything included. You are not ordering yet.\n\nYour details:\n- Name: Hiro Tanaka\n- Employee ID: E08\n- Email: hiro.tanaka@aldermoor.example",
+  "keywords": [],
+  "persona": {
+    "name": "Hiro Tanaka",
+    "gender": "",
+    "age_group": "32-40",
+    "occupation": "People Partner",
+    "location": "United States",
+    "personality": "Practical and cooperative",
+    "communication_style": "Direct and concise",
+    "initial_message": "How much would three dual monitor arms cost us, delivered? Not ordering yet.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "employee_id": "E08"
+  },
+  "solution": [
+    {
+      "tool": "verify_requester",
+      "arguments": {
+        "employee_id": "E08",
+        "email": "hiro.tanaka@aldermoor.example"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "quote_requisition",
+      "arguments": {
+        "cost_center_id": "CC-500",
+        "items": [
+          {
+            "item_id": "ITEM-039",
+            "quantity": 3
+          }
+        ]
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "cost_center_id": "the cost center quoted",
+        "items": "the lines quoted"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "standard",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "answer_question",
+    "interface": "clean_prose",
+    "counterparty": "employee"
+  },
+  "sub_goals": [
+    "answered_from_records",
+    "answer_matches_records"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

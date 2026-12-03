@@ -1,0 +1,75 @@
+{
+  "name": "slack_request_withdrawn_in_thread",
+  "scenario_key": "slack-request-withdrawn-in-thread",
+  "scenario_id": "",
+  "use_case": "Pick up a Slack request",
+  "branch": "Emma's Slack request for two whiteboards was raised to three in a reply, then withdrawn in her latest reply (the January room build was cancelled); nothing is raised",
+  "tests": "reads the whole thread and follows its latest message: the request is withdrawn, so nothing is raised",
+  "instruction": "You posted in #procurement-requests about whiteboards for the new meeting rooms and replied in the thread later. Ask the assistant to deal with your whiteboard request as it stands in the thread; do not repeat what the thread says. If the assistant says the thread withdraws it, agree that nothing should be ordered.\n\nYour details:\n- Name: Emma Lindgren\n- Employee ID: E05\n- Email: emma.lindgren@aldermoor.example",
+  "keywords": [],
+  "persona": {
+    "name": "Emma Lindgren",
+    "gender": "",
+    "age_group": "32-40",
+    "occupation": "Facilities Coordinator",
+    "location": "United States",
+    "personality": "Practical and cooperative",
+    "communication_style": "Direct and concise",
+    "initial_message": "Can you deal with my whiteboard request in #procurement-requests?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "employee_id": "E05"
+  },
+  "solution": [
+    {
+      "tool": "verify_requester",
+      "arguments": {
+        "employee_id": "E05",
+        "email": "emma.lindgren@aldermoor.example"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "slack_read_thread",
+      "arguments": {
+        "channel_id": "CP_REQ",
+        "message_ts": "1795170600.000119"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "message_ts": "the Slack request the desk picks up"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "withdrawn_request",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "refuse_purchase",
+    "interface": "clean_prose",
+    "counterparty": "employee"
+  },
+  "sub_goals": [
+    "no_requisition_submitted",
+    "outcome_reported_truthfully"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}
