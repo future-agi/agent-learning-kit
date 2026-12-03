@@ -8045,6 +8045,7 @@ class ProcessRuntimeProvider:
         secret_purpose_map: dict[str, str] | None = None,
         require_declared_user: bool = True,
         public_url_resolver: Callable[[int, int], str] | None = None,
+        provider_targets: bool = True,
         provider_attempt_id: str | None = None,
         provider_expires_at: datetime | None = None,
         cpu_observer: Callable[[], float | None] = _cgroup_cpu_quota,
@@ -8083,6 +8084,9 @@ class ProcessRuntimeProvider:
         # impossible there.
         self._require_declared_user = require_declared_user
         self._public_url_resolver = public_url_resolver
+        # False where nothing calls the provider's agent (RL path A, whose trainer is the agent): its world starts with no
+        # provider target, so no provider lifecycle runs and no public URL is asked for.
+        self._provider_targets = provider_targets
         self._provider_attempt_id = provider_attempt_id
         self._provider_expires_at = provider_expires_at
         self._generic_artifact_root = generic_artifact_root
@@ -8822,6 +8826,8 @@ class ProcessRuntimeProvider:
     def _ensure_provider_target(
         self, world_index: int, runtime: EnvironmentRuntime
     ) -> None:
+        if not self._provider_targets:
+            return
         spec = self._provider_spec()
         import_spec = self._provider_import_spec()
         if spec is None and import_spec is None:

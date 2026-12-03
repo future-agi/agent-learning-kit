@@ -268,6 +268,7 @@ async def provision_lanes(
             where["secrets_path"] = secrets_file
         provider = ProcessRuntimeProvider(
             secret_purpose_map={alias: purpose for alias, (purpose, _) in (secrets or {}).items()},
+            provider_targets=False,  # the trainer is the agent: nothing calls a provider-hosted one
             **where,
             **hosted_user_resolution(),
         )
