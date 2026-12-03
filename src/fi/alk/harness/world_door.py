@@ -50,6 +50,9 @@ LOG_WRITE_SECONDS = 2.0
 # A record change an actor may be permitted beside the world's tools: `<collection>.change` or `<collection>.put`.
 logger = logging.getLogger(__name__)
 RECORD_VERBS = ("change", "put")
+# How a record write the world's own rule refuses is answered: this opening, then the start of the database's message.
+REFUSED_RECORD = "the world refuses this record: "
+REFUSED_RECORD_DETAIL_CHARS = 300
 # How a tools service learns which person an actor's call is from: the actor's identity in that service.
 IDENTITY_HEADER = "X-ALK-Actor-Identity"
 # HTTP methods that only read: a call made with one changes nothing in the world.
@@ -1538,7 +1541,7 @@ class RecordExecutor:
             if not _breaks_a_rule(exc):
                 raise
             # The world's own rule (a unique key, a check, a missing parent) refuses it, as the agent's call would be.
-            return Executed(409, None, error=f"the world refuses this record: {str(exc).strip()[:300]}")
+            return Executed(409, None, error=REFUSED_RECORD + str(exc).strip()[:REFUSED_RECORD_DETAIL_CHARS])
         if verb == "change" and isinstance(changed, int) and changed == 0:
             return Executed(404, None, error=f"no {collection} record matches")
         return Executed(200, {"changed": changed if isinstance(changed, int) else 1})

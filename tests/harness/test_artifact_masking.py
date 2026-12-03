@@ -464,17 +464,75 @@ def test_a_declared_value_s_first_part_shorter_than_eight_ending_a_cut_value_is_
 
 
 def test_the_cut_lengths_are_the_kit_s() -> None:
-    from fi.alk.harness import artifact_masking, call_runner, simulation_worker_events
+    from fi.alk.harness import (
+        artifact_masking,
+        call_runner,
+        simulation_worker_events,
+        world_door,
+    )
 
     assert set(artifact_masking._CUTS) == {
         call_runner._RESULT_TRUNCATE_CHARS,
         simulation_worker_events._PAYLOAD_MAX,
         len(_refused_by_its_value("Error: " + "y" * 5000).error),
+        len(world_door.REFUSED_RECORD) + world_door.REFUSED_RECORD_DETAIL_CHARS,
     }
     assert (
-        len(_calls_of([Call(name="a", arguments={}, result="y" * 5000)])[0]["result"])
-        == 2000
+        len(_record_refused_by_the_world("y" * 5000).error)
+        == len(world_door.REFUSED_RECORD) + world_door.REFUSED_RECORD_DETAIL_CHARS
     )
+    assert (
+        len(_calls_of([Call(name="a", arguments={}, result="y" * 5000)])[0]["result"])
+        == call_runner._RESULT_TRUNCATE_CHARS
+    )
+    assert {
+        len(_ended_by_the_agent(ok=True, result={"error": "y" * 5000})),
+        len(_ended_by_the_agent(ok=False, error="y" * 5000)),
+    } == {call_runner._RESULT_TRUNCATE_CHARS}
+
+
+class _BreaksAConstraint(Exception):
+    sqlstate = "23502"
+
+
+def _record_refused_by_the_world(message: str) -> Any:
+    """What the world's record door answers a write its database refuses with `message`."""
+    from fi.alk.harness.world_door import RecordExecutor, ToolCall
+
+    def execute(_sql: str, _params: Any) -> Any:
+        raise _BreaksAConstraint(message)
+
+    executed = RecordExecutor(execute).run(
+        ToolCall(action="customers.put", name="put", arguments={"name": "n"})
+    )
+    assert executed.status == 409
+    return executed
+
+
+def _ended_by_the_agent(*, ok: bool, result: Any = None, error: str = "") -> str:
+    """The error the in-process door records for a call the agent's own tool ended."""
+    from fi.alk.harness.in_process_door import InProcessDoor, _Pending
+
+    door = InProcessDoor(door=object())  # type: ignore[arg-type]
+    waiting = _Pending()
+    waiting.finished.set()
+    door.pending["c"] = waiting
+    door.end("c", ok, result, error)
+    assert waiting.executed is not None
+    return str(waiting.executed.error)
+
+
+def test_a_key_shape_the_record_door_s_refusal_cut_ends_inside_is_masked() -> None:
+    head = 'null value in column "owner" violates not-null constraint\nDETAIL:  Failing row ('
+    message = head + "x" * (280 - len(head)) + ", " + KEY + ", null)."
+    error = _record_refused_by_the_world(message).error
+    assert KEY[:12] in error and KEY not in error
+
+    (masked,) = _lines(
+        mask_artifact(_trace(_line(error=error)), ArtifactKind.TOOL_TRACE)
+    )
+
+    assert KEY[:12] not in masked["error"]
 
 
 def _refused_by_its_value(value: str) -> Call:
@@ -555,6 +613,64 @@ def test_a_value_not_of_the_cut_length_is_not_read_as_cut() -> None:
 
 
 # -- The end state -----------------------------------------------------------------------------
+
+
+def _refused_by_the_door() -> tuple[list[dict[str, Any]], tuple[str, str]]:
+    """The action log after the world's door refuses a call whose tool answered with short JSON
+    that echoes request fields under a secret's name, and the two values it echoes."""
+    from fi.alk.harness.world_door import (
+        DictRoster,
+        HandlerExecutor,
+        MemoryLog,
+        ToolCall,
+        WorldDoor,
+    )
+
+    long = _digits(_fewest_digits_masked_under("passwd"))
+    answer = json.dumps(
+        {"detail": "bad request", "password": "plainpass1", "passwd": long}
+    )
+    log = MemoryLog()
+    door = WorldDoor(
+        HandlerExecutor(lambda call: (False, None, answer)), log, DictRoster({})
+    )
+    outcome = door.enter(ToolCall(action="crm.fetch", name="fetch", arguments={}))
+    assert outcome.outcome == "refused"
+    return log.rows(), ("plainpass1", str(long))
+
+
+def test_the_end_state_s_copy_of_a_refused_call_s_error_is_masked_like_the_error() -> (
+    None
+):
+    rows, echoed = _refused_by_the_door()
+    assert rows[0]["refusal"] == rows[0]["error"]
+    body = json.dumps({"tables": {}, "action_log": rows}, default=str).encode()
+
+    masked = mask_artifact(body, ArtifactKind.WORLD_STATE).decode()
+
+    assert not [value for value in echoed if value in masked]
+    assert (
+        json.loads(masked)["action_log"][0]["refusal_code"] == rows[0]["refusal_code"]
+    )
+
+
+def test_a_transcript_s_refused_action_reason_is_masked_like_the_error() -> None:
+    from fi.alk.harness.call_runner import trial_state_changes
+
+    rows, echoed = _refused_by_the_door()
+    changes = trial_state_changes(rows, {})
+    assert changes[0]["refused_actions"][0]["reason"] == rows[0]["error"]
+    document = {"messages": [], "world_actors": {"state_changes": changes}}
+
+    masked = mask_artifact(
+        json.dumps(document).encode(), ArtifactKind.TRANSCRIPT
+    ).decode()
+
+    assert not [value for value in echoed if value in masked]
+    (refused,) = json.loads(masked)["world_actors"]["state_changes"][0][
+        "refused_actions"
+    ]
+    assert refused["code"] == changes[0]["refused_actions"][0]["code"]
 
 
 def test_the_end_state_s_action_log_is_masked_and_its_tables_are_as_they_were() -> None:

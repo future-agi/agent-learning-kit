@@ -33,16 +33,24 @@ from ..providers.agent import _log_redacted, _redact_text
 from .outbound import ArtifactKind, redact_outbound_text
 
 # The lengths the kit cuts tool content to, with nothing added at the cut: the error of a call a
-# world records as refused by the value its tool returned (`world.runtime.GeneratedWorld._call`), a
-# result or an error (`call_runner._RESULT_TRUNCATE_CHARS`, and the local report's
-# `run.simulation._calls_of`), and each value the recorder writes
+# world records as refused by the value its tool returned (`world.runtime.GeneratedWorld._call`), the
+# error of a record write the world's database refuses (`world_door.REFUSED_RECORD` and
+# `REFUSED_RECORD_DETAIL_CHARS` of the database's message), a result or an error
+# (`call_runner._RESULT_TRUNCATE_CHARS`, the local report's `run.simulation._calls_of`, and the
+# in-process door's errors), and each value the recorder writes
 # (`simulation_worker_events._PAYLOAD_MAX`). A call's `input_omitted`/`output_omitted` flag says a
 # call was cut, not which value, so a value of one of these lengths is read as cut.
-_CUTS = (400, 2000, 4096)
+_CUTS = (331, 400, 2000, 4096)
 # A declared secret value shorter than this is not masked (`outbound._SHORTEST_REDACTABLE_SECRET`).
 _SHORTEST = 8
 # The fields of a call that hold what the tool was given and what it gave back.
 _CALL_FIELDS = frozenset({"arguments", "result", "error"})
+# Copies of a refused call's error, which take the rules its `error` takes: the action log's
+# `refusal`, which the world's door writes beside `error` when it refuses a call
+# (`world_door.WorldDoor`), and `reason` inside `refused_actions`, the record of what each actor
+# changed (`call_runner.trial_state_changes`). A `reason` anywhere else is not one.
+_ERROR_COPIES = frozenset({"refusal"})
+_ERROR_COPIES_IN = {"refused_actions": frozenset({"reason"})}
 # Message roles whose content is a tool's answer.
 _TOOL_ROLES = frozenset({"tool", "function", "tool_call_result"})
 # Keys of a chat message that hold a tool call or its answer.
@@ -228,7 +236,11 @@ def _walk(
                 else item_key
             )
             name = item_key if isinstance(item_key, str) else str(item_key)
-            call_field = name in _CALL_FIELDS
+            call_field = (
+                name in _CALL_FIELDS
+                or name in _ERROR_COPIES
+                or name in _ERROR_COPIES_IN.get(key, ())
+            )
             new_item = _walk(
                 item,
                 secrets,
