@@ -34,8 +34,10 @@ import asyncio
 import bisect
 import contextlib
 import dataclasses
+import functools
 import gc
 import inspect
+import io
 import itertools
 import json
 import random
@@ -47,6 +49,7 @@ import re
 import stat
 import tempfile
 import threading
+import tokenize
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -3359,6 +3362,8 @@ def _fold_spans(from_spans: list[Call]) -> tuple[list[Call], dict[tuple[str, str
                 kept_as[span.runtime_ids["event_id"]] = kept.runtime_ids.get("event_id", "")
             pair = (kept.trace_mark, span.trace_mark)
             folds[pair] = folds.get(pair, 0) + 1
+            if _is_its_text(kept, span):
+                kept.result, kept.output_omitted = span.result, False
         if told.get(id(kept)):
             # As the other tracer wrote them, and nothing else of its record.
             kept.arguments, kept.input_omitted = told[id(kept)], False
@@ -3536,6 +3541,7 @@ def _stays_on(
         not (other.result not in (None, "") if other.ok else other.error)
         or (_kept_result(kept) and (no_more or not other.output_omitted))
         or (other.ok and other.output_omitted and _begins_with(kept.result, other.result))
+        or _is_its_text(kept, other)
         or (not kept.ok and (kept.error or other.ok) and no_more)
     )
     outcome = kept.ok == other.ok or (not kept.ok and kept.trace_mark.startswith(_OWN_TRACERS))
@@ -3553,6 +3559,8 @@ def _one_call(span: Call, other: Call, values: Mapping[int, tuple[dict[str, Any]
     (mine, result), (theirs, other_result) = values[id(span)], values[id(other)]
     return not (
         _recorded_differently(span, other, same_result=lambda *_spans: not _unlike(result, other_result))
+        or _is_other_text(span, other)
+        or _is_other_text(other, span)
         or (mine and theirs and mine.keys() == theirs.keys() and _unlike(mine, theirs))
     )
 
@@ -4835,6 +4843,65 @@ def _framework_message(result: Any) -> bool:
         and set(result) == {"output"}
         and isinstance(result["output"], str)
         and result["output"].startswith("content=")
+    )
+
+
+# A message longer than the recorder keeps a value (`simulation_worker_events._PAYLOAD_MAX`) is read each time and
+# not cached: only a line past that bound is this long, and kept for the process's life such texts grow without end.
+_MESSAGE_CACHED_CHARS = 4096
+
+
+@functools.lru_cache(maxsize=1024)
+def _message_text(written: str) -> tuple[bool, Any]:
+    """Whether a framework's message has one whole quoted text, with another field or nothing after it, and that text
+    as a result is read. Python's own tokenizer and literal reader find it; anything else is no text."""
+    content = written.removeprefix("content=")
+    try:
+        first = next(tokenize.generate_tokens(io.StringIO(content).readline))
+        rest = content[len(first.string) :]
+        if first.type != tokenize.STRING or (
+            rest and not re.match(r" [A-Za-z_]+=", rest)
+        ):
+            return False, None
+        text = _structured(ast.literal_eval(first.string))
+        # A text as long as the cut may be one cut off, on either side.
+        whole = isinstance(text, (dict, list)) or (
+            isinstance(text, str) and len(text) < _RESULT_TRUNCATE_CHARS
+        )
+        return whole, text
+    except (SyntaxError, ValueError, RecursionError, tokenize.TokenError):
+        return False, None
+
+
+def _read_message(call: Call) -> tuple[bool, Any]:
+    if not _framework_message(call.result):
+        return False, None
+    written = call.result["output"]
+    if len(written) > _MESSAGE_CACHED_CHARS:
+        return _message_text.__wrapped__(written)
+    return _message_text(written)
+
+
+def _is_its_text(message: Call, other: Call) -> bool:
+    """Whether what the other recorded, whole, is the text of the first one's message."""
+    readable, text = _read_message(message)
+    return bool(
+        readable
+        and message.ok
+        and other.ok
+        and _kept_result(other)
+        and _alike(text, other.result)
+    )
+
+
+def _is_other_text(message: Call, other: Call) -> bool:
+    """Whether what the other recorded, whole, is another text than that of the first one's message."""
+    readable, text = _read_message(message)
+    return bool(
+        readable
+        and _kept_result(other)
+        and type(text) is type(other.result)
+        and not _alike(text, other.result)
     )
 
 
