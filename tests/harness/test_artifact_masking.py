@@ -136,6 +136,78 @@ def test_a_count_or_a_limit_stays_a_number() -> None:
     assert mask_call_content(arguments) == arguments
 
 
+def _digits(size: int) -> int:
+    return int(("1234567890" * 8)[:size])
+
+
+def _fewest_digits_masked_under(name: str) -> int:
+    """The fewest digits of a number the cleaner masks written as `{"<name>": <number>}`."""
+    for size in range(1, 64):
+        pair = json.dumps({name: _digits(size)})
+        if _cleaned(pair) != pair:
+            return size
+    raise AssertionError(f"the cleaner masks no number under {name!r}")
+
+
+def test_a_number_under_a_secret_s_name_is_masked_where_the_cleaner_masks_its_text() -> (
+    None
+):
+    size = _fewest_digits_masked_under("password")
+
+    assert mask_call_content({"password": _digits(size)}) == {"password": "[redacted]"}
+    (masked,) = _lines(
+        mask_artifact(
+            _trace(_line(arguments={"password": _digits(size)})),
+            ArtifactKind.TOOL_TRACE,
+        )
+    )
+    assert masked["arguments"] == {"password": "[redacted]"}
+
+
+def test_a_declared_value_held_as_a_number_is_masked() -> None:
+    declared = "8675309123"
+
+    (masked,) = _lines(
+        mask_artifact(
+            _trace(
+                _line(
+                    arguments={"account": int(declared)},
+                    result={"account_no": int(declared)},
+                )
+            ),
+            ArtifactKind.TOOL_TRACE,
+            (declared,),
+        )
+    )
+
+    assert masked["arguments"] == {"account": "***"}
+    assert masked["result"] == {"account_no": "***"}
+
+
+def test_a_number_the_cleaner_keeps_stays_a_number() -> None:
+    long = _digits(_fewest_digits_masked_under("password") + 4)
+    short = _digits(_fewest_digits_masked_under("password") - 1)
+    arguments = {
+        "token_count": long,
+        "max_tokens": long,
+        "amount": 12.5,
+        "password": short,
+        "api_key": None,
+        "secret": True,
+    }
+    for name in ("token_count", "max_tokens"):
+        assert _cleaned(json.dumps({name: long})) == json.dumps({name: long})
+
+    assert mask_call_content(arguments) is arguments
+
+
+def test_a_line_s_own_number_equal_to_a_declared_value_stays_a_number() -> None:
+    declared = "8675309123"
+    data = _trace(_line(at=int(declared)))
+
+    assert mask_artifact(data, ArtifactKind.TOOL_TRACE, (declared,)) is data
+
+
 # -- The tool trace ----------------------------------------------------------------------------
 
 
@@ -394,14 +466,41 @@ def test_a_declared_value_s_first_part_shorter_than_eight_ending_a_cut_value_is_
 def test_the_cut_lengths_are_the_kit_s() -> None:
     from fi.alk.harness import artifact_masking, call_runner, simulation_worker_events
 
-    assert artifact_masking._CUTS == (
+    assert set(artifact_masking._CUTS) == {
         call_runner._RESULT_TRUNCATE_CHARS,
         simulation_worker_events._PAYLOAD_MAX,
-    )
+        len(_refused_by_its_value("Error: " + "y" * 5000).error),
+    }
     assert (
         len(_calls_of([Call(name="a", arguments={}, result="y" * 5000)])[0]["result"])
         == 2000
     )
+
+
+def _refused_by_its_value(value: str) -> Call:
+    """A call a world bound to the agent's code records as refused because the tool returned
+    `value`, a text that starts with the agent's own refusal marker."""
+    from fi.alk.harness.world.runtime import GeneratedWorld
+
+    world = GeneratedWorld()
+    world.handlers = {"look_up": "def handle(args, db):\n    return args['v']\n"}
+    world.refusal_signature = '"Error:"'
+    call = world.call("look_up", {"v": value})
+    assert call.refused and call.result == value
+    return call
+
+
+def test_a_key_shape_the_world_s_refused_error_cut_ends_inside_is_masked() -> None:
+    value = "Error: " + "x " * 190 + KEY + " and more"
+    error = _refused_by_its_value(value).error
+    kept = KEY[: len(error) - value.index(KEY)]
+    assert len(error) < len(value) and error.endswith(kept) and len(kept) >= 12
+
+    (masked,) = _lines(
+        mask_artifact(_trace(_line(error=error)), ArtifactKind.TOOL_TRACE)
+    )
+
+    assert KEY[:12] not in masked["error"]
 
 
 def _cut_by_the_kit_at(tail: str) -> str:

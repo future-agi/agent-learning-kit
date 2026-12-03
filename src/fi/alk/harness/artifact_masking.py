@@ -13,10 +13,13 @@ Two rules, both the cleaner's:
 - The named rule, on the strings inside a call's arguments, result and error only: a value is
   masked whole where the cleaner masks it written as `{"<name>": "<value>"}` and keeps it written
   alone (`named_secret`).
+- Inside a call's arguments, result and error, a number is masked where the cleaner masks its
+  text: under its name, written as `{"<name>": <number>}`, or by the value rule on its digits. A
+  masked number is written as the masked text.
 
 Documents are parsed by kind and cleaned string by string, so JSON stays JSON. A string that holds
-a JSON object or list is walked and written back only if something in it changed. Numbers and
-booleans are kept. Bytes with nothing to mask are returned as they came.
+a JSON object or list is walked and written back only if something in it changed. Other numbers,
+booleans and null are kept. Bytes with nothing to mask are returned as they came.
 """
 
 from __future__ import annotations
@@ -29,12 +32,13 @@ from ..providers import secret_shapes
 from ..providers.agent import _log_redacted, _redact_text
 from .outbound import ArtifactKind, redact_outbound_text
 
-# The lengths the kit cuts tool content to, with nothing added at the cut: a result or an error
-# (`call_runner._RESULT_TRUNCATE_CHARS`, and the local report's `run.simulation._calls_of`), and
-# each value the recorder writes (`simulation_worker_events._PAYLOAD_MAX`). A call's
-# `input_omitted`/`output_omitted` flag says a call was cut, not which value, so a value of one of
-# these lengths is read as cut.
-_CUTS = (2000, 4096)
+# The lengths the kit cuts tool content to, with nothing added at the cut: the error of a call a
+# world records as refused by the value its tool returned (`world.runtime.GeneratedWorld._call`), a
+# result or an error (`call_runner._RESULT_TRUNCATE_CHARS`, and the local report's
+# `run.simulation._calls_of`), and each value the recorder writes
+# (`simulation_worker_events._PAYLOAD_MAX`). A call's `input_omitted`/`output_omitted` flag says a
+# call was cut, not which value, so a value of one of these lengths is read as cut.
+_CUTS = (400, 2000, 4096)
 # A declared secret value shorter than this is not masked (`outbound._SHORTEST_REDACTABLE_SECRET`).
 _SHORTEST = 8
 # The fields of a call that hold what the tool was given and what it gave back.
@@ -67,18 +71,23 @@ MASKING: dict[ArtifactKind, str] = {
 _Hits = list[str]
 
 
-def named_secret(key: str, value: str) -> bool:
+def named_secret(key: str, value: str | float) -> bool:
     """Whether the cleaner masks `value` because of the name it is written under: written as
-    `{"<key>": "<value>"}` and cleaned, the value's place holds more masking than the value
-    cleaned alone (the URL step, keys by shape) would give it."""
+    `{"<key>": "<value>"}` (a number unquoted) and cleaned, the value's place holds more masking
+    than the value cleaned alone (the URL step, keys by shape) would give it."""
     pair = json.dumps({key: value}, ensure_ascii=False)
     cleaned = _redact_text(pair, [], [])
     if cleaned == pair:
         return False
-    alone = json.dumps(_redact_text(value, [], []), ensure_ascii=False)[1:-1]
-    opening = json.dumps({key: ""}, ensure_ascii=False)[:-2]
-    if cleaned.startswith(opening) and cleaned.endswith('"}'):
-        return cleaned[len(opening) : -2] != alone
+    if isinstance(value, str):
+        alone = json.dumps(_redact_text(value, [], []), ensure_ascii=False)[1:-1]
+        opening, closing = json.dumps({key: ""}, ensure_ascii=False)[:-2], '"}'
+    else:
+        written = json.dumps(value)
+        alone = _redact_text(written, [], [])
+        opening, closing = pair[: -len(written) - 1], "}"
+    if cleaned.startswith(opening) and cleaned.endswith(closing):
+        return cleaned[len(opening) : -len(closing)] != alone
     # The name itself was masked: the value is masked where it is gone from the pair.
     return alone not in cleaned
 
@@ -86,7 +95,7 @@ def named_secret(key: str, value: str) -> bool:
 def mask_call_content(value: Any, secret_values: tuple[str, ...] = ()) -> Any:
     """A call's arguments, result or error with both rules applied; `value` is not changed."""
     hits: _Hits = []
-    masked = _walk(value, tuple(secret_values), True, "", hits)
+    masked = _walk(value, tuple(secret_values), True, "", hits, numbers=True)
     if hits:
         _log_redacted([], hits)
     return masked
@@ -189,17 +198,24 @@ def _dumped_like(inner: Any, text: str) -> str:
 
 
 def _walk(
-    node: Any, secrets: tuple[str, ...], named: bool, key: str, hits: _Hits
+    node: Any,
+    secrets: tuple[str, ...],
+    named: bool,
+    key: str,
+    hits: _Hits,
+    *,
+    numbers: bool,
 ) -> Any:
-    """`node` with every string cleaned; the named rule where `named`. Returns `node` itself when
-    nothing in it changed."""
+    """`node` with every string cleaned; the named rule where `named`, and numbers masked where
+    `numbers` (inside a call's arguments, result and error). Returns `node` itself when nothing in
+    it changed."""
     if isinstance(node, str):
         if named and node and named_secret(key, node):
             hits.append("named value")
             return secret_shapes.REDACTED
         inner = _json_inside(node)
         if inner is not None:
-            walked = _walk(inner, secrets, named, key, hits)
+            walked = _walk(inner, secrets, named, key, hits, numbers=numbers)
             return node if walked is inner else _dumped_like(walked, node)
         return _value(node, secrets, hits)
     if isinstance(node, dict):
@@ -212,7 +228,15 @@ def _walk(
                 else item_key
             )
             name = item_key if isinstance(item_key, str) else str(item_key)
-            new_item = _walk(item, secrets, named or name in _CALL_FIELDS, name, hits)
+            call_field = name in _CALL_FIELDS
+            new_item = _walk(
+                item,
+                secrets,
+                named or call_field,
+                name,
+                hits,
+                numbers=numbers or call_field,
+            )
             # Two keys that mask to the same text are both kept.
             unique, count = new_key, 1
             while unique in out:
@@ -222,16 +246,32 @@ def _walk(
             out[unique] = new_item
         return out if changed else node
     if isinstance(node, (list, tuple)):
-        items = [_walk(item, secrets, named, key, hits) for item in node]
+        items = [
+            _walk(item, secrets, named, key, hits, numbers=numbers) for item in node
+        ]
         if all(new is old for new, old in zip(items, node)):
             return node
         return tuple(items) if isinstance(node, tuple) else items
-    if node is None or isinstance(node, (bool, int, float)):
+    if node is None or isinstance(node, bool):
         return node
+    if isinstance(node, (int, float)):
+        return _number(node, secrets, key, hits) if numbers else node
     # Anything else is written out as its text, so its text is what is masked.
     text = str(node)
-    masked = _walk(text, secrets, named, key, hits)
+    masked = _walk(text, secrets, named, key, hits, numbers=numbers)
     return node if masked == text else masked
+
+
+def _number(
+    number: float, secrets: tuple[str, ...], key: str, hits: _Hits
+) -> float | str:
+    """A number of a call's content, or the masked text where the cleaner masks its text."""
+    if key and named_secret(key, number):
+        hits.append("named value")
+        return secret_shapes.REDACTED
+    text = json.dumps(number)
+    masked = redact_outbound_text(text, secrets, hits=hits)
+    return number if masked == text else masked
 
 
 # -- Each kind ------------------------------------------------------------------------------------
@@ -248,7 +288,7 @@ def _tool_trace(text: str, secrets: tuple[str, ...], hits: _Hits) -> str:
         except ValueError:
             lines[at] = _value(line, secrets, hits)
             continue
-        walked = _walk(parsed, secrets, False, "", hits)
+        walked = _walk(parsed, secrets, False, "", hits, numbers=False)
         if walked is not parsed:
             lines[at] = json.dumps(walked, sort_keys=True, default=str)
     return "\n".join(lines)
@@ -280,7 +320,7 @@ def _end_state(
     body: dict[str, Any], secrets: tuple[str, ...], hits: _Hits
 ) -> dict[str, Any]:
     log = body.get("action_log")
-    walked = _walk(log, secrets, False, "action_log", hits)
+    walked = _walk(log, secrets, False, "action_log", hits, numbers=False)
     return body if walked is log else {**body, "action_log": walked}
 
 
@@ -293,12 +333,13 @@ def _message(message: Any, secrets: tuple[str, ...], hits: _Hits) -> Any:
     for item_key, item in message.items():
         if item_key == "content":
             if str(message.get("role", "")).lower() in _TOOL_ROLES:
-                out[item_key] = _walk(item, secrets, True, item_key, hits)
+                out[item_key] = _walk(item, secrets, True, item_key, hits, numbers=True)
             elif isinstance(item, list):
                 out[item_key] = _tool_blocks(item, secrets, hits)
         elif item_key in _MESSAGE_CALL_KEYS:
+            call_field = item_key in _CALL_FIELDS
             out[item_key] = _walk(
-                item, secrets, item_key in _CALL_FIELDS, item_key, hits
+                item, secrets, call_field, item_key, hits, numbers=call_field
             )
     changed = any(out[item_key] is not message[item_key] for item_key in message)
     return out if changed else message
@@ -308,7 +349,7 @@ def _tool_blocks(blocks: list[Any], secrets: tuple[str, ...], hits: _Hits) -> li
     """A message's content blocks with each tool block (`tool_use`, `tool_result`,
     `function_call`, ...) masked by both rules; text blocks are left as they are."""
     walked = [
-        _walk(block, secrets, True, "", hits)
+        _walk(block, secrets, True, "", hits, numbers=True)
         if isinstance(block, dict) and _is_tool_block(block)
         else block
         for block in blocks
@@ -332,7 +373,9 @@ def _transcript(
             out["messages"] = walked
     for item_key in ("call_actors", "world_actors", "notices"):
         if item_key in document:
-            out[item_key] = _walk(document[item_key], secrets, False, item_key, hits)
+            out[item_key] = _walk(
+                document[item_key], secrets, False, item_key, hits, numbers=False
+            )
     changed = any(out[item_key] is not document[item_key] for item_key in document)
     return out if changed else document
 
@@ -343,7 +386,7 @@ def _trace(text: str, secrets: tuple[str, ...], hits: _Hits) -> str:
         parsed = _loads(text)
     except ValueError:
         return _value(text, secrets, hits)
-    walked = _walk(parsed, secrets, True, "", hits)
+    walked = _walk(parsed, secrets, True, "", hits, numbers=False)
     if walked is parsed:
         return text
     ending = text[len(text.rstrip()) :]
