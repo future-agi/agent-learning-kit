@@ -1163,6 +1163,38 @@ def test_fixed_port_single_world_marks_concurrent_isolation_not_applicable() -> 
     assert _world_isolation_status({"conformance": True}) is CheckStatus.PASSED
 
 
+@pytest.mark.parametrize(
+    "build_output",
+    [
+        # Parallel worlds 1 as asked: the conformance gate never runs, nothing degraded.
+        {"conformance": None, "conformance_reason": None, "requested_parallelism": 1,
+         "effective_parallelism": 1, "degrade_reason": None},
+        # A second world would not start, so the runtime fell back to one.
+        {"conformance": None, "requested_parallelism": 4, "effective_parallelism": 1,
+         "degrade_reason": "world_start_failed"},
+    ],
+    ids=["asked_for_one_world", "fell_back_to_one_world"],
+)
+def test_one_world_at_a_time_has_no_concurrent_isolation_to_certify(build_output) -> None:
+    # A one-world certificate recorded NOT_RUN here, which the reuse gate refuses: an in-process agent's
+    # build crashed its guest (certification_incomplete: world_isolation) whenever self-repair re-entered
+    # authoring, and every retried attempt crashed the same way.
+    assert _world_isolation_status(build_output) is CheckStatus.NOT_APPLICABLE
+
+
+@pytest.mark.parametrize(
+    "build_output",
+    [
+        {"conformance": None, "effective_parallelism": 2, "degrade_reason": None},
+        {"conformance": None},
+        {},
+    ],
+    ids=["two_worlds_unproved", "parallelism_unknown", "no_build_output"],
+)
+def test_unproved_isolation_above_one_world_stays_not_run(build_output) -> None:
+    assert _world_isolation_status(build_output) is CheckStatus.NOT_RUN
+
+
 def test_external_provider_runtime_evidence_marks_state_checks_not_applicable(
     tmp_path, monkeypatch
 ) -> None:

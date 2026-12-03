@@ -113,10 +113,11 @@ def _world_isolation_status(build_output: dict):
 
     if build_output.get("conformance") is True:
         return CheckStatus.PASSED
-    if (
-        build_output.get("degrade_reason") == "fixed_port"
-        and build_output.get("effective_parallelism") == 1
-    ):
+    # One world runs at a time, whether asked for (parallel worlds 1) or enforced (a fixed port, a
+    # second world that would not start): there is no concurrent boundary to certify, and the
+    # conformance gate only runs above one world. NOT_RUN here would be refused by the reuse gate
+    # (`verify_runtime_certification`), crashing the guest when self-repair re-enters authoring.
+    if build_output.get("effective_parallelism") == 1:
         return CheckStatus.NOT_APPLICABLE
     return CheckStatus.NOT_RUN
 
@@ -203,8 +204,8 @@ def _write_runtime_evidence(
         )
     elif world_isolation is CheckStatus.NOT_APPLICABLE and not external_provider and not native_observation:
         limitations.append(
-            "concurrent world isolation is not applicable because a fixed-port runtime is "
-            "enforced at single-world parallelism; reset equivalence remains certified"
+            "concurrent world isolation is not applicable because the runtime runs one world at a "
+            "time; reset equivalence remains certified"
         )
     if action_report.executable != action_report.total:
         limitations.append(
