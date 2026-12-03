@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from opentelemetry.sdk.trace import TracerProvider
@@ -513,7 +513,7 @@ def _ended_by_the_agent(*, ok: bool, result: Any = None, error: str = "") -> str
     """The error the in-process door records for a call the agent's own tool ended."""
     from fi.alk.harness.in_process_door import InProcessDoor, _Pending
 
-    door = InProcessDoor(door=object())  # type: ignore[arg-type]
+    door = InProcessDoor(door=cast(Any, object()))
     waiting = _Pending()
     waiting.finished.set()
     door.pending["c"] = waiting
