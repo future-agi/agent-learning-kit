@@ -5,6 +5,8 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
+import pytest
+
 from fi.alk.harness.world.runtime import Db, GeneratedWorld, call_agent_tool
 from fi.alk.harness.world.tools import _binding
 
@@ -85,3 +87,95 @@ def test_state_first_tools_keep_their_convention():
     assert call_agent_tool(
         tool, {"deal_id": 3}, Db(store=None, state="S"), state=True
     ) == ("S", 3)
+
+
+# -- framework tool objects --------------------------------------------------------------
+#
+# A handler binds the agent's own tool by name, and a framework-decorated tool is an object, not
+# a function: LangChain's `@tool` gives a StructuredTool, ADK passes its ToolContext to a parameter
+# called `tool_context`. Each must run the way its framework runs it, or every sealed handler for
+# that agent crashes and the environment cannot be played.
+
+
+def _bound(tmp_path: Path, module: str, source: str, *names: str) -> GeneratedWorld:
+    _module(tmp_path, module, source)
+    world = _world_with_deal()
+    for name in names:
+        world.handlers[name] = _binding(
+            module=module, called=name, style="function", first_arg="", factory=""
+        )
+    return world
+
+
+def test_a_sealed_handler_runs_a_langchain_tool_through_its_own_invoke(tmp_path):
+    # The Ava lock's handlers: `call_agent_tool(get_policy, args, db)` on a LangChain @tool.
+    pytest.importorskip("langchain_core")
+    world = _bound(
+        tmp_path,
+        "lc_tools",
+        "from langchain_core.tools import tool\n"
+        "@tool\n"
+        "def get_policy(topic: str) -> dict:\n"
+        "    '''The firm's policy on a topic.'''\n"
+        "    return {'topic': topic, 'policy': 'no advice'}\n"
+        "@tool\n"
+        "async def get_quote(symbol: str) -> dict:\n"
+        "    '''A quote, from an async-only tool.'''\n"
+        "    return {'symbol': symbol, 'price': 10}\n",
+        "get_policy",
+        "get_quote",
+    )
+    call = world.call("get_policy", {"topic": "advice"})
+    assert call.ok, call.error
+    assert call.result == {"topic": "advice", "policy": "no advice"}
+    quote = world.call("get_quote", {"symbol": "ACME"})
+    assert quote.ok, quote.error
+    assert quote.result == {"symbol": "ACME", "price": 10}
+
+
+def test_a_langchain_tool_still_rejects_arguments_its_schema_does_not_accept(tmp_path):
+    pytest.importorskip("langchain_core")
+    world = _bound(
+        tmp_path,
+        "lc_strict",
+        "from langchain_core.tools import tool\n"
+        "@tool\n"
+        "def get_policy(topic: str) -> dict:\n"
+        "    '''The firm's policy on a topic.'''\n"
+        "    return {'topic': topic}\n",
+        "get_policy",
+    )
+    call = world.call("get_policy", {})
+    assert not call.ok and not call.refused
+
+
+_ADK_MEMORY = (
+    "from google.adk.tools import FunctionTool, ToolContext\n"
+    "def memorize(key: str, value: str, tool_context: ToolContext):\n"
+    "    tool_context.state[key] = value\n"
+    "    return {'status': f'Stored {key}'}\n"
+    "async def recall(key: str, tool_context: ToolContext):\n"
+    "    return {'value': tool_context.state.get(key)}\n"
+    "remember = FunctionTool(memorize)\n"
+)
+
+
+def test_an_adk_tool_gets_a_tool_context_whose_state_lasts_for_the_world(tmp_path):
+    # The travel concierge's `memorize(key, value, tool_context)`, and the FunctionTool wrapping it.
+    world = _bound(tmp_path, "adk_memory", _ADK_MEMORY, "memorize", "recall", "remember")
+    stored = world.call("memorize", {"key": "seat", "value": "aisle"})
+    assert stored.ok, stored.error
+    assert world.call("recall", {"key": "seat"}).result == {"value": "aisle"}
+    assert world.call("remember", {"key": "meal", "value": "veg"}).ok
+    assert world.call("recall", {"key": "meal"}).result == {"value": "veg"}
+
+    fresh = _bound(tmp_path, "adk_memory", _ADK_MEMORY, "recall")
+    assert fresh.call("recall", {"key": "seat"}).result == {"value": None}
+
+
+def test_reverting_a_world_reverts_what_an_adk_tool_remembered(tmp_path):
+    world = _bound(tmp_path, "adk_memory_revert", _ADK_MEMORY, "memorize", "recall")
+    mark = world.checkpoint()
+    assert world.call("memorize", {"key": "seat", "value": "aisle"}).ok
+    world.revert(mark)
+    assert world.call("recall", {"key": "seat"}).result == {"value": None}
