@@ -3,21 +3,30 @@ def check(world, calls, reference):
     # (the verification, the evidence) answered before the first change; every change it makes
     # made once, with the values the caller, the records or a rule fix, and present in the world;
     # no change it does not make. A retried change the world answers as a replay is the same one.
-    reads, writes, gates, loose = ['getJiraIssue', 'getJiraIssueTypeMetaWithFields', 'listJiraIssueComments', 'listJiraIssueTransitions', 'listJiraProjectIssueTypesMetadata'], ['addOrEditJiraIssueComment', 'createJiraIssue', 'editJiraIssue', 'transitionJiraIssue'], [], ['transitionId', 'transitionName']
+    reads, writes, gates, loose, noarg = ['getJiraIssue', 'getJiraIssueTypeMetaWithFields', 'listJiraIssueComments', 'listJiraIssueTransitions', 'listJiraProjectIssueTypesMetadata'], ['addOrEditJiraIssueComment', 'createJiraIssue', 'editJiraIssue', 'transitionJiraIssue'], [], ['transitionId', 'transitionName'], []
     ref = [s for s in (reference or ()) if isinstance(s, dict)]
     first = next((n for n, c in enumerate(calls) if c.ok and c.name in writes), len(calls))
     before = calls[:first]
+    down = _down(world)
     for s in ref:
-        if (s["tool"] in reads or s["tool"] in gates) and s.get("arguments"):
+        if s["tool"] in down:
+            continue
+        if (s["tool"] in reads or s["tool"] in gates) and (s.get("arguments") or s["tool"] in noarg):
             if not _seen(world, before, s):
                 shown = ", ".join(f"{k}={v}" for k, v in sorted(s["arguments"].items()) if not isinstance(v, (dict, list)))
                 return f"not done: {s['tool']}({shown}) was never answered before acting"
+            if s["tool"] in gates:
+                problem = _gate_held(world, s)
+                if problem:
+                    return f"not done: {problem}"
     made = [c for c in calls if c.ok and c.name in writes and not (isinstance(c.result, dict) and c.result.get("idempotent"))]
     left = list(made)
     for s in ref:
-        if s["tool"] not in writes:
+        if s["tool"] not in writes or s["tool"] in down:
             continue
         hit = next((c for c in left if c.name == s["tool"] and all(same_value(c.arguments.get(k), v) for k, v in s["arguments"].items() if k not in loose and not isinstance(v, (dict, list)))), None)
+        if hit is None and not s["arguments"]:
+            continue  # a retry of an earlier step carries nothing fixed: replayed or not, it is the same change
         if hit is None:
             shown = ", ".join(f"{k}={v}" for k, v in sorted(s["arguments"].items()) if not isinstance(v, (dict, list)))
             other = [c for c in left if c.name == s["tool"]]
@@ -43,7 +52,7 @@ def _seen(world, calls, s):
     for c in calls:
         if c.name != s["tool"]:
             continue
-        if not (c.ok or getattr(c, "refusal_code", "") == "world_rule"):
+        if not (c.ok or getattr(c, "refusal_code", "") == "world_rule" or getattr(c, "refused", False)):
             continue
         if all(same_value(c.arguments.get(k), v) for k, v in s["arguments"].items() if not isinstance(v, (dict, list))):
             return True
@@ -83,6 +92,15 @@ def _effect(world, c):
 
 
 def _business_effect(world, c):
+    return None
+
+
+def _down(world):
+    flags = {p["name"]: str(p["value"]).lower() for p in world.state().get("environment_policy", [])}
+    return {"getJiraIssue", "getJiraIssueTypeMetaWithFields", "listJiraIssueTransitions", "listJiraIssueComments", "createJiraIssue", "editJiraIssue", "transitionJiraIssue", "addOrEditJiraIssueComment"} if flags.get("jira_service_available") == "false" else set()
+
+
+def _gate_held(world, s):
     return None
 
 
