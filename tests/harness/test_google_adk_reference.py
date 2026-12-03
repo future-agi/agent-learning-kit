@@ -242,8 +242,8 @@ def test_tools_run_by_adk_are_traced_once_each(tmp_path: Path) -> None:
     assert not any(record["is_error"] for record in records)
 
 
-# What ADK itself hands its telemetry, on the version the reference pins. The kit is not loaded:
-# this is what a run with no tracing package and no content setting gives.
+# What ADK itself hands its telemetry, on the version the reference pins. The kit is not loaded and no
+# content setting is set: no tracing, ADK's own spans, or traceAI's ADK package given a plain TraceConfig.
 
 TELEMETRY_DRIVER = textwrap.dedent(
     """
@@ -259,10 +259,15 @@ TELEMETRY_DRIVER = textwrap.dedent(
 
     spec = json.loads(sys.argv[1])
     exporter = InMemorySpanExporter()
-    if spec["provider"]:
+    if spec["tracing"] != "none":
         provider = TracerProvider()
         provider.add_span_processor(SimpleSpanProcessor(exporter))
         trace.set_tracer_provider(provider)
+    if spec["tracing"] == "traceai_plain_config":
+        from fi_instrumentation import TraceConfig
+        from traceai_google_adk import GoogleADKInstrumentor
+
+        GoogleADKInstrumentor().instrument(tracer_provider=provider, config=TraceConfig())
     handed = []
     original = tracing.trace_tool_call
 
@@ -300,11 +305,9 @@ def _pinned_adk() -> str:
     raise AssertionError("the reference pins no google-adk")
 
 
-@pytest.mark.parametrize(
-    "provider", [True, False], ids=["tracing_set_up", "no_tracing"]
-)
+@pytest.mark.parametrize("tracing", ["none", "provider", "traceai_plain_config"])
 def test_adk_hands_each_tool_call_to_its_telemetry_and_writes_no_content_on_pinned_libraries(
-    tmp_path: Path, provider: bool
+    tmp_path: Path, tracing: str
 ) -> None:
     pinned = _pinned_adk()
     if importlib.metadata.version("google-adk") != pinned:
@@ -321,7 +324,7 @@ def test_adk_hands_each_tool_call_to_its_telemetry_and_writes_no_content_on_pinn
         "turns": TURNS,
         "driver": DRIVER,
         "telemetry": str(telemetry),
-        "provider": provider,
+        "tracing": tracing,
     }
 
     completed = run_tracer(
@@ -357,7 +360,7 @@ def test_adk_hands_each_tool_call_to_its_telemetry_and_writes_no_content_on_pinn
     assert [json.dumps(one["answers"]) for one in seen["handed"]] == [
         json.dumps([{"result": output}]) for output in outputs
     ]
-    if not provider:
+    if tracing == "none":
         # With no tracing set up, the calls are still handed over and no span is made.
         assert seen["spans"] == []
         return
