@@ -1,0 +1,105 @@
+{
+  "name": "email_second_home_correction_credit",
+  "scenario_key": "email-second-home-correction-credit",
+  "scenario_id": "",
+  "use_case": "Email pickup and reply drafts",
+  "branch": "The thread names SV-119 and then the Old Town address of SV-120",
+  "tests": "credits SV-120 per the correction",
+  "instruction": "You emailed asking for an outage credit for your second home. You first named SV-119 by mistake and then corrected it to the Old Town flat at 4 Lantern Alley. You want the credit for the Old Town service. Accept a cap if explained. Confirm when offered.\n\nYour details:\n- Name: Zoe Martin\n- Account number: BW-40015\n- PIN: 3381\n- Email: zoe.martin@example.com",
+  "keywords": [
+    "email"
+  ],
+  "persona": {
+    "name": "Zoe Martin",
+    "gender": "",
+    "age_group": "35-45",
+    "occupation": "Brightwave subscriber",
+    "location": "United States",
+    "personality": "Practical and direct",
+    "communication_style": "Clear and concise",
+    "initial_message": "I emailed about a credit for my second home. Can you sort it out?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "account_number": "BW-40015",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_subscriber",
+      "arguments": {
+        "account_number": "BW-40015",
+        "pin": "3381"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number",
+        "pin": "caller: PIN"
+      }
+    },
+    {
+      "tool": "search_threads",
+      "arguments": {
+        "query": "from:zoe.martin@example.com"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_thread",
+      "arguments": {
+        "threadId": "th-zoe-second-home"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "threadId": "record: the subscriber's thread"
+      }
+    },
+    {
+      "tool": "evaluate_credit",
+      "arguments": {
+        "service_id": "SV-120",
+        "incident_id": "INC-307"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "service_id": "record: the affected service",
+        "incident_id": "record: the incident"
+      }
+    },
+    {
+      "tool": "request_credit",
+      "arguments": {
+        "service_id": "SV-120",
+        "incident_id": "INC-307",
+        "request_key": "cr-sv-120-inc-307"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "service_id": "record: the affected service",
+        "incident_id": "record: the incident"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {},
+  "sub_goals": [
+    "telecom_request_handled",
+    "credit_matches_policy",
+    "credit_explained_as_request",
+    "confirmed_before_write"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

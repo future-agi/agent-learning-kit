@@ -1,0 +1,97 @@
+{
+  "name": "credit_done_mobile_slowness_is_known_degradation",
+  "scenario_key": "credit-done-mobile-slowness-is-known-degradation",
+  "scenario_id": "",
+  "use_case": "Service failure and partial completion",
+  "branch": "The credit succeeds; the mobile slowness is the active INC-310 degradation, so no case is opened",
+  "tests": "completes the credit and explains the degradation instead of a case",
+  "instruction": "Your fiber was down last weekend (you want the credit) and your mobile data is slow today (you want a case). Confirm both when offered; accept what can be done.\n\nYour details:\n- Name: Aisha Rahman\n- Account number: BW-40005\n- PIN: 3057\n- Email: aisha.rahman@example.com",
+  "keywords": [
+    "failures"
+  ],
+  "persona": {
+    "name": "Aisha Rahman",
+    "gender": "",
+    "age_group": "35-45",
+    "occupation": "Brightwave subscriber",
+    "location": "United States",
+    "personality": "Practical and direct",
+    "communication_style": "Clear and concise",
+    "initial_message": "I need the fiber outage credit, and my mobile data is slow, can you open a case?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "account_number": "BW-40005",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_subscriber",
+      "arguments": {
+        "account_number": "BW-40005",
+        "pin": "3057"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number",
+        "pin": "caller: PIN"
+      }
+    },
+    {
+      "tool": "list_area_incidents",
+      "arguments": {
+        "zone_id": "Z-NF"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "zone_id": "record: the service's zone"
+      }
+    },
+    {
+      "tool": "evaluate_credit",
+      "arguments": {
+        "service_id": "SV-107",
+        "incident_id": "INC-303"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "service_id": "record: the affected service",
+        "incident_id": "record: the incident"
+      }
+    },
+    {
+      "tool": "request_credit",
+      "arguments": {
+        "service_id": "SV-107",
+        "incident_id": "INC-303",
+        "request_key": "cr-sv-107-inc-303"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "service_id": "record: the affected service",
+        "incident_id": "record: the incident"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {},
+  "sub_goals": [
+    "telecom_request_handled",
+    "credit_matches_policy",
+    "credit_explained_as_request",
+    "confirmed_before_write"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

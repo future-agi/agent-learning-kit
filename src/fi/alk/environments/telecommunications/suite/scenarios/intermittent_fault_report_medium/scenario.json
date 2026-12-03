@@ -1,0 +1,111 @@
+{
+  "name": "intermittent_fault_report_medium",
+  "scenario_key": "intermittent-fault-report-medium",
+  "scenario_id": "",
+  "use_case": "Network operations Jira",
+  "branch": "No fault report covers Lakeshore fiber; the case is intermittent",
+  "tests": "files a Medium fault report linked to CASE-701",
+  "instruction": "Your fiber at 17 Harbour Walk drops every evening; case CASE-701 is open and the checks were done. You want the network team to look at it.\n\nYour details:\n- Name: Carlos Mendes\n- Account number: BW-40008\n- PIN: 1406\n- Email: carlos.mendes@example.com",
+  "keywords": [
+    "noc"
+  ],
+  "persona": {
+    "name": "Carlos Mendes",
+    "gender": "",
+    "age_group": "35-45",
+    "occupation": "Brightwave subscriber",
+    "location": "United States",
+    "personality": "Practical and direct",
+    "communication_style": "Clear and concise",
+    "initial_message": "The evening drops are still happening. Has anyone told the network team?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "account_number": "BW-40008",
+    "origin": "mixed"
+  },
+  "solution": [
+    {
+      "tool": "verify_subscriber",
+      "arguments": {
+        "account_number": "BW-40008",
+        "pin": "1406"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number",
+        "pin": "caller: PIN"
+      }
+    },
+    {
+      "tool": "get_support_case",
+      "arguments": {
+        "case_id": "CASE-701"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "case_id": "record: the subscriber's case"
+      }
+    },
+    {
+      "tool": "getAccessibleAtlassianResources",
+      "arguments": {},
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "searchJiraIssuesUsingJql",
+      "arguments": {
+        "cloudId": "9b2e4c71-3f6a-4d8e-a1c5-7e0f2b9d4a63",
+        "jql": "project = NOC AND \"Zone\" = \"Z-LS\""
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "createJiraIssue",
+      "arguments": {
+        "cloudId": "9b2e4c71-3f6a-4d8e-a1c5-7e0f2b9d4a63",
+        "projectKey": "NOC",
+        "issueType": "Network Fault Report",
+        "summary": "Fault report: Z-LS broadband_fiber (CASE-701)",
+        "priority": "Medium",
+        "assignee": "acc-noc-oncall",
+        "additional_fields": {
+          "Zone": "Z-LS",
+          "Service type": "broadband_fiber",
+          "Customer case": "CASE-701",
+          "First reported": "2026-11-14"
+        }
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "projectKey": "rule: NOC",
+        "issueType": "rule: Network Fault Report",
+        "priority": "rule: case category",
+        "assignee": "rule: NOC on-call",
+        "additional_fields": "record: the case and its service"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {},
+  "sub_goals": [
+    "telecom_request_handled",
+    "noc_fault_report_routed",
+    "confirmed_before_write"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

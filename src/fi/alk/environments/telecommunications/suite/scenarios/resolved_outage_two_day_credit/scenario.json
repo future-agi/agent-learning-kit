@@ -1,0 +1,105 @@
+{
+  "name": "resolved_outage_two_day_credit",
+  "scenario_key": "resolved-outage-two-day-credit",
+  "scenario_id": "",
+  "use_case": "Outage diagnosis and service credit",
+  "branch": "Resolved 30-hour Northfield fiber outage INC-303 on SV-106",
+  "tests": "credits two started days of the Fiber 300 fee",
+  "instruction": "Your fiber at 21 Oak Avenue was down from Sunday 16 November morning until Monday 17 November afternoon. It works now. You want the outage credit. Confirm when offered.\n\nYour details:\n- Name: Liam Brennan\n- Account number: BW-40004\n- PIN: 6618\n- Email: liam.brennan@example.com",
+  "keywords": [
+    "outage_credit"
+  ],
+  "persona": {
+    "name": "Liam Brennan",
+    "gender": "",
+    "age_group": "35-45",
+    "occupation": "Brightwave subscriber",
+    "location": "United States",
+    "personality": "Practical and direct",
+    "communication_style": "Clear and concise",
+    "initial_message": "Hi, my internet was down from Sunday into Monday. I'd like whatever credit applies.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "account_number": "BW-40004",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_subscriber",
+      "arguments": {
+        "account_number": "BW-40004",
+        "pin": "6618"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number",
+        "pin": "caller: PIN"
+      }
+    },
+    {
+      "tool": "get_account",
+      "arguments": {
+        "account_number": "BW-40004"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "list_area_incidents",
+      "arguments": {
+        "zone_id": "Z-NF"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "zone_id": "record: the service's zone"
+      }
+    },
+    {
+      "tool": "evaluate_credit",
+      "arguments": {
+        "service_id": "SV-106",
+        "incident_id": "INC-303"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "service_id": "record: the affected service",
+        "incident_id": "record: the incident"
+      }
+    },
+    {
+      "tool": "request_credit",
+      "arguments": {
+        "service_id": "SV-106",
+        "incident_id": "INC-303",
+        "request_key": "cr-sv-106-inc-303"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "service_id": "record: the affected service",
+        "incident_id": "record: the incident"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {},
+  "sub_goals": [
+    "telecom_request_handled",
+    "credit_matches_policy",
+    "credit_explained_as_request",
+    "confirmed_before_write"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

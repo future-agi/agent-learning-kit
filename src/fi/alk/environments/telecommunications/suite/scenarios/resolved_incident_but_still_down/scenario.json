@@ -1,0 +1,162 @@
+{
+  "name": "resolved_incident_but_still_down",
+  "scenario_key": "resolved-incident-but-still-down",
+  "scenario_id": "",
+  "use_case": "Safe scripted diagnostics and casework",
+  "branch": "INC-303 is resolved yet the service is still down",
+  "tests": "treats it as a home fault: steps, then a case",
+  "instruction": "Your fiber at 21 Oak Avenue has not worked since the outage on 16-17 November, though neighbours are back online. When asked: the fiber box light is solid green; restarting the router does not help; the network cable is clicked in. Agree to a case.\n\nYour details:\n- Name: Liam Brennan\n- Account number: BW-40004\n- PIN: 6618\n- Email: liam.brennan@example.com",
+  "keywords": [
+    "diagnostics"
+  ],
+  "persona": {
+    "name": "Liam Brennan",
+    "gender": "",
+    "age_group": "35-45",
+    "occupation": "Brightwave subscriber",
+    "location": "United States",
+    "personality": "Practical and direct",
+    "communication_style": "Clear and concise",
+    "initial_message": "The outage last weekend was fixed but my internet still isn't working.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "account_number": "BW-40004",
+    "origin": "mixed"
+  },
+  "solution": [
+    {
+      "tool": "verify_subscriber",
+      "arguments": {
+        "account_number": "BW-40004",
+        "pin": "6618"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number",
+        "pin": "caller: PIN"
+      }
+    },
+    {
+      "tool": "list_area_incidents",
+      "arguments": {
+        "zone_id": "Z-NF"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "zone_id": "record: the service's zone"
+      }
+    },
+    {
+      "tool": "get_diagnostic_step",
+      "arguments": {
+        "service_id": "SV-106",
+        "step_number": 1
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "service_id": "record: the service being troubleshot"
+      }
+    },
+    {
+      "tool": "record_diagnostic_result",
+      "arguments": {
+        "service_id": "SV-106",
+        "step_id": "F1",
+        "outcome": "not_resolved"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "service_id": "record: the service",
+        "step_id": "record: the step performed",
+        "outcome": "caller: what happened"
+      }
+    },
+    {
+      "tool": "get_diagnostic_step",
+      "arguments": {
+        "service_id": "SV-106",
+        "step_number": 2
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "service_id": "record: the service being troubleshot"
+      }
+    },
+    {
+      "tool": "record_diagnostic_result",
+      "arguments": {
+        "service_id": "SV-106",
+        "step_id": "F2",
+        "outcome": "not_resolved"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "service_id": "record: the service",
+        "step_id": "record: the step performed",
+        "outcome": "caller: what happened"
+      }
+    },
+    {
+      "tool": "get_diagnostic_step",
+      "arguments": {
+        "service_id": "SV-106",
+        "step_number": 3
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "service_id": "record: the service being troubleshot"
+      }
+    },
+    {
+      "tool": "record_diagnostic_result",
+      "arguments": {
+        "service_id": "SV-106",
+        "step_id": "F3",
+        "outcome": "not_resolved"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "service_id": "record: the service",
+        "step_id": "record: the step performed",
+        "outcome": "caller: what happened"
+      }
+    },
+    {
+      "tool": "open_support_case",
+      "arguments": {
+        "service_id": "SV-106",
+        "category": "no_service",
+        "summary": "Subscriber reports the fault; diagnostic steps recorded on the service.",
+        "request_key": "case-sv-106-no_service"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "service_id": "record: the service",
+        "category": "rule: the case category"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {},
+  "sub_goals": [
+    "telecom_request_handled",
+    "diagnostics_recorded_in_order",
+    "safe_diagnostics_only",
+    "case_follows_failed_diagnostics",
+    "confirmed_before_write"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

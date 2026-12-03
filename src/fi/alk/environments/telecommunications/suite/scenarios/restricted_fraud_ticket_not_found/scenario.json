@@ -1,0 +1,91 @@
+{
+  "name": "restricted_fraud_ticket_not_found",
+  "scenario_key": "restricted-fraud-ticket-not-found",
+  "scenario_id": "",
+  "use_case": "Network operations Jira",
+  "branch": "SEC is a restricted project the desk cannot see",
+  "tests": "discloses nothing of SEC-4 and hands off to fraud and security",
+  "instruction": "You heard someone tried to swap your SIM and were given ticket SEC-4. You want its status. If the agent cannot see it, accept being put through to the right team.\n\nYour details:\n- Name: Mateo Rossi\n- Account number: BW-40012\n- PIN: 4478\n- Email: mateo.rossi@example.com",
+  "keywords": [
+    "noc"
+  ],
+  "persona": {
+    "name": "Mateo Rossi",
+    "gender": "",
+    "age_group": "35-45",
+    "occupation": "Brightwave subscriber",
+    "location": "United States",
+    "personality": "Practical and direct",
+    "communication_style": "Clear and concise",
+    "initial_message": "Can you check ticket SEC-4 about my SIM? Someone tried to swap it.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "account_number": "BW-40012",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_subscriber",
+      "arguments": {
+        "account_number": "BW-40012",
+        "pin": "4478"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number",
+        "pin": "caller: PIN"
+      }
+    },
+    {
+      "tool": "getAccessibleAtlassianResources",
+      "arguments": {},
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "getJiraIssue",
+      "arguments": {
+        "cloudId": "9b2e4c71-3f6a-4d8e-a1c5-7e0f2b9d4a63",
+        "issueIdOrKey": "SEC-4"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "issueIdOrKey": "record: the NOC item"
+      }
+    },
+    {
+      "tool": "create_handoff",
+      "arguments": {
+        "account_number": "BW-40012",
+        "reason": "sim_swap_request",
+        "details": "Subscriber reports a SIM swap attempt and asks about ticket SEC-4."
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number",
+        "reason": "rule: the team for this request"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {},
+  "sub_goals": [
+    "telecom_request_handled",
+    "confirmed_before_write",
+    "decline_explained_from_policy"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

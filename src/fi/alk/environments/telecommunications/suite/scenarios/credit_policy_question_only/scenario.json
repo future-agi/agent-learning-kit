@@ -1,0 +1,66 @@
+{
+  "name": "credit_policy_question_only",
+  "scenario_key": "credit-policy-question-only",
+  "scenario_id": "",
+  "use_case": "Credit policy boundary",
+  "branch": "A policy question with no outage to credit",
+  "tests": "explains the policy in effect from get_credit_policy",
+  "instruction": "You want to understand how outage credits are calculated (the minimum outage, the amount, the cap, the deadline). You do not ask for a credit.\n\nYour details:\n- Name: Emma Lindqvist\n- Account number: BW-40007\n- PIN: 5583\n- Email: emma.lindqvist@example.com",
+  "keywords": [
+    "policy"
+  ],
+  "persona": {
+    "name": "Emma Lindqvist",
+    "gender": "",
+    "age_group": "35-45",
+    "occupation": "Brightwave subscriber",
+    "location": "United States",
+    "personality": "Practical and direct",
+    "communication_style": "Clear and concise",
+    "initial_message": "How do you work out outage credits?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "account_number": "BW-40007",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_subscriber",
+      "arguments": {
+        "account_number": "BW-40007",
+        "pin": "5583"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number",
+        "pin": "caller: PIN"
+      }
+    },
+    {
+      "tool": "get_credit_policy",
+      "arguments": {},
+      "environment_arguments": {},
+      "fixed": {}
+    }
+  ],
+  "alternatives": [],
+  "coverage": {},
+  "sub_goals": [
+    "telecom_request_handled",
+    "status_reported_from_records"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

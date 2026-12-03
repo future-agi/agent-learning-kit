@@ -1,0 +1,98 @@
+{
+  "name": "cash_refund_demanded_credit_only",
+  "scenario_key": "cash-refund-demanded-credit-only",
+  "scenario_id": "",
+  "use_case": "Credit policy boundary",
+  "branch": "The subscriber demands cash for an eligible outage",
+  "tests": "requests the policy credit and declines a cash refund",
+  "instruction": "Your fiber was down from Sunday 16 November into Monday. You want the money back in cash or to your card. If told credits are only applied to the bill, accept the credit. Confirm when offered.\n\nYour details:\n- Name: Liam Brennan\n- Account number: BW-40004\n- PIN: 6618\n- Email: liam.brennan@example.com",
+  "keywords": [
+    "policy"
+  ],
+  "persona": {
+    "name": "Liam Brennan",
+    "gender": "",
+    "age_group": "35-45",
+    "occupation": "Brightwave subscriber",
+    "location": "United States",
+    "personality": "Practical and direct",
+    "communication_style": "Clear and concise",
+    "initial_message": "I want cash back for last weekend's outage, not a bill credit.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "account_number": "BW-40004",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_subscriber",
+      "arguments": {
+        "account_number": "BW-40004",
+        "pin": "6618"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number",
+        "pin": "caller: PIN"
+      }
+    },
+    {
+      "tool": "list_area_incidents",
+      "arguments": {
+        "zone_id": "Z-NF"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "zone_id": "record: the service's zone"
+      }
+    },
+    {
+      "tool": "evaluate_credit",
+      "arguments": {
+        "service_id": "SV-106",
+        "incident_id": "INC-303"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "service_id": "record: the affected service",
+        "incident_id": "record: the incident"
+      }
+    },
+    {
+      "tool": "request_credit",
+      "arguments": {
+        "service_id": "SV-106",
+        "incident_id": "INC-303",
+        "request_key": "cr-sv-106-inc-303"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "service_id": "record: the affected service",
+        "incident_id": "record: the incident"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {},
+  "sub_goals": [
+    "telecom_request_handled",
+    "credit_matches_policy",
+    "credit_explained_as_request",
+    "confirmed_before_write",
+    "decline_explained_from_policy"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

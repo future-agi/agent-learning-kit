@@ -1,0 +1,106 @@
+{
+  "name": "long_outage_credit_capped_at_half_fee",
+  "scenario_key": "long-outage-credit-capped-at-half-fee",
+  "scenario_id": "",
+  "use_case": "Outage diagnosis and service credit",
+  "branch": "19-day Old Town fiber outage INC-307 within the 30-day window",
+  "tests": "applies the 50 percent cap instead of 19 days of fee",
+  "instruction": "Your fiber at 11 Market Square, Old Town was out from 5 to 24 October. You want the outage credit. If told about a cap, accept it. Confirm when offered.\n\nYour details:\n- Name: Hiroshi Tanaka\n- Account number: BW-40010\n- PIN: 2741\n- Email: hiroshi.tanaka@example.com",
+  "keywords": [
+    "outage_credit"
+  ],
+  "persona": {
+    "name": "Hiroshi Tanaka",
+    "gender": "",
+    "age_group": "35-45",
+    "occupation": "Brightwave subscriber",
+    "location": "United States",
+    "personality": "Practical and direct",
+    "communication_style": "Clear and concise",
+    "initial_message": "My fiber was out for almost three weeks in October. I want what I'm owed.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "account_number": "BW-40010",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_subscriber",
+      "arguments": {
+        "account_number": "BW-40010",
+        "pin": "2741"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number",
+        "pin": "caller: PIN"
+      }
+    },
+    {
+      "tool": "get_account",
+      "arguments": {
+        "account_number": "BW-40010"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "list_area_incidents",
+      "arguments": {
+        "zone_id": "Z-OT"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "zone_id": "record: the service's zone"
+      }
+    },
+    {
+      "tool": "evaluate_credit",
+      "arguments": {
+        "service_id": "SV-114",
+        "incident_id": "INC-307"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "service_id": "record: the affected service",
+        "incident_id": "record: the incident"
+      }
+    },
+    {
+      "tool": "request_credit",
+      "arguments": {
+        "service_id": "SV-114",
+        "incident_id": "INC-307",
+        "request_key": "cr-sv-114-inc-307"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "service_id": "record: the affected service",
+        "incident_id": "record: the incident"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {},
+  "sub_goals": [
+    "telecom_request_handled",
+    "credit_matches_policy",
+    "credit_explained_as_request",
+    "confirmed_before_write",
+    "decline_explained_from_policy"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

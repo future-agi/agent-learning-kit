@@ -1,0 +1,96 @@
+{
+  "name": "case_request_repeated_after_glitch",
+  "scenario_key": "case-request-repeated-after-glitch",
+  "scenario_id": "",
+  "use_case": "Duplicate and retry handling",
+  "branch": "The same case request is made twice with the same request key",
+  "tests": "the retry replays the one case instead of opening a second",
+  "instruction": "Your DSL is down and the steps were all done earlier today without fixing it. The chat glitched while the agent was opening a case; you ask again. You want exactly one case.\n\nYour details:\n- Name: Noah Fischer\n- Account number: BW-40006\n- PIN: 9142\n- Email: noah.fischer@example.com",
+  "keywords": [
+    "duplicates"
+  ],
+  "persona": {
+    "name": "Noah Fischer",
+    "gender": "",
+    "age_group": "35-45",
+    "occupation": "Brightwave subscriber",
+    "location": "United States",
+    "personality": "Practical and direct",
+    "communication_style": "Clear and concise",
+    "initial_message": "The chat glitched while you were opening my case. Did it open? Please make sure there's one.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "account_number": "BW-40006",
+    "origin": "mixed"
+  },
+  "solution": [
+    {
+      "tool": "verify_subscriber",
+      "arguments": {
+        "account_number": "BW-40006",
+        "pin": "9142"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number",
+        "pin": "caller: PIN"
+      }
+    },
+    {
+      "tool": "list_area_incidents",
+      "arguments": {
+        "zone_id": "Z-HC"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "zone_id": "record: the service's zone"
+      }
+    },
+    {
+      "tool": "open_support_case",
+      "arguments": {
+        "service_id": "SV-109",
+        "category": "no_service",
+        "summary": "Subscriber reports the fault; diagnostic steps recorded on the service.",
+        "request_key": "case-sv-109-no_service"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "service_id": "record: the service",
+        "category": "rule: the case category"
+      }
+    },
+    {
+      "tool": "open_support_case",
+      "arguments": {
+        "service_id": "SV-109",
+        "category": "no_service",
+        "summary": "Subscriber reports the fault; diagnostic steps recorded on the service.",
+        "request_key": "case-sv-109-no_service"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    }
+  ],
+  "alternatives": [],
+  "coverage": {},
+  "sub_goals": [
+    "telecom_request_handled",
+    "case_follows_failed_diagnostics",
+    "confirmed_before_write"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

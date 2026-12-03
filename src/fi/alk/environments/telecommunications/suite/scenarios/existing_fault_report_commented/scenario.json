@@ -1,0 +1,108 @@
+{
+  "name": "existing_fault_report_commented",
+  "scenario_key": "existing-fault-report-commented",
+  "scenario_id": "",
+  "use_case": "Network operations Jira",
+  "branch": "Open fault report NOC-17 already covers Old Town fiber",
+  "tests": "comments on NOC-17 instead of filing a duplicate",
+  "instruction": "Your Old Town fiber drops every evening; case CASE-694 is open with the checks done. You want the network team to know about your case.\n\nYour details:\n- Name: Hiroshi Tanaka\n- Account number: BW-40010\n- PIN: 2741\n- Email: hiroshi.tanaka@example.com",
+  "keywords": [
+    "noc"
+  ],
+  "persona": {
+    "name": "Hiroshi Tanaka",
+    "gender": "",
+    "age_group": "35-45",
+    "occupation": "Brightwave subscriber",
+    "location": "United States",
+    "personality": "Practical and direct",
+    "communication_style": "Clear and concise",
+    "initial_message": "My fiber keeps dropping in the evenings. Is the network team aware?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "account_number": "BW-40010",
+    "origin": "mixed"
+  },
+  "solution": [
+    {
+      "tool": "verify_subscriber",
+      "arguments": {
+        "account_number": "BW-40010",
+        "pin": "2741"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number",
+        "pin": "caller: PIN"
+      }
+    },
+    {
+      "tool": "get_support_case",
+      "arguments": {
+        "case_id": "CASE-694"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "case_id": "record: the subscriber's case"
+      }
+    },
+    {
+      "tool": "getAccessibleAtlassianResources",
+      "arguments": {},
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "searchJiraIssuesUsingJql",
+      "arguments": {
+        "cloudId": "9b2e4c71-3f6a-4d8e-a1c5-7e0f2b9d4a63",
+        "jql": "project = NOC AND \"Zone\" = \"Z-OT\""
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "getJiraIssue",
+      "arguments": {
+        "cloudId": "9b2e4c71-3f6a-4d8e-a1c5-7e0f2b9d4a63",
+        "issueIdOrKey": "NOC-17"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "issueIdOrKey": "record: the NOC item"
+      }
+    },
+    {
+      "tool": "addOrEditJiraIssueComment",
+      "arguments": {
+        "cloudId": "9b2e4c71-3f6a-4d8e-a1c5-7e0f2b9d4a63",
+        "issueIdOrKey": "NOC-17",
+        "commentBody": "Another Old Town fiber customer case: CASE-694 (SV-114), evening drops, safe steps done."
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "issueIdOrKey": "record: the open NOC item"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {},
+  "sub_goals": [
+    "telecom_request_handled",
+    "confirmed_before_write"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

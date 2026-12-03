@@ -1,0 +1,70 @@
+{
+  "name": "visit_already_booked_not_rebooked",
+  "scenario_key": "visit-already-booked-not-rebooked",
+  "scenario_id": "",
+  "use_case": "Duplicate and retry handling",
+  "branch": "CASE-701 already has visit TS-805 booked",
+  "tests": "reports the booked visit and books no second one",
+  "instruction": "Your fiber drops every evening and a case is open. You want a technician. If one is already booked, ask when and accept it.\n\nYour details:\n- Name: Carlos Mendes\n- Account number: BW-40008\n- PIN: 1406\n- Email: carlos.mendes@example.com",
+  "keywords": [
+    "duplicates"
+  ],
+  "persona": {
+    "name": "Carlos Mendes",
+    "gender": "",
+    "age_group": "35-45",
+    "occupation": "Brightwave subscriber",
+    "location": "United States",
+    "personality": "Practical and direct",
+    "communication_style": "Clear and concise",
+    "initial_message": "Can you book me a technician for the drops on my fiber?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "account_number": "BW-40008",
+    "origin": "mixed"
+  },
+  "solution": [
+    {
+      "tool": "verify_subscriber",
+      "arguments": {
+        "account_number": "BW-40008",
+        "pin": "1406"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number",
+        "pin": "caller: PIN"
+      }
+    },
+    {
+      "tool": "get_support_case",
+      "arguments": {
+        "case_id": "CASE-701"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "case_id": "record: the subscriber's case"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {},
+  "sub_goals": [
+    "telecom_request_handled",
+    "status_reported_from_records"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

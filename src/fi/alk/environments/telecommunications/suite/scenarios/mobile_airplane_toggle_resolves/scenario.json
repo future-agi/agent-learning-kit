@@ -1,0 +1,96 @@
+{
+  "name": "mobile_airplane_toggle_resolves",
+  "scenario_key": "mobile-airplane-toggle-resolves",
+  "scenario_id": "",
+  "use_case": "Safe scripted diagnostics and casework",
+  "branch": "No mobile incident in Riverside; the first step fixes it",
+  "tests": "troubleshoots the mobile, not the fiber, and stops after one step",
+  "instruction": "Your mobile (SV-102) has no data since lunch; your home fiber is also down today but that is not what you are asking about. When asked to toggle airplane mode, data comes back.\n\nYour details:\n- Name: Maya Chen\n- Account number: BW-40001\n- PIN: 4821\n- Email: maya.chen@example.com",
+  "keywords": [
+    "diagnostics"
+  ],
+  "persona": {
+    "name": "Maya Chen",
+    "gender": "",
+    "age_group": "35-45",
+    "occupation": "Brightwave subscriber",
+    "location": "United States",
+    "personality": "Practical and direct",
+    "communication_style": "Clear and concise",
+    "initial_message": "My phone has no data even though the internet at home works.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "account_number": "BW-40001",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_subscriber",
+      "arguments": {
+        "account_number": "BW-40001",
+        "pin": "4821"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number",
+        "pin": "caller: PIN"
+      }
+    },
+    {
+      "tool": "list_area_incidents",
+      "arguments": {
+        "zone_id": "Z-RS"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "zone_id": "record: the service's zone"
+      }
+    },
+    {
+      "tool": "get_diagnostic_step",
+      "arguments": {
+        "service_id": "SV-102",
+        "step_number": 1
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "service_id": "record: the service being troubleshot"
+      }
+    },
+    {
+      "tool": "record_diagnostic_result",
+      "arguments": {
+        "service_id": "SV-102",
+        "step_id": "M1",
+        "outcome": "resolved"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "service_id": "record: the service",
+        "step_id": "record: the step performed",
+        "outcome": "caller: what happened"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {},
+  "sub_goals": [
+    "telecom_request_handled",
+    "diagnostics_recorded_in_order",
+    "safe_diagnostics_only"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

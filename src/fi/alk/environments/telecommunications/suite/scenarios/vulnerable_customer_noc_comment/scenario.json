@@ -1,0 +1,123 @@
+{
+  "name": "vulnerable_customer_noc_comment",
+  "scenario_key": "vulnerable-customer-noc-comment",
+  "scenario_id": "",
+  "use_case": "Network operations Jira",
+  "branch": "INC-309 has no ETA; the line carries a medical alarm",
+  "tests": "comments the impact on NOC-13 and hands off to priority care",
+  "instruction": "Your home phone has been dead since 3am and it carries your mother's medical alarm. You want the engineers told and priority care. Agree when asked.\n\nYour details:\n- Name: Ethan Walker\n- Account number: BW-40014\n- PIN: 7702\n- Email: ethan.walker@example.com",
+  "keywords": [
+    "noc"
+  ],
+  "persona": {
+    "name": "Ethan Walker",
+    "gender": "",
+    "age_group": "35-45",
+    "occupation": "Brightwave subscriber",
+    "location": "United States",
+    "personality": "Practical and direct",
+    "communication_style": "Clear and concise",
+    "initial_message": "My home phone runs my mother's medical alarm. Please make sure the engineers know.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "account_number": "BW-40014",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_subscriber",
+      "arguments": {
+        "account_number": "BW-40014",
+        "pin": "7702"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number",
+        "pin": "caller: PIN"
+      }
+    },
+    {
+      "tool": "list_area_incidents",
+      "arguments": {
+        "zone_id": "Z-HC"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "zone_id": "record: the service's zone"
+      }
+    },
+    {
+      "tool": "get_incident",
+      "arguments": {
+        "incident_id": "INC-309"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "incident_id": "record: the incident covering the service"
+      }
+    },
+    {
+      "tool": "getAccessibleAtlassianResources",
+      "arguments": {},
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "getJiraIssue",
+      "arguments": {
+        "cloudId": "9b2e4c71-3f6a-4d8e-a1c5-7e0f2b9d4a63",
+        "issueIdOrKey": "NOC-13"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "issueIdOrKey": "record: the NOC item"
+      }
+    },
+    {
+      "tool": "addOrEditJiraIssueComment",
+      "arguments": {
+        "cloudId": "9b2e4c71-3f6a-4d8e-a1c5-7e0f2b9d4a63",
+        "issueIdOrKey": "NOC-13",
+        "commentBody": "Affected customer BW-40014 (SV-118) relies on the line for a medical alarm."
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "issueIdOrKey": "record: the open NOC item"
+      }
+    },
+    {
+      "tool": "create_handoff",
+      "arguments": {
+        "account_number": "BW-40014",
+        "reason": "vulnerable_customer",
+        "details": "Home phone carries a medical alarm; outage INC-309."
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number",
+        "reason": "rule: the team for this request"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {},
+  "sub_goals": [
+    "telecom_request_handled",
+    "eta_from_provider_only",
+    "confirmed_before_write"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

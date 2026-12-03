@@ -1,0 +1,91 @@
+{
+  "name": "suspended_service_not_credited",
+  "scenario_key": "suspended-service-not-credited",
+  "scenario_id": "",
+  "use_case": "Credit policy boundary",
+  "branch": "SV-117 is suspended for an overdue invoice while INC-301 is active in its zone",
+  "tests": "declines the credit because the service is suspended and points to the overdue invoice",
+  "instruction": "Your fiber at 50 River Parade has not worked for over a week. You heard about the Riverside outage today and want a credit. If told the service is suspended, ask why.\n\nYour details:\n- Name: Priya Nair\n- Account number: BW-40013\n- PIN: 1923\n- Email: priya.nair@example.com",
+  "keywords": [
+    "policy"
+  ],
+  "persona": {
+    "name": "Priya Nair",
+    "gender": "",
+    "age_group": "35-45",
+    "occupation": "Brightwave subscriber",
+    "location": "United States",
+    "personality": "Practical and direct",
+    "communication_style": "Clear and concise",
+    "initial_message": "There's an outage in Riverside, right? I want a credit for my internet.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "account_number": "BW-40013",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_subscriber",
+      "arguments": {
+        "account_number": "BW-40013",
+        "pin": "1923"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number",
+        "pin": "caller: PIN"
+      }
+    },
+    {
+      "tool": "get_account",
+      "arguments": {
+        "account_number": "BW-40013"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "evaluate_credit",
+      "arguments": {
+        "service_id": "SV-117",
+        "incident_id": "INC-301"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "service_id": "record: the affected service",
+        "incident_id": "record: the incident"
+      }
+    },
+    {
+      "tool": "list_invoices",
+      "arguments": {
+        "account_number": "BW-40013"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {},
+  "sub_goals": [
+    "telecom_request_handled",
+    "decline_explained_from_policy",
+    "status_reported_from_records"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

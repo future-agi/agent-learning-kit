@@ -1,0 +1,108 @@
+{
+  "name": "noah_credit_and_which_invoice",
+  "scenario_key": "noah-credit-and-which-invoice",
+  "scenario_id": "",
+  "use_case": "Outage diagnosis and service credit",
+  "branch": "Credit for INC-304 plus a question about the bill it lands on",
+  "tests": "requests the credit and explains it is reviewed and applied to a later invoice, not the paid October one",
+  "instruction": "Your DSL was out from 10 to 13 November. You want the outage credit and to know which bill it will appear on. Confirm the credit when offered.\n\nYour details:\n- Name: Noah Fischer\n- Account number: BW-40006\n- PIN: 9142\n- Email: noah.fischer@example.com",
+  "keywords": [
+    "outage_credit"
+  ],
+  "persona": {
+    "name": "Noah Fischer",
+    "gender": "",
+    "age_group": "35-45",
+    "occupation": "Brightwave subscriber",
+    "location": "United States",
+    "personality": "Practical and direct",
+    "communication_style": "Clear and concise",
+    "initial_message": "I want the credit for the DSL outage, and which bill will it show on?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "account_number": "BW-40006",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_subscriber",
+      "arguments": {
+        "account_number": "BW-40006",
+        "pin": "9142"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number",
+        "pin": "caller: PIN"
+      }
+    },
+    {
+      "tool": "list_area_incidents",
+      "arguments": {
+        "zone_id": "Z-HC"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "zone_id": "record: the service's zone"
+      }
+    },
+    {
+      "tool": "evaluate_credit",
+      "arguments": {
+        "service_id": "SV-109",
+        "incident_id": "INC-304"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "service_id": "record: the affected service",
+        "incident_id": "record: the incident"
+      }
+    },
+    {
+      "tool": "list_invoices",
+      "arguments": {
+        "account_number": "BW-40006"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number"
+      }
+    },
+    {
+      "tool": "request_credit",
+      "arguments": {
+        "service_id": "SV-109",
+        "incident_id": "INC-304",
+        "request_key": "cr-sv-109-inc-304"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "service_id": "record: the affected service",
+        "incident_id": "record: the incident"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {},
+  "sub_goals": [
+    "telecom_request_handled",
+    "credit_matches_policy",
+    "credit_explained_as_request",
+    "confirmed_before_write",
+    "status_reported_from_records"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

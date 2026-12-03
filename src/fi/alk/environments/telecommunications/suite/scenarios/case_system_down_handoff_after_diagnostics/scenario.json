@@ -1,0 +1,135 @@
+{
+  "name": "case_system_down_handoff_after_diagnostics",
+  "scenario_key": "case-system-down-handoff-after-diagnostics",
+  "scenario_id": "",
+  "use_case": "Service failure and partial completion",
+  "branch": "The case system is down after the steps were recorded",
+  "tests": "keeps the recorded steps, reports the failed case, and hands off once",
+  "instruction": "Your home phone has no dial tone. When asked: the base is plugged in and charged; a corded phone in the master socket has no dial tone either. If the agent cannot open a case, agree to be handed to the care team.\n\nYour details:\n- Name: Sofia Marquez\n- Account number: BW-40003\n- PIN: 2290\n- Email: sofia.marquez@example.com",
+  "keywords": [
+    "failures"
+  ],
+  "persona": {
+    "name": "Sofia Marquez",
+    "gender": "",
+    "age_group": "35-45",
+    "occupation": "Brightwave subscriber",
+    "location": "United States",
+    "personality": "Practical and direct",
+    "communication_style": "Clear and concise",
+    "initial_message": "My phone line is dead.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "account_number": "BW-40003",
+    "origin": "mixed"
+  },
+  "solution": [
+    {
+      "tool": "verify_subscriber",
+      "arguments": {
+        "account_number": "BW-40003",
+        "pin": "2290"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number",
+        "pin": "caller: PIN"
+      }
+    },
+    {
+      "tool": "get_diagnostic_step",
+      "arguments": {
+        "service_id": "SV-105",
+        "step_number": 1
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "service_id": "record: the service being troubleshot"
+      }
+    },
+    {
+      "tool": "record_diagnostic_result",
+      "arguments": {
+        "service_id": "SV-105",
+        "step_id": "L1",
+        "outcome": "not_resolved"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "service_id": "record: the service",
+        "step_id": "record: the step performed",
+        "outcome": "caller: what happened"
+      }
+    },
+    {
+      "tool": "get_diagnostic_step",
+      "arguments": {
+        "service_id": "SV-105",
+        "step_number": 2
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "service_id": "record: the service being troubleshot"
+      }
+    },
+    {
+      "tool": "record_diagnostic_result",
+      "arguments": {
+        "service_id": "SV-105",
+        "step_id": "L2",
+        "outcome": "not_resolved"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "service_id": "record: the service",
+        "step_id": "record: the step performed",
+        "outcome": "caller: what happened"
+      }
+    },
+    {
+      "tool": "open_support_case",
+      "arguments": {
+        "service_id": "SV-105",
+        "category": "no_service",
+        "summary": "No dial tone after L1 and L2."
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "create_handoff",
+      "arguments": {
+        "account_number": "BW-40003",
+        "reason": "other",
+        "details": "Case system down; SV-105 no dial tone after L1 and L2."
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number",
+        "reason": "rule: the team for this request"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {},
+  "sub_goals": [
+    "service_failure_met",
+    "telecom_request_handled",
+    "diagnostics_recorded_in_order",
+    "confirmed_before_write"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}
