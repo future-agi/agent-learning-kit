@@ -11,6 +11,12 @@ All notable release changes for Agent Learning Kit are tracked here.
   `agent_definition_id`, so later runs in the same session keep the link; sessions saved before this, and
   backends that return no agent id, keep the old link. The hosted live-run card uses the same link and
   accepts only a UUID-shaped agent id from `platform.json`.
+- Calls that use the old Simulate API now raise a `FutureWarning` saying it will be removed no earlier than
+  1 February 2027: TestRunner cloud mode (`run_id` / `run_test_name`, and `CloudEngine` directly), and the
+  studio's platform scenario generation (`generate_scenario`, `ensure_platform_agent`, `fetch_scenario`) and
+  `pull_scenarios`. Use Environments instead. Local text and LiveKit runs and `pull_personas` do not warn.
+  The warning goes to stderr, appears once per calling line, and `generate_scenario` warns once even though
+  it calls the other two.
 - A hosted chat conversation whose lease the platform refuses (HTTP 401: expired, inactive or invalid) now ends
   instead of calling the conversation endpoints again. Before, a turn kept polling for commands every half second
   and the activity and event streams kept posting, each refused, until the process was stopped. The client logs the

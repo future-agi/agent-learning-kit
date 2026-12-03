@@ -435,3 +435,133 @@ def test_customer_messages_takes_a_single_message_or_none():
 def test_ci_runs_this_file():
     workflows = Path(__file__).resolve().parents[1] / ".github" / "workflows" / "sdk-smoke.yml"
     assert "tests/test_cloud_engine_history_roles.py" in workflows.read_text(encoding="utf-8")
+
+
+
+# --- The old Simulate API warns before it is removed -----------------------------------------
+# Kept in this file because CI runs it (see test_ci_runs_this_file); the studio imports are local
+# so this file's existing tests never depend on them.
+
+_SUNSET = "no earlier than 1 February 2027"
+
+
+class _SunsetStop(Exception):
+    pass
+
+
+def _sunset_config():
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        api_key="key", secret_key="secret", api_url="https://platform.example"
+    )
+
+
+def _legacy_warnings(caught):
+    return [one for one in caught if issubclass(one.category, FutureWarning)]
+
+
+def test_sunset_messages_name_the_date_and_the_replacement():
+    from fi.simulate import _sunset
+
+    for message in (
+        _sunset.CLOUD_TEST_RUNNER,
+        _sunset.STUDIO_SCENARIO_GENERATION,
+        _sunset.STUDIO_SCENARIO_PULL,
+    ):
+        assert _SUNSET in message
+        assert "Environments" in message
+    assert "local text and LiveKit modes are not affected" in _sunset.CLOUD_TEST_RUNNER
+
+
+def test_sunset_cloud_mode_warns_before_it_calls_the_platform(monkeypatch):
+    from fi.simulate.simulation.engines import cloud
+
+    def refuse(*_args, **_kwargs):
+        raise _SunsetStop
+
+    monkeypatch.setattr(cloud, "APIRoutes", refuse)
+    engine = CloudEngine("key", "secret", "https://platform.example")
+
+    with pytest.warns(FutureWarning, match=_SUNSET), pytest.raises(_SunsetStop):
+        asyncio.run(engine.run(run_id="run-1", agent_callback=lambda *_: "hi"))
+
+
+def test_sunset_cloud_mode_argument_errors_do_not_warn():
+    import warnings
+
+    engine = CloudEngine("key", "secret", "https://platform.example")
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with pytest.raises(ValueError):
+            asyncio.run(engine.run(agent_callback=lambda *_: "hi"))
+
+    assert _legacy_warnings(caught) == []
+
+
+def test_sunset_generating_a_scenario_warns_once(monkeypatch):
+    import warnings
+
+    from fi.alk.studio import _generate
+    from fi.simulate import _sunset
+
+    def request_json(url, _headers, *, method="GET", payload=None, timeout=30.0):
+        return {"results": [{"id": "scenario-123", "name": "repeatable"}]}
+
+    def fetch(scenario_id, **_kwargs):
+        # The real fetch_scenario warns too; inside generate_scenario it must stay quiet.
+        _sunset.warn_legacy_simulate(_sunset.STUDIO_SCENARIO_GENERATION)
+        return "reused-scenario"
+
+    monkeypatch.setattr(_generate, "_request_json", request_json)
+    monkeypatch.setattr(_generate, "fetch_scenario", fetch)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        result = _generate.generate_scenario(
+            _generate.PlatformScenarioRequest(
+                name="repeatable", platform_agent_definition_id="agent-123"
+            ),
+            config=_sunset_config(),
+        )
+
+    assert result == "reused-scenario"
+    legacy = _legacy_warnings(caught)
+    assert [str(one.message) for one in legacy] == [_sunset.STUDIO_SCENARIO_GENERATION]
+    # Attributed to the caller, not to the studio module.
+    assert legacy[0].filename == __file__
+
+
+def test_sunset_fetching_a_scenario_warns_on_its_own():
+    from fi.alk.studio import _generate
+
+    with pytest.warns(FutureWarning, match=_SUNSET), pytest.raises(ValueError):
+        _generate.fetch_scenario("  ", config=_sunset_config())
+
+
+def test_sunset_pulling_scenarios_warns(monkeypatch):
+    from fi.alk.studio import _download
+
+    def get_json(url, headers, *, timeout=30.0):
+        raise _SunsetStop
+
+    monkeypatch.setattr(_download, "_get_json", get_json)
+
+    with pytest.warns(FutureWarning, match="Pulling platform scenarios"):
+        with pytest.raises(_SunsetStop):
+            _download.pull_scenarios(config=_sunset_config())
+
+
+def test_sunset_quiet_block_restores_warnings_after_it():
+    import warnings
+
+    from fi.simulate import _sunset
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with _sunset.legacy_simulate_warned():
+            _sunset.warn_legacy_simulate(_sunset.CLOUD_TEST_RUNNER)
+        _sunset.warn_legacy_simulate(_sunset.CLOUD_TEST_RUNNER)
+
+    assert len(_legacy_warnings(caught)) == 1
