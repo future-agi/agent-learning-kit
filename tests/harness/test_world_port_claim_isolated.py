@@ -344,7 +344,10 @@ def test_an_unseen_holder_with_no_record_still_fails_clearly(sandbox: dict) -> N
     with pytest.raises(ProcessRuntimeError) as raised:
         claim_world_port(PORT, process_name="agent", world_index=0, wait_seconds=0.2)
 
-    assert "cannot identify" in str(raised.value)
+    # The customer learns the holder is not the harness's, so it is theirs to stop; nothing is stopped.
+    assert raised.value.code == "spawn_failed"
+    assert "not started by this harness" in str(raised.value)
+    assert sandbox["killed_pids"] == []
 
 
 def test_a_holder_that_survives_its_leaf_being_stopped_is_reported_as_such(

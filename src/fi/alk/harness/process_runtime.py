@@ -2579,7 +2579,7 @@ def claim_world_port(
         "spawn",
         "spawn_failed",
         f"{process_name} in world {world_index} needs port {port}, but it is held by "
-        f"{described or 'a process this sandbox cannot identify'}",
+        f"{described or 'a process this sandbox cannot identify (not started by this harness)'}",
         process=process_name,
         domain=FailureDomain.INFRASTRUCTURE,
     )
