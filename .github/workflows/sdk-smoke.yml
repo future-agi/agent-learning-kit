@@ -179,6 +179,29 @@ jobs:
             -k pinned_libraries | tee pytest.out
           ! grep -q "skipped" pytest.out
 
+  google-adk-reference:
+    # What ADK hands its own telemetry for each tool call, on the version the Google ADK reference
+    # pins, with no tracing package and no content setting. The kit allows only google-adk 2.7
+    # (pyproject), so the reference's pins are installed over it, for this job only.
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install the kit, then the reference's pinned libraries over it
+        run: |
+          python -m pip install . pytest
+          python -m pip install -r examples/harness/google_adk_support/requirements.txt
+      - name: Run the telemetry test on the reference's pin, failing if it skips
+        shell: bash
+        run: |
+          python -m pytest -q -rs tests/harness/test_google_adk_reference.py \
+            -k pinned_libraries | tee pytest.out
+          ! grep -q "skipped" pytest.out
+
   clean-install:
     # Install, doctor, the local simulation and the suites that need their own SDK versions. The
     # long test run is kit-tests: this job takes 1 to 4 of its 15 minutes.

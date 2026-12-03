@@ -8,6 +8,7 @@ reaches a network.
 from __future__ import annotations
 
 import ast
+import importlib.metadata
 import json
 import shutil
 import sys
@@ -239,6 +240,132 @@ def test_tools_run_by_adk_are_traced_once_each(tmp_path: Path) -> None:
         ),
     ]
     assert not any(record["is_error"] for record in records)
+
+
+# What ADK itself hands its telemetry, on the version the reference pins. The kit is not loaded:
+# this is what a run with no tracing package and no content setting gives.
+
+TELEMETRY_DRIVER = textwrap.dedent(
+    """
+    import atexit
+    import json
+    import sys
+
+    from google.adk.telemetry import tracing
+    from opentelemetry import trace
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    spec = json.loads(sys.argv[1])
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    trace.set_tracer_provider(provider)
+    handed = []
+    original = tracing.trace_tool_call
+
+
+    def recorded(tool, args, function_response_event, *rest, **named):
+        content = getattr(function_response_event, "content", None)
+        parts = (content.parts or []) if content else []
+        answers = [part.function_response.response for part in parts if part.function_response]
+        handed.append({"tool": tool.name, "args": dict(args), "answers": answers})
+        return original(tool, args, function_response_event, *rest, **named)
+
+
+    tracing.trace_tool_call = recorded
+
+
+    def written():
+        spans = [
+            {"name": span.name, "attributes": {key: str(value) for key, value in (span.attributes or {}).items()}}
+            for span in exporter.get_finished_spans()
+        ]
+        with open(spec["telemetry"], "w", encoding="utf-8") as out:
+            json.dump({"handed": handed, "spans": spans}, out)
+
+
+    atexit.register(written)
+    exec(compile(spec["driver"], "driver", "exec"), {"__name__": "__main__"})
+    """
+)
+
+
+def _pinned_adk() -> str:
+    for line in (EXAMPLE / "requirements.txt").read_text(encoding="utf-8").splitlines():
+        if line.startswith("google-adk=="):
+            return line.removeprefix("google-adk==").strip()
+    raise AssertionError("the reference pins no google-adk")
+
+
+def test_adk_hands_each_tool_call_to_its_telemetry_and_writes_no_content_on_pinned_libraries(
+    tmp_path: Path,
+) -> None:
+    pinned = _pinned_adk()
+    if importlib.metadata.version("google-adk") != pinned:
+        pytest.skip(
+            f"needs google-adk {pinned}, the reference's pin (CI job google-adk-reference)"
+        )
+    run = copy_example(EXAMPLE, tmp_path / "run", (".adk",))
+    hook = tmp_path / "no-hook"
+    hook.mkdir()
+    telemetry = tmp_path / "telemetry.json"
+    spec = {
+        "folder": str(run),
+        "script": SCRIPT,
+        "turns": TURNS,
+        "driver": DRIVER,
+        "telemetry": str(telemetry),
+    }
+
+    completed = run_tracer(
+        [sys.executable, "-c", TELEMETRY_DRIVER, json.dumps(spec)],
+        hook,
+        run,
+        {
+            **dict.fromkeys(ENVIRONMENT),
+            # Nothing set: the customer has neither turned content on nor said no.
+            "ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS": None,
+            "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT": None,
+            "PYTHONPATH": str(run),
+            "PYTHONDONTWRITEBYTECODE": "1",
+        },
+    )
+
+    assert json.loads(completed.stdout.splitlines()[-1])["replies"] == [
+        SCRIPT[1][1],
+        SCRIPT[4][1],
+    ]
+    seen = json.loads(telemetry.read_text(encoding="utf-8"))
+    outputs = [
+        "Order A1001: trail running shoes, status delivered, return: none.",
+        "Return started for order A1001: too small.",
+        "Delivered items can be returned within 30 days for a full refund.",
+    ]
+    # ADK hands every tool call, with its arguments and answer, to the function the kit would wrap.
+    assert [(one["tool"], one["args"]) for one in seen["handed"]] == [
+        (LOOK_UP_ORDER, {"order_id": "A1001"}),
+        (START_RETURN, {"order_id": "A1001", "reason": "too small"}),
+        (RETURN_POLICY, {}),
+    ]
+    assert [json.dumps(one["answers"]) for one in seen["handed"]] == [
+        json.dumps([{"result": output}]) for output in outputs
+    ]
+    # Its own tool spans carry neither.
+    tool_spans = [
+        span
+        for span in seen["spans"]
+        if span["attributes"].get("gen_ai.operation.name") == "execute_tool"
+    ]
+    assert sorted(
+        span["attributes"].get("gen_ai.tool.name") for span in tool_spans
+    ) == sorted(TOOLS)
+    content = ["A1001", "too small", *outputs]
+    written = [value for span in tool_spans for value in span["attributes"].values()]
+    assert [
+        value for value in written if any(piece in value for piece in content)
+    ] == []
 
 
 # T4: the model wiring -----------------------------------------------------------------------
