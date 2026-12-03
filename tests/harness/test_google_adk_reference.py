@@ -259,9 +259,10 @@ TELEMETRY_DRIVER = textwrap.dedent(
 
     spec = json.loads(sys.argv[1])
     exporter = InMemorySpanExporter()
-    provider = TracerProvider()
-    provider.add_span_processor(SimpleSpanProcessor(exporter))
-    trace.set_tracer_provider(provider)
+    if spec["provider"]:
+        provider = TracerProvider()
+        provider.add_span_processor(SimpleSpanProcessor(exporter))
+        trace.set_tracer_provider(provider)
     handed = []
     original = tracing.trace_tool_call
 
@@ -299,8 +300,11 @@ def _pinned_adk() -> str:
     raise AssertionError("the reference pins no google-adk")
 
 
+@pytest.mark.parametrize(
+    "provider", [True, False], ids=["tracing_set_up", "no_tracing"]
+)
 def test_adk_hands_each_tool_call_to_its_telemetry_and_writes_no_content_on_pinned_libraries(
-    tmp_path: Path,
+    tmp_path: Path, provider: bool
 ) -> None:
     pinned = _pinned_adk()
     if importlib.metadata.version("google-adk") != pinned:
@@ -317,6 +321,7 @@ def test_adk_hands_each_tool_call_to_its_telemetry_and_writes_no_content_on_pinn
         "turns": TURNS,
         "driver": DRIVER,
         "telemetry": str(telemetry),
+        "provider": provider,
     }
 
     completed = run_tracer(
@@ -352,6 +357,10 @@ def test_adk_hands_each_tool_call_to_its_telemetry_and_writes_no_content_on_pinn
     assert [json.dumps(one["answers"]) for one in seen["handed"]] == [
         json.dumps([{"result": output}]) for output in outputs
     ]
+    if not provider:
+        # With no tracing set up, the calls are still handed over and no span is made.
+        assert seen["spans"] == []
+        return
     # Its own tool spans carry neither.
     tool_spans = [
         span
