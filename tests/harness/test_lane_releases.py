@@ -292,6 +292,33 @@ def test_a_sealed_handler_that_crashes_is_our_failure_never_a_world_rule(release
     assert decision.failure_code == "environment_failed"
 
 
+def test_a_handler_child_that_died_is_our_failure_even_when_the_agent_refuses_by_raising_runtime_error(releases):
+    """The child's death is no answer of the agent's tool, whatever exception the contract says the agent refuses with:
+    the trial is left ungraded, never scored on a refusal the agent did not make."""
+    episode = releases.open_episode(ENV, split=None, index=None, task=CANCEL)
+    episode.door.world.refusal_signature = "raises RuntimeError when the order is not found"
+    episode.door.lease.child.process.kill()
+    episode.door.lease.child.process.wait(timeout=10)
+    for index in range(2):
+        receipt = episode.step(action_id=f"a{index}", tool="look_up_order", arguments={"order_id": "O-100"})
+        assert receipt.public.ok is False and receipt.public.error != "world_rule", receipt.public
+    decision = releases.grade(episode)
+    assert reward_for(decision) is None and decision.failure_code == "environment_failed"
+
+
+def test_a_malformed_call_is_the_policy_s_mistake_told_why_and_the_trial_is_still_graded(releases):
+    """A call that does not fit the published schema is refused before the world is touched, with the reason the policy
+    can act on; it never fails the environment, so a policy cannot dodge its grade by sending one."""
+    client = _client(releases)
+    sid, _ = _open(client, CANCEL)
+    headers = {"X-Session-ID": sid}
+    for arguments in ({}, {"order_id": 100}):
+        malformed = _result(client.post(f"/{ENV}/call", json={"name": "look_up_order", "input": arguments}, headers=headers).text)
+        assert malformed["ok"] is False and malformed["reason"] == "input_validation", malformed
+        assert "order_id" in malformed["error"]
+    assert _reward(client, sid)["reward"] == 0.0
+
+
 def test_an_unreachable_tools_service_is_our_failure_and_leaves_the_trial_ungraded(releases, lane_set):
     """On a trainer's lane the tools service is part of our environment: the agent under test is the trainer's model, so
     a service that does not answer is no behaviour of its to score."""
@@ -381,6 +408,47 @@ def test_a_handler_child_that_cannot_start_is_our_failure_told_without_a_secret_
         assert "its tools could not start" in refused.value.detail and secret not in refused.value.detail
         # The lane is sound and back in the pool.
         made.open_episode(ENV, split=None, index=None, task=CANCEL).release()
+    finally:
+        made.close()
+
+
+@pytest.mark.parametrize("lane_set", [1], indirect=True)
+def test_without_the_lane_s_agent_process_an_episode_fails_loud_and_never_runs_the_agent_s_code_here(
+    built, lane_set, monkeypatch
+):
+    made = _releases(built, lane_set)
+    try:
+        with monkeypatch.context() as broken:
+            broken.setattr(lane_set.provider, "agent_process", lambda lane: None)
+            broken.setattr(lane_releases, "tool_world", lambda *args, **kwargs: pytest.fail("the agent's code ran here"))
+            with pytest.raises(OrsError) as refused:
+                made.open_episode(ENV, split=None, index=None, task=CANCEL)
+        assert (refused.value.status, refused.value.code) == (503, "environment_failed")
+        assert "agent process" in refused.value.detail
+        made.open_episode(ENV, split=None, index=None, task=CANCEL).release()
+    finally:
+        made.close()
+
+
+@pytest.mark.parametrize("lane_set", [1], indirect=True)
+def test_a_value_the_agent_s_process_was_started_with_never_reaches_the_trainer_in_a_refusal(built, lane_set, monkeypatch):
+    made = _releases(built, lane_set)
+    started = lane_set.provider.agent_process
+    try:
+        # What the world's refusal quotes, as if it were a value only the agent's process was given.
+        monkeypatch.setattr(
+            lane_set.provider,
+            "agent_process",
+            lambda lane: AgentProcess({**started(lane).environment, "AGENT_TOKEN": "processing order"}, started(lane).cwd),
+        )
+        client = _client(made)
+        sid, _ = _open(client, CANCEL)
+        refused = _result(
+            client.post(
+                f"/{ENV}/call", json={"name": "cancel_order", "input": {"order_id": "O-300", "reason": "x"}}, headers={"X-Session-ID": sid}
+            ).text
+        )
+        assert refused["error"].startswith("world_rule: ") and "processing order" not in refused["error"], refused
     finally:
         made.close()
 

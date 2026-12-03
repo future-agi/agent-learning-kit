@@ -68,16 +68,14 @@ def test_a_keyword_tool_and_an_args_dict_tool_still_get_what_they_take(tmp_path)
     assert world.call("by_dict", {"deal_id": 8}).result == {"deal": 8}
 
 
-def test_a_keyword_tool_given_a_wrong_argument_still_fails_loudly():
+def test_a_keyword_tool_given_a_wrong_argument_is_refused_as_the_caller_s_mistake():
     def tool(deal_id):
         return deal_id
 
-    db = Db(store=None)
-    try:
-        call_agent_tool(tool, {"deal": 1}, db)
-    except TypeError:
-        return
-    raise AssertionError("a wrong keyword must not be silently reshaped")
+    # Never silently reshaped, and never the tool falling over: the caller's arguments do not fit it.
+    with pytest.raises(Exception, match="invalid_input: .*deal_id") as refused:
+        call_agent_tool(tool, {"deal": 1}, Db(store=None))
+    assert type(refused.value).__name__ == "ToolError" and refused.value.category == "invalid_input"
 
 
 def test_state_first_tools_keep_their_convention():
@@ -133,20 +131,29 @@ def test_a_sealed_handler_runs_a_langchain_tool_through_its_own_invoke(tmp_path)
     assert quote.result == {"symbol": "ACME", "price": 10}
 
 
-def test_a_langchain_tool_still_rejects_arguments_its_schema_does_not_accept(tmp_path):
+def test_a_langchain_tool_s_schema_rejecting_the_arguments_is_a_refusal_and_its_body_failing_is_a_crash(tmp_path):
+    """LangChain checks a call's arguments against the tool's schema before the tool runs: what it rejects is the
+    caller's mistake (`invalid_input`). A validation error the tool's own body raises is the tool falling over."""
     pytest.importorskip("langchain_core")
     world = _bound(
         tmp_path,
         "lc_strict",
         "from langchain_core.tools import tool\n"
+        "from pydantic import BaseModel\n"
+        "class Quote(BaseModel):\n"
+        "    price: int\n"
         "@tool\n"
-        "def get_policy(topic: str) -> dict:\n"
-        "    '''The firm's policy on a topic.'''\n"
-        "    return {'topic': topic}\n",
-        "get_policy",
+        "def get_quote(symbol: str) -> dict:\n"
+        "    '''A quote.'''\n"
+        "    return Quote(price=symbol).model_dump()\n",
+        "get_quote",
     )
-    call = world.call("get_policy", {})
-    assert not call.ok and not call.refused
+    for arguments in ({}, {"symbol": {"not": "text"}}):
+        refused = world.call("get_quote", arguments)
+        assert (refused.ok, refused.refused, refused.refusal_code) == (False, True, "world_rule"), refused
+        assert refused.error.startswith("invalid_input: ") and "symbol" in refused.error, refused.error
+    crashed = world.call("get_quote", {"symbol": "ACME"})
+    assert (crashed.ok, crashed.refused) == (False, False) and "ValidationError" in crashed.error, crashed
 
 
 _ADK_MEMORY = (

@@ -736,3 +736,178 @@ def test_with_the_agent_s_process_named_the_child_runs_its_interpreter_environme
     }
     assert "AGENT_ONLY_TH" not in os.environ and sys.version_info[:2] != (3, 11)
     assert importlib.util.find_spec("agent_only_th_handler_child") is None
+
+
+# -- review fixes: what the child's own failures, and the agent's own errors, are -----------------------------------
+
+
+def test_a_child_that_died_is_never_the_agent_s_refusal_whatever_the_signature_names():
+    """The handler child is ours: its death is no answer of the agent's tool, even when the contract says the agent
+    refuses by raising RuntimeError (which `CallAborted` is). It escapes the call, for every call after it too, and the
+    door answers it as its own failure."""
+    from fi.alk.harness.world_door import WORLD_UNREACHABLE, ToolCall
+
+    parent_end, child_end = socket.socketpair()
+    child_end.close()  # the child died
+    world = ChildWorld(
+        store=_Rows(),
+        channel=HandlerChannel(parent_end),
+        tools=[{"name": "lookup_account"}],
+        handlers={"lookup_account": "def handle(args, db):\n    return 1\n"},
+        refusal_signature="raises RuntimeError when the account is not found",
+    )
+    try:
+        for _ in range(2):
+            with pytest.raises(CallAborted, match="handler_child_failed"):
+                world.call("lookup_account", {"account_id": "A-1"})
+        assert world.calls == []
+        outcome = chat.chat_door(world, None, {}, []).enter(
+            ToolCall(action="lookup_account", name="lookup_account", arguments={"account_id": "A-1"})
+        )
+        assert (outcome.outcome, outcome.refusal_code) == ("faulted", WORLD_UNREACHABLE)
+    finally:
+        parent_end.close()
+
+
+_OWN_ERRORS = (
+    "import enum\n\n"
+    "class Kind(enum.Enum):\n"
+    "    MISSING = 'missing'\n\n"
+    "class ToolError(Exception):\n"
+    "    def __init__(self, message, category):\n"
+    "        super().__init__(message)\n"
+    "        self.category = category\n\n"
+)
+_OWN_HANDLERS = {
+    "own_category": _OWN_ERRORS + "def handle(args, db):\n    raise ToolError('no such account', category='account_missing')\n",
+    "enum_category": _OWN_ERRORS + "def handle(args, db):\n    raise ToolError('no such account', category=Kind.MISSING)\n",
+}
+
+
+def test_an_agent_s_own_tool_error_with_its_own_category_is_a_refusal_in_the_child_as_in_process(tmp_path):
+    """An agent's ToolError is matched by name, whatever category it carries: refused in process, and refused the same
+    way when the handler runs in the child, never a crash of the world's."""
+    from fi.alk.harness.world.runtime import GeneratedWorld
+
+    in_process = GeneratedWorld()
+    in_process.handlers = dict(_OWN_HANDLERS)
+    child = start_handler_child(source=None, work_directory=tmp_path, world_index=0)
+    try:
+        world = ChildWorld(
+            store=_Rows(), channel=HandlerChannel(child.sock), tools=[], handlers=_OWN_HANDLERS, refusal_signature=""
+        )
+        for name in _OWN_HANDLERS:
+            there, here = world.call(name, {}), in_process.call(name, {})
+            assert (there.ok, there.refused, there.refusal_code, there.error) == (False, True, "world_rule", "no such account")
+            assert (here.ok, here.refused, here.refusal_code, here.error) == (there.ok, there.refused, there.refusal_code, there.error)
+    finally:
+        child.close()
+
+
+_AGENT_FUNCTION = (
+    "from fi.alk.harness.world.runtime import call_agent_tool, settled\n\n"
+    "def get_order(order_id: str) -> dict:\n"
+    "    if order_id == 'boom':\n"
+    "        return len(5)\n"
+    "    return {'id': order_id}\n\n"
+    "def handle(args, db):\n"
+    "    return settled(call_agent_tool(get_order, args, db))\n"
+)
+
+
+def test_arguments_the_agent_s_function_cannot_take_are_its_refusal_and_a_crash_in_its_body_is_not(tmp_path):
+    """A call the agent's own function cannot be bound to is the caller's mistake, refused as `invalid_input` before the
+    body runs; a TypeError the body raises is the tool falling over. The child and the process agree."""
+    from fi.alk.harness.world.runtime import GeneratedWorld
+
+    in_process = GeneratedWorld()
+    in_process.handlers = {"get_order": _AGENT_FUNCTION}
+    in_process.refusal_signature = "returns strings starting with 'Error:'"
+    child = start_handler_child(source=None, work_directory=tmp_path, world_index=0)
+    try:
+        world = ChildWorld(
+            store=_Rows(),
+            channel=HandlerChannel(child.sock),
+            tools=[],
+            handlers={"get_order": _AGENT_FUNCTION},
+            refusal_signature="returns strings starting with 'Error:'",
+        )
+        for each in (in_process, world):
+            missing = each.call("get_order", {})
+            unknown = each.call("get_order", {"order": "O-1"})
+            fine = each.call("get_order", {"order_id": "O-1"})
+            body = each.call("get_order", {"order_id": "boom"})
+            for refused in (missing, unknown):
+                assert (refused.ok, refused.refused, refused.refusal_code) == (False, True, "world_rule"), refused
+                assert refused.error.startswith("invalid_input: "), refused.error
+            assert "order_id" in missing.error and "order" in unknown.error
+            assert fine.ok and fine.result == {"id": "O-1"}
+            assert (body.ok, body.refused) == (False, False) and body.error.startswith("TypeError"), body
+    finally:
+        child.close()
+
+
+def test_a_result_too_large_to_send_fails_only_its_own_call(tmp_path):
+    big = "def handle(args, db):\n    return 'x' * (5 * 1024 * 1024)\n"
+    small = "def handle(args, db):\n    return 'fine'\n"
+    child = start_handler_child(source=None, work_directory=tmp_path, world_index=0)
+    try:
+        world = ChildWorld(
+            store=_Rows(), channel=HandlerChannel(child.sock), tools=[], handlers={"big": big, "small": small},
+            refusal_signature="raises ValueError when it cannot answer",
+        )
+        large = world.call("big", {})
+        after = world.call("small", {})
+    finally:
+        child.close()
+
+    # The tool's answer could not cross: no refusal of the agent's, and the channel still in step for the next call.
+    assert (large.ok, large.refused) == (False, False) and "message limit" in large.error, large
+    assert after.ok and after.result == "fine"
+
+
+def test_closing_a_handler_child_closes_this_side_s_socket(tmp_path):
+    child = start_handler_child(source=None, work_directory=tmp_path, world_index=0)
+    descriptor = child.sock.fileno()
+    channel = HandlerChannel(child.sock)
+    assert channel.run("def handle(args, db):\n    return 1\n", "one", {}, Db(store=None)) == 1
+    child.close()
+    with pytest.raises(OSError):
+        os.fstat(descriptor)
+
+    parent_end, child_end = socket.socketpair()
+    descriptor = parent_end.fileno()
+    HandlerChannel(parent_end).close()
+    child_end.close()
+    with pytest.raises(OSError):
+        os.fstat(descriptor)
+
+
+def _python(version: str) -> str | None:
+    found = subprocess.run(
+        ["uv", "python", "find", "--no-python-downloads", version], capture_output=True, text=True
+    ) if shutil.which("uv") else None
+    return found.stdout.strip() if found is not None and found.returncode == 0 else None
+
+
+@pytest.mark.parametrize("version", ["3.8", "3.9"])
+def test_the_child_runs_on_the_oldest_pythons_an_agent_may_use(tmp_path, version):
+    python = _python(version)
+    if python is None:
+        pytest.skip(f"no Python {version} on this machine")
+    agent = AgentProcess({"PATH": f"{Path(python).parent}{os.pathsep}/usr/bin:/bin"}, tmp_path)
+    handler = (
+        "import sys\n"
+        "from fi.alk.harness.world.runtime import call_agent_tool, settled\n\n"
+        "def where(account_id):\n"
+        "    return {'python': list(sys.version_info[:2]), 'account_id': account_id}\n\n"
+        "def handle(args, db):\n"
+        "    return settled(call_agent_tool(where, args, db))\n"
+    )
+    child = start_handler_child(source=None, work_directory=tmp_path / "work", world_index=0, agent=agent)
+    try:
+        value = HandlerChannel(child.sock).run(handler, "where", {"account_id": "A-1"}, Db(store=None))
+    finally:
+        child.close()
+
+    assert value == {"python": [int(part) for part in version.split(".")], "account_id": "A-1"}

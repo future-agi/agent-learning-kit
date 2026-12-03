@@ -232,3 +232,36 @@ def test_an_episode_with_no_published_tools_can_do_nothing() -> None:
     assert episode.observe().tools == ()
     with pytest.raises(ToolNotPermitted):
         episode.step(action_id="a1", tool="refund")
+
+
+def test_a_call_that_does_not_fit_the_published_schema_is_refused_with_its_reason_before_dispatch() -> None:
+    """A policy's malformed call is its own mistake: refused against the schema the trainer was shown (what it requires,
+    and each argument's type), saying why, and never sent to the world, where it would crash as the world's fault."""
+    door = _Door()
+    episode = Episode(
+        episode_id="ep-1",
+        prompt="Refund the customer if policy allows.",
+        door=door,
+        catalogue=_Catalogue(
+            [
+                PublicTool(
+                    "refund",
+                    "Refund an order",
+                    {
+                        "type": "object",
+                        "properties": {"order_id": {"type": "string"}, "amount": {"type": "number"}},
+                        "required": ["order_id", "amount"],
+                    },
+                )
+            ]
+        ),
+    )
+    with pytest.raises(ToolNotPermitted, match="amount") as missing:
+        episode.step(action_id="a1", tool="refund", arguments={"order_id": "o1"})
+    assert "required" in str(missing.value)
+    with pytest.raises(ToolNotPermitted, match="amount") as mistyped:
+        episode.step(action_id="a2", tool="refund", arguments={"order_id": "o1", "amount": "ten"})
+    assert "number" in str(mistyped.value)
+    assert door.calls == [] and episode.observe().sequence == 0
+    episode.step(action_id="a3", tool="refund", arguments={"order_id": "o1", "amount": 10})
+    assert len(door.calls) == 1
