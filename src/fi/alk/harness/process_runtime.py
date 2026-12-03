@@ -39,6 +39,7 @@ import signal
 import socket
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -245,6 +246,18 @@ class EnvironmentRuntime(BaseModel):
     state: RuntimeState
     endpoints: dict[str, RuntimeEndpoint] = Field(default_factory=dict)
     metadata: dict[str, JsonValue] = Field(default_factory=dict)
+
+
+# The interpreter a bundle's harness-owned servers run on, sealed as the hosted image's path so
+# a bundle sealed on any host re-seals to the same digest.
+HARNESS_PYTHON = "/opt/alk-venv/bin/python"
+
+
+def harness_interpreter(command: list[str]) -> list[str]:
+    """Run the sealed harness interpreter, or this process's own where a host has no such path."""
+    if command and command[0] == HARNESS_PYTHON and not Path(HARNESS_PYTHON).exists():
+        return [sys.executable, *command[1:]]
+    return command
 
 
 def new_runtime_id(bundle_digest: str, world_index: int) -> str:
@@ -2235,6 +2248,38 @@ def _dispatch_metadata(
 # never executed in this module's own test lane (§0: assumed on PATH, never required in tests).
 
 
+def preflight_host_engine_binaries(bundle: EnvironmentBundleV2) -> None:
+    """Reject missing local managed engines before building or starting any process."""
+    requirements = {
+        ManagedEngine.POSTGRES: (("postgres", "initdb"), "postgresql"),
+        ManagedEngine.REDIS: (("redis-server",), "redis"),
+        ManagedEngine.RABBITMQ: (("rabbitmq-server",), "rabbitmq"),
+    }
+    for process in bundle.processes:
+        if not isinstance(process, ManagedProcess):
+            continue
+        binaries, package = requirements[process.engine]
+        for binary in binaries:
+            if shutil.which(binary) is not None:
+                continue
+            message = (
+                f"{binary} not on PATH; install it (e.g. brew install {package}) "
+                "and add its bin directory to PATH"
+            )
+            diagnostic = HarnessDiagnostic.create(
+                stage=HarnessStage.BUILDING_ENVIRONMENT,
+                component="managed_engine",
+                code="host_engine_binary_missing",
+                message=message,
+                location=DiagnosticLocation(process=process.name),
+            )
+            raise ProcessRuntimeError(
+                "environment", "host_engine_binary_missing", message,
+                process=process.name, domain=FailureDomain.INFRASTRUCTURE,
+                diagnostics=(diagnostic,),
+            )
+
+
 def postgres_bootstrap_argv(
     *, data_dir: Path, credentials: EngineCredentials, pwfile: Path
 ) -> list[str]:
@@ -2633,7 +2678,13 @@ def spawn_source_process(
             or "ALK_OPENAI_AGENTS_CHAT_COMPLETIONS" in process.environment
             or "ALK_WORLD_DOOR_URL" in process.environment
         )
-        mark_hook_due = "FI_SIMULATION_EXPORT" in customer_code_environment
+        from fi.alk import _mode
+
+        mark_hook_due = (
+            "FI_SIMULATION_EXPORT" in customer_code_environment
+            # Only an explicit off drops it: hosted sandboxes carry no FI_* keys and may queue sync locally.
+            and _mode.current().telemetry is not _mode.Telemetry.OFF
+        )
         if livekit_hook_due or mark_hook_due:
             sitecustomize_hook = world_dir / "sitecustomize.py"
             # Reset reuses this agent-owned directory. The hook is immutable for the job,
@@ -2898,7 +2949,7 @@ def spawn_source_process(
         )
     if resolved_user is not None:
         env["HOME"] = _declared_home(resolved_user, process)
-    command = list(process.run_command)
+    command = harness_interpreter(list(process.run_command))
     if (
         port_plan.effective_instances > 1
         or process.workspaces
@@ -7982,7 +8033,9 @@ class ProcessRuntimeProvider:
         mem_observer: Callable[[], float | None] = _cgroup_memory_limit_gib,
         listener_probe: Callable[[int], bool] | None = None,
         generic_artifact_root: Path | None = None,
+        check_host_engine_binaries: bool = False,
     ) -> None:
+        self._check_host_engine_binaries = check_host_engine_binaries
         self._runner = runner
         self._sync_run = sync_run
         self._prober = prober
@@ -8068,6 +8121,9 @@ class ProcessRuntimeProvider:
         require_declared_user: bool | None = None,
     ) -> list[EnvironmentRuntime]:
         import asyncio
+
+        if self._check_host_engine_binaries:
+            preflight_host_engine_binaries(bundle)
 
         # None => use the construction-time default (WorldPool passes nothing; the hosted guest
         # constructs the provider with require_declared_user=False for Daytona's fixed-user sandbox).

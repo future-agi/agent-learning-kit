@@ -169,7 +169,6 @@ _FINGERPRINT_IGNORED = {
     "__pycache__",
     "node_modules",
 }
-_APPLEDOUBLE_MAGIC = b"\x00\x05\x16\x07"
 
 
 def source_fingerprint(source: str | Path, *, exclude: str | Path | None = None) -> str:
@@ -183,36 +182,16 @@ def source_fingerprint(source: str | Path, *, exclude: str | Path | None = None)
     excluded = Path(exclude).expanduser().resolve() if exclude is not None else None
     if excluded == root:
         raise ProvisionError("source_fingerprint_exclusion_is_source")
+    from .source_files import source_files
+
     digest = hashlib.sha256()
-    for path in sorted(root.rglob("*")):
-        if (
-            excluded is not None
-            and excluded.is_relative_to(root)
-            and path.is_relative_to(excluded)
-        ):
-            continue
-        if any(part in _FINGERPRINT_IGNORED for part in path.relative_to(root).parts):
-            continue
-        if path.is_symlink():
-            # Never follow a submitted link while fingerprinting. A malicious
-            # repository could otherwise make preflight read an arbitrary host file.
-            relative = path.relative_to(root).as_posix().encode()
-            target = os.readlink(path).encode(errors="surrogateescape")
-            digest.update(len(relative).to_bytes(8, "big"))
-            digest.update(relative)
-            digest.update(b"\0symlink\0")
-            digest.update(target)
-            continue
-        if not path.is_file():
-            continue
-        if path.name.startswith("._"):
-            try:
-                with path.open("rb") as source_file:
-                    if source_file.read(len(_APPLEDOUBLE_MAGIC)) == _APPLEDOUBLE_MAGIC:
-                        continue
-            except OSError as exc:
-                raise ProvisionError(f"could not fingerprint {path}: {exc}") from exc
-        relative = path.relative_to(root).as_posix().encode()
+    exclusions = {excluded} if excluded is not None and excluded.is_relative_to(root) else set()
+    try:
+        entries = sorted(source_files(root, exclusions))
+    except OSError as exc:
+        raise ProvisionError(f"could not fingerprint {root}: {exc}") from exc
+    for path, relative_name in entries:
+        relative = relative_name.encode()
         digest.update(len(relative).to_bytes(8, "big"))
         digest.update(relative)
         try:

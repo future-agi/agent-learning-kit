@@ -90,6 +90,81 @@ def _one_line(exc: BaseException) -> str:
     return " ".join(f"{type(exc).__name__}: {exc}".split())
 
 
+# Authoring inputs a bundle seals under another name; every other adopted file keeps its path.
+_SEALED_AS = {
+    "generic-harness/world-ir.json": "seed/world-ir.json",
+    "generic-harness/source-model.json": "seed/source-model.json",
+    "world.sqlite": "seed/world.sqlite",
+}
+
+
+def _adopt_provided_bundle(job: HarnessJob, output: Path, job_path: Path) -> None:
+    """Re-certify an uploaded bundle from its own sealed files, never from separate uploads.
+
+    The bundle must match its manifest and the digest the platform recorded. The authoring
+    inputs it adopted (catalogue, actors, World IR, source model, ...) are restored from it, and
+    its sealed table definitions are kept for the compile, so nothing beyond the bundle is sent.
+    """
+    if job.metadata.get("provided_bundle") is not True:
+        return
+    from .authoring_runtime_validation import RuntimeValidationError
+    from .bundle_author_v2 import PROVIDED_SOURCE_SCHEMA
+    from .bundle_v2 import load_bundle_v2
+    from .process_preflight import _verify_digest
+
+    bundle = output / "environment-bundle"
+    try:
+        manifest = load_bundle_v2(bundle)
+        _verify_digest(bundle, manifest)
+    except Exception as exc:
+        raise RuntimeValidationError(
+            "bundle",
+            f"Certify-only: the uploaded bundle does not match its manifest: {_one_line(exc)}",
+        ) from exc
+    if manifest.digest != job.metadata.get("bundle_digest"):
+        raise RuntimeValidationError(
+            "bundle", "Certify-only: the uploaded bundle is not the digest the platform recorded"
+        )
+    adopted_files = set(manifest.provenance.adopted_files)
+    folders = tuple(path for path in adopted_files if path.endswith("/"))
+    for adopted in manifest.provenance.adopted_files:
+        relative = adopted.rstrip("/")
+        # A file listed on its own inside an adopted folder was compiled (a tool's handler);
+        # the compile writes and lists it again.
+        compiled = not adopted.endswith("/") and adopted.startswith(folders)
+        if compiled or relative.startswith(("generated/", "source/")):
+            continue
+        sealed = bundle / _SEALED_AS.get(relative, relative)
+        target = output / relative
+        if target.exists() or not sealed.exists():
+            continue
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if not sealed.is_dir():
+            shutil.copy2(sealed, target)
+            continue
+        target.mkdir()
+        for path in sorted(sealed.rglob("*")):
+            inner = path.relative_to(bundle).as_posix()
+            if path.is_dir() or inner in adopted_files:
+                continue
+            (output / inner).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(path, output / inner)
+    schema = bundle / "seed" / "source-schema.sql"
+    if schema.is_file():
+        (output / PROVIDED_SOURCE_SCHEMA).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(schema, output / PROVIDED_SOURCE_SCHEMA)
+    # The bundle is named after the folder it was built from, and records where its source came
+    # from; the sandbox holds the same source as an uploaded archive in another folder.
+    document = json.loads(job_path.read_text(encoding="utf-8"))
+    document.setdefault("metadata", {}).setdefault("name", manifest.name)
+    document["metadata"]["sealed_provenance"] = {
+        "source_kind": manifest.provenance.source_kind,
+        "repository": manifest.provenance.repository,
+        "commit": manifest.provenance.commit,
+    }
+    job_path.write_text(json.dumps(document, indent=2), encoding="utf-8")
+
+
 def _prune_suite_to_catalogue(output: Path) -> tuple[list[str], dict[str, object]]:
     """Grade each scenario only on sub_goals the environment defines; drop ones left with none.
 
@@ -432,12 +507,16 @@ def _certify_only(args: argparse.Namespace) -> int:
             "environment", "Certify-only requires a generic_harness_v1 job"
         )
     try:
+        _adopt_provided_bundle(job, output, args.job)
+        job = HarnessJob.model_validate_json(args.job.read_text(encoding="utf-8"))
         notes, report = _prune_suite_to_catalogue(output)
         _persist_authored_scenario_count(args.job, job, output)
         runtime_job = HarnessJob.model_validate_json(
             args.job.read_text(encoding="utf-8")
         )
-        stale = _drop_stale_invariants(source, output)
+        # The review only guards authoring; an uploaded bundle's seed is digest-verified.
+        provided = job.metadata.get("provided_bundle") is True
+        stale = [] if provided else _drop_stale_invariants(source, output)
         notes += [
             f"source-data invariant {name} dropped, it quotes a line this agent "
             "version's source no longer has"
@@ -445,7 +524,8 @@ def _certify_only(args: argparse.Namespace) -> int:
         ]
         if stale:
             report["stale_invariants"] = stale
-        notes += _prepare_source_data_invariants(runtime_job, output)
+        if not provided:
+            notes += _prepare_source_data_invariants(runtime_job, output)
         notes += _refresh_source_facts(runtime_job, source, output)
     except RuntimeValidationError:
         raise
@@ -465,7 +545,9 @@ def _certify_only(args: argparse.Namespace) -> int:
                 runtime_job,
                 source,
                 output,
-                validate=partial(validate_once, reuse_invariants_only=True),
+                validate=partial(
+                    validate_once, reuse_invariants_only=True, skip_invariants=provided
+                ),
                 repair=refuse_repair,
                 controller=RepairController(
                     RepairBudgets(

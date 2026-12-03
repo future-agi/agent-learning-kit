@@ -1828,3 +1828,284 @@ def test_a_kept_rejected_certification_is_cut_to_the_kept_size_without_splitting
     kept = (tmp_path / "tool-certification-rejected.log").read_bytes()
     assert 0 < len(kept) <= _KEPT_LOG_BYTES
     kept.decode("utf-8")
+
+
+def _in_memory_environment(tmp_path: Path) -> tuple[Path, Path]:
+    """An in-memory agent's built environment: no source schema, its world in world.sqlite."""
+    import sqlite3
+
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "agent.py").write_text(
+        "ORDERS = {}\n\n\ndef look_up(order_id):\n    return ORDERS.get(order_id)\n",
+        encoding="utf-8",
+    )
+    authoring = tmp_path / "built"
+    authoring.mkdir()
+    (authoring / "contract.json").write_text(
+        json.dumps(
+            {
+                "modality": "chat",
+                "tools": [{"name": "look_up", "description": "Look up an order."}],
+                "data_store": {"kind": "in_process"},
+                "tool_entrypoints": [
+                    {"tool": "look_up", "mode": "import", "module": "agent", "callable": "look_up"}
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    # An empty handlers folder: the compile seals each tool's binding into it.
+    (authoring / "handlers").mkdir()
+    (authoring / "sub_goals.json").write_text(
+        Catalogue(sub_goals=[SubGoal(name="works", check=_CHECK)]).model_dump_json(),
+        encoding="utf-8",
+    )
+    (authoring / "actors.json").write_text('{"actors": []}\n', encoding="utf-8")
+    artifact_root = authoring / "generic-harness"
+    artifact_root.mkdir()
+    source_model = SourceModel.create(
+        source_digest="sha256:" + source_fingerprint(source), engine="postgres"
+    )
+    world = WorldIR.create(source_model_fingerprint=source_model.fingerprint, tables=())
+    (artifact_root / "source-model.json").write_text(
+        source_model.model_dump_json(indent=2) + "\n", encoding="utf-8"
+    )
+    (artifact_root / "world-ir.json").write_text(
+        world.model_dump_json(indent=2) + "\n", encoding="utf-8"
+    )
+    sqlite3.connect(authoring / "world.sqlite").close()
+    _scenario(authoring, "one", ["works"])
+    return source, authoring
+
+
+def _uploaded(tmp_path: Path, authoring: Path, sealed: Path, digest: str) -> tuple[Path, Path]:
+    """What the platform stages for an uploaded bundle: the client's authoring inputs plus the
+    sealed bundle, and a certify job flagged as a provided bundle."""
+    uploaded = tmp_path / "uploaded"
+    uploaded.mkdir()
+    shutil.copy2(authoring / "contract.json", uploaded / "contract.json")
+    shutil.copytree(authoring / "scenarios", uploaded / "scenarios")
+    shutil.copytree(sealed, uploaded / "environment-bundle")
+    job = _job(1).model_dump(mode="json")
+    job["metadata"].update({"provided_bundle": True, "bundle_digest": digest})
+    job_path = tmp_path / "provided-job.json"
+    job_path.write_text(json.dumps(job), encoding="utf-8")
+    return uploaded, job_path
+
+
+def _sealed_in_memory_bundle(
+    tmp_path: Path, monkeypatch, calls: list[str]
+) -> tuple[Path, Path, Path, str]:
+    """Seal an in-memory environment as a local build does; ``calls`` then records only later
+    validations (one validator stays installed for the whole test)."""
+    source, authoring = _in_memory_environment(tmp_path)
+    job_path = tmp_path / "built-job.json"
+    # A local build: the platform later re-certifies it from an uploaded archive instead.
+    built = _job(1).model_dump(mode="json")
+    built.update(
+        execution="local", source={"kind": "local_repository", "local_path": str(source)}
+    )
+    job_path.write_text(json.dumps(built), encoding="utf-8")
+    sealed = tmp_path / "sealed"
+    _use_validator(monkeypatch, _certifying_validate(calls))
+    assert _hosted(tmp_path, monkeypatch, _argv(source, authoring, job_path, sealed)) == 0
+    calls.clear()
+    return source, authoring, sealed, load_bundle_v2(sealed).digest
+
+
+def test_provided_in_memory_bundle_certifies_from_its_own_seed(tmp_path, monkeypatch) -> None:
+    calls: list[str] = []
+    source, authoring, sealed, digest = _sealed_in_memory_bundle(tmp_path, monkeypatch, calls)
+    assert load_bundle_v2(sealed).seed.stores[0].seed_files == ["seed/world-ir.json"]
+    uploaded, job_path = _uploaded(tmp_path, authoring, sealed, digest)
+    assert not (uploaded / "world.sqlite").exists()
+    assert not (uploaded / "generic-harness").exists()
+    assert not (uploaded / "sub_goals.json").exists()
+    opened = _forbid_models(monkeypatch)
+    recertified = tmp_path / "recertified"
+    # The sandbox holds the same source under another folder name.
+    guest_source = tmp_path / "work" / "source"
+    shutil.copytree(source, guest_source)
+
+    assert (
+        _hosted(tmp_path, monkeypatch, _argv(guest_source, uploaded, job_path, recertified)) == 0
+    )
+
+    assert calls == ["validate"]
+    # Re-certifying reproduces the uploaded bundle byte for byte.
+    assert "handlers/look_up.py" in load_bundle_v2(sealed).provenance.adopted_files
+    assert load_bundle_v2(sealed).provenance.source_kind == "local_repository"
+    assert load_bundle_v2(recertified).digest == digest
+    # Nothing of the seeded world is created beside the bundle.
+    assert not (uploaded / "world.sqlite").exists()
+    assert opened == []
+
+
+def test_provided_bundle_with_an_edited_seed_fails_before_certification(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    calls: list[str] = []
+    source, authoring, sealed, digest = _sealed_in_memory_bundle(tmp_path, monkeypatch, calls)
+    uploaded, job_path = _uploaded(tmp_path, authoring, sealed, digest)
+    world = uploaded / "environment-bundle" / "seed" / "world-ir.json"
+    world.write_text(world.read_text(encoding="utf-8").replace("[]", '[ ]', 1), encoding="utf-8")
+
+    code = _hosted(tmp_path, monkeypatch, _argv(source, uploaded, job_path, tmp_path / "out"))
+
+    assert code == 78
+    assert calls == []
+    assert "bundle_file_changed" in capsys.readouterr().err
+    assert not (uploaded / "generic-harness" / "world-ir.json").exists()
+
+
+def test_provided_bundle_must_be_the_digest_the_platform_recorded(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    calls: list[str] = []
+    source, authoring, sealed, _digest = _sealed_in_memory_bundle(tmp_path, monkeypatch, calls)
+    uploaded, job_path = _uploaded(tmp_path, authoring, sealed, "sha256:" + "0" * 64)
+
+    code = _hosted(tmp_path, monkeypatch, _argv(source, uploaded, job_path, tmp_path / "out"))
+
+    assert code == 78
+    assert calls == []
+    assert "uploaded bundle" in capsys.readouterr().err
+
+
+def test_platform_build_never_reads_inputs_from_its_environment_bundle(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    calls: list[str] = []
+    source, authoring, sealed, digest = _sealed_in_memory_bundle(tmp_path, monkeypatch, calls)
+    uploaded, job_path = _uploaded(tmp_path, authoring, sealed, digest)
+    job = json.loads(job_path.read_text(encoding="utf-8"))
+    job["metadata"].pop("provided_bundle")
+    job_path.write_text(json.dumps(job), encoding="utf-8")
+
+    code = _hosted(tmp_path, monkeypatch, _argv(source, uploaded, job_path, tmp_path / "out"))
+
+    assert code == 78
+    assert calls == []
+    assert "sub_goals.json is missing" in capsys.readouterr().err
+    assert not (uploaded / "generic-harness").exists()
+
+
+def test_a_consistently_resealed_tampered_bundle_is_refused_before_certification(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    """An uploader who edits a sealed seed file and re-seals the manifest so it verifies on its
+    own is still refused: the digest the platform recorded is checked before any re-seal."""
+    from fi.alk.harness.bundle_v2 import BUNDLE_V2_MANIFEST, seal_bundle_v2
+
+    calls: list[str] = []
+    source, authoring, sealed, digest = _sealed_in_memory_bundle(tmp_path, monkeypatch, calls)
+    uploaded, job_path = _uploaded(tmp_path, authoring, sealed, digest)
+    bundle = uploaded / "environment-bundle"
+    edited = "seed/world-ir.json"
+    path = bundle / edited
+    path.write_text(path.read_text(encoding="utf-8") + " ", encoding="utf-8")
+    manifest = load_bundle_v2(bundle)
+    files = [
+        record.model_copy(
+            update={"sha256": hashlib.sha256(path.read_bytes()).hexdigest(), "size": path.stat().st_size}
+        )
+        if record.path == edited
+        else record
+        for record in manifest.files
+    ]
+    resealed = manifest.model_copy(update={"files": files})
+    resealed = resealed.model_copy(update={"digest": seal_bundle_v2(resealed)})
+    (bundle / BUNDLE_V2_MANIFEST).write_text(resealed.model_dump_json(indent=2), encoding="utf-8")
+    assert load_bundle_v2(bundle).digest != digest
+
+    code = _hosted(tmp_path, monkeypatch, _argv(source, uploaded, job_path, tmp_path / "out"))
+
+    assert code == 78
+    assert calls == []
+    assert "not the digest the platform recorded" in capsys.readouterr().err
+    assert not (tmp_path / "out").exists()
+    assert not (uploaded / "generic-harness" / "world-ir.json").exists()
+
+
+_SKIP_LINE = "source-data invariants: skipped for an uploaded bundle (seed is digest-verified)"
+
+
+def _recording_review(monkeypatch) -> list[bool]:
+    """Record each invariant review the real runtime gate asks for, keeping its behaviour."""
+    from fi.alk.harness import source_data_invariants
+
+    reviewed: list[bool] = []
+    real = source_data_invariants.author_invariants
+
+    async def recording(*args, **kwargs):
+        reviewed.append(True)
+        return await real(*args, **kwargs)
+
+    monkeypatch.setattr(source_data_invariants, "author_invariants", recording)
+    return reviewed
+
+
+def test_provided_bundle_skips_the_source_data_review(tmp_path, monkeypatch, capsys) -> None:
+    with pytest.MonkeyPatch.context() as sealing:
+        source, authoring, sealed, digest = _sealed_in_memory_bundle(tmp_path, sealing, [])
+    uploaded, job_path = _uploaded(tmp_path, authoring, sealed, digest)
+    assert not (uploaded / ARTIFACT).exists()
+    opened = _forbid_models(monkeypatch)
+    reviewed = _recording_review(monkeypatch)
+    # A live world with business tables and no saved review: a build would have to author one.
+    _real_runtime(tmp_path, monkeypatch, state={"orders": [{"id": "A1"}]}, authoring=uploaded)
+
+    code = _hosted(tmp_path, monkeypatch, _argv(source, uploaded, job_path, tmp_path / "out"))
+
+    output = capsys.readouterr()
+    assert code == 0, output.err
+    assert reviewed == []
+    assert _SKIP_LINE in output.out + output.err
+    assert not (uploaded / ARTIFACT).exists()
+    assert opened == []
+    # The certificate says the check did not run, never that it passed.
+    evidence = GenericHarnessArtifactStore(uploaded / "generic-harness").read_runtime_evidence()
+    assert evidence.checks.source_invariants is CheckStatus.NOT_APPLICABLE
+    assert any("uploaded bundle" in item for item in evidence.limitations)
+
+
+def test_platform_build_still_requires_the_source_data_review(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    source, authoring, job_path = _assembled(tmp_path, {"one": ["works"]})
+    _forbid_models(monkeypatch)
+    reviewed = _recording_review(monkeypatch)
+    _real_runtime(tmp_path, monkeypatch, state={"users": [{"id": "u1"}]}, authoring=authoring)
+
+    code = _hosted(tmp_path, monkeypatch, _argv(source, authoring, job_path, tmp_path / "out"))
+
+    output = capsys.readouterr()
+    assert code == 78
+    assert reviewed == [True]
+    assert "invariants must be authored again" in output.err
+    assert _SKIP_LINE not in output.out + output.err
+
+
+def test_a_re_seal_is_stable_across_hosts_with_different_interpreters(
+    tmp_path, monkeypatch
+) -> None:
+    """A bundle sealed on a laptop re-seals to the same digest in the Linux sandbox, whose
+    harness interpreter lives elsewhere: no host interpreter path is sealed."""
+    import sys
+
+    calls: list[str] = []
+    with pytest.MonkeyPatch.context() as laptop:
+        laptop.setattr(sys, "executable", "/Users/someone/project/.venv/bin/python")
+        source, authoring, sealed, digest = _sealed_in_memory_bundle(tmp_path, laptop, calls)
+    manifest = load_bundle_v2(sealed)
+    assert all("/Users/" not in part for process in manifest.processes
+               for part in getattr(process, "run_command", None) or [])
+    uploaded, job_path = _uploaded(tmp_path, authoring, sealed, digest)
+    monkeypatch.setattr(sys, "executable", "/opt/alk-venv/bin/python3.12")
+    _use_validator(monkeypatch, _certifying_validate(calls))
+    recertified = tmp_path / "recertified"
+
+    assert _hosted(tmp_path, monkeypatch, _argv(source, uploaded, job_path, recertified)) == 0
+
+    assert load_bundle_v2(recertified).digest == digest

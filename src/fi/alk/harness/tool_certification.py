@@ -123,6 +123,31 @@ def framework_coordination(tool: Any, entry: Any, contract: AgentContract, sourc
     return not found or _library_the_app_depends_on(source, package, found)
 
 
+def traced_framework_tool(entry: Any, source: Path) -> bool:
+    """Whether the source supplies an Agents SDK tool observed in its own process."""
+    from .python_source import read_module
+
+    if entry.mode != "unreachable" or not entry.module or not entry.callable:
+        return False
+    parts = entry.module.split(".")
+    name = entry.callable.rsplit(".", 1)[-1]
+    if not all(part.isidentifier() for part in parts) or not name.isidentifier():
+        return False
+    if not _source_imports(source, "agents"):
+        return False
+    module = "/".join(parts)
+    pattern = re.compile(rf"^[ \t]*(?:async[ \t]+)?def[ \t]+{re.escape(name)}[ \t]*\(", re.M)
+    for path in (*source.rglob(f"{module}.py"), *source.rglob(f"{module}/__init__.py")):
+        if any(
+            part.startswith(".") or part in {"site-packages", "node_modules"}
+            for part in path.relative_to(source).parts
+        ):
+            continue
+        if pattern.search(read_module(path) or ""):
+            return True
+    return False
+
+
 def _source_imports(source: Path, package: str) -> bool:
     """Whether the submitted source's own Python code imports `package`."""
     pattern = re.compile(rf"^\s*(?:from\s+{re.escape(package)}(?:\.|\s)|import\s+{re.escape(package)}\b)", re.M)
@@ -308,6 +333,19 @@ def certify_tool_inventory(
                     implementation_validated=False,
                     reason=f"provided by the agent framework ({entry.module.split('.')[0] or 'injected as it runs'}) "
                     "to coordinate its workers; not a world action",
+                )
+            )
+        elif source is not None and traced_framework_tool(entry, source):
+            results.append(
+                ToolCertification(
+                    tool=tool.name,
+                    entrypoint_mode=entry.mode,
+                    probe_mode=ToolProbeMode.RUNTIME_ONLY,
+                    availability=ToolAvailability.RUNTIME_ONLY,
+                    schema_validated=True,
+                    implementation_validated=False,
+                    reason="framework tool object run by the agent's own process; "
+                    "its calls are traced, not called by the kit",
                 )
             )
         elif entry.mode in {"import", "construct"}:

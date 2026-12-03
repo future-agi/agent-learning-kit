@@ -150,7 +150,10 @@ def _finalize(rec: RunRecorder, *, project_name: str | None) -> RunSummary:
     config = AgentLearningConfig.from_env()
     # Cloud path requires keys AND mode=auto (W&B-online). mode=local (the test/
     # gate default) queues locally — no surprise network in release/CI (P8).
-    if not (config.api_key and config.secret_key) or sync_mode() != SYNC_MODE_AUTO:
+    from fi.alk import _mode
+
+    # Keys that came only from the agent repo's .env never report a run (TH-11282).
+    if not (config.api_key and config.secret_key and _mode.keys_present()) or sync_mode() != SYNC_MODE_AUTO:
         summary.status = "local"
         return summary
 
