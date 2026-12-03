@@ -761,6 +761,13 @@ def test_a_bound_module_s_file_under_another_name_is_refused_under_route_mode(
         ["python", "-m", "hypercorn", "src.tools:app"], in_src
     )
     assert refusal(["python", "-m", "app"], in_src) == ""
+    # A module that is not a server: its `module:app` arguments are read from the
+    # start folder.
+    assert "as src.tools" in refusal(
+        ["python", "-m", "daphne", "src.tools:app"], in_src
+    )
+    (tmp_path / "serve.py").symlink_to(tmp_path / "src" / "tools.py")
+    assert "as serve" in refusal(["python", "-m", "daphne", "serve:app"], in_src)
 
 
 def test_a_src_module_beside_a_root_bound_module_of_its_name_is_composed(tmp_path):
@@ -784,6 +791,7 @@ def test_a_src_module_beside_a_root_bound_module_of_its_name_is_composed(tmp_pat
         ["uvicorn", "src.tools:app"],
         ["python", "-m", "src.tools"],
         ["python", "-m", "hypercorn", "src.tools:app"],
+        ["python", "-m", "daphne", "src.tools:app"],
     ):
         assert refusal(command) == "", command
     # The root file is still the bound module's own.
@@ -872,6 +880,24 @@ def test_a_server_that_imports_the_app_from_another_folder_is_read_there(tmp_pat
     ):
         refused = refusal(command, in_folder)
         assert "of bound module main as alias" in refused, command
+    # With a file of the bound name in the start folder too, the moved folder's own
+    # file is still read there, and the same imports are refused.
+    (tmp_path / "main.py").write_text("app = None\n")
+    for command in (
+        ["gunicorn", "--chdir", "app", "alias:app"],
+        ["uvicorn", "--app-dir", "app", "alias:app"],
+    ):
+        refused = refusal(command, in_folder)
+        assert "of bound module main as alias" in refused, command
+    # Both names bound: the moved folder's file is app.main's too, so importing it
+    # as main still leaves app.main's tools without the door.
+    both = from_root + in_folder
+    for command in (
+        ["gunicorn", "--chdir", "app", "main:app"],
+        ["uvicorn", "--app-dir", "app", "main:app"],
+    ):
+        refused = refusal(command, both)
+        assert "of bound module app.main as main" in refused, command
     # A module that is not a server: the same option names are its own arguments.
     (tmp_path / "myagent.py").write_text(
         "def lookup_order(order_id):\n    return order_id\n"

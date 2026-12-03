@@ -2851,18 +2851,23 @@ def _bound_module_files(
     later: tuple[Path, ...] = (),
 ) -> dict[Path, set[str]]:
     """The bound modules by their files: each taken only from the first folder that
-    has a file for it, of the start folder (as Python finds it there), the folders
-    the source check reads (`tree.roots`, in its order) and then `later` (a folder a
-    server's options put on `sys.path`), as the door's hook stops at the nearest
-    folder where the name is a file."""
+    has a file for it, of the start folder (as Python finds it there) and the
+    folders the source check reads (`tree.roots`, in its order), as the door's hook
+    stops at the nearest folder where the name is a file. Each folder in `later` (a
+    folder a server's options put first on `sys.path`) adds its own file for the
+    name as well, since the server's process imports the bound name from there."""
     files: dict[Path, set[str]] = {}
     for item in bound:
-        for base in (tree.start, *tree.roots, *later):
-            found = _module_files(item["module"], base)
+        module = item["module"]
+        for base in (tree.start, *tree.roots):
+            found = _module_files(module, base)
             for file in found:
-                files.setdefault(file, set()).add(item["module"])
+                files.setdefault(file, set()).add(module)
             if found:
                 break
+        for base in later:
+            for file in _module_files(module, base):
+                files.setdefault(file, set()).add(module)
     return files
 
 
@@ -2889,15 +2894,15 @@ def _misnamed_bound_import(
     server's options name), loads a bound module's file under a name the door is
     not bound to; empty when it doesn't. The bound modules' files are read from the
     start folder as given, which the door's hook fixes when it is installed, before
-    a server changes into another; `start` is read after the source check's
-    folders, as the hook reads `sys.path`."""
+    a server changes into another; `start`'s own file for each bound name is added
+    to them, as the server's process imports the bound name from there."""
     later: tuple[Path, ...] = () if start is None else (start,)
     files = _bound_module_files(bound, tree, later)
     for file in sorted(_module_files(module, start or tree.start)):
-        names = files.get(file, set())
-        if names and module not in names:
+        others = files.get(file, set()) - {module}
+        if others:
             return (
-                f"it imports the file of bound module {min(names)} as {module}, a "
+                f"it imports the file of bound module {min(others)} as {module}, a "
                 "name the door is not bound to"
             )
     return ""
@@ -2971,7 +2976,8 @@ def _app_module_refusal(
     """`_misnamed_bound_import` for each `module:app` a start is given, from each
     folder it imports the app from: for a `server`, the folders its options name;
     for any other start, the start folder only. The bound modules' files stay those
-    of the start folder, where the door's hook reads them first."""
+    of the start folder, where the door's hook reads them first, and each option
+    folder adds its own file for a bound name."""
     folders, refusal = _import_folders(arguments) if server else (["."], "")
     if refusal:
         return refusal
