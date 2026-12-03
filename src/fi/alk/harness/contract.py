@@ -105,7 +105,9 @@ def _runtime_template_names(value: Any) -> set[str]:
             else set()
         )
     if isinstance(value, str):
-        return set(re.findall(r"\{\{([A-Za-z_][A-Za-z0-9_]*)\}\}", value))
+        # Every ``{{...}}``, not only the identifiers the renderer substitutes: ``{{alk.user_message}}``
+        # or ``{{ thread_id }}`` would otherwise pass as no placeholder and reach the agent literally.
+        return set(re.findall(r"\{\{([^{}]+)\}\}", value))
     return set()
 
 
