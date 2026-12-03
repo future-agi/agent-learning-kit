@@ -175,20 +175,42 @@ def judge_model() -> str:
 
 
 _REACHABLE_TIMEOUT_SECONDS = 20
+# A gateway under load answers one request slowly or refuses it for a moment; the judge's own turns
+# wait far longer and grade fine. One such answer must not record the judge as unreachable for the
+# whole certificate, so a transient failure is asked again; a refusal that will not change is not.
+_REACHABLE_ATTEMPTS = 3
 
 
-def judge_reachable(timeout: float = _REACHABLE_TIMEOUT_SECONDS) -> str:
+def _transient(exc: Exception) -> bool:
+    if isinstance(exc, (requests.Timeout, requests.ConnectionError)):
+        return True
+    response = getattr(exc, "response", None)
+    status = getattr(response, "status_code", None)
+    return isinstance(exc, requests.HTTPError) and (status == 429 or (status is not None and status >= 500))
+
+
+def judge_reachable(timeout: float = _REACHABLE_TIMEOUT_SECONDS, attempts: int = _REACHABLE_ATTEMPTS) -> str:
     """``passed`` when the judge's model answers one tiny request in ``timeout`` seconds, else
-    ``failed``: a judged sub-goal cannot be graded without it."""
-    try:
-        chat_completion(
-            [{"role": "user", "content": "Reply with the single word: ready"}], [], False, timeout=timeout, max_tokens=5
-        )
-    except Exception as exc:  # noqa: BLE001 - any failure means the judge cannot grade
-        logger.warning("judge not reachable in the check: %s", type(exc).__name__)
-        logger.debug("judge reachability failure", exc_info=True)
-        return "failed"
-    return "passed"
+    ``failed``: a judged sub-goal cannot be graded without it. A timeout, a dropped connection, a
+    429 or a 5xx is asked again, up to ``attempts`` times in all; anything else fails at once."""
+    for attempt in range(1, max(1, attempts) + 1):
+        try:
+            chat_completion(
+                [{"role": "user", "content": "Reply with the single word: ready"}],
+                [],
+                False,
+                timeout=timeout,
+                max_tokens=5,
+            )
+        except Exception as exc:  # noqa: BLE001 - any failure means the judge cannot grade
+            if _transient(exc) and attempt < attempts:
+                logger.info("judge slow or refused in the check (attempt %d): %s", attempt, type(exc).__name__)
+                continue
+            logger.warning("judge not reachable in the check: %s", type(exc).__name__)
+            logger.debug("judge reachability failure", exc_info=True)
+            return "failed"
+        return "passed"
+    return "failed"
 
 
 def _short(value: object, depth: int = 0) -> object:
