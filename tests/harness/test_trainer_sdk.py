@@ -761,3 +761,20 @@ def test_tools_can_be_asked_for_in_a_providers_format() -> None:
             ep.tools(format="gemini")
     assert refused.value.code == "unknown_tool_format"
     assert any(url.endswith("/task_tools?format=openai") for _, url, _ in transport.requests)
+
+
+class _OutOfCredits(_Transport):
+    def request(self, method: str, url: str, *, headers: Mapping[str, str], json_body: Any = None) -> tuple[int, Any]:
+        if url.endswith("/create"):
+            self.requests.append((method, url, json_body))
+            return 402, {"error": "out_of_credits", "message": "Out of credits.", "retryable": False}
+        return super().request(method, url, headers=headers, json_body=json_body)
+
+
+def test_out_of_credits_stops_at_once_and_says_so() -> None:
+    transport = _OutOfCredits()
+    with pytest.raises(TrainerError) as refused:
+        with _open(transport):
+            pass
+    assert refused.value.code == "out_of_credits"
+    assert sum(1 for _, url, _ in transport.requests if url.endswith("/create")) == 1
