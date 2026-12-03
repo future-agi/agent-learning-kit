@@ -24,7 +24,7 @@ def handle(args, db):
         if done is not None:
             if done["payload"] != payload or done["user_id"] != user["user_id"]:
                 raise ToolError(f"requestKey {key!r} was already used for a different change; a new change needs a new key.", category="conflict")
-            replay = json.loads(done["result"])
+            replay = _loads(done["result"])
             replay["replayed"] = True
             return replay
     writable = {p["name"] for p in db.query("SELECT name FROM hubspot_properties WHERE object_type = ? AND writable = 1", [object_type])}
@@ -47,7 +47,7 @@ def handle(args, db):
         row = db.one("SELECT * FROM hubspot_objects WHERE object_type = ? AND object_id = ? AND archived = 0", [object_type, str(args.get("objectId") or "")])
         if row is None or not _visible(db, user, row):
             raise ToolError(f"No {object_type} record {args.get('objectId')!r} you can see.", category="not_found")
-        current = json.loads(row["properties"])
+        current = _loads(row["properties"])
         locked = [l["property"] for l in db.query("SELECT property FROM hubspot_property_locks WHERE object_type = ? AND object_id = ?", [object_type, row["object_id"]])]
         clash = sorted(p for p in props if p in locked and str(props[p]) != str(current.get(p)))
         if clash:
@@ -57,7 +57,7 @@ def handle(args, db):
         if not email:
             raise ToolError("A contact needs an email.", category="invalid_input")
         for c in db.query("SELECT * FROM hubspot_objects WHERE object_type = 'contacts' AND archived = 0"):
-            p = json.loads(c["properties"])
+            p = _loads(c["properties"])
             emails = [str(p.get("email") or "").lower()] + [e.strip().lower() for e in str(p.get("hs_additional_emails") or "").split(";") if e.strip()]
             if email in emails:
                 raise ToolError(f"A contact with email {email} already exists (contact {c['object_id']}); update it instead of creating a duplicate.", category="conflict")
@@ -77,7 +77,7 @@ def handle(args, db):
                    [object_type, object_id, json.dumps(stored, sort_keys=True), str(owner) if owner else None, now, now, user["user_id"]])
     else:
         object_id = row["object_id"]
-        merged = json.loads(row["properties"])
+        merged = _loads(row["properties"])
         merged.update({k: v for k, v in props.items() if k != "hubspot_owner_id"})
         db.execute("UPDATE hubspot_objects SET properties = ?, owner_id = ?, updated_at = ?, updated_by = ? WHERE object_type = ? AND object_id = ?",
                    [json.dumps(merged, sort_keys=True), str(owner) if owner else row["owner_id"], now, user["user_id"], object_type, object_id])
@@ -137,7 +137,7 @@ def _visible(db, user, row):
 
 
 def _record(db, row, properties=None, associations=None):
-    props = json.loads(row["properties"])
+    props = _loads(row["properties"])
     if row["owner_id"]:
         props["hubspot_owner_id"] = row["owner_id"]
     if properties:
@@ -156,3 +156,8 @@ def _record(db, row, properties=None, associations=None):
 def _now(db):
     row = db.one("SELECT now FROM clock")
     return row["now"] if row else "2026-11-24T16:00:00Z"
+
+
+def _loads(value):
+    """A JSON column's value: PostgreSQL hands back a jsonb column already decoded."""
+    return value if isinstance(value, (dict, list)) else json.loads(value)

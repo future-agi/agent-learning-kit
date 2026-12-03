@@ -242,7 +242,7 @@ def _approval(db, approval_id, spreadsheet_id, sheet_title):
         raise ToolError(f"Approval {approval_id!r} is {app['status']}, not approved.", category="policy_blocked")
     if app["expires_at"] and app["expires_at"] < _now(db):
         raise ToolError(f"Approval {approval_id!r} expired at {app['expires_at']}.", category="policy_blocked")
-    return app, json.loads(app["rows_json"])
+    return app, _loads(app["rows_json"])
 
 
 def _same(a, b):
@@ -261,6 +261,11 @@ def _ledger(db, request_key, tool, spreadsheet_id, payload):
         return None
     if row["tool"] != tool or row["spreadsheet_id"] != spreadsheet_id or row["payload"] != payload or row["actor_id"] != _actor(db):
         raise ToolError(f"requestKey {request_key!r} was already used for a different write; a new write needs a new key.", category="conflict")
-    result = json.loads(row["result"])
+    result = _loads(row["result"])
     result["content"]["replayed"] = True
     return result
+
+
+def _loads(value):
+    """A JSON column's value: PostgreSQL hands back a jsonb column already decoded."""
+    return value if isinstance(value, (dict, list)) else json.loads(value)

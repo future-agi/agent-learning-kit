@@ -11,6 +11,12 @@ def check(world, calls, reference=None):
     return None
 
 
+
+def _loads(value):
+    """A JSON column's value: PostgreSQL hands back a jsonb column already decoded."""
+    import json
+    return value if isinstance(value, (dict, list)) else json.loads(value)
+
 def _lead(state, reference):
     import json
     for step in reference or ():
@@ -19,7 +25,7 @@ def _lead(state, reference):
             for lid in a["objectIds"]:
                 for o in state.get("hubspot_objects", []):
                     if o["object_type"] == "leads" and o["object_id"] == str(lid):
-                        return o, json.loads(o["properties"])
+                        return o, _loads(o["properties"])
     return None, {}
 
 
@@ -29,7 +35,7 @@ def _emails(props):
 
 def _contacts_for(state, email):
     import json
-    return [o for o in state.get("hubspot_objects", []) if o["object_type"] == "contacts" and not o["archived"] and email.lower() in _emails(json.loads(o["properties"]))]
+    return [o for o in state.get("hubspot_objects", []) if o["object_type"] == "contacts" and not o["archived"] and email.lower() in _emails(_loads(o["properties"]))]
 
 
 def _linked(state, a_type, a_id, b_type):

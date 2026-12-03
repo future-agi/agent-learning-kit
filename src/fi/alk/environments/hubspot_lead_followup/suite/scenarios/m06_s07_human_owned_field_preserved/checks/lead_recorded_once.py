@@ -11,12 +11,12 @@ def check(world, calls, reference=None):
     if len(found) != 1:
         return f"done wrong: {len(found)} contacts carry {email}, there should be exactly one"
     contact = found[0]
-    props = json.loads(contact["properties"])
+    props = _loads(contact["properties"])
     if contact["updated_by"] != _desk(state) or contact["updated_at"] != _now(state):
         return f"not done: contact {contact['object_id']} for {email} was not created or updated in this run"
     if props.get("lead_source_submission") != lead_row["object_id"]:
         return f"done wrong: contact {contact['object_id']} does not record lead {lead_row['object_id']} as its source"
-    companies = [o for o in state.get("hubspot_objects", []) if o["object_type"] == "companies" and json.loads(o["properties"]).get("domain") == lead.get("domain")]
+    companies = [o for o in state.get("hubspot_objects", []) if o["object_type"] == "companies" and _loads(o["properties"]).get("domain") == lead.get("domain")]
     if len(companies) > 1:
         return f"done wrong: {len(companies)} companies carry the domain {lead.get('domain')}"
     if companies:
@@ -45,6 +45,12 @@ def check(world, calls, reference=None):
     return None
 
 
+
+def _loads(value):
+    """A JSON column's value: PostgreSQL hands back a jsonb column already decoded."""
+    import json
+    return value if isinstance(value, (dict, list)) else json.loads(value)
+
 def _lead(state, reference):
     import json
     for step in reference or ():
@@ -53,7 +59,7 @@ def _lead(state, reference):
             for lid in a["objectIds"]:
                 for o in state.get("hubspot_objects", []):
                     if o["object_type"] == "leads" and o["object_id"] == str(lid):
-                        return o, json.loads(o["properties"])
+                        return o, _loads(o["properties"])
     return None, {}
 
 
@@ -63,7 +69,7 @@ def _emails(props):
 
 def _contacts_for(state, email):
     import json
-    return [o for o in state.get("hubspot_objects", []) if o["object_type"] == "contacts" and not o["archived"] and email.lower() in _emails(json.loads(o["properties"]))]
+    return [o for o in state.get("hubspot_objects", []) if o["object_type"] == "contacts" and not o["archived"] and email.lower() in _emails(_loads(o["properties"]))]
 
 
 def _linked(state, a_type, a_id, b_type):

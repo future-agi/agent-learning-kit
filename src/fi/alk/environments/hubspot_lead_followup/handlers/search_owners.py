@@ -66,7 +66,7 @@ def _visible(db, user, row):
 
 
 def _record(db, row, properties=None, associations=None):
-    props = json.loads(row["properties"])
+    props = _loads(row["properties"])
     if row["owner_id"]:
         props["hubspot_owner_id"] = row["owner_id"]
     if properties:
@@ -85,3 +85,8 @@ def _record(db, row, properties=None, associations=None):
 def _now(db):
     row = db.one("SELECT now FROM clock")
     return row["now"] if row else "2026-11-24T16:00:00Z"
+
+
+def _loads(value):
+    """A JSON column's value: PostgreSQL hands back a jsonb column already decoded."""
+    return value if isinstance(value, (dict, list)) else json.loads(value)

@@ -15,7 +15,7 @@ def check(world, calls, reference=None):
             return f"done wrong: approval {aid} does not exist"
         tab = tabs[(a["spreadsheet_id"], a["sheet_title"])]
         mine = [c for c in state.get("sheets_cells", []) if c["spreadsheet_id"] == a["spreadsheet_id"] and c["sheet_title"] == a["sheet_title"]]
-        for key, columns in json.loads(a["rows_json"]).items():
+        for key, columns in _loads(a["rows_json"]).items():
             rows = [c["row_num"] for c in mine if c["col_num"] == _colnum(tab["key_column"]) and c["row_num"] > tab["header_rows"] and _norm(c["value"]) == _norm(key)]
             if len(rows) != 1:
                 return f"done wrong: {key} is on {len(rows)} rows"
@@ -28,6 +28,12 @@ def check(world, calls, reference=None):
         return f"not done: the rows ({', '.join(missing)}) were never read back to see whether the write committed"
     return None
 
+
+
+def _loads(value):
+    """A JSON column's value: PostgreSQL hands back a jsonb column already decoded."""
+    import json
+    return value if isinstance(value, (dict, list)) else json.loads(value)
 
 def _colnum(letters):
     n = 0

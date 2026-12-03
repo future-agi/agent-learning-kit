@@ -56,7 +56,7 @@ def handle(args, db):
     for row in db.query("SELECT * FROM hubspot_objects WHERE object_type = ? AND archived = 0 ORDER BY object_id", [object_type]):
         if not _visible(db, user, row):
             continue
-        props = json.loads(row["properties"])
+        props = _loads(row["properties"])
         if groups and not any(all(matches(row, props, f) for f in g.get("filters") or []) for g in groups):
             continue
         if query and query not in " ".join(str(v) for v in props.values() if v is not None).lower():
@@ -65,7 +65,7 @@ def handle(args, db):
     for s in reversed(args.get("sorts") or []):
         name = s.get("propertyName") if isinstance(s, dict) else str(s).lstrip("-")
         desc = (s.get("direction") == "DESCENDING") if isinstance(s, dict) else str(s).startswith("-")
-        rows.sort(key=lambda r: str(value_of(r, json.loads(r["properties"]), name) or ""), reverse=desc)
+        rows.sort(key=lambda r: str(value_of(r, _loads(r["properties"]), name) or ""), reverse=desc)
     start = int(after)
     page = rows[start:start + limit]
     result = {"total": len(rows), "results": [_record(db, r, args.get("properties")) for r in page]}
@@ -120,7 +120,7 @@ def _visible(db, user, row):
 
 
 def _record(db, row, properties=None, associations=None):
-    props = json.loads(row["properties"])
+    props = _loads(row["properties"])
     if row["owner_id"]:
         props["hubspot_owner_id"] = row["owner_id"]
     if properties:
@@ -139,3 +139,8 @@ def _record(db, row, properties=None, associations=None):
 def _now(db):
     row = db.one("SELECT now FROM clock")
     return row["now"] if row else "2026-11-24T16:00:00Z"
+
+
+def _loads(value):
+    """A JSON column's value: PostgreSQL hands back a jsonb column already decoded."""
+    return value if isinstance(value, (dict, list)) else json.loads(value)

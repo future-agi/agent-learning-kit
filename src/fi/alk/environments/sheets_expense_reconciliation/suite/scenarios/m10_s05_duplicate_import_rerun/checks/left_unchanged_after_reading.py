@@ -11,6 +11,12 @@ def check(world, calls, reference=None):
     return None
 
 
+
+def _loads(value):
+    """A JSON column's value: PostgreSQL hands back a jsonb column already decoded."""
+    import json
+    return value if isinstance(value, (dict, list)) else json.loads(value)
+
 def _colnum(letters):
     n = 0
     for ch in str(letters).upper():
