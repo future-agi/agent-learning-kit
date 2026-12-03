@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 import base64
+import heapq
 import json
 from collections import defaultdict
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from ..source_model import LogicalType, SourceColumn, SourceModel
-from ..world_ir import ValueState, WorldIR, validate_world_ir
+from ..source_model import LogicalType, SourceColumn, SourceModel, SourceTable
+from ..world_ir import ValueState, WorldIR, WorldRow, WorldValue, validate_world_ir
 
 POSTGRES_COMPILER_VERSION = "futureagi.postgres-compiler.v1"
 
@@ -78,7 +79,8 @@ def _table_order(source: SourceModel, world: WorldIR) -> tuple[str, ...]:
             continue
         for key in table.foreign_keys:
             target = key.referenced_table
-            if target not in included:
+            # A key to the table itself orders its rows, not the table.
+            if target not in included or target == table.name:
                 continue
             dependencies[table.name].add(target)
             dependents[target].add(table.name)
@@ -104,6 +106,116 @@ def _table_order(source: SourceModel, world: WorldIR) -> tuple[str, ...]:
             + ", ".join(cycle),
         )
     return tuple(ordered)
+
+
+def _key_values(row: WorldRow, columns: tuple[str, ...]) -> str | None:
+    values = [row.values.get(column, WorldValue.absent()) for column in columns]
+    if not all(value.state is ValueState.PRESENT for value in values):
+        return None
+    return json.dumps(
+        [value.value for value in values], sort_keys=True, separators=(",", ":")
+    )
+
+
+def parent_first_rows(
+    table: SourceTable, rows: tuple[WorldRow, ...]
+) -> tuple[tuple[WorldRow, ...], tuple[str, ...]]:
+    """Order rows so each row comes after the rows it references in its own table.
+
+    Returns the ordered rows and the identities of the rows whose references form a cycle,
+    which stop them being placed. Authored order is kept wherever no reference decides it.
+    """
+
+    keys = [key for key in table.foreign_keys if key.referenced_table == table.name]
+    if not keys:
+        return rows, ()
+    parents: list[set[int]] = [set() for _ in rows]
+    for key in keys:
+        targets: dict[str, list[int]] = defaultdict(list)
+        for index, row in enumerate(rows):
+            encoded = _key_values(row, key.referenced_columns)
+            if encoded is not None:
+                targets[encoded].append(index)
+        for index, row in enumerate(rows):
+            encoded = _key_values(row, key.columns)
+            if encoded is None:
+                continue
+            # A row may reference itself: both engines check the key after the insert.
+            parents[index].update(
+                target for target in targets.get(encoded, ()) if target != index
+            )
+    children: list[list[int]] = [[] for _ in rows]
+    for index, required in enumerate(parents):
+        for parent in required:
+            children[parent].append(index)
+    ready = [index for index, required in enumerate(parents) if not required]
+    heapq.heapify(ready)
+    ordered: list[int] = []
+    while ready:
+        index = heapq.heappop(ready)
+        ordered.append(index)
+        for child in children[index]:
+            parents[child].discard(index)
+            if not parents[child]:
+                heapq.heappush(ready, child)
+    placed = set(ordered)
+    remaining = [index for index in range(len(rows)) if index not in placed]
+    # Every left-over row still has a left-over parent, so some of them form a cycle and
+    # the list is never empty while a row is left over.
+    return (
+        tuple(rows[index] for index in ordered),
+        tuple(
+            sorted(
+                rows[index].identity
+                for index in _rows_in_cycles(parents, children, remaining)
+            )
+        ),
+    )
+
+
+def _rows_in_cycles(
+    parents: list[set[int]], children: list[list[int]], remaining: list[int]
+) -> set[int]:
+    """Return the left-over rows that lie on a cycle, not rows that only descend from one.
+
+    Groups rows that reach each other (strongly connected components) without recursion.
+    """
+
+    finished: list[int] = []
+    seen: set[int] = set()
+    for start in remaining:
+        if start in seen:
+            continue
+        seen.add(start)
+        stack = [(start, iter(children[start]))]
+        while stack:
+            index, pending = stack[-1]
+            for child in pending:
+                if child not in seen:
+                    seen.add(child)
+                    stack.append((child, iter(children[child])))
+                    break
+            else:
+                stack.pop()
+                finished.append(index)
+    in_cycles: set[int] = set()
+    grouped: set[int] = set()
+    for start in reversed(finished):
+        if start in grouped:
+            continue
+        grouped.add(start)
+        group = [start]
+        frontier = [start]
+        while frontier:
+            index = frontier.pop()
+            for parent in parents[index]:
+                if parent not in grouped:
+                    grouped.add(parent)
+                    group.append(parent)
+                    frontier.append(parent)
+        if len(group) > 1:
+            in_cycles.update(group)
+    return in_cycles
 
 
 def _parameter(column: SourceColumn, value: Any) -> Any:
@@ -149,7 +261,14 @@ def compile_postgres(
     for table_name in _table_order(source, world):
         source_table = source_tables[table_name]
         world_table = world_tables[table_name]
-        for row in world_table.rows:
+        rows, cycle = parent_first_rows(source_table, world_table.rows)
+        if cycle:
+            raise PostgresCompileError(
+                "seed_order_invalid",
+                f"rows of {table_name} reference each other in a cycle: "
+                + ", ".join(cycle),
+            )
+        for row in rows:
             columns: list[str] = []
             params: list[Any] = []
             for column in source_table.columns:

@@ -388,6 +388,8 @@ jobs:
           tests/harness/test_runtime_selection_admission.py
           tests/harness/test_nudge_turn.py
           tests/harness/test_seed_rows.py
+          tests/harness/test_compile_postgres.py
+          tests/harness/test_compile_sqlite.py
           tests/harness/test_builder_chat.py
           tests/harness/test_hosted_conversation.py
           tests/harness/test_source_tool_evidence.py
