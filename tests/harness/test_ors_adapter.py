@@ -449,7 +449,23 @@ def test_a_refused_action_reports_a_code_and_no_output() -> None:
     session = _new(store)
     create_episode(session, _episode(door))
     body = _result(_call(session, name="refund", arguments={"order_id": "o1"}, task_id="t1"))
-    assert body == {"ok": False, "error": "not_permitted", "reason": None}
+    assert body == {
+        "ok": False,
+        "error": "not_permitted: 'refund': you are not allowed to take this action, so it did not take effect",
+        "reason": None,
+    }
+
+
+def test_a_world_rule_refusal_says_why_without_the_worlds_own_reason() -> None:
+    secret = "case limit 3 reached for customer c-77, hidden check expects escalation"
+    door = _Door(Outcome(outcome="refused", status=409, reason=secret, refusal_code="world_rule"))
+    session = _new(SessionStore())
+    create_episode(session, _episode(door))
+    body = _result(_call(session, name="refund", arguments={"order_id": "o1"}, task_id="t1"))
+    assert body["ok"] is False
+    code, tool, sentence = body["error"].split(": ", 2)
+    assert (code, tool) == ("world_rule", "'refund'") and sentence
+    assert "c-77" not in json.dumps(body) and "hidden" not in json.dumps(body)
 
 
 def test_a_large_payload_is_chunked_and_the_concatenation_is_the_json() -> None:

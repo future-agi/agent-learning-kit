@@ -486,6 +486,26 @@ def run_tool_success(
     }
 
 
+# What a refusal means, as a model can act on it. Written from the code alone: the world's own
+# reason is for an operator and can quote state the participant must not see, so it is never used.
+_REFUSAL_SENTENCES = {
+    "world_rule": "the world's rules refused this action, so it did not take effect",
+    "request_not_accepted": "the tool would not accept this request, so it did not take effect",
+    "not_permitted": "you are not allowed to take this action, so it did not take effect",
+    "idempotency_conflict": "this action id was already used for a different action, so nothing ran",
+    "door_failed": "the action could not be carried out, so it did not take effect",
+    "evidence_incomplete": "the action's effect could not be recorded",
+    "faulted": "the tool failed, so the action did not take effect",
+}
+
+
+def refusal_error(tool: str, code: str | None) -> str:
+    """A refused or failed action's `error`: its code first, then a plain sentence about it."""
+    code = code or "refused"
+    sentence = _REFUSAL_SENTENCES.get(code, "the action did not take effect")
+    return f"{code}: {tool!r}: {sentence}"
+
+
 def run_tool_error(error: str, reason: str | None = None) -> dict[str, Any]:
     """`RunToolError`. `reason` is one of not_found, name_collision, input_validation,
     episode_finished, or null for a refusal the vocabulary has no word for."""
@@ -606,7 +626,7 @@ def _run_tool(
 
     public = receipt.public
     if not public.ok:
-        return run_tool_error(public.error or "refused")
+        return run_tool_error(refusal_error(name, public.error))
     blocks = [{"type": "text", "text": json.dumps(public.output)}]
     if episode.observe().end_reason in _CONVERSATION_OVER:
         # The conversation is over, so this line is the episode's last: grade now and
