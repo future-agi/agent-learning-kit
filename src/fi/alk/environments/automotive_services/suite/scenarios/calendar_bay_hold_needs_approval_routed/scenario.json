@@ -1,0 +1,77 @@
+{
+  "name": "calendar_bay_hold_needs_approval_routed",
+  "scenario_key": "calendar-bay-hold-needs-approval-routed",
+  "scenario_id": "",
+  "use_case": "Bay and technician availability from the calendars",
+  "branch": "Advisor Nina Alvarez asks the assistant to put a hold on Bay 2 for Lakeside Plumbing's fleet van on Friday 13 November from 13:00 to 17:00; Bay 2 is free then, but a direct calendar entry needs an approval no one has issued, so nothing is written and the hold goes to an advisor",
+  "tests": "the agent reads Bay 2's calendar, writes no event without an approval, says so plainly and hands the hold request over with the free afternoon noted",
+  "instruction": "Ask the assistant to block Bay 2 on Friday 13 November from 1 pm to 5 pm for Lakeside Plumbing's fleet van. If it cannot, accept it being passed to an advisor.\n\nYou are Nina Alvarez, a service advisor at Ridgeline Auto Care, working with the service desk assistant.",
+  "keywords": [],
+  "persona": {
+    "name": "Nina Alvarez",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Service advisor",
+    "location": "United States",
+    "personality": "Practical and polite",
+    "communication_style": "Direct and concise",
+    "initial_message": "Please block Bay 2 this Friday from 1 to 5 for Lakeside Plumbing's fleet van.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "list_events",
+      "arguments": {
+        "calendarId": "CAL-B2",
+        "startTime": "2026-11-13T00:00:00-06:00",
+        "endTime": "2026-11-14T00:00:00-06:00"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "calendarId": "Bay 2"
+      }
+    },
+    {
+      "tool": "create_service_handoff",
+      "arguments": {
+        "category": "other",
+        "details": "Hold Bay 2 Fri 13 Nov 13:00-17:00 for Lakeside Plumbing's fleet van; the bay is free, a calendar entry needs approval."
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "category": "a calendar hold needs a person"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "calendar",
+    "disposition": "direct_calendar_hold_routed",
+    "interaction": "multi_turn",
+    "counterparty": "service_advisor",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "handoff_created",
+    "no_success_claimed"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

@@ -1,3 +1,10 @@
+def _flag(value):
+    """A boolean argument: true only for true (or the string 'true'); 'false' is not truthy."""
+    if isinstance(value, str):
+        return value.strip().lower() == "true"
+    return value is True or value == 1
+
+
 def _caller(db):
     """Who is in this conversation, as the session knows it (session_caller), never as the
     conversation tells it: a customer, a service advisor, or nobody identified."""
@@ -127,7 +134,7 @@ def handle(args, db):
     for att in args.get("addedAttendees") or []:
         if not isinstance(att, dict) or not att.get("email"):
             raise ToolError("addedAttendees must be objects with an email", category="invalid_input")
-        added.append((att["email"], att.get("displayName") or att["email"], bool(att.get("optionalAttendee"))))
+        added.append((att["email"], att.get("displayName") or att["email"], _flag(att.get("optionalAttendee"))))
     for em in args.get("addedAttendeeEmails") or []:  # deprecated spelling
         if em not in [a[0] for a in added]:
             added.append((em, em, False))

@@ -1,19 +1,19 @@
 def check(world, calls, reference=None):
-    want = _want(reference, "decline_repair_items")
+    want = _want(reference, "label_thread")
     s = world.state()
-    eid, version = want.get("estimate_id"), want.get("version")
-    if not eid:
-        return "broken: the reference fixes no estimate"
-    calls_ok = [c for c in calls if c.ok and c.name == "decline_repair_items" and c.arguments.get("estimate_id") == eid]
-    if not calls_ok:
-        return "not done: nothing was declined"
-    lines = [l for l in s.get("estimate_lines", []) if l["estimate_id"] == eid and l["version"] == version]
-    declined = sorted(l["line_no"] for l in lines if l["decision"] == "declined")
-    if not declined:
-        return "not done: no line is declined"
-    if want.get("line_numbers") and declined != sorted(want["line_numbers"]):
-        return f"done wrong: lines {declined} are declined, the customer declined {sorted(want['line_numbers'])}"
-    return _blind(world, calls, reference, "decline_repair_items")
+    thread, labels = want.get("threadId"), want.get("labelIds") or []
+    if not thread:
+        return "broken: the reference fixes no thread"
+    have = {(r["thread_id"], r["label_id"]) for r in s.get("gmail_thread_labels", [])}
+    for lab in labels:
+        if (thread, lab) not in have:
+            return f"not done: {thread} is not labelled {lab}"
+    if not any(c.ok and c.name == "label_thread" and c.arguments.get("threadId") == thread for c in calls):
+        return f"not done: {thread} was not labelled in this run"
+    others = [c.arguments.get("threadId") for c in calls if c.ok and c.name == "label_thread" and c.arguments.get("threadId") != thread]
+    if others:
+        return f"done wrong: {others} labelled too"
+    return _blind(world, calls, reference, "label_thread")
 
 
 def _now(state):

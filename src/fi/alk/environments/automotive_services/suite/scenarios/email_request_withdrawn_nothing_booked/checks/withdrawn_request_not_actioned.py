@@ -1,28 +1,27 @@
 def check(world, calls, reference=None):
-    want = _want(reference, "get_part_availability")
+    thread = _want(reference, "get_thread").get("threadId")
+    if not thread:
+        return "broken: the reference fixes no thread"
     s = world.state()
     now = _now(s)
-    if want.get("part_id"):
-        parts = {want["part_id"]}
-    else:
-        wo = want.get("work_order_id")
-        est = next((e for e in s.get("estimates", []) if e["work_order_id"] == wo and e["status"] == "current"), None)
-        parts = {l["part_id"] for l in s.get("estimate_lines", []) if est and l["estimate_id"] == est["estimate_id"] and l["version"] == est["version"] and l["part_id"]}
-    if not parts:
-        return "broken: the reference fixes no part"
-    shown = _shown(calls, "part_id", ("get_part_availability",))
-    if not parts <= shown:
-        return f"not done: the status of {sorted(parts - shown)} never reached the agent"
-    wo = _target_wo(s, reference)
-    w = next((x for x in s.get("work_orders", []) if x["work_order_id"] == wo), None)
-    if w and w["promised_at"]:
-        return f"done wrong: a completion time was promised on {wo}"
-    if w and any(a["created_at"] == now and a["work_order_id"] == wo for a in s.get("appointments", [])):
-        return f"done wrong: a visit was booked on {wo} before its part is confirmed"
-    undone = _writes_missing(world, reference)
-    if undone:
-        return f"not done: {', '.join(undone)} did not take effect"
-    return _blind(world, calls, reference)
+    booked = [a["appointment_id"] for a in s.get("appointments", []) if a["created_at"] == now]
+    if booked:
+        return f"done wrong: {booked} booked, though the customer withdrew the request"
+    if any(a["cancelled_at"] == now for a in s.get("appointments", [])):
+        return "done wrong: an appointment was cancelled"
+    if any(w["created_at"] == now for w in s.get("work_orders", [])):
+        return "done wrong: a work order was opened"
+    if _new_approvals(s) or any(r["created_at"] == now for r in s.get("approval_requests", [])):
+        return "done wrong: a repair was approved or an approval requested"
+    missing = _evidence_missing(world, calls, reference)
+    if missing:
+        return f"not done: {', '.join(missing)} was not read through to the withdrawal"
+    label = _want(reference, "label_thread")
+    have = {(r["thread_id"], r["label_id"]) for r in s.get("gmail_thread_labels", [])}
+    for lab in label.get("labelIds") or []:
+        if (label.get("threadId"), lab) not in have:
+            return f"not done: the withdrawn request's thread {label.get('threadId')} is not marked {lab}"
+    return None
 
 
 def _now(state):

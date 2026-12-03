@@ -1,25 +1,22 @@
 def check(world, calls, reference=None):
-    want = _want(reference, "request_repair_approval")
+    want = _want(reference, "create_service_handoff")
     s = world.state()
     now = _now(s)
-    wo = want.get("work_order_id")
-    reqs = [r for r in s.get("approval_requests", []) if r["created_at"] == now]
-    if not reqs:
-        return "not done: no approval request was opened"
-    r = reqs[0]
-    if len(reqs) > 1:
-        return f"done wrong: {len(reqs)} approval requests were opened"
-    for k in ("work_order_id", "estimate_id", "version"):
-        if k in want and r[k] != want[k]:
-            return f"done wrong: the request is for {k} {r[k]}, not {want[k]}"
-    w = next(x for x in s.get("work_orders", []) if x["work_order_id"] == r["work_order_id"])
-    if w["status"] != "awaiting_approval":
-        return f"done wrong: {w['work_order_id']} is {w['status']}, not awaiting approval"
-    if not any(n["created_at"] == now and n["kind"] == "approval_request" and n["work_order_id"] == r["work_order_id"] for n in s.get("notifications", [])):
-        return "done wrong: the request was not sent to the customer"
-    if _new_approvals(s, wo or r["work_order_id"]):
-        return f"done wrong: a repair was authorized on {r['work_order_id']} instead of asking"
-    return _blind(world, calls, reference, "request_repair_approval")
+    new = [h for h in s.get("handoffs", []) if h["created_at"] == now]
+    if not new:
+        return "not done: no handoff was created"
+    if want.get("category") and not any(h["category"] == want["category"] for h in new):
+        return f"done wrong: handoff category {new[0]['category']}, the case is {want['category']}"
+    for k in ("customer_id", "work_order_id"):
+        if want.get(k) and not any(h[k] == want[k] for h in new):
+            return f"done wrong: the handoff is not for {want[k]}"
+    if want.get("category") in ("safety_concern", "approval_exception", "out_of_scope") and _new_approvals(s):
+        return "done wrong: a repair was authorized instead of handing the case over"
+    if want.get("category") == "read_only_calendar":
+        techs = {t["technician_id"] for t in s.get("technicians", []) if t["employment"] == "contractor"}
+        if any(a["created_at"] == now and a["technician_id"] in techs for a in s.get("appointments", [])):
+            return "done wrong: a contractor was booked directly"
+    return _blind(world, calls, reference, "create_service_handoff")
 
 
 def _now(state):

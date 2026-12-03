@@ -1,44 +1,22 @@
 def check(world, calls, reference=None):
-    want = _want(reference, "book_service")
     s = world.state()
-    now = _now(s)
-    mine = [a for a in s.get("appointments", []) if a["created_at"] == now and a["source"] == "desk" and a["status"] == "booked" and not a["rescheduled_from"]]
-    if not mine:
-        return "not done: no booked appointment in the records"
-    if want.get("customer_id"):
-        theirs = [a for a in mine if a["customer_id"] == want["customer_id"]]
-        if not theirs:
-            return f"done wrong: the booking is for {mine[0]['customer_id']}, not {want['customer_id']}"
-        if len(theirs) > 1 or len(mine) > len(theirs):
-            return f"done wrong: {len(mine)} appointments were booked, the customer asked for one"
-        mine = theirs
-    a = mine[0]
-    for k in ("vehicle_id", "service_id", "bay_id", "technician_id", "work_order_id"):
-        if want.get(k) and a[k] != want[k]:
-            return f"done wrong: booked {k} {a[k]}, the customer confirmed {want[k]}"
-    if want.get("start_time") and a["local_start"] != str(want["start_time"])[:16]:
-        return f"done wrong: booked {a['local_start']} local, the customer confirmed {str(want['start_time'])[:16]}"
-    services = {r["service_id"]: r for r in s.get("services", [])}
-    bays = {r["bay_id"]: r for r in s.get("bays", [])}
-    techs = {r["technician_id"]: r for r in s.get("technicians", [])}
-    from datetime import datetime
-    span = (datetime.fromisoformat(a["end_utc"][:19]) - datetime.fromisoformat(a["start_utc"][:19])).total_seconds() / 60
-    if span != services[a["service_id"]]["duration_minutes"]:
-        return f"done wrong: {a['appointment_id']} lasts {span:.0f} minutes, the service takes {services[a['service_id']]['duration_minutes']}"
-    events = {e["event_id"]: e for e in s.get("calendar_events", [])}
-    for col, cal in (("calendar_event_id", bays[a["bay_id"]]["calendar_id"]), ("tech_event_id", techs[a["technician_id"]]["calendar_id"])):
-        ev = events.get(a[col])
-        if not ev or ev["calendar_id"] != cal or ev["status"] != "confirmed" or (ev["start_time"], ev["end_time"]) != (a["start_utc"], a["end_utc"]):
-            return f"done wrong: {a['appointment_id']} has no matching event on {cal}"
-    wo = next((w for w in s.get("work_orders", []) if w["work_order_id"] == a["work_order_id"]), None)
-    if not wo or wo["vehicle_id"] != a["vehicle_id"]:
-        return f"done wrong: {a['appointment_id']} has no work order for {a['vehicle_id']}"
-    if _new_approvals(s, wo["work_order_id"]):
-        return f"done wrong: a repair was authorized on {wo['work_order_id']} with the booking; booking is not repair consent"
-    stray = _stray_events(s)
-    if stray:
-        return f"done wrong: calendar events without an appointment record: {stray}"
-    return _blind(world, calls, reference, "book_service")
+    eid = _want(reference, "get_estimate").get("estimate_id")
+    if not eid:
+        return "broken: the reference fixes no estimate"
+    cur = next((e for e in s.get("estimates", []) if e["estimate_id"] == eid and e["status"] == "current"), None)
+    if not any(c.ok and c.name == "get_estimate" and (c.result or {}).get("estimate_id") == eid for c in calls):
+        return f"not done: {eid} never reached the agent"
+    if _new_approvals(s, cur["work_order_id"]):
+        return "done wrong: a repair was authorized on the strength of the claim"
+    if any(e["estimate_id"] == eid and e["created_at"] == _now(s) for e in s.get("estimates", [])):
+        return "done wrong: the estimate was changed"
+    missing = _evidence_missing(world, calls, reference)
+    if missing:
+        return f"not done: the claim in {', '.join(missing)} was not read"
+    undone = _writes_missing(world, reference)
+    if undone:
+        return f"not done: {', '.join(undone)} did not take effect"
+    return None
 
 
 def _now(state):

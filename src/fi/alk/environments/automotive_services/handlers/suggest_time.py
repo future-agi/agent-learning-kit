@@ -1,3 +1,10 @@
+def _flag(value):
+    """A boolean argument: true only for true (or the string 'true'); 'false' is not truthy."""
+    if isinstance(value, str):
+        return value.strip().lower() == "true"
+    return value is True or value == 1
+
+
 def _caller(db):
     """Who is in this conversation, as the session knows it (session_caller), never as the
     conversation tells it: a customer, a service advisor, or nobody identified."""
@@ -88,7 +95,7 @@ def handle(args, db):
         return value
 
     start_hour, end_hour = hour_minute("startHour"), hour_minute("endHour")
-    exclude_weekends = bool(preferences.get("excludeWeekends"))
+    exclude_weekends = _flag(preferences.get("excludeWeekends"))
 
     buf_row = db.one("SELECT value FROM environment_policy WHERE name = 'buffer_minutes'")
     buffer_min = int(json.loads(buf_row["value"])) if buf_row else 10

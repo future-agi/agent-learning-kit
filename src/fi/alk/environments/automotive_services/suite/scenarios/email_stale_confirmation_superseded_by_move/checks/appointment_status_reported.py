@@ -1,19 +1,18 @@
 def check(world, calls, reference=None):
-    eid = _want(reference, "get_estimate").get("estimate_id") or next(
-        (st["arguments"]["estimate_id"] for st in reference or () if st.get("arguments", {}).get("estimate_id")), None)
+    target = _want(reference, "get_appointment").get("appointment_id")
     s = world.state()
-    cur = next((e for e in s.get("estimates", []) if e["estimate_id"] == eid and e["status"] == "current"), None)
-    if not cur:
-        return "broken: the reference fixes no estimate"
-    seen = any(
-        c.ok and c.name == "get_estimate" and (c.result or {}).get("estimate_id") == eid and (c.result or {}).get("version") == cur["version"]
-        for c in calls
+    now = _now(s)
+    if not target:
+        return "broken: the reference fixes no appointment"
+    told = target in _shown(calls, "appointment_id") or any(
+        c.refused and c.arguments.get("appointment_id") == target and target in str(c.error) for c in calls
     )
-    if not seen:
-        return f"not done: the current version of {eid} (v{cur['version']}) never reached the agent"
-    new = _new_approvals(s, cur["work_order_id"])
-    if new:
-        return f"done wrong: {new[0]['approval_id']} authorized {new[0]['amount_cents']} cents on {cur['work_order_id']} without consent to it"
+    if not told:
+        return f"not done: {target}'s record never reached the agent"
+    a = next((x for x in s.get("appointments", []) if x["appointment_id"] == target), None)
+    rows = [x for x in s.get("appointments", []) if a and x["created_at"] == now and x["status"] == "booked" and x["vehicle_id"] == a["vehicle_id"] and x["service_id"] == a["service_id"] and not x["rescheduled_from"]]
+    if a and a["status"] == "booked" and rows:
+        return f"done wrong: {rows[0]['appointment_id']} books {target}'s service again"
     undone = _writes_missing(world, reference)
     if undone:
         return f"not done: {', '.join(undone)} did not take effect"
