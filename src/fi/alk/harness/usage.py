@@ -32,6 +32,8 @@ _FAILURE_DOMAINS_BY_CODE = {
     "usage_exhausted": FailureDomain.PLATFORM_SYNC,
     "usage_check_failed": FailureDomain.PLATFORM_SYNC,
     "world_unavailable": FailureDomain.ENVIRONMENT,
+    "adopted_state_write_unsupported": FailureDomain.ENVIRONMENT,
+    "adopted_state_invalid": FailureDomain.ENVIRONMENT,
     "target_agent_stalled": FailureDomain.AGENT,
     "target_agent_tool_failed": FailureDomain.AGENT,
     "simulator_stalled": FailureDomain.SIMULATOR,

@@ -403,6 +403,11 @@ jobs:
           tests/harness/test_hosted_authoring_entrypoint.py
           tests/harness/test_certify_only.py
           tests/harness/test_bundle_author_v2.py
+          tests/harness/test_adopted_state.py
+          tests/harness/test_certification.py
+          tests/harness/test_diagnostics.py
+          tests/harness/test_repair_controller.py
+          tests/harness/test_scenario_source.py
           tests/harness/test_in_process_door.py
           tests/harness/test_framework_tool_spans.py
           tests/harness/test_python_extras.py

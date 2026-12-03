@@ -739,6 +739,11 @@ def checks_for(scenario: Scenario, catalogue: Catalogue) -> list[tuple[str, str]
     return chosen
 
 
+def judged_only(scenario: Scenario, catalogue: Catalogue) -> bool:
+    """Whether every sub-goal of this scenario is judged on the call itself, with no code check."""
+    return not checks_for(scenario, catalogue)
+
+
 def prepared(
     scenario: Scenario, world_root: Path
 ) -> tuple[GeneratedWorld, Outcome, Outcome]:
@@ -1850,7 +1855,7 @@ def prove(
             )
         return proof
     reference = reference_of(scenario.solution)
-    if not checks:
+    if judged_only(scenario, catalogue):
         # Every sub-goal is judged on the call itself, so the gates that still mean something are
         # that setup and ready ran; the writer proves the reference solution with try_calls.
         world, applied, ready = prepared(scenario, world_root)

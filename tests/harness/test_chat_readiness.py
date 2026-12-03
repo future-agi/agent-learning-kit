@@ -649,6 +649,297 @@ def test_validation_rejects_healthy_unprovisioned_chat_before_invariants(
     ]
 
 
+_CODE_CHECK = "def check(world, calls):\n    return None\n"
+
+
+def _validation_of_a_suite(tmp_path, monkeypatch, profile_app, kinds, *, adopted=True):
+    """`validate_once` over a suite of scenarios, each `judged` (no code check) or `coded` (one code check), on a world
+    that keeps its data in the agent's own state (`adopted`) or does not. The runtime is a fake that records which
+    scenarios were set up and checked; the bundle stub seals the scenarios and, for an adopted world, the exclusions
+    the way a build does."""
+    from fi.alk.harness import authoring_runtime_validation as validation
+    from fi.alk.harness import (
+        bundle_author_v2,
+        certification,
+        folder,
+        hosted_entrypoint,
+        process_preflight,
+        process_runtime,
+        scenario_source,
+        source_data_invariants,
+    )
+    from fi.alk.harness.catalogue import Catalogue, SubGoal, save_catalogue
+    from fi.alk.harness.scenario import Scenario
+
+    url, _state = profile_app
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "app.py").write_text('PROFILE_ROUTE = "/profiles"\n')
+    authoring = tmp_path / "authoring"
+    (authoring / "generic-harness/process-logs").mkdir(parents=True)
+    secrets = tmp_path / "secrets.json"
+    secrets.write_text('{"key": "secret123"}')
+    if adopted:
+        (authoring / "state.json").write_text(
+            json.dumps({"orders": {"NW-5003": {"customer_id": "C-1003", "total": 240.0}}})
+        )
+    contract = AgentContract(
+        runtime=Runtime(
+            language="python",
+            command=["python", "app.py"],
+            interface=interface(setup_requests=[{"path": "/profiles"}]),
+        )
+    )
+    contract_path = authoring / "contract.json"
+    contract_path.write_text(contract.model_dump_json())
+    catalogue = Catalogue(
+        sub_goals=[
+            SubGoal(name="explained", judged="The agent explained its answer."),
+            SubGoal(name="refund_recorded", check=_CODE_CHECK),
+        ]
+    )
+    suite = [
+        Scenario(
+            name=f"case-{index}",
+            sub_goals=["refund_recorded"] if kind == "coded" else ["explained"],
+        )
+        for index, kind in enumerate(kinds)
+    ]
+    save_catalogue(catalogue, authoring)
+    for one in suite:
+        folder.write_folder(one, catalogue, authoring)
+    folder.write_index(suite, authoring)
+
+    calls, setups, readies, evidence = [], [], [], {}
+
+    class Store:
+        RUNTIME_EVIDENCE = "runtime-evidence.json"
+        CERTIFICATION = "certification.json"
+
+        def __init__(self, root):
+            pass
+
+        def read_source_model(self):
+            return SimpleNamespace(actions=(), fingerprint="schema", engine="none")
+
+        def read_world_ir(self):
+            return SimpleNamespace(fingerprint="world")
+
+        def write_runtime_evidence(self, value):
+            evidence["value"] = value
+
+        def write_tool_certification(self, value):
+            pass
+
+        def write_action_certification(self, value):
+            pass
+
+        def write_repair_history(self, value):
+            pass
+
+    class Provider:
+        def __init__(self, **kwargs):
+            pass
+
+        async def provision(self, manifest, **kwargs):
+            calls.append("provision")
+            artifacts = kwargs["work_directory"] / "artifacts"
+            artifacts.mkdir()
+            (artifacts / "build.json").write_text('{"conformance":true}')
+            return [
+                SimpleNamespace(world_index=0, endpoints={"target_http": SimpleNamespace(address=url)})
+            ]
+
+        async def reset(self, *args, **kwargs):
+            calls.append("reset")
+            profile_app[1]["profile"] = False
+
+        async def clone_world_database(self, *_args, **_kwargs):
+            return None
+
+        async def close(self, **kwargs):
+            calls.append("close")
+
+    class World:
+        def read_only(self):
+            return self
+
+        def state(self):
+            return {}
+
+        def checkpoint(self):
+            return "baseline"
+
+    class Factory:
+        def __init__(self, work, bundle):
+            pass
+
+        async def create(self, *args, **kwargs):
+            return World()
+
+    def bundle(**kwargs):
+        target = kwargs["output"]
+        target.mkdir(parents=True)
+        (target / "contract.json").write_text(contract_path.read_text())
+        save_catalogue(catalogue, target)
+        for one in suite:
+            folder.write_folder(one, catalogue, target)
+        if adopted:
+            bundle_author_v2._seal_exclusions(target, authoring)
+        return SimpleNamespace(
+            digest="bundle",
+            provenance=SimpleNamespace(source_digest="source"),
+            runtime=BundleRuntimeV2(kind=RuntimeKindV2.PROCESS, evidence_seam=EvidenceSeam.HTTP_TOOL),
+        )
+
+    def compiled(one):
+        return SimpleNamespace(
+            scenario_key=one.scenario_key,
+            scenario_id=f"{one.scenario_key}-id",
+            requires_tool_evidence=False,
+            setup=lambda w, key=one.scenario_key: setups.append(key),
+            ready=lambda w, key=one.scenario_key: readies.append(key) or True,
+        )
+
+    async def invariants(*args, **kwargs):
+        return []
+
+    async def check(*args, **kwargs):
+        pass
+
+    monkeypatch.setattr(certification, "GenericHarnessArtifactStore", Store)
+    monkeypatch.setattr(process_runtime, "ProcessRuntimeProvider", Provider)
+    monkeypatch.setattr(hosted_entrypoint, "ProcessWorldFactory", Factory)
+    monkeypatch.setattr(bundle_author_v2, "author_bundle_v2", bundle)
+    monkeypatch.setattr(process_preflight, "preflight_bundle", lambda *a, **k: None)
+    monkeypatch.setattr(scenario_source, "load_scenarios", lambda *a: [compiled(one) for one in suite])
+    monkeypatch.setattr(source_data_invariants, "author_invariants", invariants)
+    monkeypatch.setattr(source_data_invariants, "check_invariants", check)
+    monkeypatch.setattr(validation, "_freeze_certified_bundle", lambda *args: calls.append("freeze"))
+    job = SimpleNamespace(
+        source=SimpleNamespace(kind=None),
+        agent=SimpleNamespace(secret_refs={}),
+        metadata={"generic_harness_v1": True},
+        scenario_count=len(suite),
+        runtime=RuntimeRequirements(),
+        seed=0,
+    )
+
+    async def validate(*args):
+        return await validation.validate_once(job, source, authoring, secrets_path=secrets, local_runtime=True)
+
+    return SimpleNamespace(
+        validate=validate, validation=validation, job=job, source=source, authoring=authoring, suite=suite,
+        calls=calls, setups=setups, readies=readies, evidence=evidence,
+    )
+
+
+_UNSUPPORTED = "code-checked scenarios are not supported on adopted-state worlds yet"
+
+
+@pytest.mark.parametrize(
+    "kinds",
+    [
+        ["judged", "judged", "coded", "judged", "judged"],
+        # The coded scenario sorts first: the representative chat check must not be the one left out.
+        ["coded", "judged", "judged", "judged", "judged"],
+    ],
+)
+def test_adopted_state_world_validates_only_the_judged_only_scenarios_and_says_so(
+    tmp_path, monkeypatch, profile_app, capsys, kinds
+):
+    run = _validation_of_a_suite(tmp_path, monkeypatch, profile_app, kinds)
+    left_out = f"case-{kinds.index('coded')}"
+    kept = [f"case-{index}" for index, kind in enumerate(kinds) if kind == "judged"]
+
+    count = asyncio.run(run.validate())
+
+    # Four validated; the one with a code check was never set up, checked or counted.
+    assert count == 4
+    assert sorted(set(run.setups)) == kept
+    assert sorted(set(run.readies)) == kept
+    assert left_out not in run.setups + run.readies
+    assert run.setups[0] == kept[0]
+    assert run.calls[-2:] == ["freeze", "close"]
+    # Counts and the notice are in the build result the platform reads (the certificate's checks).
+    checks = run.evidence["value"].checks
+    assert checks.scenario_setup_ready == "4/4"
+    assert (checks.scenarios_total, checks.scenarios_excluded, checks.scenarios_validated) == (5, 1, 4)
+    assert [(item.code, item.scenario, item.checks) for item in checks.notices] == [
+        ("adopted_state_check_unsupported", left_out, ("refund_recorded",))
+    ]
+    assert _UNSUPPORTED in checks.notices[0].message
+    assert any(left_out in item and _UNSUPPORTED in item for item in run.evidence["value"].limitations)
+    # The notice is also in the log, and the scenario list marks the scenario excluded with the reason.
+    out = capsys.readouterr().out
+    assert f"adopted_state_check_unsupported: {left_out} is excluded" in out
+    assert _UNSUPPORTED in out
+    index = {entry["name"]: entry for entry in json.loads((run.authoring / "scenarios.json").read_text())}
+    assert index[left_out]["excluded"] is True
+    assert index[left_out]["excluded_reason"] == "adopted_state_check_unsupported"
+    assert index[left_out]["excluded_checks"] == ["refund_recorded"]
+    assert all("excluded" not in index[name] for name in kept)
+    assert (run.authoring / "generic-harness/excluded-scenarios.json").is_file()
+
+
+def test_adopted_state_world_with_every_scenario_code_checked_is_refused_as_the_environments(
+    tmp_path, monkeypatch, profile_app
+):
+    run = _validation_of_a_suite(tmp_path, monkeypatch, profile_app, ["coded"] * 3)
+
+    with pytest.raises(RuntimeValidationError) as refused:
+        asyncio.run(run.validate())
+
+    # Environment-owned: typed, naming every scenario excluded, and nothing was set up or counted.
+    assert refused.value.phase == "environment"
+    assert [item.code for item in refused.value.diagnostics] == ["adopted_state_not_hosted"]
+    assert refused.value.diagnostics[0].owner.value == "unsupported"
+    text = str(refused.value)
+    assert text.startswith("validating_environment/adopted_state_not_hosted: ")
+    assert all(f"case-{index}" in text for index in range(3))
+    assert "refund_recorded" in text
+    assert _UNSUPPORTED in text
+    assert "\n" not in text
+    assert run.calls == ["provision", "close"]
+    assert run.setups == [] and run.readies == []
+    assert run.evidence == {}
+
+    # No scenario repair runs: the repair loop re-raises without calling a repair.
+    async def repair(phase, guidance, *more, **options):
+        pytest.fail("a repair ran for an environment that cannot host the scenarios")
+
+    with pytest.raises(RuntimeValidationError) as again:
+        asyncio.run(
+            run.validation.validate_and_repair(
+                run.job, run.source, run.authoring, validate=run.validate, repair=repair
+            )
+        )
+    assert again.value.diagnostics[0].code == "adopted_state_not_hosted"
+
+
+def test_a_world_that_keeps_its_data_in_a_database_validates_every_scenario_as_before(
+    tmp_path, monkeypatch, profile_app, capsys
+):
+    # No frozen agent state: code-checked scenarios are validated, nothing is counted, noticed or marked.
+    kinds = ["judged", "coded", "judged"]
+    run = _validation_of_a_suite(tmp_path, monkeypatch, profile_app, kinds, adopted=False)
+    before = (run.authoring / "scenarios.json").read_bytes()
+
+    count = asyncio.run(run.validate())
+
+    assert count == 3
+    assert sorted(set(run.setups)) == ["case-0", "case-1", "case-2"]
+    checks = run.evidence["value"].checks
+    assert checks.scenario_setup_ready == "3/3"
+    assert checks.scenarios_total is None and checks.scenarios_excluded is None
+    assert checks.scenarios_validated is None and checks.notices == ()
+    assert "scenarios_total" not in json.loads(checks.model_dump_json())
+    assert not any("adopted_state" in item for item in run.evidence["value"].limitations)
+    assert "adopted_state" not in capsys.readouterr().out
+    assert (run.authoring / "scenarios.json").read_bytes() == before
+    assert not (run.authoring / "generic-harness/excluded-scenarios.json").exists()
+
+
 def test_declared_application_error_and_extraction_fail_terminal(tmp_path, profile_app):
     url, state = profile_app
     state.update(profile=True, body={"status": "error", "message": "failed secret123"})

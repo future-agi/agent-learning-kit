@@ -24,6 +24,7 @@ from collections.abc import Collection, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from .adopted_state import read_excluded
 from .catalogue import Catalogue, load_catalogue
 from .checks import Outcome, reference_of, run_check
 from .contract import AgentContract
@@ -281,10 +282,16 @@ async def prove_live(
         return {}
     scenarios = load_scenarios(authoring)
     catalogue = load_catalogue(authoring)
+    # A world that keeps its data in the agent's own state cannot be graded by code checks on this runtime's
+    # list-shaped world: those cases are not played, and are recorded as such.
+    left_out = {
+        item.scenario_key: item.message for item in read_excluded(Path(authoring) / "generic-harness")
+    }
     order = [
         scenario
         for scenario in scenarios
         if (keys is None or proof_key(scenario) in keys)
+        and proof_key(scenario) not in left_out
         and (
             any(str(step.tool) in bound for step in scenario.solution)
             or any(str(step.tool) in bound for control in scenario.negative_controls for step in control.steps)
@@ -420,7 +427,10 @@ async def prove_live(
     write_live(authoring, ordered)
     write_unplayed(
         authoring,
-        {proof_key(one): unplayed.get(proof_key(one), BUDGET_SPENT) for one in order if proof_key(one) not in results},
+        {
+            **{proof_key(one): left_out[proof_key(one)] for one in scenarios if proof_key(one) in left_out},
+            **{proof_key(one): unplayed.get(proof_key(one), BUDGET_SPENT) for one in order if proof_key(one) not in results},
+        },
         played=set(ordered),
     )
     record["cases_total"] = len(order)

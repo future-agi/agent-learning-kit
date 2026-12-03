@@ -10,6 +10,7 @@ message naming what it did wrong rather than a `KeyError` or a driver traceback 
 
 from __future__ import annotations
 
+import copy
 import json
 import random
 import time
@@ -21,11 +22,14 @@ from typing import Any
 
 import requests
 
+from .. import adopted_state
 from .errors import (
     WorldQueryRejected,
     WorldReadOnly,
     WorldReservedName,
+    WorldStateInvalid,
     WorldStateTooLarge,
+    WorldStateWriteUnsupported,
     WorldUnavailable,
     WorldUsageError,
 )
@@ -60,6 +64,69 @@ def _catalogue_text(value: Any) -> str:
     return value.decode("utf-8") if isinstance(value, bytes) else str(value)
 
 
+def _refuse_change(*_args: Any, **_kwargs: Any) -> Any:
+    raise WorldReadOnly(
+        "state() on a read-only handle cannot be changed; ready() and check() only ever observe a run. "
+        "Copy it first to work on it."
+    )
+
+
+class _FrozenDict(dict):
+    """A mapping read through the read-only view: every change raises `WorldReadOnly`.
+
+    Still a `dict`, so `get`, `in`, comparison and JSON read it as one. A copy, deep or shallow, or a
+    pickle, is an ordinary writable dict: the copy is the caller's own. Filled once, by `_frozen`, so
+    calling ``__init__`` again refuses too. Calling `dict`'s own methods on it unbound
+    (``dict.__setitem__(view, ...)``) cannot be stopped from Python; that changes only this one read.
+    """
+
+    __slots__ = ()
+    __init__ = __setitem__ = __delitem__ = __ior__ = _refuse_change
+    clear = pop = popitem = setdefault = update = _refuse_change
+
+    def __copy__(self) -> dict[Any, Any]:
+        return dict(self)
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> dict[Any, Any]:
+        return {copy.deepcopy(key, memo): copy.deepcopy(value, memo) for key, value in self.items()}
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        return (dict, (dict(self),))
+
+
+class _FrozenList(list):
+    """A list read through the read-only view: every change raises `WorldReadOnly`, ``__init__`` again
+    included. Still a `list`; a copy or a pickle is an ordinary writable list. As with `_FrozenDict`, `list`'s
+    own methods called unbound cannot be stopped."""
+
+    __slots__ = ()
+    __init__ = __setitem__ = __delitem__ = __iadd__ = __imul__ = _refuse_change
+    append = extend = insert = pop = remove = clear = sort = reverse = _refuse_change
+
+    def __copy__(self) -> list[Any]:
+        return list(self)
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> list[Any]:
+        return [copy.deepcopy(item, memo) for item in self]
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        return (list, (list(self),))
+
+
+def _frozen(value: Any) -> Any:
+    """``value`` with every mapping and list in it read-only. Made without calling the views' ``__init__``,
+    which refuses: filled through the base type's own method instead."""
+    if isinstance(value, dict):
+        frozen_dict = dict.__new__(_FrozenDict)
+        dict.update(frozen_dict, ((key, _frozen(item)) for key, item in value.items()))
+        return frozen_dict
+    if isinstance(value, list):
+        frozen_list = list.__new__(_FrozenList)
+        list.extend(frozen_list, (_frozen(item) for item in value))
+        return frozen_list
+    return value
+
+
 class HostedWorld(HttpObservationHandle):
     """The `World` surface, backed by this scenario's own logical postgres database.
 
@@ -82,11 +149,17 @@ class HostedWorld(HttpObservationHandle):
         endpoints: Mapping[str, str] | None = None,
         observations=None,
         isolated: bool = False,
+        adopted_shapes: Mapping[str, Mapping[str, str]] | None = None,
     ) -> None:
         """Wrap `store` as the `World` surface for one scenario.
 
         `isolated` is set for a world of a sealed environment release: its setup, ready and checks
         are authored with that environment, so they run in the isolated child its handlers do.
+
+        `adopted_shapes` is the bundle's sealed record of the collections it carried from the
+        agent's own frozen state (`adopted_state.read_shapes`): `state()` gives those back in the
+        shape the authoring world does, a keyed one as a mapping by id. None, for every other
+        world, leaves `state()` exactly as the store reads it.
 
         In a phase worker, `workspace_channel` stands in for `workspace_roots`: the harness
         process serves the workspace files (`workspace_channel.py`).
@@ -120,6 +193,11 @@ class HostedWorld(HttpObservationHandle):
         self.calls: list[Call] = []
         self._tool_proxy = ""
         self._mcp_toolbox = ""
+        self._adopted_shapes = (
+            {str(name): dict(shape) for name, shape in adopted_shapes.items()}
+            if adopted_shapes is not None
+            else None
+        )
         if _validate_baseline:
             self._require_baseline_coverage(self._visible_tables())
 
@@ -154,6 +232,8 @@ class HostedWorld(HttpObservationHandle):
             "rng": self.rng.getstate(),
             "baseline": self._baseline_row_counts,
             "read_only": False,
+            # Only for a world that carries the agent's frozen state: every other payload is as it was.
+            **({"adopted_shapes": self._adopted_shapes} if self._adopted_shapes is not None else {}),
         }
 
     def _workspace_service(self, *, read_only: bool = False) -> WorkspaceService | None:
@@ -205,8 +285,36 @@ class HostedWorld(HttpObservationHandle):
             snapshots[name] = entries
         return snapshots
 
-    def state(self, table: str | None = None) -> dict[str, list[dict[str, Any]]]:
-        """A snapshot of the public schema, or of one table in it.
+    def state(self, table: str | None = None) -> dict[str, Any]:
+        """A snapshot of the public schema, or of one table in it, as scenario code reads it.
+
+        Every table is its rows (`_table_state`), except a collection the world carries from the
+        agent's own frozen state, which comes back in the shape the authoring world gives it: a
+        keyed one as ``{id: record}``, a list of plain values as those values. A carried
+        collection that cannot be read back that way raises `WorldStateInvalid`.
+        """
+        return self._read_back(self._table_state(table), frozen=False)
+
+    def _read_back(self, state: dict[str, list[dict[str, Any]]], *, frozen: bool) -> dict[str, Any]:
+        """``state`` with each carried collection in its authored shape, read-only when ``frozen``. A world that
+        carries none gets ``state`` itself back, untouched."""
+        if self._adopted_shapes is None:
+            return state
+        shaped: dict[str, Any] = {}
+        for name, rows in state.items():
+            shape = self._adopted_shapes.get(name)
+            if shape is None:
+                shaped[name] = rows
+                continue
+            try:
+                held = adopted_state.read_back(name, rows, shape)
+            except adopted_state.AdoptedStateError as exc:
+                raise WorldStateInvalid(f"{WorldStateInvalid.code}: {exc}") from None
+            shaped[name] = _frozen(held) if frozen else held
+        return shaped
+
+    def _table_state(self, table: str | None = None) -> dict[str, list[dict[str, Any]]]:
+        """Every table, or one, as the rows the database holds: what the harness's own readers compare.
 
         Bare `state()` leaves an over-cap table out of the snapshot rather than raising through
         it — one seeded audit table must not make the primary read verb inert for the whole
@@ -326,6 +434,7 @@ class HostedWorld(HttpObservationHandle):
         cannot silently acquire different semantics after moving to hosted Postgres.
         """
         self._reject_reserved(collection)
+        self._reject_carried("put", collection)
         if collection not in self._visible_tables():
             raise WorldUsageError(
                 f"{collection!r} is not a table in this world; hosted worlds cannot invent "
@@ -353,6 +462,7 @@ class HostedWorld(HttpObservationHandle):
     ) -> int:
         """Update matching records; return how many changed."""
         self._reject_reserved(collection)
+        self._reject_carried("change", collection)
         if collection not in self._visible_tables():
             raise WorldUsageError(
                 f"{collection!r} is not a table in this world; hosted worlds cannot invent "
@@ -369,6 +479,7 @@ class HostedWorld(HttpObservationHandle):
     def drop(self, collection: str, key: str = "", *, by: str = "") -> int:
         """Delete matching records, or every record when `key` is empty; return the count."""
         self._reject_reserved(collection)
+        self._reject_carried("drop", collection)
         if collection not in self._visible_tables():
             raise WorldUsageError(
                 f"{collection!r} is not a table in this world; hosted worlds cannot invent "
@@ -512,6 +623,17 @@ class HostedWorld(HttpObservationHandle):
                 "it never appears to scenario code."
             )
 
+    def _reject_carried(self, verb: str, collection: str) -> None:
+        """Refuse every write to a collection the world carries from the agent's own frozen state, before the database
+        is asked anything: the hosted database holds it as one row per record, which no write keeps in the shape
+        `state()` reads back. Typed, and the environment's: the scenario asked for nothing the authoring world
+        refuses."""
+        if self._adopted_shapes is not None and collection in self._adopted_shapes:
+            raise WorldStateWriteUnsupported(
+                f"{WorldStateWriteUnsupported.code}: {verb}({str(collection)[:40]!r}) names a collection carried "
+                f"from the agent's own state; {adopted_state.WRITE_TEXT}"
+            )
+
     def _require_nonempty_schema(self, visible: list[str]) -> None:
         if not visible:
             raise WorldUnavailable(
@@ -634,8 +756,13 @@ class ReadOnlyWorld(HttpObservationHandle):
     def write_file(self, workspace: str, path: str, content: str) -> None:
         raise WorldReadOnly("write_file reached a read-only handle")
 
-    def state(self, table: str | None = None) -> dict[str, list[dict[str, Any]]]:
-        return self.__world.state(table)
+    def state(self, table: str | None = None) -> dict[str, Any]:
+        """What `HostedWorld.state` gives, with each carried collection read-only too. A world that carries none
+        reads exactly as the writable handle does."""
+        return self.__world._read_back(self.__world._table_state(table), frozen=True)
+
+    def _table_state(self, table: str | None = None) -> dict[str, list[dict[str, Any]]]:
+        return self.__world._table_state(table)
 
     def _execution_state(self) -> dict[str, Any]:
         return {**self.__world._execution_state(), "read_only": True}

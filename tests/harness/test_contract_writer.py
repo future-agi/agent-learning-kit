@@ -1588,6 +1588,16 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
         "(the failure file)"),
     ("fi.alk.harness.bundle_author_v2", "author_bundle_v2", "_adopted_seed_sql"): (
         1, "reads the agent's schema files; " + _TEMP_COMPOSE),
+    # A world that keeps its data in the agent's own state: which of its scenarios have a code check, written as
+    # excluded-scenarios.json (and into the scenario index); the contract is never touched.
+    ("fi.alk.harness.bundle_author_v2", "author_bundle_v2", "_seal_exclusions"): (
+        1, "writes excluded-scenarios.json into the staged bundle, not the contract"),
+    ("fi.alk.harness.bundle_author_v2", "reseal_scenarios", "_seal_exclusions"): (
+        1, "writes excluded-scenarios.json into the staged bundle, not the contract"),
+    ("fi.alk.harness.bundle_author_v2", "reseal_scenarios", "_mark_exclusions"): (
+        1, "writes the excluded-scenarios record and the scenario index, not the contract"),
+    ("fi.alk.harness.authoring_runtime_validation", "validate_once", "_adopted_exclusions"): (
+        1, "writes the excluded-scenarios record and the scenario index, not the contract"),
     ("fi.alk.harness.bundle_author_v2", "author_bundle_v2", "_package_process_sources"): (
         1, "copies the agent's own source components into the bundle "
         "(generated_runtime._copy_sanitized_context)"),

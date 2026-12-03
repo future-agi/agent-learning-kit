@@ -39,6 +39,7 @@ from . import (
 )
 from .contract import AgentContract
 from .prove import JUDGED_CODES
+from .world.errors import WorldStateInvalid, state_invalid_code
 from .world.snapshot import world_state_digest
 from .catalogue import load_catalogue
 from .certification import CheckStatus
@@ -128,6 +129,106 @@ def _door_user(manifest) -> str | None:
     return users.pop() if len(users) == 1 else None
 
 
+def _exclusion_option(exclusions) -> dict:
+    """The keyword `_write_runtime_evidence` takes the scenarios left out by; none for any other world."""
+    return {} if exclusions is None else {"exclusions": exclusions}
+
+
+def _adopted_state_error(exc, *, code: str | None = None) -> "RuntimeValidationError":
+    """The environment-owned failure for a world whose adopted state cannot be hosted: typed, and owned by no repair."""
+    from . import adopted_state
+    from .diagnostics import HarnessDiagnostic
+    from .job import HarnessStage
+
+    code = code or getattr(exc, "code", adopted_state.INVALID)
+    message = str(exc)
+    if not message.startswith("validating_environment/"):
+        message = f"validating_environment/{code}: {message}"
+    return RuntimeValidationError(
+        "environment",
+        message,
+        diagnostics=(
+            HarnessDiagnostic.create(
+                stage=HarnessStage.VALIDATING_ENVIRONMENT,
+                component="adopted_state",
+                code=code,
+                message=message,
+            ),
+        ),
+    )
+
+
+def _state_invalid_error(failure, where: str) -> "RuntimeValidationError | None":
+    """The environment-owned failure when a setup or ready phase stopped because a collection the world carries from
+    the agent's own frozen state could not be read back in its authored shape, or was written (`WorldStateInvalid`);
+    None for any other phase failure. Typed with the code the message starts with (`adopted_state_invalid` or
+    `adopted_state_write_unsupported`), so no scenario repair runs. A refused write is a phase failure of its own
+    code (`hosted_scheduler.WRITE_UNSUPPORTED`); an unreadable collection is a `world_unavailable` one."""
+    from . import adopted_state
+
+    if failure.code == adopted_state.WRITE_UNSUPPORTED:
+        code = adopted_state.WRITE_UNSUPPORTED
+    elif failure.code == "world_unavailable":
+        code = state_invalid_code(failure.message)
+    else:
+        code = None
+    if code is None:
+        return None
+    return _adopted_state_error(adopted_state.AdoptedStateError(f"{where}: {failure.message}", code))
+
+
+def _exclusion_counts(authoring: Path, validated: int) -> dict:
+    """The counts and notices a validation record without a certificate carries for a world that keeps its data in
+    the agent's own state, as `_adopted_exclusions` recorded them in this validation; none for any other world."""
+    from . import adopted_state
+
+    record = authoring / "generic-harness"
+    if not adopted_state.is_adopted(authoring) or not (record / adopted_state.EXCLUDED_FILE).is_file():
+        return {}
+    try:
+        excluded = adopted_state.read_excluded(record)
+    except adopted_state.AdoptedStateError as exc:
+        raise _adopted_state_error(exc) from exc
+    return {
+        "scenarios_total": validated + len(excluded),
+        "scenarios_excluded": len(excluded),
+        "scenarios_validated": validated,
+        "notices": [item.notice() for item in excluded],
+    }
+
+
+def _adopted_exclusions(bundle: Path, authoring: Path, scenarios) -> tuple[list, list | None]:
+    """``(gradable, exclusions)``: the scenarios this validation sets up and checks, and the ones a world that keeps its
+    data in the agent's own state left out of the bundle (`adopted_state`), each noticed and marked in the scenario
+    index. ``exclusions`` is None, and every scenario is gradable, for any other world.
+
+    Fails with the environment-owned `adopted_state_not_hosted` when no scenario is left: nothing about the scenarios
+    can be repaired, so no scenario repair runs."""
+    from . import adopted_state
+    from .bundle_author_v2 import _mark_exclusions
+
+    if not adopted_state.is_adopted(authoring):
+        # A marker left by an earlier build must not speak for a world that no longer has the state: the record is
+        # removed and the scenario index written again without its marks.
+        _mark_exclusions(authoring, None)
+        return list(scenarios), None
+    try:
+        excluded = adopted_state.read_excluded(bundle, required=True)
+        gradable, left_out = adopted_state.split(scenarios, excluded)
+    except adopted_state.AdoptedStateError as exc:
+        raise _adopted_state_error(exc) from exc
+    for item in excluded:
+        print(f"runtime validation: {item.limitation}", flush=True)
+    if scenarios and not gradable:
+        raise _adopted_state_error(
+            adopted_state.AdoptedStateError(
+                adopted_state.not_hosted_message(excluded), adopted_state.NOT_HOSTED
+            )
+        )
+    _mark_exclusions(authoring, excluded)
+    return gradable, excluded
+
+
 def _write_runtime_evidence(
     *,
     job,
@@ -141,11 +242,16 @@ def _write_runtime_evidence(
     world_isolation,
     chat_ingress,
     native_observation: bool = False,
+    exclusions=None,
 ) -> None:
-    """Seal facts which would otherwise disappear with the validation sandbox."""
+    """Seal facts which would otherwise disappear with the validation sandbox.
+
+    ``count`` is the scenarios validated. ``exclusions`` is None for every world but one whose data the agent keeps
+    in its own state, where it lists the scenarios left out of ``count``: they are counted and noticed."""
 
     from .certification import (
         CertificationChecks,
+        CertificationNotice,
         CheckStatus,
         GenericHarnessArtifactStore,
         RuntimeValidationEvidence,
@@ -156,6 +262,15 @@ def _write_runtime_evidence(
         "runtime-only agent tool effects are verified during calls, not setup certification",
         "chat readiness proves one representative ingress turn, not task success or every conversation path",
     ]
+    counted: dict[str, Any] = {}
+    if exclusions is not None:
+        limitations.extend(item.limitation for item in exclusions)
+        counted = {
+            "scenarios_total": count + len(exclusions),
+            "scenarios_excluded": len(exclusions),
+            "scenarios_validated": count,
+            "notices": tuple(CertificationNotice(**item.notice()) for item in exclusions),
+        }
     if chat_ingress is CheckStatus.NOT_APPLICABLE:
         limitations.append(
             "chat ingress is not applicable to voice or external connect-only runtimes"
@@ -255,6 +370,7 @@ def _write_runtime_evidence(
             action_behavior=f"{action_report.certified}/{action_report.executable}",
             reset_equivalence=reset_equivalence,
             world_isolation=world_isolation,
+            **counted,
         ),
         limitations=tuple(limitations),
         process_isolation=isolation_mode().value,
@@ -427,16 +543,22 @@ def _generic_candidate_hash(source: Path, authoring: Path) -> str:
 
 
 def _stored_in_world(
-    authoring: Path, world: WorldIR, source: SourceModel
+    authoring: Path, world: WorldIR, source: SourceModel, *, before: WorldIR | None = None
 ) -> WorldIR:
     """Keep a repaired World IR in world.sqlite, the world the environment is known by.
 
     Returns the world as it imports back, so the IR stays exactly what world.sqlite
     holds. A repair SQLite cannot hold as it seeds is rejected and nothing is written.
+
+    A world that keeps its data in the agent's own state seeds the collections it carries from ``state.json``, never
+    from world.sqlite: written there, a carried table would shadow the state it came from. Those tables are left out
+    of what is written and come back as the IR held them. A repair that changes one of them (against ``before``, the
+    IR it was applied to) is rejected: the carried state is the agent's, not the repair's.
     """
     import sqlite3
     from contextlib import closing
 
+    from . import adopted_state
     from .repair_patch import RepairPatchRejected
     from .world_import.sqlite import (
         import_sqlite_world,
@@ -447,6 +569,17 @@ def _stored_in_world(
     path = authoring / "world.sqlite"
     if not path.is_file():
         return world
+    carried_names = adopted_state.carried_collections(authoring)
+    carried = tuple(table for table in world.tables if table.source_name in carried_names)
+    if carried:
+        if before is not None and carried != tuple(
+            table for table in before.tables if table.source_name in carried_names
+        ):
+            raise RepairPatchRejected("repair_patch_not_storable")
+        world = type(world).create(
+            source_model_fingerprint=world.source_model_fingerprint,
+            tables=tuple(table for table in world.tables if table.source_name not in carried_names),
+        )
     with closing(sqlite3.connect(path)) as connection:
         try:
             connection.execute("BEGIN IMMEDIATE")
@@ -461,6 +594,11 @@ def _stored_in_world(
             connection.commit()
         else:
             connection.rollback()
+    if carried:
+        stored = type(stored).create(
+            source_model_fingerprint=stored.source_model_fingerprint,
+            tables=(*stored.tables, *carried),
+        )
     return stored
 
 
@@ -874,7 +1012,7 @@ async def validate_once(
     review=None,
     readiness_only: bool = False,
 ) -> int:
-    from .bundle_author_v2 import author_bundle_v2
+    from .bundle_author_v2 import AdoptedStateRejected, author_bundle_v2
     from .compose_integration import enabled as compose_enabled
     from .hosted_compose_bootstrap import initialize_hosted_compose
     from .contract import AgentContract
@@ -989,14 +1127,18 @@ async def validate_once(
                 from .pre_run import refresh_stale
 
                 await refresh_stale(authoring)
-            manifest = await asyncio.to_thread(
-                author_bundle_v2,
-                source=source,
-                job=job,
-                authoring=authoring,
-                output=bundle,
-                include_scenarios=not readiness_only,
-            )
+            try:
+                manifest = await asyncio.to_thread(
+                    author_bundle_v2,
+                    source=source,
+                    job=job,
+                    authoring=authoring,
+                    output=bundle,
+                    include_scenarios=not readiness_only,
+                )
+            except AdoptedStateRejected as exc:
+                # Frozen state the hosted seed cannot carry: the environment's, never a scenario's to repair.
+                raise _adopted_state_error(exc) from exc
             if local_runtime:
                 _make_local_seed_files_readable(bundle)
             validation_parallelism = (
@@ -1123,6 +1265,10 @@ async def validate_once(
                 raise RuntimeValidationError(
                     phase, "Runtime scenario count differs from the requested count"
                 )
+            # Every scenario but the ones a world that keeps its data in the agent's own state cannot grade
+            # (`adopted_state`); all of them for every other world. Everything below sets up, checks and counts
+            # only these.
+            gradable, exclusions = _adopted_exclusions(bundle, authoring, scenarios)
             targets: list = list(runtimes)
             if (
                 generic
@@ -1131,7 +1277,7 @@ async def validate_once(
             ):
                 targets = [
                     f"lane{index}"
-                    for index in range(max(1, min(database_lanes, len(scenarios))))
+                    for index in range(max(1, min(database_lanes, len(gradable))))
                 ]
                 lanes = len(targets)
 
@@ -1142,7 +1288,7 @@ async def validate_once(
             in_place = os.environ.get("ALK_VALIDATION_RESET_IN_PLACE", "1") != "0"
 
             async def check_setups(invariants, suite=None):
-                suite = scenarios if suite is None else suite
+                suite = gradable if suite is None else suite
                 failures: list[str] = []
                 diagnostics: list = []
 
@@ -1211,6 +1357,9 @@ async def validate_once(
                         audit_context={"scenario_key": scenario.scenario_key, "world_index": against.world_index, "stage": "validation"},
                     )
                     if result.failure:
+                        invalid = _state_invalid_error(result.failure, f"{scenario.scenario_key}: {name}")
+                        if invalid is not None:
+                            raise invalid
                         raise RuntimeValidationError(
                             phase, f"{scenario.scenario_key}: {name}: {result.failure}"
                         )
@@ -1239,7 +1388,7 @@ async def validate_once(
                             )
 
             print(
-                f"runtime validation: {len(scenarios)} scenarios across {lanes} lane"
+                f"runtime validation: {len(gradable)} scenarios across {lanes} lane"
                 f"{'s' if lanes != 1 else ''}, environment ready in "
                 f"{time.monotonic() - started:.0f}s",
                 flush=True,
@@ -1256,13 +1405,13 @@ async def validate_once(
                 )
                 active = [
                     scenario
-                    for scenario in scenarios
+                    for scenario in gradable
                     if not (
                         does_nothing(scenario.setup) and does_nothing(scenario.ready)
                     )
                 ]
                 print(
-                    f"runtime validation: {len(scenarios) - len(active)} of {len(scenarios)} "
+                    f"runtime validation: {len(gradable) - len(active)} of {len(gradable)} "
                     "scenarios set up nothing and hold by construction; walking the rest",
                     flush=True,
                 )
@@ -1272,16 +1421,17 @@ async def validate_once(
                         job=job,
                         authoring=authoring,
                         manifest=manifest,
-                        count=len(scenarios),
+                        count=len(gradable),
                         external_provider=True,
                         tool_report=tool_report,
                         action_report=action_report,
                         reset_equivalence=CheckStatus.NOT_APPLICABLE,
                         world_isolation=CheckStatus.NOT_APPLICABLE,
                         chat_ingress=CheckStatus.NOT_APPLICABLE,
+                        **_exclusion_option(exclusions),
                     )
                     _freeze_certified_bundle(bundle, authoring)
-                return len(scenarios)
+                return len(gradable)
             if generic:
                 from .chat_call_runner import (
                     _scenario_document,
@@ -1300,12 +1450,12 @@ async def validate_once(
                             "runtime",
                             "generated_runtime_plan_invalid: unsupported chat ingress",
                         )
-                    if not scenarios:
+                    if not gradable:
                         raise RuntimeValidationError(
                             "environment",
                             "Chat readiness requires a representative scenario",
                         )
-                    representative = _representative_chat_scenario(scenarios, bundle)
+                    representative = _representative_chat_scenario(gradable, bundle)
                     await check_setup(representative, [])
                     endpoint = runtime.endpoints.get("target_http")
                     if endpoint is None:
@@ -1445,7 +1595,7 @@ async def validate_once(
                 )
             phase = "scenarios"
             walk = time.monotonic()
-            pending = scenarios
+            pending = gradable
             if generic:
                 # A scenario that already passed against this exact baseline, bundle and
                 # invariants passes again, so a repair re-checks only what failed or changed.
@@ -1462,7 +1612,7 @@ async def validate_once(
                         _setup_check_keys(bundle, invariants, baseline_state_digest),
                     )
                 )
-                pending = [item for item in scenarios if key_of[id(item)] not in passed]
+                pending = [item for item in gradable if key_of[id(item)] not in passed]
             try:
                 await check_setups(invariants, pending)
             finally:
@@ -1473,7 +1623,7 @@ async def validate_once(
                     )
             print(
                 f"runtime validation: setup pass {time.monotonic() - walk:.0f}s for "
-                f"{len(pending)} of {len(scenarios)} scenarios with {len(invariants)} "
+                f"{len(pending)} of {len(gradable)} scenarios with {len(invariants)} "
                 f"invariants, complete in {time.monotonic() - started:.0f}s",
                 flush=True,
             )
@@ -1518,13 +1668,14 @@ async def validate_once(
                     job=job,
                     authoring=authoring,
                     manifest=manifest,
-                    count=len(scenarios),
+                    count=len(gradable),
                     external_provider=False,
                     tool_report=tool_report,
                     action_report=action_report,
                     reset_equivalence=CheckStatus.PASSED,
                     world_isolation=world_isolation,
                     chat_ingress=chat_ingress,
+                    **_exclusion_option(exclusions),
                 )
                 # Freeze the exact bytes that passed the real runtime checks.  Recompiling from
                 # the authoring archive in the execution sandbox can otherwise drift on inputs
@@ -1532,7 +1683,7 @@ async def validate_once(
                 # artifacts are one example).  The consumer re-verifies the certificate and all
                 # authoring fingerprints before accepting this directory.
                 _freeze_certified_bundle(bundle, authoring)
-            return len(scenarios)
+            return len(gradable)
         except RuntimeValidationError as exc:
             validation_error = RuntimeValidationError(
                 exc.phase,
@@ -1541,6 +1692,20 @@ async def validate_once(
                 ),
                 diagnostics=exc.diagnostics,
                 cause=exc.cause,
+            )
+            raise validation_error from None
+        except WorldStateInvalid as exc:
+            # A world made over a sealed record of the carried state that cannot be read: the environment's, typed,
+            # so no scenario repair runs.
+            from . import adopted_state
+
+            typed = _adopted_state_error(
+                adopted_state.AdoptedStateError(str(exc).removeprefix(f"{exc.code}: "), exc.code)
+            )
+            validation_error = RuntimeValidationError(
+                typed.phase,
+                outbound.redact_outbound_text(str(typed), extra_secret_values=secret_values),
+                diagnostics=typed.diagnostics,
             )
             raise validation_error from None
         except Exception as exc:
@@ -2620,6 +2785,7 @@ async def _validate_and_repair(
                                     },
                                 ),
                                 source_model,
+                                before=world_ir,
                             )
                         except RepairPatchRejected as rejected:
                             print(
@@ -2845,6 +3011,9 @@ async def _validate_and_repair(
             failure_record.record(exc.phase, exc)
             if exc.phase not in repairs or repairs[exc.phase] >= 2:
                 raise
+            if any(str(item.code).startswith("adopted_state_") for item in exc.diagnostics):
+                # Nothing a repair can change: the world's data is held in the agent's own state.
+                raise
             repairs[exc.phase] += 1
             masks = await source_masks_or_none()
             detail = (
@@ -2867,6 +3036,7 @@ async def _validate_and_repair(
                         "attempts": attempt + 1,
                         "setup_ready_scenarios": count,
                         "reference_tools_proven": False,
+                        **_exclusion_counts(authoring, count),
                     },
                     indent=2,
                 )

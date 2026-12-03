@@ -22,6 +22,7 @@ async def main() -> None:
         WorldQueryRejected,
         WorldReadOnly,
         WorldReservedName,
+        WorldStateInvalid,
         WorldStateTooLarge,
         WorldUnavailable,
         WorldUsageError,
@@ -67,6 +68,7 @@ async def main() -> None:
                 workspace_channel=workspaces,
                 endpoints=state.get("endpoints", {}),
                 observations=state.get("observations", {}),
+                adopted_shapes=state.get("adopted_shapes"),
             )
             http_client = world._http_client
         http_client._restore_private_http_state(payload.get("private_http", {}))
@@ -95,6 +97,7 @@ async def main() -> None:
                 (
                     kind.__name__
                     for kind in (
+                        WorldStateInvalid,
                         WorldUnavailable,
                         WorldStateTooLarge,
                         WorldReadOnly,
@@ -109,9 +112,15 @@ async def main() -> None:
             ),
             "rng": rng.getstate(),
         }
+        if isinstance(exc, WorldStateInvalid):
+            # Its message starts with its typed code and names only the collection, so the parent can tell why.
+            result["world_message"] = str(exc)
     if http_client is not None:
         if isinstance(result.get("value"), str):
             result["value"] = http_client._redact_http_text(result["value"])
+        if isinstance(result.get("world_message"), str):
+            # Scenario code can raise the same error with its own text: it crosses redacted, as a verdict does.
+            result["world_message"] = http_client._redact_http_text(result["world_message"])
         try:
             result["private_http"] = http_client._private_http_state()
         except WorldUsageError:

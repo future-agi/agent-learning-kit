@@ -13,6 +13,7 @@ import ast
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import shlex
@@ -24,13 +25,14 @@ import tempfile
 import tomllib
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Iterable, Sequence
+from typing import Any, Collection, Iterable, Sequence
 from urllib.parse import urlsplit
 
 import yaml
 from packaging.specifiers import InvalidSpecifier, SpecifierSet
 from packaging.version import Version
 
+from . import adopted_state
 from .actors import (
     ACTOR_RULES_FILE,
     ACTORS_FILE,
@@ -117,6 +119,7 @@ from .provision import source_fingerprint
 from .provider_lifecycle import ProviderRepositoryManifest, load_provider_manifest
 from .provider_import import ProviderImportSpec
 from .reviewed_build import PIN_FILE, load_review_pin
+from .source_model import is_harness_table
 from .world.tools import _binding
 from .world_door import (
     DOOR_CAPABILITIES,
@@ -133,6 +136,15 @@ from .scenario_source import declared_tool_names, deterministic_names, load_one
 
 class BundleAuthorError(RuntimeError):
     """A source cannot be compiled into an honest hosted process bundle."""
+
+
+class AdoptedStateRejected(BundleAuthorError):
+    """The agent's own frozen state cannot be carried into the hosted seed, or its scenarios cannot be told
+    apart. The environment's to report, typed by ``code``; nothing a scenario repair could change."""
+
+    def __init__(self, message: str, code: str = adopted_state.INVALID) -> None:
+        super().__init__(message)
+        self.code = code
 
 
 logger = logging.getLogger(__name__)
@@ -292,14 +304,21 @@ def _reuse_certified_bundle(
         actual["source_schema"] = certificate.source.schema_hash
     mismatched = sorted(name for name in expected if expected[name] != actual[name])
     world, seed = authoring / "world.sqlite", frozen / "seed"
-    if world.is_file() and (
-        (seed / "world.sqlite").is_file()
-        and (seed / "world.sqlite").read_bytes() != world.read_bytes()
-        or (seed / "world-ir.json").is_file()
-        and not _imports_to(
-            world, seed / "source-model.json", seed / "world-ir.json"
+    if (authoring / adopted_state.STATE_FILE).is_file():
+        # The seed is the world with the agent's frozen state carried in, which is not the file itself. Compared
+        # by what it holds (a rebuilt SQLite file is not byte for byte the same), and by the sealed record of how
+        # each carried collection reads back.
+        stale = not _seed_carries_state(authoring, seed / "world.sqlite")
+    else:
+        stale = world.is_file() and (
+            (seed / "world.sqlite").is_file()
+            and (seed / "world.sqlite").read_bytes() != world.read_bytes()
+            or (seed / "world-ir.json").is_file()
+            and not _imports_to(
+                world, seed / "source-model.json", seed / "world-ir.json"
+            )
         )
-    ):
+    if stale:
         # The frozen bundle must seed the world.sqlite the environment is known by.
         mismatched.append("world.sqlite")
     if mismatched:
@@ -504,6 +523,18 @@ def _sqlite_value(value: Any, sql_type: str) -> Any:
     return value
 
 
+def _seed_literal(value: Any, sql_type: str) -> str:
+    """One SQLite cell as the SQL literal a PostgreSQL column of ``sql_type`` is seeded with.
+
+    A JSON object or array is quoted JSON text, as it always was. Any other JSON value in a jsonb column (a number,
+    string or boolean) is quoted JSON text too: a bare number, string or boolean is not a jsonb literal. Any other
+    cell (a blob) is written as it always was."""
+    value = _sqlite_value(value, sql_type)
+    if sql_type == "jsonb" and isinstance(value, (str, int, float, bool)):
+        return _sql_literal(json.dumps(value, sort_keys=True))
+    return _sql_literal(value)
+
+
 def _contract_column_declarations(
     contract: dict[str, Any],
 ) -> dict[tuple[str, str], str]:
@@ -627,6 +658,7 @@ def _sqlite_sql(
     contract_declarations: dict[tuple[str, str], str] | None = None,
     include_schema: bool = True,
     include_rows: bool = True,
+    only_tables: Collection[str] | None = None,
 ) -> str:
     statements: list[str] = []
     contract_declarations = contract_declarations or {}
@@ -639,6 +671,7 @@ def _sqlite_sql(
                 "SELECT name FROM sqlite_master WHERE type='table' "
                 "AND name NOT LIKE 'sqlite_%' ORDER BY name"
             )
+            if only_tables is None or row[0] in only_tables
         ]
         for table in tables:
             info = list(connection.execute(f"PRAGMA table_info({_identifier(table)})"))
@@ -738,7 +771,7 @@ def _sqlite_sql(
                     _identifier(column) for column, _sql_type in populated
                 )
                 values = ", ".join(
-                    _sql_literal(_sqlite_value(record[column], sql_type))
+                    _seed_literal(record[column], sql_type)
                     for column, sql_type in populated
                 )
                 statements.append(
@@ -1088,7 +1121,317 @@ def _postgres_schema_sql(
         )
 
 
+def _no_constant(name: str) -> Any:
+    raise ValueError("non-finite number")
+
+
+def _clean_text(value: str, what: str) -> None:
+    """Refuse text the hosted database cannot store: NUL, or what is not Unicode at all."""
+    if "\x00" in value:
+        raise AdoptedStateRejected(f"state.json {what} holds a NUL character")
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        raise AdoptedStateRejected(f"state.json {what} holds text that is not valid Unicode") from None
+
+
+def _clean_name(name: str, what: str) -> None:
+    _clean_text(name, what)
+    if not name or len(name.encode("utf-8")) > 63:
+        raise AdoptedStateRejected(f"state.json {what} name {name[:40]!r} is empty or longer than 63 bytes")
+
+
+def _clean_value(value: Any, depth: int = 0) -> None:
+    """Refuse a value the seed import or the database would reject, and nesting past a bound."""
+    if depth > adopted_state.MAX_DEPTH:
+        raise AdoptedStateRejected(f"state.json nests deeper than {adopted_state.MAX_DEPTH} levels")
+    if value is None or isinstance(value, bool):
+        return
+    if isinstance(value, int):
+        if not -(2**63) <= value < 2**63:
+            raise AdoptedStateRejected("state.json holds an integer outside 64 bits")
+    elif isinstance(value, float):
+        if not math.isfinite(value):
+            raise AdoptedStateRejected("state.json holds a number that is not finite")
+    elif isinstance(value, str):
+        _clean_text(value, "value")
+    elif isinstance(value, list):
+        for item in value:
+            _clean_value(item, depth + 1)
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            _clean_text(str(key), "key")
+            _clean_value(item, depth + 1)
+    else:
+        raise AdoptedStateRejected("state.json holds a value JSON cannot carry")
+
+
+def _adopted_rows(authoring: Path) -> dict[str, tuple[list[tuple[str | None, Any]], dict[str, str]]]:
+    """Each collection of the agent's frozen state as the entries the hosted database holds, in the order written,
+    with the shape it reads back in (`adopted_state.shape_of`): a keyed collection's ``(key, value)`` pairs, a list's
+    items with no key, or the one value with no key. Each value is carried whole, exactly as written.
+
+    Bounded, and every refusal is typed: the file comes from the build and is not trusted. A group with no one shape
+    to read back in (records mixed with plain values, a keyed record with its own ``_id``) is refused."""
+    path = authoring / adopted_state.STATE_FILE
+    try:
+        if path.stat().st_size > adopted_state.MAX_STATE_BYTES:
+            raise AdoptedStateRejected(f"state.json is larger than {adopted_state.MAX_STATE_BYTES} bytes")
+        state = json.loads(path.read_text(encoding="utf-8"), parse_constant=_no_constant)
+    except AdoptedStateRejected:
+        raise
+    except (OSError, ValueError, RecursionError) as exc:
+        raise AdoptedStateRejected(f"state.json cannot be read ({type(exc).__name__})") from exc
+    # A state that is not a mapping is the one collection ``state``, as the authoring world reads it.
+    groups = state if isinstance(state, dict) else ({} if state is None else {"state": state})
+    if len(groups) > adopted_state.MAX_COLLECTIONS:
+        raise AdoptedStateRejected(f"state.json holds more than {adopted_state.MAX_COLLECTIONS} collections")
+    held: dict[str, tuple[list[tuple[str | None, Any]], dict[str, str]]] = {}
+    total = 0
+    for name, group in groups.items():
+        name = str(name)
+        _clean_name(name, "collection")
+        if name.lower().startswith("sqlite_") or is_harness_table(name):
+            raise AdoptedStateRejected(f"state.json collection {name[:40]!r} has a name the database reserves")
+        try:
+            shape = adopted_state.shape_of(group)
+        except adopted_state.AdoptedStateError as exc:
+            raise AdoptedStateRejected(f"state.json collection {name[:40]!r} {exc}") from exc
+        if isinstance(group, dict):
+            entries: list[tuple[str | None, Any]] = [(str(key), value) for key, value in group.items()]
+        elif isinstance(group, list):
+            entries = [(None, item) for item in group]
+        else:
+            entries = [(None, group)]
+        total += len(entries)
+        if total > adopted_state.MAX_STATE_ROWS:
+            raise AdoptedStateRejected(f"state.json holds more than {adopted_state.MAX_STATE_ROWS} records")
+        for key, value in entries:
+            if isinstance(value, dict) and len(value) > adopted_state.MAX_COLUMNS:
+                raise AdoptedStateRejected(
+                    f"state.json collection {name[:40]!r} has a record with more than "
+                    f"{adopted_state.MAX_COLUMNS} fields"
+                )
+            if key is not None:
+                _clean_text(key, "key")
+                # The key is the carried table's primary key: one past what its index holds would fail the hosted seed.
+                if len(key.encode("utf-8")) > adopted_state.MAX_KEY_BYTES:
+                    raise AdoptedStateRejected(
+                        f"state.json collection {name[:40]!r} has a key {key[:40]!r} longer than "
+                        f"{adopted_state.MAX_KEY_BYTES} bytes"
+                    )
+            _clean_value(value)
+        held[name] = (entries, shape)
+    if len({name.lower() for name in held}) != len(held):
+        raise AdoptedStateRejected("state.json holds collections whose names differ only in case")
+    return held
+
+
+def _carried_doc(value: Any) -> str:
+    """One carried record or value as the JSON text its ``doc`` cell holds: whatever it is, exactly as written, its
+    fields in the order written too (never sorted), as the authoring world gives them back."""
+    return json.dumps(value, separators=(",", ":"), allow_nan=False)
+
+
+def _adopted_world(
+    authoring: Path, scratch: Path
+) -> tuple[Path, list[str], dict[tuple[str, str], str], dict[str, dict[str, str]]] | None:
+    """The authoring world.sqlite plus a table for each collection of the agent's frozen state, built in ``scratch``;
+    with the names of the tables added, the declarations their columns are read back by, and the shape each added
+    table reads back in (`adopted_state.shape_of`). None when the world holds no frozen state.
+
+    A table the database already holds wins over a collection of the same name, as the authoring world's own
+    ``state()`` has it. Each added table holds one row per record or value: its key (``_id``, text, the primary key
+    of a keyed collection), its position as written (``_ord``, the primary key of any other), and the record or value
+    itself as the JSON text it was written as (``doc``, declared TEXT), so a hosted world reads back the same types,
+    fields and order whatever the records hold. Never JSONB: PostgreSQL keeps a jsonb number as a numeric, so a float
+    written as ``1e+16`` would read back as an integer, and SQLite's JSONB declaration would turn ``"5"`` into a
+    number. `adopted_state.read_back` parses the text."""
+    if not (authoring / adopted_state.STATE_FILE).is_file():
+        return None
+    collections = _adopted_rows(authoring)
+    base = authoring / "world.sqlite"
+    target = scratch / "world.sqlite"
+    created: list[str] = []
+    declared: dict[tuple[str, str], str] = {}
+    shapes: dict[str, dict[str, str]] = {}
+    key, order, doc = (
+        _identifier(adopted_state.KEY_COLUMN),
+        _identifier(adopted_state.ORDER_COLUMN),
+        _identifier(adopted_state.DOC_COLUMN),
+    )
+    try:
+        with closing(sqlite3.connect(target)) as out:
+            if base.is_file():
+                with closing(sqlite3.connect(f"file:{base}?mode=ro", uri=True)) as source:
+                    source.backup(out)
+            held = {
+                str(name).lower(): str(name)
+                for (name,) in out.execute("SELECT name FROM sqlite_master WHERE type='table'")
+            }
+            for name in sorted(collections):
+                entries, shape = collections[name]
+                keyed = shape["kind"] in (adopted_state.KEYED, adopted_state.KEYED_VALUES)
+                if name in held.values():
+                    continue
+                if name.lower() in held:
+                    raise AdoptedStateRejected(
+                        f"state.json collection {name[:40]!r} differs only in case from a table of the world"
+                    )
+                if len(entries) > adopted_state.MAX_COLLECTION_ROWS:
+                    raise AdoptedStateRejected(
+                        f"state.json collection {name[:40]!r} holds {len(entries)} records, more than the "
+                        f"{adopted_state.MAX_COLLECTION_ROWS} a hosted world reads back in one collection"
+                    )
+                table = _identifier(name)
+                if keyed:
+                    out.execute(
+                        f"CREATE TABLE {table} ({key} TEXT PRIMARY KEY, {order} INTEGER NOT NULL, {doc} TEXT)"
+                    )
+                    out.executemany(
+                        f"INSERT INTO {table} ({key}, {order}, {doc}) VALUES (?, ?, ?)",
+                        [
+                            (identifier, position, _carried_doc(value))
+                            for position, (identifier, value) in enumerate(entries)
+                        ],
+                    )
+                    # A key stays text however it reads: a key ``"[1]"`` is not an array.
+                    declared[(name, adopted_state.KEY_COLUMN)] = "TEXT"
+                else:
+                    out.execute(f"CREATE TABLE {table} ({order} INTEGER PRIMARY KEY, {doc} TEXT)")
+                    out.executemany(
+                        f"INSERT INTO {table} ({order}, {doc}) VALUES (?, ?)",
+                        [(position, _carried_doc(value)) for position, (_key, value) in enumerate(entries)],
+                    )
+                # Text, declared so: never sniffed as JSON (`_sqlite_json_type`) and never parsed by the database.
+                declared[(name, adopted_state.DOC_COLUMN)] = "TEXT"
+                held[name.lower()] = name
+                created.append(name)
+                # Only the tables made here: a collection a table of the world shadows reads back as that table.
+                shapes[name] = shape
+            out.commit()
+    except AdoptedStateRejected:
+        raise
+    except (sqlite3.Error, OverflowError, UnicodeError, RecursionError, ValueError) as exc:
+        raise AdoptedStateRejected(
+            f"state.json cannot be carried into the hosted seed ({type(exc).__name__})"
+        ) from exc
+    return target, created, declared, shapes
+
+
+def _adopted_sql(world: Path, declared: dict[tuple[str, str], str], **options: Any) -> str:
+    """`_sqlite_sql` over a world with the frozen state carried in, its carried columns read back as built. Every
+    failure is the typed refusal, never a traceback: the values came from the build and are not trusted."""
+    try:
+        return _sqlite_sql(world, contract_declarations=declared, **options)
+    except (sqlite3.Error, RecursionError, OverflowError, UnicodeError, ValueError) as exc:
+        raise AdoptedStateRejected(
+            f"state.json cannot be carried into the hosted seed ({type(exc).__name__})"
+        ) from exc
+
+
+def _carry_adopted_state(authoring: Path, seed: Path) -> tuple[str, list[str]] | None:
+    """Write the world with the frozen state's tables as ``seed/world.sqlite``, and beside it how each of those tables
+    reads back (`adopted_state.SHAPES_FILE`), and return the DDL of the tables the state added, with their names; None,
+    and nothing written, when the world holds no frozen state."""
+    with tempfile.TemporaryDirectory(prefix="adopted-state-") as scratch:
+        built = _adopted_world(authoring, Path(scratch))
+        if built is None:
+            return None
+        world, created, declared, shapes = built
+        ddl = _adopted_sql(world, declared, include_rows=False, only_tables=created)
+        shutil.copy2(world, seed / "world.sqlite")
+        adopted_state.write_shapes(seed, shapes)
+        return ddl, created
+
+
+def _seal_source_model(recorded: Path, seed: Path, carried: Sequence[str]) -> None:
+    """Seal the recorded source model in ``seed``, without the tables this build carries the frozen state in.
+
+    A seed writes the model back with every table the database held, so a carried table is recorded as an earlier
+    build declared it: an earlier encoding of its ``doc`` column, or an earlier shape (keyed or listed). A rebuild of
+    the same source keeps that record, and the hosted seed would refuse the build's own table as conflicting with it.
+    This build's DDL is the only word on those tables; the live schema gives them at seed. The file is copied byte for
+    byte when it holds none of them, or cannot be read (the seed reports that as it always did). Only the tables this
+    build writes DDL for are dropped: a collection a table of the world now shadows keeps whatever was recorded for
+    it, and the seed checks that against the world's table as it checks any other."""
+    if carried:
+        from .certification import GenericHarnessArtifactStore
+        from .source_model import SourceModel
+
+        try:
+            model = SourceModel.model_validate_json(recorded.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, ValueError):
+            model = None
+        if model is not None:
+            kept = model.without_tables(carried)
+            if kept is not model:
+                GenericHarnessArtifactStore(seed).write_source_model(kept)
+                return
+    shutil.copy2(recorded, seed / "source-model.json")
+
+
+def _adopted_state_sql(authoring: Path) -> tuple[str, dict[str, dict[str, str]]] | None:
+    """The tables the frozen state adds to the world, and their rows, as SQL, with the shape each reads back in; None
+    when there is no frozen state."""
+    with tempfile.TemporaryDirectory(prefix="adopted-state-") as scratch:
+        built = _adopted_world(authoring, Path(scratch))
+        if built is None:
+            return None
+        world, created, declared, shapes = built
+        return _adopted_sql(world, declared, only_tables=created), shapes
+
+
+def _same_world(first: Path, second: Path, declared: dict[tuple[str, str], str]) -> bool:
+    """Whether two SQLite worlds hold the same tables and rows. A rebuilt file is not byte for byte the same file."""
+    return _adopted_sql(first, declared) == _adopted_sql(second, declared)
+
+
+def _sealed_shapes(seed: Path) -> dict[str, dict[str, str]] | None:
+    """The shapes record sealed in a bundle's ``seed`` folder; None when it is missing or cannot be read, which never
+    matches what a build of an adopted world writes."""
+    try:
+        return adopted_state.read_shapes(seed)
+    except adopted_state.AdoptedStateError:
+        return None
+
+
+def _seed_carries_state(authoring: Path, sealed: Path) -> bool:
+    """Whether a sealed ``seed/world.sqlite`` is the authoring world with its frozen state carried in, and the shapes
+    record beside it says what the frozen state's collections read back as. The record is the bundle's word on each
+    collection's shape (an empty ``{}`` is keyed, never a list), so it is compared on its own."""
+    if not sealed.is_file():
+        return False
+    with tempfile.TemporaryDirectory(prefix="adopted-state-") as scratch:
+        built = _adopted_world(authoring, Path(scratch))
+        return (
+            built is not None
+            and _same_world(built[0], sealed, built[2])
+            and _sealed_shapes(sealed.parent) == built[3]
+        )
+
+
 def _adopted_seed_sql(
+    authoring: Path,
+    *,
+    source: Path | None = None,
+    contract: dict[str, Any] | None = None,
+    seed: Path | None = None,
+) -> tuple[str, list[str]]:
+    """The seed SQL and the authoring files it adopts. With frozen state and a ``seed`` folder, how each carried
+    collection reads back is written there too (`adopted_state.SHAPES_FILE`)."""
+    sql, adopted = _world_seed_sql(authoring, source=source, contract=contract)
+    carried = _adopted_state_sql(authoring)
+    if carried is None:
+        return sql, adopted
+    carried_sql, shapes = carried
+    if seed is not None:
+        adopted_state.write_shapes(seed, shapes)
+    # The agent's own frozen state, which no branch above reads: after the schema and rows it adds to.
+    return sql + "\n" + carried_sql, [*adopted, adopted_state.STATE_FILE]
+
+
+def _world_seed_sql(
     authoring: Path,
     *,
     source: Path | None = None,
@@ -1192,6 +1535,14 @@ def _generic_postgres_seed_artifacts(
         )
     seed = staging / "seed"
     schema_path = seed / "source-schema.sql"
+    if (authoring / adopted_state.STATE_FILE).is_file() and not legacy_world.is_file():
+        raise AdoptedStateRejected(
+            "state.json is held with no world.sqlite to carry it in; only a SQLite world can seed it"
+        )
+    # The agent's own frozen state, which the hosted database would otherwise never hold. Written as the seed
+    # world.sqlite, whatever else is known of the world: a World IR cannot carry rows it was not imported from.
+    carried_state = _carry_adopted_state(authoring, seed)
+    adopted_ddl, carried_tables = carried_state if carried_state is not None else (None, [])
     if source_schemas:
         schema_sql = _postgres_schema_sql(source_schemas, contract=contract)
     else:
@@ -1208,8 +1559,14 @@ def _generic_postgres_seed_artifacts(
             contract_declarations=_contract_column_declarations(contract),
             include_rows=False,
         )
+    if adopted_ddl:
+        # On a line of its own: a source schema that ends in a comment with no newline would comment it out.
+        schema_sql = schema_sql.rstrip("\n") + "\n" + adopted_ddl
     schema_path.write_text(prefix + schema_sql, encoding="utf-8")
-    if canonical_world.is_file() and (
+    if adopted_ddl is not None:
+        world_path = seed / "world.sqlite"
+        adopted_world = "world.sqlite"
+    elif canonical_world.is_file() and (
         not legacy_world.is_file() or world_ir_is_imported(authoring)
     ):
         world_path = seed / "world-ir.json"
@@ -1223,9 +1580,10 @@ def _generic_postgres_seed_artifacts(
     # Runtime seed compilation must see the same code/action facts as validation.
     # Keep them inside the hashed bundle: the execution sandbox has no authoring
     # artifact-store dependency and PostgreSQL inspection only recovers state facts.
+    # Without the tables the frozen state is carried in: their schema is this build's (`_seal_source_model`).
     source_model = authoring / "generic-harness" / "source-model.json"
     if source_model.is_file():
-        shutil.copy2(source_model, seed / "source-model.json")
+        _seal_source_model(source_model, seed, carried_tables)
         adopted_contracts.append("generic-harness/source-model.json")
     contracts = staging / "contracts"
     for name in ("source-model.schema.json", "world-ir.schema.json"):
@@ -1236,6 +1594,7 @@ def _generic_postgres_seed_artifacts(
             adopted_contracts.append(f"generic-harness/{name}")
     adopted = [f"source/{artifact.relative_path}" for artifact in source_schemas] + [
         adopted_world,
+        *([adopted_state.STATE_FILE] if adopted_ddl is not None else []),
         *adopted_contracts,
     ]
     return ["seed/source-schema.sql"], [f"seed/{world_path.name}"], adopted
@@ -2409,6 +2768,73 @@ def _langgraph_command_cannot_run(
         return _langgraph_entrypoint(run_folder) is not None
     except Exception:  # noqa: BLE001 - any doubt keeps the command as the reading wrote it
         return False
+
+
+def _callable_graph_without_callback(
+    source_root: Path, run_folder: Path, runtime: dict[str, Any]
+) -> str | None:
+    """The one graph ``langgraph.json`` declares, when a chat reading wrote a ``callable``
+    interface with a command but the source exports no ``agent_callback`` to call.
+
+    A command can't establish a callable interface, so that contract is refused as written; the
+    graph is what the kit serves for it, as with no command. Every one of these must hold, and
+    any doubt returns None, which keeps the refusal: the interface is ``callable`` with
+    ``fi.alk``; the command is not empty; it is not a framework server the kit already describes;
+    no Compose selection and no Dockerfile; ``langgraph.json`` is at most 64 KB, has no ``http``
+    or ``auth`` key, and declares one valid graph; and no module-level ``agent_callback`` is
+    found (more than one keeps its own error).
+    """
+    graph = _callable_graph_route(source_root, run_folder, runtime)
+    try:
+        if graph is None or _discover_callback_entrypoint(run_folder) is not None:
+            return None
+    except (OSError, RuntimeError, ValueError):
+        # BundleAuthorError is a RuntimeError: two callbacks keep their own error.
+        return None
+    return graph
+
+
+def _callable_graph_route(
+    source_root: Path, run_folder: Path, runtime: dict[str, Any]
+) -> str | None:
+    """The graph a ``callable`` interface with a command is served as, when it has no
+    ``agent_callback``: every condition of ``_callable_graph_without_callback`` but the search
+    for a callback, which the contract save does under its own budget."""
+    interface = runtime.get("interface")
+    if (
+        not isinstance(interface, dict)
+        or str(interface.get("kind") or "").strip().lower() != "callable"
+        or str(interface.get("protocol") or "fi.alk") != "fi.alk"
+        or not runtime.get("command")
+    ):
+        return None
+    if runtime.get("execution") == "compose" or runtime.get("compose_file") or runtime.get("service"):
+        return None
+    lookup = (
+        source_root / runtime["source_subfolder"]
+        if runtime.get("source_subfolder")
+        else source_root
+    )
+    if any((lookup / name).is_file() for name in COMPOSE_FILE_NAMES):
+        return None
+    if (run_folder / "Dockerfile").is_file() or runtime.get("dockerfile"):
+        return None
+    if server_runtime(source_root, runtime) is not None:
+        return None
+    path = run_folder / "langgraph.json"
+    try:
+        if not path.is_file() or path.stat().st_size > _LANGGRAPH_JSON_LARGEST:
+            return None
+        document = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, RecursionError, ValueError):
+        return None
+    if not isinstance(document, dict) or {"http", "auth"} & set(document):
+        return None
+    try:
+        return _langgraph_entrypoint(run_folder)
+    except (OSError, RuntimeError, ValueError):
+        # BundleAuthorError is a RuntimeError: two graphs or an invalid one.
+        return None
 
 
 def _submitted_command(process: SourceProcess, command: list[str]) -> list[str]:
@@ -4497,6 +4923,37 @@ def _copy_sub_goal_catalogue(authoring: Path, staging: Path) -> list[str]:
     return [CATALOGUE]
 
 
+def _seal_exclusions(staging: Path, authoring: Path) -> list[adopted_state.Exclusion]:
+    """Write which of the staged scenarios have a code check, or a setup that writes a collection carried from the
+    agent's own state in ``authoring``, which a world that keeps its data there cannot grade on the hosted database
+    (`adopted_state`). Every scenario is read: one that cannot be is an error, never one nobody looked at."""
+    try:
+        excluded = adopted_state.excluded_scenarios(staging, adopted_state.carried_collections(authoring))
+    except adopted_state.AdoptedStateError as exc:
+        raise AdoptedStateRejected(str(exc), exc.code) from exc
+    adopted_state.write_excluded(staging, excluded)
+    return excluded
+
+
+def _mark_exclusions(authoring: Path, excluded: Sequence[adopted_state.Exclusion] | None) -> None:
+    """Record the scenarios left out beside the authoring artifacts, and mark them in the scenario index the platform
+    reads. The index is written from the folders, so nothing is written when there are none.
+
+    ``excluded`` None is a world that keeps no frozen state: a record an earlier build left is removed and the index
+    written again without its marks; with no such record nothing is touched."""
+    held = authoring / "generic-harness" / adopted_state.EXCLUDED_FILE
+    if excluded is None:
+        if not held.is_file():
+            return
+        held.unlink()
+    else:
+        adopted_state.write_excluded(authoring / "generic-harness", excluded)
+    from .folder import read_all, write_index
+
+    if present := read_all(authoring):
+        write_index(present, authoring)
+
+
 def _copy_chat_authoring(
     authoring: Path, staging: Path, *, include_simulator: bool = True
 ) -> list[str]:
@@ -4773,6 +5230,35 @@ def author_bundle_v2(
             }
             contract_body = {**contract_body, "runtime": runtime}
             interface = runtime["interface"]
+        graph = (
+            _callable_graph_without_callback(source_root, run_folder, runtime)
+            if contract_modality == "chat"
+            else None
+        )
+        if graph is not None:
+            # A callable interface with a command and no `agent_callback` can't run as written:
+            # serve the graph `langgraph.json` declares, as with no command. A native run needs
+            # a command (`runtime_native_command_missing`), so it becomes `auto`.
+            logger.info(
+                "runtime.command %.200s replaced: callable interface has no agent_callback; "
+                "serving langgraph.json graph %s",
+                runtime.get("command"),
+                graph,
+            )
+            runtime = {
+                **runtime,
+                "command": [],
+                **({"execution": "auto"} if runtime.get("execution") == "native" else {}),
+                "interface": {
+                    "kind": "callable",
+                    "protocol": "fi.alk",
+                    "path": "",
+                    "health_path": "",
+                    "include_tools": False,
+                },
+            }
+            contract_body = {**contract_body, "runtime": runtime}
+            interface = runtime["interface"]
         if isinstance(interface, dict):
             contract_interface_kind = str(interface.get("kind") or "").strip().lower()
             native_runtime = server_runtime(source_root, runtime)
@@ -4849,7 +5335,9 @@ def author_bundle_v2(
             raise BundleAuthorError(
                 "generated_runtime_entrypoint_ambiguous: callable interface requires a "
                 "source-exported module-level agent_callback; runtime.command alone does "
-                "not establish a one-shot chat interface. Inspect the source and declare "
+                "not establish a one-shot chat interface. For a graph that a langgraph.json "
+                "declares (exactly one graph), keep kind=callable, leave runtime.command "
+                "empty and set execution to auto. Otherwise inspect the source and declare "
                 "its native chat transport, or kind=command only if the command accepts "
                 "a chat request and exits with the response."
             )
@@ -4956,6 +5444,10 @@ def author_bundle_v2(
         if include_scenarios:
             _copy_scenarios(authoring_root, temporary, count=job.scenario_count)
             adopted_catalogue = _copy_sub_goal_catalogue(authoring_root, temporary)
+            if (authoring_root / adopted_state.STATE_FILE).is_file():
+                # Sealed with the bundle, so what a run may grade is part of what was certified.
+                _seal_exclusions(temporary, authoring_root)
+                adopted_catalogue.append(adopted_state.EXCLUDED_FILE)
             if (authoring_root / ACTORS_FILE).is_file():
                 shutil.copy2(authoring_root / ACTORS_FILE, temporary / ACTORS_FILE)
                 adopted_catalogue.append(ACTORS_FILE)
@@ -5042,6 +5534,7 @@ def author_bundle_v2(
                 authoring_root,
                 source=source_root,
                 contract=contract_body,
+                seed=seed_dir,
             )
             seed_path.write_text(prefix + schema, encoding="utf-8")
             migrations = ["seed/world.sql"]
@@ -5307,6 +5800,33 @@ def reseal_scenarios(authoring: str | Path, *, skip: Iterable[str] = (), reviewe
         _copy_scenarios(authoring_root, staging, count=count, skip=skip, sealed=bundle)
         if (authoring_root / CATALOGUE).is_file():
             shutil.copy2(authoring_root / CATALOGUE, staging / CATALOGUE)
+        # An edited scenario set is told apart again: one that gained a code check is left out, one that lost its
+        # checks is not.
+        excluded = (
+            _seal_exclusions(staging, authoring_root)
+            if (authoring_root / adopted_state.STATE_FILE).is_file()
+            else None
+        )
+        if excluded is None:
+            if (staging / "seed" / adopted_state.SHAPES_FILE).is_file():
+                # A reseal cannot take the carried collections out of the seed: a SQL seed keeps their tables and
+                # rows, and the sealed schema (``seed/source-schema.sql``) their tables. Dropping only the record
+                # of what was left out would seal those scenarios as validated against a world that still has them.
+                raise AdoptedStateRejected(
+                    "state.json was removed after this bundle was built; "
+                    "build the environment again so the hosted world no longer carries it"
+                )
+            # A world that no longer keeps its state: the record an earlier build sealed must not speak for it.
+            (staging / adopted_state.EXCLUDED_FILE).unlink(missing_ok=True)
+        # What is sealed, which a skipped scenario never sealed before is not part of.
+        staged = (
+            sum(1 for path in (staging / "scenarios").iterdir() if path.is_dir())
+            if (staging / "scenarios").is_dir()
+            else 0
+        )
+        if excluded and len(excluded) == staged:
+            # Nothing would be left to validate or run: refused as a build would be, never certified as 0/0.
+            raise AdoptedStateRejected(adopted_state.not_hosted_message(excluded), adopted_state.NOT_HOSTED)
         compiled, processes, metadata = _carry_contract(authoring_root, staging, manifest)
         seed = _reseeded(manifest, authoring_root, staging)
         world_changed = seed is not manifest.seed
@@ -5352,9 +5872,17 @@ def reseal_scenarios(authoring: str | Path, *, skip: Iterable[str] = (), reviewe
     except Exception:
         shutil.rmtree(staging, ignore_errors=True)
         raise
+    # The scenario list the platform reads says which of them are left out, as the build wrote it; a world that no
+    # longer keeps its state drops the marks an earlier build left.
+    _mark_exclusions(authoring_root, excluded)
     if (resealed.metadata or {}).get("generic_harness") == "v1":
         _recertify_scenarios(
-            authoring_root, bundle_digest=resealed.digest, count=count, world_changed=world_changed
+            authoring_root,
+            bundle_digest=resealed.digest,
+            count=count,
+            staged=staged,
+            world_changed=world_changed,
+            excluded=excluded,
         )
     return resealed.digest
 
@@ -5633,7 +6161,52 @@ def _carried_world(authoring: Path, staging: Path) -> set[str]:
     if not world.is_file():
         return set()
     sealed = staging / "seed" / "world.sqlite"
+    adopted = (authoring / adopted_state.STATE_FILE).is_file()
+    if adopted and not sealed.is_file() and (staging / "seed" / "world-ir.json").is_file():
+        # A World IR seed was sealed before the world held frozen state; it cannot carry the state's rows.
+        raise AdoptedStateRejected(
+            "state.json was added after this bundle was built; build the environment again to carry it"
+        )
+    if sealed.is_file() and adopted:
+        # The sealed seed carries the agent's frozen state beside the world: it is rebuilt, never copied over.
+        with tempfile.TemporaryDirectory(prefix="adopted-state-") as scratch:
+            built = _adopted_world(authoring, Path(scratch))
+            if built is None:
+                return set()
+            rebuilt, created, declared, shapes = built
+            sealed_shapes = _sealed_shapes(staging / "seed")
+            if sealed_shapes is None and (staging / "seed" / adopted_state.SHAPES_FILE).is_file():
+                # The record is there but cannot be read: most likely sealed with an earlier encoding of the carried
+                # collections (`adopted_state.SHAPES_VERSION`), whose seed a hosted world reads back differently.
+                raise AdoptedStateRejected(
+                    "this bundle was sealed with an older adopted-state encoding, or its record of the carried "
+                    "collections cannot be read; build the environment again to carry state.json"
+                )
+            if sealed_shapes != shapes:
+                # Which tables a hosted world gives back keyed by id is sealed with the bundle; rows alone cannot show
+                # it changed, and a reseal does not rewrite it.
+                raise AdoptedStateRejected(
+                    "state.json changed how its collections are shaped since this bundle was built; "
+                    "build the environment again to carry it"
+                )
+            if _same_world(rebuilt, sealed, declared):
+                return set()
+            # The schema is migrated as sealed: a collection the state gained since would fail every hosted seed. Only
+            # rows may change here; a record's fields and their types are its row's, so they may change too.
+            schema = staging / "seed" / "source-schema.sql"
+            ddl = _adopted_sql(rebuilt, declared, include_rows=False, only_tables=created)
+            migrated = set(schema.read_text(encoding="utf-8").splitlines()) if schema.is_file() else set()
+            if not schema.is_file() or any(line not in migrated for line in ddl.splitlines() if line.strip()):
+                raise AdoptedStateRejected(
+                    "state.json changed its collections since this bundle was built; "
+                    "build the environment again to carry them"
+                )
+            shutil.copy2(rebuilt, sealed)
+        return {"seed/world.sqlite"}
     if sealed.is_file():
+        # A world that no longer keeps frozen state reads every table as its rows: a record of the shapes an earlier
+        # build carried would otherwise still speak for tables of the same names.
+        (staging / "seed" / adopted_state.SHAPES_FILE).unlink(missing_ok=True)
         if world.read_bytes() == sealed.read_bytes():
             return set()
         shutil.copy2(world, sealed)
@@ -5660,10 +6233,24 @@ def _carried_world(authoring: Path, staging: Path) -> set[str]:
 
 
 def _recertify_scenarios(
-    authoring: Path, *, bundle_digest: str, count: int, world_changed: bool = False
+    authoring: Path,
+    *,
+    bundle_digest: str,
+    count: int,
+    staged: int | None = None,
+    world_changed: bool = False,
+    excluded: Sequence[adopted_state.Exclusion] | None = None,
 ) -> None:
+    """Reissue the certificate for the resealed scenario set. ``staged`` is how many scenarios the bundle seals (a
+    skipped one never sealed before is not among them); the counts of a world that keeps its data in the agent's own
+    state are of those. ``excluded`` None is any other world: counts, notices and limitations an earlier build of an
+    adopted world left are dropped."""
     from .authoring_runtime_validation import _artifact_digest
-    from .certification import GenericHarnessArtifactStore, HarnessCertification
+    from .certification import (
+        CertificationNotice,
+        GenericHarnessArtifactStore,
+        HarnessCertification,
+    )
 
     path = authoring / "runtime-validation.json"
     if not path.is_file():
@@ -5678,17 +6265,42 @@ def _recertify_scenarios(
         "scenarios changed after runtime validation were proved against the authoring world, "
         "not the runtime"
     )
+    # Every limitation but the ones naming a scenario left out, which are written again below when any still are.
+    carried = tuple(
+        item
+        for item in held.limitations
+        if not any(item.startswith(f"{code}: ") for code in adopted_state.EXCLUSION_CODES)
+    )
+    checked: dict[str, Any] = {
+        "scenario_setup_ready": f"{count}/{count}",
+        "scenarios_total": None,
+        "scenarios_excluded": None,
+        "scenarios_validated": None,
+        "notices": (),
+    }
+    if excluded is not None:
+        # Only the scenarios sealed and left in are validated; each one left out is counted and noticed again.
+        total = count if staged is None else staged
+        validated = total - len(excluded)
+        checked = {
+            "scenario_setup_ready": f"{validated}/{validated}",
+            "scenarios_total": total,
+            "scenarios_excluded": len(excluded),
+            "scenarios_validated": validated,
+            "notices": tuple(CertificationNotice(**item.notice()) for item in excluded),
+        }
+        carried = (*carried, *(item.limitation for item in excluded))
     certificate = HarnessCertification.create(
         status=held.status,
         source=held.source,
         authoring=held.authoring.model_copy(update=update),
         compiler=held.compiler.model_copy(update={"bundle_digest": bundle_digest}),
         runtime=held.runtime,
-        checks=held.checks.model_copy(update={"scenario_setup_ready": f"{count}/{count}"}),
+        checks=held.checks.model_copy(update=checked),
         repairs=held.repairs,
         diagnostics=held.diagnostics,
         limitations=(
-            *held.limitations,
+            *carried,
             note,
             *(
                 ("world data changed after runtime validation was carried into the seed; the "

@@ -2033,6 +2033,50 @@ def test_execution_manifest_selects_and_expands_trials_without_reauthoring() -> 
     assert selected[1].ready is authored[0].ready
 
 
+def test_execution_manifest_naming_an_excluded_scenario_is_refused_whole() -> None:
+    from fi.alk.harness import adopted_state
+
+    authored = (_scenario("a"), _scenario("b"))
+    excluded = {
+        "b": adopted_state.Exclusion(scenario_key="b", name="b", checks=("refund_recorded", "id_checked"))
+    }
+    manifest = [
+        {
+            "execution_key": f"{key}-trial-1",
+            "scenario_key": key,
+            "scenario_id": f"platform-{key}",
+            "trial_index": 1,
+        }
+        for key in ("a", "b")
+    ]
+
+    with pytest.raises(ss.ExcludedScenarioSelected) as refused:
+        ss._scenarios_for_execution_manifest(authored, manifest, excluded=excluded)
+
+    assert isinstance(refused.value, ss.ScenarioDocumentInvalid)
+    assert refused.value.code == "adopted_state_check_unsupported"
+    text = str(refused.value)
+    assert "b is excluded" in text
+    assert "refund_recorded, id_checked" in text
+    assert "code-checked scenarios are not supported on adopted-state worlds yet" in text
+    # The selected scenario that was not excluded is not named, and nothing is returned for it.
+    assert "a is excluded" not in text
+    # Selecting only scenarios that were not left out is as it always was.
+    selected = ss._scenarios_for_execution_manifest(authored, manifest[:1], excluded=excluded)
+    assert [one.scenario_key for one in selected] == ["a-trial-1"]
+
+
+def test_an_exclusions_record_that_cannot_be_read_refuses_the_run(tmp_path) -> None:
+    from fi.alk.harness import adopted_state
+
+    (tmp_path / adopted_state.EXCLUDED_FILE).write_text("{not json", encoding="utf-8")
+
+    with pytest.raises(ss.ScenarioDocumentInvalid):
+        ss._excluded_in_bundle(tmp_path)
+    # A bundle with no record leaves nothing out.
+    assert ss._excluded_in_bundle(tmp_path / "elsewhere") == {}
+
+
 def test_register_with_platform_guard_failure_never_calls_begin() -> None:
     # "never partial assignment": a guard failure during provision-response parsing must stop
     # BEFORE begin is ever called -- no scenario in this batch gets sealed for execution against a

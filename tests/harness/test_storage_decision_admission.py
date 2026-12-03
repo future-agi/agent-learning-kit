@@ -330,6 +330,92 @@ def test_legacy_and_voice_websocket_admission_unchanged(tmp_path, modality, requ
     assert not result.get("is_error")
 
 
+CALLABLE = {"kind": "callable", "protocol": "fi.alk"}
+ONE_GRAPH = {"graphs": {"support_desk": "./agent.py:graph"}}
+FILLER = ["python", "-m", "langgraph_cli", "--help"]
+
+
+def callable_payload(command):
+    return payload(
+        data_store={"kind": "none"},
+        runtime={"language": "python", "command": command, "interface": CALLABLE},
+    )
+
+
+def _callable_source(root, langgraph=None, *, callback=False):
+    """An agent folder holding a graph, ``langgraph`` as its langgraph.json (None for none), and
+    a module-level agent_callback only when asked."""
+    root.mkdir(parents=True)
+    (root / "requirements.txt").write_text("langgraph\n")
+    callback_text = "def agent_callback(messages):\n    return 'ok'\n" if callback else ""
+    (root / "agent.py").write_text("graph = object()\n" + callback_text)
+    if langgraph is not None:
+        (root / "langgraph.json").write_text(json.dumps(langgraph))
+    return root
+
+
+@pytest.mark.parametrize(
+    "langgraph,found",
+    [
+        (None, "no langgraph.json"),
+        ({"graphs": {"a": "./agent.py:graph", "b": "./agent.py:graph"}}, "2 graphs"),
+        # One graph, but the build serves it in place of a command only with no http key.
+        (
+            {**ONE_GRAPH, "http": {"app": "./agent.py:graph"}},
+            "not served while runtime.command is set",
+        ),
+    ],
+)
+def test_callable_with_nothing_to_call_is_refused_at_save(tmp_path, langgraph, found):
+    source = _callable_source(tmp_path / "source", langgraph)
+    out = tmp_path / "out"
+    result = accept_contract(
+        callable_payload(FILLER),
+        out,
+        source_root=source,
+        require_setup_contract=True,
+    )
+    assert result["is_error"]
+    message = result["content"][0]["text"]
+    assert "callable-entrypoint-missing:" in message
+    assert found in message
+    assert "agent_callback" in message and "runtime.command empty" in message
+    assert not (out / "contract.json").exists()
+
+
+@pytest.mark.parametrize(
+    "langgraph,callback,command",
+    [
+        (ONE_GRAPH, False, []),
+        (ONE_GRAPH, False, FILLER),
+        (None, True, []),
+        (None, True, FILLER),
+        # The build may serve the graph in place of `langgraph dev` on its own route.
+        ({**ONE_GRAPH, "http": {"app": "./agent.py:graph"}}, False, ["langgraph", "dev"]),
+    ],
+)
+def test_callable_with_a_graph_or_a_callback_is_not_refused_for_its_entrypoint(
+    tmp_path, langgraph, callback, command
+):
+    source = _callable_source(tmp_path / "source", langgraph, callback=callback)
+    out = tmp_path / "out"
+    result = accept_contract(
+        callable_payload(command),
+        out,
+        source_root=source,
+        require_setup_contract=True,
+    )
+    assert "callable-entrypoint-missing" not in json.dumps(result)
+    if not command:
+        assert not result.get("is_error"), result["content"][0]["text"]
+        assert (out / "contract.json").exists()
+
+
+def test_callable_without_the_source_is_not_checked_for_its_entrypoint(tmp_path):
+    result = accept_contract(callable_payload(FILLER), tmp_path, require_setup_contract=True)
+    assert "callable-entrypoint-missing" not in json.dumps(result)
+
+
 @pytest.mark.parametrize("required", [False, True])
 def test_chat_interface_schema_teaches_the_supported_bridge(tmp_path, required):
     from fi.alk.harness.contract import RuntimeInterface

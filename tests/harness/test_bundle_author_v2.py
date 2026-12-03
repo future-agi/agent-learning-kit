@@ -3172,6 +3172,125 @@ def test_generic_pipeline_prefers_canonical_world_ir(tmp_path: Path) -> None:
     preflight_bundle(output, manifest, parallelism=1, secret_refs={})
 
 
+def test_a_generic_build_seals_the_recorded_source_model_without_the_carried_tables(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness.catalogue import Catalogue, SubGoal, save_catalogue
+    from fi.alk.harness.process_preflight import _verify_digest
+    from fi.alk.harness.source_model import (
+        LogicalType,
+        SourceAction,
+        SourceColumn,
+        SourceEvidence,
+        SourceInterface,
+        SourceProcess,
+        SourceTable,
+        UnsupportedSourceConstruct,
+    )
+
+    source = tmp_path / "source"
+    (source / "db").mkdir(parents=True)
+    (source / "agent.py").write_text("print('ok')\n", encoding="utf-8")
+    (source / "db" / "schema.sql").write_text(
+        "CREATE TABLE users (id TEXT PRIMARY KEY);\n", encoding="utf-8"
+    )
+    authoring = _authoring(tmp_path)
+    save_catalogue(
+        Catalogue(sub_goals=[SubGoal(name="works", check="def check(world, calls):\n    return None\n")]),
+        authoring,
+    )
+    with sqlite3.connect(authoring / "world.sqlite") as database:
+        database.execute("PRAGMA user_version = 1")
+    (authoring / "state.json").write_text(
+        json.dumps({"orders": {"NW-5003": {"total": 1}}}), encoding="utf-8"
+    )
+    artifact_root = authoring / "generic-harness"
+    artifact_root.mkdir()
+
+    def column(name: str, logical: LogicalType, native: str, *, nullable: bool = True) -> SourceColumn:
+        return SourceColumn(
+            name=name, logical_type=logical, native_type=native, nullable=nullable, has_default=False
+        )
+
+    # What a seed of an earlier build recorded: the carried table with its record as jsonb, beside the source's own.
+    recorded = SourceModel.create(
+        source_digest="sha256:" + source_fingerprint(source),
+        engine="postgres",
+        tables=(
+            SourceTable(
+                name="orders",
+                columns=(
+                    column("_id", LogicalType.STRING, "text", nullable=False),
+                    column("_ord", LogicalType.INTEGER, "bigint", nullable=False),
+                    column("doc", LogicalType.JSON, "jsonb"),
+                ),
+                primary_key=("_id",),
+            ),
+            SourceTable(
+                name="users",
+                columns=(column("id", LogicalType.STRING, "text", nullable=False),),
+                primary_key=("id",),
+            ),
+        ),
+        # The code facts recorded beside the tables, which the seal leaves as they are.
+        processes=(SourceProcess(name="agent", kind="python", entrypoint="agent.py", ports=(8000,)),),
+        interfaces=(
+            SourceInterface(name="chat", kind="http", protocol="http", process="agent", endpoint="/chat", port=8000),
+        ),
+        actions=(
+            SourceAction(
+                name="refund_order",
+                input_schema={"type": "object", "properties": {"order_id": {"type": "string"}}},
+                implementation_kind="python",
+                implementation_ref="agent.py:refund_order",
+                interface="chat",
+                effect="mutating",
+            ),
+        ),
+        configuration_names=("APPLICATION_MODE",),
+        evidence=(SourceEvidence(path="agent.py", digest="sha256:" + "a" * 64, kind="code"),),
+        unsupported=(UnsupportedSourceConstruct(code="dynamic_sql", component="agent", location="agent.py"),),
+    )
+    (artifact_root / "source-model.json").write_text(
+        recorded.model_dump_json(), encoding="utf-8"
+    )
+    held = (artifact_root / "source-model.json").read_bytes()
+
+    output = tmp_path / "bundle"
+    manifest = author_bundle_v2(
+        source=source,
+        job=_job(connector="http", metadata={"generic_harness_v1": True}),
+        authoring=authoring,
+        output=output,
+    )
+
+    sealed_path = output / "seed" / "source-model.json"
+    sealed_bytes = sealed_path.read_bytes()
+    sealed = SourceModel.model_validate_json(sealed_bytes)
+    # The carried table is left to this build's schema; every other recorded table is sealed as it was.
+    assert [table.name for table in sealed.tables] == ["users"]
+    assert sealed.tables == tuple(table for table in recorded.tables if table.name == "users")
+    # Every fact but the tables is sealed as recorded: the processes, interfaces and actions are not rebuilt away.
+    assert sealed.processes and sealed.interfaces and sealed.actions
+    assert sealed.model_dump(mode="json", exclude={"tables", "fingerprint"}) == recorded.model_dump(
+        mode="json", exclude={"tables", "fingerprint"}
+    )
+    assert sealed_bytes != held
+    assert (
+        'CREATE TABLE IF NOT EXISTS "orders" ("_id" text PRIMARY KEY, "_ord" bigint NOT NULL, "doc" text);'
+        in (output / "seed" / "source-schema.sql").read_text(encoding="utf-8")
+    )
+    # The seal is over the file as written to the bundle, not the authoring record it was filtered from.
+    (record,) = [item for item in manifest.files if item.path == "seed/source-model.json"]
+    assert record.sha256 == hashlib.sha256(sealed_bytes).hexdigest()
+    assert record.size == len(sealed_bytes)
+    assert seal_bundle_v2(manifest) == manifest.digest
+    assert _verify_digest(output, manifest) == manifest.files
+    assert "generic-harness/source-model.json" in manifest.provenance.adopted_files
+    # A build leaves the authoring record as it found it.
+    assert (artifact_root / "source-model.json").read_bytes() == held
+
+
 @pytest.mark.parametrize("source_invariants", [CheckStatus.PASSED, CheckStatus.NOT_APPLICABLE])
 def test_generic_pipeline_reuses_the_exact_runtime_certified_bundle(
     tmp_path: Path, source_invariants,
@@ -4197,6 +4316,141 @@ def test_declared_langgraph_graph_compiles_without_agent_script(tmp_path: Path) 
     assert "ThreadingHTTPServer" in agent.run_command[-1]
     sealed_contract = json.loads((output / "contract.json").read_text())
     assert sealed_contract["runtime"]["interface"]["kind"] == "callable"
+
+
+_ONE_GRAPH = {"graphs": {"support_desk": "./agent.py:graph"}}
+# A command a reading wrote beside a callable interface, which starts no chat interface at all.
+_FILLER_COMMAND = ["python", "-m", "langgraph_cli", "--help"]
+
+
+def _graph_app(
+    root: Path, config: dict[str, object] | None, files: dict[str, str] | None = None
+) -> Path:
+    """A LangGraph app as uploads ship it: no agent_callback, no langgraph-cli installed, and
+    ``config`` as its langgraph.json (None for none)."""
+    root.mkdir()
+    (root / "requirements.txt").write_text("langgraph\n", encoding="utf-8")
+    (root / "agent.py").write_text("graph = object()\n", encoding="utf-8")
+    if config is not None:
+        (root / "langgraph.json").write_text(json.dumps(config), encoding="utf-8")
+    for name, text in (files or {}).items():
+        (root / name).write_text(text, encoding="utf-8")
+    return root
+
+
+def _callable_with_command_bundle(tmp_path: Path, source: Path, **runtime: object):
+    authoring = _authoring(tmp_path)
+    (authoring / "contract.json").write_text(
+        json.dumps(
+            {
+                "modality": "chat",
+                "runtime": {
+                    "language": "python",
+                    "command": _FILLER_COMMAND,
+                    "interface": {
+                        "kind": "callable",
+                        "protocol": "fi.alk",
+                        "include_tools": True,
+                    },
+                    **runtime,
+                },
+                "data_store": {"kind": "none"},
+                "tools": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    with sqlite3.connect(authoring / "world.sqlite") as database:
+        database.execute("CREATE TABLE fixture (id TEXT PRIMARY KEY)")
+    output = tmp_path / "bundle"
+    manifest = author_bundle_v2(
+        source=source,
+        job=_job(connector="auto", metadata={"generic_harness_v1": True}),
+        authoring=authoring,
+        output=output,
+    )
+    return manifest, output
+
+
+def test_callable_with_a_filler_command_serves_the_declared_langgraph_graph(
+    tmp_path: Path,
+) -> None:
+    source = _graph_app(tmp_path / "source", _ONE_GRAPH)
+
+    manifest, output = _callable_with_command_bundle(tmp_path, source)
+
+    agent = _agent_of(manifest)
+    assert agent.environment["ALK_LANGGRAPH_ENTRYPOINT"] == "agent.py:graph"
+    assert "ALK_CALLBACK_ENTRYPOINT" not in agent.environment
+    runtime = _sealed(output)["runtime"]
+    assert runtime["command"] == []
+    assert runtime["interface"]["kind"] == "callable"
+    assert runtime["interface"]["protocol"] == "fi.alk"
+    assert runtime["interface"]["include_tools"] is False
+
+
+def test_callable_with_a_filler_command_and_native_execution_seals_auto(
+    tmp_path: Path,
+) -> None:
+    source = _graph_app(tmp_path / "source", _ONE_GRAPH)
+
+    manifest, output = _callable_with_command_bundle(tmp_path, source, execution="native")
+
+    assert _agent_of(manifest).environment["ALK_LANGGRAPH_ENTRYPOINT"] == "agent.py:graph"
+    runtime = _sealed(output)["runtime"]
+    assert runtime["execution"] == "auto"
+    assert runtime["command"] == []
+
+
+def test_callable_graph_route_keeps_the_sources_tool_service(tmp_path: Path) -> None:
+    source = _graph_app(
+        tmp_path / "source", _ONE_GRAPH, files={"ops.py": "print('tools')\n"}
+    )
+    service = {
+        "command": ["python", "ops.py", "--port", "8787"],
+        "port": 8787,
+        "url_environment": "NORTHWIND_API_URL",
+    }
+
+    manifest, output = _callable_with_command_bundle(
+        tmp_path, source, execution="native", tool_service=service
+    )
+
+    assert {"agent", "tools-api", "tool-proxy"} <= {
+        process.name for process in manifest.processes
+    }
+    assert manifest.capabilities["tools_api"].service == "tools-api"
+    agent = _agent_of(manifest)
+    assert agent.environment["ALK_LANGGRAPH_ENTRYPOINT"] == "agent.py:graph"
+    assert agent.environment["NORTHWIND_API_URL"] == "{{TOOLS_API_URL}}"
+    runtime = _sealed(output)["runtime"]
+    assert runtime["tool_service"] == service
+    assert runtime["command"] == [] and runtime["execution"] == "auto"
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        pytest.param(None, id="no-langgraph-json"),
+        pytest.param(
+            {"graphs": {"a": "./agent.py:graph", "b": "./agent.py:graph"}}, id="two-graphs"
+        ),
+        pytest.param({**_ONE_GRAPH, "http": {"app": "./agent.py:app"}}, id="http-key"),
+    ],
+)
+def test_callable_with_a_command_and_no_servable_graph_is_still_refused(
+    tmp_path: Path, config: dict[str, object] | None
+) -> None:
+    source = _graph_app(tmp_path / "source", config)
+
+    with pytest.raises(
+        BundleAuthorError, match="generated_runtime_entrypoint_ambiguous"
+    ) as failure:
+        _callable_with_command_bundle(tmp_path, source)
+
+    assert "langgraph.json" in str(failure.value)
+    assert "runtime.command" in str(failure.value)
+    assert not (tmp_path / "bundle" / "contract.json").exists()
 
 
 def test_langgraph_graph_outside_source_is_rejected(tmp_path: Path) -> None:
@@ -5636,6 +5890,193 @@ def _chat_tools_build(tmp_path: Path) -> tuple[Path, Path, dict]:
     return source, authoring, contract
 
 
+def test_a_reseal_that_leaves_every_scenario_out_of_an_adopted_state_world_is_refused_not_certified(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness import adopted_state
+    from fi.alk.harness.bundle_author_v2 import AdoptedStateRejected
+    from fi.alk.harness.catalogue import Catalogue, SubGoal, save_catalogue
+
+    _source, authoring, _contract = _chat_tools_build(tmp_path)
+    bundle = authoring / "environment-bundle"
+    digest = load_bundle_v2(bundle).digest
+    # The world now keeps its data in the agent's own state, and its one scenario is settled in code.
+    (authoring / "state.json").write_text(json.dumps({"orders": {"NW-5003": {"total": 1}}}), encoding="utf-8")
+    save_catalogue(
+        Catalogue(sub_goals=[SubGoal(name="works", check="def check(world, calls):\n    return None\n")]),
+        authoring,
+    )
+
+    with pytest.raises(AdoptedStateRejected) as refused:
+        reseal_scenarios(authoring)
+
+    assert refused.value.code == "adopted_state_not_hosted"
+    assert "one" in str(refused.value)
+    assert "code-checked scenarios are not supported on adopted-state worlds yet" in str(refused.value)
+    assert load_bundle_v2(bundle).digest == digest
+    assert not (authoring / "generic-harness" / adopted_state.EXCLUDED_FILE).exists()
+
+
+def test_the_record_of_which_carried_tables_are_keyed_is_inside_the_bundle_seal(tmp_path: Path) -> None:
+    from fi.alk.harness import adopted_state
+    from fi.alk.harness.bundle_author_v2 import _files
+    from fi.alk.harness.process_preflight import PreflightError, _verify_digest, _verify_path_safety
+
+    _source, authoring, _contract = _chat_tools_build(tmp_path)
+    bundle = authoring / "environment-bundle"
+    manifest = load_bundle_v2(bundle)
+    # A sealed bundle's digest is over its manifest and every file it lists, as `_files` lists them.
+    assert seal_bundle_v2(manifest) == manifest.digest
+
+    def sealed_with(kind: str) -> str:
+        # Where a build writes it: beside the seed it describes.
+        adopted_state.write_shapes(bundle / "seed", {"orders": {"kind": kind}})
+        files = _files(bundle)
+        assert f"seed/{adopted_state.SHAPES_FILE}" in {record.path for record in files}
+        return seal_bundle_v2(manifest.model_copy(update={"files": files}))
+
+    keyed = sealed_with("keyed")
+
+    # Read back as rows instead of keyed by id: another bundle.
+    assert sealed_with("rows") != keyed
+    assert sealed_with("keyed") == keyed
+    assert keyed != manifest.digest
+
+    # Preflight holds a bundle to the files it lists: the record cannot be changed after the seal, nor left unlisted.
+    record =f"seed/{adopted_state.SHAPES_FILE}"
+    files = _files(bundle)
+    sealed = manifest.model_copy(update={"files": files})
+    sealed = sealed.model_copy(update={"digest": seal_bundle_v2(sealed)})
+    assert sealed.digest == keyed
+    assert _verify_digest(bundle, sealed) == files
+    _verify_path_safety(bundle, files)
+    adopted_state.write_shapes(bundle / "seed", {"orders": {"kind": "rows"}})
+    with pytest.raises(PreflightError) as changed:
+        _verify_digest(bundle, sealed)
+    assert (changed.value.code, changed.value.message) == ("bundle_file_changed", record)
+    with pytest.raises(PreflightError) as unlisted:
+        _verify_path_safety(bundle, [one for one in files if one.path != record])
+    assert (unlisted.value.code, unlisted.value.message) == ("bundle_file_unlisted", record)
+
+
+def _adopted_state_build(tmp_path: Path):
+    """A chat target whose world keeps its data in the agent's own state, built: one scenario settled in code, one
+    judged on the call alone, and one judged on the call whose setup writes a carried collection."""
+    from fi.alk.harness.catalogue import Catalogue, SubGoal, save_catalogue
+    from fi.alk.harness.folder import write_folder
+    from fi.alk.harness.scenario import Scenario
+
+    source = tmp_path / "chat-agent"
+    source.mkdir()
+    (source / "agent.py").write_text("print('agent')\n", encoding="utf-8")
+    (source / "customer_tools.py").write_text(
+        "def lookup_account(email):\n    return {'email': email}\n", encoding="utf-8"
+    )
+    authoring = tmp_path / "authoring"
+    authoring.mkdir()
+    contract = {
+        "modality": "chat",
+        "runtime": {
+            "language": "python",
+            "interface": {"kind": "openai_chat", "protocol": "openai", "include_tools": False},
+        },
+        "tools": [{"name": "lookup_account", "args": ["email"]}],
+        "tool_entrypoints": [_tool_entry("lookup_account")],
+    }
+    (authoring / "contract.json").write_text(json.dumps(contract), encoding="utf-8")
+    catalogue = Catalogue(
+        sub_goals=[
+            SubGoal(name="works", check="def check(world, calls):\n    return None\n"),
+            SubGoal(name="explained", judged="The agent explained its answer."),
+        ]
+    )
+    save_catalogue(catalogue, authoring)
+    for scenario in (
+        Scenario(name="one", instruction="Test one", sub_goals=["works"]),
+        Scenario(name="two", instruction="Test two", sub_goals=["explained"]),
+        Scenario(
+            name="three",
+            instruction="Test three",
+            sub_goals=["explained"],
+            setup_code="def setup(world):\n    world.put('orders', {'_id': 'NW-9', 'total': 2})\n",
+        ),
+    ):
+        write_folder(scenario, catalogue, authoring)
+    database = sqlite3.connect(authoring / "world.sqlite")
+    try:
+        database.execute("CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT)")
+        database.execute("INSERT INTO meta VALUES ('region', 'eu')")
+        database.commit()
+    finally:
+        database.close()
+    (authoring / "state.json").write_text(
+        json.dumps({"orders": {"NW-5003": {"total": 1}}, "tags": ["vip", 3]}), encoding="utf-8"
+    )
+    manifest = author_bundle_v2(
+        source=source,
+        job=_job(connector="http", scenario_count=3),
+        authoring=authoring,
+        output=authoring / "environment-bundle",
+    )
+    return authoring, manifest
+
+
+def test_a_bundle_built_from_an_adopted_state_folder_carries_the_state_and_leaves_out_what_it_cannot_grade(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness import adopted_state
+
+    authoring, manifest = _adopted_state_build(tmp_path)
+    bundle = authoring / "environment-bundle"
+
+    assert {"state.json", adopted_state.EXCLUDED_FILE} <= set(manifest.provenance.adopted_files)
+    left_out = {item.name: item for item in adopted_state.read_excluded(bundle, required=True)}
+    assert sorted(left_out) == ["one", "three"]
+    assert (left_out["one"].code, left_out["one"].checks) == (adopted_state.CHECK_UNSUPPORTED, ("works",))
+    assert (left_out["three"].code, left_out["three"].writes) == (adopted_state.WRITE_UNSUPPORTED, ("orders",))
+    # The state is in the seed, one row per record or value, with how each collection reads back beside it.
+    assert adopted_state.read_shapes(bundle / "seed") == {"orders": {"kind": "keyed"}, "tags": {"kind": "values"}}
+    seed = (bundle / "seed" / "world.sql").read_text(encoding="utf-8")
+    assert (
+        'CREATE TABLE IF NOT EXISTS "orders" ("_id" text PRIMARY KEY, "_ord" bigint NOT NULL, "doc" text);'
+        in seed
+    )
+    assert """INSERT INTO "orders" ("_id", "_ord", "doc") VALUES ('NW-5003', 0, '{"total":1}');""" in seed
+    assert """INSERT INTO "tags" ("_ord", "doc") VALUES (0, '"vip"');""" in seed
+    assert """INSERT INTO "tags" ("_ord", "doc") VALUES (1, '3');""" in seed
+    assert seed.index('CREATE TABLE IF NOT EXISTS "meta"') < seed.index('CREATE TABLE IF NOT EXISTS "orders"')
+    # Both records are sealed with the bundle.
+    assert seal_bundle_v2(manifest) == manifest.digest
+    assert {f"seed/{adopted_state.SHAPES_FILE}", adopted_state.EXCLUDED_FILE} <= {
+        record.path for record in manifest.files
+    }
+
+
+def test_a_reseal_of_a_sql_seeded_world_that_no_longer_keeps_its_state_is_refused_with_the_bundle_left_as_sealed(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness import adopted_state
+    from fi.alk.harness.bundle_author_v2 import AdoptedStateRejected
+
+    authoring, manifest = _adopted_state_build(tmp_path)
+    bundle = authoring / "environment-bundle"
+    assert (bundle / "seed" / "world.sql").is_file()
+    assert (bundle / adopted_state.EXCLUDED_FILE).is_file()
+    (authoring / "state.json").unlink()
+
+    # A reseal cannot take the carried collections out of a SQL seed: dropping only the exclusions would seal the
+    # scenarios left out for them as validated against a world that still carries them.
+    with pytest.raises(AdoptedStateRejected, match="build the environment again") as refused:
+        reseal_scenarios(authoring)
+
+    assert refused.value.code == adopted_state.INVALID
+    sealed = load_bundle_v2(bundle)
+    assert sealed.digest == manifest.digest
+    assert (bundle / adopted_state.EXCLUDED_FILE).is_file()
+    assert adopted_state.read_shapes(bundle / "seed") == {"orders": {"kind": "keyed"}, "tags": {"kind": "values"}}
+    assert sorted(item.name for item in adopted_state.read_excluded(bundle, required=True)) == ["one", "three"]
+
+
 @pytest.mark.parametrize("persisted", [False, True])
 def test_a_reseal_compiles_the_tool_a_contract_edit_adds(
     tmp_path: Path, persisted: bool
@@ -6558,6 +6999,93 @@ def test_source_transport_reseals_generated_scenarios_in_current_archive(
     manifest_path.write_text(json.dumps(tampered_manifest), encoding="utf-8")
     tampered = reseal(snapshot, _workspace_archive(authoring))
     assert tampered["error"]["code"] == "source_bundle_invalid"
+
+
+def test_source_transport_keeps_the_exclusion_record_a_reseal_writes_for_a_generated_scenario(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A world that keeps its data in the agent's own state says which scenarios it leaves out on every reseal; that
+    # record is not one of the bundle files a Studio reseal must leave as sealed.
+    from test_genuine_agent_source_scenarios import _reviewed_order_knowledge
+
+    from fi.alk.harness import adopted_state, source_grounding
+    from fi.alk.harness import bundle_author_v2 as authored_bundle
+    from fi.alk.harness.bundle_author_v2 import _files
+    from fi.alk.harness.catalogue import Catalogue
+    from fi.alk.harness.folder import read_folder, write_folder
+    from fi.alk.harness.hosted_conversation import _workspace_archive
+    from fi.alk.harness.scenario import Scenario
+    from fi.alk.studio import serialize_environment_snapshot
+
+    monkeypatch.setattr(source_grounding, "_harness_source_judge", lambda *_: (True, True, ""))
+    reviewed = _reviewed_order_knowledge("Tuesday", infer_schema=True)
+    snapshot = json.loads(serialize_environment_snapshot(reviewed))
+    generated = source_transport.execute_request(
+        json.dumps(
+            {
+                "version": source_transport.REQUEST_VERSION,
+                "operation": "generate_scenarios",
+                "snapshot": snapshot,
+                "requested_count": 3,
+                "environment_requirements": {"task": "Track an order"},
+            }
+        ).encode()
+    )["result"]
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "agent.py").write_text("print('ready')\n", encoding="utf-8")
+    authoring = _authoring(tmp_path)
+    inherited = read_folder(authoring, "one")
+    assert inherited is not None
+    write_folder(inherited, Catalogue(), authoring)
+    bundle = authoring / "environment-bundle"
+    author_bundle_v2(source=source, job=_job(connector="auto"), authoring=authoring, output=bundle)
+    assert not (bundle / adopted_state.EXCLUDED_FILE).exists()
+    natives = [Scenario.model_validate(item["native"]) for item in generated["scenarios"]]
+    for native in natives:
+        write_folder(native, Catalogue(), authoring)
+        (authoring / "scenarios" / native.name / "setup.py").unlink()
+        (authoring / "scenarios" / native.name / "ready.py").unlink()
+    left_out = adopted_state.Exclusion(
+        scenario_key=natives[0].scenario_key, name=natives[0].name, checks=(), writes=("orders",)
+    )
+    real_reseal = authored_bundle.reseal_scenarios
+
+    def reseal_leaving_one_out(root: Path, **options: object) -> str | None:
+        # What a reseal of such a world seals: the record of the generated scenario it leaves out, in the bundle.
+        real_reseal(root, **options)
+        sealed = root / "environment-bundle"
+        adopted_state.write_excluded(sealed, [left_out])
+        manifest = load_bundle_v2(sealed)
+        manifest = manifest.model_copy(update={"files": _files(sealed)})
+        manifest = manifest.model_copy(update={"digest": seal_bundle_v2(manifest)})
+        (sealed / "manifest.json").write_text(
+            json.dumps(manifest.model_dump(mode="json"), indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        )
+        return manifest.digest
+
+    monkeypatch.setattr(authored_bundle, "reseal_scenarios", reseal_leaving_one_out)
+
+    response = source_transport.execute_request(
+        json.dumps(
+            {
+                "version": source_transport.REQUEST_VERSION,
+                "operation": "reseal_scenarios",
+                "snapshot": snapshot,
+                "authoring_archive_base64": base64.b64encode(_workspace_archive(authoring)).decode(),
+                "mode": "existing_environment",
+                "generated_scenario_keys": [item.scenario_key for item in natives],
+            }
+        ).encode()
+    )
+
+    assert response["ok"], response
+    sealed = base64.b64decode(response["result"]["authoring_archive_base64"], validate=True)
+    with tarfile.open(fileobj=io.BytesIO(sealed), mode="r:gz") as contents:
+        record = json.load(contents.extractfile(f"environment-bundle/{adopted_state.EXCLUDED_FILE}"))
+        manifest = json.load(contents.extractfile("environment-bundle/manifest.json"))
+    assert record == {"scenarios": [left_out.document()]}
+    assert manifest["digest"] == response["result"]["bundle_digest"]
 
 
 def test_source_transport_reseals_strict_reviewed_build_archive(tmp_path: Path) -> None:

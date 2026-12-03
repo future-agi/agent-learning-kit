@@ -17,6 +17,7 @@ import threading
 from pathlib import Path, PurePosixPath
 from urllib.parse import urlsplit
 
+from . import adopted_state
 from .backends import SessionSpec, tool, tool_server
 from .backends.files import secret_text
 from .config import chosen_model
@@ -344,7 +345,12 @@ async def author_invariants(
         non_relational_store = store_kind in {"in_process", "none", "filesystem"}
         if is_data_free_conversation(contract) or non_relational_store:
             state = await asyncio.to_thread(world.state)
-            business_tables = {name for name in state if not is_harness_table(name)}
+            # The collections carried from the agent's own frozen state are that state, held as tables only so a
+            # hosted world can read it back: private application state, not business tables to review.
+            carried = adopted_state.carried_collections(authoring)
+            business_tables = {
+                name for name in state if not is_harness_table(name) and name not in carried
+            }
             if not business_tables:
                 evidence = {
                     "status": "not_applicable",
