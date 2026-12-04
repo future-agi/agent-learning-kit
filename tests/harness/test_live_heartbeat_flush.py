@@ -156,6 +156,7 @@ class RecordingTransport:
         self.reject_message_builder: Callable[[dict[str, Any]], str] | None = None
         self.queued_event_responses: list[ob.TransportResponse] = []
         self.on_event_request: Callable[[list[dict[str, Any]], float], None] | None = None
+        self.on_artifact_request: Callable[[str, bytes], None] | None = None
         self.active_event_requests: int = 0
         self.max_concurrent_event_requests: int = 0
         self.notify_event: asyncio.Event | None = None
@@ -233,9 +234,13 @@ class RecordingTransport:
 
         if "/artifacts/" in url and method == "PUT":
             digest = url.rstrip("/").rsplit("/", 1)[-1]
-            payload = data if isinstance(data, (bytes, bytearray)) else b"".join(data)
+            payload = bytes(
+                data if isinstance(data, (bytes, bytearray)) else b"".join(data)
+            )
+            if self.on_artifact_request is not None:
+                self.on_artifact_request(digest, payload)
             with self.lock:
-                self.artifacts[digest] = bytes(payload)
+                self.artifacts[digest] = payload
             self._notify()
             return ob.TransportResponse(201, {}, {})
 
@@ -301,6 +306,7 @@ def _build_adapter(
         transport,
         retry_policy=retry_policy,
         sleep=lambda _seconds: None,
+        now=monotonic_fn,
         channel_state=channel_state,
     )
     return he.OutboundAdapter(
@@ -1027,3 +1033,174 @@ def test_fencing_stops_background_loops_without_leaking_tasks(
     leaked = asyncio.run(exercise())
     assert adapter.is_fenced is True
     assert leaked == []
+
+
+def test_slow_foreground_flush_is_bounded_and_does_not_starve_periodic_turn_flush(
+    tmp_path: Path,
+) -> None:
+    clock = VirtualClock()
+    transport = RecordingTransport(clock=clock)
+    foreground_entered = threading.Event()
+    allow_foreground_timeout = threading.Event()
+    event_calls = 0
+
+    def on_request(_events: list[dict[str, Any]], timeout: float) -> None:
+        nonlocal event_calls
+        event_calls += 1
+        if event_calls == 1:
+            # Foreground scenario_started flush runs with a bounded timeout (<= 1.5 s, not 30 s).
+            assert timeout <= ob.DEFAULT_EVENT_FLUSH_INTERVAL_SECONDS
+            clock.advance(0.1)
+            foreground_entered.set()
+            assert allow_foreground_timeout.wait(timeout=2.0)
+            # Simulate the foreground HTTP request timing out right at its bounded deadline (t=1.7).
+            clock.advance(max(0.0, 1.7 - clock.monotonic()))
+            raise ob.TransportError("foreground flush timed out at bounded deadline")
+
+    transport.on_event_request = on_request
+    adapter = _build_adapter(
+        tmp_path,
+        transport,
+        clock=clock,
+        heartbeat_interval_seconds=None,
+        flush_interval_seconds=ob.DEFAULT_EVENT_FLUSH_INTERVAL_SECONDS,
+    )
+
+    async def exercise() -> tuple[float, float, list[asyncio.Task[Any]]]:
+        loop = asyncio.get_running_loop()
+        clock.bind(loop)
+        notify = asyncio.Event()
+        transport.bind_notify(loop, notify)
+        adapter.start_background_loops()
+        await clock.wait_until_waiter_count(1)
+
+        # At t=0.2, start a foreground scenario_started flush (passes deadline=None).
+        clock.advance(0.2)
+        foreground_task = asyncio.create_task(
+            adapter.scenario_started(
+                scenario_key="s1", world_index=0, scenario_attempt=1
+            )
+        )
+        await asyncio.to_thread(foreground_entered.wait, 2.0)
+        assert clock.monotonic() == pytest.approx(0.3)
+
+        # Append a new scenario_turn at t=0.3 while the foreground request is still in flight.
+        turn_appended_at = clock.monotonic()
+        await adapter.emit_event(
+            type_=ob.OutboundEventType.SCENARIO_TURN,
+            stage=HarnessStage.RUNNING,
+            payload=_sample_turn_payload("s1", turn=0),
+        )
+
+        # Periodic flush tick fires at t=1.5 while foreground still holds _flush_lock,
+        # then foreground times out at its bounded 1.5 s deadline (t=1.7), releasing locks
+        # without retrying past the deadline and retaining scenario_started in the spool.
+        await clock.step_to_next_deadline()
+        assert clock.monotonic() == pytest.approx(1.5)
+        await clock.wait_until_waiter_count(1)
+
+        allow_foreground_timeout.set()
+        await asyncio.wait_for(foreground_task, timeout=2.0)
+
+        # Periodic flusher immediately acquires the released lock and delivers BOTH the
+        # retained scenario_started and the turn appended at t=0.3 within <= 2.0 s.
+        await _wait_for_condition(
+            lambda: len(transport.event_records) == 2,
+            notify,
+        )
+        delivered_at = transport.event_batch_delivered_at[-1]
+        await adapter.stop_background_loops()
+        leaked = [
+            task
+            for task in asyncio.all_tasks()
+            if task.get_name().startswith("alk-outbound-") and not task.done()
+        ]
+        return turn_appended_at, delivered_at, leaked
+
+    appended_at, delivered_at, leaked_tasks = asyncio.run(exercise())
+    assert leaked_tasks == []
+    assert [record["type"] for record in transport.event_records] == [
+        "scenario_started",
+        "scenario_turn",
+    ]
+    assert delivered_at - appended_at <= 2.0
+    assert all(
+        timeout <= ob.DEFAULT_EVENT_FLUSH_INTERVAL_SECONDS
+        for timeout in transport.recorded_timeouts
+    )
+
+
+def test_slow_diagnostic_artifact_upload_never_blocks_subsequent_event_flushes(
+    tmp_path: Path,
+) -> None:
+    clock = VirtualClock()
+    transport = RecordingTransport(clock=clock)
+    transport.reject_event_types = {"heartbeat"}
+    artifact_upload_started = threading.Event()
+    allow_artifact_upload_finish = threading.Event()
+
+    def on_artifact(_digest: str, _payload: bytes) -> None:
+        artifact_upload_started.set()
+        assert allow_artifact_upload_finish.wait(timeout=2.0)
+
+    transport.on_artifact_request = on_artifact
+    adapter = _build_adapter(
+        tmp_path,
+        transport,
+        clock=clock,
+        heartbeat_interval_seconds=ob.DEFAULT_HEARTBEAT_INTERVAL_SECONDS,
+        flush_interval_seconds=ob.DEFAULT_EVENT_FLUSH_INTERVAL_SECONDS,
+    )
+
+    async def exercise() -> tuple[float, float, list[asyncio.Task[Any]]]:
+        loop = asyncio.get_running_loop()
+        clock.bind(loop)
+        notify = asyncio.Event()
+        transport.bind_notify(loop, notify)
+        adapter.start_background_loops()
+        await clock.wait_until_waiter_count(2)
+
+        # Advance to the t=5.0 heartbeat -> rejected -> triggers diagnostic LOG artifact upload.
+        while clock.monotonic() < 5.0:
+            await clock.step_to_next_deadline()
+        await asyncio.to_thread(artifact_upload_started.wait, 2.0)
+        assert transport.artifacts == {}
+
+        # While the artifact endpoint is completely stalled, append a scenario_turn at t=5.1
+        # and verify the periodic flusher delivers it on the next tick (t=6.0) without waiting
+        # for the slow diagnostic artifact upload!
+        clock.advance(0.1)
+        turn_appended_at = clock.monotonic()
+        await adapter.emit_event(
+            type_=ob.OutboundEventType.SCENARIO_TURN,
+            stage=HarnessStage.RUNNING,
+            payload=_sample_turn_payload("s1", turn=0),
+        )
+        await clock.wait_until_waiter_count(2)
+        await clock.step_to_next_deadline()
+        await _wait_for_condition(
+            lambda: any(r["type"] == "scenario_turn" for r in transport.event_records),
+            notify,
+        )
+        turn_delivered_at = transport.event_batch_delivered_at[-1]
+        # Artifact upload is STILL blocked while the event flush already succeeded!
+        assert transport.artifacts == {}
+
+        # Unblock artifact upload and drain cleanly; no tasks leak.
+        allow_artifact_upload_finish.set()
+        await _wait_for_condition(lambda: len(transport.artifacts) >= 1, notify)
+        await adapter.stop_background_loops()
+        await adapter.flush_pending_rejected_artifacts()
+        leaked = [
+            task
+            for task in asyncio.all_tasks()
+            if task.get_name().startswith("alk-outbound-") and not task.done()
+        ]
+        return turn_appended_at, turn_delivered_at, leaked
+
+    appended_at, delivered_at, leaked_tasks = asyncio.run(exercise())
+    assert leaked_tasks == []
+    assert delivered_at == pytest.approx(6.0)
+    assert delivered_at - appended_at == pytest.approx(0.9)
+    assert delivered_at - appended_at <= 2.0
+    assert len(transport.artifacts) == 1

@@ -3661,6 +3661,7 @@ class ArtifactsClient:
         retry_policy: RetryPolicy | None = None,
         sleep: Callable[[float], None] = time.sleep,
         rng: Callable[[], float] = random.random,
+        now: Callable[[], float] = time.monotonic,
         chunk_threshold_bytes: int = ARTIFACT_CHUNKED_UPLOAD_THRESHOLD_BYTES,
         chunk_size_bytes: int = 8 * 1024 * 1024,
         channel_state: ChannelState | None = None,
@@ -3670,6 +3671,7 @@ class ArtifactsClient:
         self._retry_policy = retry_policy or RetryPolicy()
         self._sleep = sleep
         self._rng = rng
+        self._now = now
         self._chunk_threshold_bytes = chunk_threshold_bytes
         self._chunk_size_bytes = chunk_size_bytes
         self._channel_state = channel_state or ChannelState()
@@ -3747,6 +3749,7 @@ class ArtifactsClient:
                     retry_policy=self._retry_policy,
                     sleep=self._sleep,
                     rng=self._rng,
+                    now=self._now,
                     deadline=deadline,
                 )
             except (HostedFencedError, HostedChannelFailedError) as exc:
@@ -3793,6 +3796,7 @@ class ArtifactsClient:
                 retry_policy=self._retry_policy,
                 sleep=self._sleep,
                 rng=self._rng,
+                now=self._now,
                 deadline=deadline,
             )
         except (HostedFencedError, HostedChannelFailedError) as exc:

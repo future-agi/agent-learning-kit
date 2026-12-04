@@ -1322,6 +1322,8 @@ class OutboundAdapter:
         self._flush_requested: asyncio.Event | None = None
         self._has_periodic_flush_loop = False
         self._background_tasks: list[asyncio.Task[None]] = []
+        self._pending_rejected_artifacts: list[bytes] = []
+        self._diagnostic_upload_task: asyncio.Task[None] | None = None
         self._active_scenarios: set[str] = set()
         self._completed_scenarios: set[str] = set()
         self._seen_started_scenarios: set[str] = set()
@@ -1606,12 +1608,60 @@ class OutboundAdapter:
                 )
             )
 
+    def _ensure_diagnostic_upload_task(self) -> None:
+        if (
+            self._diagnostic_upload_task is not None
+            and not self._diagnostic_upload_task.done()
+        ):
+            return
+        self._diagnostic_upload_task = asyncio.create_task(
+            self._drain_pending_rejected_artifacts_background(),
+            name="alk-outbound-diagnostics",
+        )
+
+    async def _drain_pending_rejected_artifacts_background(self) -> None:
+        while self._pending_rejected_artifacts and not self._should_stop_loops():
+            body = self._pending_rejected_artifacts.pop(0)
+            try:
+                await self.upload_artifact(
+                    body,
+                    kind=ob.ArtifactKind.LOG,
+                    deadline=self.best_effort_deadline(),
+                )
+            except asyncio.CancelledError:
+                self._pending_rejected_artifacts.insert(0, body)
+                raise
+            except Exception:
+                logger.warning(
+                    "outbound rejected-event diagnostic upload failed",
+                    exc_info=True,
+                )
+
+    async def flush_pending_rejected_artifacts(
+        self, *, deadline: float | None = None
+    ) -> None:
+        while self._pending_rejected_artifacts and not self.is_fenced:
+            if deadline is not None and self._monotonic_clock() >= deadline:
+                break
+            body = self._pending_rejected_artifacts.pop(0)
+            await self.upload_artifact(
+                body,
+                kind=ob.ArtifactKind.LOG,
+                deadline=deadline,
+            )
+
     async def stop_background_loops(self, *, grace_seconds: float = 2.0) -> None:
         tasks = list(self._background_tasks)
         self._background_tasks.clear()
+        diagnostic_task = self._diagnostic_upload_task
+        self._diagnostic_upload_task = None
         self._has_periodic_flush_loop = False
         if self._stop_event is not None:
             self._stop_event.set()
+        if diagnostic_task is not None:
+            if not diagnostic_task.done():
+                diagnostic_task.cancel()
+            await asyncio.gather(diagnostic_task, return_exceptions=True)
         if not tasks:
             return
         done, pending = await asyncio.wait(tasks, timeout=grace_seconds)
@@ -1635,6 +1685,22 @@ class OutboundAdapter:
         if flush_window_deadline is not None:
             return min(tick_deadline, flush_window_deadline)
         return tick_deadline
+
+    def _live_flush_deadline(self) -> float:
+        budget = (
+            self._flush_interval_seconds
+            if self._flush_interval_seconds is not None
+            and self._flush_interval_seconds > 0
+            else ob.DEFAULT_EVENT_FLUSH_INTERVAL_SECONDS
+        )
+        return self._tick_deadline(budget)
+
+    def _resolve_flush_deadline(self, deadline: float | None) -> float | None:
+        if deadline is not None:
+            return deadline
+        if self._terminal_emitted:
+            return self.deadline()
+        return self._live_flush_deadline()
 
     async def _heartbeat_loop(self) -> None:
         assert self._heartbeat_interval_seconds is not None
@@ -1713,13 +1779,17 @@ class OutboundAdapter:
     async def _flush_through_sequence(
         self, target_sequence: int, *, deadline: float | None = None
     ) -> None:
+        effective_deadline = self._resolve_flush_deadline(deadline)
         while not self.is_fenced and self._channel_failed_error is None:
             before = self._spool.watermark()
             if before >= target_sequence or not self._spool.pending_since_watermark():
                 break
-            if deadline is not None and self._monotonic_clock() >= deadline:
+            if (
+                effective_deadline is not None
+                and self._monotonic_clock() >= effective_deadline
+            ):
                 break
-            await self.aflush_events(deadline=deadline)
+            await self.aflush_events(deadline=effective_deadline)
             if self.is_fenced or self._channel_failed_error is not None:
                 break
             if self._spool.watermark() == before:
@@ -1846,27 +1916,36 @@ class OutboundAdapter:
     def flush_events(
         self, *, deadline: float | None = None
     ) -> ob.EventsFlushResult | None:
-        if deadline is None:
+        effective_deadline = self._resolve_flush_deadline(deadline)
+        if effective_deadline is None:
             acquired = self._sync_flush_lock.acquire()
         else:
-            remaining = deadline - self._monotonic_clock()
+            remaining = effective_deadline - self._monotonic_clock()
             if remaining <= 0:
                 return None
             acquired = self._sync_flush_lock.acquire(timeout=remaining)
         if not acquired:
             return None
         try:
-            if deadline is not None and self._monotonic_clock() >= deadline:
+            if (
+                effective_deadline is not None
+                and self._monotonic_clock() >= effective_deadline
+            ):
                 return None
-            return self._guarded(lambda: self._events.flush(deadline=deadline))
+            return self._guarded(
+                lambda: self._events.flush(deadline=effective_deadline)
+            )
         finally:
             self._sync_flush_lock.release()
 
     async def aflush_events(self, *, deadline: float | None = None) -> None:
-        if not await self._acquire_flush_lock(deadline):
+        effective_deadline = self._resolve_flush_deadline(deadline)
+        if not await self._acquire_flush_lock(effective_deadline):
             return
         try:
-            result = await asyncio.to_thread(self.flush_events, deadline=deadline)
+            result = await asyncio.to_thread(
+                self.flush_events, deadline=effective_deadline
+            )
         finally:
             self._flush_lock.release()
         if self._should_stop_loops() and self._stop_event is not None:
@@ -1926,7 +2005,17 @@ class OutboundAdapter:
                 message=rejection_message,
             )
             if sanitized_body is not None:
-                await self.upload_artifact(sanitized_body, kind=ob.ArtifactKind.LOG)
+                if self._background_tasks:
+                    # Keep diagnostic artifact uploads off the periodic event-delivery
+                    # critical path so a slow artifact endpoint cannot delay turns/heartbeats.
+                    self._pending_rejected_artifacts.append(sanitized_body)
+                    self._ensure_diagnostic_upload_task()
+                else:
+                    await self.upload_artifact(
+                        sanitized_body,
+                        kind=ob.ArtifactKind.LOG,
+                        deadline=effective_deadline,
+                    )
 
     # -- OutboundPort (hosted_scheduler.py) ----------------------------------------------------
 
@@ -2466,6 +2555,9 @@ class OutboundAdapter:
                 deadline is not None and self._monotonic_clock() >= deadline
             ):
                 break
+        await self.flush_pending_rejected_artifacts(
+            deadline=self.best_effort_deadline() or deadline
+        )
         await self.push_manifest(complete=complete, deadline=deadline)
         return self.is_fenced
 
@@ -2824,7 +2916,11 @@ async def run_job(
         capabilities, transport, retry_policy=retry_policy, channel_state=channel_state
     )
     artifacts_client = ob.ArtifactsClient(
-        capabilities, transport, retry_policy=retry_policy, channel_state=channel_state
+        capabilities,
+        transport,
+        retry_policy=retry_policy,
+        now=deps.monotonic_clock,
+        channel_state=channel_state,
     )
     scenarios_client = deps.build_scenarios_client(
         capabilities, transport, channel_state
