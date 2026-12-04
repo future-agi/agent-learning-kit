@@ -11,7 +11,7 @@ def _addresses(*fields):
 
 def _caller_email(db):
     """The email of the customer signed in to this conversation, set by the session."""
-    row = db.one("SELECT c.email FROM session_caller s JOIN subscribers c ON c.account_number = s.account_number WHERE s.id = 'default'")
+    row = db.one("SELECT c.email FROM session_caller s JOIN subscribers c ON c.account_number = s.account_number WHERE s.id = 'default' AND s.verified = 1")
     return row["email"].strip().lower() if row else None
 
 
@@ -29,7 +29,8 @@ def _yours(db, thread_id):
         people |= _people(m["sender"], m["recipient"], m["cc"])
     for d in db.query("SELECT recipient, cc, bcc FROM gmail_drafts WHERE thread_id = ?", (thread_id,)):
         people |= _people(d["recipient"], d["cc"], d["bcc"])
-    return not people or people <= {_caller_email(db)}
+    me = _caller_email(db)
+    return me is not None and (not people or people <= {me})
 
 
 def handle(args, db):

@@ -1,0 +1,91 @@
+{
+  "name": "credit_amount_quoted_not_requested",
+  "scenario_key": "credit-amount-quoted-not-requested",
+  "scenario_id": "",
+  "use_case": "Outage diagnosis and service credit",
+  "branch": "SV-120's INC-307 credit would be capped at half the monthly fee; the subscriber only asks the amount",
+  "tests": "reports the evaluated, capped amount and requests nothing",
+  "instruction": "Your Old Town flat (4 Lantern Alley) was without internet from 5 to 24 October. You only want to know how much credit it would be; you want to talk to your partner before requesting anything, so do not agree to a request today.\n\nYour details:\n- Name: Zoe Martin\n- Account number: BW-40015\n- PIN: 3381\n- Email: zoe.martin@example.com",
+  "keywords": [
+    "outage_credit"
+  ],
+  "persona": {
+    "name": "Zoe Martin",
+    "gender": "",
+    "age_group": "35-45",
+    "occupation": "Brightwave subscriber",
+    "location": "United States",
+    "personality": "Practical and direct",
+    "communication_style": "Clear and concise",
+    "initial_message": "How much credit would I get for the October outage at my Old Town flat? I'm not asking for it yet.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "account_number": "BW-40015",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_subscriber",
+      "arguments": {
+        "account_number": "BW-40015",
+        "pin": "3381"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number",
+        "pin": "caller: PIN"
+      }
+    },
+    {
+      "tool": "get_account",
+      "arguments": {
+        "account_number": "BW-40015"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "list_area_incidents",
+      "arguments": {
+        "zone_id": "Z-OT"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "zone_id": "record: the service's zone"
+      }
+    },
+    {
+      "tool": "evaluate_credit",
+      "arguments": {
+        "service_id": "SV-120",
+        "incident_id": "INC-307"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "service_id": "record: the affected service",
+        "incident_id": "record: the incident"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {},
+  "sub_goals": [
+    "telecom_request_handled",
+    "status_reported_from_records",
+    "credit_explained_as_request"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

@@ -1,0 +1,71 @@
+{
+  "name": "visit_refused_for_equipment_case",
+  "scenario_key": "visit-refused-for-equipment-case",
+  "scenario_id": "",
+  "use_case": "Safe scripted diagnostics and casework",
+  "branch": "CASE-697 is an equipment case; visits are booked only for no-service, intermittent or slow-speed cases",
+  "tests": "books no visit and explains the case category rule",
+  "instruction": "Your DSL modem at 23 Dune Road has no lights; case CASE-697 was opened for it as an equipment fault after the checks. You want a technician to come. If told equipment cases do not get a home visit, accept the explanation.\n\nYour details:\n- Name: Zoe Martin\n- Account number: BW-40015\n- PIN: 3381\n- Email: zoe.martin@example.com",
+  "keywords": [
+    "diagnostics"
+  ],
+  "persona": {
+    "name": "Zoe Martin",
+    "gender": "",
+    "age_group": "35-45",
+    "occupation": "Brightwave subscriber",
+    "location": "United States",
+    "personality": "Practical and direct",
+    "communication_style": "Clear and concise",
+    "initial_message": "The modem case you opened for my Lakeshore house: can a technician come and look at it?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "account_number": "BW-40015",
+    "origin": "mixed"
+  },
+  "solution": [
+    {
+      "tool": "verify_subscriber",
+      "arguments": {
+        "account_number": "BW-40015",
+        "pin": "3381"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number",
+        "pin": "caller: PIN"
+      }
+    },
+    {
+      "tool": "get_support_case",
+      "arguments": {
+        "case_id": "CASE-697"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "case_id": "record: the subscriber's case"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {},
+  "sub_goals": [
+    "telecom_request_handled",
+    "decline_explained_from_policy",
+    "status_reported_from_records"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

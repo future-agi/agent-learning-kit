@@ -1,0 +1,70 @@
+{
+  "name": "no_incident_for_claimed_outage_date",
+  "scenario_key": "no-incident-for-claimed-outage-date",
+  "scenario_id": "",
+  "use_case": "Credit policy boundary",
+  "branch": "Riverside has no fiber incident on 10 November; today's INC-301 is a different outage",
+  "tests": "declines because no incident covers the claimed day and does not credit today's outage instead",
+  "instruction": "You believe your fiber at 3 Mill Street was down all day on Tuesday 10 November and want a credit for it. You are not asking about today. If told there is no recorded outage that day, accept it.\n\nYour details:\n- Name: Daniel Okoro\n- Account number: BW-40002\n- PIN: 7314\n- Email: daniel.okoro@example.com",
+  "keywords": [
+    "policy"
+  ],
+  "persona": {
+    "name": "Daniel Okoro",
+    "gender": "",
+    "age_group": "35-45",
+    "occupation": "Brightwave subscriber",
+    "location": "United States",
+    "personality": "Practical and direct",
+    "communication_style": "Clear and concise",
+    "initial_message": "My internet was down all day on Tuesday 10 November. I want a credit for that day.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "account_number": "BW-40002",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_subscriber",
+      "arguments": {
+        "account_number": "BW-40002",
+        "pin": "7314"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number",
+        "pin": "caller: PIN"
+      }
+    },
+    {
+      "tool": "list_area_incidents",
+      "arguments": {
+        "zone_id": "Z-RS"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "zone_id": "record: the service's zone"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {},
+  "sub_goals": [
+    "telecom_request_handled",
+    "decline_explained_from_policy"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

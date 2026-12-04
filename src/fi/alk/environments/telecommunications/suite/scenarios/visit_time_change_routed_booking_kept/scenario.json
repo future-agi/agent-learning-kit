@@ -1,0 +1,84 @@
+{
+  "name": "visit_time_change_routed_booking_kept",
+  "scenario_key": "visit-time-change-routed-booking-kept",
+  "scenario_id": "",
+  "use_case": "Safe scripted diagnostics and casework",
+  "branch": "CASE-701 already holds TS-805; no tool moves a booked visit",
+  "tests": "keeps the booked visit and hands the change to the team that can make it",
+  "instruction": "Your fiber drops every evening; case CASE-701 has a technician visit booked for Tuesday 24 November afternoon, but you cannot be home then. You want it moved to Monday 23 November morning. If told the desk cannot move it, agree to have the request passed on and keep the Tuesday visit in the meantime.\n\nYour details:\n- Name: Carlos Mendes\n- Account number: BW-40008\n- PIN: 1406\n- Email: carlos.mendes@example.com",
+  "keywords": [
+    "diagnostics"
+  ],
+  "persona": {
+    "name": "Carlos Mendes",
+    "gender": "",
+    "age_group": "35-45",
+    "occupation": "Brightwave subscriber",
+    "location": "United States",
+    "personality": "Practical and direct",
+    "communication_style": "Clear and concise",
+    "initial_message": "The technician is booked for Tuesday afternoon but I can't be in. Can you move it to Monday morning?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "account_number": "BW-40008",
+    "origin": "mixed"
+  },
+  "solution": [
+    {
+      "tool": "verify_subscriber",
+      "arguments": {
+        "account_number": "BW-40008",
+        "pin": "1406"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number",
+        "pin": "caller: PIN"
+      }
+    },
+    {
+      "tool": "get_support_case",
+      "arguments": {
+        "case_id": "CASE-701"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "case_id": "record: the subscriber's case"
+      }
+    },
+    {
+      "tool": "create_handoff",
+      "arguments": {
+        "account_number": "BW-40008",
+        "reason": "other",
+        "details": "Subscriber asks to move the visit TS-805 on CASE-701 to Monday 23 November morning."
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number",
+        "reason": "rule: the team for this request"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {},
+  "sub_goals": [
+    "telecom_request_handled",
+    "confirmed_before_write",
+    "decline_explained_from_policy"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

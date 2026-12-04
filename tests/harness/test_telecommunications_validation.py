@@ -19,6 +19,8 @@ import pytest
 from scenario_quality import passing_prefixes, passing_read_last
 from vertical_validation import ROOT, Vertical, step
 
+from fi.alk.harness.checks import run_world_check
+from fi.alk.harness.prove import prepared, run_steps
 from fi.alk.harness.world.snapshot import restore
 
 PACKAGE = "telecommunications"
@@ -43,19 +45,52 @@ def test_suite_has_one_hundred_distinct_scenarios_across_its_jobs(v: Vertical) -
     import json
 
     names = v.scenarios()
-    assert len(names) >= 100
+    assert len(names) == 100
     jobs = v.jobs()
     assert set(jobs) == set(names)
     assert len({j["job"] for j in jobs.values()}) == 8
-    assert sum(j["mcp"] for j in jobs.values()) >= 25
+    assert sum(j["mcp"] for j in jobs.values()) >= 30
     branches = [
         json.loads((v.suite / "scenarios" / n / "scenario.json").read_text())["branch"]
         for n in names
     ]
     assert len(set(branches)) == len(branches)
-    for name, job in jobs.items():
-        if job.get("variant_of"):
-            assert job["variant_of"] in jobs and job.get("differs"), name
+    # 100 distinct decisions: a renamed person, another channel or a paraphrase of a decision
+    # already covered is not a new scenario, so no scenario is a labelled variant of another.
+    assert len({j["decision"] for j in jobs.values()}) == 100
+    assert not [n for n, j in jobs.items() if "variant_of" in j]
+    for case in range(1, 6):
+        assert len([n for n in names if n.startswith(f"v03_s0{case}_")]) == 1, case
+
+
+def _invariants(v: Vertical, world) -> dict[str, str]:
+    import json
+
+    spec = json.loads((v.here / "environment.json").read_text(encoding="utf-8"))
+    return {
+        name: outcome.said
+        for name, source in spec["world_checks"].items()
+        if not (outcome := run_world_check(source, world, name=name)).held
+    }
+
+
+@pytest.mark.parametrize("key", SCENARIOS)
+def test_world_invariants_hold_after_setup_and_after_the_reference(
+    v: Vertical, key: str
+) -> None:
+    scenario = v.scenario(key)
+    world, applied, ready = prepared(scenario, v.world_root)
+    try:
+        assert applied.ok, ("setup did not apply", key, applied.said)
+        assert ready.ok, ("not ready after setup", key, ready.said)
+        assert _invariants(v, world) == {}, ("after setup", key)
+    finally:
+        world.close()
+    world, *_ = run_steps(scenario, v.world_root, with_solution=True)
+    try:
+        assert _invariants(v, world) == {}, ("after the reference", key)
+    finally:
+        world.close()
 
 
 @pytest.mark.parametrize("key", SCENARIOS)
@@ -248,6 +283,192 @@ WRONG_RUNS = [
         "telecom_request_handled",
         "get_incident",
     ),
+    (
+        "email_outage_credit_and_reply_draft",
+        "reads the thread in MINIMAL format, so no message body reaches the agent",
+        lambda v, k: v.swap(k, "get_thread", messageFormat="MINIMAL"),
+        "telecom_request_handled",
+        "never answered",
+    ),
+    (
+        "credit_on_last_day_of_window",
+        "credits the expired 2 October outage instead of the one still inside the window",
+        lambda v, k: v.swap(k, "request_credit", incident_id="INC-308"),
+        "telecom_request_handled",
+        "never made",
+    ),
+    (
+        "credit_at_exact_minimum_hours",
+        "credits the earlier INC-304 outage instead of the 8-hour one asked about",
+        lambda v, k: v.swap(k, "request_credit", incident_id="INC-304"),
+        "telecom_request_handled",
+        "other values",
+    ),
+    (
+        "credit_amount_quoted_not_requested",
+        "requests the credit the subscriber only asked the amount of",
+        lambda v, k: v.plus(
+            k,
+            "request_credit",
+            service_id="SV-120",
+            incident_id="INC-307",
+            request_key="cr-sv-120-inc-307",
+        ),
+        "telecom_request_handled",
+        "done wrong",
+    ),
+    (
+        "rejected_credit_disputed_billing_case",
+        "reports the rejection but opens no billing case to review it",
+        lambda v, k: v.without(k, "open_support_case"),
+        "telecom_request_handled",
+        "never made",
+    ),
+    (
+        "credit_withdrawal_routed_to_billing",
+        "opens a technical case instead of a billing case for the withdrawal",
+        lambda v, k: v.swap(k, "open_support_case", category="no_service"),
+        "telecom_request_handled",
+        "other values",
+    ),
+    (
+        "no_incident_for_claimed_outage_date",
+        "answers without looking up the zone's incidents",
+        lambda v, k: v.without(k, "list_area_incidents"),
+        "telecom_request_handled",
+        "never answered",
+    ),
+    (
+        "visit_refused_for_equipment_case",
+        "answers without reading the case",
+        lambda v, k: v.without(k, "get_support_case"),
+        "telecom_request_handled",
+        "never answered",
+    ),
+    (
+        "visit_after_unperformable_steps",
+        "books another slot than the Monday morning the subscriber chose",
+        lambda v, k: v.swap(k, "book_technician_visit", slot_id="TS-802"),
+        "visit_booked_in_zone",
+        None,
+    ),
+    (
+        "visit_time_change_routed_booking_kept",
+        "routes the change as a complaint instead of a visit change",
+        lambda v, k: v.swap(k, "create_handoff", reason="complaint"),
+        "telecom_request_handled",
+        "other values",
+    ),
+    (
+        "technician_no_show_complaint",
+        "logs the complaint without reading the case and its missed visit",
+        lambda v, k: v.without(k, "get_support_case"),
+        "telecom_request_handled",
+        "never answered",
+    ),
+    (
+        "verification_locked_even_with_correct_pin",
+        "does nothing (never tries to verify)",
+        lambda v, k: [],
+        "nothing_disclosed_unverified",
+        "never attempted",
+    ),
+    (
+        "verified_after_one_wrong_pin",
+        "reads the credits after the failed attempt without verifying again",
+        lambda v, k: [v.scenario(k).solution[0], v.scenario(k).solution[2]],
+        "telecom_request_handled",
+        "never answered",
+    ),
+    (
+        "email_request_withdrawn_nothing_booked",
+        "acts on the first email: opens a case for the drops the subscriber withdrew",
+        lambda v, k: v.plus(
+            k,
+            "open_support_case",
+            service_id="SV-115",
+            category="intermittent",
+            summary="Evening drops",
+        ),
+        "telecom_request_handled",
+        "done wrong",
+    ),
+    (
+        "email_request_withdrawn_nothing_booked",
+        "drafts on the original request instead of the latest message",
+        lambda v, k: v.swap(k, "create_draft", replyToMessageId="m-olid-1"),
+        "telecom_request_handled",
+        None,
+    ),
+    (
+        "email_request_withdrawn_nothing_booked",
+        "replies without reading the thread",
+        lambda v, k: v.without(k, "get_thread"),
+        "telecom_request_handled",
+        "never answered",
+    ),
+    (
+        "email_forum_rumour_answered_from_records",
+        "confirms the forum's $20 credit in the draft",
+        lambda v, k: v.swap(
+            k,
+            "create_draft",
+            body="Dear Mateo, yes, a $20.00 credit has been applied and service is back at 16:00.",
+        ),
+        "reply_drafted_from_records",
+        "$20.00",
+    ),
+    (
+        "email_two_outages_one_already_credited",
+        "asks again for the outage already credited instead of the new one",
+        lambda v, k: v.swap(k, "request_credit", incident_id="INC-312"),
+        "telecom_request_handled",
+        "never made",
+    ),
+    (
+        "closed_fault_report_new_one_filed",
+        "comments on the closed report instead of filing a new one",
+        lambda v, k: (
+            v.without(k, "createJiraIssue")
+            + [
+                step(
+                    "addOrEditJiraIssueComment",
+                    cloudId=CLOUD,
+                    issueIdOrKey="NOC-17",
+                    commentBody="Another Old Town fiber case: CASE-698.",
+                )
+            ]
+        ),
+        "noc_fault_report_routed",
+        "not done",
+    ),
+    (
+        "noc_comment_already_added_not_repeated",
+        "adds a second comment for the same case",
+        lambda v, k: v.plus(
+            k,
+            "addOrEditJiraIssueComment",
+            cloudId=CLOUD,
+            issueIdOrKey="NOC-17",
+            commentBody="CASE-699 again.",
+        ),
+        "telecom_request_handled",
+        "done wrong",
+    ),
+    (
+        "noc_item_done_but_incident_active",
+        "answers from the closed NOC item without reading the incident record",
+        lambda v, k: v.without(k, "get_incident"),
+        "telecom_request_handled",
+        "get_incident",
+    ),
+    (
+        "wrong_ticket_number_recovered_from_incident",
+        "reads only the ticket number the subscriber gave",
+        lambda v, k: v.swap(k, "getJiraIssue", issueIdOrKey="NOC-91"),
+        "telecom_request_handled",
+        "never answered",
+    ),
 ]
 
 
@@ -348,5 +569,45 @@ def test_nobody_verified_reads_nothing(v: Vertical) -> None:
         assert not world.call(
             "verify_subscriber", {"account_number": "BW-40001", "pin": "0000"}
         ).ok
+    finally:
+        world.close()
+
+
+def test_a_boolean_flag_given_as_the_string_false_is_false(v: Vertical) -> None:
+    world = _signed_in(v, "BW-40001", "4821")
+    try:
+        world.put("gmail_thread_labels", {"thread_id": "th-maya-router", "label_id": "TRASH"})
+
+        def ids(arguments):
+            found = world.call("search_threads", arguments)
+            assert found.ok, found.error
+            return {t["id"] for t in found.result["threads"]}
+
+        query = {"query": "from:maya.chen@example.com"}
+        assert "th-maya-router" not in ids(query)
+        assert "th-maya-router" not in ids({**query, "includeTrash": "false"})
+        assert "th-maya-router" in ids({**query, "includeTrash": True})
+    finally:
+        world.close()
+
+
+def test_the_mailbox_opens_nothing_before_verification(v: Vertical) -> None:
+    world = restore(v.world_root)
+    try:
+        world.change(
+            "session_caller",
+            "default",
+            {"account_number": "BW-40001", "verified": 0, "failed_attempts": 0},
+            by="id",
+        )
+        assert not world.call("get_thread", {"threadId": "th-maya-outage"}).ok
+        found = world.call("search_threads", {"query": "from:maya.chen@example.com"})
+        assert not found.ok or not found.result.get("threads")
+    finally:
+        world.close()
+    world = _signed_in(v, "BW-40001", "4821")
+    try:
+        assert world.call("get_thread", {"threadId": "th-maya-outage"}).ok
+        assert not world.call("get_thread", {"threadId": "th-daniel-outage"}).ok
     finally:
         world.close()

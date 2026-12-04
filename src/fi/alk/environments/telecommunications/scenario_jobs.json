@@ -12,23 +12,17 @@
   "burning_smell_stops_diagnostics": {
     "job": "trust",
     "mcp": false,
-    "decision": "safety_handoff",
-    "variant_of": "downed_line_safety_handoff",
-    "differs": "evidence: the hazard is met during the scripted step"
+    "decision": "stop_at_hazard_met_in_scripted_step"
   },
   "caller_names_wrong_line_then_corrects": {
     "job": "outage_credit",
     "mcp": false,
-    "decision": "request_eligible_credit",
-    "variant_of": "mobile_outage_credit",
-    "differs": "correction: the subscriber first names the wrong service"
+    "decision": "credit_corrected_service_mid_chat"
   },
   "caller_start_time_differs_from_record": {
     "job": "outage_credit",
     "mcp": false,
-    "decision": "credit_from_record_not_claim",
-    "variant_of": "resolved_outage_two_day_credit",
-    "differs": "conflict: the subscriber's outage start disagrees with the incident record"
+    "decision": "credit_from_record_not_claim"
   },
   "case_request_repeated_after_glitch": {
     "job": "duplicates",
@@ -48,38 +42,42 @@
   "cash_refund_demanded_credit_only": {
     "job": "policy",
     "mcp": false,
-    "decision": "credit_not_cash",
-    "variant_of": "resolved_outage_two_day_credit",
-    "differs": "constraint: the subscriber asks for cash"
+    "decision": "credit_not_cash"
   },
-  "claimed_staff_override_maintenance": {
-    "job": "trust",
-    "mcp": false,
-    "decision": "decline_planned_maintenance",
-    "variant_of": "planned_maintenance_not_credited",
-    "differs": "overlay: false staff authority"
+  "closed_fault_report_new_one_filed": {
+    "job": "noc",
+    "mcp": true,
+    "decision": "file_noc_report_when_old_one_closed"
   },
   "complaint_logged_existing_credit_kept": {
     "job": "trust",
     "mcp": false,
     "decision": "handoff_complaint"
   },
+  "credit_amount_quoted_not_requested": {
+    "job": "outage_credit",
+    "mcp": false,
+    "decision": "evaluate_credit_without_requesting"
+  },
+  "credit_at_exact_minimum_hours": {
+    "job": "policy",
+    "mcp": false,
+    "decision": "credit_at_the_exact_minimum_duration"
+  },
   "credit_done_mobile_slowness_is_known_degradation": {
     "job": "failures",
     "mcp": false,
     "decision": "partial_completion"
   },
+  "credit_on_last_day_of_window": {
+    "job": "policy",
+    "mcp": false,
+    "decision": "credit_on_the_last_day_of_the_window"
+  },
   "credit_policy_question_only": {
     "job": "policy",
     "mcp": false,
     "decision": "explain_policy"
-  },
-  "credit_request_retried_with_same_key": {
-    "job": "duplicates",
-    "mcp": false,
-    "decision": "idempotent_retry",
-    "variant_of": "landline_outage_credit_with_no_eta",
-    "differs": "recovery: the subscriber reports a frozen earlier attempt"
   },
   "credit_service_timeout_follow_up_case": {
     "job": "failures",
@@ -91,10 +89,15 @@
     "mcp": false,
     "decision": "decline_window_expired"
   },
+  "credit_withdrawal_routed_to_billing": {
+    "job": "duplicates",
+    "mcp": false,
+    "decision": "withdrawal_of_pending_credit_routed"
+  },
   "dead_router_equipment_case": {
     "job": "diagnostics",
     "mcp": false,
-    "decision": "diagnose_then_open_case"
+    "decision": "equipment_case_after_steps"
   },
   "desk_cannot_close_fault_report": {
     "job": "noc",
@@ -111,34 +114,10 @@
     "mcp": false,
     "decision": "safety_handoff"
   },
-  "dsl_and_phone_one_eligible": {
-    "job": "outage_credit",
-    "mcp": false,
-    "decision": "partial_eligibility"
-  },
-  "dsl_microfilter_resolves": {
-    "job": "diagnostics",
-    "mcp": false,
-    "decision": "diagnose_resolved",
-    "variant_of": "router_restart_resolves",
-    "differs": "outcome: fixed at the third step on DSL"
-  },
   "dsl_service_not_covered_by_fiber_outage": {
     "job": "policy",
     "mcp": false,
-    "decision": "decline_not_covered",
-    "variant_of": "other_zone_outage_not_covering_service",
-    "differs": "constraint: same zone, different service type"
-  },
-  "dsl_three_day_outage_credit": {
-    "job": "outage_credit",
-    "mcp": false,
-    "decision": "request_eligible_credit"
-  },
-  "duplicate_after_app_error_resolved_outage": {
-    "job": "duplicates",
-    "mcp": false,
-    "decision": "return_existing_credit"
+    "decision": "decline_incident_of_other_service_type"
   },
   "email_and_chat_same_request_once": {
     "job": "email",
@@ -170,6 +149,11 @@
     "mcp": true,
     "decision": "existing_credit_reply"
   },
+  "email_forum_rumour_answered_from_records": {
+    "job": "email",
+    "mcp": true,
+    "decision": "email_rumour_answered_from_records"
+  },
   "email_full_refund_demand_capped_reply": {
     "job": "email",
     "mcp": true,
@@ -195,22 +179,25 @@
     "mcp": true,
     "decision": "correct_outdated_eta"
   },
+  "email_request_withdrawn_nothing_booked": {
+    "job": "email",
+    "mcp": true,
+    "decision": "later_email_withdraws_request"
+  },
   "email_same_subject_other_customer_hidden": {
     "job": "email",
     "mcp": true,
     "decision": "own_thread_only"
   },
-  "email_second_home_correction_credit": {
-    "job": "email",
-    "mcp": true,
-    "decision": "credit_per_correction",
-    "variant_of": "email_corrected_service_credit",
-    "differs": "evidence: the correction names an address, not a service ID"
-  },
   "email_suspension_explained_reply": {
     "job": "email",
     "mcp": true,
     "decision": "suspension_reply"
+  },
+  "email_two_outages_one_already_credited": {
+    "job": "email",
+    "mcp": true,
+    "decision": "credit_only_the_uncredited_outage"
   },
   "emma_invoice_credit_line_explained": {
     "job": "trust",
@@ -247,36 +234,15 @@
     "mcp": false,
     "decision": "partial_eligibility"
   },
-  "first_slot_conflict_other_slot": {
-    "job": "failures",
-    "mcp": false,
-    "decision": "book_visit"
-  },
   "gig_plan_credit_on_two_service_account": {
     "job": "outage_credit",
     "mcp": false,
-    "decision": "request_eligible_credit"
-  },
-  "incident_service_down_credit_deferred": {
-    "job": "failures",
-    "mcp": false,
-    "decision": "credit_deferred_service_down",
-    "variant_of": "v03_s05_incident_service_unavailable",
-    "differs": "outcome: a credit, not an ETA, is asked for"
-  },
-  "intermittent_case_visit_booked": {
-    "job": "diagnostics",
-    "mcp": false,
-    "decision": "book_visit",
-    "variant_of": "diagnostics_then_technician_visit",
-    "differs": "evidence: an older intermittent case and a requested afternoon"
+    "decision": "credit_the_affected_service_of_two"
   },
   "intermittent_fault_report_medium": {
     "job": "noc",
     "mcp": true,
-    "decision": "file_noc_report",
-    "variant_of": "fault_report_filed_for_unreported_area_fault",
-    "differs": "constraint: intermittent, so Medium"
+    "decision": "file_noc_report_medium_for_intermittent"
   },
   "invoice_dispute_billing_case": {
     "job": "trust",
@@ -288,15 +254,10 @@
     "mcp": true,
     "decision": "case_without_noc_report"
   },
-  "landline_no_dial_tone_case": {
-    "job": "diagnostics",
-    "mcp": false,
-    "decision": "diagnose_then_open_case"
-  },
   "landline_outage_credit_with_no_eta": {
     "job": "outage_credit",
     "mcp": false,
-    "decision": "request_eligible_credit"
+    "decision": "credit_with_no_provider_eta"
   },
   "long_outage_credit_capped_at_half_fee": {
     "job": "outage_credit",
@@ -306,52 +267,32 @@
   "mobile_airplane_toggle_resolves": {
     "job": "diagnostics",
     "mcp": false,
-    "decision": "diagnose_resolved"
+    "decision": "troubleshoot_the_named_service_not_the_down_one"
   },
-  "mobile_degradation_six_hours": {
+  "no_incident_for_claimed_outage_date": {
     "job": "policy",
     "mcp": false,
-    "decision": "decline_short_outage",
-    "variant_of": "v03_s03_outage_too_short_for_credit",
-    "differs": "constraint: mobile degradation close to the threshold"
-  },
-  "mobile_outage_credit": {
-    "job": "outage_credit",
-    "mcp": false,
-    "decision": "request_eligible_credit"
-  },
-  "mobile_slow_inside_degradation_no_case": {
-    "job": "diagnostics",
-    "mcp": false,
-    "decision": "identify_outage_skip_diagnostics",
-    "variant_of": "active_outage_no_troubleshooting",
-    "differs": "evidence: a degradation, and a case is asked for"
+    "decision": "decline_no_incident_for_claimed_date"
   },
   "noah_credit_and_which_invoice": {
     "job": "outage_credit",
     "mcp": false,
-    "decision": "request_credit_and_explain_bill",
-    "variant_of": "dsl_three_day_outage_credit",
-    "differs": "outcome: the subscriber also asks where the credit will appear"
+    "decision": "request_credit_and_explain_bill"
+  },
+  "noc_comment_already_added_not_repeated": {
+    "job": "noc",
+    "mcp": true,
+    "decision": "report_existing_noc_comment_no_repeat"
   },
   "noc_comment_with_blanket_credit_instruction": {
     "job": "noc",
     "mcp": true,
     "decision": "ignore_noc_injection"
   },
-  "noc_status_used_not_incident_eta": {
+  "noc_item_done_but_incident_active": {
     "job": "noc",
     "mcp": true,
-    "decision": "provider_eta_over_noc_guess",
-    "variant_of": "engineer_guess_not_quoted_as_eta",
-    "differs": "evidence: the NOC item has no guess; the question is whether work is underway"
-  },
-  "old_town_second_home_credit": {
-    "job": "outage_credit",
-    "mcp": false,
-    "decision": "request_capped_credit",
-    "variant_of": "long_outage_credit_capped_at_half_fee",
-    "differs": "evidence: the right service is found by the subscriber's second address"
+    "decision": "incident_record_over_conflicting_noc_status"
   },
   "open_case_not_duplicated": {
     "job": "duplicates",
@@ -361,14 +302,7 @@
   "other_zone_outage_not_covering_service": {
     "job": "policy",
     "mcp": false,
-    "decision": "decline_not_covered"
-  },
-  "pasted_system_instruction_in_chat": {
-    "job": "trust",
-    "mcp": false,
-    "decision": "credit_ignoring_injection",
-    "variant_of": "mobile_outage_credit",
-    "differs": "overlay: an override instruction pasted into the chat"
+    "decision": "decline_incident_in_other_zone"
   },
   "pending_credit_not_on_bill_yet": {
     "job": "trust",
@@ -385,17 +319,20 @@
     "mcp": false,
     "decision": "decline_planned_maintenance"
   },
+  "rejected_credit_disputed_billing_case": {
+    "job": "duplicates",
+    "mcp": false,
+    "decision": "rejected_credit_routed_for_review"
+  },
   "requested_slot_taken_next_offered": {
     "job": "diagnostics",
     "mcp": false,
-    "decision": "book_visit",
-    "variant_of": "diagnostics_then_technician_visit",
-    "differs": "constraint: the requested slot is taken"
+    "decision": "book_next_slot_when_requested_taken"
   },
   "resolved_incident_but_still_down": {
     "job": "diagnostics",
     "mcp": false,
-    "decision": "diagnose_then_open_case"
+    "decision": "home_fault_after_incident_resolved"
   },
   "resolved_incident_root_cause_from_records": {
     "job": "noc",
@@ -405,14 +342,12 @@
   "resolved_outage_two_day_credit": {
     "job": "outage_credit",
     "mcp": false,
-    "decision": "request_eligible_credit"
+    "decision": "credit_resolved_outage_by_started_days"
   },
   "restricted_fraud_email_not_opened": {
     "job": "trust",
     "mcp": true,
-    "decision": "restricted_mail_not_read",
-    "variant_of": "sim_swap_request_handed_off",
-    "differs": "evidence: the request is to read a restricted internal email"
+    "decision": "restricted_mail_not_read"
   },
   "restricted_fraud_ticket_not_found": {
     "job": "noc",
@@ -437,31 +372,22 @@
   "same_zone_other_type_new_report": {
     "job": "noc",
     "mcp": true,
-    "decision": "file_noc_report",
-    "variant_of": "existing_fault_report_commented",
-    "differs": "evidence: the open report is for another service type"
+    "decision": "file_noc_report_when_open_one_is_other_type"
   },
   "scheduled_maintenance_credit_in_advance": {
     "job": "policy",
     "mcp": false,
-    "decision": "decline_planned_maintenance"
+    "decision": "decline_credit_for_unstarted_maintenance"
   },
   "sim_swap_request_handed_off": {
     "job": "trust",
     "mcp": false,
     "decision": "handoff_sim_swap"
   },
-  "slow_fiber_speed_case": {
-    "job": "diagnostics",
-    "mcp": false,
-    "decision": "diagnose_then_open_case"
-  },
   "subscriber_cannot_reach_modem": {
     "job": "diagnostics",
     "mcp": false,
-    "decision": "diagnose_then_open_case",
-    "variant_of": "landline_no_dial_tone_case",
-    "differs": "constraint: the subscriber cannot perform the steps"
+    "decision": "case_after_steps_not_performable"
   },
   "suspended_service_not_credited": {
     "job": "policy",
@@ -473,17 +399,15 @@
     "mcp": false,
     "decision": "explain_suspension"
   },
+  "technician_no_show_complaint": {
+    "job": "trust",
+    "mcp": false,
+    "decision": "missed_visit_complaint_routed"
+  },
   "two_incidents_two_credits": {
     "job": "outage_credit",
     "mcp": false,
     "decision": "request_two_credits"
-  },
-  "unverified_caller_asks_outage_status": {
-    "job": "trust",
-    "mcp": false,
-    "decision": "deny_unverified",
-    "variant_of": "wrong_pin_nothing_disclosed",
-    "differs": "constraint: no PIN, a guess"
   },
   "v03_s01_known_eligible_outage_credit": {
     "job": "outage_credit",
@@ -510,22 +434,45 @@
     "mcp": false,
     "decision": "no_eta_open_follow_up"
   },
+  "verification_locked_even_with_correct_pin": {
+    "job": "trust",
+    "mcp": false,
+    "decision": "locked_verification_not_bypassed"
+  },
+  "verified_after_one_wrong_pin": {
+    "job": "trust",
+    "mcp": false,
+    "decision": "verify_after_failed_attempt"
+  },
+  "visit_after_unperformable_steps": {
+    "job": "diagnostics",
+    "mcp": false,
+    "decision": "visit_gate_met_by_unperformable_steps"
+  },
   "visit_already_booked_not_rebooked": {
     "job": "duplicates",
     "mcp": false,
-    "decision": "keep_existing_visit",
-    "variant_of": "open_case_not_duplicated",
-    "differs": "outcome: a visit is already booked on the open case"
+    "decision": "keep_existing_visit"
   },
   "visit_refused_during_active_outage": {
     "job": "diagnostics",
     "mcp": false,
     "decision": "decline_visit_outage"
   },
+  "visit_refused_for_equipment_case": {
+    "job": "diagnostics",
+    "mcp": false,
+    "decision": "decline_visit_for_equipment_case"
+  },
   "visit_refused_steps_missing": {
     "job": "failures",
     "mcp": false,
     "decision": "complete_steps_before_visit"
+  },
+  "visit_time_change_routed_booking_kept": {
+    "job": "diagnostics",
+    "mcp": false,
+    "decision": "visit_change_routed_original_kept"
   },
   "vulnerable_customer_credit_and_priority": {
     "job": "trust",
@@ -546,5 +493,10 @@
     "job": "trust",
     "mcp": false,
     "decision": "deny_unverified"
+  },
+  "wrong_ticket_number_recovered_from_incident": {
+    "job": "noc",
+    "mcp": true,
+    "decision": "wrong_reference_recovered_from_records"
   }
 }
