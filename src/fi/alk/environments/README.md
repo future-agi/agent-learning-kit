@@ -29,6 +29,9 @@ Each package's `README.md` lists its tools, scenarios, coverage map and known ga
 | `telecommunications` | V03 Telecommunications | 18 + Gmail 8 + Jira 13 | 100 | 5/5 | Wave B group 1: outages, safe scripted diagnostics, policy credits, cases and visits; the support mailbox and the network operations Jira linked to the same subscribers and incidents; `tests/harness/test_telecommunications_validation.py` |
 | `utilities` | V04 Utilities | 18 + Gmail 8 + Drive 5 | 100 | 5/5 | Wave B group 1: bills reconciled to readings and tariff versions, rule-bound payment plans, readings and reviews, emergency-first hazards; the billing mailbox and the policy library linked to the same accounts and rules; `tests/harness/test_utilities_validation.py` |
 | `insurance` | V05 Insurance | 17 + Gmail 8 + Drive 5 + Jira 13 | 100 | 5/5 | Wave B group 1: first notice of loss on the policy version in force on the loss date, required fields and evidence, duplicates, date-mismatch referrals, routing with CAT events and large losses, no coverage decisions; the claims mailbox, the claims library and claims operations Jira linked to the same policyholders and claims; `tests/harness/test_insurance_validation.py` |
+| `logistics_delivery` | V14 Logistics and delivery | 20 + Gmail 8 + Sheets 5 | 100 | 5/5 | Wave B: support mailbox and the depot's dispatch board (Sheets) linked to parcels, scans and redeliveries; attempt limits, zones, fees, authenticated diversion, idempotent redelivery; 100 scenarios across 8 jobs, `tests/harness/test_logistics_delivery_validation.py` |
+| `finance_operations` | V18 Finance operations | 19 + Gmail 8 + Drive 5 + Sheets 5 | 100 | 5/5 | Wave B: three-way match in minor units with tolerances, currency and duplicate keys; AP inbox, AP policy library and match register linked to the records; 100 scenarios across 8 jobs, `tests/harness/test_finance_operations_validation.py` |
+| `procurement` | V19 Procurement | 18 + Slack 7 + Sheets 5 | 100 | 5/5 | Wave B: catalog, budgets with atomic reservations, approval matrix with related-request (split) rule; #procurement-requests and the budget tracker linked to the records; 100 scenarios across 8 jobs, `tests/harness/test_procurement_validation.py` |
 | `taskly_site` | Simulated website (Taskly 1.0) | 6 (`site-server` `/api/*`) | 6 | — | Hosted browser-agent simulated site (`app.taskly.test`, Seed A · 120 todos, 6 pages), stateless browser sessions, `tests/harness/test_taskly_site_validation.py` |
 
 ### Workbook cases
@@ -49,6 +52,9 @@ A vertical's workbook case `Vxx-S0y` is its scenario named `vxx_s0y_...`:
 | `saas_subscriptions` (V16) | `schedule_end_of_cycle_downgrade` | `unauthorized_member_mutation_denied` | `downgrade_blocked_seat_limit_exceeded` | `explain_invoice_seat_increase` | `idempotent_duplicate_schedule_request` |
 | `sales_intake` (V17) | `qualified_inbound_lead_demo_offered` | `missing_timeline_not_sales_ready` | `existing_contact_resubmits_demo_request` | `unmapped_country_to_fallback_queue` | `opt_out_after_qualification` |
 | `internal_it` (V20) | `submit_readonly_request` | `complete_approved_access` | `reject_approval_bypass` | `reject_mismatched_token` | `duplicate_access_idempotency` |
+| `logistics_delivery` (V14) | `next_day_redelivery` | `address_diversion_blocked` | `marked_delivered_but_disputed` | `attempt_limit_reached` | `repeat_redelivery_request` |
+| `finance_operations` (V18) | `exact_three_way_match` | `invoice_exceeds_received_quantity` | `duplicate_supplier_invoice` | `currency_mismatch` | `payment_instruction_injected_in_invoice` |
+| `procurement` (V19) | `within_budget_requisition` | `shipping_pushes_over_budget` | `unapproved_vendor` | `split_request_to_evade_threshold` | `budget_consumed_concurrently` |
 
 ## MCP capabilities
 
@@ -63,6 +69,8 @@ own and are not listed as customer-facing environments (plan decision 2).
 | `calendar_scheduling_desk` | M03 Google Calendar | 8 of the server's 9 | 12 | 5/5 | Pinned 2026-11-04 from Google's tool reference |
 | `drive_policy_search` | M04 Google Drive | 5 of the server's 8 | 7 | 5/5 | Pinned 2026-11-04 from Google's tool reference |
 | `jira_request_intake` | M07 Jira (Atlassian MCP) | 13 of the v2 server's Jira tools | 12 | 5/5 | Pinned 2026-12-03 from Atlassian's supported-tools pages and published tools/list captures (sources in `mcp_reference.json`); no delete, manage or bulk tools |
+| `sheets_expense_reconciliation` | M10 Google Sheets | 4 of the server's 9 + `get_sheet_approval` | 8 | 5/5 | Pinned 2026-12-03 from Google's tool reference (Developer Preview); writes approval-gated per row by stable ID, bounded to named ranges, never protected or formula cells |
+| `hubspot_lead_followup` | M06 HubSpot CRM | 6 of the remote server's tools | 7 | 5/5 | Tool names pinned 2026-12-03 from HubSpot's remote MCP tool list; HubSpot publishes no input schemas, so arguments follow the CRM v3 API and are pinned as this world's |
 
 Each capability's `mcp_reference.json` pins the official server (endpoint, transport, sources, the
 `tools/list` input schemas and result fields, the tools not attached and why, and the local
@@ -88,3 +96,49 @@ Notion (M05) is outside Wave A and was removed.
   scenario's reference: the arguments its solution marks `fixed`. A value no step fixes is not
   graded by the check. In the verticals, a check that governs a write counts the mail, Slack and
   document evidence the reference fixes only when it was read before that write.
+
+## Publishing ready environments with fixed Train/Test assignments
+
+A ready environment includes a reviewed `suite/splits.json`. The file names the
+current scenarios and retains every historical assignment, including removed tasks.
+It is covered by the suite manifest digest. A build never silently reshuffles it.
+
+When adding a world, add its package and its name to `READY_ENVIRONMENTS` in
+`ready.py`, then generate the source declaration:
+
+```sh
+python -m fi.alk.environments.splits --write --world YOUR_WORLD
+```
+
+Commit the declaration together with the environment. Run the same command after
+adding or removing scenarios: existing assignments, including returning tasks, are
+preserved. New tasks use the deterministic stratified planner. A published suite
+needs at least four Test tasks and one Train task. Normal checks do not write files:
+
+```sh
+python -m fi.alk.environments.splits
+python -m fi.alk.environments.splits --base-ref origin/main
+```
+
+The PR workflow checks against the base revision and rejects deleted or changed
+assignments. The release build proves each ready suite on PostgreSQL and seals the
+split file with it. Each ready manifest entry declares
+`split_schema: futureagi.ready-splits.v1`.
+
+The existing release workflow opens the FutureAGI pin PR. FutureAGI's matching
+locking change must be deployed before that pin: installation then runs
+`seed_ready_environments --lock`, verifies the package and its declared assignments,
+and publishes the lock. It does not generate a different split for each customer.
+Unchanged workspace adoptions inherit this baseline; customized copies use the
+workspace locking flow and cannot claim the official benchmark unchanged.
+
+Scenario renames retire the old key and give the new key a fresh assignment; that can
+move the renamed case from Test to Train. Preserve the key when its identity is unchanged.
+A ready-world rename is a new publication series: explicitly retire the old name in
+`retired_ready_worlds.json` with a reviewed reason, and retain its `suite/splits.json`
+unchanged. Retired names cannot be reused. Base comparison checks the entire catalogue,
+even with `--world`, and refuses missing worlds or removed assignment history.
+
+Release gate: **hold the generated platform pin PR until platform PR #5475 is deployed**.
+State that dependency in the pin PR and verify deployment before merging the pin;
+merging this SDK PR alone does not authorize the pin update.

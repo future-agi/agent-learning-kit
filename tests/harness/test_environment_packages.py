@@ -26,6 +26,9 @@ VERTICALS = {
     "telecommunications": "v03",
     "utilities": "v04",
     "insurance": "v05",
+    "logistics_delivery": "v14",
+    "finance_operations": "v18",
+    "procurement": "v19",
 }
 
 
