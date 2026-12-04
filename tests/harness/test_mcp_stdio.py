@@ -456,6 +456,53 @@ def test_a_setting_named_in_a_server_entrys_own_env_counts_as_the_servers(tmp_pa
     assert server_only_environment(folder, ["BANK_TOKEN"]) == set()
 
 
+@pytest.mark.parametrize(
+    "path, text",
+    [
+        ("web/agent.ts", 'const url = process.env.BANK_API_URL;\n'),
+        ("config.yaml", "bank:\n  url: ${BANK_API_URL}\n"),
+        (".env.example", "BANK_API_URL=https://bank.example\n"),
+        ("start.sh", 'exec python app.py --bank "$BANK_API_URL"\n'),
+    ],
+)
+def test_a_setting_any_other_file_names_is_still_asked_for(tmp_path, path, text):
+    from fi.alk.harness.releases import _code_agent_process
+
+    source, code_agent = _reads_setting(tmp_path)
+    (source / path).parent.mkdir(parents=True, exist_ok=True)
+    (source / path).write_text(text, encoding="utf-8")
+    with pytest.raises(ReleaseError) as refused:
+        _code_agent_process(source, _job(), code_agent, ["lock_card"])
+    assert "BANK_API_URL" in refused.value.detail
+
+
+def test_a_readme_listing_a_servers_setting_does_not_make_the_agent_need_it(tmp_path):
+    from fi.alk.harness.releases import _code_agent_process
+
+    source, code_agent = _reads_setting(tmp_path)
+    (source / "README.md").write_text("Settings: `BANK_API_URL`.\n", encoding="utf-8")
+    _code_agent_process(source, _job(), code_agent, ["lock_card"])
+
+
+def test_a_setting_of_a_server_module_the_agent_imports_is_still_asked_for(tmp_path):
+    from fi.alk.harness.releases import _code_agent_process
+
+    # server.py reads it when imported, and the agent imports server.py into its own process.
+    source, code_agent = _reads_setting(tmp_path)
+    (source / "app.py").write_text("from server import lock_card\n", encoding="utf-8")
+    with pytest.raises(ReleaseError) as refused:
+        _code_agent_process(source, _job(), code_agent, ["lock_card"])
+    assert "BANK_API_URL" in refused.value.detail
+
+
+def test_a_server_entrys_env_key_another_language_also_reads_is_kept(tmp_path):
+    folder = _agent_folder(
+        tmp_path, {"bank": {"command": "npx", "args": ["bank-mcp"], "env": {"BANK_TOKEN": "x"}}}
+    )
+    (folder / "agent.ts").write_text("const token = process.env.BANK_TOKEN;\n", encoding="utf-8")
+    assert server_only_environment(folder, ["BANK_TOKEN"]) == set()
+
+
 def test_a_server_module_the_agent_also_imports_keeps_the_door_in_front_of_its_tool(tmp_path):
     folder = _agent_folder(tmp_path, {"bank": {"command": "python", "args": ["server.py"]}})
     (folder / "server.py").write_text("def lock_card(card_id):\n    pass\n", encoding="utf-8")

@@ -121,11 +121,42 @@ def imported_by_agent(folder: Path, module: str) -> bool:
     return False
 
 
-def _python_files(root: Path) -> Iterable[Path]:
-    for path in root.rglob("*.py"):
+# Prose: a README listing a server's settings doesn't read them.
+_DOCUMENT_SUFFIXES = {".md", ".markdown", ".rst", ".adoc", ".txt"}
+
+
+def _source_files(root: Path) -> Iterable[Path]:
+    """Every file under `root` a process could read a setting from: all but documents and `.mcp.json` files, hidden
+    and dependency folders aside."""
+    for path in root.rglob("*"):
+        if not path.is_file() or path.name == MCP_CONFIG_FILE or path.suffix.lower() in _DOCUMENT_SUFFIXES:
+            continue
         if any(part.startswith(".") or part in _SKIPPED_FOLDERS for part in path.relative_to(root).parts[:-1]):
             continue
         yield path
+
+
+_LARGEST_SOURCE_FILE = 2_000_000
+
+
+def _names_in(path: Path, names: set[str]) -> set[str]:
+    """Which of `names` a file mentions: a Python file's string constants, any other file's text as whole words.
+    A file that can't be read mentions all of them, so nothing it might read is dropped."""
+    try:
+        if path.stat().st_size > _LARGEST_SOURCE_FILE:
+            return set(names)
+        text = path.read_bytes()
+    except OSError:
+        return set(names)
+    if b"\0" in text[:8192]:
+        return set()  # a binary file reads no setting by name
+    try:
+        decoded = text.decode("utf-8")
+    except UnicodeDecodeError:
+        return set(names)
+    if path.suffix == ".py":
+        return _strings_in(decoded, names)
+    return {name for name in names if re.search(rf"(?<![A-Za-z0-9_]){re.escape(name)}(?![A-Za-z0-9_])", decoded)}
 
 
 def _module_files(folder: Path, module: str) -> set[Path]:
@@ -138,11 +169,12 @@ def _module_files(folder: Path, module: str) -> set[Path]:
     }
 
 
-def _strings_in(path: Path, names: set[str]) -> set[str]:
+def _strings_in(source: str, names: set[str]) -> set[str]:
     try:
-        tree = ast.parse(path.read_text(encoding="utf-8"))
-    except (OSError, SyntaxError, UnicodeDecodeError, ValueError):
-        return set()
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError):
+        # Not parsed, so read as text: a name in it may be a setting it reads.
+        return {name for name in names if name in source}
     return {
         node.value
         for node in ast.walk(tree)
@@ -152,9 +184,10 @@ def _strings_in(path: Path, names: set[str]) -> set[str]:
 
 def server_only_environment(folder: Path, names: Iterable[str], *, root: Path | None = None) -> set[str]:
     """Of `names`, the settings only the stdio servers in `folder`'s `.mcp.json` read: named in a server's own module
-    or in its entry's `env`, and in no other Python file under `root` (the folder when not given). In a world every
-    stdio server is the stand-in, so nothing there reads them and the agent is not asked for them. A setting the
-    agent's own code also reads is kept."""
+    or in its entry's `env`, and in no other file under `root` (the folder when not given), whatever its language:
+    code, config, an example env file, a start script. In a world every stdio server is the stand-in, so nothing there
+    reads them and the agent is not asked for them. A setting anything else mentions is kept, and so is every setting
+    of a server module the agent's own code imports, since that module then runs in the agent's process too."""
     wanted = {name for name in names if name}
     path = folder / MCP_CONFIG_FILE
     if not wanted or not path.is_file():
@@ -171,14 +204,15 @@ def server_only_environment(folder: Path, names: Iterable[str], *, root: Path | 
         if isinstance(environment, Mapping):
             read |= wanted & {str(key) for key in environment}
         for module in server_modules(entry):
-            servers |= _module_files(folder, module)
+            if not imported_by_agent(folder, module):
+                servers |= _module_files(folder, module)
     for server in servers:
-        read |= _strings_in(server, wanted)
+        read |= _names_in(server, wanted)
     if not read:
         return set()
-    for other in _python_files(root or folder):
+    for other in _source_files(root or folder):
         if other.resolve() not in servers:
-            read -= _strings_in(other, read)
+            read -= _names_in(other, read)
             if not read:
                 break
     return read
