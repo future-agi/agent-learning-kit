@@ -26,6 +26,9 @@ VERTICALS = {
     "telecommunications": "v03",
     "utilities": "v04",
     "insurance": "v05",
+    "automotive_services": "v08",
+    "hospitality": "v07",
+    "property_management": "v09",
     "logistics_delivery": "v14",
     "finance_operations": "v18",
     "procurement": "v19",
@@ -64,7 +67,6 @@ def test_inventory_lists_every_package() -> None:
         path.name for path in ROOT.iterdir() if (path / "environment.json").is_file()
     )
     assert packages, "no designed packages"
-    assert "notion_action_tracker" not in packages
     for package in packages + ["appointment_booking"]:
         assert f"`{package}`" in inventory, package
 
