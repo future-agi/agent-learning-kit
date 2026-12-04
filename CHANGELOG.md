@@ -17,6 +17,13 @@ All notable release changes for Agent Learning Kit are tracked here.
   response, or `METRIC_CONFIG_INVALID` for an invalid regex) is now listed in `errors` with a `null` output and
   makes the batch incomplete; before, it was a zero score. A cloud result with no status takes its verdict from
   its rows and is returned with that `status` and `reasonCode` set; one with no rows is incomplete.
+- TypeScript `scanQuality` now runs the hallucination rule when `context.ragContext` is supplied. A rule
+  requested by id in a scan's `enableRules` but removed by a disable or category filter, whether that filter is in
+  the scan's config or the `Scanner` constructor's, is now reported in `ruleErrors` as `RULE_FILTERED` and the scan
+  is incomplete, instead of being skipped silently. A rule requested in the constructor's `enableRules` is reported
+  when a constructor filter removes it; a filter passed to the scan (such as a preset's category filter) narrows
+  that list without being reported. `scanQuality` and `scanRAG` request their rules by id, so on a `Scanner` whose
+  constructor filter removes one of those rules they are now incomplete.
 - The environment builder (Build from scratch) now decides the agent type, chat or voice, from how people reach
   the agent: the person's words or attached recordings (.wav, .mp3, .m4a). A design started with a type keeps it.
   When the type is not settled, the approval card asks how people reach the agent instead of offering "Build this",

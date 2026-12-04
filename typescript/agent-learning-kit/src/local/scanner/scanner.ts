@@ -31,8 +31,8 @@ import { snapshotBoundary } from '../autoeval/types.js';
  * - privacy: the PII rule is declared medium (email, phone); IP address
  *   findings are low and do not block.
  * - RAG (scanRAG): the hallucination rule is declared medium.
- * - quality (scanQuality): runs the TODO and console rules only (its category
- *   filter excludes the hallucination rule); their info/low findings do not block.
+ * - quality (scanQuality): the TODO and console rules emit info/low findings,
+ *   which do not block; with RAG context it also runs the medium hallucination rule.
  */
 const PRESET_FAIL_ON_SEVERITY: Severity = 'medium';
 
@@ -177,7 +177,20 @@ export class Scanner {
     }
 
     /**
-     * Scan content for issues
+     * Scan content for issues.
+     *
+     * A rule requested by id in `enableRules` but not run because of
+     * `disableRules`, `includeCategories` or `excludeCategories` is reported in
+     * `ruleErrors` as `RULE_FILTERED`, with `ruleIndex` set to its index in that
+     * `enableRules` list, and the scan is incomplete:
+     * - a rule named in this call's `enableRules` is reported whichever config,
+     *   this call's or the constructor's, holds the filter that removed it;
+     * - a rule named in the constructor's `enableRules` (with no `enableRules`
+     *   in this call) is reported only when a constructor filter removed it. A
+     *   filter in this call, such as the category filter of a preset method,
+     *   narrows that list without being reported.
+     * Rules requested by `tag:` are best-effort: a filter may remove them
+     * without `RULE_FILTERED`.
      */
     scan(content: string, config?: ScanConfig): ScanResult {
         if (typeof content !== 'string') throw new Error('SCAN_INPUT_INVALID');
@@ -199,6 +212,26 @@ export class Scanner {
                 ? !this.getAllRules().some(r => r.tags?.includes(spec.slice(4)))
                 : !this.rules.has(spec));
         unknownRules.forEach((_, ruleIndex) => ruleErrors.push({ ruleIndex, reasonCode: 'RULE_UNKNOWN' }));
+        // See the scan doc comment. A per-call id request is reported whichever
+        // layer's filter removed it (mergedConfig carries the filters in
+        // effect). A constructor request is reported only for a constructor
+        // filter, so a preset on a scanner built with enableRules stays quiet.
+        const perCallRequest = overrides.enableRules !== undefined;
+        const requestLayer = perCallRequest ? overrides : this.defaultConfig;
+        const requested = requestLayer.enableRules ?? [];
+        const layerRules: ScanRule[] = perCallRequest ? [] : this.selectRules({
+            enableRules: requested,
+            disableRules: requestLayer.disableRules,
+            includeCategories: requestLayer.includeCategories,
+            excludeCategories: requestLayer.excludeCategories
+        });
+        const droppedRules: number[] = [];
+        requested.forEach((spec, ruleIndex) => {
+            if (!spec.startsWith('tag:') && this.rules.has(spec) && requested.indexOf(spec) === ruleIndex &&
+                (perCallRequest || !layerRules.some(r => r.id === spec)) &&
+                !rulesToRun.some(r => r.id === spec)) droppedRules.push(ruleIndex);
+        });
+        droppedRules.forEach(ruleIndex => ruleErrors.push({ ruleIndex, reasonCode: 'RULE_FILTERED' }));
         let executed = 0;
         for (const [ruleIndex, rule] of rulesToRun.entries()) {
             const ragContext = mergedConfig.context?.ragContext;
@@ -260,9 +293,9 @@ export class Scanner {
         // Presentation filters and maxFindings must not hide a blocking finding.
         const passed = complete && !allFindings.some(f => meetsSeverityThreshold(f.severity, failThreshold));
         const coverage = {
-            required: rulesToRun.length + unknownRules.length, executed,
+            required: rulesToRun.length + unknownRules.length + droppedRules.length, executed,
             completed: rulesExecuted.length,
-            skipped: unknownRules.length + ruleErrors.filter(e => e.reasonCode === 'NO_EVIDENCE').length,
+            skipped: unknownRules.length + droppedRules.length + ruleErrors.filter(e => e.reasonCode === 'NO_EVIDENCE').length,
             errored: ruleErrors.filter(e => e.reasonCode === 'RULE_EXECUTION_FAILED' || e.reasonCode === 'RULE_RESULT_INVALID').length,
         };
         const summary = !complete ? 'SCAN_INCOMPLETE' : !passed ? 'CHECKS_FAILED' : this.generateSummary(filteredFindings, true);
@@ -466,18 +499,26 @@ export class Scanner {
     }
 
     /**
-     * Quick scan with only quality rules (fails on medium and above)
+     * Quick scan with only quality rules (fails on medium and above).
+     *
+     * Runs the TODO and console rules. When `context.ragContext` is supplied it
+     * also runs the hallucination rule; a scan whose content has no factual
+     * claims to check against that context is then incomplete. Without
+     * `ragContext` the hallucination rule is not requested.
      */
     scanQuality(content: string, context?: ScanContext): ScanResult {
+        // Capture once so the rule request and the scan see the same context.
+        let owned: ScanContext | undefined;
+        try { owned = snapshotBoundary(context, 'SCAN_CONFIG_INVALID', true); }
+        catch { throw new Error('SCAN_CONFIG_INVALID'); }
+        const withRag = owned !== null && typeof owned === 'object' && owned.ragContext !== undefined;
         return this.scan(content, {
-            includeCategories: ['quality'],
-            enableRules: [
-                'quality/todo-comments',
-                'quality/console-log',
-                'quality/hallucination'
-            ],
+            includeCategories: withRag ? ['quality', 'hallucination'] : ['quality'],
+            enableRules: withRag
+                ? ['quality/todo-comments', 'quality/console-log', 'quality/hallucination']
+                : ['quality/todo-comments', 'quality/console-log'],
             failOnSeverity: this.presetFailOnSeverity(),
-            context
+            context: owned
         });
     }
 
