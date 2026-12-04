@@ -628,6 +628,11 @@ def test_hosted_event_requires_sequence_but_draft_does_not() -> None:
             {"scenario_key": "k", "world_index": 0, "scenario_attempt": 1},
         ),
         (
+            OutboundEventType.SCENARIO_GRADING,
+            HarnessStage.RUNNING,
+            {"scenario_key": "k"},
+        ),
+        (
             OutboundEventType.SCENARIO_RETRIED,
             HarnessStage.RUNNING,
             {"scenario_key": "k", "from_world": 0, "to_world": 1},
@@ -819,6 +824,31 @@ def test_call_connected_takes_ids_up_to_the_platform_s_limit() -> None:
         OutboundEventType.CALL_CONNECTED,
         HarnessStage.RUNNING,
         {"scenario_key": "k" * 255, "provider_call_id": "c" * 255},
+    )
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {},
+        {"scenario_key": ""},
+        {"scenario_key": "   "},
+        {"scenario_key": "\t\n"},
+        {"scenario_key": "k" * 256},
+        {"scenario_key": 123},
+        {"scenario_key": "k", "extra": "nope"},
+    ],
+)
+def test_scenario_grading_requires_a_nonblank_scenario_key_within_limit(payload) -> None:
+    with pytest.raises(ValidationError):
+        _event(OutboundEventType.SCENARIO_GRADING, HarnessStage.RUNNING, payload)
+
+
+def test_scenario_grading_accepts_key_up_to_platform_limit() -> None:
+    _event(
+        OutboundEventType.SCENARIO_GRADING,
+        HarnessStage.RUNNING,
+        {"scenario_key": "k" * 255},
     )
 
 

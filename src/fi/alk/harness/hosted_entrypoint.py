@@ -1584,6 +1584,14 @@ class OutboundAdapter:
         # wait knows it is in flight.
         await self.aflush_events()
 
+    async def scenario_grading(self, *, scenario_key: str) -> None:
+        await self._aemit_event(
+            stage=HarnessStage.RUNNING,
+            type_=ob.OutboundEventType.SCENARIO_GRADING,
+            payload={"scenario_key": scenario_key},
+        )
+        await self.aflush_events()
+
     async def call_connected(self, *, scenario_key: str, provider_call_id: str) -> None:
         await self._aemit_event(
             stage=HarnessStage.RUNNING,

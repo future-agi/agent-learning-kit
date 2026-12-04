@@ -628,6 +628,7 @@ class OutboundEventType(str, Enum):
     BASELINE_INPUTS_CHANGED = "baseline_inputs_changed"
     WORLD_UNHEALTHY = "world_unhealthy"
     SCENARIO_STARTED = "scenario_started"
+    SCENARIO_GRADING = "scenario_grading"
     SCENARIO_RETRIED = "scenario_retried"
     CALL_CONNECTED = "call_connected"
     LOG = "log"
@@ -692,6 +693,12 @@ class ScenarioStartedPayload(BaseModel):
     scenario_key: str = Field(min_length=1)
     world_index: int = Field(ge=0)
     scenario_attempt: Literal[1, 2]
+
+
+class ScenarioGradingPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    scenario_key: str = Field(min_length=1, max_length=255, pattern=r"\S")
 
 
 class CallConnectedPayload(BaseModel):
@@ -819,6 +826,7 @@ _PAYLOAD_MODELS: dict[OutboundEventType, type[BaseModel]] = {
     OutboundEventType.BASELINE_INPUTS_CHANGED: BaselineInputsChangedPayload,
     OutboundEventType.WORLD_UNHEALTHY: WorldUnhealthyPayload,
     OutboundEventType.SCENARIO_STARTED: ScenarioStartedPayload,
+    OutboundEventType.SCENARIO_GRADING: ScenarioGradingPayload,
     OutboundEventType.SCENARIO_RETRIED: ScenarioRetriedPayload,
     OutboundEventType.CALL_CONNECTED: CallConnectedPayload,
     OutboundEventType.LOG: LogPayload,
@@ -3341,6 +3349,7 @@ __all__ = [
     "ResultsClient",
     "RetryPolicy",
     "ScenarioCounts",
+    "ScenarioGradingPayload",
     "ScenarioRetriedPayload",
     "ScenarioStartedPayload",
     "CallConnectedPayload",

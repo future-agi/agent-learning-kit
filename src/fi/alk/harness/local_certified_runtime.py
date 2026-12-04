@@ -91,6 +91,9 @@ class LocalCertifiedSink:
     async def scenario_started(self, **value: Any) -> None:
         self._event("scenario_started", value)
 
+    async def scenario_grading(self, **value: Any) -> None:
+        self._event("scenario_grading", value)
+
     async def scenario_retried(self, **value: Any) -> None:
         self._event("scenario_retried", value)
 
