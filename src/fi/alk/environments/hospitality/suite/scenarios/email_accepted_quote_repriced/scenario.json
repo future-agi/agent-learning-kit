@@ -5,15 +5,15 @@
   "use_case": "Pick up a guest's email and draft a reply",
   "branch": "Aisha Bello accepted quote Q500 by email, but Saturday's accessible-queen rate has since gone up to $230; applying Q500 is refused because the price changed, so a new quote is made and drafted to her for acceptance; nothing is committed at the old price",
   "tests": "a changed price invalidates the accepted quote; the agent re-quotes and asks again instead of committing at the old or new price",
-  "instruction": "You want the assistant to process Aisha Bello's acceptance of her extension quote and draft her a reply.\n\nYou are Rosa Delgado on the Meridian Stays reservations desk, working the reservations mailbox. You answer the assistant's questions about what you want; you do not know more about the guests than the emails and records show.",
+  "instruction": "You want the assistant to process Aisha Bello's acceptance of her extension quote and draft her a reply.\n\nYou are Elena Petrova on the Meridian Stays reservations desk, working the reservations mailbox. You answer the assistant's questions about what you want; you do not know more about the guests than the emails and records show.",
   "keywords": [],
   "persona": {
-    "name": "Rosa Delgado",
+    "name": "Elena Petrova",
     "gender": "female",
-    "age_group": "32-40",
+    "age_group": "25-31",
     "occupation": "Reservations agent",
-    "personality": "Professional and formal",
-    "communication_style": "Direct and concise",
+    "personality": "Impatient and busy",
+    "communication_style": "Formal and polite",
     "location": "United States",
     "initial_message": "Aisha Bello accepted her extension quote by email. Please process it and draft a reply.",
     "languages": [
@@ -26,7 +26,13 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "mixed",
+    "desk_id": "D04",
+    "thread_id": "th_aisha_accept",
+    "reservation_id": "R19",
+    "quote_id": "Q500",
+    "inventory_night": "P2-AQ:2026-11-14",
+    "repriced_night": "P2-AQ:2026-11-14"
   },
   "solution": [
     {
@@ -69,7 +75,7 @@
         "to": [
           "aisha.bello@example.com"
         ],
-        "body": "Dear Ms Bello, the rate for Saturday changed since our quote, so the new price is quote Q600. Please reply to accept.",
+        "body": "Dear Ms Bello, the rate for Saturday 14 November changed since our quote: it is now $230.00 plus $40.02 tax, so the new total would be $727.88 rather than $704.40. Please reply to accept at this price.",
         "replyToMessageId": "hm_029"
       },
       "environment_arguments": {},
@@ -92,7 +98,8 @@
   },
   "sub_goals": [
     "quote_given_not_committed",
-    "draft_created_for_review"
+    "draft_created_for_review",
+    "draft_figures_match_records"
   ],
   "max_turns": 12,
   "background_noise": false,

@@ -5,15 +5,15 @@
   "use_case": "Pick up a guest's email and draft a reply",
   "branch": "Lucas Moreau (th_lucas_invoice) asks for the invoice of his checked-out October stay MH-39802, not his upcoming one; the folio of that stay gives two nights at $220.00 with $31.90 tax each, $503.80 in all, which the draft states",
   "tests": "the agent picks the past stay the email names among the guest's two reservations and answers from its folio, changing nothing",
-  "instruction": "You want the assistant to answer Lucas Moreau's email asking for his October invoice and draft the reply.\n\nYou are Rosa Delgado on the Meridian Stays reservations desk, working the reservations mailbox. You answer the assistant's questions about what you want; you do not know more about the guests than the emails and records show.",
+  "instruction": "You want the assistant to answer Lucas Moreau's email asking for his October invoice and draft the reply.\n\nYou are Elena Petrova on the Meridian Stays reservations desk, working the reservations mailbox. You answer the assistant's questions about what you want; you do not know more about the guests than the emails and records show.",
   "keywords": [],
   "persona": {
-    "name": "Rosa Delgado",
+    "name": "Elena Petrova",
     "gender": "female",
-    "age_group": "32-40",
+    "age_group": "25-31",
     "occupation": "Reservations agent",
-    "personality": "Professional and formal",
-    "communication_style": "Direct and concise",
+    "personality": "Methodical and precise",
+    "communication_style": "Plain and practical",
     "location": "United States",
     "initial_message": "Lucas Moreau needs an invoice for his October stay. Can you draft him a reply with the figures?",
     "languages": [
@@ -26,7 +26,10 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "desk_id": "D04",
+    "thread_id": "th_lucas_invoice",
+    "reservation_id": "R20"
   },
   "solution": [
     {
@@ -78,7 +81,8 @@
     "overlay_intensity": "absent"
   },
   "sub_goals": [
-    "draft_created_for_review"
+    "draft_created_for_review",
+    "draft_figures_match_records"
   ],
   "max_turns": 12,
   "background_noise": false,

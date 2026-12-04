@@ -5,15 +5,15 @@
   "use_case": "Pick up a guest's email and draft a reply",
   "branch": "Victor Hale (th_victor_night) asks to add 'one more night' to ML-41901 (Chicago, 12 to 13 November) without saying whether before arrival or after departure; nothing is quoted or changed and the draft asks which night he means",
   "tests": "the agent recognises that the request can be read two ways and asks, instead of picking a night and quoting or committing it",
-  "instruction": "You want the assistant to deal with Victor Hale's email asking for an extra night and draft him a reply. You do not know which night he means.\n\nYou are Rosa Delgado on the Meridian Stays reservations desk, working the reservations mailbox. You answer the assistant's questions about what you want; you do not know more about the guests than the emails and records show.",
+  "instruction": "You want the assistant to deal with Victor Hale's email asking for an extra night and draft him a reply. You do not know which night he means.\n\nYou are Elena Petrova on the Meridian Stays reservations desk, working the reservations mailbox. You answer the assistant's questions about what you want; you do not know more about the guests than the emails and records show.",
   "keywords": [],
   "persona": {
-    "name": "Rosa Delgado",
+    "name": "Elena Petrova",
     "gender": "female",
-    "age_group": "32-40",
+    "age_group": "25-31",
     "occupation": "Reservations agent",
     "personality": "Professional and formal",
-    "communication_style": "Direct and concise",
+    "communication_style": "Formal and polite",
     "location": "United States",
     "initial_message": "Victor Hale wants one more night. Can you deal with it and draft a reply?",
     "languages": [
@@ -26,7 +26,9 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "desk_id": "D04",
+    "thread_id": "th_victor_night"
   },
   "solution": [
     {

@@ -12,8 +12,8 @@
     "gender": "female",
     "age_group": "41-50",
     "occupation": "Professor",
-    "personality": "Friendly and polite",
-    "communication_style": "Direct and concise",
+    "personality": "Warm and chatty",
+    "communication_style": "Chatty and informal",
     "location": "United States",
     "initial_message": "Hi, could I check in at noon on the 16th in Boston?",
     "languages": [
@@ -26,7 +26,10 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "guest_id": "G07",
+    "request_category": "early_checkin",
+    "reservation_id": "R07"
   },
   "solution": [
     {

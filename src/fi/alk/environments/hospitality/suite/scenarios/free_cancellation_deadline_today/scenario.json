@@ -12,8 +12,8 @@
     "gender": "female",
     "age_group": "41-50",
     "occupation": "Architect",
-    "personality": "Friendly and polite",
-    "communication_style": "Direct and concise",
+    "personality": "Easygoing and flexible",
+    "communication_style": "Casual, short sentences",
     "location": "United States",
     "initial_message": "Hi, until when can I cancel my Boston booking without paying anything?",
     "languages": [
@@ -26,7 +26,10 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "guest_id": "G01",
+    "reservation_id": "R01",
+    "rate_plan_id": "FLEX"
   },
   "solution": [
     {

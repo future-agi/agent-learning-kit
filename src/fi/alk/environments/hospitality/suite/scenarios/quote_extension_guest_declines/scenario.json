@@ -12,8 +12,8 @@
     "gender": "female",
     "age_group": "41-50",
     "occupation": "Nurse",
-    "personality": "Friendly and polite",
-    "communication_style": "Direct and concise",
+    "personality": "Skeptical and probing",
+    "communication_style": "Polite but firm",
     "location": "United States",
     "initial_message": "Hi, how much would it be to add one more night in Boston?",
     "languages": [
@@ -26,7 +26,10 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "guest_id": "G15",
+    "reservation_id": "R15",
+    "inventory_night": "P1-AK:2026-11-19"
   },
   "solution": [
     {

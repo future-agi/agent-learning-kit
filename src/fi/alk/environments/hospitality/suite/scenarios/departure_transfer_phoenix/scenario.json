@@ -13,7 +13,7 @@
     "age_group": "32-40",
     "occupation": "Product manager",
     "personality": "Friendly and polite",
-    "communication_style": "Direct and concise",
+    "communication_style": "Polite but firm",
     "location": "United States",
     "initial_message": "Hi, can I book the airport shuttle for 9 am on my departure day in Phoenix?",
     "languages": [
@@ -26,7 +26,10 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "guest_id": "G14",
+    "request_category": "airport_transfer",
+    "reservation_id": "R14"
   },
   "solution": [
     {

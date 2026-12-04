@@ -12,8 +12,8 @@
     "gender": "female",
     "age_group": "32-40",
     "occupation": "Pharmacist",
-    "personality": "Friendly and polite",
-    "communication_style": "Direct and concise",
+    "personality": "Easygoing and flexible",
+    "communication_style": "Casual, short sentences",
     "location": "United States",
     "initial_message": "Hi, I'm Anika Patel. I don't have my confirmation number, but I'd like to add Saturday night in Boston.",
     "languages": [
@@ -26,7 +26,10 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "guest_id": "G04",
+    "reservation_id": "R04",
+    "inventory_night": "P1-DQ:2026-11-14"
   },
   "solution": [
     {

@@ -12,8 +12,8 @@
     "gender": "female",
     "age_group": "25-31",
     "occupation": "Event planner",
-    "personality": "Friendly and polite",
-    "communication_style": "Direct and concise",
+    "personality": "Easygoing and flexible",
+    "communication_style": "Polite but firm",
     "location": "United States",
     "initial_message": "Hi, I'm in the wedding block in Chicago and I need to cancel.",
     "languages": [
@@ -26,7 +26,10 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "guest_id": "G13",
+    "handoff_category": "group_coordinator",
+    "reservation_id": "R13"
   },
   "solution": [
     {

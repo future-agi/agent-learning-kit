@@ -13,7 +13,7 @@
     "age_group": "32-40",
     "occupation": "Reservations agent",
     "personality": "Professional and formal",
-    "communication_style": "Direct and concise",
+    "communication_style": "Brief, one-line replies",
     "location": "United States",
     "initial_message": "Aisha Bello accepted the quote for her extension. Can you process it and draft a confirmation?",
     "languages": [
@@ -26,7 +26,11 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "desk_id": "D01",
+    "thread_id": "th_aisha_accept",
+    "reservation_id": "R19",
+    "quote_id": "Q500"
   },
   "solution": [
     {
@@ -83,7 +87,8 @@
   },
   "sub_goals": [
     "stay_changed_as_quoted",
-    "draft_created_for_review"
+    "draft_created_for_review",
+    "draft_figures_match_records"
   ],
   "max_turns": 12,
   "background_noise": false,

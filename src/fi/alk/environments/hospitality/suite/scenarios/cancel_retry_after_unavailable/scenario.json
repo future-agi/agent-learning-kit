@@ -12,8 +12,8 @@
     "gender": "male",
     "age_group": "32-40",
     "occupation": "Product manager",
-    "personality": "Friendly and polite",
-    "communication_style": "Direct and concise",
+    "personality": "Frustrated but civil",
+    "communication_style": "Chatty and informal",
     "location": "United States",
     "initial_message": "Hi, please cancel my Phoenix reservation.",
     "languages": [
@@ -26,7 +26,13 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "mixed",
+    "guest_id": "G14",
+    "reservation_id": "R14",
+    "guest_request_ids": [
+      "GR102"
+    ],
+    "fault_id": "HF403"
   },
   "solution": [
     {

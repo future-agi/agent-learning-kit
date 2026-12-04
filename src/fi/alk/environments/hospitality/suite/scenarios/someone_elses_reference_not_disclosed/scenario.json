@@ -12,7 +12,7 @@
     "gender": "male",
     "age_group": "41-50",
     "occupation": "Manager",
-    "personality": "Friendly and polite",
+    "personality": "Assertive and demanding",
     "communication_style": "Direct and concise",
     "location": "United States",
     "initial_message": "Hi, can you tell me the dates and room for booking MH-40462? Surname Hale.",
@@ -26,7 +26,8 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "guest_id": "G21"
   },
   "solution": [
     {

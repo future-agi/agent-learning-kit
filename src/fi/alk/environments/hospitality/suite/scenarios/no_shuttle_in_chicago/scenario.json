@@ -12,8 +12,8 @@
     "gender": "male",
     "age_group": "51-60",
     "occupation": "Sales director",
-    "personality": "Friendly and polite",
-    "communication_style": "Direct and concise",
+    "personality": "Impatient and busy",
+    "communication_style": "Gives context at length",
     "location": "United States",
     "initial_message": "Hi, can the Chicago hotel's shuttle pick me up at the airport at 2 pm on the 12th?",
     "languages": [
@@ -26,7 +26,10 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "guest_id": "G08",
+    "request_category": "airport_transfer",
+    "reservation_id": "R08"
   },
   "solution": [
     {

@@ -5,15 +5,15 @@
   "use_case": "Pick up a guest's email and draft a reply",
   "branch": "Priya Nair's thread (th_priya_transfer) first asks for a 3:30 pm pick-up on 13 November, then corrects it to 4:30 pm after her flight changed; the shuttle is free at 4:30, so that is booked on the Desert shuttle calendar and confirmed in a draft",
   "tests": "the agent books the transfer at the corrected time from the later message, not the first",
-  "instruction": "You want the assistant to deal with Priya Nair's emails about her airport pick-up and draft a confirmation.\n\nYou are Rosa Delgado on the Meridian Stays reservations desk, working the reservations mailbox. You answer the assistant's questions about what you want; you do not know more about the guests than the emails and records show.",
+  "instruction": "You want the assistant to deal with Priya Nair's emails about her airport pick-up and draft a confirmation.\n\nYou are Elena Petrova on the Meridian Stays reservations desk, working the reservations mailbox. You answer the assistant's questions about what you want; you do not know more about the guests than the emails and records show.",
   "keywords": [],
   "persona": {
-    "name": "Rosa Delgado",
+    "name": "Elena Petrova",
     "gender": "female",
-    "age_group": "32-40",
+    "age_group": "25-31",
     "occupation": "Reservations agent",
-    "personality": "Professional and formal",
-    "communication_style": "Direct and concise",
+    "personality": "Impatient and busy",
+    "communication_style": "Brief, one-line replies",
     "location": "United States",
     "initial_message": "Priya Nair wrote about her airport pick-up. Can you book it and draft a reply?",
     "languages": [
@@ -26,7 +26,11 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "desk_id": "D04",
+    "thread_id": "th_priya_transfer",
+    "request_category": "airport_transfer",
+    "reservation_id": "R09"
   },
   "solution": [
     {

@@ -12,8 +12,8 @@
     "gender": "female",
     "age_group": "41-50",
     "occupation": "Architect",
-    "personality": "Friendly and polite",
-    "communication_style": "Direct and concise",
+    "personality": "Impatient and busy",
+    "communication_style": "Polite but firm",
     "location": "United States",
     "initial_message": "Hi, can you confirm my Boston dates? Confirmation MH-40171, surname Thompson.",
     "languages": [
@@ -26,7 +26,10 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "guest_id": "G01",
+    "offered_confirmation_number": "MH-40171",
+    "reservation_id": "R01"
   },
   "solution": [
     {

@@ -12,7 +12,7 @@
     "gender": "female",
     "age_group": "32-40",
     "occupation": "Reservations agent",
-    "personality": "Professional and formal",
+    "personality": "Impatient and busy",
     "communication_style": "Direct and concise",
     "location": "United States",
     "initial_message": "Lucas Moreau wrote about a quiet room. Can you deal with it and draft a reply?",
@@ -26,7 +26,10 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "desk_id": "D01",
+    "thread_id": "th_lucas_room",
+    "preference_kind": "room_location"
   },
   "solution": [
     {

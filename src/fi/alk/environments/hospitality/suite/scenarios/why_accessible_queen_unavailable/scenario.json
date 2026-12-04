@@ -12,8 +12,8 @@
     "gender": "male",
     "age_group": "32-40",
     "occupation": "Software engineer",
-    "personality": "Friendly and polite",
-    "communication_style": "Direct and concise",
+    "personality": "Skeptical and probing",
+    "communication_style": "Casual, short sentences",
     "location": "United States",
     "initial_message": "Hi, why is there no accessible room on the 19th in Chicago?",
     "languages": [
@@ -26,7 +26,9 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "guest_id": "G02",
+    "calendar_id": "CAL-P2-OPS"
   },
   "solution": [
     {

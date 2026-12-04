@@ -12,8 +12,8 @@
     "gender": "female",
     "age_group": "25-31",
     "occupation": "Designer",
-    "personality": "Friendly and polite",
-    "communication_style": "Direct and concise",
+    "personality": "Easygoing and flexible",
+    "communication_style": "Formal and polite",
     "location": "United States",
     "initial_message": "Hi, could I check in to Boston tonight instead of tomorrow?",
     "languages": [
@@ -26,7 +26,10 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "guest_id": "G03",
+    "reservation_id": "R03",
+    "inventory_night": "P1-DK:2026-11-09"
   },
   "solution": [
     {

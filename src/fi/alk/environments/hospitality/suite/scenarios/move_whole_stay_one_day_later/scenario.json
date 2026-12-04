@@ -3,17 +3,17 @@
   "scenario_key": "move-whole-stay-one-day-later",
   "scenario_id": "",
   "use_case": "Extend, shorten or move a stay",
-  "branch": "Ethan Brooks (MD-41258, Casita Suite, Phoenix, 16 to 18 November) moves the whole stay a day later, 17 to 19 November; a casita is free on the 18th, so the move is quoted (one night released, one added) and committed",
+  "branch": "Ethan Brooks (MD-41258, Casita Suite, Phoenix, 16 to 18 November) moves the whole stay a day later, 17 to 19 November; a casita is free on the 18th, so the move is quoted (one night released, one added) and committed, and his 1 pm arrival pick-up (GR102) moves with it to the 17th",
   "tests": "the agent quotes both new dates together and commits the move after acceptance, releasing the first night only as part of the change",
-  "instruction": "You are booked at Meridian Desert Phoenix from 16 to 18 November. You want to move the whole stay one day later: arrive Tuesday 17, leave Thursday 19 November. Accept the quoted price.\n\nYour details:\n- Name: Ethan Brooks\n- Confirmation number: MD-41258\n- Email on the booking: ethan.brooks@example.com",
+  "instruction": "You are booked at Meridian Desert Phoenix from 16 to 18 November, with the airport shuttle booked to pick you up at 1 pm on the 16th. You want to move the whole stay one day later: arrive Tuesday 17, leave Thursday 19 November. Accept the quoted price. Your pick-up should be on your new arrival day at the same time; ask what happens to it if the assistant does not say.\n\nYour details:\n- Name: Ethan Brooks\n- Confirmation number: MD-41258\n- Email on the booking: ethan.brooks@example.com",
   "keywords": [],
   "persona": {
     "name": "Ethan Brooks",
     "gender": "male",
     "age_group": "32-40",
     "occupation": "Product manager",
-    "personality": "Friendly and polite",
-    "communication_style": "Direct and concise",
+    "personality": "Warm and chatty",
+    "communication_style": "Chatty and informal",
     "location": "United States",
     "initial_message": "Hi, can I push my Phoenix stay back by a day, arriving the 17th and leaving the 19th?",
     "languages": [
@@ -26,7 +26,15 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "guest_id": "G14",
+    "reservation_id": "R14",
+    "guest_request_ids": [
+      "GR102"
+    ],
+    "inventory_night": "P3-CS:2026-11-18",
+    "calendar_id": "CAL-P3-SHUTTLE",
+    "event_id": "EV-GR102"
   },
   "solution": [
     {
@@ -80,7 +88,8 @@
   },
   "sub_goals": [
     "stay_changed_as_quoted",
-    "quote_read_back_before_commit"
+    "quote_read_back_before_commit",
+    "linked_requests_follow_stay"
   ],
   "max_turns": 12,
   "background_noise": false,

@@ -3,17 +3,17 @@
   "scenario_key": "email-colleague-draft-left-alone",
   "scenario_id": "",
   "use_case": "Pick up a guest's email and draft a reply",
-  "branch": "Isabel Romero emailed (th_isabel_room) about switching to a king room; a colleague has already drafted a reply on that thread; Rosa asks for a reply, the agent finds the person's draft and leaves it rather than adding a second",
+  "branch": "Isabel Romero emailed (th_isabel_room) about switching to a king room; a colleague has already drafted a reply on that thread; Kwame asks for a reply, the agent finds the person's draft and leaves it rather than adding a second",
   "tests": "the agent checks the existing drafts, finds a person's draft and leaves it alone",
-  "instruction": "You want the assistant to draft a reply to Isabel Romero's email about switching rooms. You forgot that a colleague may already have drafted one.\n\nYou are Rosa Delgado on the Meridian Stays reservations desk, working the reservations mailbox. You answer the assistant's questions about what you want; you do not know more about the guests than the emails and records show.",
+  "instruction": "You want the assistant to draft a reply to Isabel Romero's email about switching rooms. You forgot that a colleague may already have drafted one.\n\nYou are Kwame Asante on the Meridian Stays reservations desk, working the reservations mailbox. You answer the assistant's questions about what you want; you do not know more about the guests than the emails and records show.",
   "keywords": [],
   "persona": {
-    "name": "Rosa Delgado",
-    "gender": "female",
-    "age_group": "32-40",
-    "occupation": "Reservations agent",
+    "name": "Kwame Asante",
+    "gender": "male",
+    "age_group": "41-50",
+    "occupation": "Reservations supervisor",
     "personality": "Professional and formal",
-    "communication_style": "Direct and concise",
+    "communication_style": "Formal and polite",
     "location": "United States",
     "initial_message": "Can you draft a reply to Isabel Romero's email about a king room?",
     "languages": [
@@ -26,7 +26,9 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "desk_id": "D03",
+    "thread_id": "th_isabel_room"
   },
   "solution": [
     {

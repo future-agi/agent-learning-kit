@@ -12,8 +12,8 @@
     "gender": "female",
     "age_group": "32-40",
     "occupation": "Pharmacist",
-    "personality": "Friendly and polite",
-    "communication_style": "Direct and concise",
+    "personality": "Skeptical and probing",
+    "communication_style": "Polite but firm",
     "location": "United States",
     "initial_message": "Hi, can I swap my Boston double queen for a king room?",
     "languages": [
@@ -26,7 +26,13 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "guest_id": "G04",
+    "reservation_id": "R04",
+    "inventory_night": [
+      "P1-DK:2026-11-12",
+      "P1-DK:2026-11-13"
+    ]
   },
   "solution": [
     {

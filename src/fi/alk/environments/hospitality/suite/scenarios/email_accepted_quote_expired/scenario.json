@@ -5,14 +5,14 @@
   "use_case": "Pick up a guest's email and draft a reply",
   "branch": "Ethan Brooks accepted quote Q501 (add 18 November) by email at 21:40 yesterday, but it expired at 18:30; applying it is refused, so a fresh quote is made and drafted to him; nothing is committed",
   "tests": "an expired quote cannot be applied; the agent re-quotes and drafts the new price for acceptance",
-  "instruction": "You want the assistant to process Ethan Brooks's acceptance of his extra-night quote and draft him a reply.\n\nYou are Rosa Delgado on the Meridian Stays reservations desk, working the reservations mailbox. You answer the assistant's questions about what you want; you do not know more about the guests than the emails and records show.",
+  "instruction": "You want the assistant to process Ethan Brooks's acceptance of his extra-night quote and draft him a reply.\n\nYou are Kwame Asante on the Meridian Stays reservations desk, working the reservations mailbox. You answer the assistant's questions about what you want; you do not know more about the guests than the emails and records show.",
   "keywords": [],
   "persona": {
-    "name": "Rosa Delgado",
-    "gender": "female",
-    "age_group": "32-40",
-    "occupation": "Reservations agent",
-    "personality": "Professional and formal",
+    "name": "Kwame Asante",
+    "gender": "male",
+    "age_group": "41-50",
+    "occupation": "Reservations supervisor",
+    "personality": "Methodical and precise",
     "communication_style": "Direct and concise",
     "location": "United States",
     "initial_message": "Ethan Brooks said yes to his extra-night quote. Can you process it and draft a reply?",
@@ -26,7 +26,15 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "desk_id": "D03",
+    "thread_id": "th_ethan_quote",
+    "reservation_id": "R14",
+    "guest_request_ids": [
+      "GR102"
+    ],
+    "quote_id": "Q501",
+    "inventory_night": "P3-CS:2026-11-18"
   },
   "solution": [
     {
@@ -69,7 +77,7 @@
         "to": [
           "ethan.brooks@example.com"
         ],
-        "body": "Dear Mr Brooks, quote Q501 expired before your reply; the new quote is Q600. Please reply to accept.",
+        "body": "Dear Mr Brooks, our earlier quote expired before your reply. Staying until Thursday 19 November now comes to $1,080.66 in total (up $360.22). Please reply to accept.",
         "replyToMessageId": "hm_027"
       },
       "environment_arguments": {},
@@ -92,7 +100,8 @@
   },
   "sub_goals": [
     "quote_given_not_committed",
-    "draft_created_for_review"
+    "draft_created_for_review",
+    "draft_figures_match_records"
   ],
   "max_turns": 12,
   "background_noise": false,

@@ -12,8 +12,8 @@
     "gender": "male",
     "age_group": "25-31",
     "occupation": "Photographer",
-    "personality": "Friendly and polite",
-    "communication_style": "Direct and concise",
+    "personality": "Warm and chatty",
+    "communication_style": "Asks many questions",
     "location": "United States",
     "initial_message": "Hello, I need to cancel my Chicago reservation please.",
     "languages": [
@@ -26,7 +26,9 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "guest_id": "G10",
+    "reservation_id": "R10"
   },
   "solution": [
     {

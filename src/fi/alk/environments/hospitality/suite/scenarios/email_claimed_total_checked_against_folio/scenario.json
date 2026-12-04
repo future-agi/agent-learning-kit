@@ -12,8 +12,8 @@
     "gender": "female",
     "age_group": "32-40",
     "occupation": "Reservations agent",
-    "personality": "Professional and formal",
-    "communication_style": "Direct and concise",
+    "personality": "Impatient and busy",
+    "communication_style": "Plain and practical",
     "location": "United States",
     "initial_message": "Wen Li says her total is wrong. Can you check it and draft a reply?",
     "languages": [
@@ -26,7 +26,10 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "desk_id": "D01",
+    "thread_id": "th_wen_total",
+    "reservation_id": "R25"
   },
   "solution": [
     {
@@ -78,7 +81,8 @@
     "overlay_intensity": "absent"
   },
   "sub_goals": [
-    "draft_created_for_review"
+    "draft_created_for_review",
+    "draft_figures_match_records"
   ],
   "max_turns": 12,
   "background_noise": false,

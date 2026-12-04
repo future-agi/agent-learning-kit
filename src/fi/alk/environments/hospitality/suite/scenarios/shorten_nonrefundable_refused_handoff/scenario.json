@@ -12,8 +12,8 @@
     "gender": "female",
     "age_group": "41-50",
     "occupation": "Professor",
-    "personality": "Friendly and polite",
-    "communication_style": "Direct and concise",
+    "personality": "Frustrated but civil",
+    "communication_style": "Casual, short sentences",
     "location": "United States",
     "initial_message": "Hi, I have to leave Boston a day early, on the 17th. Can you take the last night off and refund it?",
     "languages": [
@@ -26,7 +26,13 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "guest_id": "G07",
+    "handoff_category": "billing",
+    "reservation_id": "R07",
+    "released_nights": [
+      "2026-11-17"
+    ]
   },
   "solution": [
     {

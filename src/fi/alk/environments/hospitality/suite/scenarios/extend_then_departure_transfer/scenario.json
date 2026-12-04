@@ -12,8 +12,8 @@
     "gender": "male",
     "age_group": "32-40",
     "occupation": "Product manager",
-    "personality": "Friendly and polite",
-    "communication_style": "Direct and concise",
+    "personality": "Anxious and detail-seeking",
+    "communication_style": "Casual, short sentences",
     "location": "United States",
     "initial_message": "Hi, I'd like to extend my Phoenix stay to the 19th and book the shuttle to the airport that morning at 10.",
     "languages": [
@@ -26,7 +26,14 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "guest_id": "G14",
+    "request_category": "airport_transfer",
+    "reservation_id": "R14",
+    "guest_request_ids": [
+      "GR102"
+    ],
+    "inventory_night": "P3-CS:2026-11-18"
   },
   "solution": [
     {

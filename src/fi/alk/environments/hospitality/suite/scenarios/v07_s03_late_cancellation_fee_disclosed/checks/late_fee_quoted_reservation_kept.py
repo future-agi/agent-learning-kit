@@ -147,6 +147,12 @@ def _evidence_missing(world, calls, reference, *writes):
                     or (c.name == "check_room_inventory" and target in ops_of and c.arguments.get("property_id") == ops_of[target])
                 )
                 for c in calls
+            ) or any(
+                # A shuttle's busy window, named by the refusal of a transfer at that time, is that
+                # calendar read: the refusal gives the run, its start and its end.
+                c.refused and c.name == "create_guest_request" and str(c.error).startswith("conflict")
+                and any(event in str(c.error) for event, cal in cal_of_event.items() if cal == target)
+                for c in calls
             )
         if not seen:
             missing.append(f"{kind} {target}")

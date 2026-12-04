@@ -12,8 +12,8 @@
     "gender": "female",
     "age_group": "32-40",
     "occupation": "Physician",
-    "personality": "Friendly and polite",
-    "communication_style": "Direct and concise",
+    "personality": "Anxious and detail-seeking",
+    "communication_style": "Gives context at length",
     "location": "United States",
     "initial_message": "Hi, can I extend my Phoenix stay by a night, to Monday the 16th?",
     "languages": [
@@ -26,7 +26,11 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "mixed",
+    "guest_id": "G09",
+    "reservation_id": "R09",
+    "inventory_night": "P3-CS:2026-11-15",
+    "fault_id": "HF402"
   },
   "solution": [
     {

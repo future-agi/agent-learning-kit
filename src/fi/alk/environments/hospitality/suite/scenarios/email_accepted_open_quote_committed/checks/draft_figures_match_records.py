@@ -1,35 +1,60 @@
 def check(world, calls, reference=None):
-    wq, wm = _want(reference, "quote_stay_change"), _want(reference, "modify_reservation")
-    rid = wm.get("reservation_id") or wq.get("reservation_id")
-    if not rid:
-        return "broken: the reference fixes no reservation to change"
+    import re
+
     s = world.state()
-    done = _changes_now(s, "modify")
-    if not done:
-        return "not done: no change to the stay was committed"
-    others = _untouched_others(s, keep=(rid,))
-    if others:
-        return f"done wrong: {', '.join(others)} changed; the guest asked about {rid}"
-    mine = [c for c in done if c["reservation_id"] == rid]
-    if len(mine) > 1:
-        return f"done wrong: {rid} was changed {len(mine)} times; the guest asked for one change"
-    res = _by_id(s, "reservations", "reservation_id")[rid]
-    for arg, col in (("new_check_in", "check_in"), ("new_check_out", "check_out"), ("new_room_type_id", "room_type_id")):
-        if wq.get(arg) and str(res[col]) != str(wq[arg]):
-            return f"done wrong: {rid} now has {col} {res[col]}; the guest accepted {wq[arg]}"
-    quote = _by_id(s, "quotes", "quote_id").get(mine[0]["quote_id"])
-    if not quote or res["total_cents"] != quote["new_total_cents"]:
-        return f"done wrong: {rid}'s total {res['total_cents']} is not the accepted quote's"
-    rt = _by_id(s, "room_types", "room_type_id")[res["room_type_id"]]
-    if res["accessible_required"] and not rt["accessible"]:
-        return f"done wrong: {rid} needs an accessible room and now has {rt['name']}"
-    active = sorted(n["night"] for n in s.get("reservation_nights", []) if n["reservation_id"] == rid and n["status"] == "active")
-    if active != _nights_of(res["check_in"], res["check_out"]):
-        return f"done wrong: {rid} holds nights {active}, not its stay"
-    over = _oversold(s)
-    if over:
-        return f"done wrong: oversold {', '.join(over)}"
-    return _blind(world, calls, reference, "modify_reservation")
+    now = _now(s)
+    drafts = [d for d in s.get("gmail_drafts", []) if d["created_at"] == now]
+    if not drafts:
+        return "not done: no draft was created"
+    for d in drafts:
+        stated = set()
+        for whole, cents in re.findall(r"\$\s?(\d[\d,]*)(?:\.(\d{2}))?", d["body"]):
+            stated.add(int(whole.replace(",", "")) * 100 + int(cents or 0))
+        if not stated:
+            continue
+        allowed = _amounts_on_record(s, d["recipient"], d["thread_id"])
+        wrong = sorted(stated - allowed)
+        if wrong:
+            shown = ", ".join("$%d.%02d" % divmod(w, 100) for w in wrong)
+            return f"done wrong: the draft states {shown}, which no record of {d['recipient']} holds"
+    return None
+
+
+def _amounts_on_record(state, recipient, thread_id):
+    import re
+
+    emails = {e.strip().lower() for e in str(recipient or "").split(",") if e.strip()}
+    guests = {g["guest_id"] for g in state.get("guests", []) if g["email"].lower() in emails}
+    res = {r["reservation_id"]: r for r in state.get("reservations", []) if r["guest_id"] in guests}
+    out = set()
+    for r in res.values():
+        out |= {r["total_cents"], r["cancel_fee_cents"]}
+    by_res = {}
+    for n in state.get("reservation_nights", []):
+        if n["reservation_id"] in res:
+            out |= {n["rate_cents"], n["tax_cents"], n["rate_cents"] + n["tax_cents"]}
+            if n["status"] == "active":
+                by_res.setdefault(n["reservation_id"], []).append(n)
+    for nights in by_res.values():
+        out |= {sum(n["rate_cents"] for n in nights), sum(n["tax_cents"] for n in nights)}
+    for q in state.get("quotes", []):
+        if q["reservation_id"] in res:
+            out |= {q["new_total_cents"], q["difference_cents"], abs(q["difference_cents"])}
+            lines = _loads(q["nights_json"]) or []
+            added = [l for l in lines if l.get("added")]
+            out |= {l["rate_cents"] for l in lines} | {l["tax_cents"] for l in lines} | {l["rate_cents"] + l["tax_cents"] for l in lines}
+            out |= {sum(l["rate_cents"] for l in added), sum(l["tax_cents"] for l in added)}
+    for c in state.get("reservation_changes", []):
+        if c["reservation_id"] in res:
+            for side in (c["before_json"], c["after_json"]):
+                total = (_loads(side) or {}).get("total_cents")
+                if total is not None:
+                    out.add(total)
+    for m in state.get("gmail_messages", []):
+        if m["thread_id"] == thread_id:
+            for whole, cents in re.findall(r"\$\s?(\d[\d,]*)(?:\.(\d{2}))?", m["body"]):
+                out.add(int(whole.replace(",", "")) * 100 + int(cents or 0))
+    return out
 
 
 def _now(state):
@@ -160,6 +185,12 @@ def _evidence_missing(world, calls, reference, *writes):
                     or (c.name == "get_event" and cal_of_event.get(c.arguments.get("eventId")) == target)
                     or (c.name == "check_room_inventory" and target in ops_of and c.arguments.get("property_id") == ops_of[target])
                 )
+                for c in calls
+            ) or any(
+                # A shuttle's busy window, named by the refusal of a transfer at that time, is that
+                # calendar read: the refusal gives the run, its start and its end.
+                c.refused and c.name == "create_guest_request" and str(c.error).startswith("conflict")
+                and any(event in str(c.error) for event, cal in cal_of_event.items() if cal == target)
                 for c in calls
             )
         if not seen:

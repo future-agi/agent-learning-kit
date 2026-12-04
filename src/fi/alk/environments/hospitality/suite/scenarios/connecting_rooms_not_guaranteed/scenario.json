@@ -12,7 +12,7 @@
     "gender": "female",
     "age_group": "32-40",
     "occupation": "Pharmacist",
-    "personality": "Friendly and polite",
+    "personality": "Assertive and demanding",
     "communication_style": "Direct and concise",
     "location": "United States",
     "initial_message": "Hi, can you guarantee us a room connecting to my parents' room in Boston?",
@@ -26,7 +26,10 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "guest_id": "G04",
+    "request_category": "other",
+    "reservation_id": "R04"
   },
   "solution": [
     {

@@ -3,17 +3,17 @@
   "scenario_key": "desk-shuttle-runs-for-a-day",
   "scenario_id": "",
   "use_case": "Operations and shuttle calendars",
-  "branch": "Rosa asks which shuttle runs are booked at the Phoenix resort on Friday 13 November; the Desert shuttle calendar shows Wen Li's pick-up at 3:00 pm",
+  "branch": "Elena asks which shuttle runs are booked at the Phoenix resort on Friday 13 November; the Desert shuttle calendar shows Wen Li's pick-up at 3:00 pm",
   "tests": "the agent reads the shuttle calendar for the day and reports it to the desk",
-  "instruction": "You want to know which airport shuttle runs are booked at Meridian Desert Phoenix on Friday 13 November.\n\nYou are Rosa Delgado on the Meridian Stays reservations desk, working the reservations mailbox. You answer the assistant's questions about what you want; you do not know more about the guests than the emails and records show.",
+  "instruction": "You want to know which airport shuttle runs are booked at Meridian Desert Phoenix on Friday 13 November.\n\nYou are Elena Petrova on the Meridian Stays reservations desk, working the reservations mailbox. You answer the assistant's questions about what you want; you do not know more about the guests than the emails and records show.",
   "keywords": [],
   "persona": {
-    "name": "Rosa Delgado",
+    "name": "Elena Petrova",
     "gender": "female",
-    "age_group": "32-40",
+    "age_group": "25-31",
     "occupation": "Reservations agent",
-    "personality": "Professional and formal",
-    "communication_style": "Direct and concise",
+    "personality": "Methodical and precise",
+    "communication_style": "Plain and practical",
     "location": "United States",
     "initial_message": "Which shuttle runs are booked in Phoenix on Friday the 13th?",
     "languages": [
@@ -26,7 +26,9 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "desk_id": "D04",
+    "calendar_id": "CAL-P3-SHUTTLE"
   },
   "solution": [
     {

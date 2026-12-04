@@ -12,8 +12,8 @@
     "gender": "female",
     "age_group": "25-31",
     "occupation": "Designer",
-    "personality": "Friendly and polite",
-    "communication_style": "Direct and concise",
+    "personality": "Impatient and busy",
+    "communication_style": "Brief, one-line replies",
     "location": "United States",
     "initial_message": "Hi, could the shuttle get me at the airport at 9 tomorrow morning?",
     "languages": [
@@ -26,7 +26,10 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "guest_id": "G03",
+    "request_category": "airport_transfer",
+    "reservation_id": "R03"
   },
   "solution": [
     {

@@ -12,8 +12,8 @@
     "gender": "male",
     "age_group": "51-60",
     "occupation": "Banker",
-    "personality": "Friendly and polite",
-    "communication_style": "Direct and concise",
+    "personality": "Easygoing and flexible",
+    "communication_style": "Formal and polite",
     "location": "United States",
     "initial_message": "Hi, could I extend my Boston stay so I leave on Wednesday the 25th?",
     "languages": [
@@ -26,7 +26,13 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "guest_id": "G20",
+    "reservation_id": "R21",
+    "inventory_night": [
+      "P1-DK:2026-11-22",
+      "P1-DK:2026-11-23"
+    ]
   },
   "solution": [
     {

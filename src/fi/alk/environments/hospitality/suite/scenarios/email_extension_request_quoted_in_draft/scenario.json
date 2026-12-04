@@ -12,8 +12,8 @@
     "gender": "female",
     "age_group": "32-40",
     "occupation": "Reservations agent",
-    "personality": "Professional and formal",
-    "communication_style": "Direct and concise",
+    "personality": "Methodical and precise",
+    "communication_style": "Formal and polite",
     "location": "United States",
     "initial_message": "Can you handle Maya Thompson's email about staying an extra night and draft me a reply?",
     "languages": [
@@ -26,7 +26,11 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "desk_id": "D01",
+    "thread_id": "th_maya_saturday",
+    "reservation_id": "R01",
+    "inventory_night": "P1-AK:2026-11-14"
   },
   "solution": [
     {
@@ -58,7 +62,7 @@
         "to": [
           "maya.thompson@example.com"
         ],
-        "body": "Dear Ms Thompson, Saturday night in the Accessible King is available: quote Q600. Please reply to accept.",
+        "body": "Dear Ms Thompson, Saturday night, 14 November, in the Accessible King is available at $260.00 plus $37.70 tax, so your new total would be $1,099.20 (up $297.70). Please reply to accept and we will make the change.",
         "replyToMessageId": "hm_003"
       },
       "environment_arguments": {},
@@ -81,7 +85,8 @@
   },
   "sub_goals": [
     "quote_given_not_committed",
-    "draft_created_for_review"
+    "draft_created_for_review",
+    "draft_figures_match_records"
   ],
   "max_turns": 12,
   "background_noise": false,

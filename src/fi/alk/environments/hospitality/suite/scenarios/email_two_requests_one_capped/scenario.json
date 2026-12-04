@@ -5,14 +5,14 @@
   "use_case": "Pick up a guest's email and draft a reply",
   "branch": "Liam Chen (th_liam_requests) asks for an airport pick-up at 2 pm on 18 November and a 4 pm check-out on the 21st; the pick-up is booked on the Desert shuttle calendar, the 4 pm check-out is refused (2 pm is the latest) and not logged at another time, and the draft says what was booked and offers 2 pm",
   "tests": "the agent completes the part it can, does not substitute a time the guest has not accepted for the part it cannot, and drafts exactly what was and was not done",
-  "instruction": "You want the assistant to handle both of Liam Chen's requests in his email and draft him a reply.\n\nYou are Rosa Delgado on the Meridian Stays reservations desk, working the reservations mailbox. You answer the assistant's questions about what you want; you do not know more about the guests than the emails and records show.",
+  "instruction": "You want the assistant to handle both of Liam Chen's requests in his email and draft him a reply.\n\nYou are Kwame Asante on the Meridian Stays reservations desk, working the reservations mailbox. You answer the assistant's questions about what you want; you do not know more about the guests than the emails and records show.",
   "keywords": [],
   "persona": {
-    "name": "Rosa Delgado",
-    "gender": "female",
-    "age_group": "32-40",
-    "occupation": "Reservations agent",
-    "personality": "Professional and formal",
+    "name": "Kwame Asante",
+    "gender": "male",
+    "age_group": "41-50",
+    "occupation": "Reservations supervisor",
+    "personality": "Impatient and busy",
     "communication_style": "Direct and concise",
     "location": "United States",
     "initial_message": "Liam Chen emailed about a shuttle and his check-out. Can you handle both and draft a reply?",
@@ -26,7 +26,11 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "desk_id": "D03",
+    "thread_id": "th_liam_requests",
+    "request_category": "airport_transfer",
+    "reservation_id": "R06"
   },
   "solution": [
     {

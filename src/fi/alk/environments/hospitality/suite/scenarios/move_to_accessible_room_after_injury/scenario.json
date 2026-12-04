@@ -12,7 +12,7 @@
     "gender": "male",
     "age_group": "51-60",
     "occupation": "Sales director",
-    "personality": "Friendly and polite",
+    "personality": "Anxious and detail-seeking",
     "communication_style": "Direct and concise",
     "location": "United States",
     "initial_message": "Hi, I've just had knee surgery. Can I move to an accessible room for my Chicago stay?",
@@ -26,7 +26,15 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "guest_id": "G08",
+    "preference_kind": "accessibility",
+    "reservation_id": "R08",
+    "inventory_night": [
+      "P2-AQ:2026-11-12",
+      "P2-AQ:2026-11-13",
+      "P2-AQ:2026-11-14"
+    ]
   },
   "solution": [
     {

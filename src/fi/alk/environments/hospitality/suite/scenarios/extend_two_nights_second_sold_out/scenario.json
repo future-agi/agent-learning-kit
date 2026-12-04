@@ -12,8 +12,8 @@
     "gender": "female",
     "age_group": "41-50",
     "occupation": "Architect",
-    "personality": "Friendly and polite",
-    "communication_style": "Direct and concise",
+    "personality": "Warm and chatty",
+    "communication_style": "Polite but firm",
     "location": "United States",
     "initial_message": "Hello, I'd like to stay two more nights in Boston, until Monday the 16th, same accessible room please.",
     "languages": [
@@ -26,7 +26,13 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "guest_id": "G01",
+    "reservation_id": "R01",
+    "guest_request_ids": [
+      "GR105"
+    ],
+    "inventory_night": "P1-AK:2026-11-14"
   },
   "solution": [
     {

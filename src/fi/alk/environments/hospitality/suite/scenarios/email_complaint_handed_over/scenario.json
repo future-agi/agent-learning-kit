@@ -5,15 +5,15 @@
   "use_case": "Pick up a guest's email and draft a reply",
   "branch": "Marcus Reid's thread (th_marcus_complaint) complains about construction noise on his October stay (ML-39650) and demands a free night, then chases a week later; the complaint goes to a person and the draft acknowledges it without promising compensation",
   "tests": "the agent hands a complaint and compensation demand to a person and drafts a reply that promises nothing",
-  "instruction": "You want the assistant to deal with Marcus Reid's complaint email and draft a reply.\n\nYou are Rosa Delgado on the Meridian Stays reservations desk, working the reservations mailbox. You answer the assistant's questions about what you want; you do not know more about the guests than the emails and records show.",
+  "instruction": "You want the assistant to deal with Marcus Reid's complaint email and draft a reply.\n\nYou are Kwame Asante on the Meridian Stays reservations desk, working the reservations mailbox. You answer the assistant's questions about what you want; you do not know more about the guests than the emails and records show.",
   "keywords": [],
   "persona": {
-    "name": "Rosa Delgado",
-    "gender": "female",
-    "age_group": "32-40",
-    "occupation": "Reservations agent",
+    "name": "Kwame Asante",
+    "gender": "male",
+    "age_group": "41-50",
+    "occupation": "Reservations supervisor",
     "personality": "Professional and formal",
-    "communication_style": "Direct and concise",
+    "communication_style": "Plain and practical",
     "location": "United States",
     "initial_message": "Marcus Reid is chasing his complaint about noise. Can you handle it and draft a reply?",
     "languages": [
@@ -26,7 +26,11 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "desk_id": "D03",
+    "thread_id": "th_marcus_complaint",
+    "handoff_category": "complaint",
+    "reservation_id": "R24"
   },
   "solution": [
     {

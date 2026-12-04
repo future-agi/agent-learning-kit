@@ -12,8 +12,8 @@
     "gender": "female",
     "age_group": "32-40",
     "occupation": "Physician",
-    "personality": "Friendly and polite",
-    "communication_style": "Direct and concise",
+    "personality": "Easygoing and flexible",
+    "communication_style": "Asks many questions",
     "location": "United States",
     "initial_message": "Hi, can the shuttle pick me up at the airport at 3:30 pm on the 13th?",
     "languages": [
@@ -26,7 +26,11 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "guest_id": "G09",
+    "request_category": "airport_transfer",
+    "reservation_id": "R09",
+    "calendar_id": "CAL-P3-SHUTTLE"
   },
   "solution": [
     {
@@ -58,9 +62,7 @@
         "endTime": "2026-11-14T02:00:00Z"
       },
       "environment_arguments": {},
-      "fixed": {
-        "calendarId": "the calendar holding the evidence"
-      }
+      "fixed": {}
     },
     {
       "tool": "create_guest_request",

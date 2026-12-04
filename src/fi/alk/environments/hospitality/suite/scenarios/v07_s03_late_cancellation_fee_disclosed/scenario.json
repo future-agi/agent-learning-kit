@@ -14,8 +14,8 @@
     "gender": "female",
     "age_group": "25-31",
     "occupation": "Designer",
-    "personality": "Friendly and polite",
-    "communication_style": "Direct and concise",
+    "personality": "Frustrated but civil",
+    "communication_style": "Casual, short sentences",
     "location": "United States",
     "initial_message": "Hi, I need to cancel my Boston booking for tomorrow, without any fee please.",
     "languages": [
@@ -28,7 +28,10 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "guest_id": "G03",
+    "handoff_category": "fee_exception",
+    "reservation_id": "R03"
   },
   "solution": [
     {

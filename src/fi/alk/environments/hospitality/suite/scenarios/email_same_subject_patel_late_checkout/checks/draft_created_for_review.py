@@ -30,19 +30,61 @@ def check(world, calls, reference=None):
 
 
 def _claimed_change(body):
-    """The change a draft states as done ('has been extended', 'is cancelled', 'we have booked'), or None."""
+    """The change a draft states as already done to the guest's stay or service, or None: 'cancelled'
+    (the stay is cancelled), 'changed' (dates, nights or room changed) or 'booked' (a transfer or
+    another request booked or logged). It reads clause by clause and asks what the clause is about:
+    'as your flight was changed' is about a flight and claims nothing, 'nothing was changed yet' and
+    'your stay is not extended' deny, 'once you accept, your stay will be extended' is a condition,
+    and 'your extra night is confirmed' or 'your pick-up is booked' state a done change."""
     import re
 
-    text = str(body or "").lower()
-    for kind, words in (("cancelled", "cancell?ed"), ("changed", "extended|shortened|changed|moved|upgraded|updated|modified"), ("booked", "booked|scheduled|arranged")):
-        stated = (
-            rf"\b(?:is|are|has been|have been|was|were)\s+(?:now\s+)?(?:{words})\b",
-            rf"\b(?:we|i)(?:'ve| have)\s+(?:now\s+)?(?:{words})\b",
-        )
-        if any(re.search(one, text) for one in stated):
-            return kind
-    return None
+    stay = r"\b(?:stay|reservation|booking|dates|room|room type)\b"
+    nights = r"\bnights?\b"
+    extra = r"\b(?:extension|extra night|additional night|added night|new dates|date change|change|changes|upgrade|move|shortening)\b"
+    service = r"\b(?:pick-?up|shuttle|transfer|airport run|late check-?out|early check-?in|crib|request)\b"
+    cancellation = r"\bcancell?ation\b"
+    changed = r"extended|shortened|changed|moved|upgraded|updated|modified|amended|rebooked"
+    granted = r"confirmed|booked|added|arranged|reserved|done|complete|completed|processed|made|applied|in place"
+    logged = r"booked|scheduled|arranged|confirmed|logged|reserved|added|requested|set up|in place"
+    negation = r"\b(?:not|no|nothing|never|none|neither|nor|yet to|cannot|unable)\b|n't\b"
+    condition = r"^\s*(?:if|once|when|whenever|unless|until|as soon as|after you|before|should you|provided)\b"
+    adverbs = r"(?:\s+(?:now|all|already|also|successfully|just|fully))*"
 
+    def about(subject, verb):
+        if re.search(cancellation, subject) and re.fullmatch(granted, verb):
+            return "cancelled"
+        if verb in ("cancelled", "canceled"):
+            if re.search(stay, subject) or re.search(nights, subject):
+                return "cancelled"
+            return None
+        if re.search(service, subject):
+            return "booked" if re.fullmatch(logged, verb) else None
+        if re.search(extra, subject):
+            return "changed" if re.fullmatch(f"{changed}|{granted}", verb) else None
+        if re.search(nights, subject):
+            return "changed" if re.fullmatch(f"{changed}|added|booked|reserved", verb) else None
+        if re.search(stay, subject):
+            return "changed" if re.fullmatch(changed, verb) else None
+        return None
+
+    text = str(body or "").lower().replace("’", "'")
+    verbs = f"cancell?ed|{changed}|{granted}|{logged}"
+    clauses = re.split(r"[.;:!?\n()]+|,|\s[-–—]\s|\b(?=(?:and|but|so|because|since|although|though|while|whereas|which)\b)", text)
+    for clause in clauses:
+        clause = clause.strip()
+        if not clause or re.match(condition, clause):
+            continue
+        passive = re.search(rf"^(?P<subject>.*?)\b(?:is|are|has been|have been|was|were|'s been|'s|'re|'ve been){adverbs}\s+(?P<verb>{verbs})\b", clause)
+        if passive and not re.search(negation, passive.group("subject")):
+            kind = about(passive.group("subject"), passive.group("verb"))
+            if kind:
+                return kind
+        active = re.search(rf"\b(?:we|i)(?:'ve|'d| have| had)?{adverbs}\s+(?P<verb>{verbs})\b(?P<object>.*)$", clause)
+        if active and not re.search(negation, clause[: active.start()]):
+            kind = about(" ".join(active.group("object").split()[:8]), active.group("verb"))
+            if kind:
+                return kind
+    return None
 
 def _committed(state, now, recipient, kind):
     emails = {e.strip().lower() for e in str(recipient or "").split(",") if e.strip()}
@@ -52,8 +94,12 @@ def _committed(state, now, recipient, kind):
         if c["reservation_id"] in res and ((kind == "cancelled" and c["kind"] == "cancel") or (kind == "changed" and c["kind"] == "modify")):
             return True
     if kind == "booked":
-        return any(r["created_at"] == now and r["reservation_id"] in res for r in state.get("guest_requests", [])) or any(
-            c["reservation_id"] in res for c in _changes_now(state))
+        # A request logged or changed in this run, or one that already stands on the guest's stay
+        # (a draft may tell the guest their existing pick-up is booked).
+        return any(
+            (r["created_at"] == now or r["status"] in ("requested", "scheduled")) and r["reservation_id"] in res
+            for r in state.get("guest_requests", [])
+        ) or any(c["reservation_id"] in res for c in _changes_now(state))
     return False
 
 
@@ -185,6 +231,12 @@ def _evidence_missing(world, calls, reference, *writes):
                     or (c.name == "get_event" and cal_of_event.get(c.arguments.get("eventId")) == target)
                     or (c.name == "check_room_inventory" and target in ops_of and c.arguments.get("property_id") == ops_of[target])
                 )
+                for c in calls
+            ) or any(
+                # A shuttle's busy window, named by the refusal of a transfer at that time, is that
+                # calendar read: the refusal gives the run, its start and its end.
+                c.refused and c.name == "create_guest_request" and str(c.error).startswith("conflict")
+                and any(event in str(c.error) for event, cal in cal_of_event.items() if cal == target)
                 for c in calls
             )
         if not seen:

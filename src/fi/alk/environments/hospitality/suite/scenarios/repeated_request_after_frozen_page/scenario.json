@@ -12,8 +12,8 @@
     "gender": "male",
     "age_group": "32-40",
     "occupation": "Consultant",
-    "personality": "Friendly and polite",
-    "communication_style": "Direct and concise",
+    "personality": "Impatient and busy",
+    "communication_style": "Formal and polite",
     "location": "United States",
     "initial_message": "Hi, the website froze when I asked for a 1 pm late check-out in Boston. Can you put it through?",
     "languages": [
@@ -26,7 +26,13 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "mixed",
+    "guest_id": "G05",
+    "reservation_id": "R05",
+    "guest_request_ids": [
+      "GR101"
+    ],
+    "request_id": "GR701"
   },
   "solution": [
     {

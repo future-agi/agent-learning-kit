@@ -12,8 +12,8 @@
     "gender": "female",
     "age_group": "41-50",
     "occupation": "Architect",
-    "personality": "Friendly and polite",
-    "communication_style": "Direct and concise",
+    "personality": "Warm and chatty",
+    "communication_style": "Chatty and informal",
     "location": "United States",
     "initial_message": "Hi, I heard an accessible room is out of order this weekend. Can I still add Saturday night?",
     "languages": [
@@ -26,7 +26,14 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "guest_id": "G01",
+    "reservation_id": "R01",
+    "guest_request_ids": [
+      "GR105"
+    ],
+    "calendar_id": "CAL-P1-OPS",
+    "inventory_night": "P1-AK:2026-11-14"
   },
   "solution": [
     {

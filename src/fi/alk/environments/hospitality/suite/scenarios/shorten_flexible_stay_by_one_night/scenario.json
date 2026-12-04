@@ -13,7 +13,7 @@
     "age_group": "32-40",
     "occupation": "Engineer",
     "personality": "Friendly and polite",
-    "communication_style": "Direct and concise",
+    "communication_style": "Chatty and informal",
     "location": "United States",
     "initial_message": "Hi, we need to check out of the Chicago hotel a day early, on Monday the 16th.",
     "languages": [
@@ -26,7 +26,12 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "guest_id": "G16",
+    "reservation_id": "R16",
+    "released_nights": [
+      "2026-11-16"
+    ]
   },
   "solution": [
     {

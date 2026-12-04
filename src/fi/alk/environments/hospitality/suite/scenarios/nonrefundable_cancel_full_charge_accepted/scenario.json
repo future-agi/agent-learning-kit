@@ -12,8 +12,8 @@
     "gender": "female",
     "age_group": "41-50",
     "occupation": "Professor",
-    "personality": "Friendly and polite",
-    "communication_style": "Direct and concise",
+    "personality": "Frustrated but civil",
+    "communication_style": "Formal and polite",
     "location": "United States",
     "initial_message": "Hi, I can't make my Boston trip anymore. Please cancel it.",
     "languages": [
@@ -26,7 +26,9 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "guest_id": "G07",
+    "reservation_id": "R07"
   },
   "solution": [
     {

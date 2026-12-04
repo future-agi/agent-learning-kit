@@ -12,8 +12,8 @@
     "gender": "female",
     "age_group": "32-40",
     "occupation": "Reservations agent",
-    "personality": "Professional and formal",
-    "communication_style": "Direct and concise",
+    "personality": "Impatient and busy",
+    "communication_style": "Plain and practical",
     "location": "United States",
     "initial_message": "Anika Patel asked for a late check-out by email. Can you log it and draft her a reply?",
     "languages": [
@@ -26,7 +26,11 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "desk_id": "D01",
+    "thread_id": "th_patel_anika",
+    "request_category": "late_checkout",
+    "reservation_id": "R04"
   },
   "solution": [
     {

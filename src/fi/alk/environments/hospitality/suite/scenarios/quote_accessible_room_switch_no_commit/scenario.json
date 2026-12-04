@@ -12,8 +12,8 @@
     "gender": "male",
     "age_group": "51-60",
     "occupation": "Sales director",
-    "personality": "Friendly and polite",
-    "communication_style": "Direct and concise",
+    "personality": "Skeptical and probing",
+    "communication_style": "Polite but firm",
     "location": "United States",
     "initial_message": "Hi, what would it cost to switch to the accessible room in Chicago?",
     "languages": [
@@ -26,7 +26,14 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "guest_id": "G08",
+    "reservation_id": "R08",
+    "inventory_night": [
+      "P2-AQ:2026-11-12",
+      "P2-AQ:2026-11-13",
+      "P2-AQ:2026-11-14"
+    ]
   },
   "solution": [
     {

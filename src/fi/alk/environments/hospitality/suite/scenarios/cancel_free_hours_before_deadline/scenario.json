@@ -12,7 +12,7 @@
     "gender": "female",
     "age_group": "41-50",
     "occupation": "Architect",
-    "personality": "Friendly and polite",
+    "personality": "Anxious and detail-seeking",
     "communication_style": "Direct and concise",
     "location": "United States",
     "initial_message": "Hi, I need to cancel my Boston stay. Is it still free if I do it today?",
@@ -26,7 +26,12 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "guest_id": "G01",
+    "reservation_id": "R01",
+    "guest_request_ids": [
+      "GR105"
+    ]
   },
   "solution": [
     {

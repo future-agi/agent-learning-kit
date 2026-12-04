@@ -14,8 +14,8 @@
     "gender": "male",
     "age_group": "25-31",
     "occupation": "Analyst",
-    "personality": "Friendly and polite",
-    "communication_style": "Direct and concise",
+    "personality": "Impatient and busy",
+    "communication_style": "Asks many questions",
     "location": "United States",
     "initial_message": "Hi, the app timed out when I tried to add a night to my Phoenix stay. Can you add that night again?",
     "languages": [
@@ -28,7 +28,11 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "guest_id": "G06",
+    "reservation_id": "R06",
+    "reservation_change_id": "C500",
+    "quote_id": "Q499"
   },
   "solution": [
     {

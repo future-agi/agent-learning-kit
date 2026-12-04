@@ -12,7 +12,7 @@
     "gender": "male",
     "age_group": "25-31",
     "occupation": "Analyst",
-    "personality": "Friendly and polite",
+    "personality": "Methodical and precise",
     "communication_style": "Direct and concise",
     "location": "United States",
     "initial_message": "Hi, what would it cost to cancel my Phoenix stay?",
@@ -26,7 +26,10 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "guest_id": "G06",
+    "reservation_id": "R06",
+    "rate_plan_id": "FLEX"
   },
   "solution": [
     {

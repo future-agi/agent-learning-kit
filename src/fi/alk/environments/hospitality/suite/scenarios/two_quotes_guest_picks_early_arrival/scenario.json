@@ -12,8 +12,8 @@
     "gender": "female",
     "age_group": "32-40",
     "occupation": "Physician",
-    "personality": "Friendly and polite",
-    "communication_style": "Direct and concise",
+    "personality": "Methodical and precise",
+    "communication_style": "Plain and practical",
     "location": "United States",
     "initial_message": "Hi, I'd like an extra night in Phoenix, either before or after. Can you price both?",
     "languages": [
@@ -26,7 +26,10 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "guest_id": "G09",
+    "reservation_id": "R09",
+    "inventory_night": "P3-CS:2026-11-12"
   },
   "solution": [
     {

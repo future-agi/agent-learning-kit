@@ -14,8 +14,8 @@
     "gender": "male",
     "age_group": "32-40",
     "occupation": "Software engineer",
-    "personality": "Friendly and polite",
-    "communication_style": "Direct and concise",
+    "personality": "Anxious and detail-seeking",
+    "communication_style": "Plain and practical",
     "location": "United States",
     "initial_message": "Hi, can I add Thursday night to my Chicago stay? Any room is fine if it's accessible.",
     "languages": [
@@ -28,7 +28,10 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "guest_id": "G02",
+    "reservation_id": "R02",
+    "inventory_night": "P2-AQ:2026-11-19"
   },
   "solution": [
     {

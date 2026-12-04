@@ -12,8 +12,8 @@
     "gender": "male",
     "age_group": "25-31",
     "occupation": "Student",
-    "personality": "Friendly and polite",
-    "communication_style": "Direct and concise",
+    "personality": "Skeptical and probing",
+    "communication_style": "Chatty and informal",
     "location": "United States",
     "initial_message": "Hi, could I arrive in Phoenix on the 14th instead of the 20th?",
     "languages": [
@@ -26,7 +26,18 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "guest_id": "G18",
+    "reservation_id": "R18",
+    "calendar_id": "CAL-P3-OPS",
+    "inventory_night": [
+      "P3-CS:2026-11-14",
+      "P3-CS:2026-11-15",
+      "P3-CS:2026-11-16",
+      "P3-CS:2026-11-17",
+      "P3-CS:2026-11-18",
+      "P3-CS:2026-11-19"
+    ]
   },
   "solution": [
     {

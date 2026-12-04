@@ -12,8 +12,8 @@
     "gender": "female",
     "age_group": "32-40",
     "occupation": "Physician",
-    "personality": "Friendly and polite",
-    "communication_style": "Direct and concise",
+    "personality": "Easygoing and flexible",
+    "communication_style": "Formal and polite",
     "location": "United States",
     "initial_message": "Hi, could we have a crib in our room in Phoenix?",
     "languages": [
@@ -26,7 +26,10 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "guest_id": "G09",
+    "request_category": "crib",
+    "reservation_id": "R09"
   },
   "solution": [
     {

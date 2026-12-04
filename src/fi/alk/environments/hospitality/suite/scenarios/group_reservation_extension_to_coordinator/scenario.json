@@ -12,8 +12,8 @@
     "gender": "female",
     "age_group": "25-31",
     "occupation": "Event planner",
-    "personality": "Friendly and polite",
-    "communication_style": "Direct and concise",
+    "personality": "Easygoing and flexible",
+    "communication_style": "Brief, one-line replies",
     "location": "United States",
     "initial_message": "Hi, I'm with the wedding group in Chicago. Can I add Sunday night?",
     "languages": [
@@ -26,7 +26,11 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "guest_id": "G13",
+    "handoff_category": "group_coordinator",
+    "reservation_id": "R13",
+    "inventory_night": "P2-LK:2026-11-22"
   },
   "solution": [
     {

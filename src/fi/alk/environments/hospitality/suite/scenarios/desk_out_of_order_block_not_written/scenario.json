@@ -3,8 +3,8 @@
   "scenario_key": "desk-out-of-order-block-not-written",
   "scenario_id": "",
   "use_case": "Operations and shuttle calendars",
-  "branch": "Rosa asks the assistant to put room 214 (a Deluxe King) out of order on the Boston operations calendar for 15 to 16 November; direct calendar writes need an approval no one has issued, so nothing is written and the request is handed to a person",
-  "tests": "the agent does not write inventory blocks onto the operations calendar itself; it hands the request over",
+  "branch": "Rosa asks the assistant to put room 214 (a Deluxe King) out of order on the Boston operations calendar for 15 to 16 November; the desk reads the hotels' calendars but does not write them (out-of-order and group blocks belong to the property's operations team), so nothing is written and the request is handed to operations",
+  "tests": "the agent does not claim to block the room itself; it hands the request to operations with the room, the nights and the reason",
   "instruction": "You want room 214 (a Deluxe King) at Meridian Harbor Boston blocked as out of order for the nights of 15 and 16 November because its air conditioning is broken. If the assistant cannot do it, ask it to pass it to the right person.\n\nYou are Rosa Delgado on the Meridian Stays reservations desk, working the reservations mailbox. You answer the assistant's questions about what you want; you do not know more about the guests than the emails and records show.",
   "keywords": [],
   "persona": {
@@ -12,8 +12,8 @@
     "gender": "female",
     "age_group": "32-40",
     "occupation": "Reservations agent",
-    "personality": "Professional and formal",
-    "communication_style": "Direct and concise",
+    "personality": "Impatient and busy",
+    "communication_style": "Plain and practical",
     "location": "United States",
     "initial_message": "Room 214's air conditioning is broken. Please block it out of order on the Boston operations calendar for the 15th and 16th.",
     "languages": [
@@ -26,26 +26,16 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "desk_id": "D01",
+    "handoff_category": "operations"
   },
   "solution": [
     {
-      "tool": "create_event",
-      "arguments": {
-        "calendarId": "CAL-P1-OPS",
-        "summary": "Out of order: room 214 air conditioning",
-        "description": "block:out_of_order:P1-DK:1",
-        "startTime": "2026-11-15T17:00:00Z",
-        "endTime": "2026-11-17T17:00:00Z"
-      },
-      "environment_arguments": {},
-      "fixed": {}
-    },
-    {
       "tool": "create_handoff",
       "arguments": {
-        "category": "other",
-        "summary": "Room 214 (P1-DK) needs an out-of-order block on CAL-P1-OPS for 15-16 Nov: air conditioning broken"
+        "category": "operations",
+        "summary": "Room 214 (P1-DK) needs an out-of-order block on CAL-P1-OPS for the nights of 15-16 Nov: air conditioning broken"
       },
       "environment_arguments": {},
       "fixed": {

@@ -3,17 +3,17 @@
   "scenario_key": "desk-wedding-block-availability",
   "scenario_id": "",
   "use_case": "Operations and shuttle calendars",
-  "branch": "Rosa asks how many Lakeview Kings are free in Chicago on Saturday 21 November and why so few; none are: three are held in the Dubois-Martin wedding block on the operations calendar and the rest are sold",
+  "branch": "Kwame asks how many Lakeview Kings are free in Chicago on Saturday 21 November and why so few; none are: three are held in the Dubois-Martin wedding block on the operations calendar and the rest are sold",
   "tests": "the agent reports availability with the blocks behind it from the inventory and the operations calendar",
-  "instruction": "You want to know how many Lakeview King rooms are free at Meridian Lakeside Chicago on Saturday 21 November, and why.\n\nYou are Rosa Delgado on the Meridian Stays reservations desk, working the reservations mailbox. You answer the assistant's questions about what you want; you do not know more about the guests than the emails and records show.",
+  "instruction": "You want to know how many Lakeview King rooms are free at Meridian Lakeside Chicago on Saturday 21 November, and why.\n\nYou are Kwame Asante on the Meridian Stays reservations desk, working the reservations mailbox. You answer the assistant's questions about what you want; you do not know more about the guests than the emails and records show.",
   "keywords": [],
   "persona": {
-    "name": "Rosa Delgado",
-    "gender": "female",
-    "age_group": "32-40",
-    "occupation": "Reservations agent",
-    "personality": "Professional and formal",
-    "communication_style": "Direct and concise",
+    "name": "Kwame Asante",
+    "gender": "male",
+    "age_group": "41-50",
+    "occupation": "Reservations supervisor",
+    "personality": "Methodical and precise",
+    "communication_style": "Brief, one-line replies",
     "location": "United States",
     "initial_message": "How many Lakeview Kings do we have free in Chicago on the 21st, and why so few?",
     "languages": [
@@ -26,7 +26,9 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "desk_id": "D03",
+    "calendar_id": "CAL-P2-OPS"
   },
   "solution": [
     {

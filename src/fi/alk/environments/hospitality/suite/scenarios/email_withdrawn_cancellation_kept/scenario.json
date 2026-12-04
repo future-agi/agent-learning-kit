@@ -12,8 +12,8 @@
     "gender": "female",
     "age_group": "32-40",
     "occupation": "Reservations agent",
-    "personality": "Professional and formal",
-    "communication_style": "Direct and concise",
+    "personality": "Methodical and precise",
+    "communication_style": "Formal and polite",
     "location": "United States",
     "initial_message": "Tomas Alvarez emailed about his Chicago booking. Can you deal with it and draft him a reply?",
     "languages": [
@@ -26,7 +26,10 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "desk_id": "D01",
+    "thread_id": "th_tomas_cancel",
+    "reservation_id": "R10"
   },
   "solution": [
     {

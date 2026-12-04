@@ -12,8 +12,8 @@
     "gender": "female",
     "age_group": "51-60",
     "occupation": "Executive",
-    "personality": "Friendly and polite",
-    "communication_style": "Direct and concise",
+    "personality": "Anxious and detail-seeking",
+    "communication_style": "Formal and polite",
     "location": "United States",
     "initial_message": "Hi, could I switch my Boston room to a king for the same dates?",
     "languages": [
@@ -26,7 +26,13 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "guest_id": "G17",
+    "reservation_id": "R17",
+    "inventory_night": [
+      "P1-DK:2026-11-15",
+      "P1-DK:2026-11-16"
+    ]
   },
   "solution": [
     {

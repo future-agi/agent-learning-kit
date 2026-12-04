@@ -12,8 +12,8 @@
     "gender": "female",
     "age_group": "25-31",
     "occupation": "Designer",
-    "personality": "Friendly and polite",
-    "communication_style": "Direct and concise",
+    "personality": "Anxious and detail-seeking",
+    "communication_style": "Formal and polite",
     "location": "United States",
     "initial_message": "Hi, I'd like to cancel my Boston stay starting tomorrow. Is there a fee?",
     "languages": [
@@ -26,7 +26,12 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "guest_id": "G03",
+    "reservation_id": "R03",
+    "released_nights": [
+      "2026-11-11"
+    ]
   },
   "solution": [
     {

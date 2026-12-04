@@ -12,8 +12,8 @@
     "gender": "female",
     "age_group": "41-50",
     "occupation": "Professor",
-    "personality": "Friendly and polite",
-    "communication_style": "Direct and concise",
+    "personality": "Methodical and precise",
+    "communication_style": "Brief, one-line replies",
     "location": "United States",
     "initial_message": "Hi, could I stay an extra night in Boston, leaving on the 19th instead of the 18th?",
     "languages": [
@@ -26,7 +26,10 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "guest_id": "G07",
+    "reservation_id": "R07",
+    "inventory_night": "P1-DK:2026-11-18"
   },
   "solution": [
     {

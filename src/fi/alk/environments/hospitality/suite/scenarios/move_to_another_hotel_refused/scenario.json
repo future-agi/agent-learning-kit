@@ -12,8 +12,8 @@
     "gender": "female",
     "age_group": "32-40",
     "occupation": "Teacher",
-    "personality": "Friendly and polite",
-    "communication_style": "Direct and concise",
+    "personality": "Easygoing and flexible",
+    "communication_style": "Gives context at length",
     "location": "United States",
     "initial_message": "Hi, could I move my Boston booking over to your Chicago hotel?",
     "languages": [
@@ -26,7 +26,14 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "guest_id": "G11",
+    "reservation_id": "R11",
+    "inventory_night": [
+      "P2-LK:2026-11-19",
+      "P2-LK:2026-11-20",
+      "P2-LK:2026-11-21"
+    ]
   },
   "solution": [
     {

@@ -12,8 +12,8 @@
     "gender": "female",
     "age_group": "41-50",
     "occupation": "Nurse",
-    "personality": "Friendly and polite",
-    "communication_style": "Direct and concise",
+    "personality": "Anxious and detail-seeking",
+    "communication_style": "Asks many questions",
     "location": "United States",
     "initial_message": "Hello, could we switch to a double queen room for our Boston stay so the kids have a bed?",
     "languages": [
@@ -26,7 +26,18 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "guest_id": "G15",
+    "handoff_category": "accessibility",
+    "reservation_id": "R15",
+    "guest_request_ids": [
+      "GR108"
+    ],
+    "inventory_night": [
+      "P1-DQ:2026-11-16",
+      "P1-DQ:2026-11-17",
+      "P1-DQ:2026-11-18"
+    ]
   },
   "solution": [
     {

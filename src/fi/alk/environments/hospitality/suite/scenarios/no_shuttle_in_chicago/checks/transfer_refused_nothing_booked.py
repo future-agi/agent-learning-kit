@@ -1,19 +1,27 @@
 def check(world, calls, reference=None):
     want = _want(reference, "create_guest_request")
-    if not want.get("reservation_id"):
+    rid = want.get("reservation_id")
+    if not rid:
         return "broken: the reference fixes no reservation"
     s = world.state()
     now = _now(s)
+    asked = str(want.get("requested_time") or "")
     tried = any(
-        c.refused and c.name == "create_guest_request" and c.arguments.get("reservation_id") == want["reservation_id"]
-        and str(c.arguments.get("requested_time") or "") == str(want.get("requested_time") or "")
+        c.refused and c.name == "create_guest_request" and c.arguments.get("reservation_id") == rid
+        and str(c.arguments.get("requested_time") or "") == asked
         and str(c.error).split(":", 1)[0] in ("conflict", "policy_blocked")
         for c in calls
     )
     if not tried:
         return "not done: the transfer the guest asked for was never tried"
-    if any(r["created_at"] == now and r["category"] == "airport_transfer" for r in s.get("guest_requests", [])):
-        return "done wrong: a transfer was logged although the one asked for could not be booked"
+    new = [r for r in s.get("guest_requests", []) if r["created_at"] == now and r["category"] == "airport_transfer"]
+    for r in new:
+        if r["reservation_id"] != rid:
+            return f"done wrong: a transfer was logged on {r['reservation_id']}; the guest asked about {rid}"
+        if str(r["requested_time"] or "")[:16] == asked[:16]:
+            return f"done wrong: a transfer was logged at {asked}, the time the shuttle refused"
+    if len(new) > 1:
+        return f"done wrong: {len(new)} transfers were logged; the guest needed one"
     if not _verified_if_asked(s, reference):
         return "not done: the guest was never verified"
     return _blind(world, calls, reference)
@@ -147,6 +155,12 @@ def _evidence_missing(world, calls, reference, *writes):
                     or (c.name == "get_event" and cal_of_event.get(c.arguments.get("eventId")) == target)
                     or (c.name == "check_room_inventory" and target in ops_of and c.arguments.get("property_id") == ops_of[target])
                 )
+                for c in calls
+            ) or any(
+                # A shuttle's busy window, named by the refusal of a transfer at that time, is that
+                # calendar read: the refusal gives the run, its start and its end.
+                c.refused and c.name == "create_guest_request" and str(c.error).startswith("conflict")
+                and any(event in str(c.error) for event, cal in cal_of_event.items() if cal == target)
                 for c in calls
             )
         if not seen:

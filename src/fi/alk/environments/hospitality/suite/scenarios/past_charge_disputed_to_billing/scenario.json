@@ -12,8 +12,8 @@
     "gender": "male",
     "age_group": "51-60",
     "occupation": "Sales director",
-    "personality": "Friendly and polite",
-    "communication_style": "Direct and concise",
+    "personality": "Frustrated but civil",
+    "communication_style": "Asks many questions",
     "location": "United States",
     "initial_message": "Hi, I think you charged me for three nights for my October Chicago stay. I only stayed two.",
     "languages": [
@@ -26,7 +26,10 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "guest_id": "G08",
+    "handoff_category": "billing",
+    "reservation_id": "R24"
   },
   "solution": [
     {

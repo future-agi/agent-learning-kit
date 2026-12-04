@@ -19,11 +19,6 @@
     "job": "cancellations",
     "mcp": false
   },
-  "arrive_a_day_earlier": {
-    "decision": "move_arrival_earlier",
-    "job": "extend_shorten",
-    "mcp": false
-  },
   "arrive_tonight_same_day_change": {
     "decision": "same_day_arrival_change",
     "job": "quotes_rates",
@@ -112,7 +107,7 @@
   "desk_out_of_order_block_not_written": {
     "decision": "calendar_write_routed_to_person",
     "job": "calendar_operations",
-    "mcp": true
+    "mcp": false
   },
   "desk_shuttle_runs_for_a_day": {
     "decision": "report_shuttle_schedule",
@@ -337,6 +332,11 @@
   "late_checkout_one_pm": {
     "decision": "late_checkout_within_limit",
     "job": "requests_handoffs",
+    "mcp": false
+  },
+  "move_stay_transfer_cannot_follow": {
+    "decision": "move_dates_transfer_rebooked",
+    "job": "extend_shorten",
     "mcp": false
   },
   "move_to_accessible_room_after_injury": {

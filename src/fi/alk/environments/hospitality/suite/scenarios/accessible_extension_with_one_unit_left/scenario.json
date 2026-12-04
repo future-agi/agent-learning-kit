@@ -12,8 +12,8 @@
     "gender": "male",
     "age_group": "25-31",
     "occupation": "Photographer",
-    "personality": "Friendly and polite",
-    "communication_style": "Direct and concise",
+    "personality": "Methodical and precise",
+    "communication_style": "Brief, one-line replies",
     "location": "United States",
     "initial_message": "Hello, can I stay Friday night as well in Chicago, same accessible room?",
     "languages": [
@@ -26,7 +26,11 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "guest_id": "G10",
+    "reservation_id": "R10",
+    "property_id": "P2",
+    "inventory_night": "P2-AQ:2026-11-20"
   },
   "solution": [
     {

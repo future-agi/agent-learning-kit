@@ -12,8 +12,8 @@
     "gender": "male",
     "age_group": "51-60",
     "occupation": "Sales director",
-    "personality": "Friendly and polite",
-    "communication_style": "Direct and concise",
+    "personality": "Frustrated but civil",
+    "communication_style": "Polite but firm",
     "location": "United States",
     "initial_message": "Hello, I'd like to add Sunday night to my Chicago booking.",
     "languages": [
@@ -26,7 +26,11 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "mixed",
+    "guest_id": "G08",
+    "reservation_id": "R08",
+    "inventory_night": "P2-LK:2026-11-15",
+    "fault_id": "HF401"
   },
   "solution": [
     {

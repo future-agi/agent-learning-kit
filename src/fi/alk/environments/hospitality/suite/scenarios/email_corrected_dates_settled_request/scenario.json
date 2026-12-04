@@ -26,7 +26,11 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "desk_id": "D01",
+    "thread_id": "th_grace_dates",
+    "reservation_id": "R11",
+    "inventory_night": "P1-DQ:2026-11-22"
   },
   "solution": [
     {
@@ -58,7 +62,7 @@
         "to": [
           "grace.kim@example.com"
         ],
-        "body": "Dear Ms Kim, staying until Monday 23 November is quote Q600. Reply to accept and we will make the change.",
+        "body": "Dear Ms Kim, staying until Monday 23 November adds Sunday night at $240.00 plus $34.80 tax, so your new total would be $1,190.80 (up $274.80). Reply to accept and we will make the change.",
         "replyToMessageId": "hm_010"
       },
       "environment_arguments": {},
@@ -81,7 +85,8 @@
   },
   "sub_goals": [
     "quote_given_not_committed",
-    "draft_created_for_review"
+    "draft_created_for_review",
+    "draft_figures_match_records"
   ],
   "max_turns": 12,
   "background_noise": false,

@@ -13,7 +13,7 @@
     "age_group": "51-60",
     "occupation": "Banker",
     "personality": "Friendly and polite",
-    "communication_style": "Direct and concise",
+    "communication_style": "Brief, one-line replies",
     "location": "United States",
     "initial_message": "Hello, I'd like to cancel my booking at the Boston hotel.",
     "languages": [
@@ -26,7 +26,9 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "guest_id": "G20",
+    "reservation_id": "R21"
   },
   "solution": [
     {

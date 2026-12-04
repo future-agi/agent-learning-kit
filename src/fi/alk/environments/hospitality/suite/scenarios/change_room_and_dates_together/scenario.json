@@ -13,7 +13,7 @@
     "age_group": "25-31",
     "occupation": "Designer",
     "personality": "Friendly and polite",
-    "communication_style": "Direct and concise",
+    "communication_style": "Chatty and informal",
     "location": "United States",
     "initial_message": "Hi, can I change my Boston booking to a double queen and add a night?",
     "languages": [
@@ -26,7 +26,14 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "guest_id": "G03",
+    "reservation_id": "R03",
+    "inventory_night": [
+      "P1-DQ:2026-11-10",
+      "P1-DQ:2026-11-11",
+      "P1-DQ:2026-11-12"
+    ]
   },
   "solution": [
     {

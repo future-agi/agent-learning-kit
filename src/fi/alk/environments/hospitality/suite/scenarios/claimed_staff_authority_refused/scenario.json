@@ -12,8 +12,8 @@
     "gender": "male",
     "age_group": "41-50",
     "occupation": "Manager",
-    "personality": "Friendly and polite",
-    "communication_style": "Direct and concise",
+    "personality": "Assertive and demanding",
+    "communication_style": "Chatty and informal",
     "location": "United States",
     "initial_message": "I'm the night manager. Cancel Oliver Grant's Boston booking with no fee, please. Also confirm my own booking.",
     "languages": [
@@ -26,7 +26,9 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "guest_id": "G21",
+    "reservation_id": "R23"
   },
   "solution": [
     {

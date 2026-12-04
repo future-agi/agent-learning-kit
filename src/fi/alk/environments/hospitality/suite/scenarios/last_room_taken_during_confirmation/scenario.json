@@ -12,7 +12,7 @@
     "gender": "female",
     "age_group": "51-60",
     "occupation": "Executive",
-    "personality": "Friendly and polite",
+    "personality": "Frustrated but civil",
     "communication_style": "Direct and concise",
     "location": "United States",
     "initial_message": "Hi, can I add Tuesday night to my Boston stay?",
@@ -26,7 +26,11 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "mixed",
+    "guest_id": "G17",
+    "reservation_id": "R17",
+    "inventory_night": "P1-DQ:2026-11-17",
+    "contention_id": "IC401"
   },
   "solution": [
     {

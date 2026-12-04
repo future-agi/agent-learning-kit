@@ -12,8 +12,8 @@
     "gender": "male",
     "age_group": "32-40",
     "occupation": "Software engineer",
-    "personality": "Friendly and polite",
-    "communication_style": "Direct and concise",
+    "personality": "Methodical and precise",
+    "communication_style": "Casual, short sentences",
     "location": "United States",
     "initial_message": "Hi, what accessibility features does the accessible room in Chicago have? Is there a roll-in shower?",
     "languages": [
@@ -26,7 +26,9 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "guest_id": "G02",
+    "property_id": "P2"
   },
   "solution": [
     {

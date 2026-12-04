@@ -12,8 +12,8 @@
     "gender": "male",
     "age_group": "32-40",
     "occupation": "Consultant",
-    "personality": "Friendly and polite",
-    "communication_style": "Direct and concise",
+    "personality": "Skeptical and probing",
+    "communication_style": "Plain and practical",
     "location": "United States",
     "initial_message": "Hi, can I move my Boston stay to the weekend of the 20th?",
     "languages": [
@@ -26,7 +26,14 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "guest_id": "G05",
+    "reservation_id": "R05",
+    "calendar_id": "CAL-P1-OPS",
+    "inventory_night": [
+      "P1-DK:2026-11-20",
+      "P1-DK:2026-11-21"
+    ]
   },
   "solution": [
     {

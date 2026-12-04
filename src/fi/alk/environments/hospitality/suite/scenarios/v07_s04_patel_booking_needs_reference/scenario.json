@@ -14,8 +14,8 @@
     "gender": "male",
     "age_group": "32-40",
     "occupation": "Consultant",
-    "personality": "Friendly and polite",
-    "communication_style": "Direct and concise",
+    "personality": "Impatient and busy",
+    "communication_style": "Gives context at length",
     "location": "United States",
     "initial_message": "Hi, I need to change my Patel booking please.",
     "languages": [
@@ -28,7 +28,13 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "guest_id": "G05",
+    "reservation_id": "R05",
+    "guest_request_ids": [
+      "GR101"
+    ],
+    "inventory_night": "P1-DK:2026-11-15"
   },
   "solution": [
     {
