@@ -74,6 +74,8 @@ class Transcript:
     world_actors: dict[str, Any] | None = None
     # Things the person should know about how the trial ran, e.g. a fault the scenario set that did not take effect.
     notices: list[dict[str, Any]] = field(default_factory=list)
+    # Of the simulator tokens, those the actors' model calls had used when the conversation closed.
+    actor_tokens: int = 0
 
     def spoken(self) -> str:
         return "\n".join(f"{turn.speaker}: {turn.text}" for turn in self.exchanges)
@@ -850,6 +852,7 @@ def _close_actors(transcript: Transcript, actors: ChatActors | None) -> None:
     tokens_in, tokens_out, cost = meter.totals()
     transcript.simulator_input_tokens += tokens_in
     transcript.simulator_output_tokens += tokens_out
+    transcript.actor_tokens += tokens_in + tokens_out
     transcript.spent_usd += cost
 
 
