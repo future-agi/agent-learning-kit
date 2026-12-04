@@ -47,6 +47,13 @@ describe('Scanner presets fail on medium findings', () => {
         expect(new Scanner({ failOnSeverity: 'medium' }).scan('mail a@b.com', { enableRules: ['privacy/pii'], failOnSeverity: undefined }).passed).toBe(false);
     });
 
+    test("quickScan honours a stricter explicit failOnSeverity: 'low' blocks a low IP finding", () => {
+        const result = quickScan('host 10.0.0.1', { enableRules: ['privacy/pii'] });
+        expect(result.findingsBySeverity).toMatchObject({ low: 1, medium: 0, high: 0, critical: 0 });
+        expect(result).toMatchObject({ passed: true, status: 'passed' });
+        expect(quickScan('host 10.0.0.1', { enableRules: ['privacy/pii'], failOnSeverity: 'low' })).toMatchObject({ passed: false, status: 'failed' });
+    });
+
     test('instance presets use the stricter of the scanner and preset thresholds', () => {
         expect(new Scanner({ failOnSeverity: 'critical' }).scanPrivacy('mail a@b.com').passed).toBe(false);
         expect(new Scanner({ failOnSeverity: 'low' }).scanPrivacy('host 10.0.0.1').passed).toBe(false);
