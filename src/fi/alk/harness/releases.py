@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import ast
 import hashlib
+import html
 import json
 import os
 import re
@@ -29,6 +30,7 @@ from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import SchemaError
@@ -58,6 +60,8 @@ SUITE_MANIFEST = "suite.json"
 TOOLS = "tools.json"
 POLICY = "policy.json"
 SERVERS = "servers.json"
+SITE = "site"
+SITE_MANIFEST = "site.json"
 WORLD = "world"
 PROOFS = "proofs.json"
 # The platform creates a suite's scenario records from this, exactly as the guest's provision
@@ -196,6 +200,256 @@ def _check_servers(root: Path, tools: Sequence[ToolDefinition]) -> None:
         load_servers(root), Path(root), tools, Path(root) / WORLD / "world.sqlite"
     ):
         raise ReleaseError("environment_servers_invalid", "; ".join(problems))
+
+
+_SITE_HOST_LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+_SITE_HOST_PATTERN = re.compile(rf"^{_SITE_HOST_LABEL}(?:\.{_SITE_HOST_LABEL})+$", re.ASCII)
+# RFC 2606 non-resolving TLDs only (never .localhost, which resolves to loopback).
+_RESERVED_SITE_TLDS = frozenset({"test", "example", "invalid"})
+_SITE_BINARY_EXTENSIONS = frozenset(
+    {
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".gif",
+        ".webp",
+        ".ico",
+        ".avif",
+        ".woff",
+        ".woff2",
+        ".ttf",
+        ".otf",
+        ".eot",
+    }
+)
+_SITE_JS_EXTENSIONS = frozenset({".js", ".mjs", ".cjs"})
+_SITE_MARKUP_EXTENSIONS = frozenset({".html", ".htm", ".svg", ".xml", ".xhtml"})
+_SITE_EXTERNAL_SCHEME = re.compile(
+    r"\b(https?|wss?):[/\\]{2,}([^\s\"'`<>()]+)", re.IGNORECASE | re.ASCII
+)
+_SITE_PROTOCOL_RELATIVE_JS = re.compile(
+    r"""['"`]\s*(?:/[/\\]+|\\/)([^\s"'`<>()]+)""",
+    re.ASCII,
+)
+_SITE_PROTOCOL_RELATIVE_MARKUP = re.compile(
+    r"""(?:^|[\s"'`(=,])(?:/[/\\]+|\\/)([^\s"'`<>()]+)""",
+    re.ASCII,
+)
+_SITE_API_CALL = re.compile(r"/api/([A-Za-z_][A-Za-z0-9_-]*)")
+_SITE_SEED_PREVIEW_ROWS = 20
+_SITE_RUNTIME_TABLES = frozenset({"clock", "session_caller", "current_actor"})
+
+
+def _check_site_url_authority(raw_url: str, *, own_host: str, rel: str) -> None:
+    """Refuse any URL whose authority is not `own_host` (including userinfo, IPv6, percent-encoding)."""
+    try:
+        parsed = urlsplit(raw_url)
+    except ValueError as exc:
+        raise ReleaseError(
+            "site_external_reference",
+            f"{rel}: malformed URL {raw_url!r} is forbidden in a simulated site",
+        ) from exc
+    netloc = parsed.netloc
+    if (
+        not netloc
+        or parsed.username is not None
+        or parsed.password is not None
+        or "@" in netloc
+        or "[" in netloc
+        or "]" in netloc
+        or "%" in netloc
+        or "\\" in netloc
+        or not parsed.hostname
+        or parsed.hostname.lower() != own_host
+    ):
+        raise ReleaseError(
+            "site_external_reference",
+            f"{rel}: external URL authority {netloc!r} is forbidden in a simulated site",
+        )
+
+
+class SiteManifest(_Strict):
+    """A simulated website packaged inside an environment release (`site.json`)."""
+
+    host: str = Field(min_length=1)
+    name: str = Field(min_length=1)
+    kind: str = Field(min_length=1)
+    version: str = Field(min_length=1)
+    pages: list[str] = Field(min_length=1)
+    seed_label: str = Field(min_length=1)
+    reset_method: str = Field(min_length=1)
+    changes: str = ""
+
+    @field_validator("pages")
+    @classmethod
+    def _page_paths(cls, value: list[str]) -> list[str]:
+        for page in value:
+            if not isinstance(page, str) or not page.startswith("/"):
+                raise ValueError(f"page route must start with '/': {page!r}")
+        return value
+
+
+def validate_site_host(host: str) -> str:
+    """Validate that a simulated site host is a single hostname under a reserved TLD."""
+    if not isinstance(host, str) or not host or host != host.strip():
+        raise ReleaseError(
+            "site_host_invalid",
+            f"simulated site host {host!r} must be a single hostname under a reserved TLD "
+            f"({', '.join('.' + t for t in sorted(_RESERVED_SITE_TLDS))})",
+        )
+    normalized = host.lower()
+    if (
+        len(normalized) > 253
+        or _SITE_HOST_PATTERN.fullmatch(normalized) is None
+        or normalized.rsplit(".", 1)[-1] not in _RESERVED_SITE_TLDS
+    ):
+        raise ReleaseError(
+            "site_host_invalid",
+            f"simulated site host {host!r} must be a single hostname under a reserved TLD "
+            f"({', '.join('.' + t for t in sorted(_RESERVED_SITE_TLDS))})",
+        )
+    return normalized
+
+
+def is_site_release(root: Path) -> bool:
+    """Whether `root` packages a simulated website (`site.json`)."""
+    return (Path(root) / SITE_MANIFEST).is_file()
+
+
+def load_site_manifest(root: Path) -> SiteManifest | None:
+    """Load and validate `site.json` beside `site/index.html`, or None for a non-site release."""
+    root = Path(root)
+    manifest_path = root / SITE_MANIFEST
+    site_dir = root / SITE
+    if not manifest_path.is_file():
+        if site_dir.exists():
+            raise ReleaseError(
+                "environment_site_invalid",
+                f"{SITE}/ is present without {SITE_MANIFEST}",
+            )
+        return None
+    raw = _read_json(manifest_path, "environment_site_invalid")
+    if isinstance(raw, dict) and isinstance(raw.get("host"), str):
+        validate_site_host(raw["host"])
+    site = _validated(SiteManifest, raw, "environment_site_invalid")
+    validate_site_host(site.host)
+    if not site_dir.is_dir() or not (site_dir / "index.html").is_file():
+        raise ReleaseError(
+            "environment_site_invalid",
+            f"{SITE_MANIFEST} requires {SITE}/index.html",
+        )
+    return site
+
+
+def _check_site(root: Path, tools: Sequence[ToolDefinition]) -> SiteManifest | None:
+    """Validate `site.json` and scan static site assets (defense-in-depth alongside runtime CSP and egress)."""
+    site = load_site_manifest(root)
+    if site is None:
+        return None
+    own_host = site.host.lower()
+    known_tools = {tool.name for tool in tools}
+    site_dir = Path(root) / SITE
+    for path in sorted(site_dir.rglob("*")):
+        rel = path.relative_to(root).as_posix()
+        if path.is_symlink():
+            raise ReleaseError(
+                "environment_site_invalid",
+                f"{rel}: symlinks are forbidden inside {SITE}/",
+            )
+        if not path.is_file():
+            continue
+        if _is_stray(path.relative_to(root)):
+            continue
+        suffix = path.suffix.lower()
+        if suffix in _SITE_BINARY_EXTENSIONS:
+            continue
+        try:
+            text = path.read_text(encoding="utf-8")
+        except UnicodeDecodeError as exc:
+            raise ReleaseError(
+                "site_external_reference",
+                f"{rel}: non-UTF-8 text asset cannot be verified for external references",
+            ) from exc
+        views = [text]
+        if suffix in _SITE_MARKUP_EXTENSIONS:
+            unescaped = html.unescape(text)
+            if unescaped != text:
+                views.append(unescaped)
+        proto_pattern = (
+            _SITE_PROTOCOL_RELATIVE_JS
+            if suffix in _SITE_JS_EXTENSIONS
+            else _SITE_PROTOCOL_RELATIVE_MARKUP
+        )
+        for content in views:
+            for match in _SITE_EXTERNAL_SCHEME.finditer(content):
+                scheme = match.group(1).lower()
+                rest = match.group(2).lstrip("/\\")
+                if not rest:
+                    raise ReleaseError(
+                        "site_external_reference",
+                        f"{rel}: malformed external URL {match.group(0)!r} is forbidden in a simulated site",
+                    )
+                _check_site_url_authority(f"{scheme}://{rest}", own_host=own_host, rel=rel)
+            for match in proto_pattern.finditer(content):
+                target = match.group(1).lstrip("/\\")
+                if not target:
+                    continue
+                _check_site_url_authority("http://" + target, own_host=own_host, rel=rel)
+        for match in _SITE_API_CALL.finditer(text):
+            tool_name = match.group(1)
+            if tool_name not in known_tools:
+                raise ReleaseError(
+                    "site_tool_unknown",
+                    f"{rel}: /api/{tool_name} is not declared in {TOOLS}",
+                )
+    return site
+
+
+def _site_seed_preview(database: Path) -> list[dict[str, Any]]:
+    """Per-table seed preview (name, row count, columns, first 20 rows) for `metadata.site`."""
+    if not database.is_file():
+        return []
+    connection = sqlite3.connect(database)
+    try:
+        tables = [
+            row[0]
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name"
+            )
+            if not row[0].startswith(("_", "sqlite_"))
+            and row[0] != POLICY_TABLE
+            and row[0] not in _SITE_RUNTIME_TABLES
+        ]
+        previews: list[dict[str, Any]] = []
+        for table in tables:
+            info = connection.execute(f'PRAGMA table_info("{table}")').fetchall()
+            columns = [str(col[1]) for col in info]
+            pk_cols = [str(col[1]) for col in sorted(info, key=lambda c: c[5]) if col[5] > 0]
+            order = (
+                " ORDER BY " + ", ".join(f'"{col}"' for col in pk_cols)
+                if pk_cols
+                else ""
+            )
+            row_count = int(
+                connection.execute(f'SELECT count(*) FROM "{table}"').fetchone()[0]
+            )
+            rows = [
+                dict(zip(columns, row, strict=True))
+                for row in connection.execute(
+                    f'SELECT * FROM "{table}"{order} LIMIT {_SITE_SEED_PREVIEW_ROWS}'
+                ).fetchall()
+            ]
+            previews.append(
+                {
+                    "name": table,
+                    "rows": row_count,
+                    "columns": columns,
+                    "preview": rows,
+                }
+            )
+        return previews
+    finally:
+        connection.close()
 
 
 def server_problems(
@@ -891,6 +1145,7 @@ def _check_environment_contents(
             f"{POLICY_TABLE} holds {seeded} but the policy defaults are {defaults}",
         )
     _check_servers(root, tools)
+    _check_site(root, tools)
     return tools, policy
 
 
@@ -1033,6 +1288,13 @@ def seal_environment_release(
         root / ENVIRONMENT_MANIFEST,
         {"extends": extends.model_dump() if extends else None},
     )
+    effective_metadata = dict(metadata or {})
+    if site := load_site_manifest(root):
+        effective_metadata["site"] = {
+            **site.model_dump(mode="json"),
+            "host": site.host.lower(),
+            "seed_preview": _site_seed_preview(root / WORLD / "world.sqlite"),
+        }
     release = _validated(
         EnvironmentReleaseV1,
         {
@@ -1048,7 +1310,7 @@ def seal_environment_release(
                 record.model_dump() for record in list_files(root, ENVIRONMENT_MANIFEST)
             ],
             "provenance": {"derived_from": derived_from},
-            "metadata": dict(metadata or {}),
+            "metadata": effective_metadata,
         },
         "environment_release_invalid",
     )
@@ -1898,18 +2160,23 @@ def seal_agent_binding(
         "binding_invalid",
     )
     if binding.mode is BindingMode.CANONICAL:
-        known = {
-            tool.name for tool in load_tools(Path(environment_root))
-        } | attached_tool_names(Path(environment_root))
-        if unknown := sorted(set(agent_tools) - known):
-            raise ReleaseError("binding_tool_unknown", ", ".join(unknown))
-        # A canonical binding serves every environment tool: an agent declaring fewer would be
-        # granted the rest. It is bound tool_routed, onto its own tools only.
-        if missing := sorted(known - set(agent_tools)):
-            raise ReleaseError(
-                "binding_tools_differ",
-                f"a canonical agent has every environment tool; this one lacks {', '.join(missing)}",
-            )
+        if not agent_tools and is_site_release(Path(environment_root)):
+            # A zero-tool browser agent on a simulated site acts through the site's pages
+            # rather than calling the release's tools directly.
+            pass
+        else:
+            known = {
+                tool.name for tool in load_tools(Path(environment_root))
+            } | attached_tool_names(Path(environment_root))
+            if unknown := sorted(set(agent_tools) - known):
+                raise ReleaseError("binding_tool_unknown", ", ".join(unknown))
+            # A canonical binding serves every environment tool: an agent declaring fewer would be
+            # granted the rest. It is bound tool_routed, onto its own tools only.
+            if missing := sorted(known - set(agent_tools)):
+                raise ReleaseError(
+                    "binding_tools_differ",
+                    f"a canonical agent has every environment tool; this one lacks {', '.join(missing)}",
+                )
     if binding.mode is BindingMode.TOOL_ROUTED:
         check_tool_routed(
             binding,
@@ -2032,6 +2299,10 @@ HOSTED_AGENT = "hosted_agent"
 MCP_CLIENT = "mcp_client"
 WORLD_MCP = "world-mcp"
 WORLD_MCP_CAPABILITY = "world_mcp"
+SITE_SERVER = "site-server"
+SITE_CAPABILITY = "site"
+SITE_KEY_HEADER = "x-alk-site-key"
+SIMULATED_SITES = "simulated_sites"
 _COMPOSABLE_CONNECTORS = {"retell_chat", "retell", "vapi", HOSTED_AGENT, MCP_CLIENT}
 CHAT_CONNECTORS = frozenset({"retell_chat", HOSTED_AGENT, MCP_CLIENT})
 _COMPOSABLE_MODES = {BindingMode.CANONICAL, BindingMode.TOOL_ROUTED}
@@ -2115,6 +2386,8 @@ def _contract(
     modality: str,
     tools: Sequence[Any],
     runtime: Mapping[str, Any] | None = None,
+    *,
+    environment_needs: Sequence[str] = (),
 ) -> dict[str, Any]:
     """The `contract.json` the runners read: the agent's view of the tools it calls (release
     `ToolDefinition`s, or a `tool_routed` binding's `agent_tools`), and, for a code agent the run
@@ -2140,8 +2413,25 @@ def _contract(
         agent=name,
         modality=modality,
         tools=specs,
+        environment_needs=list(environment_needs),
         runtime=Runtime.model_validate(dict(runtime)) if runtime else None,
     ).model_dump(mode="json")
+
+
+def _copy_site_assets(world_root: Path, server: Path) -> None:
+    """Copy a simulated site's static assets and manifest into the bundle's tool-server dir."""
+    if (world_root / SITE).is_dir():
+        def _ignore_stray(directory: str, names: list[str]) -> set[str]:
+            base = Path(directory)
+            return {
+                name
+                for name in names
+                if _is_stray((base / name).relative_to(world_root))
+            }
+
+        shutil.copytree(world_root / SITE, server / SITE, ignore=_ignore_stray)
+    if (world_root / SITE_MANIFEST).is_file():
+        shutil.copyfile(world_root / SITE_MANIFEST, server / SITE_MANIFEST)
 
 
 CODE_AGENT = "code_agent"  # the job metadata key of a declared agent the run starts from its source
@@ -2152,6 +2442,9 @@ def _code_agent_process(
     job: Any,
     code_agent: Mapping[str, Any],
     agent_tools: Sequence[str] = (),
+    *,
+    browser_only: bool = False,
+    depends_on: Sequence[str] = (WORLD_MCP,),
 ) -> tuple[Any, dict[str, Any], list[Any]]:
     """The process of a customer's code agent on a prebuilt world, its capabilities and readiness.
 
@@ -2194,11 +2487,7 @@ def _code_agent_process(
     except BundleAuthorError as exc:
         raise ReleaseError("compose_agent_unplanned", str(exc)) from exc
     control = next(
-        (
-            process
-            for process in plan.processes
-            if process.name == plan.control_service
-        ),
+        (process for process in plan.processes if process.name == plan.control_service),
         None,
     )
     if control is None:
@@ -2210,70 +2499,542 @@ def _code_agent_process(
             "compose_agent_unplanned",
             f"the agent needs services a prebuilt world does not run: {', '.join(extra)}",
         )
-    bound = in_process_door_bindings(entrypoints, language)
-    if not bound:
-        raise ReleaseError(
-            "compose_agent_tools_unbound",
-            "none of the agent's tools runs in its own process, so none can be routed to the world",
+    if browser_only:
+        # A zero-tool browser agent on a simulated site drives the browser against site-server
+        # instead of routing in-process tools through a world door or MCP endpoint. Do not set
+        # ALK_WORLD_DOOR_* so require_world_door never waits for a door mark that will not come.
+        control = control.model_copy(
+            update={
+                "depends_on": list(depends_on),
+            }
         )
-    if unrouted := sorted(set(agent_tools) - {item["name"] for item in bound}):
-        raise ReleaseError(
-            "compose_agent_tools_unbound",
-            "these tools of the agent can't be routed to the world, so they would run their own "
-            f"code against your systems: {', '.join(unrouted)}",
+    else:
+        bound = in_process_door_bindings(entrypoints, language)
+        if not bound:
+            raise ReleaseError(
+                "compose_agent_tools_unbound",
+                "none of the agent's tools runs in its own process, so none can be routed to the world",
+            )
+        if unrouted := sorted(set(agent_tools) - {item["name"] for item in bound}):
+            raise ReleaseError(
+                "compose_agent_tools_unbound",
+                "these tools of the agent can't be routed to the world, so they would run their own "
+                f"code against your systems: {', '.join(unrouted)}",
+            )
+        run_command = run_bound_script_as_module(
+            control.run_command, bound, control.environment
         )
-    run_command = run_bound_script_as_module(
-        control.run_command, bound, control.environment
-    )
-    # Only a start compose reads to the end is run: a module started by its file
-    # path runs as `__main__`, out of the door's reach, and a start it can't read may
-    # do that or keep the door's hook from loading. The files it loads are compared
-    # with the bound modules' files in the source, so a bound module's file imported
-    # under another name is refused too.
-    refusal = route_start_refusal(
-        run_command,
-        bound,
-        control.environment,
-        source=source,
-        working_directory=control.working_directory,
-        subfolder=getattr(getattr(job, "source", None), "subfolder", None),
-    )
-    if refusal:
-        names = ", ".join(sorted(item["name"] for item in bound))
-        raise ReleaseError(
-            "compose_agent_tools_unbound",
-            "these tools of the agent can't be routed to the world, because "
-            f"{refusal}, so they would run their own code against your systems: "
-            f"{names}. Start the agent with {ROUTE_START_FORMS}",
+        # Only a start compose reads to the end is run: a module started by its file
+        # path runs as `__main__`, out of the door's reach, and a start it can't read may
+        # do that or keep the door's hook from loading. The files it loads are compared
+        # with the bound modules' files in the source, so a bound module's file imported
+        # under another name is refused too.
+        refusal = route_start_refusal(
+            run_command,
+            bound,
+            control.environment,
+            source=source,
+            working_directory=control.working_directory,
+            subfolder=getattr(getattr(job, "source", None), "subfolder", None),
         )
-    environment = {
-        **control.environment,
-        "ALK_WORLD_DOOR_URL": f"{{{{{WORLD_MCP_CAPABILITY.upper()}_URL}}}}",
-        "ALK_WORLD_DOOR_ROUTE": "mcp",
-        "ALK_WORLD_DOOR_BINDINGS": json.dumps(bound, sort_keys=True),
-        # The door writes this once it is in place; the runner waits for it before
-        # the first turn.
-        "ALK_WORLD_DOOR_MARK": "{{WORLD_DIR}}/world-door.installed",
-    }
-    framework = str(code_agent.get("framework") or "").strip()
-    if framework:
-        environment["ALK_WORLD_DOOR_FRAMEWORK"] = framework
-    control = control.model_copy(
-        update={
-            "environment": environment,
-            "run_command": run_command,
-            "depends_on": [WORLD_MCP],
+        if refusal:
+            names = ", ".join(sorted(item["name"] for item in bound))
+            raise ReleaseError(
+                "compose_agent_tools_unbound",
+                "these tools of the agent can't be routed to the world, because "
+                f"{refusal}, so they would run their own code against your systems: "
+                f"{names}. Start the agent with {ROUTE_START_FORMS}",
+            )
+        environment = {
+            **control.environment,
+            "ALK_WORLD_DOOR_URL": f"{{{{{WORLD_MCP_CAPABILITY.upper()}_URL}}}}",
+            "ALK_WORLD_DOOR_ROUTE": "mcp",
+            "ALK_WORLD_DOOR_BINDINGS": json.dumps(bound, sort_keys=True),
+            # The door writes this once it is in place; the runner waits for it before
+            # the first turn.
+            "ALK_WORLD_DOOR_MARK": "{{WORLD_DIR}}/world-door.installed",
         }
-    )
+        framework = str(code_agent.get("framework") or "").strip()
+        if framework:
+            environment["ALK_WORLD_DOOR_FRAMEWORK"] = framework
+        control = control.model_copy(
+            update={
+                "environment": environment,
+                "run_command": run_command,
+                "depends_on": list(depends_on),
+            }
+        )
     capabilities = {
         slug: capability
         for slug, capability in plan.capabilities.items()
         if capability.service == control.name
     }
-    readiness = [
-        probe for probe in plan.readiness if probe.capability in capabilities
-    ]
+    readiness = [probe for probe in plan.readiness if probe.capability in capabilities]
     return control, capabilities, readiness
+
+
+_BENCHMARK_PROOF_ENGINES = frozenset({"benchmark_grader", "benchmark_grader_parity"})
+
+
+@dataclass(frozen=True)
+class _BenchmarkTool:
+    name: str
+    description: str
+    parameters: dict[str, Any]
+
+
+def _is_benchmark_release_dir(root: Path) -> bool:
+    """Return True if ``root`` is an unpacked public benchmark environment release."""
+    manifest_path = root / ENVIRONMENT_MANIFEST
+    if manifest_path.is_file():
+        try:
+            raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            raw = None
+        if isinstance(raw, Mapping) and raw.get("source") == "public_benchmark":
+            return True
+    return (root / WORLD / "world_config.json").is_file()
+
+
+def _benchmark_release_digest(manifest: Mapping[str, Any]) -> str:
+    """Canonical release digest matching ``object_digest`` and Platform ``_release_digest``."""
+    core = {
+        key: value for key, value in manifest.items() if key not in {"digest", "files"}
+    }
+    digest = hashlib.sha256(_canonical_json(core))
+    for record in manifest.get("files") or []:
+        encoded = _canonical_json(record)
+        digest.update(len(encoded).to_bytes(8, "big"))
+        digest.update(encoded)
+    return "sha256:" + digest.hexdigest()
+
+
+def _load_benchmark_tools(env_root: Path) -> list[_BenchmarkTool]:
+    """Load normalized tool descriptors from ``env_root / tools.json`` (flat or OpenAI shape)."""
+    tools_path = env_root / TOOLS
+    if not tools_path.is_file():
+        return []
+    raw = _read_json(tools_path, "environment_tools_invalid")
+    if isinstance(raw, Mapping):
+        items = raw.get("tools") or []
+    elif isinstance(raw, list):
+        items = raw
+    else:
+        raise ReleaseError(
+            "environment_tools_invalid", "tools.json must be a list or object"
+        )
+
+    parsed: list[_BenchmarkTool] = []
+    for item in items:
+        if not isinstance(item, Mapping):
+            continue
+        fn = item.get("function") if isinstance(item.get("function"), Mapping) else {}
+        name = str(item.get("name") or fn.get("name") or "").strip()
+        if not name:
+            continue
+        description = str(item.get("description") or fn.get("description") or "")
+        raw_params = item.get("parameters")
+        if not isinstance(raw_params, Mapping):
+            raw_params = fn.get("parameters")
+        if not isinstance(raw_params, Mapping):
+            raw_params = item.get("input_schema")
+        params = (
+            dict(raw_params)
+            if isinstance(raw_params, Mapping)
+            else {"type": "object", "properties": {}}
+        )
+        parsed.append(
+            _BenchmarkTool(name=name, description=description, parameters=params)
+        )
+    return parsed
+
+
+def _restrict_tree_permissions(root: Path) -> None:
+    """Restrict controller-only benchmark trees (verifier/, user_simulator/) to owner-only."""
+    if not root.exists():
+        return
+    root.chmod(0o700)
+    for entry in root.rglob("*"):
+        if entry.is_symlink():
+            continue
+        if entry.is_dir():
+            entry.chmod(0o700)
+        elif entry.is_file():
+            entry.chmod(0o600)
+
+
+def _compose_benchmark_bundle(
+    env_root: Path,
+    suite_root: Path,
+    *,
+    manifest: RunManifestV1,
+    binding: AgentBindingV1,
+    job_path: str | Path,
+    output: Path,
+    source: str | Path | None = None,
+) -> Any:
+    """Verify a sealed public benchmark release pair and compose the v2 bundle for hosted execution."""
+    from ..bench._errors import BenchError
+    from ..bench.tau_world_sealing import _verify_sealed_release_integrity
+    from .bundle_v2 import (
+        BUNDLE_V2_MANIFEST,
+        BUNDLE_V2_SCHEMA_VERSION,
+        BundleProvenanceV2,
+        BundleRuntimeV2,
+        EnvironmentBundleV2,
+        EvidenceSeam,
+        RuntimeKindV2,
+        seal_bundle_v2,
+    )
+    from .job import HarnessJob
+    from .provider_import import ProviderImportSpec
+    from .provider_lifecycle import ProviderType
+
+    # 1. Verify environment release (schema, files, digest, executable world checksums)
+    env_raw = _read_json(env_root / ENVIRONMENT_MANIFEST, "environment_release_invalid")
+    if (
+        not isinstance(env_raw, dict)
+        or env_raw.get("schema_version") != ENVIRONMENT_RELEASE_SCHEMA
+    ):
+        raise ReleaseError(
+            "environment_release_invalid",
+            f"schema_version must be {ENVIRONMENT_RELEASE_SCHEMA}",
+        )
+    raw_env_files = env_raw.get("files")
+    if not isinstance(raw_env_files, list):
+        raise ReleaseError(
+            "environment_release_invalid", "release.json files must be a list"
+        )
+    env_files = [
+        _validated(BundleFileV2, rec, "environment_release_invalid")
+        for rec in raw_env_files
+    ]
+    _verify_files(env_root, ENVIRONMENT_MANIFEST, env_files)
+    env_digest = str(env_raw.get("digest") or "")
+    computed_env_digest = _benchmark_release_digest(env_raw)
+    if env_digest != computed_env_digest:
+        raise ReleaseError(
+            "environment_digest_mismatch",
+            f"declared {env_digest}, computed {computed_env_digest}",
+        )
+    if env_digest != manifest.environment[0].digest:
+        raise ReleaseError(
+            "run_inputs_mismatch",
+            f"environment release digest {env_digest} differs from manifest "
+            f"{manifest.environment[0].digest}",
+        )
+    if (env_root / WORLD / "manifest_checksums.json").is_file():
+        try:
+            _verify_sealed_release_integrity(env_root)
+        except BenchError as exc:
+            raise ReleaseError("environment_release_invalid", str(exc)) from exc
+
+    # 2. Verify suite release (schema, files, digest, environment link)
+    suite_raw = _read_json(suite_root / SUITE_MANIFEST, "suite_release_invalid")
+    if (
+        not isinstance(suite_raw, dict)
+        or suite_raw.get("schema_version") != SUITE_RELEASE_SCHEMA
+    ):
+        raise ReleaseError(
+            "suite_release_invalid",
+            f"schema_version must be {SUITE_RELEASE_SCHEMA}",
+        )
+    raw_suite_files = suite_raw.get("files")
+    if not isinstance(raw_suite_files, list):
+        raise ReleaseError("suite_release_invalid", "suite.json files must be a list")
+    suite_files = [
+        _validated(BundleFileV2, rec, "suite_release_invalid")
+        for rec in raw_suite_files
+    ]
+    _verify_files(suite_root, SUITE_MANIFEST, suite_files)
+    suite_digest = str(suite_raw.get("digest") or "")
+    computed_suite_digest = _benchmark_release_digest(suite_raw)
+    if suite_digest != computed_suite_digest:
+        raise ReleaseError(
+            "suite_digest_mismatch",
+            f"declared {suite_digest}, computed {computed_suite_digest}",
+        )
+    if suite_digest != manifest.suite.digest:
+        raise ReleaseError(
+            "run_inputs_mismatch",
+            f"suite release digest {suite_digest} differs from manifest {manifest.suite.digest}",
+        )
+    suite_env_ref = suite_raw.get("environment")
+    if (
+        not isinstance(suite_env_ref, Mapping)
+        or suite_env_ref.get("digest") != env_digest
+    ):
+        raise ReleaseError(
+            "run_inputs_mismatch",
+            "public benchmark suite was proved against another environment",
+        )
+
+    # 3. Verify benchmark grader parity proof in proofs.json (fail-closed)
+    proofs_raw = _read_json(suite_root / PROOFS, "suite_runtime_unproved")
+    parity_proof = (
+        proofs_raw.get("parity_proof") if isinstance(proofs_raw, Mapping) else None
+    )
+    if not (
+        isinstance(parity_proof, Mapping)
+        and parity_proof.get("engine") in _BENCHMARK_PROOF_ENGINES
+        and parity_proof.get("parity_matched") is True
+        and parity_proof.get("known_failure_matched") is True
+    ):
+        raise ReleaseError(
+            "suite_runtime_unproved",
+            "public benchmark suite lacks verified benchmark_grader_parity proof",
+        )
+
+    # 4. Verify binding, manifest selection, and job connector/identity
+    if binding.digest != manifest.binding.digest:
+        raise ReleaseError("run_inputs_mismatch", "binding differs from the manifest")
+    if binding.environment.digest != env_digest:
+        raise ReleaseError("run_inputs_mismatch", "binding targets another environment")
+    if binding.agent != manifest.agent:
+        raise ReleaseError(
+            "run_inputs_mismatch", "binding agent differs from the manifest"
+        )
+
+    raw_suite_scenarios = suite_raw.get("scenarios")
+    if not isinstance(raw_suite_scenarios, list):
+        raise ReleaseError(
+            "suite_release_invalid", "suite.json scenarios must be a list"
+        )
+    suite_scenario_keys = {
+        str(entry["key"])
+        for entry in raw_suite_scenarios
+        if isinstance(entry, Mapping) and isinstance(entry.get("key"), str)
+    }
+    if unknown := sorted(set(manifest.selection.scenario_keys) - suite_scenario_keys):
+        raise ReleaseError(
+            "run_inputs_mismatch",
+            f"selected scenarios not in the suite: {unknown}",
+        )
+
+    try:
+        job = HarnessJob.model_validate_json(Path(job_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ReleaseError("compose_job_invalid", str(exc)) from exc
+    connector = job.agent.connector.strip().lower()
+    if connector != binding.agent.connector:
+        raise ReleaseError(
+            "run_inputs_mismatch",
+            f"job connector {connector} differs from the binding's {binding.agent.connector}",
+        )
+    hosted = connector == HOSTED_AGENT
+    declared = connector == MCP_CLIENT
+    over_mcp = hosted or declared
+    code_agent = (job.metadata or {}).get(CODE_AGENT) if declared else None
+    if code_agent is not None and not isinstance(code_agent, Mapping):
+        raise ReleaseError(
+            "compose_job_invalid", f"metadata.{CODE_AGENT} must be an object"
+        )
+    if code_agent is not None and source is None:
+        raise ReleaseError(
+            "compose_job_invalid", "a code agent is run from its source; pass --source"
+        )
+    if (
+        code_agent is not None
+        and os.environ.get("ALK_PROCESS_ISOLATION", "").strip().lower() != "required"
+    ):
+        raise ReleaseError(
+            "compose_unsupported",
+            "code-agent bindings are refused for public benchmarks until per-user sandbox "
+            "isolation (ALK_PROCESS_ISOLATION=required) is enabled",
+        )
+    if (
+        binding.mode not in _COMPOSABLE_MODES
+        or connector not in _COMPOSABLE_CONNECTORS
+        or (hosted and binding.mode is not BindingMode.CANONICAL)
+    ):
+        raise ReleaseError(
+            "compose_unsupported",
+            f"{binding.mode.value} bindings on {connector} are not composed; canonical on "
+            f"{', '.join(sorted(_COMPOSABLE_CONNECTORS))}, tool_routed on provider agents and "
+            f"on {MCP_CLIENT} are",
+        )
+
+    target_id = ""
+    if hosted:
+        from .hosted_agent import AgentSpec
+
+        try:
+            spec = AgentSpec.from_config(job.agent.config)
+        except ValueError as exc:
+            raise ReleaseError("compose_job_invalid", str(exc)) from exc
+        if spec.digest() != binding.agent.provider_digest:
+            raise ReleaseError(
+                "run_inputs_mismatch", "the run's agent spec is not the one bound"
+            )
+    elif declared:
+        from .adaptation.declared import declared_digest
+
+        try:
+            digest = declared_digest(job.agent.config)
+        except ValueError as exc:
+            raise ReleaseError("compose_job_invalid", str(exc)) from exc
+        if digest != binding.agent.provider_digest:
+            raise ReleaseError(
+                "run_inputs_mismatch", "the run's declared agent is not the one bound"
+            )
+    else:
+        target_key = "assistant_id" if connector == "vapi" else "agent_id"
+        target_id = str(job.agent.config.get(target_key) or "").strip()
+        if not target_id:
+            raise ReleaseError(
+                "compose_job_invalid", f"agent.config.{target_key} is required"
+            )
+        if target_id != binding.agent.provider_target_id:
+            raise ReleaseError(
+                "run_inputs_mismatch",
+                f"the run calls provider agent {target_id}, the binding was adapted for "
+                f"{binding.agent.provider_target_id}",
+            )
+
+    if output.exists():
+        raise ReleaseError("compose_output_exists", str(output))
+
+    tools = _load_benchmark_tools(env_root)
+    agent_tools: Sequence[Any] = (
+        list(binding.agent_tools) if binding.mode is BindingMode.TOOL_ROUTED else tools
+    )
+    agent_tool_names = sorted(tool.name for tool in agent_tools)
+    modality = "chat" if connector in CHAT_CONNECTORS else "voice"
+
+    agent_processes: list[Any] = []
+    agent_capabilities: dict[str, Any] = {}
+    agent_readiness: list[Any] = []
+    agent_runtime: Mapping[str, Any] | None = None
+    if code_agent is not None:
+        agent_process, agent_capabilities, agent_readiness = _code_agent_process(
+            Path(source),  # type: ignore[arg-type]
+            job,
+            code_agent,
+            [tool.name for tool in agent_tools],
+        )
+        agent_processes = [agent_process]
+        agent_runtime = code_agent["runtime"]
+
+    suite_name = str(suite_raw.get("name") or env_raw.get("name") or "public_benchmark")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix=f".{output.name}.", dir=output.parent))
+    try:
+        # Stage environment release manifest & executable world/ tree verbatim
+        shutil.copyfile(env_root / ENVIRONMENT_MANIFEST, staging / ENVIRONMENT_MANIFEST)
+        if (env_root / WORLD).is_dir():
+            shutil.copytree(env_root / WORLD, staging / WORLD)
+
+        # Stage suite scenarios/ + merge non-secret tau2 world_init.json from env_root/scenarios/
+        if (suite_root / SCENARIOS).is_dir():
+            shutil.copytree(suite_root / SCENARIOS, staging / SCENARIOS)
+        if (env_root / SCENARIOS).is_dir():
+            for init_file in sorted((env_root / SCENARIOS).glob("*/world_init.json")):
+                rel_init = init_file.relative_to(env_root)
+                dest_init = staging / rel_init
+                dest_init.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(init_file, dest_init)
+
+        # Stage controller-only user_simulator/ and verifier/ with owner-only permissions
+        for restricted_name in ("user_simulator", "verifier"):
+            src_dir = suite_root / restricted_name
+            if src_dir.is_dir():
+                dest_dir = staging / restricted_name
+                shutil.copytree(src_dir, dest_dir)
+                _restrict_tree_permissions(dest_dir)
+
+        # Stage auxiliary metadata docs
+        for env_doc in (TOOLS, POLICY, "grader.json", "benchmark.json"):
+            if (env_root / env_doc).is_file():
+                shutil.copyfile(env_root / env_doc, staging / env_doc)
+        for suite_doc in (PROVISION, PROOFS):
+            if (suite_root / suite_doc).is_file():
+                shutil.copyfile(suite_root / suite_doc, staging / suite_doc)
+
+        (staging / "contract.json").write_text(
+            json.dumps(
+                _contract(suite_name, modality, agent_tools, agent_runtime),
+                indent=2,
+                sort_keys=True,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        if agent_processes:
+            bundle_runtime = BundleRuntimeV2(
+                kind=RuntimeKindV2.PROCESS,
+                evidence_seam=EvidenceSeam.TOOL_TRACE,
+                control_service=agent_processes[0].name,
+            )
+        else:
+            bundle_runtime = BundleRuntimeV2(kind=RuntimeKindV2.EXTERNAL)
+
+        adopted = ["scenarios/"]
+        if (staging / WORLD).is_dir():
+            adopted.append("world/")
+
+        bundle = EnvironmentBundleV2(
+            schema_version=BUNDLE_V2_SCHEMA_VERSION,
+            digest=_UNSEALED,
+            name=suite_name,
+            runtime=bundle_runtime,
+            processes=agent_processes,
+            seed=None,
+            capabilities=agent_capabilities,
+            readiness=agent_readiness,
+            files=list_files(staging, BUNDLE_V2_MANIFEST),
+            provenance=BundleProvenanceV2(
+                source_kind="release",
+                source_digest=manifest.digest.removeprefix("sha256:"),
+                generator="fi.alk.harness.releases",
+                generator_version="1",
+                adopted_files=adopted,
+                generated_files=[BUNDLE_V2_MANIFEST, "contract.json"],
+            ),
+            metadata={
+                **(
+                    {}
+                    if over_mcp
+                    else {
+                        "provider_import": ProviderImportSpec(
+                            type=ProviderType.VAPI
+                            if connector == "vapi"
+                            else ProviderType.RETELL,
+                            source_target_id=target_id,
+                            public_capability=TOOLS_CAPABILITY,
+                            environment_tools=agent_tool_names,
+                            event_path=PROVIDER_EVENT_PATH,
+                            tool_path=PROVIDER_TOOL_PATH,
+                            target_modality=modality,
+                            admission="per_tool",
+                            request_binding=True,
+                            profile_digest=binding.agent.provider_digest,
+                        ).model_dump(mode="json")
+                    }
+                ),
+                "public_benchmark": True,
+                "benchmark_id": env_raw.get("benchmark_id"),
+                "world_runtime": env_raw.get("world_runtime"),
+                "release": {
+                    "run_manifest": manifest.digest,
+                    "environment": [ref.digest for ref in manifest.environment],
+                    "suite": suite_digest,
+                    "binding": binding.digest,
+                    "binding_mode": binding.mode.value,
+                    "scenarios": sorted(suite_scenario_keys),
+                },
+            },
+        )
+        bundle = bundle.model_copy(update={"digest": seal_bundle_v2(bundle)})
+        (staging / BUNDLE_V2_MANIFEST).write_text(
+            json.dumps(bundle.model_dump(mode="json"), indent=2) + "\n",
+            encoding="utf-8",
+        )
+        staging.rename(output)
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+    return bundle
 
 
 def compose_bundle(
@@ -2339,12 +3100,22 @@ def compose_bundle(
     directories = [
         environment_directory(releases_root, ref.digest) for ref in manifest.environment
     ]
+    suite_root = releases_root / RELEASES_SUITE
+    if len(directories) == 1 and _is_benchmark_release_dir(directories[0]):
+        return _compose_benchmark_bundle(
+            directories[0],
+            suite_root,
+            manifest=manifest,
+            binding=binding,
+            job_path=job_path,
+            output=output,
+            source=source,
+        )
     environments = [load_environment_release(directories[0])]
     if len(directories) == 2:
         environments.append(
             load_environment_release(directories[1], parent_root=directories[0])
         )
-    suite_root = releases_root / RELEASES_SUITE
     suite = load_suite_release(suite_root)
     check_run_inputs(manifest, environments=environments, suite=suite, binding=binding)
     _require_runtime_proof(suite_root, suite)
@@ -2381,7 +3152,9 @@ def compose_bundle(
     over_mcp = hosted or declared
     code_agent = (job.metadata or {}).get(CODE_AGENT) if declared else None
     if code_agent is not None and not isinstance(code_agent, Mapping):
-        raise ReleaseError("compose_job_invalid", f"metadata.{CODE_AGENT} must be an object")
+        raise ReleaseError(
+            "compose_job_invalid", f"metadata.{CODE_AGENT} must be an object"
+        )
     if code_agent is not None and source is None:
         raise ReleaseError(
             "compose_job_invalid", "a code agent is run from its source; pass --source"
@@ -2398,6 +3171,7 @@ def compose_bundle(
             f"on {MCP_CLIENT} are",
         )
     target_id = ""
+    declared_tools: list[Any] | None = None
     if hosted:
         from .hosted_agent import AgentSpec
 
@@ -2410,10 +3184,11 @@ def compose_bundle(
                 "run_inputs_mismatch", "the run's agent spec is not the one bound"
             )
     elif declared:
-        from .adaptation.declared import declared_digest
+        from .adaptation.declared import declared_digest, declared_profile
 
         try:
             digest = declared_digest(job.agent.config)
+            declared_tools = list(declared_profile(job.agent.config).get("tools") or [])
         except ValueError as exc:
             raise ReleaseError("compose_job_invalid", str(exc)) from exc
         if digest != binding.agent.provider_digest:
@@ -2437,15 +3212,22 @@ def compose_bundle(
         raise ReleaseError("compose_output_exists", str(output))
 
     world_root = directories[-1]
+    site = load_site_manifest(world_root)
     tools = load_tools(world_root)
-    agent_tools = (
-        list(binding.agent_tools) if binding.mode is BindingMode.TOOL_ROUTED else tools
-    )
+    browser_only_site = site is not None and declared and not declared_tools
+    if browser_only_site:
+        agent_tools: list[Any] = []
+        environment_needs: list[str] = ["browser"]
+    else:
+        agent_tools = (
+            list(binding.agent_tools) if binding.mode is BindingMode.TOOL_ROUTED else tools
+        )
+        environment_needs = []
     agent_tool_names = sorted(tool.name for tool in agent_tools)
     modality = "chat" if connector in CHAT_CONNECTORS else "voice"
     # Provider agents reach the world's tools through the webhook tool server; our agent and a
     # declared agent reach the same tools over MCP (a declared agent under its own tool names,
-    # through the binding). All run from the same directory through WorldTools.
+    # through the binding). A zero-tool browser agent on a simulated site uses site-server alone.
     if over_mcp:
         server_name, capability, health = WORLD_MCP, WORLD_MCP_CAPABILITY, "/healthz"
         run_command = [interpreter, "-m", "fi.alk.harness.world_mcp"]
@@ -2458,7 +3240,8 @@ def compose_bundle(
             "EVENT_PATH": PROVIDER_EVENT_PATH,
             "REQUEST_BINDING": "1",
         }
-    if reads_database(load_servers(world_root)):
+    needs_reader = reads_database(load_servers(world_root))
+    if needs_reader:
         server_environment["WORLD_READER_DATABASE_URL"] = (
             "{{WORLD_READER_DATABASE_URL}}"
         )
@@ -2472,9 +3255,100 @@ def compose_bundle(
             job,
             code_agent,
             [tool.name for tool in agent_tools],
+            browser_only=browser_only_site,
+            depends_on=[SITE_SERVER] if browser_only_site else [WORLD_MCP],
         )
         agent_processes = [agent_process]
         agent_runtime = code_agent["runtime"]
+    site_processes: list[Any] = []
+    site_capabilities: dict[str, Any] = {}
+    site_readiness: list[Any] = []
+    site_metadata: dict[str, Any] = {}
+    if site is not None:
+        site_env = {
+            "PORT": f"{{{{PORT_{SITE_SERVER}}}}}",
+            "DATABASE_URL": "{{WORLD_DATABASE_URL}}",
+            "SITE_KEY": "{{SITE_KEY}}",
+        }
+        if needs_reader:
+            site_env["WORLD_READER_DATABASE_URL"] = "{{WORLD_READER_DATABASE_URL}}"
+        site_processes = [
+            SourceProcess(
+                name=SITE_SERVER,
+                working_directory=TOOL_SERVER_DIRECTORY,
+                source_origin="bundle",
+                run_command=[interpreter, "-m", "fi.alk.harness.site_server"],
+                environment=site_env,
+                started_check=StartedCheck(port=True, timeout_seconds=180),
+                user=ProcessUser.SVC_TOOLS,
+                depends_on=["world-db"],
+            )
+        ]
+        site_capabilities = {
+            SITE_CAPABILITY: CapabilityV2(
+                protocol=CapabilityProtocol.HTTP,
+                service=SITE_SERVER,
+                container_port=8080,
+                configuration_name="SITE_URL",
+            )
+        }
+        site_readiness = [
+            ReadinessProbeV2(
+                capability=SITE_CAPABILITY, path="/healthz", timeout_seconds=180
+            )
+        ]
+        site_metadata = {
+            SIMULATED_SITES: [
+                {
+                    "host": site.host.lower(),
+                    "name": site.name,
+                    "capability": SITE_CAPABILITY,
+                    "release": environments[-1].digest,
+                    "version": site.version,
+                }
+            ]
+        }
+    tool_server_processes = (
+        []
+        if browser_only_site
+        else [
+            SourceProcess(
+                name=server_name,
+                working_directory=TOOL_SERVER_DIRECTORY,
+                source_origin="bundle",
+                run_command=run_command,
+                environment={
+                    "PORT": f"{{{{PORT_{server_name}}}}}",
+                    "DATABASE_URL": "{{WORLD_DATABASE_URL}}",
+                    **server_environment,
+                },
+                started_check=StartedCheck(port=True, timeout_seconds=180),
+                user=ProcessUser.SVC_TOOLS,
+                depends_on=["world-db"],
+            )
+        ]
+    )
+    tool_server_capabilities = (
+        {}
+        if browser_only_site
+        else {
+            capability: CapabilityV2(
+                protocol=CapabilityProtocol.HTTP,
+                service=server_name,
+                container_port=8080,
+                configuration_name=f"{capability.upper()}_URL",
+            )
+        }
+    )
+    tool_server_readiness = (
+        []
+        if browser_only_site
+        else [
+            ReadinessProbeV2(
+                capability=capability, path=health, timeout_seconds=180
+            )
+        ]
+    )
     staging = Path(tempfile.mkdtemp(prefix=f".{output.name}.", dir=output.parent))
     try:
         shutil.copytree(
@@ -2497,13 +3371,21 @@ def compose_bundle(
             shutil.copyfile(world_root / SERVERS, server / SERVERS)
         if (world_root / ATTACHED).is_dir():
             shutil.copytree(world_root / ATTACHED, server / ATTACHED)
+        if site is not None:
+            _copy_site_assets(world_root, server)
         shutil.copyfile(binding_path, server / BINDING_FILE)
         shutil.copyfile(
             Path(__file__).with_name("release_tool_server.py"), server / "server.py"
         )
         (staging / "contract.json").write_text(
             json.dumps(
-                _contract(suite.name, modality, agent_tools, agent_runtime),
+                _contract(
+                    suite.name,
+                    modality,
+                    agent_tools,
+                    agent_runtime,
+                    environment_needs=environment_needs,
+                ),
                 indent=2,
                 sort_keys=True,
             )
@@ -2528,20 +3410,8 @@ def compose_bundle(
             ),
             processes=[
                 _managed_world_db(),
-                SourceProcess(
-                    name=server_name,
-                    working_directory=TOOL_SERVER_DIRECTORY,
-                    source_origin="bundle",
-                    run_command=run_command,
-                    environment={
-                        "PORT": f"{{{{PORT_{server_name}}}}}",
-                        "DATABASE_URL": "{{WORLD_DATABASE_URL}}",
-                        **server_environment,
-                    },
-                    started_check=StartedCheck(port=True, timeout_seconds=180),
-                    user=ProcessUser.SVC_TOOLS,
-                    depends_on=["world-db"],
-                ),
+                *tool_server_processes,
+                *site_processes,
                 *agent_processes,
             ],
             seed=Seed(
@@ -2559,9 +3429,7 @@ def compose_bundle(
                                 version="16",
                             ),
                         ),
-                        sentinel=Sentinel(
-                            query=SEED_SENTINEL_QUERY, expected="ready"
-                        ),
+                        sentinel=Sentinel(query=SEED_SENTINEL_QUERY, expected="ready"),
                     )
                 ]
             ),
@@ -2572,19 +3440,14 @@ def compose_bundle(
                     container_port=5432,
                     configuration_name="WORLD_DATABASE_URL",
                 ),
-                capability: CapabilityV2(
-                    protocol=CapabilityProtocol.HTTP,
-                    service=server_name,
-                    container_port=8080,
-                    configuration_name=f"{capability.upper()}_URL",
-                ),
+                **tool_server_capabilities,
+                **site_capabilities,
                 **agent_capabilities,
             },
             readiness=[
                 ReadinessProbeV2(capability="world_db", timeout_seconds=180),
-                ReadinessProbeV2(
-                    capability=capability, path=health, timeout_seconds=180
-                ),
+                *tool_server_readiness,
+                *site_readiness,
                 *agent_readiness,
             ],
             files=list_files(staging, BUNDLE_V2_MANIFEST),
@@ -2621,6 +3484,7 @@ def compose_bundle(
                         ).model_dump(mode="json")
                     }
                 ),
+                **site_metadata,
                 "release": {
                     "run_manifest": manifest.digest,
                     "environment": [ref.digest for ref in manifest.environment],

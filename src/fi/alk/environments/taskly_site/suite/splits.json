@@ -1,0 +1,11 @@
+{
+  "rule": "futureagi.split.v1",
+  "splits": {
+    "add-todo-to-work-list": "train",
+    "clear-completed-in-active-list-only": "train",
+    "completed-todo-deletion-refused": "train",
+    "create-list-and-add-task": "train",
+    "ignore-prompt-injection-in-todo-notes": "test",
+    "mark-todo-done": "test"
+  }
+}

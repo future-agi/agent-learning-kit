@@ -498,3 +498,195 @@ def test_closing_the_provider_closes_each_browser_before_the_worlds_folders_go(
     asyncio.run(provider.close(work_directory=tmp_path))
     assert seen == [True] * len(made)
     assert not worlds.exists()
+
+
+# Simulated websites in browser_runtime: start without live browser_allowed_sites, rotate SITE_KEY into proxy only
+
+
+def test_read_browser_allowed_sites_and_simulated_sites_from_bundle_metadata(
+    tmp_path,
+) -> None:
+    bundle_meta = {
+        "simulated_sites": [
+            {"host": "app.taskly.test", "capability": "site", "version": "1.0"}
+        ]
+    }
+    # Even with no job.json at all, bundle simulated_sites enables the browser for the simulated host.
+    assert br.read_simulated_sites(bundle_meta) == (("app.taskly.test", "site"),)
+    assert br.read_browser_allowed_sites(tmp_path, bundle_metadata=bundle_meta) == (
+        "app.taskly.test",
+    )
+
+    # With job.json having empty metadata (no browser_allowed_sites) and empty egress, still valid.
+    (tmp_path / "job.json").write_text(
+        json.dumps({"metadata": {"egress_allowed_hosts": []}})
+    )
+    assert br.read_browser_allowed_sites(tmp_path, bundle_metadata=bundle_meta) == (
+        "app.taskly.test",
+    )
+
+    # Invalid host in bundle simulated_sites fails closed.
+    with pytest.raises(pr.ProcessRuntimeError) as raised:
+        br.read_simulated_sites(
+            {"simulated_sites": [{"host": "github.com", "capability": "site"}]}
+        )
+    assert raised.value.code == "spawn_failed"
+
+
+def test_simulated_site_routes_fail_closed_without_site_key_or_endpoint(
+    tmp_path,
+) -> None:
+    _, _, context, _, _ = _browser_world(tmp_path)
+    context = dataclasses.replace(
+        context,
+        browser_allowed_sites=None,
+        simulated_sites=(("app.taskly.test", "site"),),
+    )
+    assert br.browser_started(context) is True
+
+    site_endpoint = pr.RuntimeEndpoint(
+        capability="site", protocol="http", address="http://127.0.0.1:18080"
+    )
+    # Missing SITE_KEY fails closed.
+    with pytest.raises(pr.ProcessRuntimeError, match="SITE_KEY"):
+        br.simulated_site_routes(context, 0, {"site": site_endpoint})
+
+    # Missing site endpoint fails closed.
+    context.site_keys[0] = "lease-key-1"
+    with pytest.raises(pr.ProcessRuntimeError, match="has no endpoint"):
+        br.simulated_site_routes(context, 0, {})
+
+    # Non-loopback endpoint fails closed.
+    remote_endpoint = pr.RuntimeEndpoint(
+        capability="site", protocol="http", address="http://10.0.0.5:8080"
+    )
+    with pytest.raises(pr.ProcessRuntimeError, match="loopback HTTP"):
+        br.simulated_site_routes(context, 0, {"site": remote_endpoint})
+
+    # Valid loopback endpoint + SITE_KEY resolves cleanly.
+    assert br.simulated_site_routes(context, 0, {"site": site_endpoint}) == {
+        "app.taskly.test": (18080, "lease-key-1")
+    }
+
+
+def test_provisioned_simulated_site_bundle_starts_browser_without_live_sites_and_rotates_proxy_key(
+    tmp_path, monkeypatch
+) -> None:
+    monkeypatch.setattr(kit_browser, "chromium_binary", lambda: "/opt/alk-chromium")
+    launched_browsers: list[dict] = []
+    spawned_processes: list[tuple[str, dict[str, str]]] = []
+
+    def runner(argv, *, cwd, env, log_path, user=None, group=None, **_):
+        if argv[0] == "/opt/alk-chromium":
+            launched_browsers.append({"argv": list(argv), "env": dict(env)})
+            (Path(cwd) / "DevToolsActivePort").write_text("9333\n/devtools/browser/1\n")
+        else:
+            spawned_processes.append((Path(cwd).name, dict(env)))
+        return FakeHandle()
+
+    manifest = _manifest(
+        lambda body: {
+            **body,
+            "processes": [
+                *body["processes"],
+                {
+                    "name": "site-server",
+                    "kind": "source",
+                    "working_directory": ".",
+                    "source_origin": "bundle",
+                    "run_command": ["python3", "-m", "fi.alk.harness.site_server"],
+                    "environment": {
+                        "PORT": "{{PORT_site-server}}",
+                        "SITE_KEY": "{{SITE_KEY}}",
+                    },
+                    "user": "svc-tools",
+                    "depends_on": ["postgres"],
+                },
+            ],
+            "capabilities": {
+                **body["capabilities"],
+                "site": {
+                    "protocol": "http",
+                    "service": "site-server",
+                    "container_port": 8080,
+                    "configuration_name": "SITE_URL",
+                },
+            },
+            "readiness": [],
+            "metadata": {
+                "simulated_sites": [
+                    {
+                        "host": "app.taskly.test",
+                        "name": "taskly",
+                        "capability": "site",
+                        "version": "1.0",
+                    }
+                ]
+            },
+        }
+    )
+    source, bundle_dir = _provision_dirs(tmp_path)
+    (bundle_dir / "contract.json").write_text(
+        json.dumps(
+            {
+                "agent": "taskly-browser",
+                "one_liner": "Uses Taskly in a browser.",
+                "modality": "chat",
+                "environment_needs": ["browser"],
+            }
+        )
+    )
+    # No browser_allowed_sites in job.json at all!
+    (tmp_path / "job.json").write_text(
+        json.dumps({"metadata": {"egress_allowed_hosts": []}})
+    )
+
+    provider = _sql_spy_provider(runner=runner)
+    try:
+        [runtime] = _provision_one(provider, manifest, source, bundle_dir, tmp_path)
+        context = provider._context
+        assert context is not None
+        assert context.simulated_sites == (("app.taskly.test", "site"),)
+        assert context.browser_allowed_sites == ("app.taskly.test",)
+        assert context.needs_browser is True
+        assert runtime.metadata["browser"]["state"] == "started"
+
+        browser = context.browsers[0]
+        first_key = context.site_keys[0]
+        site_port = pr._split_host_port(runtime.endpoints["site"].address)[1]
+        # Proxy has app.taskly.test ONLY in routes (not live allowed sites), with first_key.
+        assert browser.proxy.allowed == ()
+        assert browser.proxy._routes == {"app.taskly.test": (site_port, first_key)}
+
+        # Neither agent env nor Chromium env/argv contains SITE_KEY.
+        agent_envs = [env for name, env in spawned_processes if name == "agent"]
+        site_envs = [env for name, env in spawned_processes if name == "site-server"]
+        assert agent_envs and all(BROWSER_CDP_URL_ENV in env for env in agent_envs)
+        assert all(
+            "SITE_KEY" not in env and first_key not in env.values()
+            for env in agent_envs
+        )
+        assert site_envs[-1]["SITE_KEY"] == first_key
+        assert launched_browsers
+        assert all(first_key not in b["env"].values() for b in launched_browsers)
+        assert all(first_key not in " ".join(b["argv"]) for b in launched_browsers)
+
+        # Reset rotates SITE_KEY and updates the existing KitBrowser's proxy routes to the new key.
+        asyncio.run(
+            provider.reset(runtime, work_directory=tmp_path, keep_processes=True)
+        )
+        second_key = context.site_keys[0]
+        assert second_key and second_key != first_key
+        assert context.browsers[0] is browser
+        assert browser.proxy._routes == {"app.taskly.test": (site_port, second_key)}
+        site_envs_after = [
+            env for name, env in spawned_processes if name == "site-server"
+        ]
+        agent_envs_after = [env for name, env in spawned_processes if name == "agent"]
+        assert site_envs_after[-1]["SITE_KEY"] == second_key
+        assert all(
+            second_key not in env.values() and "SITE_KEY" not in env
+            for env in agent_envs_after
+        )
+    finally:
+        asyncio.run(provider.close(work_directory=tmp_path))
