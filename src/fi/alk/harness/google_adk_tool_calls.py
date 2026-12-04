@@ -12,6 +12,7 @@ It runs inside the customer's interpreter, so it uses the standard library only.
 from __future__ import annotations
 
 import inspect
+import json
 from collections.abc import Mapping
 from typing import Any
 
@@ -99,3 +100,46 @@ def _run_no(environ: Mapping[str, str], invocation_context: Any) -> str | None:
 
 def _true(value: str | None) -> bool:
     return isinstance(value, str) and value.lower() == "true"
+
+
+# What ADK writes when a value cannot be written as JSON (telemetry/_serialization.py).
+_UNWRITABLE = "<not serializable>"
+
+
+def handed(args: Any, function_response_event: Any) -> dict[str, str]:
+    """The call's arguments and answer as ADK writes them on its own spans when content is on.
+
+    The answer is the first answer part of the event ADK hands over, wrapped as ADK wraps one that is not a mapping.
+    A call with no answer (the tool raised, or the event holds none) gives its arguments only.
+    """
+    taken = {"arguments": _written(args)}
+    answer = _answer(function_response_event)
+    if answer is not None:
+        taken["output"] = _written(
+            answer if isinstance(answer, dict) else {"result": answer}
+        )
+    return taken
+
+
+def _answer(event: Any) -> Any:
+    content = getattr(event, "content", None)
+    parts = getattr(content, "parts", None) or []
+    if not parts:
+        return None
+    response = getattr(parts[0], "function_response", None)
+    return getattr(response, "response", None)
+
+
+def _written(value: Any) -> str:
+    """As ADK's ``safe_json_serialize``: a model object through its own dump, anything else unwritable said so."""
+
+    def default(one: Any) -> Any:
+        dump = getattr(one, "model_dump", None)
+        if callable(dump):
+            return dump(mode="json")
+        return _UNWRITABLE
+
+    try:
+        return json.dumps(value, ensure_ascii=False, default=default)
+    except (TypeError, ValueError, OverflowError, RecursionError):
+        return _UNWRITABLE
