@@ -59,34 +59,40 @@ def _get_eval_class(name: str) -> Optional[Type]:
     return None
 
 
-def _scanner_names() -> List[str]:
-    """The scanner names a configuration may use."""
-    names = set(_SCANNER_CLASS_REGISTRY)
+def _scanner_classes() -> Dict[str, Type]:
+    """The scanners a configuration may name: the exported scanner classes, then registered ones.
+
+    Only real scanner classes count, never another attribute of the scanners package
+    (a submodule such as ``jailbreak`` or a helper such as ``create_default_pipeline``).
+    """
+    classes: Dict[str, Type] = {}
     try:
         from fi.evals.guardrails import scanners as scanner_module
+        from fi.evals.guardrails.scanners.base import BaseScanner
 
-        names.update(n for n in getattr(scanner_module, "__all__", ()) if n.endswith("Scanner"))
+        for name in getattr(scanner_module, "__all__", ()):
+            obj = getattr(scanner_module, name, None)
+            if (
+                name.endswith("Scanner")
+                and isinstance(obj, type)
+                and issubclass(obj, BaseScanner)
+                and obj is not BaseScanner
+            ):
+                classes[name] = obj
     except ImportError:
         pass
-    return sorted(names)
+    classes.update(_SCANNER_CLASS_REGISTRY)
+    return classes
+
+
+def _scanner_names() -> List[str]:
+    """The scanner names a configuration may use."""
+    return sorted(_scanner_classes())
 
 
 def _get_scanner_class(name: str) -> Optional[Type]:
-    """Get scanner class by name."""
-    # Try direct registry lookup first
-    if name in _SCANNER_CLASS_REGISTRY:
-        return _SCANNER_CLASS_REGISTRY[name]
-
-    # Try to import from guardrails.scanners
-    try:
-        from fi.evals.guardrails import scanners as scanner_module
-
-        if hasattr(scanner_module, name):
-            return getattr(scanner_module, name)
-    except ImportError:
-        pass
-
-    return None
+    """Get scanner class by name; None for anything that is not a known scanner."""
+    return _scanner_classes().get(name)
 
 
 class AutoEvalPipeline:
@@ -494,6 +500,12 @@ class AutoEvalPipeline:
         elif isinstance(item, ScannerConfig):
             self.config.scanners.append(item)
             self._scanner_pipeline = None  # Reset to rebuild
+        else:
+            # Anything else (a dict, or another package's ScannerConfig) would
+            # otherwise be dropped and the content left unscanned.
+            raise TypeError(
+                f"add() takes an autoeval EvalConfig or ScannerConfig, not {type(item).__name__}"
+            )
         return self
 
     def remove(self, name: str) -> "AutoEvalPipeline":

@@ -32,7 +32,8 @@ All notable release changes for Agent Learning Kit are tracked here.
   harassment; and it accepts `"any"` or `"all"` (or an `AggregationStrategy` member) for `aggregation` and raises
   `ValueError` for anything else. Set `fail_open=True` to keep passing checks that did not run.
   `AutoEvalPipeline` now raises `ValueError` when it builds a configured scanner it cannot construct or whose
-  name it does not know (the error lists the valid names), instead of skipping that scanner.
+  name is not a scanner class it knows (the error lists the valid names), instead of skipping that scanner, and
+  `AutoEvalPipeline.add` raises `TypeError` for anything but an autoeval `EvalConfig` or `ScannerConfig`.
 - Known issue: `ALL` and `MAJORITY` aggregation currently count passing scanner results as votes, so a single
   backend detection can be outvoted. Use `ANY` (the default) for blocking decisions until this is fixed.
 - Tracing content settings now govern exported spans. `TraceConfig.content` (`capture_prompts`, `capture_completions`,

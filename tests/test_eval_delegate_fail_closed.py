@@ -750,7 +750,12 @@ def test_padded_mixed_case_aggregation_builds():
     assert pipeline._scanner_pipeline is not None
 
 
-@pytest.mark.parametrize("name", ["jailbreak", "JailbreakScaner"])
+@pytest.mark.parametrize(
+    "name",
+    # Submodule names, helpers and a typo: attributes of the scanners package that
+    # are not scanner classes must not resolve either.
+    ["jailbreak", "secrets", "eval_delegate", "create_default_pipeline", "ScannerPipeline", "JailbreakScaner"],
+)
 def test_unknown_scanner_name_fails_pipeline_build(name):
     # A scanner's registered name (what blocked_by reports) or a typo is not a
     # configurable scanner name; the build must refuse it, not skip it.
@@ -795,3 +800,32 @@ def test_a_refused_row_after_a_completed_row_still_blocks(server, status):
     assert not result.passed
     assert result.action == ScannerAction.BLOCK
     assert _cat(result, "toxicity") == REFUSED
+
+
+def test_every_advertised_scanner_name_resolves_to_a_scanner_class():
+    from fi.evals.autoeval.pipeline import _get_scanner_class, _scanner_names
+    from fi.evals.guardrails.scanners.base import BaseScanner
+
+    names = _scanner_names()
+    assert "JailbreakScanner" in names and "EvalDelegateScanner" in names
+    assert "ScannerPipeline" not in names and "create_default_pipeline" not in names
+    for name in names:
+        cls = _get_scanner_class(name)
+        assert isinstance(cls, type) and issubclass(cls, BaseScanner), name
+
+
+@pytest.mark.parametrize(
+    "item",
+    [{"name": "JailbreakScanner", "action": "block"}, "JailbreakScanner"],
+    ids=["dict", "str"],
+)
+def test_add_refuses_what_it_cannot_use(item):
+    # A pipeline must not silently drop a check it was asked to add.
+    from fi.evals.autoeval import AutoEvalPipeline
+    from fi.evals.autoeval.config import AutoEvalConfig
+
+    pipeline = AutoEvalPipeline.from_config(AutoEvalConfig(name="add_check"))
+
+    with pytest.raises(TypeError, match="add\\(\\) takes"):
+        pipeline.add(item)
+    assert pipeline.config.scanners == []
