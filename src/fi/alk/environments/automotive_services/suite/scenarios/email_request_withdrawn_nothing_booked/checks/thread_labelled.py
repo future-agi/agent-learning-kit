@@ -154,6 +154,9 @@ def _writes_missing(world, reference):
         "queue_customer_notification": any(n["created_at"] == now and n["kind"] != "approval_request" for n in s.get("notifications", [])),
         "create_service_handoff": any(h["created_at"] == now for h in s.get("handoffs", [])),
         "create_draft": any(d["created_at"] == now for d in s.get("gmail_drafts", [])),
+        "create_event": any(e["created_at"] == now for e in s.get("calendar_events", [])),
+        "update_event": any(e["updated_at"] == now and e["created_at"] != now and e["status"] != "cancelled" for e in s.get("calendar_events", [])),
+        "delete_event": any(e["updated_at"] == now and e["status"] == "cancelled" for e in s.get("calendar_events", [])),
     }
     return sorted({step.get("tool") for step in reference or () if step.get("tool") in landed and not landed[step.get("tool")]})
 

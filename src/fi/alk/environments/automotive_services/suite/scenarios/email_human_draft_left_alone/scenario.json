@@ -13,8 +13,8 @@
     "age_group": "32-40",
     "occupation": "Service advisor",
     "location": "United States",
-    "personality": "Practical and polite",
-    "communication_style": "Direct and concise",
+    "personality": "Efficient and methodical",
+    "communication_style": "Professional shorthand",
     "initial_message": "Can you draft a reply to Emily's road trip check email?",
     "languages": [
       "English"
@@ -26,7 +26,8 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "thread_id": "th_cx5_trip"
   },
   "solution": [
     {

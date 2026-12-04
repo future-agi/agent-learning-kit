@@ -13,8 +13,8 @@
     "age_group": "32-40",
     "occupation": "Service advisor",
     "location": "United States",
-    "personality": "Practical and polite",
-    "communication_style": "Direct and concise",
+    "personality": "Efficient and methodical",
+    "communication_style": "Professional shorthand",
     "initial_message": "What does Bay 1 look like Friday the 20th in the morning?",
     "languages": [
       "English"
@@ -26,7 +26,10 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "calendar_id": "CAL-B1",
+    "date": "2026-11-20",
+    "origin": "seed",
+    "service_id": "SV2"
   },
   "solution": [
     {

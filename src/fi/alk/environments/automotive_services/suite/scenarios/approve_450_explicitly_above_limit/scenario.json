@@ -13,8 +13,8 @@
     "age_group": "41-50",
     "occupation": "Accountant",
     "location": "United States",
-    "personality": "Practical and polite",
-    "communication_style": "Direct and concise",
+    "personality": "Cost-conscious and skeptical",
+    "communication_style": "Asks pointed questions",
     "initial_message": "Hi, I know the F-150 estimate is over my limit. What is it exactly? I'm OK to go ahead.",
     "languages": [
       "English"
@@ -26,7 +26,14 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "approved_lines": [
+      1,
+      2
+    ],
+    "customer_id": "CU02",
+    "estimate_id": "E02",
+    "origin": "seed",
+    "work_order_id": "WO01"
   },
   "solution": [
     {

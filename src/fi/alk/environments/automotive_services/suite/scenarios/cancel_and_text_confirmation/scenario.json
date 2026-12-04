@@ -26,6 +26,8 @@
   },
   "variables": {},
   "fixture": {
+    "appointment_id": "A09",
+    "customer_id": "CU09",
     "origin": "seed"
   },
   "solution": [

@@ -13,8 +13,8 @@
     "age_group": "51-60",
     "occupation": "Contractor",
     "location": "United States",
-    "personality": "Practical and polite",
-    "communication_style": "Direct and concise",
+    "personality": "Impatient and time-pressed",
+    "communication_style": "Blunt and terse",
     "initial_message": "Remind me what I approved on the Outback and what it covers?",
     "languages": [
       "English"
@@ -26,6 +26,8 @@
   },
   "variables": {},
   "fixture": {
+    "customer_id": "CU04",
+    "estimate_id": "E03",
     "origin": "seed"
   },
   "solution": [

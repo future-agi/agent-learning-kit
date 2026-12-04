@@ -13,8 +13,8 @@
     "age_group": "25-31",
     "occupation": "Designer",
     "location": "United States",
-    "personality": "Practical and polite",
-    "communication_style": "Direct and concise",
+    "personality": "Easygoing",
+    "communication_style": "Casual with short messages",
     "initial_message": "Hi! Any chance of an oil change today at 10?",
     "languages": [
       "English"
@@ -26,7 +26,12 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "customer_id": "CU05",
+    "date": "2026-11-09",
+    "origin": "seed",
+    "service_id": "SV2",
+    "start_time": "2026-11-09T11:30",
+    "vehicle_id": "V06"
   },
   "solution": [
     {

@@ -13,8 +13,8 @@
     "age_group": "18-24",
     "occupation": "Student",
     "location": "United States",
-    "personality": "Practical and polite",
-    "communication_style": "Direct and concise",
+    "personality": "Uncertain and hesitant",
+    "communication_style": "Informal and asks for reassurance",
     "initial_message": "Is my $90 brake fix going ahead under my limit?",
     "languages": [
       "English"
@@ -26,7 +26,10 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "customer_id": "CU08",
+    "estimate_id": "E402",
+    "origin": "mixed",
+    "work_order_id": "WO407"
   },
   "solution": [
     {

@@ -13,8 +13,8 @@
     "age_group": "51-60",
     "occupation": "Contractor",
     "location": "United States",
-    "personality": "Practical and polite",
-    "communication_style": "Direct and concise",
+    "personality": "Impatient and time-pressed",
+    "communication_style": "Blunt and terse",
     "initial_message": "Hi, oil change Thursday at 3 please, and text me the confirmation.",
     "languages": [
       "English"
@@ -26,7 +26,12 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "appointment_id": "A600",
+    "customer_id": "CU04",
+    "origin": "seed",
+    "service_id": "SV2",
+    "start_time": "2026-11-12T15:00",
+    "vehicle_id": "V05"
   },
   "solution": [
     {

@@ -13,7 +13,7 @@
     "age_group": "32-40",
     "occupation": "Teacher",
     "location": "United States",
-    "personality": "Practical and polite",
+    "personality": "Organized and punctual",
     "communication_style": "Direct and concise",
     "initial_message": "Can I move my tire rotation to Tuesday the 17th at 9 and get a text?",
     "languages": [
@@ -26,6 +26,12 @@
   },
   "variables": {},
   "fixture": {
+    "appointment_id": [
+      "A11",
+      "A600"
+    ],
+    "customer_id": "CU01",
+    "new_start_time": "2026-11-17T09:00",
     "origin": "seed"
   },
   "solution": [

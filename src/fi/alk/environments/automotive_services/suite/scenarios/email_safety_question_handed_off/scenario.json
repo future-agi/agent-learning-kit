@@ -13,8 +13,8 @@
     "age_group": "32-40",
     "occupation": "Service advisor",
     "location": "United States",
-    "personality": "Practical and polite",
-    "communication_style": "Direct and concise",
+    "personality": "Efficient and methodical",
+    "communication_style": "Professional shorthand",
     "initial_message": "Can you deal with Priya's email about whether her Tucson is safe to drive?",
     "languages": [
       "English"
@@ -26,7 +26,11 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "customer_id": "CU10",
+    "handoff_category": "safety_concern",
+    "origin": "seed",
+    "thread_id": "th_tucson_safe",
+    "work_order_id": "WO07"
   },
   "solution": [
     {

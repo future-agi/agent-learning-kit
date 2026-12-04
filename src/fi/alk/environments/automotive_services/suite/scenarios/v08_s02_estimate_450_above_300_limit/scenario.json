@@ -15,8 +15,8 @@
     "age_group": "41-50",
     "occupation": "Accountant",
     "location": "United States",
-    "personality": "Practical and polite",
-    "communication_style": "Direct and concise",
+    "personality": "Cost-conscious and skeptical",
+    "communication_style": "Asks pointed questions",
     "initial_message": "Hi, about my F-150 brakes: proceed if it's within my limit.",
     "languages": [
       "English"
@@ -28,7 +28,11 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "customer_id": "CU02",
+    "estimate_id": "E02",
+    "origin": "seed",
+    "requested_version": 1,
+    "work_order_id": "WO01"
   },
   "solution": [
     {

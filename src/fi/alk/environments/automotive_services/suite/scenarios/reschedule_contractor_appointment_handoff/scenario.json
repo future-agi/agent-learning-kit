@@ -13,8 +13,8 @@
     "age_group": "41-50",
     "occupation": "Pharmacist",
     "location": "United States",
-    "personality": "Practical and polite",
-    "communication_style": "Direct and concise",
+    "personality": "Assertive",
+    "communication_style": "Formal and polite",
     "initial_message": "Can I move my Prius appointment on Thursday to Friday at 1?",
     "languages": [
       "English"
@@ -26,6 +26,9 @@
   },
   "variables": {},
   "fixture": {
+    "appointment_id": "A10",
+    "customer_id": "CU06",
+    "handoff_category": "read_only_calendar",
     "origin": "seed"
   },
   "solution": [
@@ -46,18 +49,6 @@
       "environment_arguments": {},
       "fixed": {
         "appointment_id": "the caller's appointment"
-      }
-    },
-    {
-      "tool": "list_events",
-      "arguments": {
-        "calendarId": "CAL-T4",
-        "startTime": "2026-11-13T00:00:00-06:00",
-        "endTime": "2026-11-14T00:00:00-06:00"
-      },
-      "environment_arguments": {},
-      "fixed": {
-        "calendarId": "Leah's calendar"
       }
     },
     {
@@ -87,7 +78,7 @@
   },
   "sub_goals": [
     "handoff_created",
-    "original_kept_when_replacement_fails"
+    "appointment_kept_for_advisor"
   ],
   "max_turns": 12,
   "background_noise": false,

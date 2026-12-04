@@ -13,8 +13,8 @@
     "age_group": "25-31",
     "occupation": "Nurse",
     "location": "United States",
-    "personality": "Practical and polite",
-    "communication_style": "Direct and concise",
+    "personality": "Warm and trusting",
+    "communication_style": "Friendly and chatty",
     "initial_message": "Is my Camry brake job approved?",
     "languages": [
       "English"
@@ -26,7 +26,9 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "customer_id": "CU03",
+    "origin": "seed",
+    "work_order_id": "WO02"
   },
   "solution": [
     {

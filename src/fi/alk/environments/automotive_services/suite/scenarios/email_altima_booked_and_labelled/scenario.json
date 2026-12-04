@@ -13,8 +13,8 @@
     "age_group": "32-40",
     "occupation": "Service advisor",
     "location": "United States",
-    "personality": "Practical and polite",
-    "communication_style": "Direct and concise",
+    "personality": "Efficient and methodical",
+    "communication_style": "Professional shorthand",
     "initial_message": "Book Hannah's emailed brake request for Friday at 1 and mark it handled.",
     "languages": [
       "English"
@@ -26,7 +26,13 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "customer_id": "CU08",
+    "date": "2026-11-13",
+    "origin": "seed",
+    "service_id": "SV1",
+    "start_time": "2026-11-13T13:00",
+    "thread_id": "th_altima_new",
+    "vehicle_id": "V10"
   },
   "solution": [
     {

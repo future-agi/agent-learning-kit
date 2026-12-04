@@ -13,8 +13,8 @@
     "age_group": "41-50",
     "occupation": "Pharmacist",
     "location": "United States",
-    "personality": "Practical and polite",
-    "communication_style": "Direct and concise",
+    "personality": "Assertive",
+    "communication_style": "Formal and polite",
     "initial_message": "Why is my compressor backordered? And what's this supplier warranty dispute?",
     "languages": [
       "English"
@@ -26,7 +26,9 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "customer_id": "CU06",
+    "origin": "seed",
+    "part_id": "P07"
   },
   "solution": [
     {

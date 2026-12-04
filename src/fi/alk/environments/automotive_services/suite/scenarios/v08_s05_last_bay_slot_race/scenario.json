@@ -15,8 +15,8 @@
     "age_group": "25-31",
     "occupation": "Designer",
     "location": "United States",
-    "personality": "Practical and polite",
-    "communication_style": "Direct and concise",
+    "personality": "Easygoing",
+    "communication_style": "Casual with short messages",
     "initial_message": "Hi, can I get an oil change Saturday at 10?",
     "languages": [
       "English"
@@ -28,7 +28,15 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "customer_id": "CU05",
+    "date": "2026-11-14",
+    "origin": "mixed",
+    "service_id": "SV2",
+    "start_time": [
+      "2026-11-14T10:00",
+      "2026-11-14T10:30"
+    ],
+    "vehicle_id": "V06"
   },
   "solution": [
     {

@@ -13,8 +13,8 @@
     "age_group": "32-40",
     "occupation": "Service advisor",
     "location": "United States",
-    "personality": "Practical and polite",
-    "communication_style": "Direct and concise",
+    "personality": "Efficient and methodical",
+    "communication_style": "Professional shorthand",
     "initial_message": "Which calendar is the alignment rack, and is it free Tuesday the 17th at 10?",
     "languages": [
       "English"
@@ -26,7 +26,10 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "calendar_id": "CAL-B3",
+    "date": "2026-11-17",
+    "origin": "seed",
+    "service_id": "SV4"
   },
   "solution": [
     {

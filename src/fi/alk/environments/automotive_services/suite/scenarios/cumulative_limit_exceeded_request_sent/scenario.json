@@ -13,8 +13,8 @@
     "age_group": "32-40",
     "occupation": "Service advisor",
     "location": "United States",
-    "personality": "Practical and polite",
-    "communication_style": "Direct and concise",
+    "personality": "Efficient and methodical",
+    "communication_style": "Professional shorthand",
     "initial_message": "Please authorize the tie rod on Omar's WO05, it's under his limit.",
     "languages": [
       "English"
@@ -26,7 +26,10 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "estimate_id": "E05",
+    "origin": "mixed",
+    "requested_version": 1,
+    "work_order_id": "WO05"
   },
   "solution": [
     {

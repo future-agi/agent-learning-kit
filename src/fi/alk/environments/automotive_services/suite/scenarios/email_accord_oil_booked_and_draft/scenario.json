@@ -13,8 +13,8 @@
     "age_group": "32-40",
     "occupation": "Service advisor",
     "location": "United States",
-    "personality": "Practical and polite",
-    "communication_style": "Direct and concise",
+    "personality": "Efficient and methodical",
+    "communication_style": "Professional shorthand",
     "initial_message": "Victor emailed for an oil change. Book it and draft him a reply, please.",
     "languages": [
       "English"
@@ -26,7 +26,13 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "customer_id": "CU09",
+    "date": "2026-11-18",
+    "origin": "seed",
+    "service_id": "SV2",
+    "start_time": "2026-11-18T08:00",
+    "thread_id": "th_accord_oil",
+    "vehicle_id": "V12"
   },
   "solution": [
     {

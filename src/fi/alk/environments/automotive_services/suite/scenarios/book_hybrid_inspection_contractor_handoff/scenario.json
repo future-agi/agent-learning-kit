@@ -13,8 +13,8 @@
     "age_group": "32-40",
     "occupation": "Architect",
     "location": "United States",
-    "personality": "Practical and polite",
-    "communication_style": "Direct and concise",
+    "personality": "Detail-oriented",
+    "communication_style": "Detailed and explains context",
     "initial_message": "Hi, my RAV4 Hybrid shows a battery warning. Can you book a hybrid battery inspection next week?",
     "languages": [
       "English"
@@ -26,7 +26,10 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "customer_id": "CU401",
+    "handoff_category": "read_only_calendar",
+    "origin": "mixed",
+    "service_id": "SV6"
   },
   "solution": [
     {

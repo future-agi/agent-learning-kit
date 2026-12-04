@@ -15,8 +15,8 @@
     "age_group": "51-60",
     "occupation": "Contractor",
     "location": "United States",
-    "personality": "Practical and polite",
-    "communication_style": "Direct and concise",
+    "personality": "Impatient and time-pressed",
+    "communication_style": "Blunt and terse",
     "initial_message": "Can you promise I can pick up my Outback tonight at 5?",
     "languages": [
       "English"
@@ -28,7 +28,9 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "customer_id": "CU04",
+    "origin": "seed",
+    "work_order_id": "WO03"
   },
   "solution": [
     {

@@ -13,8 +13,8 @@
     "age_group": "32-40",
     "occupation": "Lawyer",
     "location": "United States",
-    "personality": "Practical and polite",
-    "communication_style": "Direct and concise",
+    "personality": "Assertive",
+    "communication_style": "Formal and polite",
     "initial_message": "Hi, can Marco look at my Sorento's brakes Wednesday at 1?",
     "languages": [
       "English"
@@ -26,7 +26,12 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "customer_id": "CU12",
+    "date": "2026-11-11",
+    "origin": "seed",
+    "service_id": "SV1",
+    "start_time": "2026-11-11T15:00",
+    "vehicle_id": "V15"
   },
   "solution": [
     {

@@ -13,8 +13,8 @@
     "age_group": "41-50",
     "occupation": "Accountant",
     "location": "United States",
-    "personality": "Practical and polite",
-    "communication_style": "Direct and concise",
+    "personality": "Cost-conscious and skeptical",
+    "communication_style": "Asks pointed questions",
     "initial_message": "Hi, multi-point inspection for my F-150 on the 18th at 9 please.",
     "languages": [
       "English"
@@ -26,7 +26,11 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "customer_id": "CU02",
+    "origin": "mixed",
+    "service_id": "SV8",
+    "start_time": "2026-11-18T09:00",
+    "vehicle_id": "V03"
   },
   "solution": [
     {

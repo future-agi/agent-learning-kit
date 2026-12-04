@@ -13,8 +13,8 @@
     "age_group": "41-50",
     "occupation": "Chef",
     "location": "United States",
-    "personality": "Practical and polite",
-    "communication_style": "Direct and concise",
+    "personality": "Easygoing",
+    "communication_style": "Casual with short messages",
     "initial_message": "Hi, about my Golf estimate: do the coil only, skip the spark plugs.",
     "languages": [
       "English"
@@ -26,7 +26,18 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "approved_lines": [
+      1,
+      2
+    ],
+    "customer_id": "CU11",
+    "declined_lines": [
+      3,
+      4
+    ],
+    "estimate_id": "E07",
+    "origin": "seed",
+    "work_order_id": "WO08"
   },
   "solution": [
     {

@@ -13,8 +13,8 @@
     "age_group": "32-40",
     "occupation": "Engineer",
     "location": "United States",
-    "personality": "Practical and polite",
-    "communication_style": "Direct and concise",
+    "personality": "Detail-oriented",
+    "communication_style": "Precise with dates and times",
     "initial_message": "Do you have the parts for my Wrangler?",
     "languages": [
       "English"
@@ -26,7 +26,9 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "customer_id": "CU07",
+    "origin": "seed",
+    "work_order_id": "WO05"
   },
   "solution": [
     {

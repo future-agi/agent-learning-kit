@@ -26,7 +26,14 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "customer_id": "CU09",
+    "date": "2026-11-12",
+    "limit_cents": 30000,
+    "origin": "seed",
+    "service_id": "SV1",
+    "start_time": "2026-11-12T14:00",
+    "vehicle_id": "V11",
+    "work_order_id": "WO600"
   },
   "solution": [
     {

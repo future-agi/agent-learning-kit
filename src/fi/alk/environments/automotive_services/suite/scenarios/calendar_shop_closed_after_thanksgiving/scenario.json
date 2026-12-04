@@ -26,7 +26,11 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "calendar_id": "CAL-SHOP",
+    "customer_id": "CU09",
+    "date": "2026-11-27",
+    "origin": "seed",
+    "service_id": "SV8"
   },
   "solution": [
     {

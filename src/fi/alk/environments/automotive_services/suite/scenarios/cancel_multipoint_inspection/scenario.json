@@ -13,8 +13,8 @@
     "age_group": "25-31",
     "occupation": "Designer",
     "location": "United States",
-    "personality": "Practical and polite",
-    "communication_style": "Direct and concise",
+    "personality": "Easygoing",
+    "communication_style": "Casual with short messages",
     "initial_message": "Hi, I need to cancel my inspection on Wednesday.",
     "languages": [
       "English"
@@ -26,6 +26,8 @@
   },
   "variables": {},
   "fixture": {
+    "appointment_id": "A13",
+    "customer_id": "CU05",
     "origin": "seed"
   },
   "solution": [

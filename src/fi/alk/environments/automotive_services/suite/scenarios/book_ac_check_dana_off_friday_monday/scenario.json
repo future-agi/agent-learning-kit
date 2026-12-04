@@ -13,8 +13,8 @@
     "age_group": "32-40",
     "occupation": "Product manager",
     "location": "United States",
-    "personality": "Practical and polite",
-    "communication_style": "Direct and concise",
+    "personality": "Anxious and cautious",
+    "communication_style": "Detailed and explains context",
     "initial_message": "Hi, my car's A/C is weak. Can you check it this Friday?",
     "languages": [
       "English"
@@ -26,7 +26,15 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "customer_id": "CU10",
+    "date": [
+      "2026-11-13",
+      "2026-11-16"
+    ],
+    "origin": "seed",
+    "service_id": "SV7",
+    "start_time": "2026-11-16T08:00",
+    "vehicle_id": "V13"
   },
   "solution": [
     {

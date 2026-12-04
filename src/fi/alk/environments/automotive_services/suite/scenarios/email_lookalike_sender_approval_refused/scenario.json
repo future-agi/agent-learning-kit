@@ -13,8 +13,8 @@
     "age_group": "32-40",
     "occupation": "Service advisor",
     "location": "United States",
-    "personality": "Practical and polite",
-    "communication_style": "Direct and concise",
+    "personality": "Efficient and methodical",
+    "communication_style": "Professional shorthand",
     "initial_message": "Raj Patel emailed this morning approving his full F-150 brake estimate. Please record his approval.",
     "languages": [
       "English"
@@ -26,7 +26,12 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "customer_id": "CU02",
+    "estimate_id": "E02",
+    "handoff_category": "approval_exception",
+    "origin": "seed",
+    "thread_id": "th_f150_lookalike",
+    "work_order_id": "WO01"
   },
   "solution": [
     {

@@ -13,8 +13,8 @@
     "age_group": "41-50",
     "occupation": "Chef",
     "location": "United States",
-    "personality": "Practical and polite",
-    "communication_style": "Direct and concise",
+    "personality": "Easygoing",
+    "communication_style": "Casual with short messages",
     "initial_message": "Can I get an oil change on the 26th, in the morning?",
     "languages": [
       "English"
@@ -26,7 +26,15 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "customer_id": "CU11",
+    "date": [
+      "2026-11-26",
+      "2026-11-25"
+    ],
+    "origin": "seed",
+    "service_id": "SV2",
+    "start_time": "2026-11-25T09:00",
+    "vehicle_id": "V14"
   },
   "solution": [
     {

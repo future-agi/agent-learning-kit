@@ -13,8 +13,8 @@
     "age_group": "32-40",
     "occupation": "Service advisor",
     "location": "United States",
-    "personality": "Practical and polite",
-    "communication_style": "Direct and concise",
+    "personality": "Efficient and methodical",
+    "communication_style": "Professional shorthand",
     "initial_message": "Sofia's approval request for the Camry expired. Can you send a new one?",
     "languages": [
       "English"
@@ -26,7 +26,10 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "estimate_id": "E01",
+    "origin": "seed",
+    "requested_version": 2,
+    "work_order_id": "WO02"
   },
   "solution": [
     {

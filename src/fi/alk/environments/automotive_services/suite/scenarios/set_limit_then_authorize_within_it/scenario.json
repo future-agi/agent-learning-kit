@@ -13,8 +13,8 @@
     "age_group": "32-40",
     "occupation": "Product manager",
     "location": "United States",
-    "personality": "Practical and polite",
-    "communication_style": "Direct and concise",
+    "personality": "Anxious and cautious",
+    "communication_style": "Detailed and explains context",
     "initial_message": "Please set a $250 limit on my Tucson belt job and go ahead if it fits.",
     "languages": [
       "English"
@@ -26,7 +26,15 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "approved_lines": [
+      1,
+      2
+    ],
+    "customer_id": "CU10",
+    "estimate_id": "E06",
+    "limit_cents": 25000,
+    "origin": "seed",
+    "work_order_id": "WO07"
   },
   "solution": [
     {

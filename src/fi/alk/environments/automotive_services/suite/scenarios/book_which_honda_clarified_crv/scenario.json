@@ -13,7 +13,7 @@
     "age_group": "32-40",
     "occupation": "Teacher",
     "location": "United States",
-    "personality": "Practical and polite",
+    "personality": "Organized and punctual",
     "communication_style": "Direct and concise",
     "initial_message": "Hi, I need an oil change for my Honda on Friday at 10.",
     "languages": [
@@ -26,7 +26,12 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "customer_id": "CU01",
+    "date": "2026-11-13",
+    "origin": "seed",
+    "service_id": "SV2",
+    "start_time": "2026-11-13T10:00",
+    "vehicle_id": "V02"
   },
   "solution": [
     {

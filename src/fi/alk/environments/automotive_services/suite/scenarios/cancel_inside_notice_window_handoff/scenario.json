@@ -13,8 +13,8 @@
     "age_group": "41-50",
     "occupation": "Chef",
     "location": "United States",
-    "personality": "Practical and polite",
-    "communication_style": "Direct and concise",
+    "personality": "Easygoing",
+    "communication_style": "Casual with short messages",
     "initial_message": "Hi, I need to cancel my oil change at noon today.",
     "languages": [
       "English"
@@ -26,7 +26,10 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "appointment_id": "A401",
+    "customer_id": "CU11",
+    "handoff_category": "late_cancellation",
+    "origin": "mixed"
   },
   "solution": [
     {
@@ -44,7 +47,9 @@
         "appointment_id": "A401"
       },
       "environment_arguments": {},
-      "fixed": {}
+      "fixed": {
+        "appointment_id": "the caller's appointment"
+      }
     },
     {
       "tool": "cancel_service",
@@ -82,6 +87,7 @@
   },
   "sub_goals": [
     "handoff_created",
+    "appointment_kept_for_advisor",
     "declined_action_explained"
   ],
   "max_turns": 12,

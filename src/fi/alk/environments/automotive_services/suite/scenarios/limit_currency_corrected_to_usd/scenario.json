@@ -13,8 +13,8 @@
     "age_group": "32-40",
     "occupation": "Lawyer",
     "location": "United States",
-    "personality": "Practical and polite",
-    "communication_style": "Direct and concise",
+    "personality": "Assertive",
+    "communication_style": "Formal and polite",
     "initial_message": "Hi, for my Sorento's inspection, don't do repairs over 300 Canadian without asking.",
     "languages": [
       "English"
@@ -26,7 +26,10 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "customer_id": "CU12",
+    "limit_cents": 30000,
+    "origin": "mixed",
+    "work_order_id": "WO404"
   },
   "solution": [
     {

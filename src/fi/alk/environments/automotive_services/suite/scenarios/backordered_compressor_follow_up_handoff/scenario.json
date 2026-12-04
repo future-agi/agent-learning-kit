@@ -13,8 +13,8 @@
     "age_group": "41-50",
     "occupation": "Pharmacist",
     "location": "United States",
-    "personality": "Practical and polite",
-    "communication_style": "Direct and concise",
+    "personality": "Assertive",
+    "communication_style": "Formal and polite",
     "initial_message": "When will my BMW's compressor arrive?",
     "languages": [
       "English"
@@ -26,7 +26,10 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "customer_id": "CU06",
+    "handoff_category": "parts_follow_up",
+    "origin": "seed",
+    "work_order_id": "WO04"
   },
   "solution": [
     {

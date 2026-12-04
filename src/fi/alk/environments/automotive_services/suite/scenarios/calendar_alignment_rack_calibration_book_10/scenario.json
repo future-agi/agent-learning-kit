@@ -13,8 +13,8 @@
     "age_group": "32-40",
     "occupation": "Product manager",
     "location": "United States",
-    "personality": "Practical and polite",
-    "communication_style": "Direct and concise",
+    "personality": "Anxious and cautious",
+    "communication_style": "Detailed and explains context",
     "initial_message": "What's the earliest alignment on Thursday the 19th?",
     "languages": [
       "English"
@@ -26,7 +26,12 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "calendar_id": "CAL-B3",
+    "customer_id": "CU10",
+    "origin": "seed",
+    "service_id": "SV4",
+    "start_time": "2026-11-19T10:00",
+    "vehicle_id": "V13"
   },
   "solution": [
     {

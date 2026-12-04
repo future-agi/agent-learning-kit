@@ -13,7 +13,7 @@
     "age_group": "32-40",
     "occupation": "Teacher",
     "location": "United States",
-    "personality": "Practical and polite",
+    "personality": "Organized and punctual",
     "communication_style": "Direct and concise",
     "initial_message": "Hi, I emailed about a brake inspection, can you book what I asked for?",
     "languages": [
@@ -26,7 +26,12 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "customer_id": "CU01",
+    "origin": "seed",
+    "service_id": "SV1",
+    "start_time": "2026-11-12T09:00",
+    "thread_id": "th_civic_crv",
+    "vehicle_id": "V02"
   },
   "solution": [
     {

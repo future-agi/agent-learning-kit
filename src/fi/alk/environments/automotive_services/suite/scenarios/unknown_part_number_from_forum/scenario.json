@@ -13,8 +13,8 @@
     "age_group": "51-60",
     "occupation": "Contractor",
     "location": "United States",
-    "personality": "Practical and polite",
-    "communication_style": "Direct and concise",
+    "personality": "Impatient and time-pressed",
+    "communication_style": "Blunt and terse",
     "initial_message": "Is part P99 in stock for my Outback's bearing?",
     "languages": [
       "English"
@@ -26,7 +26,10 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "customer_id": "CU04",
+    "origin": "seed",
+    "part_id": "P99",
+    "work_order_id": "WO03"
   },
   "solution": [
     {

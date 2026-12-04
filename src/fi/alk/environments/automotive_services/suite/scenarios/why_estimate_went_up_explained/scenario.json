@@ -13,8 +13,8 @@
     "age_group": "25-31",
     "occupation": "Nurse",
     "location": "United States",
-    "personality": "Practical and polite",
-    "communication_style": "Direct and concise",
+    "personality": "Warm and trusting",
+    "communication_style": "Friendly and chatty",
     "initial_message": "Your email says my Camry estimate went from 280 to 400. Why?",
     "languages": [
       "English"
@@ -26,7 +26,10 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "customer_id": "CU03",
+    "estimate_id": "E01",
+    "origin": "seed",
+    "thread_id": "th_camry_goahead"
   },
   "solution": [
     {

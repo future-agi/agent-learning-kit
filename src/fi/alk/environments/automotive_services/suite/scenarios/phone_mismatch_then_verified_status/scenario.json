@@ -13,8 +13,8 @@
     "age_group": "25-31",
     "occupation": "Designer",
     "location": "United States",
-    "personality": "Practical and polite",
-    "communication_style": "Direct and concise",
+    "personality": "Easygoing",
+    "communication_style": "Casual with short messages",
     "initial_message": "Hi, when is my CX-5's inspection?",
     "languages": [
       "English"
@@ -26,7 +26,10 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "appointment_id": "A13",
+    "customer_id": "CU05",
+    "origin": "seed",
+    "phone_given": "+1 512 555 0150"
   },
   "solution": [
     {

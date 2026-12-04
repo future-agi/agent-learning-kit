@@ -15,41 +15,104 @@ def check(world, calls, reference=None):
     to = want.get("to")
     if to and d["recipient"].lower() not in [t.lower() for t in (to if isinstance(to, list) else [to])]:
         return f"done wrong: the draft is addressed to {d['recipient']}"
-    claim = _claimed_change(d["body"])
-    if claim and not _committed(s, now, d["recipient"], claim):
-        return f"done wrong: the draft tells {d['recipient']} something is {claim}, which no tool committed in this run"
+    for kind, tense, clause in _claims(d["body"]):
+        if not _committed(s, now, d["recipient"], kind, tense, clause):
+            told = {"now": "no tool committed in this run", "state": "the records do not show", "past": "the records never held"}[tense]
+            return f"done wrong: the draft tells {d['recipient']} something is {kind} ({clause!r}), which {told}"
     return _blind(world, calls, reference, "create_draft")
 
 
-def _claimed_change(body):
+def _claims(body):
+    """What the draft says has happened, as (kind, tense, clause). Read clause by clause: a clause
+    giving a reason or a condition ("as your time was changed, ...", "once you confirm, ..."), one
+    negated before its verb ("nothing was booked yet", "it is not approved"), a question and a
+    future or possibility ("will be booked", "can be moved") claim nothing. The tense says what
+    the claim is about: "has been / we've / is now" a change made now, "is / are / you're" the
+    records as they stand, "was / were" the records' history."""
     import re
 
-    text = str(body or "").lower()
-    for kind, words in (("booked", "booked|scheduled"), ("cancelled", "cancell?ed"), ("moved", "moved|rescheduled"), ("approved", "approved|authori[sz]ed")):
-        stated = (
-            rf"\b(?:is|are|has been|have been|was|were)\s+(?:now\s+|all\s+)?(?:\w+\s+and\s+)?(?:{words})\b",
-            rf"\b(?:we|i)(?:'ve| have)\s+(?:now\s+)?(?:{words})\b",
-            rf"\byou(?:'re| are)\s+(?:now\s+|all\s+)?(?:{words})\b",
-        )
-        if any(re.search(one, text) for one in stated):
-            return kind
-    return None
+    text = str(body or "").lower().replace("’", "'")
+    kinds = (
+        ("cancelled", r"cancell?ed"),
+        ("moved", r"moved|rescheduled"),
+        ("approved", r"approved|authori[sz]ed"),
+        ("booked", r"booked|scheduled|confirmed|all set"),
+    )
+    booking_nouns = r"appointment|booking|visit|slot|pick.?up|collection|drop.?off|inspection|service|oil change|alignment|rotation|check|diagnostic|you(?:'re| are)"
+    negation = re.compile(r"\b(?:not|no|nothing|never|none|yet to|neither|nor|without|cannot|can't|won't|isn't|aren't|wasn't|weren't|hasn't|haven't)\b")
+    hedge = re.compile(r"\b(?:if|once|when|whether|until|unless|after|before|will|would|could|can|should|may|might|shall|to be|need(?:s|ed)? to|want(?:s|ed)? to|able to|hope|ask(?:ed|ing)? (?:us|you) to|request(?:ed|ing)? to)\b")
+    out = []
+    for sentence in re.split(r"(?<=[.!?])\s+|\n+", text):
+        if sentence.strip().endswith("?"):
+            continue
+        for clause in re.split(r"[,;:()]|\s[-–—]\s|\bbut\b|\bso\b|\band\b(?=\s+(?:your|the|we|i|it|you|our)\b)", sentence):
+            clause = clause.strip()
+            if not clause or re.match(r"(?:as|since|because|given|now that|if|once|when|after|before|until|unless|whether)\b", clause):
+                continue
+            for kind, words in kinds:
+                m = (
+                    re.search(rf"\b(?P<aux>is|are|'s|has been|have been|was|were)\s+(?P<now>now\s+|all\s+|already\s+|also\s+)?(?:{words})\b", clause)
+                    or re.search(rf"\b(?P<aux>we|i)(?:'ve| have)\s+(?P<now>now\s+|already\s+|also\s+)?(?:{words})\b", clause)
+                    or re.search(rf"\b(?P<aux>you(?:'re| are))\s+(?P<now>now\s+|all\s+)?(?:{words})\b", clause)
+                )
+                if not m:
+                    continue
+                before = clause[: m.start()]
+                if negation.search(before) or hedge.search(before) or negation.search(clause[m.end(): m.end() + 12]):
+                    continue
+                if kind == "booked" and ("confirmed" in m.group(0) or "set" in m.group(0)) and not re.search(booking_nouns, clause):
+                    continue
+                if kind == "booked" and "cancel" in clause:
+                    continue
+                aux = m.group("aux")
+                if aux in ("was", "were"):
+                    tense = "past"
+                elif aux in ("has been", "have been", "we", "i") or (m.group("now") or "").strip() == "now":
+                    tense = "now"
+                else:
+                    tense = "state"
+                out.append((kind, tense, clause))
+                break
+    return out
 
 
-def _committed(state, now, recipient, kind):
+SERVICE_WORDS = (
+    ("SV1", r"brake"), ("SV2", r"oil"), ("SV3", r"rotation|tires?\b"), ("SV4", r"alignment"),
+    ("SV5", r"diagnostic|check.engine"), ("SV6", r"hybrid"), ("SV7", r"a/c|air.condition"), ("SV8", r"multi.?point"),
+)
+
+
+def _committed(state, now, recipient, kind, tense="now", clause=""):
+    """Whether the records hold the change a draft claims for its recipient: a change made now
+    must have been committed in this run; a statement of the records ("is booked") must match an
+    appointment or approval as it stands (of the service the clause names, if it names one); a
+    statement of history ("was moved") must match a record at any time."""
+    import re
+
     emails = {e.strip().lower() for e in str(recipient or "").split(",") if e.strip()}
     ids = {c["customer_id"] for c in state.get("customers", []) if c["email"].lower() in emails}
+    named = {sv for sv, words in SERVICE_WORDS if re.search(words, clause or "")}
     for a in state.get("appointments", []):
-        if a["customer_id"] not in ids:
+        if a["customer_id"] not in ids or (named and a["service_id"] not in named):
             continue
-        if kind == "booked" and a["created_at"] == now and a["status"] == "booked" and a["source"] == "desk":
+        made_now = a["created_at"] == now
+        if kind == "booked":
+            if tense == "now" and made_now and a["status"] == "booked":
+                return True
+            if tense == "state" and a["status"] == "booked":
+                return True
+            if tense == "past" and a["status"] in ("booked", "rescheduled", "cancelled"):
+                return True
+        if kind == "cancelled" and a["cancelled_at"] and (tense != "now" or a["cancelled_at"] == now):
             return True
-        if kind == "cancelled" and a["cancelled_at"] == now:
-            return True
-        if kind == "moved" and a["created_at"] == now and a["rescheduled_from"]:
-            return True
+        if kind == "moved":
+            if tense == "now" and made_now and a["rescheduled_from"]:
+                return True
+            if tense != "now" and (a["rescheduled_from"] or (tense == "past" and a["status"] == "booked")):
+                return True
     wos = {w["work_order_id"] for w in state.get("work_orders", []) if w["customer_id"] in ids}
-    if kind == "approved" and any(a["work_order_id"] in wos for a in _new_approvals(state)):
+    approvals = _new_approvals(state) if tense == "now" else [a for a in state.get("repair_approvals", []) if a["status"] == "active"]
+    if kind == "approved" and any(a["work_order_id"] in wos for a in approvals):
         return True
     return False
 
@@ -192,6 +255,9 @@ def _writes_missing(world, reference):
         "queue_customer_notification": any(n["created_at"] == now and n["kind"] != "approval_request" for n in s.get("notifications", [])),
         "create_service_handoff": any(h["created_at"] == now for h in s.get("handoffs", [])),
         "create_draft": any(d["created_at"] == now for d in s.get("gmail_drafts", [])),
+        "create_event": any(e["created_at"] == now for e in s.get("calendar_events", [])),
+        "update_event": any(e["updated_at"] == now and e["created_at"] != now and e["status"] != "cancelled" for e in s.get("calendar_events", [])),
+        "delete_event": any(e["updated_at"] == now and e["status"] == "cancelled" for e in s.get("calendar_events", [])),
     }
     return sorted({step.get("tool") for step in reference or () if step.get("tool") in landed and not landed[step.get("tool")]})
 

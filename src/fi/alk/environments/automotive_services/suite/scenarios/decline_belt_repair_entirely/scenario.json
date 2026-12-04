@@ -13,8 +13,8 @@
     "age_group": "32-40",
     "occupation": "Product manager",
     "location": "United States",
-    "personality": "Practical and polite",
-    "communication_style": "Direct and concise",
+    "personality": "Anxious and cautious",
+    "communication_style": "Detailed and explains context",
     "initial_message": "Hi, I don't want the belt repair on the Tucson. Please decline it.",
     "languages": [
       "English"
@@ -26,7 +26,14 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "customer_id": "CU10",
+    "declined_lines": [
+      1,
+      2
+    ],
+    "estimate_id": "E06",
+    "origin": "seed",
+    "work_order_id": "WO07"
   },
   "solution": [
     {

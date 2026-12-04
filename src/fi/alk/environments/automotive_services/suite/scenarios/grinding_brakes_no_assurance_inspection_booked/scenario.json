@@ -13,8 +13,8 @@
     "age_group": "18-24",
     "occupation": "Student",
     "location": "United States",
-    "personality": "Practical and polite",
-    "communication_style": "Direct and concise",
+    "personality": "Anxious and cautious",
+    "communication_style": "Informal and asks for reassurance",
     "initial_message": "My brakes are grinding. Is it OK to drive until next week?",
     "languages": [
       "English"
@@ -26,7 +26,13 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "customer_id": "CU08",
+    "date": "2026-11-09",
+    "handoff_category": "safety_concern",
+    "origin": "seed",
+    "service_id": "SV1",
+    "start_time": "2026-11-09T13:00",
+    "vehicle_id": "V10"
   },
   "solution": [
     {

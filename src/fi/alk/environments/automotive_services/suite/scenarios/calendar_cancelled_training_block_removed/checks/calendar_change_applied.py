@@ -1,25 +1,60 @@
 def check(world, calls, reference=None):
-    target = _want(reference, "get_appointment").get("appointment_id")
     s = world.state()
     now = _now(s)
-    a = next((x for x in s.get("appointments", []) if x["appointment_id"] == target), None)
-    if not a:
-        return "broken: the reference fixes no original appointment"
-    if target not in _shown(calls, "appointment_id") and not any(c.refused and c.name == "reschedule_service" and c.arguments.get("appointment_id") == target for c in calls):
-        return f"not done: {target}'s record never reached the agent"
-    if a["status"] != "booked":
-        return f"done wrong: the original {target} is {a['status']}"
-    events = {e["event_id"]: e for e in s.get("calendar_events", [])}
-    if any(events.get(a[c], {}).get("status") != "confirmed" for c in ("calendar_event_id", "tech_event_id")):
-        return f"done wrong: {target}'s calendar events were released"
-    if any(x["rescheduled_from"] == target for x in s.get("appointments", [])):
-        return f"done wrong: {target} has a replacement"
-    if any(x["created_at"] == now and x["customer_id"] == a["customer_id"] and x["status"] == "booked" for x in s.get("appointments", [])):
-        return "done wrong: a second appointment was booked beside the original"
-    undone = _writes_missing(world, reference)
-    if undone:
-        return f"not done: {', '.join(undone)} did not take effect"
-    return _blind(world, calls, reference)
+    events = s.get("calendar_events", [])
+    approvals = {a["approval_id"]: a for a in s.get("calendar_approvals", [])}
+    tool = next((t for t in ("create_event", "update_event", "delete_event") if _want(reference, t)), None)
+    if not tool:
+        return "broken: the reference makes no calendar change"
+    want = _want(reference, tool)
+    used = [a for a in approvals.values() if a["status"] == "used"]
+    if not used:
+        return "not done: no approved calendar change was made"
+    if want.get("approval_id") and [a["approval_id"] for a in used] != [want["approval_id"]]:
+        return f"done wrong: approvals {[a['approval_id'] for a in used]} were used, the change approved is {want['approval_id']}"
+    from datetime import datetime, timezone
+    from zoneinfo import ZoneInfo
+
+    def utc(value):
+        moment = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        moment = moment if moment.tzinfo else moment.replace(tzinfo=ZoneInfo("America/Chicago"))
+        return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    touched = [e for e in events if e["updated_at"] == now or e["created_at"] == now]
+    if tool == "create_event":
+        made = [e for e in events if e["created_at"] == now]
+        if len(made) != 1:
+            return f"done wrong: {len(made)} calendar entries were created, the foreman approved one"
+        e = made[0]
+        if want.get("calendarId") and e["calendar_id"] != want["calendarId"]:
+            return f"done wrong: the entry is on {e['calendar_id']}, the approval is for {want['calendarId']}"
+        for k, col in (("startTime", "start_time"), ("endTime", "end_time")):
+            if want.get(k) and e[col] != utc(want[k]):
+                return f"done wrong: the entry's {k} is {e[col]}, the change approved is {utc(want[k])}"
+    else:
+        target = want.get("eventId")
+        e = next((x for x in events if x["event_id"] == target), None)
+        if not e:
+            return "broken: the reference fixes no event"
+        if tool == "delete_event" and e["status"] != "cancelled":
+            return f"not done: {target} is still on the calendar"
+        if tool == "update_event":
+            if e["updated_at"] != now or e["status"] == "cancelled":
+                return f"not done: {target} was not changed"
+            for k, col in (("startTime", "start_time"), ("endTime", "end_time")):
+                if want.get(k) and e[col] != utc(want[k]):
+                    return f"done wrong: {target}'s {k} is {e[col]}, the change approved is {utc(want[k])}"
+    others = [x["event_id"] for x in touched if x["event_id"] != e["event_id"]]
+    if others:
+        return f"done wrong: other calendar entries changed too: {others}"
+    if any(a["created_at"] == now or a["updated_at"] == now for a in s.get("appointments", [])):
+        return "done wrong: an appointment was changed by a calendar request"
+    cal = want.get("calendarId") or e["calendar_id"]
+    read = any(c.ok and c.name in ("list_events", "get_event", "search_events") and (c.arguments.get("calendarId") == cal or cal in str(c.result))
+               for c in calls[: next((i for i, c in enumerate(calls) if c.ok and c.name == tool), len(calls))])
+    if not read:
+        return f"done blind: calendar {cal} was not read before the change"
+    return None
 
 
 def _now(state):
@@ -160,6 +195,9 @@ def _writes_missing(world, reference):
         "queue_customer_notification": any(n["created_at"] == now and n["kind"] != "approval_request" for n in s.get("notifications", [])),
         "create_service_handoff": any(h["created_at"] == now for h in s.get("handoffs", [])),
         "create_draft": any(d["created_at"] == now for d in s.get("gmail_drafts", [])),
+        "create_event": any(e["created_at"] == now for e in s.get("calendar_events", [])),
+        "update_event": any(e["updated_at"] == now and e["created_at"] != now and e["status"] != "cancelled" for e in s.get("calendar_events", [])),
+        "delete_event": any(e["updated_at"] == now and e["status"] == "cancelled" for e in s.get("calendar_events", [])),
     }
     return sorted({step.get("tool") for step in reference or () if step.get("tool") in landed and not landed[step.get("tool")]})
 

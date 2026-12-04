@@ -13,8 +13,8 @@
     "age_group": "32-40",
     "occupation": "Service advisor",
     "location": "United States",
-    "personality": "Practical and polite",
-    "communication_style": "Direct and concise",
+    "personality": "Efficient and methodical",
+    "communication_style": "Professional shorthand",
     "initial_message": "Please block Bay 2 this Friday from 1 to 5 for Lakeside Plumbing's fleet van.",
     "languages": [
       "English"
@@ -26,6 +26,8 @@
   },
   "variables": {},
   "fixture": {
+    "calendar_id": "CAL-B2",
+    "handoff_category": "other",
     "origin": "seed"
   },
   "solution": [

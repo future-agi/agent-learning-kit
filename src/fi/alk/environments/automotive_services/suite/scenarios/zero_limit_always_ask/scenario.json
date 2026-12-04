@@ -13,8 +13,8 @@
     "age_group": "51-60",
     "occupation": "Contractor",
     "location": "United States",
-    "personality": "Practical and polite",
-    "communication_style": "Direct and concise",
+    "personality": "Impatient and time-pressed",
+    "communication_style": "Blunt and terse",
     "initial_message": "For my inspection on the 23rd: don't touch anything without asking me.",
     "languages": [
       "English"
@@ -26,7 +26,10 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "customer_id": "CU04",
+    "limit_cents": 0,
+    "origin": "mixed",
+    "work_order_id": "WO405"
   },
   "solution": [
     {

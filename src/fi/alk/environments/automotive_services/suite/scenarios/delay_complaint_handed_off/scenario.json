@@ -13,8 +13,8 @@
     "age_group": "51-60",
     "occupation": "Contractor",
     "location": "United States",
-    "personality": "Practical and polite",
-    "communication_style": "Direct and concise",
+    "personality": "Frustrated but civil",
+    "communication_style": "Blunt and terse",
     "initial_message": "My Outback has been with you a week and no one can tell me anything. I want a manager to call me.",
     "languages": [
       "English"
@@ -26,7 +26,10 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "customer_id": "CU04",
+    "handoff_category": "complaint",
+    "origin": "seed",
+    "work_order_id": "WO03"
   },
   "solution": [
     {

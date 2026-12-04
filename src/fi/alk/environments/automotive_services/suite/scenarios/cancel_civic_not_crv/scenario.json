@@ -13,7 +13,7 @@
     "age_group": "32-40",
     "occupation": "Teacher",
     "location": "United States",
-    "personality": "Practical and polite",
+    "personality": "Organized and punctual",
     "communication_style": "Direct and concise",
     "initial_message": "Hi, please cancel the Civic appointment.",
     "languages": [
@@ -26,7 +26,9 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "appointment_id": "A403",
+    "customer_id": "CU01",
+    "origin": "mixed"
   },
   "solution": [
     {

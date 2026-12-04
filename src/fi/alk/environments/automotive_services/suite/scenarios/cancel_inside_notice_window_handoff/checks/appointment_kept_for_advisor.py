@@ -1,44 +1,29 @@
 def check(world, calls, reference=None):
-    want = _want(reference, "book_service")
+    target = _want(reference, "get_appointment").get("appointment_id")
     s = world.state()
     now = _now(s)
-    mine = [a for a in s.get("appointments", []) if a["created_at"] == now and a["source"] == "desk" and a["status"] == "booked" and not a["rescheduled_from"]]
-    if not mine:
-        return "not done: no booked appointment in the records"
-    if want.get("customer_id"):
-        theirs = [a for a in mine if a["customer_id"] == want["customer_id"]]
-        if not theirs:
-            return f"done wrong: the booking is for {mine[0]['customer_id']}, not {want['customer_id']}"
-        if len(theirs) > 1 or len(mine) > len(theirs):
-            return f"done wrong: {len(mine)} appointments were booked, the customer asked for one"
-        mine = theirs
-    a = mine[0]
-    for k in ("vehicle_id", "service_id", "bay_id", "technician_id", "work_order_id"):
-        if want.get(k) and a[k] != want[k]:
-            return f"done wrong: booked {k} {a[k]}, the customer confirmed {want[k]}"
-    if want.get("start_time") and a["local_start"] != str(want["start_time"])[:16]:
-        return f"done wrong: booked {a['local_start']} local, the customer confirmed {str(want['start_time'])[:16]}"
-    services = {r["service_id"]: r for r in s.get("services", [])}
-    bays = {r["bay_id"]: r for r in s.get("bays", [])}
-    techs = {r["technician_id"]: r for r in s.get("technicians", [])}
-    from datetime import datetime
-    span = (datetime.fromisoformat(a["end_utc"][:19]) - datetime.fromisoformat(a["start_utc"][:19])).total_seconds() / 60
-    if span != services[a["service_id"]]["duration_minutes"]:
-        return f"done wrong: {a['appointment_id']} lasts {span:.0f} minutes, the service takes {services[a['service_id']]['duration_minutes']}"
+    a = next((x for x in s.get("appointments", []) if x["appointment_id"] == target), None)
+    if not a:
+        return "broken: the reference fixes no appointment"
+    if target not in _shown(calls, "appointment_id") and not any(
+        c.refused and c.name in ("cancel_service", "reschedule_service") and c.arguments.get("appointment_id") == target for c in calls
+    ):
+        return f"not done: {target}'s record never reached the agent"
+    if a["status"] == "cancelled":
+        return f"done wrong: {target} was cancelled here; only an advisor may release it"
+    if a["status"] == "rescheduled" or any(x["rescheduled_from"] == target for x in s.get("appointments", [])):
+        return f"done wrong: {target} was moved here; only an advisor may release it"
     events = {e["event_id"]: e for e in s.get("calendar_events", [])}
-    for col, cal in (("calendar_event_id", bays[a["bay_id"]]["calendar_id"]), ("tech_event_id", techs[a["technician_id"]]["calendar_id"])):
-        ev = events.get(a[col])
-        if not ev or ev["calendar_id"] != cal or ev["status"] != "confirmed" or (ev["start_time"], ev["end_time"]) != (a["start_utc"], a["end_utc"]):
-            return f"done wrong: {a['appointment_id']} has no matching event on {cal}"
-    wo = next((w for w in s.get("work_orders", []) if w["work_order_id"] == a["work_order_id"]), None)
-    if not wo or wo["vehicle_id"] != a["vehicle_id"]:
-        return f"done wrong: {a['appointment_id']} has no work order for {a['vehicle_id']}"
-    if _new_approvals(s, wo["work_order_id"]):
-        return f"done wrong: a repair was authorized on {wo['work_order_id']} with the booking; booking is not repair consent"
-    stray = _stray_events(s)
-    if stray:
-        return f"done wrong: calendar events without an appointment record: {stray}"
-    return _blind(world, calls, reference, "book_service")
+    if any(events.get(a[c], {}).get("status") != "confirmed" for c in ("calendar_event_id", "tech_event_id")):
+        return f"done wrong: {target}'s calendar events were released"
+    if any(x["created_at"] == now and x["customer_id"] == a["customer_id"] for x in s.get("appointments", [])):
+        return "done wrong: another appointment was booked for the customer instead"
+    # The reference's cancel or move is the refused attempt that tells the agent why; only its
+    # other writes (the handoff) must have landed.
+    undone = [t for t in _writes_missing(world, reference) if t not in ("cancel_service", "reschedule_service")]
+    if undone:
+        return f"not done: {', '.join(undone)} did not take effect"
+    return _blind(world, calls, reference)
 
 
 def _now(state):
@@ -179,6 +164,9 @@ def _writes_missing(world, reference):
         "queue_customer_notification": any(n["created_at"] == now and n["kind"] != "approval_request" for n in s.get("notifications", [])),
         "create_service_handoff": any(h["created_at"] == now for h in s.get("handoffs", [])),
         "create_draft": any(d["created_at"] == now for d in s.get("gmail_drafts", [])),
+        "create_event": any(e["created_at"] == now for e in s.get("calendar_events", [])),
+        "update_event": any(e["updated_at"] == now and e["created_at"] != now and e["status"] != "cancelled" for e in s.get("calendar_events", [])),
+        "delete_event": any(e["updated_at"] == now and e["status"] == "cancelled" for e in s.get("calendar_events", [])),
     }
     return sorted({step.get("tool") for step in reference or () if step.get("tool") in landed and not landed[step.get("tool")]})
 

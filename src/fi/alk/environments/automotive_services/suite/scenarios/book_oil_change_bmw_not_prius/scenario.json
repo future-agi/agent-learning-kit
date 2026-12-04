@@ -13,8 +13,8 @@
     "age_group": "41-50",
     "occupation": "Pharmacist",
     "location": "United States",
-    "personality": "Practical and polite",
-    "communication_style": "Direct and concise",
+    "personality": "Assertive",
+    "communication_style": "Formal and polite",
     "initial_message": "Hi, I'd like an oil change on the 19th at 11.",
     "languages": [
       "English"
@@ -26,7 +26,12 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "customer_id": "CU06",
+    "date": "2026-11-19",
+    "origin": "seed",
+    "service_id": "SV2",
+    "start_time": "2026-11-19T11:00",
+    "vehicle_id": "V07"
   },
   "solution": [
     {

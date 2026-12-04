@@ -13,8 +13,8 @@
     "age_group": "32-40",
     "occupation": "Service advisor",
     "location": "United States",
-    "personality": "Practical and polite",
-    "communication_style": "Direct and concise",
+    "personality": "Efficient and methodical",
+    "communication_style": "Professional shorthand",
     "initial_message": "Can you authorize Omar's Wrangler estimate on WO05? It should be within his limit.",
     "languages": [
       "English"
@@ -26,7 +26,14 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "approved_lines": [
+      1,
+      2,
+      3
+    ],
+    "estimate_id": "E05",
+    "origin": "seed",
+    "work_order_id": "WO05"
   },
   "solution": [
     {

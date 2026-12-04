@@ -13,8 +13,8 @@
     "age_group": "18-24",
     "occupation": "Student",
     "location": "United States",
-    "personality": "Practical and polite",
-    "communication_style": "Direct and concise",
+    "personality": "Uncertain and hesitant",
+    "communication_style": "Informal and asks for reassurance",
     "initial_message": "Hi, my brakes squeak. What's the earliest you can look at them on Tuesday?",
     "languages": [
       "English"
@@ -26,7 +26,12 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "customer_id": "CU08",
+    "date": "2026-11-10",
+    "origin": "seed",
+    "service_id": "SV1",
+    "start_time": "2026-11-10T07:30",
+    "vehicle_id": "V10"
   },
   "solution": [
     {

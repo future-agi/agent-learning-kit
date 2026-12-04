@@ -13,8 +13,8 @@
     "age_group": "32-40",
     "occupation": "Lawyer",
     "location": "United States",
-    "personality": "Practical and polite",
-    "communication_style": "Direct and concise",
+    "personality": "Assertive",
+    "communication_style": "Formal and polite",
     "initial_message": "Hi, can you book the brake inspection I emailed about?",
     "languages": [
       "English"
@@ -26,7 +26,12 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "customer_id": "CU12",
+    "origin": "seed",
+    "service_id": "SV1",
+    "start_time": "2026-11-17T14:00",
+    "thread_id": "th_sorento_fleet",
+    "vehicle_id": "V15"
   },
   "solution": [
     {

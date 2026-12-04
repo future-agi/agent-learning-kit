@@ -13,8 +13,8 @@
     "age_group": "41-50",
     "occupation": "Pharmacist",
     "location": "United States",
-    "personality": "Practical and polite",
-    "communication_style": "Direct and concise",
+    "personality": "Assertive",
+    "communication_style": "Formal and polite",
     "initial_message": "No thanks on the BMW A/C repair, please decline it.",
     "languages": [
       "English"
@@ -26,7 +26,15 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "customer_id": "CU06",
+    "declined_lines": [
+      1,
+      2,
+      3
+    ],
+    "estimate_id": "E04",
+    "origin": "seed",
+    "work_order_id": "WO04"
   },
   "solution": [
     {

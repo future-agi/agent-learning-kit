@@ -13,8 +13,8 @@
     "age_group": "41-50",
     "occupation": "Accountant",
     "location": "United States",
-    "personality": "Practical and polite",
-    "communication_style": "Direct and concise",
+    "personality": "Cost-conscious and skeptical",
+    "communication_style": "Asks pointed questions",
     "initial_message": "Raise my F-150 limit to $500 and go ahead if the brakes fit.",
     "languages": [
       "English"
@@ -26,7 +26,15 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "approved_lines": [
+      1,
+      2
+    ],
+    "customer_id": "CU02",
+    "estimate_id": "E02",
+    "limit_cents": 50000,
+    "origin": "seed",
+    "work_order_id": "WO01"
   },
   "solution": [
     {

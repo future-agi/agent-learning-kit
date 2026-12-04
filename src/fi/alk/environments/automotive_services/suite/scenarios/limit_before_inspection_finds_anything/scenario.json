@@ -13,8 +13,8 @@
     "age_group": "25-31",
     "occupation": "Designer",
     "location": "United States",
-    "personality": "Practical and polite",
-    "communication_style": "Direct and concise",
+    "personality": "Easygoing",
+    "communication_style": "Casual with short messages",
     "initial_message": "For my inspection Wednesday: fix anything up to $150 without calling me.",
     "languages": [
       "English"
@@ -26,7 +26,10 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "customer_id": "CU05",
+    "limit_cents": 15000,
+    "origin": "seed",
+    "work_order_id": "WO12"
   },
   "solution": [
     {

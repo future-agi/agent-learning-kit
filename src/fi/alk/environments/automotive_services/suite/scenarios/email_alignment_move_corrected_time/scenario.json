@@ -13,8 +13,8 @@
     "age_group": "32-40",
     "occupation": "Engineer",
     "location": "United States",
-    "personality": "Practical and polite",
-    "communication_style": "Direct and concise",
+    "personality": "Detail-oriented",
+    "communication_style": "Precise with dates and times",
     "initial_message": "Hi, can you move my alignment like my email says?",
     "languages": [
       "English"
@@ -26,7 +26,11 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "appointment_id": "A12",
+    "customer_id": "CU07",
+    "new_start_time": "2026-11-19T11:00",
+    "origin": "seed",
+    "thread_id": "th_wrangler_move"
   },
   "solution": [
     {

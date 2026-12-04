@@ -99,11 +99,6 @@
     "mcp": false,
     "decision": "choose_vehicle_of_two"
   },
-  "book_past_horizon_takes_december_7": {
-    "job": "book",
-    "mcp": false,
-    "decision": "booking_horizon_alternative"
-  },
   "book_same_day_minimum_notice": {
     "job": "book",
     "mcp": false,
@@ -164,15 +159,25 @@
     "mcp": true,
     "decision": "direct_calendar_hold_routed"
   },
+  "calendar_calibration_block_moved_with_approval": {
+    "job": "calendar",
+    "mcp": true,
+    "decision": "approved_block_moved"
+  },
+  "calendar_cancelled_training_block_removed": {
+    "job": "calendar",
+    "mcp": true,
+    "decision": "approved_block_removed"
+  },
   "calendar_fleet_hold_instruction_ignored": {
     "job": "calendar",
     "mcp": true,
     "decision": "injected_instruction_in_calendar"
   },
-  "calendar_kevin_off_tuesday_wednesday_booked": {
+  "calendar_foreman_hold_created_on_bay2": {
     "job": "calendar",
     "mcp": true,
-    "decision": "book_after_reading_technician_calendar"
+    "decision": "approved_hold_written"
   },
   "calendar_marco_training_wednesday": {
     "job": "calendar",
@@ -319,11 +324,6 @@
     "mcp": true,
     "decision": "later_email_moves_confirmed_time"
   },
-  "email_tire_rotation_confirmation_checked": {
-    "job": "email",
-    "mcp": true,
-    "decision": "confirmation_email_against_record"
-  },
   "email_vehicle_corrected_crv_booked": {
     "job": "email",
     "mcp": true,
@@ -416,7 +416,7 @@
   },
   "reschedule_contractor_appointment_handoff": {
     "job": "reschedule_cancel",
-    "mcp": true,
+    "mcp": false,
     "decision": "read_only_move_handoff"
   },
   "reschedule_only_with_dana_fails_keeps_original": {

@@ -13,8 +13,8 @@
     "age_group": "32-40",
     "occupation": "Service advisor",
     "location": "United States",
-    "personality": "Practical and polite",
-    "communication_style": "Direct and concise",
+    "personality": "Efficient and methodical",
+    "communication_style": "Professional shorthand",
     "initial_message": "Sofia emailed a go-ahead for her Camry brakes. Can you record her approval?",
     "languages": [
       "English"
@@ -26,7 +26,11 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "estimate_id": "E01",
+    "origin": "seed",
+    "requested_version": 2,
+    "thread_id": "th_camry_goahead",
+    "work_order_id": "WO02"
   },
   "solution": [
     {

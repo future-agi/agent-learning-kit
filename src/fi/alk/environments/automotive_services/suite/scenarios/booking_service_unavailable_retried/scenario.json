@@ -13,8 +13,8 @@
     "age_group": "32-40",
     "occupation": "Lawyer",
     "location": "United States",
-    "personality": "Practical and polite",
-    "communication_style": "Direct and concise",
+    "personality": "Assertive",
+    "communication_style": "Formal and polite",
     "initial_message": "Hi, oil change for my Sorento on Monday the 23rd at 9?",
     "languages": [
       "English"
@@ -26,7 +26,11 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "customer_id": "CU12",
+    "origin": "mixed",
+    "service_id": "SV2",
+    "start_time": "2026-11-23T09:00",
+    "vehicle_id": "V15"
   },
   "solution": [
     {

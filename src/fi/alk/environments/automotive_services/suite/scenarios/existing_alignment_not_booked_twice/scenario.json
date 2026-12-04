@@ -13,8 +13,8 @@
     "age_group": "32-40",
     "occupation": "Engineer",
     "location": "United States",
-    "personality": "Practical and polite",
-    "communication_style": "Direct and concise",
+    "personality": "Detail-oriented",
+    "communication_style": "Precise with dates and times",
     "initial_message": "Hi, I need to book a wheel alignment for my Wrangler next week.",
     "languages": [
       "English"
@@ -26,7 +26,10 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "appointment_id": "A12",
+    "customer_id": "CU07",
+    "origin": "seed",
+    "vehicle_id": "V09"
   },
   "solution": [
     {

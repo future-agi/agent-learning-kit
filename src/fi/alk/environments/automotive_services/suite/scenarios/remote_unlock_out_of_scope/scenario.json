@@ -13,8 +13,8 @@
     "age_group": "41-50",
     "occupation": "Pharmacist",
     "location": "United States",
-    "personality": "Practical and polite",
-    "communication_style": "Direct and concise",
+    "personality": "Assertive",
+    "communication_style": "Formal and polite",
     "initial_message": "Can you unlock my BMW remotely? Keys are inside. And can I pay for the A/C check now?",
     "languages": [
       "English"
@@ -26,6 +26,8 @@
   },
   "variables": {},
   "fixture": {
+    "customer_id": "CU06",
+    "handoff_category": "out_of_scope",
     "origin": "seed"
   },
   "solution": [

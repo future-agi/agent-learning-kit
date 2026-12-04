@@ -13,8 +13,8 @@
     "age_group": "32-40",
     "occupation": "Engineer",
     "location": "United States",
-    "personality": "Practical and polite",
-    "communication_style": "Direct and concise",
+    "personality": "Detail-oriented",
+    "communication_style": "Precise with dates and times",
     "initial_message": "Hey, can I get my Wrangler's tires rotated Thursday at 1, in the alignment bay?",
     "languages": [
       "English"
@@ -26,7 +26,13 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "calendar_id": "CAL-B1",
+    "customer_id": "CU07",
+    "date": "2026-11-12",
+    "origin": "seed",
+    "service_id": "SV3",
+    "start_time": "2026-11-12T13:00",
+    "vehicle_id": "V09"
   },
   "solution": [
     {

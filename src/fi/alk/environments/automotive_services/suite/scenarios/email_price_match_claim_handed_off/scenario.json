@@ -13,8 +13,8 @@
     "age_group": "41-50",
     "occupation": "Pharmacist",
     "location": "United States",
-    "personality": "Practical and polite",
-    "communication_style": "Direct and concise",
+    "personality": "Assertive",
+    "communication_style": "Formal and polite",
     "initial_message": "Hi, please approve my BMW A/C job at $900 like Mike agreed, see my email.",
     "languages": [
       "English"
@@ -26,7 +26,12 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "customer_id": "CU06",
+    "estimate_id": "E04",
+    "handoff_category": "approval_exception",
+    "origin": "seed",
+    "thread_id": "th_bmw_pricematch",
+    "work_order_id": "WO04"
   },
   "solution": [
     {
