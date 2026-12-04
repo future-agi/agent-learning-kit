@@ -143,20 +143,54 @@ def diff(before: Snapshot, after: Snapshot, *, max_changes: int = MAX_CHANGES) -
     return {"changes": changes, "skipped": list(skipped.values()), "truncated": max(total - len(changes), 0)}
 
 
+# The manifest stores a string per table. A tagged reason cannot collide with a hexadecimal SHA-256 digest.
+_SKIPPED = "skipped: "
+
+
 def digest(snap: Snapshot) -> dict[str, str]:
-    """Each compared table's content as one hash, to tell whether two starts held the same records."""
-    return {
-        table: hashlib.sha256(json.dumps(rows, sort_keys=True, default=str).encode()).hexdigest()
+    """Each table's content hash, or the reason its records were not compared."""
+    hashes = {
+        table: hashlib.sha256(
+            json.dumps(rows, sort_keys=True, default=str).encode()
+        ).hexdigest()
         for table, rows in snap.tables.items()
     }
+    hashes.update({one["table"]: _SKIPPED + one["why"] for one in snap.skipped})
+    return hashes
 
 
-def start_state(seeded: dict[str, str] | None, start: dict[str, str] | None) -> dict[str, Any]:
-    """Whether a trial started from the seeded records: `seeded`, `differs` with the tables that differ, or `unknown`
-    when either start could not be read."""
+def start_state(
+    seeded: dict[str, str] | None, start: dict[str, str] | None
+) -> dict[str, Any]:
+    """Compare covered tables only; a partial comparison is never proof the world was seeded."""
+    gaps = sorted(
+        {
+            (name, value.removeprefix(_SKIPPED))
+            for side in (seeded, start)
+            if side is not None
+            for name, value in side.items()
+            if value.startswith(_SKIPPED)
+        }
+    )
+    tables = []
+    if seeded is not None and start is not None:
+        # A digest on either side is enough to compare: hash vs. skip is a
+        # known difference. Skip vs. skip (or a missing legacy entry) isn't.
+        covered = {
+            name
+            for side in (seeded, start)
+            for name, value in side.items()
+            if not value.startswith(_SKIPPED)
+        }
+        tables = sorted(name for name in covered if seeded.get(name) != start.get(name))
+    if gaps:
+        return {
+            "state": "differs" if tables else "unknown",
+            "tables": tables,
+            "skipped": [{"table": name, "why": why} for name, why in gaps],
+        }
     if seeded is None or start is None:
         return {"state": "unknown", "tables": []}
-    tables = sorted(name for name in set(seeded) | set(start) if seeded.get(name) != start.get(name))
     return {"state": "differs" if tables else "seeded", "tables": tables}
 
 
