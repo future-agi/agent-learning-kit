@@ -9,6 +9,11 @@ import urllib.request
 from dataclasses import dataclass
 from typing import Any, Literal, Mapping
 
+from fi.simulate._sunset import (
+    STUDIO_SCENARIO_GENERATION,
+    legacy_simulate_warned,
+    warn_legacy_simulate,
+)
 from fi.simulate.agent.definition import AgentDefinition
 from fi.simulate.simulation.models import Scenario
 
@@ -342,6 +347,7 @@ def ensure_platform_agent(
     *,
     config: Any | None = None,
 ) -> PlatformAgentReference:
+    warn_legacy_simulate(STUDIO_SCENARIO_GENERATION)
     cfg = _required_config(config)
     headers = _headers(cfg)
     base = str(cfg.api_url).rstrip("/")
@@ -516,6 +522,7 @@ def fetch_scenario(
     timeout_seconds: float = 900.0,
     config: Any | None = None,
 ) -> GeneratedScenario:
+    warn_legacy_simulate(STUDIO_SCENARIO_GENERATION)
     if not scenario_id.strip():
         raise ValueError("scenario_id must be non-empty")
     if poll_interval_seconds <= 0 or timeout_seconds <= 0:
@@ -559,6 +566,17 @@ def fetch_scenario(
 
 
 def generate_scenario(
+    request: PlatformScenarioRequest,
+    *,
+    config: Any | None = None,
+) -> GeneratedScenario:
+    warn_legacy_simulate(STUDIO_SCENARIO_GENERATION)
+    # ensure_platform_agent and fetch_scenario run inside; one warning is enough.
+    with legacy_simulate_warned():
+        return _generate_scenario(request, config=config)
+
+
+def _generate_scenario(
     request: PlatformScenarioRequest,
     *,
     config: Any | None = None,

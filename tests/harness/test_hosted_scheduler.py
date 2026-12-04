@@ -2293,6 +2293,36 @@ def test_world_unavailable_retries_once_on_a_fresh_world_and_recovers() -> None:
     asyncio.run(scenario())
 
 
+def test_a_reset_a_check_s_read_could_not_finish_retires_the_world_and_grades_nothing_on_it() -> None:
+    """A reset the store refused (the world's definitions changed while it ran) is ours: the world is discarded and
+    the scenario runs again on a fresh one, never graded on the world that would not go back."""
+    from fi.alk.harness.world.stores import WorldResetRefused
+
+    async def scenario() -> None:
+        outbound = FakeOutbound()
+        pool, _provisioner = _pool(2, outbound=outbound)
+        await pool.start()
+        attempts = {"n": 0}
+
+        def check(world: Any, calls: Any) -> None:
+            attempts["n"] += 1
+            if attempts["n"] == 1:
+                raise WorldResetRefused("the world's definitions changed since its snapshot (functions)")
+
+        runner = FakeCallRunner({"s1": _call_outcome(calls=(hs.Call(name="x", arguments={}),))})
+        scheduler = hs.HostedScheduler(
+            pool=pool, world_factory=FakeWorldFactory(), call_runner=runner, outbound=outbound, job_seed=1
+        )
+        result = await scheduler.run([FakeScenario("s1", "id-1", sub_goals=[FakeSubGoal("goal", check)])])
+        assert result.receipts[0].scenario_attempt == 2
+        kinds = [event for event, _ in outbound.events]
+        assert kinds.count("world_unhealthy") == 1
+        assert kinds.count("scenario_retried") == 1
+        await pool.close()
+
+    asyncio.run(scenario())
+
+
 def test_world_unhealthy_cause_is_truncated_and_redacted() -> None:
     # T7/M7: `cause` is capped at 200 chars and must never carry endpoint credentials.
     async def scenario() -> None:
@@ -5723,3 +5753,68 @@ def test_a_door_failure_leaves_the_trial_unmeasured_unless_the_world_committed_a
     twice = replace(ours, duplicates=({"action": "orders.issue_refund", "name": "issue_refund"},))
     receipt, _ = _two_judged(monkeypatch, _all, goals=passing, outcome=twice)
     assert receipt.status == "failed"
+
+
+def test_a_call_s_text_rehearsal_mode_is_on_its_summary() -> None:
+    rehearsed = hs.HostedScheduler._call_summary(
+        replace(_call_outcome(), mode="text_rehearsal")
+    )
+    spoken = hs.HostedScheduler._call_summary(_call_outcome())
+    assert rehearsed.mode == "text_rehearsal"
+    assert spoken.mode is None
+
+
+@pytest.mark.parametrize(
+    "code, ran, attempts, domain",
+    [
+        ("text_rehearsal_no_reply", True, 1, "environment"),
+        ("text_rehearsal_unsupported_transport", False, 1, "environment"),
+        ("text_rehearsal_call_actors_unsupported", False, 1, "environment"),
+        # A line of ours that failed to send stays a call failure of ours, retried once as today.
+        ("call_failed", True, 2, "infrastructure"),
+    ],
+)
+def test_a_text_rehearsal_ending_is_not_run_again_and_a_refused_one_has_no_call(
+    code: str, ran: bool, attempts: int, domain: str
+) -> None:
+    async def scenario() -> None:
+        outbound = FakeOutbound()
+        pool, _ = _pool(2, outbound=outbound)
+        await pool.start()
+
+        class Runner:
+            def __init__(self) -> None:
+                self.attempts = 0
+
+            async def run(
+                self, scenario: FakeScenario, runtime: EnvironmentRuntime
+            ) -> hs.CallOutcome:
+                self.attempts += 1
+                raise hs.CallAborted(
+                    "words", code=code, partial=_call_outcome() if ran else None
+                )
+
+        runner = Runner()
+        scheduler = hs.HostedScheduler(
+            pool=pool,
+            world_factory=FakeWorldFactory(),
+            call_runner=runner,
+            outbound=outbound,
+            job_seed=1,
+        )
+        result = await scheduler.run(
+            [
+                FakeScenario(
+                    "s1", "id-1", sub_goals=[FakeSubGoal("g", lambda w, c: None)]
+                )
+            ]
+        )
+        receipt = result.receipts[0]
+        assert receipt.failure is not None
+        assert receipt.failure.code == code
+        assert receipt.failure.domain == domain
+        assert runner.attempts == attempts
+        assert (receipt.call is not None) is ran
+        await pool.close()
+
+    asyncio.run(scenario())

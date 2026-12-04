@@ -43,6 +43,7 @@ from . import observability
 from . import outbound as ob
 from . import user_files
 from .actors import ACTOR_RULES_FILE, ACTORS_FILE
+from .artifact_masking import mask_artifact
 from .backends import GOOGLE_ADK_APPROVAL_ENV
 from .bundle_v2 import BUNDLE_V2_MANIFEST, BundleV2Error, EnvironmentBundleV2, RuntimeKindV2, load_bundle_v2
 from .compose_broker import BrokerError, ComposeBrokerClient
@@ -334,6 +335,18 @@ def peek_secret_values_for_purpose(
         for alias, value in raw.items()
         if secret_purposes.get(str(alias)) == purpose
     }
+
+
+def require_deferred_agent_settings(manifest: EnvironmentBundleV2, target_values: dict[str, str]) -> None:
+    from .secrets import process_secret_environment_names, target_provider_environment
+
+    required = manifest.metadata.get("deferred_agent_settings", [])
+    supplied = process_secret_environment_names(
+        name for name, value in target_provider_environment(target_values).items() if value.strip()
+    )
+    missing = sorted(set(required) - supplied)
+    if missing:
+        raise PreflightError("target_runtime_configuration_missing", ", ".join(missing))
 
 
 def peek_target_provider_secret_values(
@@ -1574,6 +1587,15 @@ class OutboundAdapter:
         # wait knows it is in flight.
         await self.aflush_events()
 
+    async def call_connected(self, *, scenario_key: str, provider_call_id: str) -> None:
+        await self._aemit_event(
+            stage=HarnessStage.RUNNING,
+            type_=ob.OutboundEventType.CALL_CONNECTED,
+            payload={"scenario_key": scenario_key, "provider_call_id": provider_call_id},
+        )
+        # Sent while the call is live: a stop checks this call with its provider by id.
+        await self.aflush_events()
+
     async def scenario_retried(
         self, *, scenario_key: str, from_world: int, to_world: int, cause: str = ""
     ) -> None:
@@ -1694,6 +1716,9 @@ class OutboundAdapter:
             duplicate_commits = getattr(receipt.call, "duplicate_commits", 0)
             if duplicate_commits:
                 call["duplicate_commits"] = duplicate_commits
+            mode = getattr(receipt.call, "mode", None)
+            if mode:
+                call["mode"] = mode
         elif receipt.call is not None:
             # `hosted_scheduler.CallSummary.started_at` is `str | None`, but
             # `outbound.CallSummary.started_at` requires a real timestamp -- per the contract a
@@ -1773,14 +1798,11 @@ class OutboundAdapter:
         `ArtifactManifestEntry.artifact_id`) — never the bare hex `ArtifactsClient.upload` itself
         takes, which is a different, easy-to-mix-up shape (this module's own report notes it). An upload the platform
         did not take still returns its id and is queued (`retry_failed_uploads`); it is acked only once taken."""
-        digest = hashlib.sha256(data).hexdigest()
-        if digest in self._uploaded_digests:
-            return f"sha256:{digest}"
-        if self.is_fenced:
-            return None
         # guest-side level admission + budget, both BEFORE the transport is ever touched
-        # ("the guest enforces it first").
+        # ("the guest enforces it first"). A withheld kind is refused before it is masked.
         if not self.keeps_artifact(kind):
+            if self.is_fenced:
+                return None
             await self.log(
                 level="error",
                 message=(
@@ -1788,6 +1810,29 @@ class OutboundAdapter:
                     f"level={self._artifacts_policy.level.value}"
                 ),
             )
+            return None
+        # Tool content is masked before the digest, so the id, the offline copy, the manifest
+        # and the upload are all of the masked bytes. Bytes that can't be masked are not sent.
+        # Off the event loop: a large trace takes a measurable fraction of a second.
+        try:
+            data = await asyncio.to_thread(
+                mask_artifact, data, kind, self._extra_secret_values
+            )
+        except Exception as exc:  # noqa: BLE001 -- any failure refuses the upload
+            if self.is_fenced:
+                return None
+            await self.log(
+                level="error",
+                message=(
+                    f"artifact upload refused: kind={kind.value}, masking failed "
+                    f"({type(exc).__name__})"
+                ),
+            )
+            return None
+        digest = hashlib.sha256(data).hexdigest()
+        if digest in self._uploaded_digests:
+            return f"sha256:{digest}"
+        if self.is_fenced:
             return None
         # check-and-reserve atomically, before the actual (slow, concurrency-safe) upload --
         # see the lock's own comment in __init__. A failed upload below leaves the reservation in
@@ -2512,7 +2557,9 @@ async def run_job(
         reaches a genuine terminal stage -- FAILED (via `_fail`; this now covers the pre-run
         failure branches too, not just post-run ones), CANCELED, an aborted RunResult, COMPLETED.
         Spending close()'s W-engine teardown time BEFORE a single terminal event is queued is
-        exactly the inversion this ordering guards against.
+        exactly the inversion this ordering guards against. One exception, on CANCELED only:
+        `_canceled` deletes the provider targets (not the worlds) first, bounded, since the
+        platform may delete a stopped run's sandbox as soon as the terminal arrives.
 
         `scheduler_result` is only ever passed by the three call sites reached AFTER
         `scheduler.run()` -- pre-run terminals (`_fail`, the boundary `_canceled()` checks) have
@@ -2611,10 +2658,57 @@ async def run_job(
             return EXIT_TERMINAL_UNDELIVERED
         return EXIT_OK
 
+    async def _destroy_provider_targets_before_terminal() -> None:
+        """A stopped run's sandbox can be deleted as soon as its canceled terminal arrives, with
+        no wait for this guest to close its pool, so the provider targets this run made in the
+        customer's provider account are deleted first. Bounded to half of what is left of the
+        best-effort share of the flush window; the terminal goes out whatever happens here.
+        When the cleanup ends in time, what it could not delete is logged and sent as a log
+        event ahead of the terminal; when it times out or fails, only that is logged here, and
+        the pool's close names what is still left in its own log."""
+        if pool is None:
+            return
+        adapter.arm_flush_window()
+        best_effort = adapter.best_effort_deadline()
+        timeout = (
+            None
+            if best_effort is None
+            else max(0.0, (best_effort - time.monotonic()) / 2)
+        )
+        try:
+            left = await asyncio.wait_for(
+                pool.destroy_provider_targets(), timeout=timeout
+            )
+        except asyncio.TimeoutError:
+            logger.warning(
+                "provider target cleanup did not finish within %.1fs before the canceled "
+                "terminal; it goes on until the pool closes",
+                timeout or 0.0,
+            )
+            return
+        except Exception:  # noqa: BLE001 - cleanup must never cost the terminal event
+            logger.exception("provider target cleanup before the canceled terminal failed")
+            return
+        if not left:
+            return
+        shown = ", ".join(left[:20]) + (
+            f" and {len(left) - 20} more" if len(left) > 20 else ""
+        )
+        message = (
+            "provider_cleanup_incomplete: these provider resources made for this run could "
+            f"not be deleted and are still in the provider account: {shown}"
+        )
+        logger.error("%s", message)
+        try:
+            await adapter.log(level="error", message=message)
+        except Exception:  # noqa: BLE001 - a log event must never cost the terminal event
+            logger.exception("provider cleanup log event failed")
+
     async def _canceled(
         *,
         scheduler_result: tuple[HostedScheduler, RunResult] | None = None,
     ) -> int:
+        await _destroy_provider_targets_before_terminal()
         return await _finish(
             HarnessStage.CANCELED,
             reason=cancel_state.reason(),
@@ -2791,6 +2885,7 @@ async def run_job(
         # (never clamped), so an out-of-1..8 W fails HERE with `parallelism_out_of_range`, per
         # §2e.7, rather than being silently laundered into a valid one.
         try:
+            require_deferred_agent_settings(manifest, target_provider_secret_values)
             await asyncio.to_thread(
                 preflight_bundle,
                 bundle_dir,
@@ -3082,6 +3177,9 @@ async def run_job(
             source_directory=source,
             usage_reporter=usage_reporter,
             stop_requested=cancel_requested,
+            call_connected=lambda scenario_key, provider_call_id: adapter.call_connected(
+                scenario_key=scenario_key, provider_call_id=provider_call_id
+            ),
         )
         call_runner = deps.build_call_runner(adapter, call_runner_context)
         scheduler = HostedScheduler(
@@ -3103,7 +3201,8 @@ async def run_job(
         )
         result: RunResult = await scheduler.run(scenarios)
 
-        # 7. Terminal + exit codes. Terminal -> drain -> close (bounded), never close() first.
+        # 7. Terminal + exit codes. Terminal -> drain -> close (bounded), never close() first
+        # (a canceled run deletes only its provider targets before the terminal; see `_canceled`).
         if cancel_state.requested():
             return await _canceled(scheduler_result=(scheduler, result))
         if result.aborted is not None:

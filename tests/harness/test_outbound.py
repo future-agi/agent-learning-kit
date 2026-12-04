@@ -37,6 +37,7 @@ Transport (part 2):
 
 from __future__ import annotations
 
+import copy
 import fcntl
 import hashlib
 import json
@@ -634,6 +635,11 @@ def test_hosted_event_requires_sequence_but_draft_does_not() -> None:
             {"scenario_key": "k", "from_world": 0, "to_world": 1},
         ),
         (
+            OutboundEventType.CALL_CONNECTED,
+            HarnessStage.RUNNING,
+            {"scenario_key": "k", "provider_call_id": "call-1"},
+        ),
+        (
             OutboundEventType.LOG,
             HarnessStage.RUNNING,
             {"level": "warning", "message": "m"},
@@ -790,6 +796,32 @@ def test_scenario_started_scenario_attempt_is_closed_to_one_or_two() -> None:
             HarnessStage.RUNNING,
             {"scenario_key": "k", "world_index": 0, "scenario_attempt": 3},
         )
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"scenario_key": "k", "provider_call_id": ""},
+        {"scenario_key": "k", "provider_call_id": " "},
+        {"scenario_key": "k", "provider_call_id": "\t\n"},
+        {"scenario_key": "k", "provider_call_id": "c" * 256},
+        {"scenario_key": "", "provider_call_id": "call-1"},
+        {"scenario_key": "  ", "provider_call_id": "call-1"},
+        {"scenario_key": "k" * 256, "provider_call_id": "call-1"},
+        {"scenario_key": "k"},
+    ],
+)
+def test_call_connected_needs_a_scenario_and_a_provider_call_id(payload) -> None:
+    with pytest.raises(ValidationError):
+        _event(OutboundEventType.CALL_CONNECTED, HarnessStage.RUNNING, payload)
+
+
+def test_call_connected_takes_ids_up_to_the_platform_s_limit() -> None:
+    _event(
+        OutboundEventType.CALL_CONNECTED,
+        HarnessStage.RUNNING,
+        {"scenario_key": "k" * 255, "provider_call_id": "c" * 255},
+    )
 
 
 def test_parallelism_degraded_effective_must_be_strictly_below_requested() -> None:
@@ -3502,6 +3534,203 @@ def test_build_event_record_redacts_terminal_failure_message() -> None:
     assert "postgresql://localhost:14000/w0" in message
 
 
+def _terminal_payload(**failure: object) -> dict:
+    return {
+        "stage": "failed",
+        "reason": None,
+        "failure": {
+            "domain": "infrastructure",
+            "stage": "running",
+            "code": "world_pool_exhausted",
+            "message": "the world pool is exhausted",
+            **failure,
+        },
+        "scenario_counts": {"passed": 0, "failed": 0, "errored": 0, "skipped": 0},
+    }
+
+
+_BAD_TEXT = "a\x00b\ud800c\udc00d"
+_BAD_TEXT_SENT = "a\ufffdb\ufffdc\ufffdd"
+
+
+@pytest.mark.parametrize(
+    ("type_", "stage", "payload"),
+    [
+        (
+            OutboundEventType.LOG,
+            HarnessStage.RUNNING,
+            {"level": "error", "message": _BAD_TEXT},
+        ),
+        (
+            OutboundEventType.WORLD_UNHEALTHY,
+            HarnessStage.RUNNING,
+            {"world_index": 0, "cause": _BAD_TEXT},
+        ),
+        (
+            OutboundEventType.SCENARIO_STARTED,
+            HarnessStage.RUNNING,
+            {"scenario_key": _BAD_TEXT, "world_index": 0, "scenario_attempt": 1},
+        ),
+        (
+            OutboundEventType.CALL_CONNECTED,
+            HarnessStage.RUNNING,
+            {"scenario_key": _BAD_TEXT, "provider_call_id": _BAD_TEXT},
+        ),
+        (
+            OutboundEventType.SCENARIO_RETRIED,
+            HarnessStage.RUNNING,
+            {
+                "scenario_key": _BAD_TEXT,
+                "from_world": 0,
+                "to_world": 1,
+                "cause": _BAD_TEXT,
+            },
+        ),
+        (
+            OutboundEventType.BASELINE_FROZEN,
+            HarnessStage.BUILDING_ENVIRONMENT,
+            {"inputs_digest": _BAD_TEXT, "baseline_ref": _BAD_TEXT},
+        ),
+        (
+            OutboundEventType.BASELINE_INPUTS_CHANGED,
+            HarnessStage.BUILDING_ENVIRONMENT,
+            {"previous_digest": _BAD_TEXT, "current_digest": _BAD_TEXT},
+        ),
+        (
+            OutboundEventType.TERMINAL,
+            HarnessStage.FAILED,
+            _terminal_payload(
+                code=_BAD_TEXT,
+                message=_BAD_TEXT,
+                details={_BAD_TEXT: [{"lines": [_BAD_TEXT, 1, None, True]}]},
+            )
+            | {"certification": {"campaign": {_BAD_TEXT: _BAD_TEXT}}},
+        ),
+    ],
+)
+def test_text_the_platform_cannot_store_is_replaced_in_an_event(
+    type_, stage, payload
+) -> None:
+    def sent(value):
+        if isinstance(value, dict):
+            return {sent(key): sent(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [sent(item) for item in value]
+        return _BAD_TEXT_SENT if value == _BAD_TEXT else value
+
+    before = copy.deepcopy(payload)
+    record = _event(type_, stage, payload)
+
+    assert record["payload"] == sent(payload)
+    assert record["payload"] != payload
+    assert payload == before
+    # The digest is of what is sent.
+    assert record["digest"] == event_payload_digest(record["payload"])
+    body = canonical_bytes(record).decode("utf-8")
+    assert "\\u0000" not in body
+
+
+def test_text_the_platform_can_store_is_sent_as_it_is() -> None:
+    text = "tab\t newline\n escape \\u0000 \x01 \x7f e\u0301 \U0001f600 \uffff \ufffd"
+    payload = _terminal_payload(message=text, details={text: [text, 1.5, False, None]})
+
+    record = _event(OutboundEventType.TERMINAL, HarnessStage.FAILED, payload)
+
+    assert record["payload"] == payload
+    assert record["digest"] == event_payload_digest(payload)
+
+
+@pytest.mark.parametrize("bad", ["\x00", "\ud800"])
+def test_replacing_text_keeps_a_cause_within_its_limit(bad) -> None:
+    record = _event(
+        OutboundEventType.WORLD_UNHEALTHY,
+        HarnessStage.RUNNING,
+        {"world_index": 0, "cause": bad * 200},
+    )
+
+    assert record["payload"]["cause"] == "\ufffd" * 200
+
+
+@pytest.mark.parametrize("bad", ["\x00", "\ud800"])
+def test_a_long_log_message_of_text_the_platform_cannot_store_is_cut_to_fit(
+    bad,
+) -> None:
+    record = _event(
+        OutboundEventType.LOG,
+        HarnessStage.RUNNING,
+        {"level": "error", "message": bad * EVENT_PAYLOAD_MAX_BYTES},
+    )
+
+    message = record["payload"]["message"]
+    assert message.startswith("\ufffd") and message.endswith("[truncated]")
+    # Sized after the replacement, so as much of it as fits is kept.
+    size = len(canonical_bytes(record["payload"]))
+    assert EVENT_PAYLOAD_MAX_BYTES - 3 < size <= EVENT_PAYLOAD_MAX_BYTES
+
+
+def test_a_secret_is_masked_before_text_is_replaced() -> None:
+    # The declared value is matched as it is, not as it would be sent.
+    record = build_event_record(
+        event_id="event_" + "a" * 32,
+        job_id="job-1",
+        attempt_id="attempt-1",
+        attempt_number=1,
+        emitted_at=NOW,
+        stage=HarnessStage.RUNNING,
+        type=OutboundEventType.LOG,
+        payload={"level": "error", "message": "used pass\x00word-value to sign in"},
+        extra_secret_values=("pass\x00word-value",),
+    )
+
+    assert record["payload"]["message"] == "used *** to sign in"
+
+
+@pytest.mark.parametrize("bad", ["\x00", "\ud800"])
+@pytest.mark.parametrize(
+    "type_, stage, place",
+    [
+        (OutboundEventType.LOG, HarnessStage.RUNNING, "message"),
+        (OutboundEventType.WORLD_UNHEALTHY, HarnessStage.RUNNING, "cause"),
+        (
+            OutboundEventType.BASELINE_FROZEN,
+            HarnessStage.VALIDATING_ENVIRONMENT,
+            "baseline_ref",
+        ),
+        (OutboundEventType.TERMINAL, HarnessStage.FAILED, "code"),
+        (OutboundEventType.TERMINAL, HarnessStage.FAILED, "failure message"),
+    ],
+)
+def test_masking_and_replacing_agree(type_, stage, place, bad) -> None:
+    secret = "made-up-word"
+    text = f"a{bad}b {secret[:4]}{bad}{secret[4:]} end"
+    payload = {
+        "message": {"level": "error", "message": text},
+        "cause": {"world_index": 0, "cause": text},
+        "baseline_ref": {
+            "inputs_digest": "sha256:" + "1" * 64,
+            "baseline_ref": text,
+        },
+        "code": _terminal_payload(code=text),
+        "failure message": _terminal_payload(message=text),
+    }[place]
+
+    record = build_event_record(
+        event_id="event_" + "a" * 32,
+        job_id="job-1",
+        attempt_id="attempt-1",
+        attempt_number=1,
+        emitted_at=NOW,
+        stage=stage,
+        type=type_,
+        payload=payload,
+        extra_secret_values=(secret,),
+    )
+
+    sent = canonical_bytes(record).decode("utf-8")
+    assert "ab *** end" in sent
+    assert secret[4:] not in sent
+
+
 def test_build_result_receipt_redacts_sub_goal_and_evaluation_reasons_and_failure_message() -> (
     None
 ):
@@ -3935,3 +4164,19 @@ def test_a_worker_s_sub_goal_names_its_subject_and_a_task_sub_goal_is_unchanged(
     assert receipt["sub_goals"][0]["subject"] == "worker:refund"
     assert "subject" not in receipt["sub_goals"][1] and "subject" not in plain["sub_goals"][0]
     ResultReceiptDraft.model_validate(receipt)
+
+
+def test_a_receipt_carries_a_text_rehearsal_mode_and_one_without_it_is_unchanged() -> (
+    None
+):
+    plain = _passed_receipt()
+    assert "mode" not in plain["call"]
+    receipt = _passed_receipt(call={**plain["call"], "mode": "text_rehearsal"})
+    assert receipt["call"]["mode"] == "text_rehearsal"
+    assert {k: v for k, v in receipt["call"].items() if k != "mode"} == plain["call"]
+    assert receipt["digest"] == whole_object_digest(
+        {k: v for k, v in receipt.items() if k != "digest"}
+    )
+    ResultReceiptDraft.model_validate(receipt)
+    with pytest.raises(ValidationError):
+        _passed_receipt(call={**plain["call"], "mode": "audio"})

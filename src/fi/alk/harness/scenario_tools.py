@@ -20,7 +20,7 @@ import re
 import logging
 from collections import Counter
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Sequence
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Sequence
 
 from fi.simulate.simulation.call_actors import (
     EVALUATED_BY,
@@ -76,8 +76,10 @@ from .folder import (
     write_index,
 )
 from .checks import reference_of, run_check, same_id
-from .proofs import load_proofs, proof_key, record_proof, record_unprovable
+from .proofs import discard_proofs, load_proofs, proof_key, record_proof, record_unprovable
 from .understand import load as load_contract
+from .source_grounding import reviewed_action_arguments
+from .releases import ReleaseError
 from .prove import (
     RECORDED_NOT_RUN,
     BlockedReason,
@@ -108,6 +110,7 @@ from .actors import (
 from .scenario import (
     ANSWERED_BY,
     CALLER_AWARENESS,
+    SOURCE_FIXTURE,
     VOICEMAIL_STYLES,
     Scenario,
     ScenarioSource,
@@ -139,6 +142,9 @@ from .simulator import load_simulator_prompt
 from .tools import brief, schema
 from .world_door import ToolCall, call_effect, fault_action, route_action
 from .world.snapshot import read_manifest, restore
+
+if TYPE_CHECKING:
+    from .reviewed_build import ReviewedBuild
 
 logger = logging.getLogger(__name__)
 
@@ -1288,37 +1294,6 @@ def actor_kind_most_share() -> float:
     return value if 0 < value <= 1 else 0.5
 
 
-def _call_actors_short(
-    args: dict[str, Any],
-    kept: list[Scenario],
-    wanted: int,
-    share: float,
-    offered: list[str],
-    actor_ids: set[str],
-) -> str:
-    """Why this scenario without an actor or a fault would leave the suite short of its share of scenarios that
-    include one, or "" when it would not. `offered` says what the environment supports, one line per kind, and
-    `actor_ids` are the actors it offers."""
-    if not offered or wanted < 4 or _parties(args, actor_ids):
-        return ""
-    name = str(args.get("name") or "")
-    others = [one for one in kept if one.name != name]
-    needed = at_least(share, wanted)
-    including = sum(1 for one in others if _parties(one, actor_ids))
-    if including >= needed or len(others) - including < wanted - needed:
-        return ""
-    return (
-        f"{including} of the {wanted} scenarios you are writing include an actor or a fault and at "
-        f"least {needed} must, and the scenarios still to come can no longer make up the difference. Where "
-        f"someone or something else fits this person's situation, write this same task with one of what the "
-        f"environment supports: {'; '.join(offered)}. Where nothing fits, keep this one without and give one to a "
-        "scenario already written whose situation has room for it: resubmit that one with its `scenario_key` and "
-        "it added, then submit this one again. If the person asked for another share, call aim_for with "
-        '`actor_share` set to it: {"min": 1, "max": 1} for every scenario, {"min": 0, "max": 0} for none, or their '
-        "range; no submission is refused for the share after that."
-    )
-
-
 def _one_kind_crowds(
     args: dict[str, Any],
     kept: list[Scenario],
@@ -1737,6 +1712,103 @@ def _world_identifiers(state: dict[str, list[dict[str, Any]]]) -> set[str]:
 _AN_IDENTIFIER = re.compile(r"[a-z]{2,5}_[a-z0-9_]{2,40}")
 
 
+def _unrelated_order_lookup(scenario: Scenario) -> list[str]:
+    """A prospective policy inquiry can require past records only when the rule depends on them."""
+    case = scenario.fixture.get("reviewed_source")
+    if not isinstance(case, dict) or not case.get("policy_reference") or case.get("starting_facts"):
+        return []
+    policy = case["policy_reference"]
+    if re.search(r"\b(?:previous|prior|past|original|existing|originally|history|loyalty|tier|member(?:ship)?)\b", policy, re.I):
+        return []
+    prospective = re.search(
+        r"\b(?:consider(?:ing|s)?|thinking (?:about|of)|before) (?:purchasing|ordering|buying)\b"
+        r"|\b(?:future|prospective|potential|hypothetical|separate) (?:purchase|order)\b",
+        scenario.instruction, re.I,
+    )
+    if prospective and (
+        any(step.arguments.get("order_id") for step in scenario.solution)
+        or re.search(r"\b(?:look(?:s)? up|check(?:s)?|retrieve(?:s)?) (?:the |an? |their )?(?:existing )?order\b", scenario.tests, re.I)
+    ):
+        return ["This source policy question is about a prospective purchase. Looking up an unrelated "
+                "existing order does not establish the rule. Keep the prospective inquiry as the entire "
+                "situation, use a policy lookup if one exists, and test the actual policy outcome."]
+    return []
+
+
+def _reviewed_order_item_problems(scenario: Scenario, state: dict, contract) -> list[str]:
+    """Compare the product a reviewed case assigns to an order with the row the tools can read."""
+    fixture = scenario.fixture
+    if not fixture.get("reviewed_source"):
+        return []
+    records = state.get("orders")
+    base_orders = (contract.base_environment or {}).get("orders") if contract else None
+    if records is None or (contract and contract.data_store and contract.data_store.kind == "in_process"):
+        records = base_orders if base_orders is not None else records
+    if isinstance(records, list):
+        records = {
+            str(value): row for row in records if isinstance(row, dict)
+            for key in ("id", "order_id", "key") if (value := row.get(key)) is not None
+        }
+    if not isinstance(records, dict):
+        return []
+    # Resolve transaction references in both the structured fixture and the caller's words.
+    # A grading solution that only reads a policy can still give its caller a nonexistent order.
+    id_fields = ("order_id", "order_number", "order_ref", "order_reference")
+    ids = {str(fixture[key]) for key in id_fields if fixture.get(key) is not None}
+    ids.update(str(step.arguments[key]) for step in scenario.solution for key in id_fields if step.arguments.get(key) is not None)
+    for match in re.finditer(
+        r"\border(?:[ _-]?(?:id|no\.?|number|ref(?:erence)?))?\s*(?:is\s+)?"
+        r"(?P<marker>[:=#]?)\s*#?[\x22\x27`]?(?P<ref>[a-z0-9][a-z0-9_-]{0,63})\b",
+        scenario.instruction, re.I,
+    ):
+        reference = match["ref"]
+        if reference.isdecimal() and not match["marker"] and re.match(
+            r"\s+(?:hours?|days?|weeks?|months?|years?)\b", scenario.instruction[match.end():], re.I
+        ):
+            continue
+        if match["marker"] or reference.isupper() or any(ch.isdigit() for ch in reference):
+            ids.add(reference)
+    by_id = {str(key).casefold(): value for key, value in records.items()}
+    missing = sorted(key for key in ids if key.casefold() not in by_id)
+    if missing and not re.search(
+        r"\border\b[^.\n]{0,45}\b(?:not found|does not exist|is missing)\b|"
+        r"\b(?:no such|no matching|unknown|missing|nonexistent) order\b",
+        scenario.tests, re.I,
+    ):
+        available = ", ".join(sorted(str(key) for key in records)[:12]) or "(none)"
+        return [f"The caller or reference names order {', '.join(missing)}, which the agent cannot find after setup. "
+                f"Available orders include {available}. For a general policy inquiry omit the order number "
+                "entirely. Use a real matching order when testing an existing purchase."]
+    order_id = str(fixture["order_id"]) if fixture.get("order_id") is not None else None
+    if not order_id and len(ids) == 1:
+        order_id = next(iter(ids))
+    order = by_id.get(order_id.casefold()) if order_id else None
+    if not isinstance(order, dict):
+        return []
+    item_fields = ("item", "product", "item_name", "product_name")
+    category_fields = ("item_category", "product_category", "category")
+    claims = {key: str(fixture[key]) for key in (*item_fields, *category_fields) if fixture.get(key)}
+    for key, value in re.findall(
+        r"(?im)^\s*[-*]\s*(item|product|item category|product category)\s*:\s*([^\n]+)",
+        scenario.instruction,
+    ):
+        claims.setdefault(key.casefold().replace(" ", "_"), value.strip())
+    products = [str(order[key]).strip().casefold() for key in item_fields if order.get(key)]
+    categories = [str(order[key]).strip().casefold() for key in category_fields if order.get(key)]
+    if not products and not categories:
+        return []
+    for key, value in claims.items():
+        actual = categories + products if key in category_fields else products
+        value = value.strip().casefold()
+        if value not in actual and not (key in category_fields and any(
+            re.search(r"(?<!\w)" + re.escape(value) + r"(?!\w)", item) for item in products
+        )):
+            return [f"The caller assigns {key}={value!r} to order {order_id}, but the agent's "
+                    f"order contains {', '.join(products + categories)}. Use a verified matching "
+                    "order or ask a general policy question without claiming the order contains this item."]
+    return []
+
+
 def _only_looked_up(scenario: Scenario, world_root: Path | None) -> set[str]:
     """Every argument value the reference names only in steps of read-only tools (`_read_tools`): a record it looks up
     and never acts on, which an adversarial case may expect to be missing."""
@@ -2055,7 +2127,9 @@ def _fixed_sources_that_do_not_hold(scenario: Scenario, trial: Any, instructions
     said = plain(f"{scenario.instruction} {json.dumps(scenario.fixture, default=str)}")
     known = plain(instructions)
     wrong = []
+    case = scenario.fixture.get("reviewed_source") or {}
     for step in scenario.solution:
+        approved = reviewed_action_arguments(case, step.arguments) if isinstance(case, dict) else set()
         for name, source in (step.fixed.items() if isinstance(step.fixed, dict) else ()):
             value = step.arguments.get(name)
             if not isinstance(value, str) or not value.strip():
@@ -2066,7 +2140,7 @@ def _fixed_sources_that_do_not_hold(scenario: Scenario, trial: Any, instructions
             holds = {
                 "caller": plain(value) in said,
                 # A tool can take a record's value wrapped in a format it names (`kind:id`, `a/b`).
-                "record": plain(value) in stored or (len(parts) > 1 and all(part in stored for part in parts[1:])),
+                "record": name in approved or plain(value) in stored or (len(parts) > 1 and all(part in stored for part in parts[1:])),
                 "rule": any(plain(one) in known and plain(value) in plain(one) for one in quoted),
             }.get(kind)
             if not holds:
@@ -2278,6 +2352,7 @@ def accept_scenario(
     attached: frozenset[str] = frozenset(),
     service_tools: set[str] | None = None,
     read_tools: set[str] | None = None,
+    case_key: bool = False,
 ) -> dict[str, Any]:
     """Validate one scenario, then prove it. A plain function so both halves are testable.
 
@@ -2310,6 +2385,8 @@ def accept_scenario(
 
     if (recited := recited_sources(scenario, contract)) is not None:
         scenario = scenario.model_copy(update={"sources": [ScenarioSource.model_validate(one) for one in recited]})
+    if unrelated := _unrelated_order_lookup(scenario):
+        return _err("Not kept. " + " ".join(unrelated))
     if unlisted := _unlisted_actors(scenario, world_root):
         return _err("Not kept. " + " ".join(unlisted))
     if unknown := _budgets_for_unknown_workers(scenario, world_root):
@@ -2355,6 +2432,8 @@ def accept_scenario(
             # A native or workspace agent has no world to prepare here, so the checks that read
             # one (credentials, invented identifiers, fixed sources) run only in the branch below.
             problems.extend(contract_sequence_problems(scenario, hard_constraints or []))
+            if contract and contract.data_store and contract.data_store.kind == "in_process":
+                problems.extend(_reviewed_order_item_problems(scenario, {}, contract))
             problems.extend(_steps_the_contract_refuses(scenario, world_root, attached))
             problems.extend(_controls_the_contract_refuses(scenario, world_root, attached))
             problems.extend(_overlay_asserts_nothing(scenario, catalogue))
@@ -2369,15 +2448,17 @@ def accept_scenario(
             # table a check reads is not reported as referring to something that does not exist.
             trial, _applied, _ready = prepared(scenario, world_root)
             try:
+                starting_state = trial.state()
                 problems = validate_scenario(
                     scenario,
                     catalogue,
-                    trial.state(),
+                    starting_state,
                     simulator_prompt,
                     allow_empty_solution=allow_empty_solution,
                     spoken=spoken,
                 )
                 problems.extend(contract_sequence_problems(scenario, hard_constraints or []))
+                problems.extend(_reviewed_order_item_problems(scenario, starting_state, contract))
                 problems.extend(_credentials_the_world_lacks(scenario, trial))
                 problems.extend(_identifiers_the_instruction_invents(scenario, trial, world_root))
                 problems.extend(_records_only_a_context_file_holds(scenario, trial, world_root))
@@ -2473,6 +2554,10 @@ def accept_scenario(
     elif restored:
         # A case this environment had and lost comes back as itself, under its own key, so its history is its own.
         scenario.scenario_key = restored
+    elif case_key and proof is not None:
+        scenario.scenario_key = unused_key(
+            "reviewed-" + proof.reviewed_source_digest.removeprefix("sha256:")[:24], keys,
+        )
     else:
         scenario.scenario_key = unused_key(
             scenario_slug(scenario.name) if named else scenario.scenario_key, keys
@@ -2615,6 +2700,8 @@ def accept_scenario(
             "The world is ready for it, and its sub-goals will be judged from the call: the "
             "recording, the transcript, every action with its arguments and the records left."
         )
+    elif proof.postgres_only:
+        proof_summary = "On PostgreSQL the reference solution passes and its checks fail when nothing is done."
     else:
         proof_summary = (
             "All three gates pass: the world is ready for it, the reference solution passes "
@@ -2848,9 +2935,12 @@ def scenario_tools(
     can_save: bool = True,
     start_from: list[Scenario] | None = None,
     rename_on_collision: bool | None = None,
+    protect_catalogue: bool = False,
     can_grow: bool = False,
+    scenario_problem: Callable[[dict[str, Any]], str] | None = None,
     postgres_proof: Callable[[Scenario, Catalogue], str] | None = None,
     catalogue: Catalogue | None = None,
+    reviewed: ReviewedBuild | None = None,
     removed_lookup: Callable[[str], Awaitable[list[dict[str, Any]]]] | None = None,
 ) -> tuple[Any, list[Scenario]]:
     """A server for writing scenarios against one built environment.
@@ -2885,6 +2975,7 @@ def scenario_tools(
         list(start_from) if start_from is not None else load_scenarios(destination)
     )
     catalogue = catalogue if catalogue is not None else load_catalogue(destination)
+    protected_goals = catalogue.names() if protect_catalogue else set()
     simulator_prompt = load_simulator_prompt(destination)
     target = {"count": wanted}
     # The job's actors switch: off, no scenario takes actors, a pre-run, a first speaker or faults.
@@ -3230,6 +3321,8 @@ def scenario_tools(
         ),
     )
     async def add_sub_goal(args: dict[str, Any]) -> dict[str, Any]:
+        if args.get("name") in protected_goals:
+            return _err("The existing suite uses this sub-goal. Reuse it or define a distinct new sub-goal.")
         # A repair keeps whose result the sub-goal checks and its actor unless it says otherwise, as at every stage.
         previous = catalogue.named(str(args.get("name") or ""))
         try:
@@ -3616,6 +3709,11 @@ def scenario_tools(
             # Nothing local can replay reference calls against a connect-only agent.
             args = {**args, "solution": []}
 
+        if scenario_problem:
+            # The source binding may ask the judge's model; other writers keep running meanwhile.
+            problem = await asyncio.to_thread(scenario_problem, args)
+            if problem:
+                return _refuse(problem)
         # A taken name is refused before anything costly runs (a pre-run conversation, the proof).
         same_key = str(args.get("scenario_key") or "").strip()
         clash = _name_clash(
@@ -3633,6 +3731,11 @@ def scenario_tools(
             # The actors write their pre-run conversations now, once, so every trial replays the same thread.
             args = await written(dict(args), world_root)
         async with admitting:
+            if reviewed is not None:
+                try:
+                    args = await asyncio.to_thread(reviewed.bind, args, kept, world_root)
+                except ReleaseError as exc:
+                    return _refuse(str(exc))
             return await admit(args, _refuse)
 
     def _round_out() -> list[str]:
@@ -3797,24 +3900,7 @@ def scenario_tools(
             short = _red_team_short(args, target.get("axes"), kept, cap())
             if short:
                 return _refuse(short)
-        # The default share is a minimum held for new scenarios; a share the person set is never
-        # refused for. A scenario already in the suite is never refused for it either, so editing one
-        # never changes what it tests.
         offered, kinds_offered, actor_ids = offered_parties() if with_actors else ([], 0, set())
-        short = (
-            ""
-            if target.get("actor_share") or any(one.name == same for one in kept)
-            else _call_actors_short(
-                {**args, "name": same},
-                kept,
-                cap(),
-                call_actor_share(),
-                offered,
-                actor_ids,
-            )
-        )
-        if short:
-            return _refuse(short, gate="actor_share")
         # Editing a scenario already in the suite never changes what it tests, so it is never refused for its kind.
         crowded_kind = (
             ""
@@ -3876,7 +3962,15 @@ def scenario_tools(
             kept=kept,
             simulator_prompt=simulator_prompt,
             hard_constraints=contract.hard_constraints,
-            allow_empty_solution=tool_free_target,
+            allow_empty_solution=tool_free_target or (
+                reviewed is not None
+                and SOURCE_FIXTURE in (args.get("fixture") or {})
+                and bool(args.get("sub_goals"))
+                and all(
+                    (goal := catalogue.named(name)) and goal.conversation_only()
+                    for name in args["sub_goals"]
+                )
+            ),
             persist=can_save,
             rename_on_collision=rename_on_collision,
             vocabulary=target.get("keywords"),
@@ -3890,6 +3984,7 @@ def scenario_tools(
             attached=attached,
             service_tools=_service_tools(contract),
             read_tools=_read_tools(contract),
+            case_key=reviewed is not None,
         )
         if not result.get("is_error"):
             exploration["since_submit"] = 0
@@ -4408,9 +4503,13 @@ def scenario_tools(
         share = call_actor_share()
         if offered:
             said += (
-                f". At least {at_least(share, cap())} of the {cap()} scenarios include an actor or a fault"
-                if share > 0
-                else ". No scenario includes an actor, as the person asked"
+                ". No scenario includes an actor, as the person asked"
+                if share <= 0
+                else f". {at_least(share, cap())} of the {cap()} scenarios include an actor or a fault, as the person asked"
+                if target.get("actor_share")
+                else f". Aim for about {at_least(share, cap())} of the {cap()} scenarios to include an actor or a fault, "
+                "each only where its situation has someone or something else; a scenario where the person is alone "
+                "stays alone, and no scenario is refused for the share"
             )
         if offered and share > 0 and kinds_offered > 1:
             said += (
@@ -4644,6 +4743,7 @@ def scenario_tools(
                     "Dropping every scenario needs everything=true. Do that only when the "
                     "person asked to start the suite over; otherwise drop scenarios by name."
                 )
+            discard_proofs(destination, {proof_key(one) for one in kept})
             kept.clear()
             return _ok(_EMPTIED)
         key = next((one.scenario_key for one in kept if one.name == name), "")
@@ -4651,6 +4751,7 @@ def scenario_tools(
         kept[:] = [one for one in kept if one.name != name]
         if len(kept) == before:
             return _err(f"no scenario called {name!r}")
+        discard_proofs(destination, {key})
         if not kept:
             return _ok(_EMPTIED)
         write_scenarios(kept, destination, catalogue)

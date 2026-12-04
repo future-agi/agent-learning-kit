@@ -126,9 +126,20 @@ def test_each_site_must_be_one_the_egress_allows():
     failure = _problem(metadata).failure
     assert failure.code == BROWSER_SITE_NOT_IN_EGRESS
     assert failure.details == {"sites": ["pay.other.com"]}
-    assert failure.message == "The run's egress doesn't allow these browser sites: pay.other.com."
-    metadata["browser_allowed_sites"] = ["shop.example.com", "pypi.org", "*.docs.example.com"]
-    assert allowed_sites(metadata) == ("shop.example.com", "pypi.org", "*.docs.example.com")
+    assert (
+        failure.message
+        == "The run's egress doesn't allow these browser sites: pay.other.com."
+    )
+    metadata["browser_allowed_sites"] = [
+        "shop.example.com",
+        "pypi.org",
+        "*.docs.example.com",
+    ]
+    assert allowed_sites(metadata) == (
+        "shop.example.com",
+        "pypi.org",
+        "*.docs.example.com",
+    )
 
 
 @pytest.mark.parametrize(
@@ -152,7 +163,9 @@ def test_each_site_must_be_one_the_egress_allows():
         ("*.example.com", ["", "*.", "  "], False),
     ],
 )
-def test_a_site_is_in_the_egress_when_an_entry_there_covers_it_as_the_firewall_reads_one(site, egress, covered):
+def test_a_site_is_in_the_egress_when_an_entry_there_covers_it_as_the_firewall_reads_one(
+    site, egress, covered
+):
     metadata = {"browser_allowed_sites": [site], "egress_allowed_hosts": egress}
     if covered:
         assert allowed_sites(metadata) == (site,)

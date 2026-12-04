@@ -245,7 +245,12 @@ class _Tab:
                     "returnByValue": True,
                 },
             )
-            state, text, *where = found["result"]["result"].get("value") or ["", "", "", ""]
+            state, text, *where = found["result"]["result"].get("value") or [
+                "",
+                "",
+                "",
+                "",
+            ]
             # Where the tab ended, for a failure's message: its address, its state and the start of its page.
             self.last = [*where[:1], state, *where[1:]]
             if (state == "complete" and text) or time.monotonic() >= deadline:
@@ -302,15 +307,19 @@ def test_the_browser_opens_its_site_and_refuses_another_which_is_logged_as_the_a
     before = len(log.rows())
 
     async def steps(page):
-        return await page.open("http://shop.test/cart"), await page.open(
-            "http://www.example.com/"
-        ), page.last
+        return (
+            await page.open("http://shop.test/cart"),
+            await page.open("http://www.example.com/"),
+            page.last,
+        )
 
     shop, other, where = _run(kit, steps)
     assert "page /cart" in shop
     # The proxy refuses with its own 403 page; Chromium as the hosted image pins it shows its own error page for it
     # instead (an older build shows the proxy's text). Either way the agent's page is not the site's.
-    assert "outside the test world" in other or where[:1] == ["chrome-error://chromewebdata/"], where
+    assert "outside the test world" in other or where[:1] == [
+        "chrome-error://chromewebdata/"
+    ], where
     hosts = [row["arguments"]["host"] for row in log.rows()[before:]]
     assert hosts.count("www.example.com") >= 1
     assert {row["arguments"]["via"] for row in log.rows()[before:]} == {"browser"}
@@ -365,7 +374,9 @@ def test_a_browser_no_client_holds_asks_for_nothing_on_its_own(short_dir) -> Non
         state_path=short_dir / "w0.json",
         launch=_launch,
         stop=_stop,
-        connect=lambda host, port: (_ for _ in ()).throw(OSError(f"no route to {host}")),
+        connect=lambda host, port: (_ for _ in ()).throw(
+            OSError(f"no route to {host}")
+        ),
     )
     kit.start()
     try:
@@ -375,9 +386,13 @@ def test_a_browser_no_client_holds_asks_for_nothing_on_its_own(short_dir) -> Non
     assert log.rows() == []
 
 
-def test_a_browser_under_a_work_folder_longer_than_a_socket_s_path_starts(tmp_path) -> None:
+def test_a_browser_under_a_work_folder_longer_than_a_socket_s_path_starts(
+    tmp_path,
+) -> None:
     # Chromium's socket goes under its temporary folder, which is the kit's own and short, whatever the work folder.
-    directory = tmp_path / ("a_long_work_folder_" * 6) / "worlds" / "w0" / ".kit-browser"
+    directory = (
+        tmp_path / ("a_long_work_folder_" * 6) / "worlds" / "w0" / ".kit-browser"
+    )
     assert len(str(directory)) > 107
     kit = KitBrowser(
         binary=BINARY,
@@ -387,7 +402,9 @@ def test_a_browser_under_a_work_folder_longer_than_a_socket_s_path_starts(tmp_pa
         state_path=tmp_path / "w0.json",
         launch=_launch,
         stop=_stop,
-        connect=lambda host, port: (_ for _ in ()).throw(OSError(f"no route to {host}")),
+        connect=lambda host, port: (_ for _ in ()).throw(
+            OSError(f"no route to {host}")
+        ),
     )
     try:
         kit.start()

@@ -274,7 +274,9 @@ class BrowserProxy(EgressProxy):
                 return socket.create_connection((address, port), timeout=left)
             except OSError as error:
                 failed = error
-        raise failed or OSError(f"{host} could not be reached in {_CONNECT_SECONDS} seconds")
+        raise failed or OSError(
+            f"{host} could not be reached in {_CONNECT_SECONDS} seconds"
+        )
 
     def refuse(self, host: str, method: str) -> None:
         if _housekeeping(host) or not self._running():
@@ -368,7 +370,10 @@ class DevToolsRelay:
 
     def _write(self) -> None:
         try:
-            _write_json(self.state_path, {"attached": self._attached, "requested": self._requested})
+            _write_json(
+                self.state_path,
+                {"attached": self._attached, "requested": self._requested},
+            )
         except OSError:
             logger.warning(
                 "browser: its state could not be written to %s", self.state_path
@@ -381,7 +386,9 @@ class DevToolsRelay:
             except OSError:
                 return
             if not self._slots.acquire(blocking=False):
-                logger.warning("browser: a DevTools client was turned away, the relay holds as many as it serves")
+                logger.warning(
+                    "browser: a DevTools client was turned away, the relay holds as many as it serves"
+                )
                 client.close()
                 continue
             threading.Thread(target=self._held, args=(client,), daemon=True).start()
@@ -405,9 +412,14 @@ class DevToolsRelay:
             client.close()
             return
         try:
-            upstream = socket.create_connection(("127.0.0.1", port), timeout=_CLIENT_SECONDS)
+            upstream = socket.create_connection(
+                ("127.0.0.1", port), timeout=_CLIENT_SECONDS
+            )
         except OSError:
-            logger.warning("browser: the relay could not reach the browser on its DevTools port %s", port)
+            logger.warning(
+                "browser: the relay could not reach the browser on its DevTools port %s",
+                port,
+            )
             client.close()
             return
         if first.startswith(b"GET /devtools/"):
@@ -475,7 +487,11 @@ class KitBrowser:
         self.relay = DevToolsRelay(state_path)
         try:
             self.proxy = BrowserProxy(
-                sites, log, running=self.relay.running, used=self.relay.used, connect=connect
+                sites,
+                log,
+                running=self.relay.running,
+                used=self.relay.used,
+                connect=connect,
             )
         except BaseException:
             self.relay.close()
@@ -511,7 +527,10 @@ class KitBrowser:
             try:
                 shutil.rmtree(self.directory)
             except OSError:
-                logger.warning("browser: the last profile under %s could not be removed", self.directory)
+                logger.warning(
+                    "browser: the last profile under %s could not be removed",
+                    self.directory,
+                )
         profile = self.directory / f"p{uuid.uuid4().hex[:8]}"
         profile.mkdir(parents=True)
         # Under per-user isolation the harness's umask keeps this folder to itself, yet the browser runs as the
@@ -552,7 +571,10 @@ class KitBrowser:
                 except FileNotFoundError:
                     pass
                 except OSError:
-                    logger.warning("browser: its temporary folder %s could not be removed", temporary)
+                    logger.warning(
+                        "browser: its temporary folder %s could not be removed",
+                        temporary,
+                    )
 
     def close(self) -> None:
         try:

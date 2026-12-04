@@ -45,7 +45,9 @@ def read_browser_allowed_sites(work_directory: Path) -> tuple[str, ...] | None:
 def _browser_unknown(reason: str) -> ProcessRuntimeError:
     from .process_runtime import ProcessRuntimeError
 
-    return ProcessRuntimeError("browser", "spawn_failed", reason, domain=FailureDomain.INFRASTRUCTURE)
+    return ProcessRuntimeError(
+        "browser", "spawn_failed", reason, domain=FailureDomain.INFRASTRUCTURE
+    )
 
 
 # The world's folder for the kit's browser. A leading dot is outside the process-name pattern, so no world process
@@ -68,13 +70,23 @@ def contract_needs_browser(bundle_dir: Path | None) -> bool:
     except ValidationError as problem:
         # Taken for no browser, so the trial will say none was started; the cause is here. The contract is the
         # customer's text, so the log names the fields that failed, never what they hold.
-        fields = [".".join(str(part) for part in one["loc"]) for one in problem.errors(include_input=False)]
+        fields = [
+            ".".join(str(part) for part in one["loc"])
+            for one in problem.errors(include_input=False)
+        ]
         logger.warning(
-            "browser: the agent's contract at %s could not be read (%s at %s)", path, type(problem).__name__, fields
+            "browser: the agent's contract at %s could not be read (%s at %s)",
+            path,
+            type(problem).__name__,
+            fields,
         )
         return False
     except (OSError, ValueError) as problem:
-        logger.warning("browser: the agent's contract at %s could not be read (%s)", path, type(problem).__name__)
+        logger.warning(
+            "browser: the agent's contract at %s could not be read (%s)",
+            path,
+            type(problem).__name__,
+        )
         return False
     return "browser" in how_it_runs(contract).needs
 
@@ -110,7 +122,9 @@ def world_browser_environment(
             from .process_runtime import ProcessRuntimeError
 
             raise ProcessRuntimeError(
-                "browser", "spawn_failed", f"the environment's browser could not be made: {exc}",
+                "browser",
+                "spawn_failed",
+                f"the environment's browser could not be made: {exc}",
                 domain=FailureDomain.INFRASTRUCTURE,
             ) from exc
         context.browsers[world_index] = browser
@@ -120,7 +134,9 @@ def world_browser_environment(
         from .process_runtime import ProcessRuntimeError
 
         raise ProcessRuntimeError(
-            "browser", "spawn_failed", f"the environment's browser did not start: {exc}",
+            "browser",
+            "spawn_failed",
+            f"the environment's browser did not start: {exc}",
             domain=FailureDomain.INFRASTRUCTURE,
         ) from exc
     return browser.environment()
@@ -131,11 +147,17 @@ def kit_browser_factory(context: SpawnContext) -> Callable[[int, Any], Any]:
     with its profile in the world's scratch and its state where only the kit writes."""
     from .browser_record import BrowserRecorder
     from .kit_browser import KitBrowser, chromium_binary
-    from .process_runtime import _resolve_process_user, _terminate_and_wait, world_scratch_dir
+    from .process_runtime import (
+        _resolve_process_user,
+        _terminate_and_wait,
+        world_scratch_dir,
+    )
 
     binary = chromium_binary()
     if binary is None:
-        raise _browser_unknown("this image has no browser (alk-chromium) for a browser environment")
+        raise _browser_unknown(
+            "this image has no browser (alk-chromium) for a browser environment"
+        )
     user = _resolve_process_user(
         ProcessUser.SVC_AGENT,
         resolver=context.user_resolver,
@@ -151,8 +173,12 @@ def kit_browser_factory(context: SpawnContext) -> Callable[[int, Any], Any]:
         state = context.work_directory / "browser-state" / f"w{world_index}.json"
         state.parent.mkdir(parents=True, exist_ok=True)
 
-        def launch(argv: list[str], cwd: Path, env: dict[str, str], log_path: Path) -> Any:
-            return context.runner(argv, cwd=cwd, env=env, log_path=log_path, user=uid, group=gid)
+        def launch(
+            argv: list[str], cwd: Path, env: dict[str, str], log_path: Path
+        ) -> Any:
+            return context.runner(
+                argv, cwd=cwd, env=env, log_path=log_path, user=uid, group=gid
+            )
 
         def prepare(profile: Path) -> None:
             # The profile is the agent's, and so is the browser's log, which the runner hands to the user it starts
@@ -164,7 +190,9 @@ def kit_browser_factory(context: SpawnContext) -> Callable[[int, Any], Any]:
             binary=binary,
             sites=context.browser_allowed_sites or (),
             log=log,
-            directory=world_scratch_dir(context.work_directory, world_index, KIT_BROWSER_FOLDER),
+            directory=world_scratch_dir(
+                context.work_directory, world_index, KIT_BROWSER_FOLDER
+            ),
             state_path=state,
             launch=launch,
             stop=lambda handle: _terminate_and_wait(handle),
@@ -199,7 +227,11 @@ def stop_browser(context: SpawnContext, world_index: int) -> None:
     try:
         browser.stop()
     except Exception:  # noqa: BLE001 - the world is reset whatever its browser does
-        logger.warning("reset: the browser of world %s did not stop cleanly", world_index, exc_info=True)
+        logger.warning(
+            "reset: the browser of world %s did not stop cleanly",
+            world_index,
+            exc_info=True,
+        )
 
 
 def close_browsers(context: SpawnContext, world_index: int | None = None) -> None:
@@ -211,4 +243,8 @@ def close_browsers(context: SpawnContext, world_index: int | None = None) -> Non
         try:
             browser.close()
         except Exception:  # noqa: BLE001 - teardown reaches the end whatever one browser does
-            logger.warning("teardown: the browser of world %s did not close cleanly", index, exc_info=True)
+            logger.warning(
+                "teardown: the browser of world %s did not close cleanly",
+                index,
+                exc_info=True,
+            )

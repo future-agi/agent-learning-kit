@@ -34,6 +34,7 @@ from fastapi import (
     Form,
     Header,
     HTTPException,
+    Request,
     UploadFile,
     status,
 )
@@ -44,6 +45,7 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, m
 from fi.simulate.runtime.spec import SecretRef
 
 from ..providers.agent import _redact
+from ._links import agent_overview_path, legacy_run_path
 from .credentials import (
     CredentialManifest,
     CredentialRequirement,
@@ -130,7 +132,9 @@ class LocalSandboxRequest(BaseModel):
             sum(
                 bool(value)
                 for value in (
-                    self.source_path, self.source_id, self.github_repository,
+                    self.source_path,
+                    self.source_id,
+                    self.github_repository,
                     self.provider_only,
                 )
             )
@@ -1854,7 +1858,8 @@ class LocalSandbox:
             "adjustment_id": str(uuid.uuid4()),
             "client_request_id": request.client_request_id,
             "instruction": instruction,
-            "target_stage": request.target_stage or _adjustment_stage(response.status.stage.value),
+            "target_stage": request.target_stage
+            or _adjustment_stage(response.status.stage.value),
             "scenario_delta": request.scenario_delta,
             "status": "pending",
             "created_at": _now(),
@@ -2395,17 +2400,22 @@ def _stage_outputs(run_root: Path) -> list[dict[str, Any]]:
         run_test_id = str(platform.get("run_test_id") or "").strip()
         execution_id = str(platform.get("test_execution_id") or "").strip()
         if run_test_id:
-            url = (
-                f"/dashboard/simulate/test/{run_test_id}/{execution_id}"
-                if execution_id
-                else f"/dashboard/simulate/test/{run_test_id}/runs"
+            # platform.json is not trusted: only a UUID-shaped agent id becomes part of a link,
+            # and its stored "url" is never echoed.
+            agent_link = agent_overview_path(
+                str(platform.get("agent_definition_id") or "")
             )
+            url = agent_link or legacy_run_path(run_test_id, execution_id)
             outputs.append(
                 {
                     "id": "simulation",
                     "kind": "simulation",
                     "title": "Simulation results",
-                    "summary": "Open this run in the simulation view",
+                    "summary": (
+                        "Open the connected agent on the platform"
+                        if agent_link
+                        else "Open this run in the simulation view"
+                    ),
                     "data": {
                         "url": url,
                         "run_test_id": run_test_id,
@@ -2607,6 +2617,29 @@ def create_app(root: Path | None = None) -> FastAPI:
     @app.get("/health")
     async def health() -> dict[str, str]:
         return {"status": "ok", "provider": "local-process"}
+
+    @app.post(
+        "/v1/environment-sources",
+        dependencies=[Depends(_authorize)],
+    )
+    async def environment_sources(request: Request) -> JSONResponse:
+        from fi.alk.studio.environment_sources import (
+            MAX_REQUEST_BYTES,
+            execute_request,
+            request_too_large_response,
+        )
+
+        content_length = request.headers.get("content-length")
+        if content_length and content_length.isdecimal():
+            if int(content_length) > MAX_REQUEST_BYTES:
+                return JSONResponse(request_too_large_response())
+        payload = bytearray()
+        async for chunk in request.stream():
+            if len(payload) + len(chunk) > MAX_REQUEST_BYTES:
+                return JSONResponse(request_too_large_response())
+            payload.extend(chunk)
+        result = await asyncio.to_thread(execute_request, bytes(payload))
+        return JSONResponse(result)
 
     @app.post(
         "/v1/sources",

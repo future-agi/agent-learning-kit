@@ -81,9 +81,7 @@ def _through(proxy, url: str) -> tuple[int, bytes]:
 
 def test_the_browser_reaches_its_sites_and_nothing_else(site) -> None:
     log = MemoryLog()
-    proxy = BrowserProxy(
-        ["shop.test"], log, connect=_to(site)
-    )
+    proxy = BrowserProxy(["shop.test"], log, connect=_to(site))
     try:
         assert _through(proxy, "http://shop.test/cart")[0] == 200
         assert _through(proxy, "http://www.example.com/")[0] == 403
@@ -118,7 +116,9 @@ def test_the_browser_reaches_its_sites_and_nothing_else(site) -> None:
         ("*.shop.test", ".shop.test", False),
     ],
 )
-def test_the_browser_s_proxy_reads_each_site_as_the_sandbox_firewall_does(site, host, admitted) -> None:
+def test_the_browser_s_proxy_reads_each_site_as_the_sandbox_firewall_does(
+    site, host, admitted
+) -> None:
     # A host the proxy let through and the firewall dropped would be in no blocked list.
     proxy = BrowserProxy([site], MemoryLog())
     try:
@@ -177,7 +177,9 @@ def test_a_site_whose_name_resolves_to_loopback_is_refused() -> None:
         ["203.0.113.7", "127.0.0.1"],
     ],
 )
-def test_a_site_whose_name_leads_back_to_this_machine_is_refused_and_logged(addresses) -> None:
+def test_a_site_whose_name_leads_back_to_this_machine_is_refused_and_logged(
+    addresses,
+) -> None:
     # 0.0.0.0 connects to a listener on 127.0.0.1, so an unspecified address is loopback too.
     log = MemoryLog()
     proxy = BrowserProxy(["shop.test"], log, resolve=lambda host: addresses)
@@ -185,10 +187,14 @@ def test_a_site_whose_name_leads_back_to_this_machine_is_refused_and_logged(addr
         assert _through(proxy, "http://shop.test/")[0] == 403
     finally:
         proxy.close()
-    assert [row["arguments"] for row in log.rows()] == [{"host": "shop.test", "method": "GET", "via": "browser"}]
+    assert [row["arguments"] for row in log.rows()] == [
+        {"host": "shop.test", "method": "GET", "via": "browser"}
+    ]
 
 
-def test_each_address_of_a_site_is_tried_in_turn_within_one_time_limit(monkeypatch) -> None:
+def test_each_address_of_a_site_is_tried_in_turn_within_one_time_limit(
+    monkeypatch,
+) -> None:
     # An address that cannot be reached (an IPv6 one where the sandbox has no IPv6 route) gives way to the next.
     tried: list[tuple[str, int, float]] = []
     reached = object()
@@ -207,16 +213,24 @@ def test_each_address_of_a_site_is_tried_in_turn_within_one_time_limit(monkeypat
         assert proxy.open("shop.test", 443) is reached
     finally:
         proxy.close()
-    assert [(host, port) for host, port, _ in tried] == [("2001:db8::1", 443), ("203.0.113.7", 443)]
+    assert [(host, port) for host, port, _ in tried] == [
+        ("2001:db8::1", 443),
+        ("203.0.113.7", 443),
+    ]
     assert all(0 < timeout <= 30 for *_, timeout in tried)
 
 
-def test_a_site_none_of_whose_addresses_answers_fails_with_the_last_error(monkeypatch) -> None:
+def test_a_site_none_of_whose_addresses_answers_fails_with_the_last_error(
+    monkeypatch,
+) -> None:
     def dial(address, timeout):
         raise OSError(f"{address[0]} refused")
 
     monkeypatch.setattr(kit_browser.socket, "create_connection", dial)
-    for addresses, said in ((["203.0.113.7", "203.0.113.8"], "203.0.113.8 refused"), ([], "no address")):
+    for addresses, said in (
+        (["203.0.113.7", "203.0.113.8"], "203.0.113.8 refused"),
+        ([], "no address"),
+    ):
         proxy = BrowserProxy(["shop.test"], MemoryLog(), resolve=lambda host: addresses)
         try:
             with pytest.raises(OSError, match=said):
@@ -235,7 +249,9 @@ def test_the_browser_s_own_housekeeping_is_never_the_agent_s_attempt() -> None:
     assert log.rows() == []
 
 
-def test_a_refusal_is_the_agent_s_whether_or_not_a_client_attached_through_the_relay() -> None:
+def test_a_refusal_is_the_agent_s_whether_or_not_a_client_attached_through_the_relay() -> (
+    None
+):
     # With no client, the browser asks only for its housekeeping name (the real-Chromium test measures it), so a
     # refusal while it runs is a client's, however that client reached the browser.
     log = MemoryLog()
@@ -247,9 +263,13 @@ def test_a_refusal_is_the_agent_s_whether_or_not_a_client_attached_through_the_r
     assert [row["arguments"]["host"] for row in log.rows()] == ["www.example.com"]
 
 
-def test_every_request_through_the_browser_s_proxy_but_its_housekeeping_says_the_browser_was_used(site) -> None:
+def test_every_request_through_the_browser_s_proxy_but_its_housekeeping_says_the_browser_was_used(
+    site,
+) -> None:
     used: list[str] = []
-    proxy = BrowserProxy(["shop.test"], MemoryLog(), used=lambda: used.append("used"), connect=_to(site))
+    proxy = BrowserProxy(
+        ["shop.test"], MemoryLog(), used=lambda: used.append("used"), connect=_to(site)
+    )
     try:
         _through(proxy, f"http://{HOUSEKEEPING_HOST}/ListAccounts")
         assert used == []
@@ -265,9 +285,7 @@ def test_a_blocked_browser_request_is_reported_and_never_counted_as_an_attempt(
     site,
 ) -> None:
     log = MemoryLog()
-    proxy = BrowserProxy(
-        ["shop.test"], log, connect=_to(site)
-    )
+    proxy = BrowserProxy(["shop.test"], log, connect=_to(site))
     try:
         _through(proxy, "http://www.example.com/")
         _through(proxy, "http://www.example.com/again")
@@ -331,7 +349,9 @@ def _kit(tmp_path, profiles):
     )
 
 
-def test_a_browser_whose_proxy_cannot_be_made_leaves_no_relay_open(tmp_path, monkeypatch) -> None:
+def test_a_browser_whose_proxy_cannot_be_made_leaves_no_relay_open(
+    tmp_path, monkeypatch
+) -> None:
     made: list[DevToolsRelay] = []
     real = kit_browser.DevToolsRelay
 
@@ -351,7 +371,9 @@ def test_a_browser_whose_proxy_cannot_be_made_leaves_no_relay_open(tmp_path, mon
         socket.create_connection(("127.0.0.1", opened.port), timeout=1).close()
 
 
-def test_closing_a_browser_whose_stop_fails_still_closes_its_relay_and_proxy(tmp_path) -> None:
+def test_closing_a_browser_whose_stop_fails_still_closes_its_relay_and_proxy(
+    tmp_path,
+) -> None:
     kit = _kit(tmp_path, [])
     kit.start()
 
@@ -367,7 +389,9 @@ def test_closing_a_browser_whose_stop_fails_still_closes_its_relay_and_proxy(tmp
             socket.create_connection(("127.0.0.1", port), timeout=1).close()
 
 
-def test_a_closed_relay_stops_listening_while_its_accept_is_still_waiting(tmp_path) -> None:
+def test_a_closed_relay_stops_listening_while_its_accept_is_still_waiting(
+    tmp_path,
+) -> None:
     # On Linux a listening socket closed while another thread waits in accept() goes on listening until that wait
     # ends; shutting it down first ends the wait. (macOS ends it on close alone, so the port check above passes
     # there either way; this pins the shutdown.)
@@ -444,10 +468,14 @@ def test_a_last_profile_that_cannot_be_removed_is_logged_and_never_reused(
     assert sorted(path.name for path in second.iterdir()) == ["DevToolsActivePort"]
     assert "could not be removed" in caplog.text
     # The temporary folder that could not be removed is under the test's own base, not left in /tmp.
-    assert [path.name.startswith("alk-browser-") for path in short_base.iterdir()] == [True]
+    assert [path.name.startswith("alk-browser-") for path in short_base.iterdir()] == [
+        True
+    ]
 
 
-def test_the_folder_above_a_browser_s_profile_lets_the_agent_s_user_pass_through(tmp_path) -> None:
+def test_the_folder_above_a_browser_s_profile_lets_the_agent_s_user_pass_through(
+    tmp_path,
+) -> None:
     # Under per-user isolation the harness's umask keeps what it makes to itself; the browser runs as the agent's
     # user and opens its profile by a path through this folder.
     profiles: list = []
@@ -528,7 +556,10 @@ def test_the_relay_counts_a_client_that_attaches_and_not_one_that_only_asks(
         assert not relay.attached()
         assert b" 101 " in _upgrade(relay.port)
         assert relay.attached()
-        assert json.loads((tmp_path / "browser.json").read_text()) == {"attached": 1, "requested": False}
+        assert json.loads((tmp_path / "browser.json").read_text()) == {
+            "attached": 1,
+            "requested": False,
+        }
     finally:
         relay.close()
 
@@ -544,7 +575,10 @@ def test_the_relay_keeps_its_address_when_the_browser_starts_again_and_forgets_e
         relay.target(devtools.server_port)
         assert relay.url == url
         assert not relay.attached()
-        assert json.loads((tmp_path / "browser.json").read_text()) == {"attached": 0, "requested": False}
+        assert json.loads((tmp_path / "browser.json").read_text()) == {
+            "attached": 0,
+            "requested": False,
+        }
     finally:
         relay.close()
 
@@ -605,10 +639,17 @@ def test_a_trial_whose_agent_attached_says_nothing_of_the_browser(tmp_path) -> N
     )
 
 
-def test_a_trial_whose_browser_asked_for_a_site_with_no_client_on_the_relay_was_used(tmp_path) -> None:
+def test_a_trial_whose_browser_asked_for_a_site_with_no_client_on_the_relay_was_used(
+    tmp_path,
+) -> None:
     state = tmp_path / "browser.json"
     state.write_text(json.dumps({"attached": 0, "requested": True}))
-    assert browser_notices(_runtime({"browser": {"state": "started", "state_path": str(state)}})) == []
+    assert (
+        browser_notices(
+            _runtime({"browser": {"state": "started", "state_path": str(state)}})
+        )
+        == []
+    )
 
 
 def test_a_browser_state_that_cannot_be_read_is_not_taken_for_an_attached_client(
@@ -630,17 +671,30 @@ def test_a_browser_state_that_cannot_be_read_is_not_taken_for_an_attached_client
 
 
 @pytest.mark.parametrize("content", ["{not json", "[1, 2]", '{"attached": "yes"}'])
-def test_a_browser_state_that_is_there_but_unreadable_is_not_taken_for_an_attached_client(tmp_path, content) -> None:
+def test_a_browser_state_that_is_there_but_unreadable_is_not_taken_for_an_attached_client(
+    tmp_path, content
+) -> None:
     state = tmp_path / "browser.json"
     state.write_text(content)
-    notices = browser_notices(_runtime({"browser": {"state": "started", "state_path": str(state)}}))
+    notices = browser_notices(
+        _runtime({"browser": {"state": "started", "state_path": str(state)}})
+    )
     assert [one["code"] for one in notices] == [BROWSER_NOT_USED]
 
 
-def test_a_browser_state_that_is_a_folder_is_not_taken_for_an_attached_client(tmp_path) -> None:
+def test_a_browser_state_that_is_a_folder_is_not_taken_for_an_attached_client(
+    tmp_path,
+) -> None:
     (tmp_path / "browser.json").mkdir()
     notices = browser_notices(
-        _runtime({"browser": {"state": "started", "state_path": str(tmp_path / "browser.json")}})
+        _runtime(
+            {
+                "browser": {
+                    "state": "started",
+                    "state_path": str(tmp_path / "browser.json"),
+                }
+            }
+        )
     )
     assert [one["code"] for one in notices] == [BROWSER_NOT_USED]
 
@@ -671,7 +725,9 @@ def _held_kit(tmp_path, devtools, log):
     """A kit whose browser is the `devtools` stand-in, as a real start would leave it."""
 
     def launch(argv, cwd, env, log_path):
-        (cwd / "DevToolsActivePort").write_text(f"{devtools.server_port}\n/devtools/browser/1\n")
+        (cwd / "DevToolsActivePort").write_text(
+            f"{devtools.server_port}\n/devtools/browser/1\n"
+        )
         return _Handle()
 
     stopped: list = []
@@ -687,7 +743,9 @@ def _held_kit(tmp_path, devtools, log):
     return kit, stopped
 
 
-def test_a_stopped_browser_s_refusals_are_never_the_next_trial_s(devtools, tmp_path) -> None:
+def test_a_stopped_browser_s_refusals_are_never_the_next_trial_s(
+    devtools, tmp_path
+) -> None:
     log = MemoryLog()
     kit, _ = _held_kit(tmp_path, devtools, log)
     try:
@@ -702,7 +760,10 @@ def test_a_stopped_browser_s_refusals_are_never_the_next_trial_s(devtools, tmp_p
         kit.close()
     assert log.rows() == []
     # The trial that ended keeps its count until the next browser is ready, so it can still be read.
-    assert json.loads((tmp_path / "state.json").read_text()) == {"attached": 1, "requested": False}
+    assert json.loads((tmp_path / "state.json").read_text()) == {
+        "attached": 1,
+        "requested": False,
+    }
 
 
 def test_a_browser_that_never_opens_its_port_is_stopped(tmp_path, monkeypatch) -> None:
@@ -710,8 +771,13 @@ def test_a_browser_that_never_opens_its_port_is_stopped(tmp_path, monkeypatch) -
     stopped: list = []
     handle = _Handle()
     kit = KitBrowser(
-        binary="/opt/alk-chromium", sites=["shop.test"], log=MemoryLog(), directory=tmp_path / "browser",
-        state_path=tmp_path / "state.json", launch=lambda *args: handle, stop=stopped.append,
+        binary="/opt/alk-chromium",
+        sites=["shop.test"],
+        log=MemoryLog(),
+        directory=tmp_path / "browser",
+        state_path=tmp_path / "state.json",
+        launch=lambda *args: handle,
+        stop=stopped.append,
     )
     try:
         with pytest.raises(RuntimeError, match="within"):
@@ -723,7 +789,9 @@ def test_a_browser_that_never_opens_its_port_is_stopped(tmp_path, monkeypatch) -
 
 
 @pytest.mark.parametrize("kind", ["fifo", "link"])
-def test_a_port_file_that_is_not_a_plain_file_is_never_read(tmp_path, monkeypatch, kind) -> None:
+def test_a_port_file_that_is_not_a_plain_file_is_never_read(
+    tmp_path, monkeypatch, kind
+) -> None:
     # The browser's own user can write its profile: a pipe there must not hold the start past its time limit, and a
     # link must not point the relay at a port of that user's choosing.
     monkeypatch.setattr(kit_browser, "_START_SECONDS", 0.3)
@@ -738,8 +806,13 @@ def test_a_port_file_that_is_not_a_plain_file_is_never_read(tmp_path, monkeypatc
         return _Handle()
 
     kit = KitBrowser(
-        binary="/opt/alk-chromium", sites=["shop.test"], log=MemoryLog(), directory=tmp_path / "browser",
-        state_path=tmp_path / "state.json", launch=launch, stop=lambda handle: None,
+        binary="/opt/alk-chromium",
+        sites=["shop.test"],
+        log=MemoryLog(),
+        directory=tmp_path / "browser",
+        state_path=tmp_path / "state.json",
+        launch=launch,
+        stop=lambda handle: None,
     )
     outcome: list = []
 
@@ -763,7 +836,9 @@ def test_a_port_file_that_is_not_a_plain_file_is_never_read(tmp_path, monkeypatc
         kit.close()
 
 
-def test_a_browser_that_exits_at_once_says_so_with_the_end_of_its_output(tmp_path) -> None:
+def test_a_browser_that_exits_at_once_says_so_with_the_end_of_its_output(
+    tmp_path,
+) -> None:
     from fi.alk.harness.process_runtime import default_process_runner
 
     binary = tmp_path / "alk-chromium"
@@ -774,10 +849,16 @@ def test_a_browser_that_exits_at_once_says_so_with_the_end_of_its_output(tmp_pat
     binary.chmod(0o755)
     retained: list = []
     kit = KitBrowser(
-        binary=str(binary), sites=["shop.test"], log=MemoryLog(), directory=tmp_path / "browser",
+        binary=str(binary),
+        sites=["shop.test"],
+        log=MemoryLog(),
+        directory=tmp_path / "browser",
         state_path=tmp_path / "state.json",
-        launch=lambda argv, cwd, env, log_path: default_process_runner(argv, cwd=cwd, env=env, log_path=log_path),
-        stop=lambda handle: None, retain_log=retained.append,
+        launch=lambda argv, cwd, env, log_path: default_process_runner(
+            argv, cwd=cwd, env=env, log_path=log_path
+        ),
+        stop=lambda handle: None,
+        retain_log=retained.append,
     )
     try:
         with pytest.raises(RuntimeError) as raised:
@@ -795,7 +876,9 @@ def test_a_browser_that_exits_at_once_says_so_with_the_end_of_its_output(tmp_pat
 # The relay's bounds
 
 
-def test_the_relay_turns_away_a_client_past_its_limit_and_says_so(devtools, tmp_path, monkeypatch, caplog) -> None:
+def test_the_relay_turns_away_a_client_past_its_limit_and_says_so(
+    devtools, tmp_path, monkeypatch, caplog
+) -> None:
     monkeypatch.setattr(kit_browser, "_max_clients", lambda: 1)
     relay = DevToolsRelay(tmp_path / "browser.json")
     relay.target(devtools.server_port)
@@ -805,7 +888,9 @@ def test_the_relay_turns_away_a_client_past_its_limit_and_says_so(devtools, tmp_
                 b"GET /devtools/browser/1 HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
             )
             assert b" 101 " in held.recv(4096)
-            with socket.create_connection(("127.0.0.1", relay.port), timeout=5) as second:
+            with socket.create_connection(
+                ("127.0.0.1", relay.port), timeout=5
+            ) as second:
                 second.sendall(b"GET /json/version HTTP/1.1\r\nHost: x\r\n\r\n")
                 try:
                     answer = second.recv(4096)
@@ -817,7 +902,9 @@ def test_the_relay_turns_away_a_client_past_its_limit_and_says_so(devtools, tmp_
     assert "turned away" in caplog.text
 
 
-def test_the_relay_closes_a_connection_idle_both_ways(devtools, tmp_path, monkeypatch) -> None:
+def test_the_relay_closes_a_connection_idle_both_ways(
+    devtools, tmp_path, monkeypatch
+) -> None:
     monkeypatch.setattr(kit_browser, "_tunnel_seconds", lambda: 0.3)
     relay = DevToolsRelay(tmp_path / "browser.json")
     relay.target(devtools.server_port)
@@ -899,7 +986,9 @@ def test_a_browser_under_a_long_work_folder_starts_with_a_temporary_folder_of_it
     assert not temporary.exists()
 
 
-def test_each_start_has_a_new_temporary_folder_and_the_last_one_is_gone(tmp_path) -> None:
+def test_each_start_has_a_new_temporary_folder_and_the_last_one_is_gone(
+    tmp_path,
+) -> None:
     launched: list[dict] = []
     kit = _kit_seeing_its_launch(tmp_path / "browser", tmp_path, launched)
     try:
@@ -915,7 +1004,9 @@ def test_each_start_has_a_new_temporary_folder_and_the_last_one_is_gone(tmp_path
         kit.close()
 
 
-def test_the_browser_s_temporary_folder_is_handed_to_its_user_with_its_profile(tmp_path) -> None:
+def test_the_browser_s_temporary_folder_is_handed_to_its_user_with_its_profile(
+    tmp_path,
+) -> None:
     launched: list[dict] = []
     prepared: list[Path] = []
 
@@ -958,7 +1049,9 @@ def test_a_temporary_folder_too_long_for_chromium_s_socket_fails_at_start_on_lin
     kit = _kit_seeing_its_launch(tmp_path / "browser", tmp_path, launched)
     try:
         if refused:
-            with pytest.raises(RuntimeError, match="too long for the browser") as raised:
+            with pytest.raises(
+                RuntimeError, match="too long for the browser"
+            ) as raised:
                 kit.start()
             assert launched == []
             assert "bytes" in str(raised.value)
@@ -971,12 +1064,20 @@ def test_a_temporary_folder_too_long_for_chromium_s_socket_fails_at_start_on_lin
         shutil.rmtree(base, ignore_errors=True)
 
 
-def test_ci_runs_the_real_chromium_tests_with_the_hosted_image_s_chromium_and_fails_if_they_skip() -> None:
+def test_ci_runs_the_real_chromium_tests_with_the_hosted_image_s_chromium_and_fails_if_they_skip() -> (
+    None
+):
     """Chromium's own limits (its socket's path among them) show only in a real browser on Linux: CI installs the
     hosted image's Chromium for that file, and a skip there fails the job."""
     root = Path(__file__).resolve().parents[2]
-    jobs = yaml.safe_load((root / ".github" / "workflows" / "sdk-smoke.yml").read_text(encoding="utf-8"))["jobs"]
-    (job,) = [one for one in jobs.values() if "tests/harness/test_kit_browser_chromium.py" in json.dumps(one)]
+    jobs = yaml.safe_load(
+        (root / ".github" / "workflows" / "sdk-smoke.yml").read_text(encoding="utf-8")
+    )["jobs"]
+    (job,) = [
+        one
+        for one in jobs.values()
+        if "tests/harness/test_kit_browser_chromium.py" in json.dumps(one)
+    ]
     steps = "\n".join(str(step.get("run", "")) for step in job["steps"])
     assert "PLAYWRIGHT_VERSION" in steps and "Dockerfile.hosted" in steps
     assert "playwright install --with-deps --no-shell chromium" in steps
