@@ -4,6 +4,25 @@ All notable release changes for Agent Learning Kit are tracked here.
 
 ## Unreleased
 
+- `Protect.protect` reports a check that did not run as `"failed"` with a `refusals` entry instead of `"passed"`:
+  a rule check that times out, runs out of the time budget (`timeout=0` included), raises, or gets no readable
+  verdict. New refusal codes: `timeout`, `budget_exhausted`, `no_verdict`, `check_error`, `transport` and
+  `invalid_input`. The input is echoed in `messages` only on a real pass. With `use_flash=True`, every input in a
+  list is checked, a flash request error or rejected input returns a `"failed"` result instead of raising, a
+  missing or unrecognised verdict is `"failed"` instead of `"error"`, `timeout=0` returns `budget_exhausted`
+  without a request, and a server refusal keeps the server's code (for example a 402 or 429 limit) instead of
+  `transport`, as without flash. A 408 response is `transport`. A server refusal is not retried (a failed request or
+  5xx still is), and without flash Protect returns on it without waiting for rules still running, so it is reported
+  as a refusal within the default `GuardrailsConfig` timeout. A rule, and a flash check, reads every evaluation
+  entry: any `"Failed"` (or flash `0.0`) fails it, any other entry that is not `"Passed"` (or flash `1.0`),
+  including one that is not an object or an `evaluations` value that is empty or null, is `no_verdict`.
+  `TuringBackend` maps a check that did not run to an `error` result, also next to the categories of rules that
+  failed or were refused in the same call (a rule left unfinished when the call stopped included). Input
+  that Protect rejects (`invalid_input`, such as a `data:text/plain` URI or a GitHub, Drive, Dropbox or OneDrive
+  preview link) and a server refusal (for example a 401, 402, 403 or 429, with or without flash)
+  are reported as category `"refused"`, which always blocks, even with `fail_open=True`. A real `"Failed"` verdict
+  is still reported as `harmful_content` or its rule's category. A 4xx response without a usable code is a server
+  refusal with code `rejected` (it can be the input itself being refused), never a check that did not run.
 - Guardrails now block where they used to pass. With `fail_open=False` (the default), `Guardrails` blocks on any
   backend or scanner error, timeout or empty result, even when other checks pass; before, an error only blocked
   when every check had failed. A scanner that raises now blocks (`ScannerPipeline` takes a new `fail_open`
