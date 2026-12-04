@@ -314,18 +314,22 @@ class _Episode:
         self.tool = tool
         self.userdata = held.get("userdata", _UNSET)
         self.attributes: dict[str, dict[str, Any]] = dict(held.get("attributes") or {})
+        # Each class a factory built this episode, with what its constructor was given (`agent_instance`).
+        self.made: dict[str, tuple[tuple[Any, ...], dict[str, Any]]] = dict(held.get("made") or {})
         self.instances: dict[str, Any] = {}
         # The userdata type the constructed classes' tools declare, for a context annotated without one.
         self.kind: type | None = None
         self.used = bool(held)
 
     def build(self, kind: type, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
-        key = f"{kind.__module__}.{kind.__qualname__}"
+        key = _key(kind)
         if key not in self.instances:
             self.kind = self.kind or _userdata_type(kind)
             instance = kind(*args, **self._constructor_arguments(kind, args, kwargs))
             instance.__dict__.update(self.attributes.get(key, {}))
             self.instances[key], self.used = instance, True
+            if (args or kwargs) and _pickles((args, kwargs)):
+                self.made[key] = (args, kwargs)
         return self.instances[key]
 
     def _constructor_arguments(self, kind: type, args: tuple[Any, ...], kwargs: dict[str, Any]) -> dict[str, Any]:
@@ -367,7 +371,7 @@ class _Episode:
         attributes = dict(self.attributes)
         for key, instance in self.instances.items():
             attributes[key] = {name: value for name, value in vars(instance).items() if _pickles(value)}
-        held: dict[str, Any] = {"attributes": attributes}
+        held: dict[str, Any] = {"attributes": attributes, "made": self.made}
         if self.userdata is not _UNSET:
             held["userdata"] = self.userdata
         try:
@@ -380,6 +384,27 @@ class _Episode:
 
 # The episode of the handler running now on this thread (`run_handler`); None outside one.
 _EPISODE: contextvars.ContextVar[_Episode | None] = contextvars.ContextVar("alk_episode", default=None)
+
+
+def _key(kind: type) -> str:
+    return f"{kind.__module__}.{kind.__qualname__}"
+
+
+def agent_instance(kind: Any, factory: Any) -> Any:
+    """The object a construct handler calls a tool on, from the builder's factory: the steps the agent's entrypoint takes
+    before its session starts, returning the agent, or the agent and the userdata its session is given. The steps run
+    once per episode: a later call builds the class again from the arguments its constructor was given then (they ride
+    in the world's session), so a session the factory opened with the agent's tools service is opened once. Arguments
+    that do not pickle cannot ride: the factory then runs again on each call."""
+    episode = _EPISODE.get()
+    if isinstance(kind, _Constructed) and episode is not None and (held := episode.made.get(_key(kind._kind))):
+        return episode.build(kind._kind, *held)
+    built = settled(factory())
+    if isinstance(built, tuple) and len(built) == 2:
+        built, userdata = built
+        if episode is not None:
+            episode.userdata, episode.used = userdata, True
+    return built
 
 
 class _Constructed:
