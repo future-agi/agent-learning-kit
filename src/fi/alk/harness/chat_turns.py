@@ -75,8 +75,10 @@ def _tool_call_payload(
         raw_id = str(
             runtime_ids.get("call_id") or runtime_ids.get("tool_call_id") or ""
         ).strip()
-    call_id = (raw_id or f"call-{turn}-{index}")[:128]
-    tool_name = (str(getattr(call, "name", "") or "").strip() or "tool")[:255]
+    call_id = _mask_local_text(raw_id or f"call-{turn}-{index}", secret_values)
+    tool_name = _mask_local_text(
+        str(getattr(call, "name", "") or "").strip() or "tool", secret_values
+    )
     ok = getattr(call, "ok", True)
     refused = bool(getattr(call, "refused", False))
     error = str(getattr(call, "error", "") or "").strip()

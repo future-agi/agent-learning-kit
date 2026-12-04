@@ -721,12 +721,12 @@ def test_hundred_tool_calls_with_secrets_crossing_preview_and_arbitrary_length_b
 
     hundred_calls = [
         Call(
-            name="tool_0",
+            name=("n" * 245) + short_secret,
             arguments={},
             # Crosses the former 419-char preview_bound while staying under 500 chars and 32 KB total.
             result=("p" * 410) + short_secret,
             ok=True,
-            runtime_ids={"call_id": "c-0"},
+            runtime_ids={"call_id": ("i" * 120) + short_secret},
         ),
         Call(
             name="tool_1",
@@ -752,6 +752,7 @@ def test_hundred_tool_calls_with_secrets_crossing_preview_and_arbitrary_length_b
         emitter = ChatTurnEmitter(
             scenario_key="hundred-calls-secret__t1",
             emit=adapter.scenario_turn,
+            agent_name=("a" * 112) + short_secret,
             secret_values=(),
             world_calls=hundred_calls,
             monotonic_clock=clock,
@@ -773,6 +774,13 @@ def test_hundred_tool_calls_with_secrets_crossing_preview_and_arbitrary_length_b
     payload = records[0]
     assert len(payload["tool_calls"]) == 100
     assert len(ob.canonical_bytes(payload)) <= ob.EVENT_PAYLOAD_MAX_BYTES
+
+    assert "TOOLSECR" not in payload["participant"]
+    assert payload["participant"] == ("a" * 112) + "***"
+    assert "TOOLSECR" not in payload["tool_calls"][0]["id"]
+    assert payload["tool_calls"][0]["id"] == ("i" * 120) + "***"
+    assert "TOOLSECR" not in payload["tool_calls"][0]["name"]
+    assert payload["tool_calls"][0]["name"] == ("n" * 245) + "***"
 
     preview_0 = payload["tool_calls"][0]["result_preview"]
     assert "TOOLSECR" not in preview_0

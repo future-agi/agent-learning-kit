@@ -2127,12 +2127,37 @@ class OutboundAdapter:
                     scrubbed_calls.append(entry)
                     continue
                 updated = dict(entry)
+                if isinstance(updated.get("id"), str):
+                    cleaned_id = scrub_and_bound(
+                        updated["id"], 128 + 256, track_truncation=False
+                    )
+                    updated["id"] = ob.redact_outbound_text(cleaned_id)[:128] or "call"
+                if isinstance(updated.get("name"), str):
+                    cleaned_name = scrub_and_bound(
+                        updated["name"], 255 + 256, track_truncation=False
+                    )
+                    updated["name"] = ob.redact_outbound_text(cleaned_name)[:255] or "tool"
                 for key in ("args_preview", "result_preview"):
                     updated[key] = scrub_and_bound(
                         updated.get(key), preview_bound, track_truncation=True
                     )
                 scrubbed_calls.append(updated)
             result["tool_calls"] = scrubbed_calls
+        handoff = result.get("handoff")
+        if isinstance(handoff, dict):
+            updated_handoff = dict(handoff)
+            for key in ("from", "to"):
+                if isinstance(updated_handoff.get(key), str):
+                    cleaned_party = scrub_and_bound(
+                        updated_handoff[key], participant_bound, track_truncation=False
+                    )
+                    updated_handoff[key] = (
+                        ob.redact_outbound_text(cleaned_party)[
+                            : ob.SCENARIO_TURN_PARTICIPANT_MAX_CHARS
+                        ]
+                        or "unknown"
+                    )
+            result["handoff"] = updated_handoff
         if has_bool_truncated and was_truncated:
             result["truncated"] = True
         return result
