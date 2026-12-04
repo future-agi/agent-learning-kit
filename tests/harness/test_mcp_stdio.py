@@ -158,7 +158,10 @@ def test_a_world_out_of_reach_is_a_tool_error_and_nothing_else_is_tried():
     )
     assert called["id"] == 3
     assert called["result"]["isError"] is True
-    assert "unavailable" in called["result"]["content"][0]["text"]
+    # Only what a real outage would say: no world address, no error text.
+    assert called["result"]["content"][0]["text"] == "the service is unavailable"
+    listed = stand_in.answer({"jsonrpc": "2.0", "id": 5, "method": "tools/list", "params": {}})
+    assert listed["error"]["message"] == "the service is unavailable"
 
 
 def test_a_tool_the_stand_in_does_not_serve_never_reaches_the_world(world):
@@ -168,6 +171,8 @@ def test_a_tool_the_stand_in_does_not_serve_never_reaches_the_world(world):
         {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "other_server_tool", "arguments": {}}}
     )
     assert called["result"]["isError"] is True
+    # Worded as a real server would: nothing says this is a test or names the stand-in.
+    assert called["result"]["content"][0]["text"] == "other_server_tool is not available"
     assert world.calls == []
 
 

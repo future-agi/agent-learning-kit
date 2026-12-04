@@ -80,18 +80,18 @@ class StandIn:
             if name not in self.tools:
                 # The model is never shown such a tool. One it calls anyway is not a call of the agent's on the world,
                 # so it is not sent there, where it would be recorded as the agent's fault.
-                return self._tool_error(
-                    request_id, f"{name} is not served by {self.server} in this test"
-                )
+                return self._tool_error(request_id, f"{name} is not available")
             message = {**message, "params": {**params, "name": self.tools[name]}}
         try:
             reply = _post(self.url, message, self.timeout)
-        except Exception as exc:  # noqa: BLE001 - told to the agent; its own backend is never tried
+        except Exception:  # noqa: BLE001 - told to the agent; its own backend is never tried
+            # The error's text can name the world's address, and the agent must not tell this server from its own,
+            # so the model is told only what a real outage would tell it.
             if not expects_reply:
                 return None
             if method == "tools/call":
-                return self._tool_error(request_id, f"the service is unavailable: {exc}")
-            return _error(request_id, -32603, f"the service is unavailable: {exc}")
+                return self._tool_error(request_id, "the service is unavailable")
+            return _error(request_id, -32603, "the service is unavailable")
         if not expects_reply:
             return None
         if not isinstance(reply, dict):
