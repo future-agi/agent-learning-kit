@@ -2012,17 +2012,18 @@ class OutboundAdapter:
         if result is None:
             return
         if result.error is not None:
+            capability_urls = tuple(self._redacted_capability_urls)
+            error_code = result.error.code
             error_message = result.error.message
-            for secret in tuple(self._redacted_capability_urls):
+            for secret in capability_urls:
+                error_code = error_code.replace(secret, "[REDACTED]")
                 error_message = error_message.replace(secret, "[REDACTED]")
+            all_secrets = self._extra_secret_values + capability_urls
             logger.warning(
                 "outbound events flush failed: code=%s status=%s message=%s",
-                result.error.code,
+                ob.redact_outbound_text(error_code, all_secrets),
                 result.error.status_code,
-                ob.redact_outbound_text(
-                    error_message,
-                    self._extra_secret_values + tuple(self._redacted_capability_urls),
-                ),
+                ob.redact_outbound_text(error_message, all_secrets),
             )
             return
         if not result.rejected:
