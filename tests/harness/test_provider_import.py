@@ -1246,3 +1246,51 @@ def test_a_provider_404_still_counts_as_deleted(monkeypatch: pytest.MonkeyPatch)
 
     assert sent == ["https://api.vapi.ai/assistant/a1"]
     assert slept == []
+
+
+def test_the_reading_lists_a_vapi_action_as_the_provider_names_it():
+    """Connect-only runs and legacy imports leave a Vapi transfer or SMS action native, so
+    the agent calls it by the provider's name; the reading lists that name, and keeps the
+    name per-tool admission gives the replacement as ``admitted_as``."""
+    from fi.alk.harness.provider_tools import provider_tools
+
+    transfer = {
+        "type": "transferCall",
+        "destinations": [{"type": "number", "number": "+14155550199"}],
+    }
+    sms = {"type": "sms", "metadata": {"from": "+14155550100"}}
+    named = {**transfer, "function": {"name": "front_desk"}}
+    for tool, reported in ((transfer, "transferCall"), (sms, "sms"), (named, "front_desk")):
+        profile = {"provider": "vapi", "model": {"tools": [tool]}, "reusable_tools": []}
+
+        [listed] = provider_tools(profile)
+
+        assert listed["name"] == reported
+        assert listed["type"] == tool["type"]
+        assert listed["admitted_as"] == provider_import._vapi_tool_admission(tool).name
+
+
+def test_two_vapi_transfers_keep_their_own_names_and_destinations():
+    from fi.alk.harness.provider_tools import provider_tools
+
+    to_sales = {
+        "type": "transferCall",
+        "function": {"name": "to_sales"},
+        "destinations": [{"type": "number", "number": "+14155550101"}],
+    }
+    to_billing = {
+        "type": "transferCall",
+        "function": {"name": "to_billing"},
+        "destinations": [{"type": "number", "number": "+14155550102"}],
+    }
+    profile = {
+        "provider": "vapi",
+        "model": {"tools": [to_sales, to_billing]},
+        "reusable_tools": [],
+    }
+
+    listed = {tool["name"]: tool for tool in provider_tools(profile)}
+
+    assert list(listed) == ["to_sales", "to_billing"]
+    assert listed["to_sales"]["destinations"] == to_sales["destinations"]
+    assert listed["to_billing"]["destinations"] == to_billing["destinations"]
