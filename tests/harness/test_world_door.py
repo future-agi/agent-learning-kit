@@ -1675,3 +1675,27 @@ def test_the_agent_s_tools_server_not_answering_is_its_world_graded_never_our_fa
 
     assert (outcome.outcome, outcome.refusal_code) == ("faulted", UPSTREAM_UNREACHABLE)
     assert not world_failed(door.events()[-1])
+
+
+def test_a_fronted_tool_built_by_its_factory_plays_through_the_agent_s_handler_not_its_route():
+    """Alderway's get_next_question calls /next_question with the session id the agent's entrypoint opened: the
+    proxy fronts it as a service tool, but the trainer's arguments alone never carry that id, so it runs as the
+    agent's method, built by the builder's factory. A route with no factory behind it stays the service's."""
+    from fi.alk.harness.chat_call_runner import service_actions
+
+    contract = SimpleNamespace(
+        tool_entrypoints=[
+            {"tool": "get_deal", "mode": "service", "service": "tools-api", "endpoint": "crm/get_deal"},
+            {
+                "tool": "get_next_question",
+                "mode": "service",
+                "service": "tools-api",
+                "endpoint": "next_question",
+                "module": "agent.intake_agent",
+                "callable": "IntakeAgent.get_next_question",
+                "factory": "client = ToolsClient(URL)\nreturn IntakeAgent(state, client, {})",
+            },
+        ]
+    )
+
+    assert service_actions(contract) == {"crm.get_deal"}
