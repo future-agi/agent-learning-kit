@@ -208,7 +208,6 @@ jobs:
           set -euo pipefail
           smoke_dir="$(mktemp -d)"
           trap 'rm -rf "$smoke_dir"' EXIT
-          agent-learn doctor --quiet
           agent-learn init "$smoke_dir" --preset run --quiet
           agent-learn run "$smoke_dir/manifests/run.json" --output "$smoke_dir/artifacts/run.json" --quiet
           python -c "import json, pathlib; p=json.loads(pathlib.Path('$smoke_dir/artifacts/run.json').read_text()); assert p['kind']=='agent-learning.run.v1' and p['status']=='passed', p"

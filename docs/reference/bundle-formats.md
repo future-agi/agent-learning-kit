@@ -28,7 +28,7 @@ and manifest validation rejects secret-shaped fields (`_reject_secret_values`).
 
 | Schema ID | Written by | Structure | Accepted by `--on platform`? | Source |
 | --- | --- | --- | --- | --- |
-| `futureagi.environment-bundle.v1` | `export_session_bundle()` called from `agent-learn harness build` (and the `build` stage of `agent-learn harness auto --out <dir>` for legacy non-native worlds) via `after_world()` in `src/fi/alk/harness/cli.py`. | `manifest.json` with `digest` (`sha256:...`), `runtime` (`compose`, `process`, or `external`), `services`, `capabilities`, `readiness`, `provenance`, and `files`, plus an embedded source snapshot under `services/source/`. Restarted locally with `agent-learn harness environment up --bundle <path> --out <dir>`. | **No.** The hosted v2 preflight (`process_preflight.py`) and `submit.py` reject `futureagi.environment-bundle.v1` rather than guessing. | `src/fi/alk/harness/bundle.py`, `src/fi/alk/harness/cli.py` |
+| `futureagi.environment-bundle.v1` | `export_session_bundle()` called from `agent-learn harness build` (and the `build` stage of `agent-learn harness auto --out <dir>` for legacy non-native worlds) via `after_world()` in `src/fi/alk/harness/cli.py`. | `manifest.json` with `digest` (`sha256:...`), `runtime` (`compose`, `process`, or `external`), `services`, `capabilities`, `readiness`, `provenance`, and `files`, plus an embedded source snapshot under `services/source/`. Restarted locally with `agent-learn harness environment up --bundle <path> --out <dir>`. | **No.** `submit.py`'s `find_local_bundle()` ignores v1 manifests (returns `None`), and the hosted v2 preflight (`process_preflight.py`) rejects `futureagi.environment-bundle.v1` with `bundle_schema_unsupported` rather than guessing. | `src/fi/alk/harness/bundle.py`, `src/fi/alk/harness/cli.py`, `src/fi/alk/harness/process_preflight.py` |
 | `futureagi.environment-bundle.v2` | `bundle_author_v2.py` (native process worlds) and `compose_integration.py` (Compose v2 worlds), invoked during `agent-learn harness auto --out <dir>` runtime validation (`authoring_runtime_validation.py`). Validated bytes are frozen to `<out>/generic-harness/certified-bundle/`. | `manifest.json` with `digest` (`sha256:...`), `runtime` (`process`, `compose`, `scenarios_only`, or `external`, plus `evidence_seam`: `http_tool` or `tool_trace`), `processes` (managed engines `postgres`/`redis`/`rabbitmq` and source processes), `seed` (store baselines and sentinels), `capabilities`, `readiness`, `files`, and `provenance` (`source_digest`, `generator_version`). | **Yes.** `agent-learn harness auto --on platform` detects `<out>/generic-harness/certified-bundle/manifest.json` via `find_local_bundle()` and uploads it with authoring inputs (`contract.json`, `scenarios/`, `handlers/`, `schema.sql`) unless `--fresh-build` is passed. | `src/fi/alk/harness/bundle_v2.py`, `src/fi/alk/harness/bundle_author_v2.py`, `src/fi/alk/harness/submit.py` |
 
 ### Uploading a local v2 bundle (`--on platform`)
@@ -37,13 +37,16 @@ When you run `agent-learn harness auto --path <repo> --out <dir> --on platform`:
 
 - `submit.py` (`find_local_bundle()`) checks `<out>/generic-harness/certified-bundle/manifest.json`
   for `schema_version == "futureagi.environment-bundle.v2"`, a valid `sha256:`
-  digest, and a `source_digest` matching the current repository fingerprint.
+  digest, and a non-empty `generator_version`, and compares `source_digest`
+  against the current repository fingerprint (returning `stale=True` if the
+  source changed). Non-v2 or invalid manifests return `None`.
 - If the bundle is fresh, `--on platform` offers (interactive) or selects
   (non-interactive) uploading that certified bundle. Use `--use-bundle` to force
   uploading it or `--fresh-build` to skip it and build on the platform instead.
-- If the repository changed since the bundle was sealed (`source_digest` mismatch),
-  ALK warns that the bundle is stale and recommends re-running `harness auto`
-  locally to re-certify or passing `--fresh-build`.
+- If the bundle is stale (`source_digest` mismatch), ALK prints a warning
+  recommending a local re-run or `--fresh-build`. Non-interactive runs fall back
+  to a fresh platform build; interactive runs still allow choosing the existing
+  bundle (`B`), and `--use-bundle` forces uploading it after the warning.
 - `submit.py` never substitutes a v1 bundle or an uncertified working copy.
 
 ## 2. What "certified" means
@@ -90,7 +93,7 @@ python -c "from fi.alk.harness.bundle import BUNDLE_SCHEMA_VERSION; from fi.alk.
 
 | Symptom | Cause | Next step |
 | --- | --- | --- |
-| `bundle_schema_unsupported` or v1 rejected by hosted preflight | Passed a `futureagi.environment-bundle.v1` directory where v2 is required | Re-run `agent-learn harness auto` to produce a certified v2 bundle, or pass `--fresh-build` with `--on platform`. |
+| `bundle_schema_unsupported` (from `process_preflight.py`) or v1 ignored by `find_local_bundle()` | Passed a `futureagi.environment-bundle.v1` directory where v2 is required | Re-run `agent-learn harness auto` to produce a certified v2 bundle, or pass `--fresh-build` with `--on platform`. |
 | `warning: this bundle was certified from different source files` | Repository files changed after `<out>/generic-harness/certified-bundle/` was sealed | Re-run `agent-learn harness auto` locally to re-certify, or pass `--fresh-build`. |
 | `Bundle version mismatch: expected ..., got ...; using a fresh build on the platform.` | Platform expects a different bundle generator version (`bundle_version_mismatch`, HTTP 409) | Let `--on platform` fall back to a fresh platform build or upgrade `agent-learning-kit`. |
 
