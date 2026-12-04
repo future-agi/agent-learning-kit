@@ -81,8 +81,9 @@ def _by_name(tools: list[dict]) -> dict[str, dict]:
 def test_a_vapi_transfer_is_a_tool_with_its_destinations_and_hand_off():
     tools = _by_name(provider_tools(VAPI))
 
-    assert list(tools) == ["book_room", "transferCall", "endCall"]
-    transfer = tools["transferCall"]
+    # Listed under the name admission gives the world's replacement; the type is Vapi's.
+    assert list(tools) == ["book_room", "transfer_call", "endCall"]
+    transfer = tools["transfer_call"]
     assert transfer["type"] == "transferCall"
     assert transfer["destinations"] == TRANSFER["destinations"]
     assert "+14155550199" in transfer["description"]
@@ -111,7 +112,7 @@ def test_a_retell_state_tool_and_a_vapi_reusable_tool_are_listed():
     vapi = {**VAPI, "model": {"tools": []}, "reusable_tools": [TRANSFER]}
 
     assert [tool["name"] for tool in provider_tools(retell)] == ["transfer_to_hygienist"]
-    assert [tool["name"] for tool in provider_tools(vapi)] == ["transferCall"]
+    assert [tool["name"] for tool in provider_tools(vapi)] == ["transfer_call"]
 
 
 def test_a_profile_that_lists_its_tools_or_has_none_is_kept():
@@ -129,7 +130,7 @@ def test_a_cached_vapi_profile_reaches_the_reading_with_its_transfer(tmp_path: P
     profile = authoring_entrypoint._load_provider_import_profile(_vapi_job(), None, cache)
 
     assert profile is not None
-    assert "transferCall" in [tool["name"] for tool in profile["tools"]]
+    assert "transfer_call" in [tool["name"] for tool in profile["tools"]]
     assert json.loads(cache.read_text(encoding="utf-8")) == VAPI
 
 
@@ -145,12 +146,12 @@ def test_a_fetched_vapi_profile_reaches_the_reading_with_its_transfer(
     profile = authoring_entrypoint._load_provider_import_profile(_vapi_job(), secrets)
 
     assert profile is not None
-    assert "transferCall" in [tool["name"] for tool in profile["tools"]]
+    assert "transfer_call" in [tool["name"] for tool in profile["tools"]]
 
 
 def test_the_reading_is_told_to_record_every_listed_tool():
     briefing = ProviderSource(name="harbor", profile=with_provider_tools(VAPI)).briefing()
 
     assert "Record each one in the contract's tools under the same name" in briefing
-    assert '"name": "transferCall"' in briefing
+    assert '"name": "transfer_call"' in briefing
     assert '"number": "+14155550199"' in briefing

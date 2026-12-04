@@ -1246,3 +1246,25 @@ def test_a_provider_404_still_counts_as_deleted(monkeypatch: pytest.MonkeyPatch)
 
     assert sent == ["https://api.vapi.ai/assistant/a1"]
     assert slept == []
+
+
+def test_the_reading_names_a_vapi_provider_action_as_admission_names_it():
+    from fi.alk.harness.provider_tools import provider_tools
+
+    transfer = {
+        "type": "transferCall",
+        "destinations": [{"type": "number", "number": "+14155550199"}],
+    }
+    sms = {"type": "sms", "metadata": {"from": "+14155550100"}}
+    named = {**transfer, "function": {"name": "front_desk"}}
+    for tool in (transfer, sms, named):
+        profile = {"provider": "vapi", "model": {"tools": [tool]}, "reusable_tools": []}
+
+        [listed] = provider_tools(profile)
+
+        assert listed["name"] == provider_import._vapi_tool_admission(tool).name
+        assert listed["type"] == tool["type"]
+    assert provider_tools(
+        {"provider": "vapi", "model": {"tools": [transfer]}, "reusable_tools": []}
+    )[0]["name"] == "transfer_call"
+
