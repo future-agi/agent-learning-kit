@@ -2464,7 +2464,14 @@ def _recorded_holder(port: int) -> tuple[str, containment.Leaf | None]:
     ``("live", None)``: a running world, of another still running pass or of this one: it is never stopped.
     ``("unknown", None)``: no usable record.
     The leaf is None when the record names none, or names a path that is not a populated leaf the harness made.
+
+    A world this process started and has not stopped is ``live`` before the registry is read: with no private
+    runtime directory (a local run) nothing is recorded, and that world must still never be stopped.
     """
+    with _STARTED_HERE_LOCK:
+        started_here = _STARTED_HERE.get(port)
+    if started_here is not None and _handle_running(started_here.handle):
+        return "live", None
     entry = _registry_entry(port)
     if entry is None:
         return "unknown", None

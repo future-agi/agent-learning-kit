@@ -245,6 +245,23 @@ def test_a_running_world_of_this_same_process_is_never_stopped(sandbox: dict) ->
     assert not _killed(leaf)
 
 
+def test_a_running_world_of_this_same_process_is_never_stopped_without_a_registry(
+    sandbox: dict, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # A local run: no private runtime directory, so nothing is recorded. The other provider's world 0 still runs
+    # on the port from a world directory, which alone would read as a leftover; this process started it.
+    monkeypatch.setattr(process_runtime, "_PORT_LEAF_REGISTRY_PARENT", tmp_path / "missing")
+    record_port_leaf(PORT, None, _Handle(running=True))
+    sandbox["holders"][PORT] = [4343]
+    sandbox["world_pids"].add(4343)
+
+    with pytest.raises(ProcessRuntimeError, match="a running world in this sandbox holds it"):
+        claim_world_port(PORT, process_name="agent", world_index=0, wait_seconds=0.2)
+
+    assert process_runtime._registry_entry(PORT) is None
+    assert sandbox["killed_pids"] == []
+
+
 def test_a_record_whose_pid_was_reused_by_a_running_pass_never_kills_that_pass_leaf(
     sandbox: dict,
 ) -> None:
