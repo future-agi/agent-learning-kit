@@ -1574,6 +1574,7 @@ def simulation_spec(
     agent_first_silence_seconds: float,
     run_seconds: float,
     agent_definition: "simulate.AgentDefinition | None" = None,
+    text_rehearsal: bool = False,
 ) -> SimulationSpec:
     """The voice run both lanes execute. Only the target definition differs.
 
@@ -1593,6 +1594,10 @@ def simulation_spec(
         "conversation_direction": direction,
         "agent_first_silence_timeout_seconds": agent_first_silence_seconds,
     }
+    if text_rehearsal:
+        # Asked for by the job only: every other run's parameters stay as they were.
+        params["record_audio"] = False
+        params["text_rehearsal"] = True
     agent = agent_definition
     if agent is None:
         if not agent_name:

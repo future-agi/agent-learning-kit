@@ -30,6 +30,7 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import os
 import pwd
 import re
@@ -38,6 +39,7 @@ import shutil
 import signal
 import socket
 import sqlite3
+import stat
 import subprocess
 import tempfile
 import threading
@@ -101,6 +103,16 @@ from .world_door import (
     SEED_SENTINEL_QUERY,
     PostgresLog,
 )
+from .browser_runtime import (
+    browser_metadata,
+    browser_started,
+    close_browsers,
+    contract_needs_browser,
+    read_browser_allowed_sites,
+    read_simulated_sites,
+    stop_browser,
+    world_browser_environment,
+)
 from .bundle_sql import BundleSqlRefused, run_bundle_sql
 from .job import FailureCause, FailureDomain
 from .job import HarnessJobMetadata
@@ -112,6 +124,7 @@ from . import containment, user_files
 from .privilege import IsolationMode, isolation_mode
 from .secrets import PROCESS_SECRET_FILE_ENVIRONMENT, target_provider_environment
 from .provider_import import (
+    ProviderCleanupIncomplete,
     ProviderImportError,
     ProviderImportSpec,
     clone_provider_target,
@@ -122,6 +135,7 @@ from .provider_lifecycle import (
     ProviderLifecycleError,
     ProviderLifecycleSpec,
     ProviderProvisionReceipt,
+    ProviderResource,
     build_lifecycle_invocation,
     run_lifecycle_invocation,
     validate_provision_receipt,
@@ -238,6 +252,7 @@ class EnvironmentRuntime(BaseModel):
     there for logging only, not carried onto each world's own record."""
 
     _local_auth_values: dict[str, str] = PrivateAttr(default_factory=dict)
+    _site_key: str | None = PrivateAttr(default=None)
 
     runtime_id: str
     world_index: int = Field(ge=0)
@@ -1096,6 +1111,7 @@ def render_template(
     world_dir: Path,
     port_plan: PortPlan,
     configuration_addresses: dict[str, str],
+    site_key: str | None = None,
 ) -> str:
     """§2b's closed placeholder vocabulary. `preflight_bundle` has already validated every token
     in `value` against this exact vocabulary before this ever runs, so a token this function
@@ -1113,6 +1129,15 @@ def render_template(
             return str(world_dir)
         if token == "DB_NAME":
             return f"w{world_index}"
+        if token == "SITE_KEY":
+            if site_key is None:
+                raise ProcessRuntimeError(
+                    "render",
+                    "internal_unknown_placeholder",
+                    "{{SITE_KEY}} is only available to svc-tools processes",
+                    process=process_name,
+                )
+            return site_key
         channel = WORKER_CHANNEL_PLACEHOLDER.match(token)
         if channel:
             return _worker_channel(world_dir, channel.group(1))
@@ -1150,6 +1175,7 @@ def render_environment(
     world_dir: Path,
     port_plan: PortPlan,
     configuration_addresses: dict[str, str],
+    site_key: str | None = None,
 ) -> dict[str, str]:
     """`build_environment` is deliberately excluded — §2b: it "takes NO placeholders at all," so
     it is merged raw by the env builders below, never passed through this renderer."""
@@ -1159,6 +1185,7 @@ def render_environment(
             for name, address in configuration_addresses.items()
             if name != WORLD_DOOR_DATABASE_URL
         }
+    effective_site_key = site_key if process.user is ProcessUser.SVC_TOOLS else None
     return {
         key: render_template(
             value,
@@ -1168,6 +1195,7 @@ def render_environment(
             world_dir=world_dir,
             port_plan=port_plan,
             configuration_addresses=configuration_addresses,
+            site_key=effective_site_key,
         )
         for key, value in process.environment.items()
     }
@@ -2122,6 +2150,504 @@ def _copy_redacted_output(source, destination, values: dict[str, str]) -> None:
         logger.warning("process log filtering failed")
 
 
+_PORT_RELEASE_WAIT_SECONDS = 10.0
+
+
+def _port_listening(port: int) -> bool:
+    """True when something accepts connections on `port` on loopback or on every address, the
+    addresses a world process binds. A listener on one other address (a bridge on a link-local
+    address) does not stop a loopback bind and is left alone. A server that sets SO_REUSEADDR
+    (Python's http.server, uvicorn, node) binds past a TIME_WAIT socket, so the probe sets it too:
+    only a live listener counts as taken."""
+    try:
+        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    except OSError:
+        return False
+    try:
+        probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        probe.bind(("127.0.0.1", port))
+    except OSError:
+        return True
+    finally:
+        probe.close()
+    return False
+
+
+# /proc/net/tcp{,6} local addresses that stop a loopback bind: every address, or loopback itself.
+_BLOCKING_ADDRESSES = frozenset(
+    {
+        "00000000",  # 0.0.0.0
+        "0100007F",  # 127.0.0.1
+        "00000000000000000000000000000000",  # ::
+        "00000000000000000000000001000000",  # ::1
+        "0000000000000000FFFF00000100007F",  # ::ffff:127.0.0.1
+    }
+)
+
+
+def _port_holders(port: int) -> list[int]:
+    """Pids listening on `port` on loopback or every address: from /proc on Linux, from `lsof`
+    elsewhere; empty when neither can tell (the caller then names the port without a holder)."""
+    inodes: set[str] = set()
+    for table in ("/proc/net/tcp", "/proc/net/tcp6"):
+        try:
+            rows = Path(table).read_text(encoding="utf-8").splitlines()[1:]
+        except OSError:
+            continue
+        for row in rows:
+            fields = row.split()
+            if len(fields) > 9 and fields[3] == "0A":
+                address, _, hex_port = fields[1].rpartition(":")
+                try:
+                    if int(hex_port, 16) == port and address.upper() in _BLOCKING_ADDRESSES:
+                        inodes.add(fields[9])
+                except ValueError:
+                    continue
+    if inodes:
+        holders = []
+        for proc in Path("/proc").iterdir():
+            if not proc.name.isdigit():
+                continue
+            try:
+                for fd in (proc / "fd").iterdir():
+                    link = os.readlink(fd)
+                    if link.startswith("socket:[") and link[8:-1] in inodes:
+                        holders.append(int(proc.name))
+                        break
+            except OSError:
+                continue
+        return sorted(holders)
+    if Path("/proc/net/tcp").exists():
+        return []
+    try:
+        out = subprocess.run(
+            ["lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-t"],
+            capture_output=True, text=True, timeout=10, check=False,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return sorted({int(line) for line in out.split() if line.isdigit()})
+
+
+def _process_cwd(pid: int) -> str:
+    try:
+        return os.readlink(f"/proc/{pid}/cwd")
+    except OSError:
+        pass
+    try:
+        out = subprocess.run(
+            ["lsof", "-a", "-p", str(pid), "-d", "cwd", "-Fn"],
+            capture_output=True, text=True, timeout=10, check=False,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return next((line[1:] for line in out.splitlines() if line.startswith("n")), "")
+
+
+def _process_command(pid: int) -> str:
+    try:
+        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+        return " ".join(raw.replace(b"\0", b" ").decode(errors="replace").split())[:200]
+    except OSError:
+        pass
+    try:
+        return " ".join(
+            subprocess.run(
+                ["ps", "-o", "command=", "-p", str(pid)],
+                capture_output=True, text=True, timeout=10, check=False,
+            ).stdout.split()
+        )[:200]
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def _left_by_a_world(pid: int) -> bool:
+    """A world process that outlived its own teardown: it runs from a harness world directory
+    (`.../worlds/w<N>/...`, often already deleted). At the moment a world process is about to be
+    started on its planned port, no live world process can legitimately hold that port (each
+    process of each world has its own), so such a holder is a leftover and may be stopped.
+    Anything else holding the port is reported, never killed."""
+    cwd = _process_cwd(pid).removesuffix(" (deleted)")
+    return bool(re.search(r"/worlds/w\d+(/|$)", cwd))
+
+
+# Which contained execution (cgroup leaf) each world port was last started in, one file per port, shared by
+# every harness process in this sandbox. Under per-user isolation a world process runs as its declared user,
+# whose `/proc/<pid>/fd` and cwd the harness cannot read, so a leftover is invisible to `_port_holders`; the
+# leaf it was started in is the harness's own and says it is ours.
+#
+# The registry decides what gets killed, so nothing a world runs may write it: it lives in the harness's own
+# 0700 runtime directory (made by the sandbox bootstrap, owned by the harness user), never in a shared place
+# such as /tmp. Without that directory (a local run outside the hosted image) nothing is recorded, and a held
+# port is only ever freed from a holder this sandbox can see.
+_PORT_LEAF_REGISTRY_PARENT = Path("/run/futureagi")
+_PORT_LEAF_REGISTRY_NAME = "world-port-leaves"
+
+_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+
+
+@dataclass
+class _StartedHere:
+    """A world process this harness process started on a port, kept in memory: whether it still runs is
+    asked of its handle, never of the shared registry."""
+
+    leaf: str | None
+    handle: Any
+
+
+# Port -> the last world process this harness process started on it. A record in the shared registry owned by
+# this process is a leftover only once that process has stopped; one still running belongs to a world of this
+# pass (any provider in this process) and is never killed.
+_STARTED_HERE: dict[int, _StartedHere] = {}
+_STARTED_HERE_LOCK = threading.Lock()
+
+
+def _owned_private_dir(path: Path) -> bool:
+    """`path` is a real directory (not a symlink) owned by this user and closed to everyone else."""
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid() and info.st_mode & 0o077 == 0
+
+
+def _port_leaf_registry() -> Path | None:
+    """The registry directory, made 0700 inside the harness's private runtime directory; None when that directory
+    is missing or not private to this user."""
+    parent = _PORT_LEAF_REGISTRY_PARENT
+    if not _owned_private_dir(parent):
+        return None
+    registry = parent / _PORT_LEAF_REGISTRY_NAME
+    try:
+        registry.mkdir(mode=0o700, exist_ok=True)
+    except OSError as exc:
+        logger.warning("port registry: could not make %s: %s", registry, exc)
+        return None
+    if not _owned_private_dir(registry):
+        logger.warning("port registry: %s is not a private directory of the harness user; not used", registry)
+        return None
+    return registry
+
+
+def _registry_entry(port: int) -> dict[str, Any] | None:
+    registry = _port_leaf_registry()
+    if registry is None:
+        return None
+    path = registry / str(port)
+    try:
+        fd = os.open(path, os.O_RDONLY | _NOFOLLOW)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        logger.warning("port registry: could not read the entry for port %s: %s", port, exc)
+        return None
+    try:
+        with os.fdopen(fd, "r", encoding="utf-8") as handle:
+            entry = json.loads(handle.read())
+    except (OSError, ValueError) as exc:
+        logger.warning("port registry: the entry for port %s is unreadable: %s", port, exc)
+        return None
+    if (
+        not isinstance(entry, dict)
+        or not (entry.get("leaf") is None or isinstance(entry.get("leaf"), str))
+        or not isinstance(entry.get("owner"), int)
+    ):
+        logger.warning("port registry: the entry for port %s has an unexpected shape; ignored", port)
+        return None
+    return entry
+
+
+def _write_registry_entry(port: int, entry: dict[str, Any]) -> None:
+    """Replace the entry for `port` atomically. The new content goes to a fresh file opened O_EXCL|O_NOFOLLOW and
+    is renamed over the old name, so a link planted at either name is replaced, never followed."""
+    registry = _port_leaf_registry()
+    if registry is None:
+        return
+    staging = registry / f".{port}.{os.getpid()}.{threading.get_ident()}"
+    try:
+        staging.unlink(missing_ok=True)
+        fd = os.open(staging, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW, 0o600)
+        try:
+            os.write(fd, json.dumps(entry).encode("utf-8"))
+        finally:
+            os.close(fd)
+        os.replace(staging, registry / str(port))
+    except OSError as exc:
+        logger.warning("port registry: could not write the entry for port %s: %s", port, exc)
+
+
+def record_port_leaf(port: int, leaf_path: Path | None, handle: Any = None) -> None:
+    """Remember which harness process started a world process on `port`, the leaf it runs in (None without
+    containment) and, in memory, its handle. Never fails a start."""
+    leaf = str(leaf_path) if leaf_path is not None else None
+    with _STARTED_HERE_LOCK:
+        _STARTED_HERE[port] = _StartedHere(leaf=leaf, handle=handle)
+    owner = os.getpid()
+    _write_registry_entry(
+        port, {"leaf": leaf, "owner": owner, "owner_start": _process_start(owner), "released": False}
+    )
+
+
+def release_port_leaf(port: int, leaf_path: Path | None, handle: Any = None) -> None:
+    """Mark the world process on `port` (started in `leaf_path`, or as `handle`) as torn down: whatever still
+    holds the port afterwards outlived its teardown. An entry since rewritten by another start is left alone.
+
+    A stopped process's handle has dropped its leaf (`wait` closes it), so a start is matched by its handle when
+    one is given, and the leaf it was recorded with is used."""
+    leaf = str(leaf_path) if leaf_path is not None else None
+    with _STARTED_HERE_LOCK:
+        started = _STARTED_HERE.get(port)
+        # A handle names its start exactly; the leaf is compared only when there is no handle. Without
+        # containment every leaf is None, so a stale handle compared by leaf would release a newer start.
+        matched = started is not None and (
+            started.handle is handle if handle is not None else started.leaf == leaf
+        )
+        if started is not None and matched:
+            leaf = started.leaf
+            del _STARTED_HERE[port]
+    if handle is not None and not matched:
+        return
+    entry = _registry_entry(port)
+    if entry is None or entry.get("leaf") != leaf or entry.get("owner") != os.getpid():
+        return
+    _write_registry_entry(port, {**entry, "released": True})
+
+
+def _process_start(pid: int) -> str | None:
+    """When `pid` started, in clock ticks since boot (field 22 of /proc/<pid>/stat), or None when it cannot be
+    read. A pid and its start time name one process: a later process given the same pid starts later."""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+    except OSError:
+        return None
+    fields = stat.rpartition(")")[2].split()
+    return fields[19] if len(fields) > 19 else None
+
+
+def _owner_pid_reused(entry: dict[str, Any]) -> bool:
+    """Whether the record's pid now names a different process than the one that wrote it: both start times are
+    known and differ. When either cannot be read, nothing is concluded and the record is judged as before."""
+    recorded = entry.get("owner_start")
+    if not isinstance(recorded, str):
+        return False
+    current = _process_start(entry["owner"])
+    return current is not None and current != recorded
+
+
+def _process_alive(pid: Any) -> bool:
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def _handle_running(handle: Any, *, unknown: bool = False) -> bool:
+    """Whether `handle`'s process still runs; `unknown` when the handle cannot answer."""
+    is_running = getattr(handle, "is_running", None)
+    if not callable(is_running):
+        return unknown
+    try:
+        return bool(is_running())
+    except Exception:  # noqa: BLE001 - a handle that cannot answer is taken as `unknown`
+        return unknown
+
+
+def _harness_leaf(recorded: str, owner: int) -> containment.Leaf | None:
+    """The recorded path as a leaf, only if it is exactly one the harness made for `owner`:
+    ``<harness cgroup>/alk-<owner>/<n>``, with no symlink anywhere on the way. Anything else is never killed."""
+    harness_cgroup = containment.harness_cgroup()
+    if harness_cgroup is None:
+        return None
+    leaf = Path(recorded)
+    if (
+        not leaf.is_absolute()
+        or not leaf.name.isdigit()
+        or leaf.parent.name != f"alk-{owner}"
+        or leaf.parent.parent != harness_cgroup
+        or os.path.realpath(leaf) != str(leaf)
+    ):
+        logger.warning("port registry: recorded leaf %s is not one this harness made for pid %s; not used", leaf, owner)
+        return None
+    return containment.Leaf(leaf)
+
+
+def _recorded_holder(port: int) -> tuple[str, containment.Leaf | None]:
+    """What the registry says about `port`'s holder.
+
+    ``("leftover", leaf)``: a world process the harness started outlived its world: its pass let the world go
+    (released), or has exited, or is this very process and the world process it started there has stopped (a
+    re-spawn of the same world after a reset replaces it).
+    A record whose pid now names a different process (both start times known, and they differ) is a leftover whose
+    leaf is never used: that path may hold the leaves of the process that reuses the pid.
+    ``("live", None)``: a running world, of another still running pass or of this one: it is never stopped.
+    ``("unknown", None)``: no usable record.
+    The leaf is None when the record names none, or names a path that is not a populated leaf the harness made.
+
+    A world this process started and has not stopped is ``live`` before the registry is read: with no private
+    runtime directory (a local run) nothing is recorded, and that world must still never be stopped. A handle
+    that cannot say whether its process runs counts as running.
+    """
+    with _STARTED_HERE_LOCK:
+        started_here = _STARTED_HERE.get(port)
+    if started_here is not None and _handle_running(started_here.handle, unknown=True):
+        return "live", None
+    entry = _registry_entry(port)
+    if entry is None:
+        return "unknown", None
+    owner = entry["owner"]
+    if _process_alive(owner) and _owner_pid_reused(entry):
+        # The pass that wrote the record has exited and its pid now belongs to another process, whose own leaves
+        # would sit at the same `alk-<pid>` path. Its world is a leftover, but the path is no longer its own.
+        return "leftover", None
+    if owner == os.getpid():
+        with _STARTED_HERE_LOCK:
+            started = _STARTED_HERE.get(port)
+        leftover = entry.get("released") is True or started is None or not _handle_running(started.handle)
+    else:
+        leftover = entry.get("released") is True or not _process_alive(owner)
+    if not leftover:
+        return "live", None
+    recorded = entry.get("leaf")
+    if recorded is None:
+        return "leftover", None
+    leaf = _harness_leaf(recorded, owner)
+    if leaf is None or not leaf.populated():
+        return "leftover", None
+    return "leftover", leaf
+
+
+def _kill_leaf(leaf: containment.Leaf) -> bool:
+    try:
+        leaf.kill()
+    except OSError as exc:
+        logger.warning("port registry: could not stop leaf %s: %s", leaf.path, exc)
+        return False
+    return True
+
+
+def claim_world_port(
+    port: int,
+    *,
+    process_name: str,
+    world_index: int | None,
+    wait_seconds: float = _PORT_RELEASE_WAIT_SECONDS,
+) -> None:
+    """Make sure `port` is free before a world process is started on it.
+
+    Ports are fixed by the plan (`PortPlan.port_for`), so a world process that outlived its
+    teardown (an earlier validation attempt, a live-proof pass, a server that escaped its process
+    group) keeps the next start from binding: it exits at once with "Address already in use" and
+    the world never answers. A holder left by a world the port's record says was let go is stopped (its
+    whole process group) and the port waited for; any other holder, including one with no record, is named in
+    a clear error instead of an opaque bind failure.
+    """
+    if not _port_listening(port):
+        # One line per start, so a run's log shows every world process got its port.
+        logger.info("port claim: %s in world %s on port %s: free", process_name, world_index, port)
+        return
+
+    def _freed() -> bool:
+        deadline = time.monotonic() + wait_seconds
+        while time.monotonic() < deadline:
+            if not _port_listening(port):
+                return True
+            time.sleep(0.1)
+        return not _port_listening(port)
+
+    verdict, leaf = _recorded_holder(port)
+    holders = _port_holders(port)
+    foreign = [pid for pid in holders if not _left_by_a_world(pid)]
+    described = ""
+    if verdict == "live":
+        # A running world in this sandbox (of another pass, or one this pass has not stopped) holds it: never
+        # stopped, whatever it looks like.
+        raise ProcessRuntimeError(
+            "spawn",
+            "spawn_failed",
+            f"{process_name} in world {world_index} needs port {port}, but a running world in this sandbox "
+            "holds it",
+            process=process_name,
+            domain=FailureDomain.INFRASTRUCTURE,
+        )
+    if holders and not foreign and verdict == "leftover":
+        # The record says the world on this port was let go, and every holder this sandbox can see runs from a
+        # world directory: a leftover. Its group is stopped. With no record ("unknown": a local run, or another
+        # harness process of the same user) a world-directory holder may be a running world; it is named below.
+        for pid in holders:
+            logger.warning(
+                "port %s for %s in world %s is held by pid %s left by a world (%s); stopping it",
+                port, process_name, world_index, pid, _process_command(pid),
+            )
+            try:
+                group = os.getpgid(pid)
+                if group == os.getpgrp():
+                    # Never the harness's own process group.
+                    os.kill(pid, signal.SIGKILL)
+                else:
+                    os.killpg(group, signal.SIGKILL)
+            except OSError:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except OSError:
+                    pass
+        if leaf is not None:
+            _kill_leaf(leaf)
+        if _freed():
+            return
+    elif not foreign and leaf is not None and _kill_leaf(leaf):
+        # No holder is visible (it runs as its declared user, whose /proc this harness cannot read), and
+        # the leaf an earlier start of this port used still holds processes the harness started and let go.
+        logger.warning(
+            "port %s for %s in world %s is held by a leftover in the leaf an earlier start used (%s); stopped it",
+            port, process_name, world_index, leaf.path,
+        )
+        if _freed():
+            return
+        described = f"a leftover that stayed on it after its leaf ({leaf.path}) was stopped"
+    described = described or ", ".join(
+        f"pid {pid} ({_process_command(pid) or 'unknown command'})" for pid in holders
+    )
+    # `spawn_failed` is §2f's closed code for a process that could not be started; the message
+    # carries which port and which holder.
+    raise ProcessRuntimeError(
+        "spawn",
+        "spawn_failed",
+        f"{process_name} in world {world_index} needs port {port}, but it is held by "
+        f"{described or 'a process this sandbox cannot identify (not started by this harness)'}",
+        process=process_name,
+        domain=FailureDomain.INFRASTRUCTURE,
+    )
+
+
+def _release_world_ports(handles: dict[str, "SpawnedWorldProcess"]) -> None:
+    """After a world's processes are stopped, wait for their ports to be free, stopping what a
+    world left listening on them (a server that escaped its process group). Teardown never fails
+    on this: a port still held by something else is logged, and the next start names it."""
+    for name, spawned in handles.items():
+        port = getattr(spawned, "port", None)
+        world_index = getattr(spawned, "world_index", None)
+        if not isinstance(port, int) or world_index is None:
+            continue
+        # This pass let the world go: whatever still holds its port from here on is a leftover.
+        leaf = getattr(getattr(spawned, "handle", None), "leaf", None)
+        release_port_leaf(
+            port,
+            leaf.path if leaf is not None else None,
+            getattr(spawned, "handle", None),
+        )
+        try:
+            claim_world_port(port, process_name=name, world_index=world_index)
+        except ProcessRuntimeError as exc:
+            logger.warning("teardown: %s", exc)
+
+
 def default_process_runner(
     argv: Sequence[str],
     *,
@@ -2598,6 +3124,7 @@ def spawn_source_process(
     chown: user_files.Chown = user_files.chown_no_follow,
     customer_code_environment: dict[str, str] | None = None,
     egress_environment: dict[str, str] | None = None,
+    site_key: str | None = None,
 ) -> SpawnedWorldProcess:
     """§2b: `run_command` "exec'd once per world with cwd `/work/build/<name>/`" — the build tree
     is read-only by convention at run time; `world_dir` (`{{WORLD_DIR}}`) is this process's own
@@ -2723,6 +3250,7 @@ def spawn_source_process(
         world_dir=world_dir,
         port_plan=port_plan,
         configuration_addresses=configuration_addresses,
+        site_key=site_key,
     )
     injected = select_process_secrets(
         process,
@@ -2754,6 +3282,10 @@ def spawn_source_process(
         name: rendered[name]
         for name, value in process.environment.items()
         if not configuration_addresses.keys().isdisjoint(_PLACEHOLDER.findall(value))
+        or (
+            process.user is ProcessUser.SVC_TOOLS
+            and "SITE_KEY" in _PLACEHOLDER.findall(value)
+        )
     }
     # C2 §4a spawn-time override warning: if an injected secret OVERRIDES a guarded knob/name
     # (injected value present AND a rendered value present AND the two differ), surface a warning
@@ -2831,7 +3363,11 @@ def spawn_source_process(
 
     try:
         config_environment = materialize_config_resources(
-            runtime_dir, process.config_files, process.directories, injected
+            runtime_dir,
+            process.config_files,
+            process.directories,
+            injected,
+            authoritative_endpoints,
         )
         if resolved_user is not None and (process.config_files or process.directories):
             user_files.own_tree(
@@ -2934,6 +3470,22 @@ def spawn_source_process(
             Path(env["HARNESS_TOOL_TRACE"] + ".observing").unlink(missing_ok=True)
         except OSError:
             pass
+    if env.get("ALK_WORLD_DOOR_MARK"):
+        # The door's mark speaks for the start that wrote it, never for this one.
+        try:
+            Path(env["ALK_WORLD_DOOR_MARK"]).unlink(missing_ok=True)
+        except OSError:
+            pass
+    output_redactions: dict[str, str] = {}
+    if process.local_auth and local_auth_values:
+        output_redactions.update(local_auth_values)
+    if site_key and process.user is ProcessUser.SVC_TOOLS:
+        output_redactions["SITE_KEY"] = site_key
+    port = port_plan.port_for(process.name, world_index)
+    if runner is default_process_runner:
+        # A real process binds this port: a holder another pass left behind would make it exit
+        # with "Address already in use" before it ever answers.
+        claim_world_port(port, process_name=process.name, world_index=world_index)
     try:
         handle = runner(
             command,
@@ -2942,7 +3494,7 @@ def spawn_source_process(
             log_path=world_dir / "process.log",
             user=resolved_user.pw_uid if resolved_user is not None else None,
             group=resolved_user.pw_gid if resolved_user is not None else None,
-            **({"output_redactions": local_auth_values} if process.local_auth else {}),
+            **({"output_redactions": output_redactions} if output_redactions else {}),
         )
     except FileNotFoundError as exc:
         raise ProcessRuntimeError(
@@ -2952,7 +3504,9 @@ def spawn_source_process(
             process=process.name,
             domain=FailureDomain.AGENT,
         ) from exc
-    port = port_plan.port_for(process.name, world_index)
+    if runner is default_process_runner:
+        leaf = getattr(handle, "leaf", None)
+        record_port_leaf(port, leaf.path if leaf is not None else None, handle)
     return SpawnedWorldProcess(
         process_name=process.name,
         handle=handle,
@@ -3263,6 +3817,18 @@ def wait_for_dependency(
     # Only the control service is the agent: a helper service (tools-api, a generated proxy)
     # that crashes or stalls is no `agent_*` cause, so it reads unknown.
     is_agent = dependency_name == manifest.runtime.control_service
+    environment = (
+        dependency.environment if isinstance(dependency, SourceProcess) else {}
+    )
+    databases = {
+        f"{{{{{capability.configuration_name}}}}}"
+        for capability in manifest.capabilities.values()
+        if capability.protocol is CapabilityProtocol.POSTGRES
+    }
+    own = ", ".join(
+        sorted(name for name, value in environment.items() if value in databases)
+    )
+    given = f" (set by the environment to its own database: {own})" if own else ""
     probes = _readiness_probes_for_process(manifest, dependency_name)
     if probes:
         port = port_plan.port_for(dependency_name, world_index)
@@ -3301,7 +3867,7 @@ def wait_for_dependency(
                 raise ProcessRuntimeError(
                     "depends_on",
                     "spawn_failed",
-                    f"{dependency_name}: exited before readiness probe passed"
+                    f"{dependency_name}: exited before readiness probe passed{given}"
                     f"{_output_tail(spawned.handle, spawned.local_auth_values)}",
                     process=dependency_name,
                     domain=(
@@ -3323,7 +3889,7 @@ def wait_for_dependency(
             timeout_error=lambda: ProcessRuntimeError(
                 "depends_on",
                 "depends_on_timeout",
-                f"{dependency_name}: readiness probe did not pass within {combined_timeout}s",
+                f"{dependency_name}: readiness probe did not pass within {combined_timeout}s{given}",
                 process=dependency_name,
                 domain=FailureDomain.INFRASTRUCTURE,
                 cause=(
@@ -3366,7 +3932,7 @@ def wait_for_dependency(
             raise ProcessRuntimeError(
                 "depends_on",
                 "spawn_failed",
-                f"{dependency_name}: exited before started_check passed"
+                f"{dependency_name}: exited before started_check passed{given}"
                 f"{_output_tail(spawned.handle, spawned.local_auth_values)}",
                 process=dependency_name,
                 domain=FailureDomain.AGENT,
@@ -3384,7 +3950,7 @@ def wait_for_dependency(
             "depends_on",
             "depends_on_timeout",
             f"{dependency_name}: started_check did not pass within "
-            f"{started_check.timeout_seconds}s"
+            f"{started_check.timeout_seconds}s{given}"
             f"{_output_tail(spawned.handle, spawned.local_auth_values)}",
             process=dependency_name,
             domain=FailureDomain.INFRASTRUCTURE,
@@ -4850,6 +5416,17 @@ class SpawnContext:
     # The hosts a controlled run allows (job.json `metadata`); None when egress is not controlled.
     egress_allowed_hosts: tuple[str, ...] | None = None
     egress_proxies: dict[int, EgressProxy] = field(default_factory=dict, repr=False)
+    # The sites the environment's browser may open (job.json `metadata.browser_allowed_sites` and/or
+    # bundle `metadata.simulated_sites`); None when the environment has no browser. A browser is started
+    # only where the agent also needs one (`needs_browser`).
+    browser_allowed_sites: tuple[str, ...] | None = None
+    # Validated `(host, capability)` simulated sites from bundle `metadata.simulated_sites`, routed through
+    # the world's browser proxy with the per-lease `SITE_KEY`.
+    simulated_sites: tuple[tuple[str, str], ...] = ()
+    needs_browser: bool = False
+    # Each world's browser (`kit_browser.KitBrowser`), and how one is made: by world index and its action log.
+    browsers: dict[int, Any] = field(default_factory=dict, repr=False)
+    browser_factory: Callable[[int, Any], Any] | None = field(default=None, repr=False)
     runner: ProcessRunner = default_process_runner
     # Shared by `build_process_trees`' `build_commands` steps and `spawn_managed_process`'s
     # postgres `initdb` bootstrap — both are "run one synchronous step, check its exit code."
@@ -4883,6 +5460,7 @@ class SpawnContext:
         default_factory=dict, repr=False
     )
     local_auth_redactions: dict[str, str] = field(default_factory=dict, repr=False)
+    site_keys: dict[int, str] = field(default_factory=dict, repr=False)
 
 
 @dataclass
@@ -4918,6 +5496,20 @@ def spawn_world(
                 context.local_auth_redactions[
                     str(len(context.local_auth_redactions))
                 ] = local_auth_values[name]
+    needs_site_key = bool(manifest.metadata.get("simulated_sites")) or any(
+        isinstance(process, SourceProcess)
+        and process.user is ProcessUser.SVC_TOOLS
+        and any("SITE_KEY" in _PLACEHOLDER.findall(v) for v in process.environment.values())
+        for process in manifest.processes
+    )
+    world_site_key: str | None = None
+    if needs_site_key:
+        # Fresh per-world, per-lease site key: rotated on every spawn/reset and never given to svc-agent.
+        world_site_key = secrets.token_hex(32)
+        context.site_keys[world_index] = world_site_key
+        context.local_auth_redactions[
+            f"site_key_{world_index}_{len(context.local_auth_redactions)}"
+        ] = world_site_key
     endpoints = build_endpoints(
         manifest,
         world_index=world_index,
@@ -4928,6 +5520,7 @@ def spawn_world(
     configuration_addresses = configuration_addresses_from_endpoints(endpoints)
     processes_by_name = {process.name: process for process in manifest.processes}
     handles: dict[str, SpawnedWorldProcess] = dict(shared_handles or {})
+    browser_environment: dict[str, str] | None = None
 
     try:
         for name in _topological_order(manifest):
@@ -4964,6 +5557,21 @@ def spawn_world(
                     chown=context.chown,
                 )
             else:
+                agent_environment = None
+                if process.user == ProcessUser.SVC_AGENT:
+                    if browser_environment is None:
+                        browser_environment = world_browser_environment(
+                            context, world_index, endpoints
+                        )
+                    agent_environment = {
+                        **(
+                            _egress_environment(
+                                context, world_index, endpoints, configuration_addresses
+                            )
+                            or {}
+                        ),
+                        **browser_environment,
+                    }
                 handle = spawn_source_process(
                     process,
                     build_dir=build_tree_dir(context.work_directory, name),
@@ -4982,11 +5590,8 @@ def spawn_world(
                     require_declared_user=context.require_declared_user,
                     chown=context.chown,
                     customer_code_environment=context.customer_code_environment,
-                    egress_environment=_egress_environment(
-                        context, world_index, endpoints, configuration_addresses
-                    )
-                    if process.user == ProcessUser.SVC_AGENT
-                    else None,
+                    egress_environment=agent_environment or None,
+                    site_key=world_site_key if process.user is ProcessUser.SVC_TOOLS else None,
                 )
             handles[name] = handle
             if isinstance(process, SourceProcess) and process.started_check is not None:
@@ -5187,8 +5792,8 @@ def _datadir_copy_baseline_path(work_directory: Path, process_name: str) -> Path
 
 def sealed_seed_digest(*, host: str, port: int, credentials: EngineCredentials, dbname: str) -> dict[str, str]:
     """The seed's records as one hash per table, read before its template is sealed; empty when they cannot be read,
-    and then trials are compared with the first trial's start instead. An install without the database driver
-    cannot read them either."""
+    in which case non-site trials compare against the first trial's start while simulated-site trials read `unknown`
+    (never `first_trial`). An install without the database driver cannot read them either."""
     try:
         from psycopg.conninfo import make_conninfo
 
@@ -7214,6 +7819,8 @@ def _clone_or_reset_world(
     # IS reverse-topological order without recomputing it.
     in_place = (
         keep_processes
+        # A new browser for each trial means a new agent process, never one holding the last browser.
+        and not browser_started(context)
         and bool(existing_handles)
         # A process the harness stopped mid-trial (a worker past its deadline) comes back with a full respawn.
         and all(
@@ -7222,10 +7829,14 @@ def _clone_or_reset_world(
             if name not in job_shared_handles
         )
         and _stores_reset_in_place(manifest)
+        and not manifest.metadata.get("simulated_sites")
         and not any(
             isinstance(p, SourceProcess) and p.workspaces for p in manifest.processes
         )
     )
+    # The last trial's browser goes before the world's records are sealed again, so a page still open in it never
+    # reaches the next trial's world.
+    stop_browser(context, world_index)
     for name, handle in reversed(list(existing_handles.items())):
         if not in_place and name not in job_shared_handles:
             # M7, p6-review-r1: waits for real exit before `_seal_world_store` below `rmtree`s
@@ -7728,16 +8339,26 @@ def _read_customer_code_environment(work_directory: Path) -> dict[str, str]:
     return dict(typed.customer_code_environment)
 
 
+def read_job_json(
+    work_directory: Path, unknown: Callable[[str], ProcessRuntimeError]
+) -> Any | None:
+    """`/work/job.json` as JSON, or None when there is none (a local run). One that cannot be read fails the spawn,
+    with ``unknown`` saying which setting could not be told."""
+    try:
+        return json.loads((work_directory / "job.json").read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as exc:
+        raise unknown(f"job.json cannot be read as JSON ({exc})") from exc
+
+
 def _read_egress_allowed_hosts(work_directory: Path) -> tuple[str, ...] | None:
     """The hosts a controlled run allows the agent, from `/work/job.json` `metadata.egress_allowed_hosts`; None when
     the platform sent none (egress not controlled, or a local run). A `job.json` that cannot say, or a value that is
     not a list of host names, fails the spawn: a controlled run never starts with its egress uncontrolled."""
-    try:
-        raw = json.loads((work_directory / "job.json").read_text(encoding="utf-8"))
-    except FileNotFoundError:
+    raw = read_job_json(work_directory, _egress_unknown)
+    if raw is None:
         return None
-    except (OSError, ValueError) as exc:
-        raise _egress_unknown(f"job.json cannot be read as JSON ({exc})") from exc
     metadata = raw.get("metadata", {}) if isinstance(raw, dict) else None
     if not isinstance(metadata, dict):
         raise _egress_unknown(f"job.json {'metadata' if isinstance(raw, dict) else 'top level'} is not an object")
@@ -7915,6 +8536,62 @@ def _load_and_delete_secrets(
     return values, purposes
 
 
+def _recorded_clones(
+    receipt: ProviderProvisionReceipt,
+    context: ProviderContext,
+    spec: ProviderImportSpec,
+) -> ProviderProvisionReceipt | None:
+    """The receipt narrowed to the clones this run created, or None if it has none.
+
+    Only owned resources recorded for this attempt and world are kept. The source
+    agent, and the source response engine a Retell clone was copied from, are
+    never kept, whatever the receipt says about them.
+    """
+    if (
+        receipt.provider is not spec.type
+        or receipt.attempt_id != context.attempt_id
+        or receipt.world_id != context.world_id
+    ):
+        return None
+    sources = {spec.source_target_id}
+    for key in ("source_target_id", "source_response_engine_id"):
+        value = receipt.metadata.get(key)
+        if isinstance(value, str) and value.strip():
+            sources.add(value.strip())
+    owned = [
+        resource
+        for resource in receipt.resources
+        if resource.owned and resource.id.strip() not in sources
+    ]
+    if not owned:
+        return None
+    # A copy, not a new receipt: validating one would refuse a dropped source target.
+    return receipt.model_copy(update={"resources": owned})
+
+
+# The lifetime asked for a provider's tool and webhook URL when the attempt's end is unknown,
+# and the least ever asked for; the most is a day.
+_PUBLIC_URL_DEFAULT_TTL_SECONDS = 7200
+_PUBLIC_URL_MAX_TTL_SECONDS = 86400
+
+# The most one provider cleanup pass spends sending deletes: the worlds' clones within the
+# first, and what earlier passes left (already retried, so tried once) within the second. A
+# delete already sent may run up to its 10 s request timeout past either. A stopped run makes
+# two passes, ahead of its terminal and then in close(); for imported clones close()'s is the
+# short, leftovers-only one: at most about 30 + 20 s of the 90 s best-effort share of the 120 s
+# flush window, so close() still has time to stop the processes and upload their logs during a
+# provider outage. A repository lifecycle target's destroy command is only kept from starting
+# once the first has passed (the target is named as left over and stays recorded for the next
+# pass); one already started runs to its own timeout from alk.yaml (120 s unless set, at most
+# 1800 s), which neither bounds.
+_PROVIDER_CLEANUP_PASS_SECONDS = 20.0
+_PROVIDER_CLEANUP_RETRY_SECONDS = 10.0
+
+
+def _provider_api_key_name(spec: ProviderImportSpec) -> str:
+    return "VAPI_API_KEY" if spec.type.value == "vapi" else "RETELL_API_KEY"
+
+
 # --- §4 provision / close: the stateful RuntimeProvider adapter -----------------------------------
 
 
@@ -8039,6 +8716,20 @@ class ProcessRuntimeProvider:
         self._secrets_loaded = False
         self._provider_receipts: dict[int, ProviderProvisionReceipt] = {}
         self._provider_contexts: dict[int, ProviderContext] = {}
+        # Clones whose cleanup left resources behind: (world index, the import spec that made
+        # them, receipt narrowed to those resources). Kept apart from `_provider_receipts`,
+        # which names the clone a world calls, so a rebuilt world never takes a half-deleted
+        # clone for its own; each later cleanup pass tries them again with the spec that made
+        # them, never a later bundle's. Cleared by `close()`.
+        self._provider_cleanup_pending: list[
+            tuple[int, ProviderImportSpec, ProviderProvisionReceipt]
+        ] = []
+        # Repository lifecycle targets not known to be deleted, as ``w<world> <kind> <id>``:
+        # a destroy command that failed, including on a world rebuilt mid-run, or one a pass
+        # deadline kept from starting. Each later pass names them. Only report entries: a failed
+        # destroy is not run again, since a rebuilt world's provision writes its own context and
+        # receipt into the same folder. Cleared by `close()`.
+        self._provider_lifecycle_left: list[str] = []
 
         # C2 §1 rule 3 / §2 / §4 provider-instance state (per attempt): the effective ceiling
         # latch (monotone non-increasing), the degrade ledger, the in-memory retained scan
@@ -8510,6 +9201,10 @@ class ProcessRuntimeProvider:
             )
             self._diagnostic_work_directory = work_directory
             job_id = _read_job_id(work_directory)
+            simulated_sites = read_simulated_sites(bundle.metadata)
+            browser_sites = read_browser_allowed_sites(
+                work_directory, bundle_metadata=bundle.metadata
+            )
             context = SpawnContext(
                 work_directory=work_directory,
                 port_plan=port_plan,
@@ -8522,6 +9217,12 @@ class ProcessRuntimeProvider:
                     work_directory
                 ),
                 egress_allowed_hosts=_read_egress_allowed_hosts(work_directory),
+                browser_allowed_sites=browser_sites,
+                simulated_sites=simulated_sites,
+                # Read only where the job or bundle has sites: a job with no browser never parses the contract for one.
+                needs_browser=contract_needs_browser(bundle_dir)
+                if (browser_sites is not None or simulated_sites)
+                else False,
                 runner=self._runner,
                 sync_run=self._sync_run,
                 prober=self._prober,
@@ -8751,6 +9452,21 @@ class ProcessRuntimeProvider:
                 domain=FailureDomain.ENVIRONMENT,
             ) from exc
 
+    def _public_url_ttl_seconds(self) -> int:
+        """The lifetime to ask for a provider's tool and webhook URL: the rest of the attempt.
+
+        A clone keeps the URL it was made with for the whole run, so a URL that ends before
+        the attempt does cuts off the clone's tool calls and webhooks mid-run. Never less than
+        the default, and at most a day.
+        """
+        if self._provider_expires_at is None:
+            return _PUBLIC_URL_DEFAULT_TTL_SECONDS
+        remaining = math.ceil(self._provider_expires_at.timestamp() - time.time())
+        return max(
+            _PUBLIC_URL_DEFAULT_TTL_SECONDS,
+            min(remaining, _PUBLIC_URL_MAX_TTL_SECONDS),
+        )
+
     def _ensure_provider_target(
         self, world_index: int, runtime: EnvironmentRuntime
     ) -> None:
@@ -8759,12 +9475,10 @@ class ProcessRuntimeProvider:
         if spec is None and import_spec is None:
             return
         if world_index in self._provider_receipts:
-            # A rebuilt world gets fresh metadata but keeps its clone, which still sends the
-            # secret it was created with.
-            existing = self._provider_contexts.get(world_index)
-            if existing is not None and existing.tool_secret:
-                key = request_binding.SECRET_METADATA_KEY
-                runtime.metadata[key] = existing.tool_secret
+            # A rebuilt world gets fresh metadata but keeps its clone, which still
+            # sends the secret it was created with: both are read back from the
+            # stored receipt, so the world never falls back to the source agent.
+            self._publish_provider_target(world_index, runtime)
             return
         if self._context is None or self._manifest is None:
             raise ProcessRuntimeError(
@@ -8792,7 +9506,9 @@ class ProcessRuntimeProvider:
                 "a hosted public URL resolver is required for provider webhooks and tools",
                 domain=FailureDomain.INFRASTRUCTURE,
             )
-        public_base_url = self._public_url_resolver(port, 7200).rstrip("/")
+        public_base_url = self._public_url_resolver(
+            port, self._public_url_ttl_seconds()
+        ).rstrip("/")
         process_name = spec.process or self._manifest.runtime.control_service
         process = next(
             (entry for entry in self._manifest.processes if entry.name == process_name),
@@ -8880,8 +9596,7 @@ class ProcessRuntimeProvider:
             ) from exc
         self._provider_receipts[world_index] = receipt
         self._provider_contexts[world_index] = context
-        runtime.metadata["provider_target_id"] = receipt.target.id
-        runtime.metadata["provider_target_kind"] = receipt.target.kind
+        self._publish_provider_target(world_index, runtime)
 
     def _ensure_imported_provider_target(
         self,
@@ -8907,7 +9622,9 @@ class ProcessRuntimeProvider:
                 "a hosted public URL resolver is required for imported provider tools",
                 domain=FailureDomain.INFRASTRUCTURE,
             )
-        public_base_url = self._public_url_resolver(port, 7200).rstrip("/")
+        public_base_url = self._public_url_resolver(
+            port, self._public_url_ttl_seconds()
+        ).rstrip("/")
         tool_secret = request_binding.new_secret() if spec.request_binding else None
         context = ProviderContext(
             attempt_id=self._provider_attempt_id or self._context.job_id,
@@ -8936,13 +9653,52 @@ class ProcessRuntimeProvider:
                 str(exc),
                 domain=FailureDomain.ENVIRONMENT,
             ) from exc
+        # Stored the moment the clone exists, before anything calls it, with the
+        # agent it was copied from: a rebuild reads the clone back from here, and
+        # cleanup never deletes that source agent.
+        metadata = {**receipt.metadata, "source_target_id": spec.source_target_id}
+        receipt = receipt.model_copy(update={"metadata": metadata})
         self._provider_receipts[world_index] = receipt
         self._provider_contexts[world_index] = context
-        runtime.metadata["provider_target_id"] = receipt.target.id
+        self._publish_provider_target(world_index, runtime)
+
+    def _publish_provider_target(
+        self, world_index: int, runtime: EnvironmentRuntime
+    ) -> None:
+        """Put the world's recorded provider target on its runtime metadata.
+
+        Read from the stored receipt, never from the job's config: a world rebuilt
+        mid-run starts with fresh metadata, and must keep calling the clone made for
+        it rather than the source agent that clone was copied from.
+        """
+        receipt = self._provider_receipts.get(world_index)
+        context = self._provider_contexts.get(world_index)
+        import_spec = self._provider_import_spec()
+        source_id = import_spec.source_target_id if import_spec is not None else None
+        target_id = receipt.target.id.strip() if receipt is not None else ""
+        if receipt is None or context is None or not target_id:
+            raise ProcessRuntimeError(
+                "provider_import" if import_spec is not None else "provider_lifecycle",
+                "spawn_failed",
+                f"provider_clone_unavailable: world {world_index} has no recorded "
+                "provider target",
+                domain=FailureDomain.ENVIRONMENT,
+            )
+        if source_id is not None and target_id == source_id:
+            raise ProcessRuntimeError(
+                "provider_import",
+                "spawn_failed",
+                f"provider_clone_unavailable: world {world_index} recorded the "
+                "source agent as its clone",
+                domain=FailureDomain.ENVIRONMENT,
+            )
+        runtime.metadata["provider_target_id"] = target_id
         runtime.metadata["provider_target_kind"] = receipt.target.kind
-        runtime.metadata["provider_import_source_target_id"] = spec.source_target_id
-        if tool_secret is not None:
-            runtime.metadata[request_binding.SECRET_METADATA_KEY] = tool_secret
+        if source_id is not None:
+            runtime.metadata["provider_import_source_target_id"] = source_id
+        if context.tool_secret:
+            key = request_binding.SECRET_METADATA_KEY
+            runtime.metadata[key] = context.tool_secret
 
     def _lifecycle_user(
         self, process: SourceProcess, lifecycle_directory: Path
@@ -8970,40 +9726,96 @@ class ProcessRuntimeProvider:
         )
         return resolved.pw_uid, resolved.pw_gid
 
-    def _destroy_provider_target(self, world_index: int) -> None:
-        receipt = self._provider_receipts.pop(world_index, None)
-        context = self._provider_contexts.pop(world_index, None)
+    def _destroy_provider_target(
+        self, world_index: int, *, deadline: float | None = None
+    ) -> None:
+        """Delete one world's provider target.
+
+        What an imported clone's cleanup left is kept in `_provider_cleanup_pending`, for the
+        next pass to delete. A repository lifecycle target its destroy command did not delete
+        is kept in `_provider_lifecycle_left`, for the next pass to name. One whose destroy
+        command ``deadline`` kept from starting is named there too, and stays recorded as the
+        world's for the next pass to destroy (a stopped run's close(), say); a bundle-digest
+        rebuild drops that record and the folder its destroy reads, so then it is only named.
+        """
+        if deadline is None:
+            deadline = time.monotonic() + _PROVIDER_CLEANUP_PASS_SECONDS
+        # Read before the receipt is taken, so a spec that cannot be read leaves it recorded.
         spec = self._provider_spec()
         import_spec = self._provider_import_spec()
+        receipt = self._provider_receipts.pop(world_index, None)
+        context = self._provider_contexts.pop(world_index, None)
         if receipt is None or context is None or self._context is None:
+            if spec is not None or import_spec is not None:
+                logger.warning(
+                    "provider cleanup skipped for world %s: no recorded clone",
+                    world_index,
+                )
             return
         if import_spec is not None:
-            secret_name = (
-                "VAPI_API_KEY" if import_spec.type.value == "vapi" else "RETELL_API_KEY"
-            )
+            clones = _recorded_clones(receipt, context, import_spec)
+            if clones is None:
+                logger.warning(
+                    "provider cleanup skipped for world %s: the receipt records no "
+                    "clone made by this run",
+                    world_index,
+                )
+                return
             try:
                 destroy_imported_target(
                     import_spec,
-                    receipt=receipt,
-                    api_key=self._secret_values.get(secret_name, ""),
+                    receipt=clones,
+                    api_key=self._secret_values.get(
+                        _provider_api_key_name(import_spec), ""
+                    ),
+                    deadline=deadline,
                 )
-            except ProviderImportError as exc:
+            except ProviderCleanupIncomplete as exc:
+                self._keep_for_cleanup(world_index, import_spec, clones, exc.remaining)
                 logger.error(
                     "provider import cleanup failed for world %s: %s", world_index, exc
+                )
+            except Exception as exc:  # noqa: BLE001 - the clone ids must outlive any failure
+                # Not known to be deleted: the whole narrowed receipt is tried again.
+                self._provider_cleanup_pending.append((world_index, import_spec, clones))
+                logger.error(
+                    "provider import cleanup failed for world %s: %s: %s",
+                    world_index,
+                    type(exc).__name__,
+                    exc,
                 )
             return
         if spec is None:
             return
-        process_name = spec.process or self._manifest.runtime.control_service
-        lifecycle_directory = (
-            self._context.work_directory / "provider" / f"w{world_index}"
-        )
-        process = next(
-            entry for entry in self._manifest.processes if entry.name == process_name
-        )
+        target = f"w{world_index} {receipt.target.kind} {receipt.target.id}"
+        # An earlier pass may have named it: below it is either deleted or named again, once.
+        self._provider_lifecycle_left = [
+            entry for entry in self._provider_lifecycle_left if entry != target
+        ]
+        if time.monotonic() >= deadline:
+            # The destroy command runs to its own timeout from alk.yaml, which the pass deadline
+            # cannot cut short once it has started: past the deadline it is not started. The
+            # target stays recorded as the world's, for the next pass to destroy.
+            self._provider_receipts[world_index] = receipt
+            self._provider_contexts[world_index] = context
+            self._provider_lifecycle_left.append(target)
+            logger.warning(
+                "provider cleanup for world %s left for the next pass: the cleanup pass "
+                "deadline has passed",
+                world_index,
+            )
+            return
+        deleted = False
         try:
             # Inside the try: teardown goes on to stop the world's processes whatever the
             # lifecycle user left in its folder.
+            process_name = spec.process or self._manifest.runtime.control_service
+            lifecycle_directory = (
+                self._context.work_directory / "provider" / f"w{world_index}"
+            )
+            process = next(
+                entry for entry in self._manifest.processes if entry.name == process_name
+            )
             invocation = build_lifecycle_invocation(
                 command=spec.destroy,
                 source_directory=build_tree_dir(self._context.work_directory, process_name),
@@ -9031,10 +9843,138 @@ class ProcessRuntimeProvider:
                     world_index,
                     returncode,
                 )
+            else:
+                deleted = True
         except (ProviderLifecycleError, OSError) as exc:
             # OSError: what the lifecycle user left where the harness writes its log or hands
             # the folder over (a folder named destroy.log, say).
             logger.error("provider cleanup failed for world %s: %s", world_index, exc)
+        finally:
+            if not deleted:
+                # Also when an error goes on past here: a world rebuilt mid-run drops its
+                # receipt now, and only this list still names the target.
+                self._provider_lifecycle_left.append(target)
+
+    def _keep_for_cleanup(
+        self,
+        world_index: int,
+        import_spec: ProviderImportSpec,
+        clones: ProviderProvisionReceipt,
+        remaining: list[ProviderResource],
+    ) -> None:
+        """Keep what a cleanup left behind, for the next pass to try again.
+
+        Only resources of ``clones``, the receipt already narrowed to this run's clones,
+        are kept, never the source agent, whatever the error names.
+        """
+        left = {resource.id for resource in remaining}
+        kept = [resource for resource in clones.resources if resource.id in left]
+        if kept:
+            self._provider_cleanup_pending.append(
+                (world_index, import_spec, clones.model_copy(update={"resources": kept}))
+            )
+
+    def _retry_provider_cleanup(
+        self,
+        pending: list[tuple[int, ProviderImportSpec, ProviderProvisionReceipt]],
+        *,
+        deadline: float,
+    ) -> None:
+        """Try once more what earlier passes left, each with the spec that made it.
+
+        Consumes ``pending`` as it goes, so whatever an error stops it short of is still in
+        it. Each resource is tried once: an earlier pass already waited out its retries.
+        """
+        while pending:
+            world_index, import_spec, receipt = pending.pop(0)
+            try:
+                destroy_imported_target(
+                    import_spec,
+                    receipt=receipt,
+                    api_key=self._secret_values.get(
+                        _provider_api_key_name(import_spec), ""
+                    ),
+                    deadline=deadline,
+                    retry=False,
+                )
+            except ProviderCleanupIncomplete as exc:
+                self._keep_for_cleanup(world_index, import_spec, receipt, exc.remaining)
+                logger.error(
+                    "provider import cleanup failed again for world %s: %s",
+                    world_index,
+                    exc,
+                )
+            except Exception as exc:  # noqa: BLE001 - the clone ids must outlive any failure
+                self._provider_cleanup_pending.append((world_index, import_spec, receipt))
+                logger.error(
+                    "provider import cleanup failed again for world %s: %s: %s",
+                    world_index,
+                    type(exc).__name__,
+                    exc,
+                )
+
+    def _destroy_provider_targets_sync(self) -> list[str]:
+        """Delete every world's provider target, then try again what an earlier pass left,
+        sending no delete and starting no repository lifecycle destroy command past
+        `_PROVIDER_CLEANUP_PASS_SECONDS` from the start, nor a retry past
+        `_PROVIDER_CLEANUP_RETRY_SECONDS` from when the retries start.
+
+        Returns the provider resources still not deleted, as ``w<world> <kind> <id>``,
+        repository lifecycle targets an earlier pass or a world rebuild left included.
+        """
+        deadline = time.monotonic() + _PROVIDER_CLEANUP_PASS_SECONDS
+        earlier, self._provider_cleanup_pending = self._provider_cleanup_pending, []
+        left: list[str] = []
+        try:
+            for world_index in list(self._provider_receipts):
+                recorded = self._provider_receipts.get(world_index)
+                try:
+                    self._destroy_provider_target(world_index, deadline=deadline)
+                except Exception as exc:  # noqa: BLE001 - one world never stops the others
+                    logger.error(
+                        "provider cleanup failed for world %s: %s: %s",
+                        world_index,
+                        type(exc).__name__,
+                        exc,
+                    )
+                    if recorded is not None:
+                        left.append(
+                            f"w{world_index} {recorded.target.kind} {recorded.target.id}"
+                        )
+            self._retry_provider_cleanup(
+                earlier,
+                deadline=min(
+                    deadline, time.monotonic() + _PROVIDER_CLEANUP_RETRY_SECONDS
+                ),
+            )
+        finally:
+            # Whatever an error stopped the retry short of is still owed a delete.
+            self._provider_cleanup_pending.extend(earlier)
+        # Once each: a lifecycle target whose destroy raised is in `left` and in the list too.
+        return list(
+            dict.fromkeys(
+                [
+                    *left,
+                    *self._provider_lifecycle_left,
+                    *(
+                        f"w{world_index} {resource.kind} {resource.id}"
+                        for world_index, _spec, receipt in self._provider_cleanup_pending
+                        for resource in receipt.resources
+                    ),
+                ]
+            )
+        )
+
+    async def destroy_provider_targets(self) -> list[str]:
+        """Delete the provider targets made for this attempt's worlds now, ahead of `close()`.
+
+        A stopped run's sandbox can be deleted as soon as its terminal event arrives, so the
+        hosted entrypoint calls this before it sends a canceled terminal. `close()` does the
+        same again for whatever is still recorded. Returns what could not be deleted.
+        """
+        import asyncio
+
+        return await asyncio.to_thread(self._destroy_provider_targets_sync)
 
     def _ensure_world(self, world_index: int) -> None:
         """§4 rule 1: "completes or replaces partial/unhealthy worlds and never duplicates." A
@@ -9113,6 +10053,7 @@ class ProcessRuntimeProvider:
         metadata = {
             **self._control_metadata(world_index),
             **_dispatch_metadata(result.handles),
+            **browser_metadata(self._context, world_index),
         }
         if existing is not None:
             existing.runtime_id = new_runtime_id(self._bundle_digest, world_index)
@@ -9133,6 +10074,7 @@ class ProcessRuntimeProvider:
         self._runtimes[world_index]._local_auth_values = dict(
             self._context.local_auth_values.get(world_index, {})
         )
+        self._runtimes[world_index]._site_key = self._context.site_keys.get(world_index)
 
     def _control_metadata(self, world_index: int) -> dict[str, Any]:
         """Per-world facts the CallRunner needs, surfaced on `EnvironmentRuntime.metadata`:
@@ -9185,6 +10127,11 @@ class ProcessRuntimeProvider:
         if env.get("ALK_TOOL_SPANS_JOIN"):
             # The build switched this agent's spans on with a rule for how the reader joins them.
             metadata["tool_spans_join"] = env["ALK_TOOL_SPANS_JOIN"]
+        if env.get("ALK_WORLD_DOOR_ROUTE"):
+            # Under route mode the runner sends no turn until the door's mark is written.
+            metadata["world_door_route"] = env["ALK_WORLD_DOOR_ROUTE"]
+            if env.get("ALK_WORLD_DOOR_MARK"):
+                metadata["world_door_mark"] = _fill(env["ALK_WORLD_DOOR_MARK"])
         trace = env.get("HARNESS_TOOL_TRACE")
         if trace:
             metadata["tool_trace_path"] = _fill(trace)
@@ -9304,7 +10251,11 @@ class ProcessRuntimeProvider:
             logger.warning("process diagnostic enumeration failed; continuing teardown")
 
     def _teardown_world(self, world_index: int) -> None:
+        # What it does not delete is kept for the next cleanup pass to retry or name.
         self._destroy_provider_target(world_index)
+        if self._context is not None:
+            close_browsers(self._context, world_index)
+            self._context.site_keys.pop(world_index, None)
         handles = self._world_handles.pop(world_index, {})
         # N12, p6-review-r2 (MINOR): reversed — `handles`' insertion order is `spawn_world`'s own
         # `_topological_order` (dependencies first), so terminating it forward sends SIGTERM to a
@@ -9317,6 +10268,9 @@ class ProcessRuntimeProvider:
                     self._manifest, name
                 )
                 _terminate_and_wait(handle.handle, prefer_interrupt=prefer_interrupt)
+        _release_world_ports(
+            {name: handle for name, handle in handles.items() if name not in self._job_shared_handles}
+        )
         self._drop_world_shared_databases(world_index)  # m4
         runtime = self._runtimes.pop(world_index, None)
         if runtime is not None:
@@ -9414,6 +10368,7 @@ class ProcessRuntimeProvider:
         if current is None:
             current = runtime
             self._runtimes[world_index] = current
+        current._site_key = self._context.site_keys.get(world_index)
         if not sentinel_ok:
             current.state = RuntimeState.UNHEALTHY
             return
@@ -9426,7 +10381,28 @@ class ProcessRuntimeProvider:
         healthy_now = _poll_runtime_health(
             self._manifest, current, prober=self._context.prober
         )
-        current.state = RuntimeState.READY if healthy_now else RuntimeState.UNHEALTHY
+        # READY is set last, once the world names its provider clone (when the bundle
+        # declares one): a raise on the way leaves it UNHEALTHY, never READY.
+        current.state = RuntimeState.UNHEALTHY
+        if not healthy_now:
+            return
+        if world_index in self._provider_receipts:
+            # A world that comes back READY here keeps calling its recorded clone.
+            self._publish_provider_target(world_index, current)
+        elif (
+            self._provider_spec() is not None
+            or self._provider_import_spec() is not None
+        ):
+            # No clone was ever made for this world: its provision ended unhealthy,
+            # and only provision() makes one. The world stays out of the pool, so
+            # the scheduler's next provision() rebuilds it and makes the clone.
+            logger.warning(
+                "world %s left unhealthy after reset: it has no provider clone yet; "
+                "the next provision makes one",
+                world_index,
+            )
+            return
+        current.state = RuntimeState.READY
 
     async def clone_world_database(
         self, runtime: EnvironmentRuntime, name: str
@@ -9525,8 +10501,20 @@ class ProcessRuntimeProvider:
         steps (clearing this instance's own dicts) ever ran, so the second `close()` §4.4 requires
         to be a no-op was no longer one. Logged, never raised, so cleanup always reaches the end.
         """
-        for world_index in list(self._provider_receipts):
-            self._destroy_provider_target(world_index)
+        try:
+            left = self._destroy_provider_targets_sync()
+        except Exception:  # noqa: BLE001 - m10: teardown always reaches the end
+            logger.exception("teardown: provider target cleanup failed; continuing")
+            left = []
+        if left:
+            logger.error(
+                "provider_cleanup_incomplete: these provider resources made for this run "
+                "are still in the provider account: %s",
+                ", ".join(left),
+            )
+        if self._context is not None:
+            # Before the worlds' folders go: each browser's profile is in its world's scratch.
+            close_browsers(self._context)
 
         # N12, p6-review-r2 (MINOR): reversed per world (dependents before the engine they depend
         # on — see `_teardown_world`'s own note) and bounded by `self._close_wait_timeout_seconds`
@@ -9544,6 +10532,9 @@ class ProcessRuntimeProvider:
                         timeout=self._close_wait_timeout_seconds,
                         prefer_interrupt=prefer_interrupt,
                     )
+            _release_world_ports(
+                {name: handle for name, handle in handles.items() if name not in self._job_shared_handles}
+            )
         for name, handle in reversed(list(self._job_shared_handles.items())):
             prefer_interrupt = self._manifest is not None and _prefers_interrupt(
                 self._manifest, name
@@ -9570,11 +10561,13 @@ class ProcessRuntimeProvider:
         if self._context:
             self._context.local_auth_values.clear()
             self._context.local_auth_redactions.clear()
+            self._context.site_keys.clear()
             for proxy in self._context.egress_proxies.values():
                 proxy.close()
             self._context.egress_proxies.clear()
         for runtime in self._runtimes.values():
             runtime._local_auth_values.clear()
+            runtime._site_key = None
         self._job_shared_handles = {}
         self._world_handles = {}
         self._runtimes = {}
@@ -9590,6 +10583,11 @@ class ProcessRuntimeProvider:
         cleared at the end regardless of what failed along the way (m10).
         """
         self._teardown_processes_and_directories(work_directory)
+        # Its final pass has logged whatever is still left; a provider reused for a new job
+        # never retries, or reports, the previous job's clones. Cleared here, not in the
+        # shared teardown: a bundle-digest rebuild keeps them for the next pass.
+        self._provider_cleanup_pending = []
+        self._provider_lifecycle_left = []
         try:
             self._secrets_path.unlink(
                 missing_ok=True

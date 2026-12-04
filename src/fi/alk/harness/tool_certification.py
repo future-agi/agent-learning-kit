@@ -18,6 +18,7 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .contract import AgentContract, runtime_owns_tools
+from .source_tool_evidence import module_defines_top_level_function
 from .world_door import READ_METHODS
 
 TOOL_CERTIFICATION_SCHEMA_VERSION = "futureagi.tool-certification.v1"
@@ -121,6 +122,15 @@ def framework_coordination(tool: Any, entry: Any, contract: AgentContract, sourc
     # Absent from the source, or shipped there only as the framework's own library that the app depends on (a
     # framework's monorepo holds both the library and its example apps).
     return not found or _library_the_app_depends_on(source, package, found)
+
+
+def _watched_in_source(entry: Any, source: Path) -> bool:
+    """Whether an entry with no callable seam still names a module-level function the submitted source defines,
+    so the bundle can watch it while the agent runs: mode ``unreachable`` (or unset), a dotted module that resolves
+    to a file in the source (or its ``src/``), and that file defining the callable at module level."""
+    if entry.mode not in {"", "unreachable"}:
+        return False
+    return module_defines_top_level_function(source, entry.module.strip(), entry.callable.strip())
 
 
 def _source_imports(source: Path, package: str) -> bool:
@@ -342,6 +352,21 @@ def certify_tool_inventory(
                     schema_validated=True,
                     implementation_validated=True,
                     reason="service seam is declared; semantic effects are captured during calls",
+                )
+            )
+        elif source is not None and _watched_in_source(entry, source):
+            # A tool the agent runs inside its own process with no seam the harness can call on its own (a function
+            # a framework wraps in its own tool object): the bundle watches the named callable while the agent runs,
+            # so its calls and effects are observed in the run, not probed here.
+            results.append(
+                ToolCertification(
+                    tool=tool.name,
+                    entrypoint_mode=entry.mode or "unreachable",
+                    probe_mode=ToolProbeMode.RUNTIME_ONLY,
+                    availability=ToolAvailability.RUNTIME_ONLY,
+                    schema_validated=True,
+                    implementation_validated=False,
+                    reason=f"runs inside the agent ({entry.module}.{entry.callable}); its calls are watched in the run",
                 )
             )
         else:

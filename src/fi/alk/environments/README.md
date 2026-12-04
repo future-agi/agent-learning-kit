@@ -29,6 +29,7 @@ Each package's `README.md` lists its tools, scenarios, coverage map and known ga
 | `telecommunications` | V03 Telecommunications | 18 + Gmail 8 + Jira 13 | 100 | 5/5 | Wave B group 1: outages, safe scripted diagnostics, policy credits, cases and visits; the support mailbox and the network operations Jira linked to the same subscribers and incidents; `tests/harness/test_telecommunications_validation.py` |
 | `utilities` | V04 Utilities | 18 + Gmail 8 + Drive 5 | 100 | 5/5 | Wave B group 1: bills reconciled to readings and tariff versions, rule-bound payment plans, readings and reviews, emergency-first hazards; the billing mailbox and the policy library linked to the same accounts and rules; `tests/harness/test_utilities_validation.py` |
 | `insurance` | V05 Insurance | 17 + Gmail 8 + Drive 5 + Jira 13 | 100 | 5/5 | Wave B group 1: first notice of loss on the policy version in force on the loss date, required fields and evidence, duplicates, date-mismatch referrals, routing with CAT events and large losses, no coverage decisions; the claims mailbox, the claims library and claims operations Jira linked to the same policyholders and claims; `tests/harness/test_insurance_validation.py` |
+| `taskly_site` | Simulated website (Taskly 1.0) | 6 (`site-server` `/api/*`) | 6 | — | Hosted browser-agent simulated site (`app.taskly.test`, Seed A · 120 todos, 6 pages), stateless browser sessions, `tests/harness/test_taskly_site_validation.py` |
 
 ### Workbook cases
 

@@ -35,6 +35,7 @@ from .call_runner import (
 from .contract import AgentContract
 from .privilege import IsolationMode, isolation_mode
 from .hosted_scheduler import WORKER_LIMITS_NOT_ENFORCED, CallAborted, CallCancelled, CallOutcome, Scenario, World
+from .kit_browser import browser_notices
 from .outbound import ArtifactKind, format_rfc3339_millis
 from .process_runtime import EnvironmentRuntime
 from .run.conversation import ChatActors, TargetConversationEnded, Transcript, converse
@@ -274,8 +275,22 @@ def _scenario_document(bundle_dir: Path, key: str) -> dict[str, Any]:
             body = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
-        if isinstance(body, dict) and body.get("scenario_key") == key:
-            return body
+        if not isinstance(body, dict):
+            continue
+        if body.get("scenario_key") == key or body.get("task_id") == key:
+            doc = dict(body)
+            doc.setdefault("scenario_key", key)
+            if not str(doc.get("instruction") or "").strip():
+                slug = str(doc.get("slug") or path.parent.name)
+                sim_path = bundle_dir / "user_simulator" / "scenarios" / f"{slug}.json"
+                if sim_path.is_file():
+                    try:
+                        sim_doc = json.loads(sim_path.read_text(encoding="utf-8"))
+                    except (OSError, ValueError):
+                        sim_doc = None
+                    if isinstance(sim_doc, dict) and sim_doc.get("instruction"):
+                        doc["instruction"] = str(sim_doc["instruction"])
+            return doc
     raise CallAborted(f"chat_scenario_document_unavailable: scenario_key={key!r}")
 
 
@@ -1027,6 +1042,36 @@ def _resolved_chat_actors(
     return resolved
 
 
+# Longest the runner waits, before a routed agent's first turn, for its door's mark.
+WORLD_DOOR_MARK_SECONDS = 15.0
+
+
+async def require_world_door(runtime: Any, wait_seconds: float | None = None) -> None:
+    """Under route mode, wait for the mark the door writes in the agent's world
+    directory once it is in place (`in_process_door_bootstrap.install`).
+
+    The door answers the agent's tools from inside its process; a start that kept its
+    hook from loading would let each tool run its own body against the agent's
+    backend, which is not in this world. No mark within the wait, or no mark named
+    at all: no turn is sent and the trial fails, saying why."""
+    metadata = getattr(runtime, "metadata", None) or {}
+    if metadata.get("world_door_route") != "mcp":
+        return
+    named = metadata.get("world_door_mark")
+    mark = Path(named) if isinstance(named, str) and named.strip() else None
+    wait = WORLD_DOOR_MARK_SECONDS if wait_seconds is None else wait_seconds
+    deadline = time.monotonic() + wait
+    while mark is None or not mark.is_file():
+        if mark is None or time.monotonic() >= deadline:
+            raise CallAborted(
+                "world_door_unconfirmed: the agent's process never said its tools "
+                "are routed to the world, so no turn was sent (its start may keep "
+                "Python from loading the harness's hook)",
+                code="target_agent_failed",
+            )
+        await asyncio.sleep(0.2)
+
+
 async def _drive_conversation(
     target: HostedChatTarget,
     scenario: ConversationScenario,
@@ -1047,13 +1092,20 @@ class HostedChatCallRunner:
     """Drive a repository chat ingress inside its leased world."""
 
     def __init__(self, adapter: ArtifactUploader, context: CallRunnerContext) -> None:
-        from .call_runner import TrialRecords, sealed_seed
+        from .call_runner import TrialRecords, is_site_bundle, sealed_seed
 
         self._adapter = adapter
         self._context = context
         # The last conversation's calls the harness ran at the world (``HostedChatTarget``).
         self.received: list[Call] = []
-        self._records = TrialRecords(sealed_seed(context.work_directory))
+        self._is_site = is_site_bundle(
+            context.bundle_dir, metadata=getattr(context.job, "metadata", None)
+        )
+        self._records = TrialRecords(
+            sealed_seed(context.work_directory),
+            require_sealed_seed=self._is_site,
+        )
+        self._reset_ms: dict[int, int] = {}
         contract_path = context.bundle_dir / "contract.json"
         if not contract_path.is_file():
             self._contract: AgentContract | None = None
@@ -1061,6 +1113,16 @@ class HostedChatCallRunner:
             self._contract = AgentContract.model_validate_json(
                 contract_path.read_text(encoding="utf-8")
             )
+
+    async def before_setup(
+        self, runtime: EnvironmentRuntime, *, reset_ms: int | None = None
+    ) -> dict[str, Any] | None:
+        """Read the trial's start on its reset world, before the scenario's setup writes."""
+        from .call_runner import record_before_setup
+
+        return await record_before_setup(
+            self._records, self._reset_ms, runtime, reset_ms=reset_ms
+        )
 
     def started_before_setup(self, runtime: EnvironmentRuntime, state: dict[str, Any]) -> None:
         """Whether the trial started from the seed, as the process that ran its setup read it first."""
@@ -1095,6 +1157,7 @@ class HostedChatCallRunner:
             raise CallAborted(
                 "chat_capability_unavailable: target_http endpoint is absent"
             )
+        await require_world_door(runtime)
 
         source_key = (
             getattr(scenario, "source_scenario_key", None) or scenario.scenario_key
@@ -1133,14 +1196,19 @@ class HostedChatCallRunner:
         from .actor_dispatch import DoorActs, action_descriptions, build_dispatcher
         from .actor_meter import ActorMeter
         from .actors import acting_fields, load_actors
-        from .call_runner import actor_limits
+        from .call_runner import actor_limits, is_site_bundle
 
         listing = load_actors(self._context.bundle_dir)
         world_db = runtime.endpoints.get("world_db")
         service = runtime.endpoints.get("tools_api")
-        # The tool proxy and the in-process door log the agent's and its limited workers' calls in the world's table:
-        # read it whenever the trial is proxied or has limited workers, cast or not.
+        # The tool proxy, in-process door, and simulated-site server all log the agent's calls in
+        # the world's `_alk_tool_trace` table: mirror and read it whenever any of them is present.
         proxied = runtime.endpoints.get("tool_proxy") is not None or runtime.endpoints.get("world_door") is not None
+        site_world = self._is_site or is_site_bundle(
+            self._context.bundle_dir, runtime, getattr(self._context.job, "metadata", None)
+        )
+        if site_world:
+            self._records.enable_sealed_seed_requirement()
         limited_workers = (Path(self._context.bundle_dir) / "generated" / "tool-proxy" / "permissions.json").is_file()
         # The scenario's faults are a rule of its graded trials; a readiness probe checks the tools' binding without them.
         from .call_runner import _bundle_contract
@@ -1154,7 +1222,7 @@ class HostedChatCallRunner:
         door = chat_door(
             target_world,
             world_db.address
-            if (listing.actors or proxied or limited_workers) and world_db is not None and world_db.protocol == "postgres"
+            if (listing.actors or proxied or site_world or limited_workers) and world_db is not None and world_db.protocol == "postgres"
             else None,
             {
                 one.id: {"permitted_actions": list(one.permitted_actions), "on_behalf_of": one.on_behalf_of}
@@ -1175,9 +1243,10 @@ class HostedChatCallRunner:
         trial = f"{job_id}:{scenario.scenario_key}"
         trial_started = time.time()
         records_dsn = world_db.address if world_db is not None and world_db.protocol == "postgres" else None
-        # The door sees the agent's tools when it runs them itself (tools the agent asks for over its interface), or
-        # when a tool proxy or the in-process door stands in front of the agent's own.
-        door_sees_tools = proxied or bool(interface is not None and getattr(interface, "include_tools", False))
+        # The door sees the agent's tools when it runs them itself (tools the agent asks for over its interface),
+        # when a tool proxy or the in-process door stands in front of the agent's own, or on a simulated site
+        # where the site server executes and logs every page action against the world database.
+        door_sees_tools = proxied or site_world or bool(interface is not None and getattr(interface, "include_tools", False))
         dispatcher = build_dispatcher(
             # What actors watch (an on_tool trigger) includes the agent's calls through its tool proxy.
             document, self._context.bundle_dir, act=acts, read_log=lambda: _trial_log(door, trial_started),
@@ -1390,6 +1459,13 @@ class HostedChatCallRunner:
             from .call_runner import upload_end_state, worker_channels_held
 
             sealed = await asyncio.to_thread(self._records.end, id(runtime), records_dsn)
+            reset_ms = self._reset_ms.pop(id(runtime), None)
+            if (
+                reset_ms is not None
+                and isinstance(sealed.get("start"), dict)
+                and "reset_ms" not in sealed["start"]
+            ):
+                sealed["start"] = {**sealed["start"], "reset_ms": reset_ms}
             kept = await upload_end_state(self._adapter, scenario.scenario_key, sealed, _trial_log(door, trial_started))
             # `door` says a door stood for these counts, so a reader never takes a record from before it for one.
             world_record = {
@@ -1426,12 +1502,20 @@ class HostedChatCallRunner:
                 world_record["unenforced_deadlines"] = unenforced
 
         # The world applied one of the agent's writes twice after its answer was lost: the scenario fails.
-        trial_log = _readable_trial_log(door, trial_started, proxied=proxied) if door is not None else []
+        trial_log = (
+            _readable_trial_log(door, trial_started, proxied=(proxied or site_world))
+            if door is not None
+            else []
+        )
         transcript.calls[:] = one_call_per_lost_answer(transcript.calls, trial_log)
         duplicates = duplicate_commits(trial_log or [], getattr(scenario, "solution", None) or ())
         if duplicates:
             world_record = {**(world_record or {}), "duplicates": duplicates}
-        if door_sees_tools and sealed_without_door(runtime.endpoints, transcript.calls, trial_log):
+        if (
+            door_sees_tools
+            and not site_world
+            and sealed_without_door(runtime.endpoints, transcript.calls, trial_log)
+        ):
             # Sealed with no world door, the agent ran the tools it was offered itself: its calls are in its own trace
             # and none reached the world here, so what it changed is unknown, never "no change". The workers the
             # harness stopped, and those it could not, are still said.
@@ -1494,6 +1578,9 @@ class HostedChatCallRunner:
         said += unenforced_deadline_notices(unenforced) + stopped_notices
         said += repeated_untimed_notices(transcript.calls) + hand_off_notices(runtime)
         said += tool_span_notices(runtime, transcript.calls) + world_failure_notices(trial_log)
+        # Whether the environment's browser was started, and used. Said, not graded: a task may need no browsing, so
+        # an unused browser does not change the trial's reading, only what it reports.
+        said += browser_notices(runtime)
         if said:
             transcript.notices = said
         ended = datetime.now(timezone.utc)
@@ -1529,7 +1616,11 @@ class HostedChatCallRunner:
             duplicates=tuple(duplicates),
             unmeasured=unmeasured_reasons(transcript.notices or ()),
             world_failures=world_failure_reasons(transcript.notices or ()),
-            missing_evidence=missing_evidence(transcript.notices or (), world_record),
+            missing_evidence=missing_evidence(
+                transcript.notices or (),
+                world_record,
+                require_reset_record=site_world,
+            ),
             actor_briefs={
                 **{str(one["id"]): str(one.get("brief") or "") for one in chat_actors if one.get("brief")},
                 **(dispatcher.briefs if dispatcher is not None else {}),

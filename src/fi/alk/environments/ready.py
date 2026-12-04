@@ -49,6 +49,7 @@ READY_ENVIRONMENTS = (
     "saas_subscriptions",
     "sales_intake",
     "service_scheduling",
+    "taskly_site",
     "telecommunications",
     "utilities",
 )
