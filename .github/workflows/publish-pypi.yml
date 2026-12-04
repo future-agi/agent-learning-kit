@@ -34,7 +34,9 @@ permissions:
 
 env:
   PYPI_PROJECT: agent-learning-kit
-  UV_VERSION: "0.12.9"
+  # Keep in step with the uv that writes uv.lock (lock format revision 5), so
+  # a re-lock here never downgrades the format.
+  UV_VERSION: "0.13.9"
 
 jobs:
   validate:
