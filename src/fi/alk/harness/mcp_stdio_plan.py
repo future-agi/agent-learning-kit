@@ -119,11 +119,14 @@ def _absolute(name: str, level: int, package: str | None) -> str | None:
 # Calls that import a module named by their first argument, and the keyword naming the package a relative name is
 # read from.
 _IMPORT_CALLS = {"import_module": "package", "__import__": None}
-# Calls that load a file or module compose can't name from the source, or run code it can't read.
+# Calls that load a file or module compose can't name from the source.
 _FILE_LOADERS = {
     "spec_from_file_location", "load_source", "run_path", "run_module",
-    "find_spec", "module_from_spec", "exec_module", "exec", "eval",
+    "find_spec", "module_from_spec", "exec_module",
 }
+# Built-ins that run code from a string compose can't read. Only the bare built-in counts: `model.eval()` or
+# `df.eval(...)` is a method of the agent's own objects and loads nothing.
+_CODE_RUNNERS = {"exec", "eval"}
 
 
 def _loaded_names(tree: ast.AST, packages: Sequence[str | None]) -> tuple[set[str], bool]:
@@ -133,8 +136,6 @@ def _loaded_names(tree: ast.AST, packages: Sequence[str | None]) -> tuple[set[st
     parser the credential walk uses (`credentials.tree_imports`); only the calls are read here."""
     names: set[str] = set()
     for level, name in tree_imports(tree, running_only=True):
-        if name.endswith(".*"):
-            name = name[:-2]
         for package in packages:
             absolute = _absolute(name, level, package)
             if absolute is not None:
@@ -144,7 +145,7 @@ def _loaded_names(tree: ast.AST, packages: Sequence[str | None]) -> tuple[set[st
         if isinstance(node, ast.Call):
             func = node.func
             called = func.attr if isinstance(func, ast.Attribute) else func.id if isinstance(func, ast.Name) else ""
-            if called in _FILE_LOADERS:
+            if called in _FILE_LOADERS or (isinstance(func, ast.Name) and called in _CODE_RUNNERS):
                 computed = True
             if called == "getattr" and len(node.args) > 1 and _literal(node.args[1]) in _IMPORT_CALLS:
                 computed = True  # `getattr(importlib, "import_module")(...)`: the name it loads is not read here

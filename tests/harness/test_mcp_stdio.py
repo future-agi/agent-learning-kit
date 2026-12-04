@@ -551,6 +551,9 @@ _LOADS_THE_SERVER_MODULE = {
         True,
     ),
     "code run from a string": ({"app.py": "exec('import tools.server')\n"}, True),
+    "an expression run from a string": ({"app.py": "eval(\"__import__('tools.server')\")\n"}, True),
+    "a model's own eval method": ({"app.py": "model = object()\nmodel.eval()\n"}, False),
+    "a data frame's own eval method": ({"app.py": "def f(df):\n    return df.eval('a + b')\n"}, False),
     "a spec found by name and run": (
         {"app.py": "import importlib.util as u\ns = u.find_spec('tools.server')\nu.module_from_spec(s)\n"},
         True,
