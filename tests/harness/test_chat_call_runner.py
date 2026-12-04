@@ -2639,3 +2639,97 @@ def test_a_hosted_job_that_does_not_turn_actors_on_plays_no_actor_and_no_fault(t
 
     assert all(faults == [] for faults in written)
     assert not outcome.world_actions and not outcome.call_actors
+
+
+def test_a_chat_trial_in_a_browser_environment_says_when_its_browser_was_not_used(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    from fi.alk.harness.kit_browser import BROWSER_NOT_USED
+
+    tool_world = _ToolWorld()
+    monkeypatch.setattr(chat, "tool_world", lambda *_args: tool_world)
+    monkeypatch.setattr(chat, "_drive_conversation", _single_exchange)
+
+    class Wrapper:
+        def __init__(self, **_kwargs: Any) -> None:
+            pass
+
+        async def call(self, _request: Any) -> AgentResponse:
+            return AgentResponse(content="I looked it up myself.")
+
+    monkeypatch.setattr(chat, "HTTPAgentWrapper", Wrapper)
+    state = tmp_path / "browser-w0.json"
+    state.write_text(json.dumps({"attached": 0}), encoding="utf-8")
+    runtime = EnvironmentRuntime(
+        runtime_id="runtime-1",
+        world_index=0,
+        bundle_digest="sha256:" + "a" * 64,
+        state=RuntimeState.READY,
+        endpoints={
+            "target_http": RuntimeEndpoint(
+                capability="target_http",
+                protocol="http",
+                address="http://localhost:18080",
+            )
+        },
+        metadata={"browser": {"state": "started", "state_path": str(state)}},
+    )
+    outcome = asyncio.run(
+        chat.HostedChatCallRunner(_Adapter(), _context(tmp_path)).run(
+            SimpleNamespace(scenario_key="one", scenario_id="scenario-1"), runtime
+        )
+    )
+    assert BROWSER_NOT_USED in [one["code"] for one in outcome.notices]
+
+
+def test_a_routed_agent_whose_door_never_marks_itself_is_sent_no_turn(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """Under route mode the runner waits for the mark the door writes once it is in
+    place; with none, the trial fails before the agent is sent its first turn."""
+    context = _context(tmp_path)
+    sent: list[Any] = []
+
+    async def conversation(*args: Any, **kwargs: Any) -> Transcript:
+        sent.append(args)
+        raise AssertionError("no turn is sent")
+
+    monkeypatch.setattr(chat, "_drive_conversation", conversation)
+    monkeypatch.setattr(chat, "WORLD_DOOR_MARK_SECONDS", 0.3)
+    endpoint = RuntimeEndpoint(
+        capability="target_http", protocol="http", address="http://localhost:18080"
+    )
+    runtime = EnvironmentRuntime(
+        runtime_id="runtime-1",
+        world_index=0,
+        bundle_digest="sha256:" + "a" * 64,
+        state=RuntimeState.READY,
+        endpoints={"target_http": endpoint},
+        metadata={
+            "world_door_route": "mcp",
+            "world_door_mark": str(tmp_path / "world-door.installed"),
+        },
+    )
+    scenario = SimpleNamespace(scenario_key="one", scenario_id="scenario-1")
+    runner = chat.HostedChatCallRunner(_Adapter(), context)
+    with pytest.raises(CallAborted, match="world_door_unconfirmed") as refused:
+        asyncio.run(runner.run(scenario, runtime))
+    assert refused.value.code == "target_agent_failed"
+    assert sent == []
+
+
+def test_the_runner_waits_only_for_a_routed_agent_s_door_mark(tmp_path: Path) -> None:
+    mark = tmp_path / "world-door.installed"
+    routed = SimpleNamespace(
+        metadata={"world_door_route": "mcp", "world_door_mark": str(mark)}
+    )
+    with pytest.raises(CallAborted, match="world_door_unconfirmed"):
+        asyncio.run(chat.require_world_door(routed, wait_seconds=0.2))
+    # Under route mode a runtime that names no mark is refused at once.
+    unnamed = SimpleNamespace(metadata={"world_door_route": "mcp"})
+    with pytest.raises(CallAborted, match="world_door_unconfirmed"):
+        asyncio.run(chat.require_world_door(unnamed, wait_seconds=30))
+    mark.write_text("123\n", encoding="utf-8")
+    asyncio.run(chat.require_world_door(routed, wait_seconds=0.2))
+    # Without route mode there is nothing to wait for.
+    asyncio.run(chat.require_world_door(SimpleNamespace(metadata={}), wait_seconds=0))

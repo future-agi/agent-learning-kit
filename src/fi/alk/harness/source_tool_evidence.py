@@ -216,3 +216,38 @@ def defined_tool_names(source: Path) -> set[str]:
             ):
                 names.add(node.value.value)
     return names
+
+
+def module_defines_top_level_function(source: Path, module: str, name: str) -> bool:
+    """Whether the dotted ``module``, found the way the run imports it (the source root, then its
+    ``src/``), defines ``name`` as a module-level ``def`` or ``async def``.
+
+    Only a module-level function is bound by its bare name, which is what the in-run tool watcher wraps;
+    a method, a nested function or a name that appears only in a string or comment is not.
+    """
+    parts = module.split(".")
+    if (
+        not module
+        or not all(part.isidentifier() for part in parts)
+        or not name.isidentifier()
+    ):
+        return False
+    root = source.resolve()
+    relative = Path(*parts)
+    for base in (root, root / "src"):
+        for candidate in (
+            base / relative.with_suffix(".py"),
+            base / relative / "__init__.py",
+        ):
+            if not _file_in(candidate, root):
+                continue
+            text = read_module(candidate, _LARGEST_TOOL_MODULE)
+            tree = parsed(text) if text is not None else None
+            if tree is None:
+                return False
+            return any(
+                isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and node.name == name
+                for node in tree.body
+            )
+    return False

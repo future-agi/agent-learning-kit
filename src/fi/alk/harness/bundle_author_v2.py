@@ -68,7 +68,16 @@ from .bundle_v2 import (
     load_bundle_v2,
     seal_bundle_v2,
 )
-from .contract import _CHANNEL_WORKER_ID, AgentContract, DataStore, Runtime, RuntimeToolService, ToolEntry, runtime_public_environment
+from .contract import (
+    _CHANNEL_WORKER_ID,
+    AgentContract,
+    DataStore,
+    Runtime,
+    RuntimeConfigFile,
+    RuntimeToolService,
+    ToolEntry,
+    runtime_public_environment,
+)
 from .framework_servers import (
     server_app,
     server_command,
@@ -93,7 +102,11 @@ from .generated_runtime import (
     validate_local_install_extras,
 )
 from .credentials import assess_configuration, discover_credentials
-from .secrets import process_secret_environment_names
+from .secrets import (
+    CONTROLLER_CONNECTION_NAMES,
+    controller_name_reserved,
+    process_secret_environment_names,
+)
 from .runtime_selection import (
     COMPOSE_FILE_NAMES,
     ComposeSelection,
@@ -116,6 +129,7 @@ from .process_preflight import preflight_bundle
 from .provision import source_fingerprint
 from .provider_lifecycle import ProviderRepositoryManifest, load_provider_manifest
 from .provider_import import ProviderImportSpec
+from .reviewed_build import PIN_FILE, load_review_pin
 from .world.tools import _binding
 from .world_door import (
     DOOR_CAPABILITIES,
@@ -144,6 +158,8 @@ class EnvironmentPlanV2:
     processes: tuple[ManagedProcess | SourceProcess, ...]
     capabilities: dict[str, CapabilityV2]
     readiness: tuple[ReadinessProbeV2, ...]
+    deferred_agent_settings: tuple[str, ...] = ()
+    target_runtime_unavailable: str = ""
 
     def __post_init__(self) -> None:
         names = [process.name for process in self.processes]
@@ -260,6 +276,8 @@ def _reuse_certified_bundle(
     ):
         raise BundleAuthorError("public_material_admission_policy_changed")
     source_digest = source_fingerprint(source)
+    # A certificate the gate refuses raises its own CertificationGateError, whose code (certification_mismatch,
+    # certification_incomplete, ...) the hosted entrypoint reports as the build's failure code.
     certificate = verify_runtime_certification(
         certificate_path,
         bundle_digest=manifest.digest,
@@ -491,14 +509,39 @@ def _postgres_text_array_literal(value: Any) -> str:
     return "{" + ",".join(escaped) + "}"
 
 
-def _sqlite_value(value: Any, sql_type: str) -> Any:
+def _sqlite_value(value: Any, sql_type: str, *, column_ref: str = "") -> Any:
     if value is not None and sql_type == "boolean":
         return bool(value)
     if value is not None and sql_type == "jsonb" and isinstance(value, str):
-        return json.loads(value)
+        try:
+            return json.loads(value)
+        except ValueError as exc:
+            location = f" ({column_ref})" if column_ref else ""
+            raise BundleAuthorError(
+                f"sqlite_json_value_invalid{location}: expected valid JSON"
+            ) from exc
     if value is not None and sql_type == "text[]":
         return _postgres_text_array_literal(value)
     return value
+
+
+_COLUMN_DESCRIPTOR_KEYS = frozenset(
+    {
+        "type",
+        "nullable",
+        "default",
+        "description",
+        "enum",
+        "values",
+        "required",
+        "primary_key",
+        "unique",
+        "example",
+        "examples",
+        "format",
+        "items",
+    }
+)
 
 
 def _contract_column_declarations(
@@ -509,23 +552,44 @@ def _contract_column_declarations(
     SQLite affinity erases semantic types (notably BOOLEAN -> INTEGER and
     TIMESTAMPTZ -> TEXT). The contract is the authoritative schema description,
     so retain its safe type/default hints while still deriving keys and indexes
-    from the executable SQLite world.
+    from the executable SQLite world. Structured dict/list column schemas
+    represent JSON objects/arrays and map to ``jsonb`` rather than being
+    stringified and matched against nested field type names; JSON-Schema-style
+    descriptors such as ``{"type": "boolean"}`` preserve their declared type.
     """
 
     schema = contract.get("data_schema")
     if not isinstance(schema, dict):
         return {}
-    return {
-        (str(table), str(column)): str(declaration).strip()
-        for table, raw_columns in schema.items()
-        if isinstance(raw_columns, dict)
-        for column, declaration in raw_columns.items()
-        if str(declaration).strip()
-    }
+    declarations: dict[tuple[str, str], str] = {}
+    for table, raw_columns in schema.items():
+        if not isinstance(raw_columns, dict):
+            continue
+        for column, declaration in raw_columns.items():
+            if isinstance(declaration, dict):
+                declared_type = declaration.get("type")
+                if (
+                    isinstance(declared_type, str)
+                    and declared_type.strip()
+                    and set(declaration) <= _COLUMN_DESCRIPTOR_KEYS
+                ):
+                    declarations[(str(table), str(column))] = declared_type.strip()
+                else:
+                    declarations[(str(table), str(column))] = "jsonb"
+                continue
+            if isinstance(declaration, list):
+                declarations[(str(table), str(column))] = json.dumps(declaration)
+                continue
+            text = str(declaration).strip()
+            if text:
+                declarations[(str(table), str(column))] = text
+    return declarations
 
 
 def _contract_sql_type(declaration: str) -> str | None:
     normalized = declaration.strip().upper()
+    if normalized.startswith(("{", "[")):
+        return "jsonb"
     tokens = set(re.findall(r"[A-Z][A-Z0-9_]*", normalized))
     language_type = "|" in normalized or normalized.startswith(
         ("UNION[", "OPTIONAL[", "LIST[", "DICT[", "MAPPING[", "TUPLE[", "SET[")
@@ -653,10 +717,23 @@ def _sqlite_sql(
             for row in info:
                 name = str(row[1])
                 declaration = contract_declarations.get((table, name), "")
-                sql_type = _contract_sql_type(declaration) or _sqlite_json_type(
-                    [record[name] for record in selected],
-                    _sqlite_type(str(row[2] or "")),
+                sqlite_declared = str(row[2] or "")
+                column_values = [record[name] for record in selected]
+                inferred_type = _sqlite_json_type(
+                    column_values,
+                    _sqlite_type(sqlite_declared),
                 )
+                contract_type = _contract_sql_type(declaration)
+                if contract_type == "jsonb":
+                    if any(value is not None for value in column_values):
+                        if _sqlite_json_type(column_values, "text") != "jsonb":
+                            contract_type = None
+                    elif (
+                        declaration.strip().startswith("[")
+                        and "JSON" not in sqlite_declared.upper()
+                    ):
+                        contract_type = None
+                sql_type = contract_type or inferred_type
                 # SQLite reports the ordinal of every column in a composite key.  Marking each
                 # such column as an inline PostgreSQL primary key creates multiple conflicting
                 # constraints.  Only a single-column key is emitted inline; composite keys are
@@ -735,7 +812,13 @@ def _sqlite_sql(
                     _identifier(column) for column, _sql_type in populated
                 )
                 values = ", ".join(
-                    _sql_literal(_sqlite_value(record[column], sql_type))
+                    _sql_literal(
+                        _sqlite_value(
+                            record[column],
+                            sql_type,
+                            column_ref=f"{table}.{column}",
+                        )
+                    )
                     for column, sql_type in populated
                 )
                 statements.append(
@@ -1504,6 +1587,15 @@ def _plan_python(
     )
 
 
+# Starts a process's command in a folder below its build root: the folder, then the command.
+_SOURCE_PROCESS_WRAPPER = (
+    "sh",
+    "-c",
+    'cd "./$1" && shift && exec "$@"',
+    "alk-source-process",
+)
+
+
 def _python_component_command(
     *, source: Path, component: Path, process: SourceProcess
 ) -> SourceProcess:
@@ -1514,10 +1606,7 @@ def _python_component_command(
     return process.model_copy(
         update={
             "run_command": [
-                "sh",
-                "-c",
-                'cd "./$1" && shift && exec "$@"',
-                "alk-source-process",
+                *_SOURCE_PROCESS_WRAPPER,
                 relative,
                 *process.run_command,
             ]
@@ -2721,6 +2810,15 @@ def in_process_door_bindings(
 _SCRIPT_RUN = r"(?<![^\s'\"])((?:\S*/)?python[0-9.]*)\s+({stem})\.py(?=[\s'\"]|$)"
 
 
+def _runs_shell_command(command: Sequence[str]) -> bool:
+    """`sh -c "..."` or `bash -lc "..."`: a shell given its command as the next arg,
+    by `-c` alone or in a cluster of short options."""
+    if len(command) < 3 or Path(command[0]).name not in {"sh", "bash"}:
+        return False
+    flag = command[1]
+    return flag.startswith("-") and not flag.startswith("--") and "c" in flag[1:]
+
+
 def run_bound_script_as_module(
     command: list[str], bound: list[dict[str, str]], environment: dict[str, str] | None = None
 ) -> list[str]:
@@ -2734,39 +2832,558 @@ def run_bound_script_as_module(
         item["module"] for item in bound if item["module"].isidentifier() and item["module"] not in reserved
     }
     command = list(command)
-    for index, part in enumerate(command[:-1]):
-        script = command[index + 1]
-        if Path(part).name.startswith("python") and script.endswith(".py") and script[:-3] in stems:
-            return [*command[: index + 1], "-m", script[:-3], *command[index + 2 :]]
-    if len(command) >= 3 and Path(command[0]).name in {"sh", "bash"} and command[1] == "-c":
+    # Behind the harness's folder wrapper, the command it starts is the one rewritten.
+    parts, _ = _unwrapped_start(command)
+    head = command[: len(command) - len(parts)]
+    for index, part in enumerate(parts[:-1]):
+        script = parts[index + 1]
+        if (
+            Path(part).name.startswith("python")
+            and script.endswith(".py")
+            and script[:-3] in stems
+        ):
+            return [*head, *parts[: index + 1], "-m", script[:-3], *parts[index + 2 :]]
+    if _runs_shell_command(parts):
         for stem in sorted(stems):
-            shelled = re.sub(_SCRIPT_RUN.format(stem=re.escape(stem)), rf"\1 -m {stem}", command[2])
-            if shelled != command[2]:
-                return [*command[:2], shelled, *command[3:]]
+            pattern = _SCRIPT_RUN.format(stem=re.escape(stem))
+            shelled = re.sub(pattern, rf"\1 -m {stem}", parts[2])
+            if shelled != parts[2]:
+                return [*head, *parts[:2], shelled, *parts[3:]]
     return command
 
 
 DOOR_UNREACHED_SCRIPT = "the agent is started as a script, so the world's door cannot reach the tools it defines"
 
 
+def _unwrapped_start(command: Sequence[str]) -> tuple[list[str], str]:
+    """The command the source-process wrapper starts, and the folder it starts it
+    in; any other command as it is, in its own folder (`.`)."""
+    head = len(_SOURCE_PROCESS_WRAPPER)
+    if tuple(command[:head]) == _SOURCE_PROCESS_WRAPPER and len(command) > head + 1:
+        return list(command[head + 1 :]), str(command[head])
+    return list(command), "."
+
+
+def _bound_files(
+    tokens: Sequence[str], bound: list[dict[str, str]], folder: str = "."
+) -> set[str]:
+    """The bound modules whose file is one of `tokens`: named from where the command
+    starts and, for a command started in a folder below the build root, from that
+    root too."""
+    prefix = "" if folder in {"", "."} else folder.strip("/").replace("/", ".") + "."
+    started = set()
+    for token in tokens:
+        if not token.endswith(".py"):
+            continue
+        dotted = token[:-3].lstrip("./").replace("/", ".")
+        for name in {dotted, prefix + dotted}:
+            started.update(
+                item["module"]
+                for item in bound
+                if name == item["module"] or name.endswith("." + item["module"])
+            )
+    return started
+
+
+@dataclass(frozen=True)
+class _StartTree:
+    """Where compose finds the files a start under route mode loads: the agent's
+    source root, the folder the start runs in, and the folders the source check
+    names a tool's module from (`named_from`: the job's agent folder, when it names
+    one, and the source root, each with its `src`), all resolved."""
+
+    source: Path
+    start: Path
+    named_from: tuple[Path, ...] = ()
+
+    @property
+    def roots(self) -> tuple[Path, ...]:
+        """The folders the source check names a tool's module from, in its order."""
+        return self.named_from or (self.source, self.source / "src")
+
+    def below(self, folder: str) -> _StartTree:
+        """The tree of a command the harness's wrapper starts in `folder`."""
+        if folder in {"", "."}:
+            return self
+        return replace(self, start=(self.start / folder).resolve())
+
+
+def _module_files(module: str, base: Path) -> set[Path]:
+    """The files `module` names under `base`, resolved: its own `.py` file or its
+    package's `__init__.py`."""
+    parts = module.split(".")
+    if not all(part.isidentifier() for part in parts):
+        return set()
+    named = base.joinpath(*parts)
+    found: set[Path] = set()
+    for candidate in (named.with_suffix(".py"), named / "__init__.py"):
+        try:
+            if candidate.is_file():
+                found.add(candidate.resolve())
+        except (OSError, RuntimeError, ValueError):
+            continue
+    return found
+
+
+def _bound_module_files(
+    bound: list[dict[str, str]],
+    tree: _StartTree,
+    later: tuple[Path, ...] = (),
+) -> dict[Path, set[str]]:
+    """The bound modules by their files: each taken only from the first folder that
+    has a file for it, of the start folder (as Python finds it there) and the
+    folders the source check reads (`tree.roots`, in its order), as the door's hook
+    stops at the nearest folder where the name is a file. Each folder in `later` (a
+    folder a server's options put first on `sys.path`) adds its own file for the
+    name as well, since the server's process imports the bound name from there."""
+    files: dict[Path, set[str]] = {}
+    for item in bound:
+        module = item["module"]
+        for base in (tree.start, *tree.roots):
+            found = _module_files(module, base)
+            for file in found:
+                files.setdefault(file, set()).add(module)
+            if found:
+                break
+        for base in later:
+            for file in _module_files(module, base):
+                files.setdefault(file, set()).add(module)
+    return files
+
+
+def _is_bound_file(
+    script: str, bound: list[dict[str, str]], tree: _StartTree | None
+) -> bool:
+    """Whether `script`, found from the start folder, is a bound module's file."""
+    if tree is None:
+        return False
+    try:
+        started = (tree.start / script).resolve()
+    except (OSError, RuntimeError):
+        return False
+    return started in _bound_module_files(bound, tree)
+
+
+def _misnamed_bound_import(
+    module: str,
+    bound: list[dict[str, str]],
+    tree: _StartTree,
+    start: Path | None = None,
+) -> str:
+    """Why importing `module` from the start folder, or from `start` (a folder a
+    server's options name), loads a bound module's file under a name the door is
+    not bound to; empty when it doesn't. The bound modules' files are read from the
+    start folder as given, which the door's hook fixes when it is installed, before
+    a server changes into another; `start`'s own file for each bound name is added
+    to them, as the server's process imports the bound name from there."""
+    later: tuple[Path, ...] = () if start is None else (start,)
+    files = _bound_module_files(bound, tree, later)
+    for file in sorted(_module_files(module, start or tree.start)):
+        others = files.get(file, set()) - {module}
+        if others:
+            return (
+                f"it imports the file of bound module {min(others)} as {module}, a "
+                "name the door is not bound to"
+            )
+    return ""
+
+
+def _named_above_start(bound: list[dict[str, str]], tree: _StartTree) -> str:
+    """Why a bound module named from a folder above the one the agent starts in is
+    imported there under another name; empty when none is."""
+    above = [
+        base
+        for base in tree.roots
+        if base != tree.start and tree.start.is_relative_to(base)
+    ]
+    for item in bound:
+        module = item["module"]
+        if not above or _module_files(module, tree.start):
+            continue
+        for base in above:
+            files = _module_files(module, base)
+            if any(file.is_relative_to(tree.start) for file in files):
+                return (
+                    f"bound module {module} is named from a folder above the one the "
+                    "agent starts in, where Python imports its file under another name"
+                )
+    return ""
+
+
+_APP_MODULE = re.compile(r"([A-Za-z_][\w.]*):")
+# Server options that move the folder a server imports `module:app` from: gunicorn
+# changes into `--chdir` and puts it and each of `--pythonpath` (comma-separated) on
+# `sys.path`; uvicorn puts `--app-dir` there.
+_IMPORT_FOLDER_OPTIONS = ("--chdir", "--app-dir", "--pythonpath")
+# The servers those options are read for when started as `python -m <server>`
+# (uvicorn and gunicorn also as their own programs): any other module's arguments
+# are its own.
+_APP_SERVERS = frozenset({"gunicorn", "uvicorn", "hypercorn"})
+
+
+def _import_folders(arguments: Sequence[str]) -> tuple[list[str], str]:
+    """The folders, below the start folder, a server given `arguments` imports
+    `module:app` from (the start folder first), and why compose can't place one of
+    them; empty when it can."""
+    folders = ["."]
+    index = 0
+    while index < len(arguments):
+        option, joined, value = arguments[index].partition("=")
+        index += 1
+        if option not in _IMPORT_FOLDER_OPTIONS:
+            continue
+        if not joined:
+            value = arguments[index] if index < len(arguments) else ""
+            index += 1
+        named = value.split(",") if option == "--pythonpath" else [value]
+        for folder in named:
+            if not folder or folder.startswith("/") or ".." in folder.split("/"):
+                return [], (
+                    f"it gives {option} {folder or 'no folder'}, a folder compose "
+                    "can't place in the agent's source"
+                )
+            folders.append(folder)
+    return folders, ""
+
+
+def _app_module_refusal(
+    arguments: Sequence[str],
+    bound: list[dict[str, str]],
+    tree: _StartTree,
+    *,
+    server: bool = True,
+) -> str:
+    """`_misnamed_bound_import` for each `module:app` a start is given, from each
+    folder it imports the app from: for a `server`, the folders its options name;
+    for any other start, the start folder only. The bound modules' files stay those
+    of the start folder, where the door's hook reads them first, and each option
+    folder adds its own file for a bound name."""
+    folders, refusal = _import_folders(arguments) if server else (["."], "")
+    if refusal:
+        return refusal
+    for argument in arguments:
+        named = _APP_MODULE.match(argument)
+        if not named:
+            continue
+        for folder in folders:
+            moved = tree.below(folder)
+            if folder != "." and not moved.start.is_relative_to(tree.source):
+                return (
+                    f"it imports the app from {folder}, a folder compose can't place "
+                    "in the agent's source"
+                )
+            start = None if folder == "." else moved.start
+            if refusal := _misnamed_bound_import(named[1], bound, tree, start):
+                return refusal
+    return ""
+
+
+def _fastapi_refusal(arguments: Sequence[str], tree: _StartTree | None) -> str:
+    """`route_start_refusal` for `fastapi` given `arguments`: `run` or `dev` with a
+    file in the start folder, imported by the file's name."""
+    command = arguments[0] if arguments else ""
+    if command not in {"run", "dev"}:
+        return "compose can't tell how fastapi starts the agent"
+    path = arguments[1] if len(arguments) > 1 else ""
+    if not re.fullmatch(r"(?:\./)?\w+\.py", path):
+        return (
+            f"it gives fastapi {command} {path or 'no file'}; give it a file in the "
+            "start folder"
+        )
+    # fastapi-cli walks up from the file through each folder with an `__init__.py`
+    # and imports it under the package-qualified name, which the door is not bound
+    # to; a file in a folder without one is imported by its own name.
+    package = tree is not None and (tree.start / "__init__.py").is_file()
+    if package or Path(path).stem == "__init__":
+        return (
+            f"it gives fastapi {command} a file in a package, which fastapi imports "
+            "under a package-qualified name the door is not bound to"
+        )
+    return ""
+
+
 def _modules_started_as_scripts(command: Sequence[str], bound: list[dict[str, str]]) -> set[str]:
     """The bound modules the command starts by their file path: run as `__main__`, never imported, out of the door's
     reach."""
-    parts = list(command)
-    if len(parts) >= 3 and Path(parts[0]).name in {"sh", "bash"} and parts[1] == "-c":
+    parts, folder = _unwrapped_start(command)
+    if _runs_shell_command(parts):
         try:
-            parts = [*parts[:2], *shlex.split(parts[2])]
+            split = shlex.split(parts[2])
         except ValueError:
-            parts = [*parts[:2], *parts[2].split()]
-    started = set()
-    for part in parts:
-        if not part.endswith(".py"):
+            split = parts[2].split()
+        # The shell's own arguments follow its command string: `"$@"` runs them.
+        parts = [*parts[:2], *split, *parts[3:]]
+    return _bound_files(parts, bound, folder)
+
+
+# The start commands compose reads to the end under route mode.
+ROUTE_START_FORMS = (
+    "python -m <module>, python <script>.py, uv run python ..., "
+    "uvicorn <module>:<app>, gunicorn <module>:<app> or fastapi run <file>.py, "
+    "optionally after exec or env NAME=value, alone or as the one command of "
+    "sh -c or bash -lc"
+)
+_INTERPRETER = re.compile(r"python[0-9.]*")
+_ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
+# Python options that change neither where its hook is found nor what runs first.
+_PYTHON_FLAGS = frozenset("BObPdqsuv")
+# Python options that take a value, given next or joined.
+_PYTHON_VALUE_FLAGS = ("-W", "-X")
+# Shell text that runs another command, or substitutes one into this one.
+_SHELL_PUNCTUATION = (";", "&", "|", "$(", "`", "\n")
+# Modules that run a file they are given as `__main__`.
+_SCRIPT_RUNNERS = frozenset(
+    {"runpy", "pdb", "cProfile", "profile", "trace", "coverage"}
+)
+# Modules that start another command, or import the app under a name compose can't
+# see, as `python -m <module>`: refused as their own commands are.
+_LAUNCHER_MODULES = (
+    "chainlit",
+    "dotenv",
+    "flask",
+    "google.adk",
+    "hatch",
+    "pdm",
+    "pipenv",
+    "poetry",
+    "streamlit",
+    "uv",
+)
+_UV_RUN_FLAGS = frozenset({"--no-sync", "--frozen", "--locked", "--offline"})
+_SCRIPT_PATH = re.compile(r"[\w./-]+\.py")
+_PASSES_BOUND_FILE = "it passes a bound module's file on, to run outside the door"
+
+
+def _assignment_refusal(token: str) -> str:
+    variable = token.partition("=")[0]
+    if variable == "PYTHONPATH" or variable.startswith("ALK_"):
+        return f"it sets {variable} itself, which can keep the door's hook from loading"
+    return ""
+
+
+def _adapter_refusal(
+    code: str | None,
+    bound: list[dict[str, str]],
+    environment: dict[str, str] | None,
+    folder: str = ".",
+    tree: _StartTree | None = None,
+) -> str:
+    """`python -c` is read only when it is one of the kit's own adapters, each of
+    which imports the agent by its module name or starts the command it is given, in
+    the folder the adapter runs in (`folder` below the build root, `tree`)."""
+    if code in (_callback_adapter_source(), _langgraph_adapter_source()):
+        return ""
+    if code != _subprocess_adapter_source():
+        return "it runs python -c code, which compose can't read"
+    try:
+        started = json.loads((environment or {}).get("ALK_SUBPROCESS_COMMAND", ""))
+    except ValueError:
+        started = None
+    if not isinstance(started, list) or not all(
+        isinstance(part, str) for part in started
+    ):
+        return "the command its adapter starts can't be read"
+    # Its command is read without the environment, so a command that starts this
+    # adapter again is refused rather than read again.
+    return _start_refusal(started, bound, None, folder, tree)
+
+
+def _python_start_refusal(
+    arguments: Sequence[str],
+    bound: list[dict[str, str]],
+    folder: str,
+    environment: dict[str, str] | None,
+    tree: _StartTree | None = None,
+) -> str:
+    """`route_start_refusal` for the arguments a Python interpreter is given."""
+    index = 0
+    while index < len(arguments) and arguments[index] not in {"", "-"}:
+        flag = arguments[index]
+        if not flag.startswith("-"):
+            break
+        if flag == "-m":
+            module = arguments[index + 1] if index + 1 < len(arguments) else ""
+            if not all(part.isidentifier() for part in module.split(".")):
+                return "it gives python -m no module name compose can read"
+            if module.split(".")[0] in _SCRIPT_RUNNERS:
+                return f"python -m {module} runs a file it is given as __main__"
+            rest = arguments[index + 2 :]
+            if module in {"fastapi", "fastapi_cli"}:
+                return _fastapi_refusal(rest, tree)
+            if any(
+                module == one or module.startswith(one + ".")
+                for one in _LAUNCHER_MODULES
+            ):
+                return f"compose can't tell how python -m {module} starts the agent"
+            if _bound_files(rest, bound, folder):
+                return _PASSES_BOUND_FILE
+            if tree is None:
+                return ""
+            if refusal := _misnamed_bound_import(module, bound, tree):
+                return refusal
+            server = module.split(".")[0] in _APP_SERVERS
+            return _app_module_refusal(rest, bound, tree, server=server)
+        if flag == "-c":
+            if index + 2 != len(arguments):
+                return "it runs python -c code, which compose can't read"
+            return _adapter_refusal(
+                arguments[index + 1], bound, environment, folder, tree
+            )
+        if flag in _PYTHON_VALUE_FLAGS:
+            index += 2
             continue
-        dotted = part[:-3].lstrip("./").replace("/", ".")
-        started.update(
-            item["module"] for item in bound if dotted == item["module"] or dotted.endswith("." + item["module"])
+        if flag[:2] in _PYTHON_VALUE_FLAGS:
+            index += 1
+            continue
+        if flag.startswith("--") or not set(flag[1:]) <= _PYTHON_FLAGS:
+            if set(flag[1:]) & set("EIS"):
+                return (
+                    f"it gives python {flag}, which starts Python without the "
+                    "door's hook"
+                )
+            return f"it gives python the option {flag}, which compose can't read"
+        index += 1
+    if index >= len(arguments):
+        return "it starts python without a module or a script"
+    script = arguments[index]
+    if (
+        not _SCRIPT_PATH.fullmatch(script)
+        or script.startswith("/")
+        or ".." in script.split("/")
+    ):
+        return f"it starts python on {script}, which compose can't map to a module"
+    if _bound_files([script], bound, folder) or _is_bound_file(script, bound, tree):
+        return (
+            "it starts a bound module from its file, where the door never reaches "
+            "its tools"
         )
-    return started
+    if _bound_files(arguments[index + 1 :], bound, folder):
+        return _PASSES_BOUND_FILE
+    return ""
+
+
+def route_start_refusal(
+    command: Sequence[str],
+    bound: list[dict[str, str]],
+    environment: dict[str, str] | None = None,
+    *,
+    source: Path | None = None,
+    working_directory: str = ".",
+    subfolder: str | None = None,
+) -> str:
+    """Why compose can't show that the world's door reaches the bound tools from
+    `command`, an agent's start under route mode; empty when it can.
+
+    Only a start read to the end is accepted: one Python interpreter or one launcher
+    that imports the app by its module name (`ROUTE_START_FORMS`). Anything else
+    (another shell, a wrapper script, more than one shell command, `python -c` code)
+    may run a bound module from its file or start Python without the door's hook, so
+    it is refused. The source-process wrapper is seen through first.
+
+    Given the agent's `source` and the folder below it the command starts in
+    (`working_directory`), the files the start loads are compared with the bound
+    modules' files as well as by name: a bound module's file started as a script, or
+    imported under a name the door is not bound to, is refused. A job's agent
+    `subfolder` is read as the source check reads it: a module is named from that
+    folder first."""
+    tree: _StartTree | None = None
+    if source is not None:
+        root = Path(source).resolve()
+        named_from: tuple[Path, ...] = ()
+        if isinstance(subfolder, str) and subfolder:
+            try:
+                folder = agent_folder(root, subfolder)
+            except (SubfolderNotFound, OSError):
+                pass  # The folder check reports this.
+            else:
+                named_from = (folder, folder / "src")
+        tree = _StartTree(
+            root,
+            (root / working_directory).resolve(),
+            (*named_from, root, root / "src"),
+        )
+    return _start_refusal(command, bound, environment, ".", tree)
+
+
+def _start_refusal(
+    command: Sequence[str],
+    bound: list[dict[str, str]],
+    environment: dict[str, str] | None,
+    folder: str,
+    tree: _StartTree | None,
+) -> str:
+    """`route_start_refusal` for `command` started in `folder` below the build root,
+    and in `tree`'s start folder when compose has the source."""
+    argv, inner = _unwrapped_start(command)
+    folder = (Path(folder) / inner).as_posix()
+    if tree is not None:
+        tree = tree.below(inner)
+        if refusal := _named_above_start(bound, tree):
+            return refusal
+    shelled = False
+    while argv:
+        name = Path(argv[0]).name
+        if name in {"sh", "bash"} and not shelled:
+            # One shell, given one command string and nothing after it.
+            if len(argv) != 3 or argv[1] not in {"-c", "-lc"}:
+                return (
+                    "it starts a shell with options or arguments besides one -c "
+                    "command"
+                )
+            if any(mark in argv[2] for mark in _SHELL_PUNCTUATION):
+                return "its shell command runs or substitutes more than one command"
+            try:
+                argv = shlex.split(argv[2])
+            except ValueError:
+                return "its shell command can't be split into arguments"
+            shelled = True
+        elif shelled and argv[0] == "exec":
+            argv = argv[1:]
+        elif name == "env":
+            if len(argv) > 1 and argv[1].startswith("-"):
+                return (
+                    f"it gives env the option {argv[1]}, which can clear the "
+                    "door's environment"
+                )
+            argv = argv[1:]
+            while argv and _ASSIGNMENT.match(argv[0]):
+                if refusal := _assignment_refusal(argv[0]):
+                    return refusal
+                argv = argv[1:]
+        elif shelled and _ASSIGNMENT.match(argv[0]):
+            if refusal := _assignment_refusal(argv[0]):
+                return refusal
+            argv = argv[1:]
+        elif name == "uv" and argv[1:2] == ["run"]:
+            argv = argv[2:]
+            while argv and argv[0].startswith("-"):
+                if argv[0] not in _UV_RUN_FLAGS:
+                    return (
+                        f"it gives uv run the option {argv[0]}, which compose "
+                        "can't read"
+                    )
+                argv = argv[1:]
+        else:
+            break
+    if not argv:
+        return "it runs nothing compose can read"
+    program = Path(argv[0]).name
+    if _INTERPRETER.fullmatch(program):
+        return _python_start_refusal(argv[1:], bound, folder, environment, tree)
+    if program in {"uvicorn", "gunicorn"}:
+        # Each imports the app by its module name, through the door's import hook.
+        if _bound_files(argv[1:], bound, folder):
+            return (
+                f"it passes a bound module's file to {program}, which takes a "
+                "module name"
+            )
+        return "" if tree is None else _app_module_refusal(argv[1:], bound, tree)
+    if program == "fastapi":
+        # It imports a file in the start folder by the file's name, through the door's
+        # import hook, unless that folder is a package; a file in a folder below is
+        # imported under a name that depends on the packages around it.
+        return _fastapi_refusal(argv[1:], tree)
+    return f"compose can't tell how {program} starts the agent"
 
 
 def door_unreached_tools(
@@ -3155,16 +3772,92 @@ def _agent_scope(
         raise BundleAuthorError(str(exc)) from exc
 
 
+_WORLD_DATABASE, _KIT_SWITCHES = (
+    "{{WORLD_DATABASE_URL}}",
+    {"OPENAI_AGENTS_DISABLE_TRACING", "READ_ACTIONS"},
+)
+
+
+def _reading_database_variable(data_store: Any, kept: set[str]) -> str:
+    """The variable the reading names for the agent's own Postgres, "" where there is none or it is not ours to set."""
+    store = data_store if isinstance(data_store, dict) else {}
+    kind, name = str(store.get("kind")).strip().lower(), store.get("configured_by")
+    if re.split("[^a-z]", kind)[0] not in {"postgres", "postgresql"}:
+        return ""
+    if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
+        return ""
+    if (
+        controller_name_reserved(name)
+        or name in CONTROLLER_CONNECTION_NAMES | kept | _KIT_SWITCHES
+    ):
+        logger.warning(
+            "plan: %s is not set to the environment's database: the name is kept for another use",
+            name,
+        )
+        return ""
+    return name
+
+
+def _config_file_on_the_world(
+    resource: RuntimeConfigFile, name: str
+) -> RuntimeConfigFile:
+    """The config file with the world's database under the key of that name, and under each key its value fills."""
+    keys = {name} & {*resource.values} | {
+        k for k, alias in resource.secret_aliases.items() if name in (k, alias)
+    }
+    return RuntimeConfigFile(
+        values={**resource.values, **dict.fromkeys(keys, _WORLD_DATABASE)},
+        secret_aliases={
+            k: alias for k, alias in resource.secret_aliases.items() if k not in keys
+        },
+    )
+
+
+def _on_the_world(process: SourceProcess, name: str) -> SourceProcess:
+    """The process with the name, and each key its config files fill from it, set to the world's database. A value the
+    plan already filled stays, and so do the config files then."""
+    if "{{" in process.environment.get(name, ""):
+        return process
+    files = {
+        path: _config_file_on_the_world(file, name)
+        for path, file in process.config_files.items()
+    }
+    names = {
+        name,
+        *(
+            key
+            for file in files.values()
+            for key, value in file.values.items()
+            if value == _WORLD_DATABASE
+        ),
+    }
+    return process.model_copy(
+        update={
+            "config_files": files,
+            "environment": {
+                **process.environment,
+                **dict.fromkeys(names, _WORLD_DATABASE),
+            },
+            "depends_on": [
+                *process.depends_on,
+                *({"world-db"} - {*process.depends_on}),
+            ],
+        }
+    )
+
+
 def resolve_environment_plan(
     source: str | Path,
     job: HarnessJob,
     *,
+    scenario_build: bool = False,
     contract_modality: str | None = None,
     contract_interface_kind: str | None = None,
     contract_runtime: dict[str, Any] | None = None,
     runtime_dependencies: list[dict[str, Any]] | None = None,
     tool_entrypoints: list[dict[str, Any]] | None = None,
     dependencies: list[dict[str, Any]] | None = None,
+    data_store: Any = None,
 ) -> EnvironmentPlanV2:
     """Resolve packaging once.  Authoring and provisioning consume this same immutable plan. ``dependencies`` are the
     contract's own, read beside ``runtime_dependencies`` for a service the agent's tools call."""
@@ -3304,6 +3997,12 @@ def resolve_environment_plan(
             )
         except ValueError as exc:
             raise BundleAuthorError(str(exc)) from exc
+    database = _reading_database_variable(
+        data_store,
+        {local_auth.server_environment, local_auth.template_variable}
+        if local_auth
+        else set(),
+    )
     if not compose and runtime_model.dockerfile:
         raise BundleAuthorError(
             "runtime_dockerfile_unsupported: process lane cannot execute a selected Dockerfile"
@@ -3401,7 +4100,7 @@ def resolve_environment_plan(
             readiness=tuple(readiness),
         )
 
-    is_callback = False
+    is_callback = is_graph = False
     if compose is not None:
         services = selected.services
         declared_control = selected.control_service or None
@@ -3450,9 +4149,20 @@ def resolve_environment_plan(
                 readiness.append(ReadinessProbeV2(capability=f"{service_name}_redis"))
                 continue
             if image and not service.get("build"):
-                raise BundleAuthorError(
-                    f"engine_unsupported: image-only service {service_name!r} ({image!r}) is not in the snapshot catalog"
+                message = (
+                    f"engine_unsupported: image-only service {service_name!r} "
+                    f"({image!r}) is not in the snapshot catalog"
                 )
+                if scenario_build:
+                    return EnvironmentPlanV2(
+                        packaging="scenarios_only",
+                        control_service=None,
+                        processes=(_managed_world_db(),),
+                        capabilities={"world_db": capabilities["world_db"]},
+                        readiness=(ReadinessProbeV2(capability="world_db", timeout_seconds=180),),
+                        target_runtime_unavailable=message,
+                    )
+                raise BundleAuthorError(message)
 
         source_services = [name for name in services if name not in managed_names]
         control_name = declared_control or (
@@ -3935,8 +4645,8 @@ def resolve_environment_plan(
                 raise BundleAuthorError(
                     "runtime_config_outside_process_source"
                 ) from exc
-            for alias in resource.secret_aliases.values():
-                if alias not in target_names:
+            for key, alias in resource.secret_aliases.items():
+                if alias not in target_names and database not in (key, alias):
                     raise BundleAuthorError("runtime_config_target_reference_required")
             resources[relative] = resource
         for path in runtime_model.directories:
@@ -4043,6 +4753,42 @@ def resolve_environment_plan(
             )
         )
 
+    if database:
+        services = selected.services if isinstance(selected, ComposeSelection) else {}
+        listed = {
+            process.name
+            for process in processes
+            if isinstance(process, SourceProcess)
+            and process.source_origin != "bundle"
+            and (
+                database in runtime_model.required_environment.get(process.name, ())
+                or database
+                in {
+                    str(item).partition("=")[0]
+                    for item in services.get(process.name, {}).get("environment") or ()
+                }
+                or "{{" not in process.environment.get(database, "{{")
+                or any(
+                    database
+                    in {*f.values, *f.secret_aliases, *f.secret_aliases.values()}
+                    for f in process.config_files.values()
+                )
+            )
+        } or {control_name}
+        processes = [
+            _on_the_world(process, database)
+            if isinstance(process, SourceProcess) and process.name in listed
+            else process
+            for process in processes
+        ]
+        if database in job.agent.secret_refs and any(
+            _WORLD_DATABASE == getattr(p, "environment", {}).get(database)
+            for p in processes
+        ):
+            logger.warning(
+                "plan: the saved value of %s is not used: the environment sets it to its own database",
+                database,
+            )
     bindings: dict[str, set[str]] = {}
     normalized_processes: list[ManagedProcess | SourceProcess] = []
     for process in processes:
@@ -4108,6 +4854,16 @@ def resolve_environment_plan(
         admission = assess_configuration(
             runtime=runtime_model, selected=selected, supplied_by_process=bindings
         )
+        deferred_agent_settings = ()
+        if scenario_build and not isinstance(selected, ComposeSelection):
+            # Only the target agent is idle during reviewed scenario generation.
+            deferred_agent_settings = tuple(sorted({
+                item.environment_name for item in admission.missing
+                if item.process == control_name and item.origin == "runtime_declaration"
+            }))
+            admission = admission.model_copy(update={"missing": [
+                item for item in admission.missing if item.process != control_name
+            ]})
         admission.require_no_missing_declarations()
     except ValueError as exc:
         raise BundleAuthorError(str(exc)) from exc
@@ -4157,9 +4913,14 @@ def resolve_environment_plan(
         # spans are read too, in every job process the worker starts, for the hand-offs between its agents. A tool call
         # both report is counted once (`collect_seam_calls`).
         trace_environment = {"ALK_OBSERVE_FRAMEWORKS": "1"}
-    elif is_callback and not voice and runtime_model.language.lower() in {"", "python", "py"}:
-        # A callback agent with no runtime command: its framework spans are switched on here. The marker tells the
-        # reader that a span is a call only where no other source recorded one, and keeps the tracer's bindings.
+    elif (
+        (is_callback or is_graph)
+        and not voice
+        and runtime_model.language.lower() in {"", "python", "py"}
+    ):
+        # A callback or `langgraph.json` agent with no runtime command: its framework spans are switched on here. The
+        # marker tells the reader that a span is a call only where no other source recorded one, and keeps the
+        # tracer's bindings.
         trace_environment = dict(_CALLBACK_SPAN_ENVIRONMENT)
     if trace_environment:
         processes = [
@@ -4180,6 +4941,7 @@ def resolve_environment_plan(
         ]
 
     return EnvironmentPlanV2(
+        deferred_agent_settings=deferred_agent_settings,
         packaging=packaging,
         control_service=control_name,
         processes=tuple(processes),
@@ -4684,12 +5446,16 @@ def author_bundle_v2(
     authoring: str | Path,
     output: str | Path,
     include_scenarios: bool = True,
+    reviewed_scenarios_only: bool = False,
 ) -> EnvironmentBundleV2:
     source_root = Path(source).resolve()
     authoring_root = Path(authoring).resolve()
     output_root = Path(output).resolve()
     output_root.parent.mkdir(parents=True, exist_ok=True)
-    if include_scenarios and job.metadata.get("generic_harness_v1") is True:
+    reviewed_source = load_review_pin(authoring_root)
+    if reviewed_scenarios_only and (reviewed_source is None or not include_scenarios):
+        raise BundleAuthorError("reviewed_scenarios_only_requires_source_pin")
+    if include_scenarios and reviewed_source is None and job.metadata.get("generic_harness_v1") is True:
         certified = _reuse_certified_bundle(
             source=source_root,
             job=job,
@@ -4835,12 +5601,14 @@ def author_bundle_v2(
     plan = resolve_environment_plan(
         source_root,
         job,
+        scenario_build=reviewed_scenarios_only,
         contract_modality=contract_modality,
         contract_interface_kind=contract_interface_kind,
         contract_runtime=(runtime if isinstance(runtime, dict) else None),
         runtime_dependencies=contract_body.get("runtime_dependencies"),
         tool_entrypoints=contract_body.get("tool_entrypoints"),
         dependencies=contract_body.get("dependencies"),
+        data_store=contract_body.get("data_store"),
     )
     node_control = _node_control(plan.processes, plan.control_service or "")
     trace_bindings = (
@@ -4937,6 +5705,12 @@ def author_bundle_v2(
         adopted_chat_files = _copy_chat_authoring(
             authoring_root, temporary, include_simulator=include_scenarios
         )
+        if reviewed_source is not None:
+            (temporary / PIN_FILE).write_text(
+                json.dumps(reviewed_source, sort_keys=True, separators=(",", ":")) + "\n",
+                encoding="utf-8",
+            )
+            adopted_chat_files.append(PIN_FILE)
         if "contract.json" in adopted_chat_files and contract_body:
             (temporary / "contract.json").write_text(
                 json.dumps(_tools_behind_the_proxy(plan, contract_body), indent=2, sort_keys=True) + "\n",
@@ -5089,9 +5863,9 @@ def author_bundle_v2(
             digest="sha256:" + "0" * 64,
             name=str(job.metadata.get("name") or source_root.name),
             runtime=BundleRuntimeV2(
-                kind=RuntimeKindV2.PROCESS,
+                kind=RuntimeKindV2.SCENARIOS_ONLY if plan.target_runtime_unavailable else RuntimeKindV2.PROCESS,
                 control_service=plan.control_service,
-                evidence_seam=EvidenceSeam.TOOL_TRACE,
+                evidence_seam=None if plan.target_runtime_unavailable else EvidenceSeam.TOOL_TRACE,
             ),
             processes=list(plan.processes),
             seed=Seed(stores=[store]),
@@ -5122,6 +5896,7 @@ def author_bundle_v2(
             ),
             metadata={
                 "packaging": plan.packaging,
+                **({"target_runtime_unavailable": plan.target_runtime_unavailable} if plan.target_runtime_unavailable else {}),
                 "environment_plan_version": "2",
                 # A build's seal, told apart from a chat's reseal, which stamps the tree it sealed from instead.
                 "sealed_from": BUILD_SEAL,
@@ -5134,6 +5909,8 @@ def author_bundle_v2(
                 ),
                 **server_app(source_root, contract_body),
                 **({"generic_harness": "v1"} if generic_pipeline else {}),
+                **({"deferred_agent_settings": list(plan.deferred_agent_settings)} if plan.deferred_agent_settings else {}),
+                **({"reviewed_source": reviewed_source} if reviewed_source is not None else {}),
                 **(
                     {
                         "provider_connect_only": {
@@ -5187,6 +5964,7 @@ def author_bundle_v2(
         preflight_bundle(
             temporary,
             loaded,
+            for_authoring=reviewed_scenarios_only,
             parallelism=job.runtime.parallelism,
             secret_refs={
                 alias: reference.purpose
@@ -5233,7 +6011,7 @@ def scenario_seal_problems(authoring: str | Path) -> dict[str, str]:
     return problems
 
 
-def reseal_scenarios(authoring: str | Path, *, skip: Iterable[str] = ()) -> str | None:
+def reseal_scenarios(authoring: str | Path, *, skip: Iterable[str] = (), reviewed_source_pin: dict[str, str | None] | None = None) -> str | None:
     """Carry an edited scenario set into the sealed bundle and seal it again.
 
     Runs replay the bundle, never the authoring folders, so a scenario added or rewritten after
@@ -5250,6 +6028,12 @@ def reseal_scenarios(authoring: str | Path, *, skip: Iterable[str] = ()) -> str 
     if not (bundle / BUNDLE_V2_MANIFEST).is_file():
         return None
     manifest = load_bundle_v2(bundle)
+    reviewed_source = load_review_pin(authoring_root)
+    if (
+        reviewed_source_pin is None
+        and reviewed_source != (manifest.metadata or {}).get("reviewed_source")
+    ):
+        raise BundleAuthorError("source_snapshot_changed: the approved source pin changed")
     count = sum(1 for path in (authoring_root / "scenarios").iterdir() if path.is_dir())
     staging = Path(tempfile.mkdtemp(prefix=".environment-bundle.", dir=authoring_root))
     try:
@@ -5268,6 +6052,12 @@ def reseal_scenarios(authoring: str | Path, *, skip: Iterable[str] = ()) -> str 
             for key, value in metadata.items()
             if key not in {"sealed_from", "contract_compiled"}
         }
+        if reviewed_source_pin is not None:
+            (staging / PIN_FILE).write_text(
+                json.dumps(reviewed_source_pin, sort_keys=True, separators=(",", ":")),
+                encoding="utf-8",
+            )
+            metadata["reviewed_source"] = reviewed_source_pin
         if compiled and _carries_world(authoring_root, staging):
             # Unstamped, the platform never replays this bundle for an edit.
             metadata["sealed_from"] = sealed_from(authoring_root)
@@ -5468,7 +6258,7 @@ def _carry_contract(
 
 
 # What a reseal carries from the authoring folders into the bundle.
-RESEAL_INPUTS = ("contract.json", CATALOGUE, "world.sqlite")
+RESEAL_INPUTS = ("contract.json", CATALOGUE, "world.sqlite", PIN_FILE)
 
 
 # What a build stamps as `sealed_from`; a reseal stamps the digest of the tree it sealed from.
@@ -5665,6 +6455,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--source", type=Path, required=True)
     parser.add_argument("--authoring", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--reviewed-scenarios-only", action="store_true")
     args = parser.parse_args(argv)
     from .grounding import publish_source_root
 
@@ -5683,6 +6474,7 @@ def main(argv: list[str] | None = None) -> int:
         job=job,
         authoring=args.authoring,
         output=args.output,
+        reviewed_scenarios_only=args.reviewed_scenarios_only,
     )
     return 0
 

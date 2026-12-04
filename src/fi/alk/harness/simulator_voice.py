@@ -1528,9 +1528,10 @@ def caller_scenario(
             "disclosure": "on_request",
         }
         for key, value in fixture.items()
-        # Origins and ``*_case`` values classify the fixture for the harness. They are control
+        # Origins and ``*_case`` values classify the fixture for the harness, and
+        # ``reviewed_source`` is the approved case the grader holds. They are control
         # metadata, not facts the simulated caller can know or disclose.
-        if key != "origin" and not str(key).endswith("_case")
+        if key not in ("origin", "reviewed_source") and not str(key).endswith("_case")
     ]
     return simulate.Scenario(
         name=name or "harness-voice",
@@ -1573,6 +1574,7 @@ def simulation_spec(
     agent_first_silence_seconds: float,
     run_seconds: float,
     agent_definition: "simulate.AgentDefinition | None" = None,
+    text_rehearsal: bool = False,
 ) -> SimulationSpec:
     """The voice run both lanes execute. Only the target definition differs.
 
@@ -1592,6 +1594,10 @@ def simulation_spec(
         "conversation_direction": direction,
         "agent_first_silence_timeout_seconds": agent_first_silence_seconds,
     }
+    if text_rehearsal:
+        # Asked for by the job only: every other run's parameters stay as they were.
+        params["record_audio"] = False
+        params["text_rehearsal"] = True
     agent = agent_definition
     if agent is None:
         if not agent_name:

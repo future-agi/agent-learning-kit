@@ -35,6 +35,7 @@ from .call_runner import (
 from .contract import AgentContract
 from .privilege import IsolationMode, isolation_mode
 from .hosted_scheduler import WORKER_LIMITS_NOT_ENFORCED, CallAborted, CallCancelled, CallOutcome, Scenario, World
+from .kit_browser import browser_notices
 from .outbound import ArtifactKind, format_rfc3339_millis
 from .process_runtime import AgentProcess, EnvironmentRuntime
 from .run.conversation import ChatActors, TargetConversationEnded, Transcript, converse
@@ -1074,6 +1075,36 @@ def _resolved_chat_actors(
     return resolved
 
 
+# Longest the runner waits, before a routed agent's first turn, for its door's mark.
+WORLD_DOOR_MARK_SECONDS = 15.0
+
+
+async def require_world_door(runtime: Any, wait_seconds: float | None = None) -> None:
+    """Under route mode, wait for the mark the door writes in the agent's world
+    directory once it is in place (`in_process_door_bootstrap.install`).
+
+    The door answers the agent's tools from inside its process; a start that kept its
+    hook from loading would let each tool run its own body against the agent's
+    backend, which is not in this world. No mark within the wait, or no mark named
+    at all: no turn is sent and the trial fails, saying why."""
+    metadata = getattr(runtime, "metadata", None) or {}
+    if metadata.get("world_door_route") != "mcp":
+        return
+    named = metadata.get("world_door_mark")
+    mark = Path(named) if isinstance(named, str) and named.strip() else None
+    wait = WORLD_DOOR_MARK_SECONDS if wait_seconds is None else wait_seconds
+    deadline = time.monotonic() + wait
+    while mark is None or not mark.is_file():
+        if mark is None or time.monotonic() >= deadline:
+            raise CallAborted(
+                "world_door_unconfirmed: the agent's process never said its tools "
+                "are routed to the world, so no turn was sent (its start may keep "
+                "Python from loading the harness's hook)",
+                code="target_agent_failed",
+            )
+        await asyncio.sleep(0.2)
+
+
 async def _drive_conversation(
     target: HostedChatTarget,
     scenario: ConversationScenario,
@@ -1142,6 +1173,7 @@ class HostedChatCallRunner:
             raise CallAborted(
                 "chat_capability_unavailable: target_http endpoint is absent"
             )
+        await require_world_door(runtime)
 
         source_key = (
             getattr(scenario, "source_scenario_key", None) or scenario.scenario_key
@@ -1541,6 +1573,9 @@ class HostedChatCallRunner:
         said += unenforced_deadline_notices(unenforced) + stopped_notices
         said += repeated_untimed_notices(transcript.calls) + hand_off_notices(runtime)
         said += tool_span_notices(runtime, transcript.calls) + world_failure_notices(trial_log)
+        # Whether the environment's browser was started, and used. Said, not graded: a task may need no browsing, so
+        # an unused browser does not change the trial's reading, only what it reports.
+        said += browser_notices(runtime)
         if said:
             transcript.notices = said
         ended = datetime.now(timezone.utc)

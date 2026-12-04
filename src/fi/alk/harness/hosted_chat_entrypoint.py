@@ -40,12 +40,15 @@ from .backends import (
 )
 from .catalogue import load_catalogue
 from .job import publish_actors_switch
+from .releases import ReleaseError
+from .reviewed_build import PIN_FILE, ReviewedBuild, prepare_reviewed_build
 from .chat_policy import EffectiveChatPolicy, apply_chat_policy, load_chat_policy
 from .dropped import restore_note
 from .failure_file import FAILURE_FILE
 from .hosted_conversation import (
     _UNAVAILABLE_BUDGET_SECONDS,
     ConversationClient,
+    ConversationLeaseEnded,
     ConversationTransportError,
     PlatformSessionStore,
     load_conversation_capabilities,
@@ -334,6 +337,7 @@ _PUBLISHED_PARTS = (
     "contract.json",
     "simulator_prompt.md",
     "world.sqlite",
+    PIN_FILE,
     # A composition's agent trajectories: proof inputs saved with its suite.
     "trajectories.json",
 )
@@ -736,6 +740,18 @@ ANSWERED_BY = "answered_by"
 TYPED = "typed"
 # The questions code asks and reads the answer of itself, not the model.
 _CODE_ASKED = frozenset({"finish_adaptation", "propose_design"})
+# The questions that show the pending design proposal: asked, and asked again on resume.
+_PROPOSAL_ASKED = frozenset({"propose_design", "resume"})
+
+
+def _answer_text(answer: Any) -> str:
+    content = answer.get("content") if isinstance(answer, dict) else None
+    return "\n".join(str(part.get("text") or "") for part in content or [])
+
+
+def _sent_edits(answer: Any) -> dict[str, Any] | None:
+    edits = answer.get("design_edits") if isinstance(answer, dict) else None
+    return edits if isinstance(edits, dict) else None
 
 
 def _framed_answer(answer: str, reply: dict[str, Any], payload: dict[str, Any], asked: list[dict[str, Any]]) -> str:
@@ -857,6 +873,7 @@ class BuilderConversation:
 
 
 class HostedChatRuntime:
+    reviewed: ReviewedBuild | None = None
     # Whether this process's first opening has decided on the seed, and what it decided.
     _seed_taken = False
     _seed_outcome: tuple[str, list[str]] | None = None
@@ -869,12 +886,17 @@ class HostedChatRuntime:
         workspace: Path,
         source: Path,
         job: dict[str, Any],
+        reviewed_snapshot: Path | None = None,
+        job_path: Path | None = None,
     ) -> None:
         self.client = client
         self.policy = policy
         self.workspace = workspace
         self.source = source
-        self.job = job
+        self.job, self.reviewed = prepare_reviewed_build(
+            job, workspace=workspace, source=source, snapshot=reviewed_snapshot, job_path=job_path,
+        )
+        job = self.job
         # A builder chat is always a hosted job: with no switch in it, actors are off.
         publish_actors_switch(job.get("metadata") if isinstance(job, dict) else None, hosted=True)
         from .scenario import seed_used_keys
@@ -945,6 +967,8 @@ class HostedChatRuntime:
         self._asking = False
         self.conversation = self._conversation()
         if isinstance(self.conversation, BuilderConversation):
+            if self.reviewed is not None:
+                self.reviewed.persist_pin(workspace)
             # What the sandbox started from is what the environment holds, unless an earlier
             # sandbox of this conversation already recorded otherwise.
             self._mint_published()
@@ -1060,17 +1084,14 @@ class HostedChatRuntime:
 
     async def _open_for_designing(self) -> Stage:
         from . import spend
-        from .design.hosted import OUTPUT
+        from .design.hosted import OUTPUT, design_job, wait_for_design
         from .design.session import open_for_designing
-        from .design.workspace import DESIGN
 
         # The platform reads this ledger before the sandbox is deleted and bills it as authoring.
         spend.journal_to(self.workspace / "cost.json")
-        # The control process lays the design out (unpacking any template) before it is opened.
-        for _ in range(150):
-            if (self.workspace / DESIGN).is_file():
-                break
-            await asyncio.sleep(2)
+        # A resumed design file predates validation for this launch.
+        attempt_id = design_job(self.job).attempt_id
+        await wait_for_design(self.workspace, attempt_id)
         if self._view_proof is None:
             from .design.proof import ViewProof
 
@@ -1082,6 +1103,7 @@ class HostedChatRuntime:
             postgres_dsn=self._design_postgres,
             output=self.workspace / OUTPUT,
             view_proof=self._view_proof,
+            attempt_id=attempt_id,
             hosted_prompt=(
                 "\n\n## Hosted conversation behavior\n"
                 "Reply directly to the person in this conversation. Never describe work as done "
@@ -1098,9 +1120,39 @@ class HostedChatRuntime:
         return self._design_dsn
 
     async def _approve_design(self, question: str, options: list[dict[str, str]]) -> str:
-        answer = await self._ask("propose_design", {"question": question, "options": options}, None)
-        content = answer.get("content") if isinstance(answer, dict) else None
-        return "\n".join(str(part.get("text") or "") for part in content or [])
+        from .design.edits import Answer
+
+        payload: dict[str, Any] = {"question": question, "options": options, **self._proposal_shown()}
+        answer = await self._ask("propose_design", payload, None)
+        return Answer(_answer_text(answer), _sent_edits(answer))
+
+    def _proposal_shown(self) -> dict[str, Any]:
+        """The pending proposal as the platform's review page shows it, and the edits it takes."""
+        from .design.edits import offer
+        from .design.reviewed_sources import load_evidence, proposal_rule_sources
+        from .design.workspace import load_design
+
+        design = load_design(self.workspace)
+        proposal = design.pending_proposal
+        if not proposal:
+            return {}
+        shown: dict[str, Any] = {"design_proposal": proposal.model_dump(), "design_edits": offer(proposal)}
+        if design.reviewed_source:
+            links = proposal_rule_sources(proposal.rules, load_evidence(self.workspace, design))
+            if links:
+                shown["design_proposal"]["rule_sources"] = links
+        return shown
+
+    def _edits_refused(self, said: str, edits: Any) -> dict[str, str] | None:
+        if not isinstance(edits, dict) or not self._designing():
+            return None
+        from .design.tools import edits_refusal
+
+        try:
+            refused = edits_refusal(self.workspace, said, edits)
+        except ReleaseError:
+            return None
+        return refused.refusal() if refused else None
 
     def _composing(self) -> bool:
         """A composition's chat: the suite of a prebuilt environment bound to the person's agent."""
@@ -1199,6 +1251,7 @@ class HostedChatRuntime:
             if world
             else self._cast_servers(contract),
             catalogue=catalogue,
+            reviewed=self.reviewed,
             removed_lookup=self._removed_with_key,
             tab_status=self._tab_status,
         )
@@ -1292,6 +1345,7 @@ class HostedChatRuntime:
             platform=self._builder_platform_server(),
             ask=self._ask,
             hosted_prompt=self._hosted_prompt(),
+            reviewed=self.reviewed,
         )
 
     def _provider_profile(self, job: Any) -> dict[str, Any] | None:
@@ -1772,6 +1826,11 @@ class HostedChatRuntime:
                     f"{len(kept)} scenarios are saved but the build asked for {asked}; drop the "
                     "extra ones, keeping the spread, then finish"
                 ]
+            if not missing and self.reviewed is not None:
+                try:
+                    self.reviewed.check_complete(kept, self.workspace)
+                except ReleaseError as exc:
+                    missing = [str(exc)]
             if missing:
                 return text("Not finished:\n- " + "\n- ".join(missing[:60]), error=True)
             # The bundle is sealed from the world as it is now, after every change made during the build.
@@ -1785,6 +1844,8 @@ class HostedChatRuntime:
                 ),
                 encoding="utf-8",
             )
+            if self.reviewed is not None:
+                return text(f"Finished: {len(kept)} grounded scenarios. They are ready to be sealed.")
             return text(
                 f"Finished: {len(kept)} scenarios (the build asked for {asked}): "
                 + _proof_summary(proofs, keys, counts)
@@ -1817,7 +1878,9 @@ class HostedChatRuntime:
         async def confirm_plan(args: dict[str, Any]) -> dict[str, Any]:
             return await self._confirm_plan(args.get("changes") or [])
 
-        tools = [find_scenarios, save_changes, read_runs, run_scenarios, remember, confirm_plan]
+        tools = [find_scenarios, save_changes, read_runs, remember, confirm_plan]
+        if self.reviewed is None or not self._control_only():
+            tools.insert(3, run_scenarios)
         if self._control_only():
             tools.append(finish_build)
         return tool_server(name="platform", version="0.1.0", tools=tools)
@@ -2299,6 +2362,9 @@ class HostedChatRuntime:
                             "event": payload,
                         },
                     )
+                except ConversationLeaseEnded:
+                    # Nothing more can be sent on this lease; the conversation loop ends on it too.
+                    return
                 except ConversationTransportError:
                     offset -= 1
                     break
@@ -2422,17 +2488,32 @@ class HostedChatRuntime:
                 # Not opened yet: the first message opens it.
                 return False
             stage = load_design(self.workspace).stage
-            progress = (stage, len(list((self.workspace / "scenarios").glob("*/scenario.json"))))
-            if progress != self._last_progress or tools.reopen:
+            scenario_count = len(
+                list((self.workspace / "scenarios").glob("*/scenario.json"))
+            )
+            requested_count = int(self.job.get("scenario_count") or 0)
+            progress = (stage, scenario_count)
+            changed = progress != self._last_progress or tools.reopen
+            if changed:
                 self._last_progress, self._idle_turns = progress, 0
+            at_count = requested_count and scenario_count >= requested_count
+            if stage == "suite" and ((at_count and changed) or self._idle_turns >= 3):
+                result = await tools.finish_design({})
+                if tools.done:
+                    return True
+                if self._idle_turns >= 3:
+                    return False
+                # A customized template can already contain the requested count
+                # while its new source cases still need to be written.
+                said = result["content"][0]["text"]
             elif self._idle_turns >= 3:
                 return False
+            else:
+                said = unfinished(stage)
             self._idle_turns += 1
             if tools.reopen:
                 await self.conversation.close()
-                said = "[You were opened again with the tools for what you saved: carry on where you were.]"
-            else:
-                said = unfinished(stage)
+                said += " You were reopened with the tools for the current stage. Carry on."
         await self._handle(
             {
                 "sequence": self.client.command_watermark,
@@ -2446,24 +2527,48 @@ class HostedChatRuntime:
     async def _resume_question(self) -> str:
         """The question a design parked on, asked again under its own message id; what to tell
         the session about the answer, or nothing when it parks again."""
-        from .design.tools import PARKED, settle_proposal
+        from .design.edits import DesignEditError
+        from .design.tools import (
+            PARKED,
+            approved_with_changes,
+            edits_not_applied,
+            settle_proposal,
+        )
+        from .design.workspace import load_design
 
         pending = json.loads((self.workspace / _PENDING_QUESTION).read_text(encoding="utf-8"))
         answer = await self._ask(
             "resume",
-            {"question": pending.get("question"), "options": pending.get("options") or []},
+            {
+                "question": pending.get("question"),
+                "options": pending.get("options") or [],
+                **self._proposal_shown(),
+            },
             None,
         )
-        content = answer.get("content") if isinstance(answer, dict) else None
-        said = "\n".join(str(part.get("text") or "") for part in content or [])
+        said = _answer_text(answer)
         if said == PARKED or (self.workspace / _PENDING_QUESTION).is_file():
             return ""
-        approved = settle_proposal(self.workspace, said)
+        edits = _sent_edits(answer)
+        design = load_design(self.workspace)
+        asked = design.pending_proposal
+        try:
+            approved = settle_proposal(self.workspace, said, edits)
+        except DesignEditError as exc:
+            return (
+                f"[Resumed from the checkpoint. You had asked:\n{pending.get('question')}\n"
+                + edits_not_applied(exc)
+                + "]"
+            )
+        approved_line = "\nThe design is approved: build it." if approved else ""
+        built = load_design(self.workspace).proposal
+        if approved and asked and built and edits and edits.get("edits"):
+            approved_line = "\n" + approved_with_changes(
+                design.name, asked, built, edits
+            )
         return (
             f"[Resumed from the checkpoint. You had asked:\n{pending.get('question')}\n"
-            f"The person answered: {said}"
-            + ("\nThe design is approved: build it." if approved else "")
-            + "]"
+            f"The person answered: {said}" + approved_line + "]"
         )
 
     def _after_saved(self, *, world_changed: bool = False) -> None:
@@ -3096,6 +3201,13 @@ class HostedChatRuntime:
                     for command in await self.client.commands()
                     if int(command["sequence"]) > command_sequence
                 ]
+            except ConversationLeaseEnded:
+                # The platform has ended this conversation: no answer or event can reach it, so
+                # the turn stops here rather than polling a lease that is never accepted again.
+                turn.cancel()
+                with suppress(asyncio.CancelledError):
+                    await turn
+                raise
             except ConversationTransportError:
                 continue
             if not pending:
@@ -3155,6 +3267,8 @@ class HostedChatRuntime:
                                 invocation_id=delta_invocation_id,
                                 payload={"text": rest, "partial": True},
                             )
+                        except ConversationLeaseEnded:
+                            pass  # The client has said so once; nothing more can reach the platform.
                         except Exception:  # noqa: BLE001 - the pump still ends.
                             traceback.print_exc()
                     return
@@ -3254,6 +3368,10 @@ class HostedChatRuntime:
                         # Taken from the tool's own words, so it could be a URL.
                         payload={"artifact": _redact(event.detail.get("path"))},
                     )
+            except ConversationLeaseEnded:
+                # Refused locally once the lease has ended; the client has already said so once,
+                # so each event still queued is dropped quietly rather than with a traceback.
+                pass
             except Exception:  # noqa: BLE001 - a lost event or scratch checkpoint must not end the turn.
                 # What the turn says and whether it failed are recorded before any call here.
                 traceback.print_exc()
@@ -3375,6 +3493,16 @@ class HostedChatRuntime:
             payload={
                 "prompt": shown_question,
                 "options": shown_options,
+                **(
+                    {"design_proposal": _redact(payload["design_proposal"])}
+                    if tool_name in _PROPOSAL_ASKED and "design_proposal" in payload
+                    else {}
+                ),
+                **(
+                    {"design_edits": payload["design_edits"]}
+                    if tool_name in _PROPOSAL_ASKED and isinstance(payload.get("design_edits"), dict)
+                    else {}
+                ),
                 **({"options_only": True} if payload.get("options_only") else {}),
                 # Only code's own approval question carries data; a model's question never does.
                 **(
@@ -3431,12 +3559,20 @@ class HostedChatRuntime:
                         )
                     # The turn carries on after the answer (a design builds for an hour), so the
                     # platform settles the question now rather than at turn_completed.
+                    refused = self._edits_refused(
+                        answered, command_payload.get("design_edits")
+                    )
                     try:
                         await self.client.emit(
                             "question_answered",
                             message_id=message_id,
                             stage=self.conversation.stage_name,
-                            payload={"reply_message_id": str(command["message_id"])},
+                            payload={
+                                "reply_message_id": str(command["message_id"]),
+                                **(
+                                    {"design_edits_refused": refused} if refused else {}
+                                ),
+                            },
                         )
                     except ConversationTransportError as exc:
                         # A platform without this event refuses it; turn_completed settles the
@@ -3455,7 +3591,10 @@ class HostedChatRuntime:
                                 },
                             }
                         )
-                    return self._ask_reply(answered, is_error=not bool(answer), from_the_cli=False)
+                    reply = self._ask_reply(answered, is_error=not bool(answer), from_the_cli=False)
+                    if isinstance(command_payload.get("design_edits"), dict):
+                        reply["design_edits"] = command_payload["design_edits"]
+                    return reply
                 await asyncio.sleep(0.5)
         return self._ask_reply(
             "The conversation was stopped.", is_error=True, from_the_cli=bool(asked)
@@ -3464,16 +3603,18 @@ class HostedChatRuntime:
     async def _park_design(self, asked: list[dict[str, Any]]) -> Any:
         """Checkpoint the design with its open question, then finish the job as waiting: the
         platform keeps the checkpoint, and continuing the design starts from it."""
-        from .design.hosted import OUTPUT
+        from .design.hosted import OUTPUT, design_job
         from .design.tools import FINISHED_MARKER, PARKED, RESULT
 
         await self._checkpoint()
+        attempt_id = design_job(self.job).attempt_id
         output = self.workspace / OUTPUT
         output.mkdir(parents=True, exist_ok=True)
         (output / RESULT).write_text(
             json.dumps(
                 {
                     "status": "failed",
+                    "attempt_id": attempt_id,
                     "failure": {
                         "code": "design_waiting",
                         "message": "the design is waiting for an answer; continue it to resume",
@@ -3482,7 +3623,9 @@ class HostedChatRuntime:
             ),
             encoding="utf-8",
         )
-        (self.workspace / FINISHED_MARKER).write_text(json.dumps({"status": "failed"}), encoding="utf-8")
+        (self.workspace / FINISHED_MARKER).write_text(
+            json.dumps({"status": "failed", "attempt_id": attempt_id}), encoding="utf-8"
+        )
         if asked and self.backend_name == "claude":
             from claude_agent_sdk.types import PermissionResultDeny
 
@@ -3661,6 +3804,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--workspace", type=Path, required=True)
     parser.add_argument("--capabilities", type=Path, required=True)
     parser.add_argument("--policy", type=Path, required=True)
+    parser.add_argument("--reviewed-snapshot", type=Path)
     return parser
 
 
@@ -3674,6 +3818,8 @@ async def _run(args: argparse.Namespace) -> None:
         workspace=args.workspace,
         source=args.source,
         job=job,
+        reviewed_snapshot=getattr(args, "reviewed_snapshot", None),
+        job_path=args.job,
     )
     loop = asyncio.get_running_loop()
     for name in ("SIGTERM", "SIGINT"):
@@ -3694,7 +3840,7 @@ def main(argv: list[str] | None = None) -> int:
     publish_source_root(args.source)
     try:
         asyncio.run(_run(args))
-    except (ConversationTransportError, ValueError, OSError) as exc:
+    except (ConversationTransportError, ReleaseError, ValueError, OSError) as exc:
         print(f"hosted conversation stopped: {type(exc).__name__}: {exc}")
         return 1
     return 0
