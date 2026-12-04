@@ -2192,11 +2192,7 @@ def _code_agent_process(
     except BundleAuthorError as exc:
         raise ReleaseError("compose_agent_unplanned", str(exc)) from exc
     control = next(
-        (
-            process
-            for process in plan.processes
-            if process.name == plan.control_service
-        ),
+        (process for process in plan.processes if process.name == plan.control_service),
         None,
     )
     if control is None:
@@ -2243,10 +2239,463 @@ def _code_agent_process(
         for slug, capability in plan.capabilities.items()
         if capability.service == control.name
     }
-    readiness = [
-        probe for probe in plan.readiness if probe.capability in capabilities
-    ]
+    readiness = [probe for probe in plan.readiness if probe.capability in capabilities]
     return control, capabilities, readiness
+
+
+_BENCHMARK_PROOF_ENGINES = frozenset({"benchmark_grader", "benchmark_grader_parity"})
+
+
+@dataclass(frozen=True)
+class _BenchmarkTool:
+    name: str
+    description: str
+    parameters: dict[str, Any]
+
+
+def _is_benchmark_release_dir(root: Path) -> bool:
+    """Return True if ``root`` is an unpacked public benchmark environment release."""
+    manifest_path = root / ENVIRONMENT_MANIFEST
+    if manifest_path.is_file():
+        try:
+            raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            raw = None
+        if isinstance(raw, Mapping) and raw.get("source") == "public_benchmark":
+            return True
+    return (root / WORLD / "world_config.json").is_file()
+
+
+def _benchmark_release_digest(manifest: Mapping[str, Any]) -> str:
+    """Canonical release digest matching ``object_digest`` and Platform ``_release_digest``."""
+    core = {
+        key: value for key, value in manifest.items() if key not in {"digest", "files"}
+    }
+    digest = hashlib.sha256(_canonical_json(core))
+    for record in manifest.get("files") or []:
+        encoded = _canonical_json(record)
+        digest.update(len(encoded).to_bytes(8, "big"))
+        digest.update(encoded)
+    return "sha256:" + digest.hexdigest()
+
+
+def _load_benchmark_tools(env_root: Path) -> list[_BenchmarkTool]:
+    """Load normalized tool descriptors from ``env_root / tools.json`` (flat or OpenAI shape)."""
+    tools_path = env_root / TOOLS
+    if not tools_path.is_file():
+        return []
+    raw = _read_json(tools_path, "environment_tools_invalid")
+    if isinstance(raw, Mapping):
+        items = raw.get("tools") or []
+    elif isinstance(raw, list):
+        items = raw
+    else:
+        raise ReleaseError(
+            "environment_tools_invalid", "tools.json must be a list or object"
+        )
+
+    parsed: list[_BenchmarkTool] = []
+    for item in items:
+        if not isinstance(item, Mapping):
+            continue
+        fn = item.get("function") if isinstance(item.get("function"), Mapping) else {}
+        name = str(item.get("name") or fn.get("name") or "").strip()
+        if not name:
+            continue
+        description = str(item.get("description") or fn.get("description") or "")
+        raw_params = item.get("parameters")
+        if not isinstance(raw_params, Mapping):
+            raw_params = fn.get("parameters")
+        if not isinstance(raw_params, Mapping):
+            raw_params = item.get("input_schema")
+        params = (
+            dict(raw_params)
+            if isinstance(raw_params, Mapping)
+            else {"type": "object", "properties": {}}
+        )
+        parsed.append(
+            _BenchmarkTool(name=name, description=description, parameters=params)
+        )
+    return parsed
+
+
+def _restrict_tree_permissions(root: Path) -> None:
+    """Restrict controller-only benchmark trees (verifier/, user_simulator/) to owner-only."""
+    if not root.exists():
+        return
+    root.chmod(0o700)
+    for entry in root.rglob("*"):
+        if entry.is_symlink():
+            continue
+        if entry.is_dir():
+            entry.chmod(0o700)
+        elif entry.is_file():
+            entry.chmod(0o600)
+
+
+def _compose_benchmark_bundle(
+    env_root: Path,
+    suite_root: Path,
+    *,
+    manifest: RunManifestV1,
+    binding: AgentBindingV1,
+    job_path: str | Path,
+    output: Path,
+    source: str | Path | None = None,
+) -> Any:
+    """Verify a sealed public benchmark release pair and compose the v2 bundle for hosted execution."""
+    from ..bench._errors import BenchError
+    from ..bench.tau_world_sealing import _verify_sealed_release_integrity
+    from .bundle_v2 import (
+        BUNDLE_V2_MANIFEST,
+        BUNDLE_V2_SCHEMA_VERSION,
+        BundleProvenanceV2,
+        BundleRuntimeV2,
+        EnvironmentBundleV2,
+        EvidenceSeam,
+        RuntimeKindV2,
+        seal_bundle_v2,
+    )
+    from .job import HarnessJob
+    from .provider_import import ProviderImportSpec
+    from .provider_lifecycle import ProviderType
+
+    # 1. Verify environment release (schema, files, digest, executable world checksums)
+    env_raw = _read_json(env_root / ENVIRONMENT_MANIFEST, "environment_release_invalid")
+    if (
+        not isinstance(env_raw, dict)
+        or env_raw.get("schema_version") != ENVIRONMENT_RELEASE_SCHEMA
+    ):
+        raise ReleaseError(
+            "environment_release_invalid",
+            f"schema_version must be {ENVIRONMENT_RELEASE_SCHEMA}",
+        )
+    raw_env_files = env_raw.get("files")
+    if not isinstance(raw_env_files, list):
+        raise ReleaseError(
+            "environment_release_invalid", "release.json files must be a list"
+        )
+    env_files = [
+        _validated(BundleFileV2, rec, "environment_release_invalid")
+        for rec in raw_env_files
+    ]
+    _verify_files(env_root, ENVIRONMENT_MANIFEST, env_files)
+    env_digest = str(env_raw.get("digest") or "")
+    computed_env_digest = _benchmark_release_digest(env_raw)
+    if env_digest != computed_env_digest:
+        raise ReleaseError(
+            "environment_digest_mismatch",
+            f"declared {env_digest}, computed {computed_env_digest}",
+        )
+    if env_digest != manifest.environment[0].digest:
+        raise ReleaseError(
+            "run_inputs_mismatch",
+            f"environment release digest {env_digest} differs from manifest "
+            f"{manifest.environment[0].digest}",
+        )
+    if (env_root / WORLD / "manifest_checksums.json").is_file():
+        try:
+            _verify_sealed_release_integrity(env_root)
+        except BenchError as exc:
+            raise ReleaseError("environment_release_invalid", str(exc)) from exc
+
+    # 2. Verify suite release (schema, files, digest, environment link)
+    suite_raw = _read_json(suite_root / SUITE_MANIFEST, "suite_release_invalid")
+    if (
+        not isinstance(suite_raw, dict)
+        or suite_raw.get("schema_version") != SUITE_RELEASE_SCHEMA
+    ):
+        raise ReleaseError(
+            "suite_release_invalid",
+            f"schema_version must be {SUITE_RELEASE_SCHEMA}",
+        )
+    raw_suite_files = suite_raw.get("files")
+    if not isinstance(raw_suite_files, list):
+        raise ReleaseError("suite_release_invalid", "suite.json files must be a list")
+    suite_files = [
+        _validated(BundleFileV2, rec, "suite_release_invalid")
+        for rec in raw_suite_files
+    ]
+    _verify_files(suite_root, SUITE_MANIFEST, suite_files)
+    suite_digest = str(suite_raw.get("digest") or "")
+    computed_suite_digest = _benchmark_release_digest(suite_raw)
+    if suite_digest != computed_suite_digest:
+        raise ReleaseError(
+            "suite_digest_mismatch",
+            f"declared {suite_digest}, computed {computed_suite_digest}",
+        )
+    if suite_digest != manifest.suite.digest:
+        raise ReleaseError(
+            "run_inputs_mismatch",
+            f"suite release digest {suite_digest} differs from manifest {manifest.suite.digest}",
+        )
+    suite_env_ref = suite_raw.get("environment")
+    if (
+        not isinstance(suite_env_ref, Mapping)
+        or suite_env_ref.get("digest") != env_digest
+    ):
+        raise ReleaseError(
+            "run_inputs_mismatch",
+            "public benchmark suite was proved against another environment",
+        )
+
+    # 3. Verify benchmark grader parity proof in proofs.json (fail-closed)
+    proofs_raw = _read_json(suite_root / PROOFS, "suite_runtime_unproved")
+    parity_proof = (
+        proofs_raw.get("parity_proof") if isinstance(proofs_raw, Mapping) else None
+    )
+    if not (
+        isinstance(parity_proof, Mapping)
+        and parity_proof.get("engine") in _BENCHMARK_PROOF_ENGINES
+        and parity_proof.get("parity_matched") is True
+        and parity_proof.get("known_failure_matched") is True
+    ):
+        raise ReleaseError(
+            "suite_runtime_unproved",
+            "public benchmark suite lacks verified benchmark_grader_parity proof",
+        )
+
+    # 4. Verify binding, manifest selection, and job connector/identity
+    if binding.digest != manifest.binding.digest:
+        raise ReleaseError("run_inputs_mismatch", "binding differs from the manifest")
+    if binding.environment.digest != env_digest:
+        raise ReleaseError("run_inputs_mismatch", "binding targets another environment")
+    if binding.agent != manifest.agent:
+        raise ReleaseError(
+            "run_inputs_mismatch", "binding agent differs from the manifest"
+        )
+
+    raw_suite_scenarios = suite_raw.get("scenarios")
+    if not isinstance(raw_suite_scenarios, list):
+        raise ReleaseError(
+            "suite_release_invalid", "suite.json scenarios must be a list"
+        )
+    suite_scenario_keys = {
+        str(entry["key"])
+        for entry in raw_suite_scenarios
+        if isinstance(entry, Mapping) and isinstance(entry.get("key"), str)
+    }
+    if unknown := sorted(set(manifest.selection.scenario_keys) - suite_scenario_keys):
+        raise ReleaseError(
+            "run_inputs_mismatch",
+            f"selected scenarios not in the suite: {unknown}",
+        )
+
+    try:
+        job = HarnessJob.model_validate_json(Path(job_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ReleaseError("compose_job_invalid", str(exc)) from exc
+    connector = job.agent.connector.strip().lower()
+    if connector != binding.agent.connector:
+        raise ReleaseError(
+            "run_inputs_mismatch",
+            f"job connector {connector} differs from the binding's {binding.agent.connector}",
+        )
+    hosted = connector == HOSTED_AGENT
+    declared = connector == MCP_CLIENT
+    over_mcp = hosted or declared
+    code_agent = (job.metadata or {}).get(CODE_AGENT) if declared else None
+    if code_agent is not None and not isinstance(code_agent, Mapping):
+        raise ReleaseError(
+            "compose_job_invalid", f"metadata.{CODE_AGENT} must be an object"
+        )
+    if code_agent is not None and source is None:
+        raise ReleaseError(
+            "compose_job_invalid", "a code agent is run from its source; pass --source"
+        )
+    if (
+        binding.mode not in _COMPOSABLE_MODES
+        or connector not in _COMPOSABLE_CONNECTORS
+        or (hosted and binding.mode is not BindingMode.CANONICAL)
+    ):
+        raise ReleaseError(
+            "compose_unsupported",
+            f"{binding.mode.value} bindings on {connector} are not composed; canonical on "
+            f"{', '.join(sorted(_COMPOSABLE_CONNECTORS))}, tool_routed on provider agents and "
+            f"on {MCP_CLIENT} are",
+        )
+
+    target_id = ""
+    if hosted:
+        from .hosted_agent import AgentSpec
+
+        try:
+            spec = AgentSpec.from_config(job.agent.config)
+        except ValueError as exc:
+            raise ReleaseError("compose_job_invalid", str(exc)) from exc
+        if spec.digest() != binding.agent.provider_digest:
+            raise ReleaseError(
+                "run_inputs_mismatch", "the run's agent spec is not the one bound"
+            )
+    elif declared:
+        from .adaptation.declared import declared_digest
+
+        try:
+            digest = declared_digest(job.agent.config)
+        except ValueError as exc:
+            raise ReleaseError("compose_job_invalid", str(exc)) from exc
+        if digest != binding.agent.provider_digest:
+            raise ReleaseError(
+                "run_inputs_mismatch", "the run's declared agent is not the one bound"
+            )
+    else:
+        target_key = "assistant_id" if connector == "vapi" else "agent_id"
+        target_id = str(job.agent.config.get(target_key) or "").strip()
+        if not target_id:
+            raise ReleaseError(
+                "compose_job_invalid", f"agent.config.{target_key} is required"
+            )
+        if target_id != binding.agent.provider_target_id:
+            raise ReleaseError(
+                "run_inputs_mismatch",
+                f"the run calls provider agent {target_id}, the binding was adapted for "
+                f"{binding.agent.provider_target_id}",
+            )
+
+    if output.exists():
+        raise ReleaseError("compose_output_exists", str(output))
+
+    tools = _load_benchmark_tools(env_root)
+    agent_tools: Sequence[Any] = (
+        list(binding.agent_tools) if binding.mode is BindingMode.TOOL_ROUTED else tools
+    )
+    agent_tool_names = sorted(tool.name for tool in agent_tools)
+    modality = "chat" if connector in CHAT_CONNECTORS else "voice"
+
+    agent_processes: list[Any] = []
+    agent_capabilities: dict[str, Any] = {}
+    agent_readiness: list[Any] = []
+    agent_runtime: Mapping[str, Any] | None = None
+    if code_agent is not None:
+        agent_process, agent_capabilities, agent_readiness = _code_agent_process(
+            Path(source),  # type: ignore[arg-type]
+            job,
+            code_agent,
+            [tool.name for tool in agent_tools],
+        )
+        agent_processes = [agent_process]
+        agent_runtime = code_agent["runtime"]
+
+    suite_name = str(suite_raw.get("name") or env_raw.get("name") or "public_benchmark")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix=f".{output.name}.", dir=output.parent))
+    try:
+        # Stage environment release manifest & executable world/ tree verbatim
+        shutil.copyfile(env_root / ENVIRONMENT_MANIFEST, staging / ENVIRONMENT_MANIFEST)
+        if (env_root / WORLD).is_dir():
+            shutil.copytree(env_root / WORLD, staging / WORLD)
+
+        # Stage suite scenarios/ + merge non-secret tau2 world_init.json from env_root/scenarios/
+        if (suite_root / SCENARIOS).is_dir():
+            shutil.copytree(suite_root / SCENARIOS, staging / SCENARIOS)
+        if (env_root / SCENARIOS).is_dir():
+            for init_file in sorted((env_root / SCENARIOS).glob("*/world_init.json")):
+                rel_init = init_file.relative_to(env_root)
+                dest_init = staging / rel_init
+                dest_init.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(init_file, dest_init)
+
+        # Stage controller-only user_simulator/ and verifier/ with owner-only permissions
+        for restricted_name in ("user_simulator", "verifier"):
+            src_dir = suite_root / restricted_name
+            if src_dir.is_dir():
+                dest_dir = staging / restricted_name
+                shutil.copytree(src_dir, dest_dir)
+                _restrict_tree_permissions(dest_dir)
+
+        # Stage auxiliary metadata docs
+        for env_doc in (TOOLS, POLICY, "grader.json", "benchmark.json"):
+            if (env_root / env_doc).is_file():
+                shutil.copyfile(env_root / env_doc, staging / env_doc)
+        for suite_doc in (PROVISION, PROOFS):
+            if (suite_root / suite_doc).is_file():
+                shutil.copyfile(suite_root / suite_doc, staging / suite_doc)
+
+        (staging / "contract.json").write_text(
+            json.dumps(
+                _contract(suite_name, modality, agent_tools, agent_runtime),
+                indent=2,
+                sort_keys=True,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        if agent_processes:
+            bundle_runtime = BundleRuntimeV2(
+                kind=RuntimeKindV2.PROCESS,
+                evidence_seam=EvidenceSeam.TOOL_TRACE,
+                control_service=agent_processes[0].name,
+            )
+        else:
+            bundle_runtime = BundleRuntimeV2(kind=RuntimeKindV2.EXTERNAL)
+
+        adopted = ["scenarios/"]
+        if (staging / WORLD).is_dir():
+            adopted.append("world/")
+
+        bundle = EnvironmentBundleV2(
+            schema_version=BUNDLE_V2_SCHEMA_VERSION,
+            digest=_UNSEALED,
+            name=suite_name,
+            runtime=bundle_runtime,
+            processes=agent_processes,
+            seed=None,
+            capabilities=agent_capabilities,
+            readiness=agent_readiness,
+            files=list_files(staging, BUNDLE_V2_MANIFEST),
+            provenance=BundleProvenanceV2(
+                source_kind="release",
+                source_digest=manifest.digest.removeprefix("sha256:"),
+                generator="fi.alk.harness.releases",
+                generator_version="1",
+                adopted_files=adopted,
+                generated_files=[BUNDLE_V2_MANIFEST, "contract.json"],
+            ),
+            metadata={
+                **(
+                    {}
+                    if over_mcp
+                    else {
+                        "provider_import": ProviderImportSpec(
+                            type=ProviderType.VAPI
+                            if connector == "vapi"
+                            else ProviderType.RETELL,
+                            source_target_id=target_id,
+                            public_capability=TOOLS_CAPABILITY,
+                            environment_tools=agent_tool_names,
+                            event_path=PROVIDER_EVENT_PATH,
+                            tool_path=PROVIDER_TOOL_PATH,
+                            target_modality=modality,
+                            admission="per_tool",
+                            request_binding=True,
+                            profile_digest=binding.agent.provider_digest,
+                        ).model_dump(mode="json")
+                    }
+                ),
+                "public_benchmark": True,
+                "benchmark_id": env_raw.get("benchmark_id"),
+                "world_runtime": env_raw.get("world_runtime"),
+                "release": {
+                    "run_manifest": manifest.digest,
+                    "environment": [ref.digest for ref in manifest.environment],
+                    "suite": suite_digest,
+                    "binding": binding.digest,
+                    "binding_mode": binding.mode.value,
+                    "scenarios": sorted(suite_scenario_keys),
+                },
+            },
+        )
+        bundle = bundle.model_copy(update={"digest": seal_bundle_v2(bundle)})
+        (staging / BUNDLE_V2_MANIFEST).write_text(
+            json.dumps(bundle.model_dump(mode="json"), indent=2) + "\n",
+            encoding="utf-8",
+        )
+        staging.rename(output)
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+    return bundle
 
 
 def compose_bundle(
@@ -2312,12 +2761,22 @@ def compose_bundle(
     directories = [
         environment_directory(releases_root, ref.digest) for ref in manifest.environment
     ]
+    suite_root = releases_root / RELEASES_SUITE
+    if len(directories) == 1 and _is_benchmark_release_dir(directories[0]):
+        return _compose_benchmark_bundle(
+            directories[0],
+            suite_root,
+            manifest=manifest,
+            binding=binding,
+            job_path=job_path,
+            output=output,
+            source=source,
+        )
     environments = [load_environment_release(directories[0])]
     if len(directories) == 2:
         environments.append(
             load_environment_release(directories[1], parent_root=directories[0])
         )
-    suite_root = releases_root / RELEASES_SUITE
     suite = load_suite_release(suite_root)
     check_run_inputs(manifest, environments=environments, suite=suite, binding=binding)
     _require_runtime_proof(suite_root, suite)
@@ -2354,7 +2813,9 @@ def compose_bundle(
     over_mcp = hosted or declared
     code_agent = (job.metadata or {}).get(CODE_AGENT) if declared else None
     if code_agent is not None and not isinstance(code_agent, Mapping):
-        raise ReleaseError("compose_job_invalid", f"metadata.{CODE_AGENT} must be an object")
+        raise ReleaseError(
+            "compose_job_invalid", f"metadata.{CODE_AGENT} must be an object"
+        )
     if code_agent is not None and source is None:
         raise ReleaseError(
             "compose_job_invalid", "a code agent is run from its source; pass --source"
@@ -2532,9 +2993,7 @@ def compose_bundle(
                                 version="16",
                             ),
                         ),
-                        sentinel=Sentinel(
-                            query=SEED_SENTINEL_QUERY, expected="ready"
-                        ),
+                        sentinel=Sentinel(query=SEED_SENTINEL_QUERY, expected="ready"),
                     )
                 ]
             ),

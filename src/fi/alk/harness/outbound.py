@@ -2753,6 +2753,8 @@ def _without_unsent_fields(body: dict[str, Any], draft: "ResultReceiptDraft") ->
         body.pop("reason", None)
     if "benchmark_artifacts" not in draft.model_fields_set:
         body.pop("benchmark_artifacts", None)
+    if "benchmark_verdict" not in draft.model_fields_set:
+        body.pop("benchmark_verdict", None)
 
 
 class ResultReceiptDraft(BaseModel):
@@ -2779,6 +2781,7 @@ class ResultReceiptDraft(BaseModel):
     failure: TerminalFailure | None
     reason: str | None = None
     benchmark_artifacts: dict[str, Any] | None = None
+    benchmark_verdict: dict[str, Any] | None = None
     digest: str
 
     @model_validator(mode="after")
@@ -2847,6 +2850,7 @@ def build_result_receipt(
     extra_secret_values: tuple[str, ...] = (),
     reason: str | None = None,
     benchmark_artifacts: dict[str, Any] | None = None,
+    benchmark_verdict: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Validate one receipt's shape and compute its digest, returning a plain wire-ready dict.
     Mirrors `build_event_record`'s contract exactly: callers must pass already wire-typed values
@@ -2909,6 +2913,15 @@ def build_result_receipt(
                 )
             }
             if benchmark_artifacts is not None
+            else {}
+        ),
+        **(
+            {
+                "benchmark_verdict": _redact_benchmark_artifacts(
+                    benchmark_verdict, extra_secret_values
+                )
+            }
+            if benchmark_verdict is not None
             else {}
         ),
     }

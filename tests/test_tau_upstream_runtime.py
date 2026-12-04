@@ -104,7 +104,6 @@ _PLATFORM_ALLOWED_ARTIFACT_KEYS = frozenset(
         "outputs",
         "assertion_results",
         "env_assertion_results",
-        "env_assertion_checks",
         "nl_assertions_ungraded",
         "grading_status",
         "turns_used",
@@ -1155,16 +1154,19 @@ def test_hosted_dispatch_facade_isolation_and_outbound_receipt_forwarding(
     assert trial["error_reason"] is None
     assert isinstance(trial["call_outcome"], CallOutcome)
     assert isinstance(trial["receipt"], ResultReceipt)
-    # Pre-grade receipt emits neutral status="pending_grade" (NEVER hardcoded "passed"!)
-    # + inconclusive benchmark_grade sub-goal AND validates cleanly against outbound.build_result_receipt!
+    # With sibling suite_release.tar.gz present, trusted controller grades post-exit and emits
+    # official benchmark_verdict (NEVER hardcoded "passed"!) compatible with outbound.build_result_receipt!
     receipt = trial["receipt"]
-    assert receipt.status == "pending_grade"
+    assert receipt.benchmark_verdict is not None
+    assert receipt.benchmark_verdict["grader_kind"] == "tau_bench_db_hash"
+    assert receipt.status in ("passed", "failed")
     assert len(receipt.sub_goals) == 1
     assert receipt.sub_goals[0].name == "benchmark_grade"
-    assert receipt.sub_goals[0].verdict == "inconclusive"
-    assert receipt.sub_goals[0].held is None
+    assert receipt.sub_goals[0].judged is True
+    assert receipt.sub_goals[0].held is receipt.benchmark_verdict["passed"]
     payload = receipt.to_payload()
-    assert payload["status"] == "pending_grade"
+    assert payload["status"] == receipt.status
+    assert payload["benchmark_verdict"] == receipt.benchmark_verdict
     assert payload["benchmark_artifacts"]["task_id"] == "retail_test_0"
     assert "final_db" not in payload["benchmark_artifacts"]
     assert set(payload["benchmark_artifacts"].keys()) <= _PLATFORM_ALLOWED_ARTIFACT_KEYS
@@ -1181,12 +1183,14 @@ def test_hosted_dispatch_facade_isolation_and_outbound_receipt_forwarding(
         sub_goals=payload["sub_goals"],
         evaluations=[],
         call=payload["call"],
-        failure=None,
+        failure=payload["failure"],
         reason=receipt.reason,
         benchmark_artifacts=receipt.benchmark_artifacts,
+        benchmark_verdict=receipt.benchmark_verdict,
     )
-    assert wire["status"] == "pending_grade"
+    assert wire["status"] == receipt.status
     assert wire["benchmark_artifacts"]["task_id"] == "retail_test_0"
+    assert wire["benchmark_verdict"]["grader_kind"] == "tau_bench_db_hash"
 
     # Driver exception -> errored receipt with error_reason (not "error") & non-null failure
     def _crashing_driver(world: Any, observation: dict[str, Any]) -> None:
@@ -1543,6 +1547,9 @@ def test_hosted_driver_bridge_and_tau2_user_simulator_channel(
     assert no_sim["receipt"].failure is not None
     assert no_sim["receipt"].failure.code == "tau2_user_simulator_not_configured"
     receipt = dispatched["receipt"]
+    assert receipt.benchmark_verdict is not None
+    assert receipt.benchmark_verdict["grader_kind"] == "tau2_dual_control"
+    assert receipt.status in ("passed", "failed", "errored")
     payload = receipt.to_payload()
     wire = build_result_receipt(
         job_id="00000000-0000-0000-0000-000000000010",
@@ -1556,11 +1563,13 @@ def test_hosted_driver_bridge_and_tau2_user_simulator_channel(
         sub_goals=payload["sub_goals"],
         evaluations=[],
         call=payload["call"],
-        failure=None,
+        failure=payload["failure"],
         reason=receipt.reason,
         benchmark_artifacts=receipt.benchmark_artifacts,
+        benchmark_verdict=receipt.benchmark_verdict,
     )
-    assert wire["status"] == "pending_grade"
+    assert wire["status"] == receipt.status
+    assert wire["benchmark_verdict"]["grader_kind"] == "tau2_dual_control"
 
 
 def _write_synthetic_tau2_sealed_env(tmp_path: Path) -> tuple[Path, str]:

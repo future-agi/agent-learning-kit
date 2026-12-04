@@ -30,9 +30,12 @@ from ._errors import BenchError
 from .upstream_tau import (
     DB_HASH_ALGO_TAU2,
     DB_HASH_ALGO_TAU_BENCH,
+    MAX_ARCHIVE_MEMBERS,
+    MAX_ARCHIVE_TOTAL_BYTES,
     LoadedTau2Domain,
     LoadedTauBenchDomain,
     UpstreamTaskSpec,
+    _validate_archive_member_path,
     compute_tau_bench_expected_db_hash,
     safe_extract_tar_gz,
 )
@@ -67,19 +70,21 @@ def _write_reproducible_tar_gz(
     """Write a deterministic, reproducible ``.tar.gz`` archive and return its ``sha256:<hex>``."""
     archive_path.parent.mkdir(parents=True, exist_ok=True)
     buf = io.BytesIO()
-    with gzip.GzipFile(filename="", mode="wb", fileobj=buf, mtime=0) as gz:
-        with tarfile.open(fileobj=gz, mode="w", format=tarfile.PAX_FORMAT) as tf:
-            for rel_path in sorted(files.keys()):
-                raw = files[rel_path]
-                info = tarfile.TarInfo(name=rel_path)
-                info.size = len(raw)
-                info.mtime = 0
-                info.mode = 0o644
-                info.uid = 0
-                info.gid = 0
-                info.uname = ""
-                info.gname = ""
-                tf.addfile(info, io.BytesIO(raw))
+    with (
+        gzip.GzipFile(filename="", mode="wb", fileobj=buf, mtime=0) as gz,
+        tarfile.open(fileobj=gz, mode="w", format=tarfile.PAX_FORMAT) as tf,
+    ):
+        for rel_path in sorted(files.keys()):
+            raw = files[rel_path]
+            info = tarfile.TarInfo(name=rel_path)
+            info.size = len(raw)
+            info.mtime = 0
+            info.mode = 0o644
+            info.uid = 0
+            info.gid = 0
+            info.uname = ""
+            info.gname = ""
+            tf.addfile(info, io.BytesIO(raw))
     archive_bytes = buf.getvalue()
     archive_path.write_bytes(archive_bytes)
     return "sha256:" + hashlib.sha256(archive_bytes).hexdigest()
@@ -102,9 +107,7 @@ _EXECUTABLE_WORLD_SUFFIXES = frozenset({".py", ".pyc", ".pyo", ".so", ".dylib"})
 
 def _verify_archive_digest(archive_path: Path, expected_digest: str) -> None:
     """Verify a sealed release archive file matches ``expected_digest`` BEFORE unpacking."""
-    raw = expected_digest.strip().lower()
-    if raw.startswith("sha256:"):
-        raw = raw[len("sha256:") :]
+    raw = expected_digest.strip().lower().removeprefix("sha256:")
     if not re.fullmatch(r"[0-9a-f]{64}", raw):
         raise BenchError(
             f"invalid expected_env_digest {expected_digest!r}; expected 'sha256:<64hex>'"
@@ -375,6 +378,153 @@ def load_user_simulator_brief(
     return None
 
 
+def _read_safe_tar_json_member(
+    tf: tarfile.TarFile,
+    member: tarfile.TarInfo,
+    *,
+    virtual_root: Path,
+    max_member_bytes: int = 16 * 1024 * 1024,
+) -> dict[str, Any] | None:
+    if member.issym() or member.islnk():
+        raise BenchError(
+            f"suite archive member {member.name!r} is a symlink or hardlink (rejected)"
+        )
+    if member.isdev() or member.ischr() or member.isblk() or member.isfifo():
+        raise BenchError(
+            f"suite archive member {member.name!r} is a device/fifo node (rejected)"
+        )
+    if not member.isreg():
+        return None
+    if member.size < 0 or member.size > min(max_member_bytes, MAX_ARCHIVE_TOTAL_BYTES):
+        raise BenchError(
+            f"suite archive member {member.name!r} has invalid size {member.size}"
+        )
+    _validate_archive_member_path(member.name, virtual_root)
+    extracted = tf.extractfile(member)
+    if extracted is None:
+        return None
+    with extracted:
+        raw_bytes = extracted.read(max_member_bytes + 1)
+    if len(raw_bytes) > max_member_bytes:
+        raise BenchError(
+            f"suite archive member {member.name!r} exceeded maximum allowed JSON size"
+        )
+    payload = json.loads(raw_bytes.decode("utf-8"))
+    return dict(payload) if isinstance(payload, Mapping) else None
+
+
+def load_verifier_ground_truth(
+    suite_path: str | Path | None,
+    task_id: str,
+) -> dict[str, Any] | None:
+    """Safely load held-out verifier ground truth for ``task_id`` from a suite archive or directory.
+
+    Intended ONLY for the trusted controller AFTER an agent run finishes — never exposed
+    to the agent or AgentWorldFacade. Validates paths, rejects symlinks/traversal, and
+    caps member counts and sizes.
+    """
+    if suite_path is None:
+        return None
+    raw = Path(suite_path).expanduser().resolve()
+    if not raw.exists():
+        return None
+
+    slug = safe_task_slug(task_id)
+    candidate_rel_paths = (
+        f"verifier/scenarios/{slug}.json",
+        f"verifier/{slug}.json",
+    )
+
+    if raw.is_dir():
+        for rel in candidate_rel_paths:
+            candidate = raw / rel
+            if candidate.is_symlink():
+                raise BenchError(f"verifier file {rel!r} is a symlink (rejected)")
+            resolved = candidate.resolve()
+            try:
+                resolved.relative_to(raw)
+            except ValueError as exc:
+                raise BenchError(
+                    f"verifier path {rel!r} escapes suite directory"
+                ) from exc
+            if resolved.is_file():
+                payload = json.loads(resolved.read_text(encoding="utf-8"))
+                if isinstance(payload, Mapping):
+                    return dict(payload)
+
+        for folder in (raw / "verifier" / "scenarios", raw / "verifier"):
+            if folder.is_dir() and not folder.is_symlink():
+                for jf in sorted(folder.glob("*.json")):
+                    if jf.name == "index.json" or jf.is_symlink():
+                        continue
+                    resolved = jf.resolve()
+                    try:
+                        resolved.relative_to(raw)
+                    except ValueError as exc:
+                        raise BenchError(
+                            f"verifier file {jf} escapes suite directory"
+                        ) from exc
+                    if not resolved.is_file():
+                        continue
+                    payload = json.loads(resolved.read_text(encoding="utf-8"))
+                    if (
+                        isinstance(payload, Mapping)
+                        and str(payload.get("task_id") or "") == task_id
+                    ):
+                        return dict(payload)
+
+        sibling_tar = raw / "suite_release.tar.gz"
+        if sibling_tar.is_file() and not sibling_tar.is_symlink():
+            return load_verifier_ground_truth(sibling_tar, task_id)
+        return None
+
+    if raw.is_file() and tarfile.is_tarfile(raw):
+        virtual_root = raw.parent / ".suite_virtual_root"
+        try:
+            with tarfile.open(raw, mode="r:*") as tf:
+                members = tf.getmembers()
+                if len(members) > MAX_ARCHIVE_MEMBERS:
+                    raise BenchError(
+                        f"suite archive member count ({len(members)}) exceeds limit ({MAX_ARCHIVE_MEMBERS})"
+                    )
+                by_name = {m.name: m for m in members}
+                for rel in candidate_rel_paths:
+                    member = by_name.get(rel)
+                    if member is not None:
+                        payload = _read_safe_tar_json_member(
+                            tf, member, virtual_root=virtual_root
+                        )
+                        if payload is not None:
+                            return payload
+
+                for member in members:
+                    if (
+                        member.name.startswith("verifier/")
+                        and member.name.endswith(".json")
+                        and not member.name.endswith("/index.json")
+                    ):
+                        payload = _read_safe_tar_json_member(
+                            tf, member, virtual_root=virtual_root
+                        )
+                        if (
+                            payload is not None
+                            and str(payload.get("task_id") or "") == task_id
+                        ):
+                            return payload
+        except BenchError:
+            raise
+        except (
+            tarfile.TarError,
+            OSError,
+            UnicodeDecodeError,
+            json.JSONDecodeError,
+        ) as exc:
+            raise BenchError(
+                f"failed to load verifier ground truth from suite archive {raw}: {exc}"
+            ) from exc
+    return None
+
+
 def _load_scenarios_from_roots(
     env_root: Path,
     suite_root: Path | None,
@@ -453,13 +603,23 @@ def build_executable_world_files(
     domain_bundle: LoadedTauBenchDomain | LoadedTau2Domain,
     *,
     selected_tasks: Sequence[UpstreamTaskSpec] | None = None,
+    upstream_revision: str | None = None,
 ) -> tuple[str, dict[str, bytes]]:
     """Build deterministic environment-release files (``world/*`` + agent-safe ``scenarios/*``).
 
     NEVER includes user-simulator scripts (``instruction``/``persona``/``ticket``) or
     held-out verifier ground truth (``gold_actions``, ``expected_*``, ``env_assertions``,
     ``nl_assertions``).
+
+    When ``upstream_revision`` is provided, seals that requested pinned revision into
+    ``world/world_config.json["upstream_revision"]`` while preserving the resolved
+    checkout revision in ``source_upstream_revision``.
     """
+    pinned_revision = (
+        str(upstream_revision).strip()
+        if upstream_revision and str(upstream_revision).strip()
+        else domain_bundle.source.upstream_revision
+    )
     files: dict[str, bytes] = {}
     if isinstance(domain_bundle, LoadedTauBenchDomain):
         world_runtime = WORLD_RUNTIME_TAU_BENCH
@@ -498,7 +658,8 @@ def build_executable_world_files(
             "world_runtime": world_runtime,
             "benchmark_id": domain_bundle.benchmark_id,
             "domain": domain_bundle.domain,
-            "upstream_revision": domain_bundle.source.upstream_revision,
+            "upstream_revision": pinned_revision,
+            "source_upstream_revision": domain_bundle.source.upstream_revision,
             "source_mode": domain_bundle.source.source_mode,
             "source_digest": domain_bundle.source.source_digest,
             "db_hash_algorithm": DB_HASH_ALGO_TAU_BENCH,
@@ -623,7 +784,8 @@ def build_executable_world_files(
             "world_runtime": world_runtime,
             "benchmark_id": domain_bundle.benchmark_id,
             "domain": domain_bundle.domain,
-            "upstream_revision": domain_bundle.source.upstream_revision,
+            "upstream_revision": pinned_revision,
+            "source_upstream_revision": domain_bundle.source.upstream_revision,
             "source_mode": domain_bundle.source.source_mode,
             "source_digest": domain_bundle.source.source_digest,
             "db_hash_algorithm": DB_HASH_ALGO_TAU2,
@@ -697,12 +859,14 @@ def seal_executable_benchmark_bundle(
     out.mkdir(parents=True, exist_ok=True)
 
     selected_tasks = _resolve_selected_domain_tasks(release, domain_bundle)
-    world_runtime, world_and_scenario_files = build_executable_world_files(
-        domain_bundle, selected_tasks=selected_tasks
-    )
-
     release_manifest = (
         release.to_dict() if hasattr(release, "to_dict") else dict(release)
+    )
+    pinned_rev = str(release_manifest.get("upstream_revision") or "").strip() or None
+    world_runtime, world_and_scenario_files = build_executable_world_files(
+        domain_bundle,
+        selected_tasks=selected_tasks,
+        upstream_revision=pinned_rev,
     )
     release_manifest["world_runtime"] = world_runtime
     release_manifest["source_mode"] = domain_bundle.source.source_mode
@@ -846,6 +1010,8 @@ __all__ = [
     "WORLD_RUNTIME_TAU2_BENCH",
     "WORLD_RUNTIME_TAU_BENCH",
     "build_executable_world_files",
+    "load_user_simulator_brief",
+    "load_verifier_ground_truth",
     "safe_task_slug",
     "seal_executable_benchmark_bundle",
     "unpack_executable_benchmark_release",

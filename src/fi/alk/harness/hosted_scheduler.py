@@ -287,6 +287,9 @@ class CallOutcome:
     # Structured per-trial benchmark artifacts (final_db_hash, outputs, env_assertion_results, etc.)
     # populated for executable public benchmark world releases (tau_bench_world / tau2_bench_world).
     benchmark_artifacts: dict[str, Any] | None = None
+    # Official per-trial benchmark verdict computed inside the trusted E2B controller
+    # after the agent finishes (omitted when None / non-benchmark runs).
+    benchmark_verdict: dict[str, Any] | None = None
 
 
 class CallAborted(RuntimeError):
@@ -461,9 +464,12 @@ class ResultReceipt:
     reason: str | None = None
     # Structured per-trial benchmark artifacts (included in to_payload() ONLY when not None).
     benchmark_artifacts: dict[str, Any] | None = None
+    # Official per-trial benchmark verdict computed inside the trusted E2B controller
+    # (included in to_payload() / to_dict() ONLY when not None).
+    benchmark_verdict: dict[str, Any] | None = None
 
     def to_payload(self) -> dict[str, Any]:
-        """Serialize receipt to a plain dict, omitting ``benchmark_artifacts`` when unset."""
+        """Serialize receipt to a plain dict, omitting ``benchmark_artifacts`` and ``benchmark_verdict`` when unset."""
         payload: dict[str, Any] = {
             "scenario_key": self.scenario_key,
             "scenario_id": self.scenario_id,
@@ -522,7 +528,13 @@ class ResultReceipt:
             payload["reason"] = self.reason
         if self.benchmark_artifacts is not None:
             payload["benchmark_artifacts"] = dict(self.benchmark_artifacts)
+        if self.benchmark_verdict is not None:
+            payload["benchmark_verdict"] = dict(self.benchmark_verdict)
         return payload
+
+    def to_dict(self) -> dict[str, Any]:
+        """Alias for :meth:`to_payload` (omits ``benchmark_artifacts`` and ``benchmark_verdict`` when ``None``)."""
+        return self.to_payload()
 
 
 # --- outbound (this module's own minimal sink; see the module docstring's decoupling note) ----
@@ -3203,6 +3215,7 @@ class HostedScheduler:
             failure=None,
             reason=note,
             benchmark_artifacts=call_outcome.benchmark_artifacts,
+            benchmark_verdict=call_outcome.benchmark_verdict,
         )
 
     @staticmethod

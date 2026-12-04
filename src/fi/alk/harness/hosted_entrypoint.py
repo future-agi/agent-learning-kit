@@ -1758,6 +1758,7 @@ class OutboundAdapter:
             if receipt.reason is not None
             else None,
             benchmark_artifacts=receipt.benchmark_artifacts,
+            benchmark_verdict=receipt.benchmark_verdict,
         )
         self._persist_offline_json(Path("receipts") / f"{wire['digest']}.json", wire)
         push_result = await asyncio.to_thread(

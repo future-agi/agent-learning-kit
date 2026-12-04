@@ -39,6 +39,13 @@ from typing import Any
 # callers should use these from ``fi.alk.bench``, not private submodules.
 from ._coding import load_coding_suite, reference_submission
 from ._errors import BenchError
+from .hosted_benchmark_entrypoint import (
+    BENCHMARK_JOB_RESULT_SCHEMA,
+    BENCHMARK_JOB_SCHEMA,
+    execute_parity_action,
+    execute_seal_action,
+    run_benchmark_job,
+)
 from .public_benchmarks import (
     TAU2_NL_JUDGE_PROMPT,
     TAU2_NL_JUDGE_PROMPT_DIGEST,
@@ -89,6 +96,8 @@ from .tau_world_runner import (
     TauWorldToolServer,
     build_executable_world_files,
     load_benchmark_world_runner,
+    load_user_simulator_brief,
+    load_verifier_ground_truth,
     run_live_upstream_parity,
     safe_task_slug,
     seal_executable_benchmark_bundle,
@@ -125,6 +134,8 @@ from .upstream_tau import (
 )
 
 __all__ = [
+    "BENCHMARK_JOB_RESULT_SCHEMA",
+    "BENCHMARK_JOB_SCHEMA",
     "BENCHMARK_WORLD_RUNTIMES",
     "BENCH_RESULT_KIND",
     "CONTROL_MODES",
@@ -183,6 +194,8 @@ __all__ = [
     "compute_tau_bench_db_hash",
     "compute_tau_bench_expected_db_hash",
     "compute_upstream_tau_bench_db_hash",
+    "execute_parity_action",
+    "execute_seal_action",
     "get_public_benchmark",
     "grade_tau2_bench_task",
     "grade_tau_bench_task",
@@ -196,6 +209,8 @@ __all__ = [
     "load_upstream_tau2_domain",
     "load_upstream_tau2_evaluators",
     "load_upstream_tau_bench_domain",
+    "load_user_simulator_brief",
+    "load_verifier_ground_truth",
     "make_private_benchmark_listing",
     "modality_for_world_kind",
     "reference_submission",
@@ -203,6 +218,7 @@ __all__ = [
     "resolve_upstream_tau_source",
     "run_bench",
     "run_bench_file",
+    "run_benchmark_job",
     "run_live_upstream_parity",
     "safe_extract_tar_gz",
     "safe_extract_zip",
