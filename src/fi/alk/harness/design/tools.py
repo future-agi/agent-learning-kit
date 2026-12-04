@@ -780,15 +780,24 @@ class DesignTools:
         else:
             path.unlink()
         folder = str((found.get("attach") or {}).get("directory") or "")
-        # A folder under attached/ that no remaining server reads goes with it.
+        parts = Path(folder).parts
+        removed = False
+        # A folder under attached/ that no remaining server reads goes with it: kept only when a
+        # remaining server's folder is the same, lies inside it or holds it, however spelled.
         if (
-            Path(folder).parts[:1] == (ATTACHED,)
-            and ".." not in Path(folder).parts
+            parts[:1] == (ATTACHED,)
+            and ".." not in parts
             and not any(
-                (one.get("attach") or {}).get("directory") == folder for one in kept
+                other[: len(parts)] == parts or parts[: len(other)] == other
+                for other in (
+                    Path(str((one.get("attach") or {}).get("directory") or "")).parts
+                    for one in kept
+                )
+                if other
             )
         ):
             shutil.rmtree(self.workspace / folder, ignore_errors=True)
+            removed = True
         self._changed()
         prefix = f"{found['id']}__"
         using = sorted(
@@ -798,7 +807,7 @@ class DesignTools:
         )
         return _ok(
             f"{found['id']} detached"
-            + (f", and its folder {folder} removed" if folder else "")
+            + (f", and its folder {folder} removed" if removed else "")
             + "."
             + (
                 f" These scenarios call its tools and must be rewritten or dropped: "

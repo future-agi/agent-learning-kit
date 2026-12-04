@@ -17,6 +17,10 @@ All notable release changes for Agent Learning Kit are tracked here.
 - In a composition chat, a trajectory written with `write_trajectory` for a scenario that was not edited is now a
   change: `save_changes` seals a child suite of the unchanged scenarios, proves the binding again with the new
   trajectory and publishes both, instead of reporting the suite unchanged and dropping the trajectory.
+- Detaching an attached server in a design no longer deletes a folder another attached server still reads.
+  Before, its folder was kept only when another server named exactly the same path, so a folder nested inside
+  it or holding it (`attached` and `attached/kb`), or the same folder spelled differently (`attached/kb/`), was
+  deleted and the design then failed to seal. The reply now says the folder was removed only when it was.
 - A run reported to the platform now links to its connected agent, `/dashboard/agents/connected/{id}/overview`
   (a page added in platform v1.53.0, so a self-hosted platform before v1.53.0 shows a missing page there),
   instead of the old simulation view (`/dashboard/simulate/test/...`), which is being retired. A platform `ui_url`
