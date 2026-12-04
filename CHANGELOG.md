@@ -25,6 +25,15 @@ All notable release changes for Agent Learning Kit are tracked here.
   and the process exits with the error.
   `ConversationLeaseEnded` (in `fi.alk.harness.hosted_conversation`) is raised for it and is a
   `ConversationTransportError` with `status` 401, so existing handlers still catch it.
+- A world process left running by an earlier start (another validation, chat-readiness or live-proof pass,
+  or a reset of the same world) no longer keeps the next start of that world off its port when it runs as
+  its declared user and the harness cannot see it. Each start records, per port, the harness process and
+  the containment leaf it used, in a 0700 directory inside the harness's private runtime directory; a start
+  that finds its port held stops a leftover through that leaf. It refuses, without stopping anything, a
+  running world of any pass, a foreign holder, a port with no record, and any recorded path that is not
+  exactly a leaf the harness made for that pass under its own cgroup. Registry files are never followed
+  through a link. A record also holds its pass's start time; when the pass has exited and its pid now names
+  another process, the recorded leaf is never used, since that path may hold the new process's own leaves.
 - Hosted Vapi and Retell runs keep their clones' tool and webhook URLs working for the whole attempt. The
   guest asked the platform for a public URL lasting a fixed 2 hours, and a clone keeps that URL for the run,
   so tool calls and webhooks failed in attempts that ran longer. It now asks for the rest of the attempt
