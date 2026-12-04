@@ -160,10 +160,17 @@ counted as the page's request; so is a move the agent makes by running script in
 (`location.href` set) rather than by navigating, which is not counted as its attempt. A click of the
 agent's that the page's own handler turns into a move (a button whose script navigates) is the
 agent's attempt: the browser marks the move as set off by input. That mark lapses after about 5 s and a
-window the handler opens uses it up, so once the agent has clicked or typed on a page, a move that page's script
-makes is the agent's until the tab opens another page: a handler that moves the page after a slow step, or after
-opening a window, stays the agent's. The cost: a page's own timer that fires after any click or typing of the
-agent's on that page reads as the agent's too. The icon the browser asks of a site it was just refused is no request at all. Both lists are capped with the rows. A DevTools client is
+window the handler opens uses it up, so once the agent has given a page input (a click, typing, a key, a press or a
+right-click), a move that page's script makes is the agent's until the tab opens another page: a handler that moves
+the page after a slow step, or after opening a window, stays the agent's. A tab, the tab that opened it and the
+windows it opened are one family for this: input in one makes a script's move in another the agent's, so a window a
+payment or sign-in button opens and then sends off the list is the agent's attempt, and so is a window's button that
+moves the page that opened it. A key, a press or a right-click is sent as a mark with nothing of what it was, and is
+no row. Each attempt says what it was filed on, `basis`: `input_mark` (the browser marked the move as set off by
+input), `input_on_page` (a page's script moved it after the agent's input on that page or in its window family) or
+`no_page_script` (no script, redirect or refresh asked for it); and `guess: true`, since nothing the browser sends
+ties a move to the agent for certain. The cost: a page's own timer that fires after any input of the agent's on that
+page, or in its window family, reads as the agent's too, filed on `input_on_page`. The icon the browser asks of a site it was just refused is no request at all. Both lists are capped with the rows. A DevTools client is
 not told of the clicks and keys another client sends, so a small listener runs in each page, in a
 script world of its own, and reports only trusted events through a binding; the page's own
 scripts can neither write to the record nor read it. The world's and the binding's names are

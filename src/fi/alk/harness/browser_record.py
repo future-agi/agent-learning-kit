@@ -38,7 +38,7 @@ from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
 from urllib import request as urllib_request
-from urllib.parse import urldefrag, urlsplit
+from urllib.parse import urlsplit
 
 from .browser_blocked_log import blocked_from_file, read_kit_file, write_text
 from .devtools_socket import CdpSocket
@@ -187,6 +187,11 @@ LISTENER = r"""
       ? event.target.closest('a,button,input,select,textarea,label,[role]') || event.target : event.target;
     say({kind: 'click', url: location.href, target: describe(hit)});
   }, true);
+  // A key, a press or a menu the browser was given marks the page as acted on, with nothing of what it was: a page
+  // that handles that input itself (Enter, a right-click, a press that removes its button) may never see a click.
+  for (const name of ['keydown', 'pointerdown', 'contextmenu', 'auxclick']) {
+    addEventListener(name, (event) => { if (event.isTrusted) say({kind: 'mark'}); }, true);
+  }
   // Typing the browser was given (keys, a paste, a drop, inserted text) comes with a trusted beforeinput first, in
   // the same task; a page's own editing command fires input alone.
   let given = null;
@@ -369,6 +374,7 @@ class BrowserRecord:
         document: bool,
         main_frame: bool,
         by_page: bool = False,
+        basis: str | None = None,
     ) -> None:
         """A request the browser made; kept only when its host is off the list, the rule its proxy keeps. A page
         that moves itself off the list (a redirect, or its script) made that request, not the agent: it is counted
@@ -407,9 +413,15 @@ class BrowserRecord:
                 self._truncated = True
                 return
             self._last_refused[place] = now
-            self._navigations.append(
-                {"url": self._kept(url, 2048), "at": now, "tab": self._tab(tab)}
-            )
+            row: dict[str, Any] = {
+                "url": self._kept(url, 2048),
+                "at": now,
+                "tab": self._tab(tab),
+            }
+            if basis is not None:
+                # What the move was filed on. No basis ties it to the agent for certain: each is a guess.
+                row.update(basis=basis, guess=True)
+            self._navigations.append(row)
 
     def acted(self, tab: str, payload: str) -> None:
         """A click or typing the page's listener saw. Anything else the page sends is dropped."""
@@ -523,8 +535,10 @@ class BrowserRecorder:
         self._urls: dict[str, str] = {}  # session -> its tab's page now
         # session -> addresses its page asked to refresh to (a meta tag or a Refresh header), not yet requested
         self._refreshes: dict[str, set[str]] = {}
-        # Tabs whose page now the agent has clicked or typed on: their script's moves are the agent's (see requested).
+        # Tabs whose page now the agent has given input to: their script's moves, and those of the tabs in their
+        # window family, are the agent's (see _acted).
         self._acted_on: set[str] = set()
+        self._openers: dict[str, str] = {}  # tab -> the tab that opened it
         self._connect = connect
         self._clock = clock
         self.record = BrowserRecord(
@@ -561,6 +575,7 @@ class BrowserRecorder:
         self._urls = {}
         self._refreshes = {}
         self._acted_on = set()
+        self._openers = {}
         self._leaving = False
         self._shots_pending = {}
         try:
@@ -782,7 +797,11 @@ class BrowserRecorder:
         elif method == "Target.detachedFromTarget":
             # A closed tab is forgotten; the end's screenshot is of a tab still open.
             gone = str(params.get("sessionId") or "")
-            self._tabs.pop(gone, None)
+            closed = self._tabs.pop(gone, None)
+            if closed is not None and closed[1]:
+                # A closed tab has no page the agent acted on, and opens nothing more.
+                self._acted_on.discard(closed[0])
+                self._openers.pop(closed[0], None)
             self._urls.pop(gone, None)
             self._refreshes.pop(gone, None)
             for token in [
@@ -841,9 +860,10 @@ class BrowserRecorder:
                 and params.get("frameId") == tab[1]
                 and params.get("reason") in _PAGE_REFRESHES
             ):
-                # The browser names the address with its fragment, and requests it without.
+                # The browser names the address with its fragment, and requests it without: only the fragment, so an
+                # empty "?" before it stays, as in the request.
                 self._refreshes.setdefault(session or "", set()).add(
-                    urldefrag(str(params.get("url") or "")).url
+                    str(params.get("url") or "").split("#", 1)[0]
                 )
         elif method == "Network.requestWillBeSent":
             tab = self._tabs.get(session or "")
@@ -859,6 +879,8 @@ class BrowserRecorder:
                 refreshed = self._refreshes.get(session or "", set())
                 by_refresh = document and main_frame and url in refreshed
                 refreshed.discard(url)
+                marked = bool(params.get("hasUserGesture"))
+                script = initiator.get("type") == "script"
                 self.record.requested(
                     tab[0],
                     url,
@@ -867,15 +889,16 @@ class BrowserRecorder:
                     # The page asked, not the agent: a server's redirect, the page's own refresh, or its script
                     # running with no input behind it. A script the agent's click set off (a button's own handler)
                     # carries that click's mark, and the attempt stays the agent's; the mark lapses after a few
-                    # seconds and a window opened uses it up, so once the agent has clicked or typed on the page,
-                    # its script's moves stay the agent's until the next page.
+                    # seconds and a window opened uses it up, so once the agent has given input on the page, or in
+                    # its window family, its script's moves stay the agent's until the next page.
                     by_page=bool(params.get("redirectResponse"))
                     or by_refresh
-                    or (
-                        initiator.get("type") == "script"
-                        and not params.get("hasUserGesture")
-                        and tab[0] not in self._acted_on
-                    ),
+                    or (script and not marked and not self._acted(tab[0])),
+                    basis="input_mark"
+                    if marked
+                    else "input_on_page"
+                    if script
+                    else "no_page_script",
                 )
         elif method == "Runtime.bindingCalled" and params.get("name") == self.binding:
             tab = self._tabs.get(session or "")
@@ -883,6 +906,15 @@ class BrowserRecorder:
                 # Only the listener, in a world of its own, calls the binding, and only for trusted input.
                 self._acted_on.add(tab[0])
                 self.record.acted(tab[0], str(params.get("payload") or ""))
+
+    def _acted(self, tab: str) -> bool:
+        """Whether the agent gave input to the page now in ``tab``, in the tab that opened it, or in a window it
+        opened: a handler that opens a window and moves it, or a window's button that moves its opener, is the
+        agent's act in another tab."""
+        family = {tab, self._openers.get(tab)} | {
+            one for one, opener in self._openers.items() if opener == tab
+        }
+        return any(one in self._acted_on for one in family if one)
 
     def _photographed(
         self, answer: dict[str, Any], when: str, session: str | None, url: str
@@ -931,6 +963,8 @@ class BrowserRecorder:
             if kind == "page":
                 # A tab's main frame has the tab's own id.
                 self._tabs[session] = (target, target)
+                if info.get("openerId"):
+                    self._openers[target] = str(info["openerId"])
             elif kind == "iframe" and parent in self._tabs:
                 # A frame in its own process belongs to its tab; it is never the tab's main frame.
                 self._tabs[session] = (self._tabs[parent][0], "")
