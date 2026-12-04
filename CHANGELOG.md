@@ -4,6 +4,23 @@ All notable release changes for Agent Learning Kit are tracked here.
 
 ## Unreleased
 
+- `agent-learn bench --mode artifact_in --submission-file` now passes each task's submission through as the
+  JSON gave it. It turned every value into a string, so a command-graded `{path: content}` file map was scored
+  fail even when correct, and a voice turn list stopped the run with exit 1. `--reference` was not affected.
+- A command-graded submission whose file path is absolute, climbs out with `..` or names the work folder itself
+  is now scored fail without writing any file, in both the subprocess and docker sandboxes.
+- A command-graded bench task now passes or fails on its grader's exit code alone, as documented. Before, the
+  `score` in the grader's `reward.json` decided it, so a grader exiting 0 with partial credit (0.9) failed and one
+  exiting 1 after writing `score: 1` passed. A `score` outside 0 to 1 (including NaN or infinity) is now ignored
+  and the exit-code score (1 or 0) is used instead, so `mean_score` stays between 0 and 1. `pass_fail` always
+  keeps a `grader` entry for the exit code alongside the grader's own checks.
+- In a composition chat, a trajectory written with `write_trajectory` for a scenario that was not edited is now a
+  change: `save_changes` seals a child suite of the unchanged scenarios, proves the binding again with the new
+  trajectory and publishes both, instead of reporting the suite unchanged and dropping the trajectory.
+- Detaching an attached server in a design no longer deletes a folder another attached server still reads.
+  Before, its folder was kept only when another server named exactly the same path, so a folder nested inside
+  it or holding it (`attached` and `attached/kb`), or the same folder spelled differently (`attached/kb/`), was
+  deleted and the design then failed to seal. The reply now says the folder was removed only when it was.
 - A run reported to the platform now links to its connected agent, `/dashboard/agents/connected/{id}/overview`
   (a page added in platform v1.53.0, so a self-hosted platform before v1.53.0 shows a missing page there),
   instead of the old simulation view (`/dashboard/simulate/test/...`), which is being retired. A platform `ui_url`

@@ -12656,3 +12656,92 @@ def test_platform_link_an_unsafe_execution_link_keeps_the_provision_link():
 
     assert reported.ui_url == provision_link
     assert reported.url == provision_link
+
+
+# --- agent-learn bench --submission-file ---------------------------------------------------
+
+
+_BENCH_SUITES = Path(__file__).parent.parent / "examples" / "bench_suites"
+
+
+def _bench_from_submission_file(tmp_path, suite_name, reference_key):
+    """Run `agent-learn bench` on a shipped suite with each task's reference in a file."""
+    from fi.alk.cli import main
+
+    suite = _BENCH_SUITES / suite_name
+    tasks = json.loads(suite.read_text("utf-8"))["tasks"]
+    submission = {task["id"]: task[reference_key] for task in tasks}
+    submission_file = tmp_path / "submission.json"
+    submission_file.write_text(json.dumps(submission), encoding="utf-8")
+    out = tmp_path / "result.json"
+    code = main(
+        [
+            "bench",
+            str(suite),
+            "--mode",
+            "artifact_in",
+            "--submission-file",
+            str(submission_file),
+            "--sandbox",
+            "subprocess",
+            "--no-telemetry",
+            "--quiet",
+            "-o",
+            str(out),
+        ]
+    )
+    payload = json.loads(out.read_text("utf-8")) if out.exists() else None
+    return code, payload, submission
+
+
+def test_bench_submission_file_keeps_a_command_graded_file_map(tmp_path):
+    code, payload, submission = _bench_from_submission_file(
+        tmp_path, "coding_command_starter.json", "reference_files"
+    )
+
+    assert code == 0
+    assert payload["aggregate"]["pass_rate"] == 1.0
+    rows = payload["per_task"]
+    assert len(rows) == len(submission)
+    assert all(row["verdict"] == "pass" for row in rows)
+    assert all(row["raw"]["grader_exit"] == 0 for row in rows)
+
+
+def test_bench_submission_file_keeps_a_voice_turn_list(tmp_path):
+    code, payload, submission = _bench_from_submission_file(
+        tmp_path, "voice_starter.json", "reference_dialogue"
+    )
+
+    assert code == 0
+    rows = payload["per_task"]
+    assert len(rows) == len(submission)
+    assert all(row["verdict"] == "pass" for row in rows)
+    assert all(row["raw"]["turns"] == len(submission[row["task_id"]]) for row in rows)
+
+
+def test_command_graded_fails_a_candidate_path_outside_the_work_dir(tmp_path, monkeypatch):
+    import tempfile
+
+    from fi.alk.bench._grader import _write_tree, run_command_graded
+
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(scratch))
+    task = {"id": "t", "grader_cmd": "true"}
+    outside = ("../escaped.txt", "a/../../escaped.txt", str(tmp_path / "escaped.txt"), ".")
+
+    for sandbox in ("subprocess", "docker"):
+        for path in outside:
+            out = run_command_graded(task, {path: "x"}, sandbox=sandbox)
+            assert out["result"]["scalar"] == 0.0
+            assert "grader_exit" not in out["raw"]
+            assert not out["raw"].get("infra_error")
+    _write_tree(scratch, {"../escaped.txt": "x", "kept.txt": "y"})
+    assert (scratch / "kept.txt").exists()
+    assert not (scratch / "escaped.txt").exists()
+    assert not (tmp_path / "escaped.txt").exists()
+
+    nested = {"id": "t", "grader_cmd": "test -f sub/ok.txt"}
+    out = run_command_graded(nested, {"sub/ok.txt": "x"}, sandbox="subprocess")
+    assert out["raw"]["grader_exit"] == 0
+    assert out["result"]["scalar"] == 1.0

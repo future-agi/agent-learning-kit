@@ -54,8 +54,21 @@ def _files(value: Any) -> dict[str, str]:
     return {str(k): str(v) for k, v in value.items()}
 
 
+def _outside_root(rel: str) -> bool:
+    """True when ``rel`` would not land on a file inside the dir it is written under.
+
+    Rooted or drive paths, paths that climb out with ``..`` and paths that name the
+    dir itself are all outside. Lexical only: the tree holds regular files, no links.
+    """
+
+    path = Path(os.path.normpath(rel))
+    return bool(path.anchor) or not path.parts or path.parts[0] == ".."
+
+
 def _write_tree(root: Path, files: Mapping[str, str]) -> None:
     for rel, content in files.items():
+        if _outside_root(rel):
+            continue
         dest = root / rel
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_text(content, encoding="utf-8")
@@ -67,30 +80,33 @@ def _result_from_grader(
     """Build the unified Result from the grader's exit code + optional reward.json.
 
     Verdict authority: the grader's exit code (0 = pass). If the grader also wrote
-    a ``reward.json`` with a numeric ``score`` in [0,1], that becomes the scalar;
-    otherwise the scalar is 1.0/0.0 from the exit code. Sub-check booleans, if the
-    grader reports a ``checks`` map, flow into ``pass_fail``.
+    a ``reward.json`` with a numeric ``score`` in [0,1], that becomes the scalar
+    (partial credit; it never decides the verdict); a score outside [0,1], NaN or
+    infinite is ignored (noted in ``raw["rejected_reward_score"]``) and the scalar
+    is 1.0/0.0 from the exit code. Sub-check booleans, if the grader reports a
+    ``checks`` map, flow into ``pass_fail``, which always keeps ``grader``.
     """
 
     passed = rc == 0
-    scalar: float
+    scalar = 1.0 if passed else 0.0
     pass_fail: dict[str, bool] = {}
     explanation = f"grader exit {rc}"
     if isinstance(reward, Mapping):
         score = reward.get("score")
         if isinstance(score, (int, float)) and not isinstance(score, bool):
-            scalar = round(float(score), 6)
-        else:
-            scalar = 1.0 if passed else 0.0
+            # Compared before float(): NaN and +/-inf fail the range check, and a
+            # huge JSON integer is rejected instead of overflowing.
+            if 0 <= score <= 1:
+                scalar = round(float(score), 6)
+            else:
+                raw["rejected_reward_score"] = repr(score)
         checks = reward.get("checks")
         if isinstance(checks, Mapping):
             pass_fail = {str(k): bool(v) for k, v in checks.items()}
         if reward.get("explanation"):
             explanation = str(reward["explanation"])
-    else:
-        scalar = 1.0 if passed else 0.0
-    if not pass_fail:
-        pass_fail = {"grader": passed}
+    # The exit code is always in pass_fail, so a failing grader never shows all checks passed.
+    pass_fail["grader"] = passed
     return {
         "result": {
             "scalar": scalar,
@@ -116,6 +132,14 @@ def run_command_graded(
     ``raw["infra_error"]`` when the lane could not run at all.
     """
 
+    # A candidate path must stay inside the work dir; files are written on the
+    # host before any sandbox starts. This is the candidate's fault, so a fail.
+    outside = [str(rel) for rel in candidate_files if _outside_root(str(rel))]
+    if outside:
+        return _empty_result(
+            f"candidate file path outside the work dir: {outside[0]!r}",
+            {"sandbox": sandbox, "grading": GRADING_COMMAND},
+        )
     if sandbox == "docker":
         from ._docker import docker_available
 

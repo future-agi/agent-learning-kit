@@ -884,6 +884,72 @@ def test_revealed_policy_answer_is_corrected_before_first_design_approval(tmp_pa
         tools.world.close()
 
 
+def _detach(workspace: Path, monkeypatch, detached: str, kept: str) -> dict:
+    """Two attached servers on folders `detached` and `kept`; the first is detached."""
+    from fi.alk.harness.design.tools import DesignTools
+    from fi.alk.harness.releases import SERVERS
+
+    open_design(workspace, name="returns")
+    save_design(workspace, load_design(workspace).model_copy(update={"stage": "world"}))
+    servers = [
+        {"id": one, "server": "filesystem", "tools": ["read_file"], "attach": {"directory": folder}}
+        for one, folder in (("gone", detached), ("kept", kept))
+    ]
+    (workspace / SERVERS).write_text(json.dumps(servers), encoding="utf-8")
+    # Only the folders are under test; the world and contract a change rewrites are not.
+    monkeypatch.setattr(DesignTools, "_changed", lambda _self: None)
+    tools = DesignTools(
+        workspace,
+        None,
+        SimpleNamespace(),
+        approve=_approve,
+        postgres_dsn=lambda: "",
+        output=workspace / OUTPUT,
+        view_proof=None,
+    )
+    result = asyncio.run(tools.detach_server({"id": "gone"}))
+    assert not result.get("is_error"), result
+    assert [one["id"] for one in json.loads((workspace / SERVERS).read_text())] == ["kept"]
+    return result
+
+
+@pytest.mark.parametrize(
+    ("detached", "kept"),
+    [
+        ("attached", "attached/kb"),
+        ("attached/kb", "attached"),
+        ("attached/kb/", "attached/kb"),
+        ("./attached/kb", "attached/kb"),
+    ],
+)
+def test_detaching_a_server_keeps_a_folder_another_server_reads(
+    tmp_path, monkeypatch, detached, kept
+):
+    faq = tmp_path / "attached" / "kb" / "faq.md"
+    faq.parent.mkdir(parents=True)
+    faq.write_text("Returns are accepted for 30 days.", encoding="utf-8")
+
+    result = _detach(tmp_path, monkeypatch, detached, kept)
+
+    assert faq.is_file()
+    assert (tmp_path / kept).is_dir()
+    assert "removed" not in result["content"][0]["text"]
+
+
+def test_detaching_a_server_still_removes_a_folder_no_other_server_reads(
+    tmp_path, monkeypatch
+):
+    for folder in ("kb", "kb2"):
+        (tmp_path / "attached" / folder).mkdir(parents=True)
+        (tmp_path / "attached" / folder / "faq.md").write_text("FAQ", encoding="utf-8")
+
+    result = _detach(tmp_path, monkeypatch, "attached/kb2", "attached/kb")
+
+    assert not (tmp_path / "attached" / "kb2").exists()
+    assert (tmp_path / "attached" / "kb" / "faq.md").is_file()
+    assert "its folder attached/kb2 removed" in result["content"][0]["text"]
+
+
 @pytest.fixture(autouse=True)
 def _source_judge_agrees(monkeypatch):
     """No judge runs offline, and a release now holds an unjudged case; these flows assume it agrees.
