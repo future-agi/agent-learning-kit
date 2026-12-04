@@ -107,6 +107,7 @@ def test_vapi_websocket_connector_creates_and_streams_call(monkeypatch) -> None:
             },
         },
         "assistantOverrides": {
+            "monitorPlan": {"listenEnabled": True},
             "firstMessageMode": "assistant-waits-for-user",
         },
     }

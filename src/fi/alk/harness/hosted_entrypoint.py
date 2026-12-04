@@ -1500,6 +1500,8 @@ class OutboundAdapter:
         try:
             return fn()
         except (ob.HostedFencedError, ob.HostedChannelFailedError) as exc:
+            if isinstance(exc, ob.HostedFencedError):
+                self._spool.clear_ephemeral()
             self._channel_state.latch(exc)
             self._record_channel_error(exc)
             return None
@@ -1891,7 +1893,9 @@ class OutboundAdapter:
                 raw_listen_url = payload.get("listen_url")
                 if isinstance(raw_listen_url, str) and raw_listen_url:
                     self._redacted_capability_urls.add(raw_listen_url)
-            spooled = self._spool.append(record)
+                spooled = self._spool.append_ephemeral(record)
+            else:
+                spooled = self._spool.append(record)
             if type_ is ob.OutboundEventType.TERMINAL:
                 self._terminal_sequence = spooled.sequence
                 self._terminal_emitted = True
@@ -2108,6 +2112,28 @@ class OutboundAdapter:
             payload={"scenario_key": scenario_key, "provider_call_id": provider_call_id},
         )
         # Sent while the call is live: a stop checks this call with its provider by id.
+        if sequence is not None:
+            await self._flush_through_sequence(sequence)
+
+    async def call_monitor(
+        self,
+        *,
+        scenario_key: str,
+        provider: str,
+        listen_url: str,
+        expires_at: str | None = None,
+    ) -> None:
+        sequence = await self._aemit_event(
+            stage=HarnessStage.RUNNING,
+            type_=ob.OutboundEventType.CALL_MONITOR,
+            payload={
+                "scenario_key": scenario_key,
+                "provider": provider,
+                "listen_url": listen_url,
+                "expires_at": expires_at,
+            },
+        )
+        # Sent immediately after call_connected so the live view can offer Listen live.
         if sequence is not None:
             await self._flush_through_sequence(sequence)
 
@@ -3867,6 +3893,12 @@ async def run_job(
             stop_requested=cancel_requested,
             call_connected=lambda scenario_key, provider_call_id: adapter.call_connected(
                 scenario_key=scenario_key, provider_call_id=provider_call_id
+            ),
+            call_monitor=lambda scenario_key, provider, listen_url, expires_at: adapter.call_monitor(
+                scenario_key=scenario_key,
+                provider=provider,
+                listen_url=listen_url,
+                expires_at=expires_at,
             ),
             scenario_turn=adapter.scenario_turn,
             monotonic_clock=deps.monotonic_clock,

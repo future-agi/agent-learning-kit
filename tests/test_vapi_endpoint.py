@@ -47,6 +47,7 @@ def test_vapi_originator_posts_existing_resource_ids() -> None:
         "name": captured["marker"],
         "assistantOverrides": {
             "monitorPlan": {
+                "listenEnabled": True,
                 "controlEnabled": True,
                 "controlAuthenticationEnabled": False,
             }
@@ -148,6 +149,7 @@ def test_public_key_enables_authenticated_control_without_forwarding_private_key
                 assert json.loads(request.content)["assistantOverrides"][
                     "monitorPlan"
                 ] == {
+                    "listenEnabled": True,
                     "controlEnabled": True,
                     "controlAuthenticationEnabled": True,
                 }

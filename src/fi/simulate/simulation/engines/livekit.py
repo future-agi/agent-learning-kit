@@ -1644,6 +1644,15 @@ async def _without_hold_marker(
             on_unspoken(text)
 
 
+def _connected_call_id(*candidates: object) -> str | None:
+    for candidate in candidates:
+        if isinstance(candidate, str):
+            normalized = candidate.strip()
+            if normalized:
+                return normalized[:255]
+    return None
+
+
 async def _announce_call(provider_call_id: str | None) -> None:
     """Tell the hosting harness the provider's id for the call just placed. Never fails the call."""
     on_call_connected = CALL_CONNECTED.get()
@@ -1657,7 +1666,53 @@ async def _announce_call(provider_call_id: str | None) -> None:
         )
 
 
-def _announce_in_background(provider_call_id: str | None) -> asyncio.Task[None]:
+async def _announce_call_monitor(
+    provider: str | None,
+    listen_url: str | None,
+    expires_at: str | None = None,
+) -> None:
+    """Tell the hosting harness a call's live-listen URL. Never fails the call or logs the URL."""
+    on_call_monitor = CALL_MONITOR.get()
+    if on_call_monitor is None or not provider or not listen_url:
+        return
+    try:
+        await on_call_monitor(provider, listen_url, expires_at)
+    except Exception as exc:  # noqa: BLE001
+        # Capability URL: log only the exception type, never the message or traceback.
+        logger.error(
+            "voice call monitor callback failed: %s",
+            type(exc).__name__,
+        )
+
+
+async def _announce_call_sequence(
+    provider_call_id: str | None,
+    *,
+    monitor_provider: str | None = None,
+    listen_url: str | None = None,
+    expires_at: str | None = None,
+) -> None:
+    await _announce_call(provider_call_id)
+    if monitor_provider and listen_url:
+        await _announce_call_monitor(monitor_provider, listen_url, expires_at)
+
+
+def _announce_in_background(
+    provider_call_id: str | None,
+    *,
+    monitor_provider: str | None = None,
+    listen_url: str | None = None,
+    expires_at: str | None = None,
+) -> asyncio.Task[None]:
+    if monitor_provider and listen_url:
+        return asyncio.create_task(
+            _announce_call_sequence(
+                provider_call_id,
+                monitor_provider=monitor_provider,
+                listen_url=listen_url,
+                expires_at=expires_at,
+            )
+        )
     return asyncio.create_task(_announce_call(provider_call_id))
 
 
@@ -3005,7 +3060,7 @@ class LiveKitEngine(BaseEngine):
                     agent_definition.agent_name or agent_definition.name
                 )
                 try:
-                    await asyncio.wait_for(
+                    dispatch = await asyncio.wait_for(
                         api_client.agent_dispatch.create_dispatch(
                             api.CreateAgentDispatchRequest(
                                 agent_name=dispatch_agent_name,
@@ -3053,6 +3108,9 @@ class LiveKitEngine(BaseEngine):
                     run_id,
                     test_case_id,
                 )
+                announce_task = _announce_in_background(
+                    _connected_call_id(room_name, getattr(dispatch, "id", None))
+                )
             if profile.uses_web_audio_bridge:
                 try:
                     connector = profile.build_connector(
@@ -3078,7 +3136,18 @@ class LiveKitEngine(BaseEngine):
                     )
                     provider_call_id = audio_bridge.call_id
                     bridge_task = asyncio.create_task(audio_bridge.run())
-                    announce_task = _announce_in_background(provider_call_id)
+                    monitor_url = (
+                        getattr(audio_bridge, "listen_url", None)
+                        if profile.bridge_provider == "vapi"
+                        else None
+                    )
+                    announce_task = _announce_in_background(
+                        provider_call_id,
+                        monitor_provider=(
+                            profile.bridge_provider if monitor_url else None
+                        ),
+                        listen_url=monitor_url,
+                    )
                 except asyncio.TimeoutError:
                     outcome = _failure_outcome(
                         TestCaseStatus.TIMED_OUT,
@@ -3110,7 +3179,7 @@ class LiveKitEngine(BaseEngine):
                             "room_name": room_name,
                         },
                     )
-                    await asyncio.wait_for(
+                    sip_call_id = await asyncio.wait_for(
                         _dial_sip_participant(
                             api_client,
                             room,
@@ -3127,6 +3196,9 @@ class LiveKitEngine(BaseEngine):
                             ),
                         ),
                         timeout=sip_answer_timeout,
+                    )
+                    announce_task = _announce_in_background(
+                        _connected_call_id(sip_call_id, room_name)
                     )
                 except asyncio.TimeoutError:
                     outcome = _failure_outcome(
@@ -3204,7 +3276,16 @@ class LiveKitEngine(BaseEngine):
                         call_originator.start(), timeout=connect_timeout
                     )
                     provider_call_id = originated_call.call_id
-                    announce_task = _announce_in_background(provider_call_id)
+                    originated_listen_url = (
+                        getattr(originated_call, "listen_url", None)
+                        if name == "vapi"
+                        else None
+                    )
+                    announce_task = _announce_in_background(
+                        provider_call_id,
+                        monitor_provider="vapi" if originated_listen_url else None,
+                        listen_url=originated_listen_url,
+                    )
                 except asyncio.TimeoutError:
                     outcome = _failure_outcome(
                         TestCaseStatus.TIMED_OUT,
@@ -3297,6 +3378,13 @@ class LiveKitEngine(BaseEngine):
                     caller_verification = "unverified"
                 else:
                     caller_verification = "matched"
+            if announce_task is None:
+                connected_id = _connected_call_id(
+                    target.attributes.get("sip.callID") if profile.is_sip else None,
+                    room_name,
+                    target.sid,
+                )
+                announce_task = _announce_in_background(connected_id)
             if caller_barge_in is not None:
                 for participant in room.remote_participants.values():
                     if str(participant.identity) != target.identity:
@@ -4695,6 +4783,10 @@ _STOP_POLL_SECONDS = 0.25
 CALL_CONNECTED: contextvars.ContextVar[Callable[[str], Awaitable[None]] | None] = (
     contextvars.ContextVar("livekit_call_connected", default=None)
 )
+
+CALL_MONITOR: contextvars.ContextVar[
+    Callable[[str, str, str | None], Awaitable[None]] | None
+] = contextvars.ContextVar("livekit_call_monitor", default=None)
 
 SCENARIO_TURN: contextvars.ContextVar[
     Callable[[dict[str, Any]], Awaitable[None]] | None
@@ -6540,7 +6632,7 @@ async def _dial_sip_participant(
     api_client: api.LiveKitAPI,
     room: rtc.Room,
     request: api.CreateSIPParticipantRequest,
-) -> None:
+) -> str | None:
     """Place an outbound SIP call and return once the callee answers.
 
     ``wait_until_answered`` is deliberately not used: LiveKit servers whose
@@ -6552,12 +6644,16 @@ async def _dial_sip_participant(
     identity = request.participant_identity
     settled = asyncio.Event()
     ended_reason: list[str] = []
+    answered_call_id: list[str] = []
 
     def check_answered(participant) -> None:
         if (
             participant.identity == identity
             and participant.attributes.get("sip.callStatus") == "active"
         ):
+            sip_attr_id = participant.attributes.get("sip.callID")
+            if isinstance(sip_attr_id, str) and sip_attr_id.strip():
+                answered_call_id.append(sip_attr_id.strip())
             settled.set()
 
     def on_attributes_changed(_changed, participant) -> None:
@@ -6578,7 +6674,7 @@ async def _dial_sip_participant(
     for event, listener in listeners:
         room.on(event, listener)
     try:
-        await api_client.sip.create_sip_participant(request)
+        sip_info = await api_client.sip.create_sip_participant(request)
         for participant in list(room.remote_participants.values()):
             check_answered(participant)
         await settled.wait()
@@ -6587,6 +6683,12 @@ async def _dial_sip_participant(
             _remove_room_listener(room, event, listener)
     if ended_reason:
         raise SIPCallEndedError(ended_reason[0])
+    return _connected_call_id(
+        getattr(sip_info, "sip_call_id", None),
+        answered_call_id[0] if answered_call_id else None,
+        getattr(sip_info, "participant_id", None),
+        getattr(sip_info, "room_name", None),
+    )
 
 
 async def _close_agent_session(session: AgentSession, *, timeout: float) -> None:
