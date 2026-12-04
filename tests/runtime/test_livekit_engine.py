@@ -5737,3 +5737,739 @@ def test_a_tool_call_the_world_holds_is_not_silence_and_the_wait_restarts_once_i
 
     assert asyncio.run(unchanged(failing)) < 0.3
     assert asyncio.run(unchanged(None)) < 0.3
+
+
+# --- Text rehearsal: the agent driven with text instead of speech -----------------------------
+
+
+@pytest.mark.parametrize("text_rehearsal", [False, True])
+def test_a_text_rehearsal_caller_publishes_no_audio_and_hears_none(
+    monkeypatch, text_rehearsal
+) -> None:
+    captured: dict = {}
+
+    class FakeSession:
+        def __init__(self, **_kwargs):
+            pass
+
+        def on(self, event, callback):
+            pass
+
+        async def start(self, _agent, *, room, room_options):
+            captured["room_options"] = room_options
+
+    monkeypatch.setattr(livekit, "AgentSession", FakeSession)
+    agent = livekit._TestRunnerAgent(
+        persona=_scenario().dataset[0],
+        instructions="Be a customer.",
+    )
+    background: list[object] = []
+
+    async def background_audio(room, session):
+        background.append(room)
+
+    monkeypatch.setattr(agent, "_maybe_start_background_audio", background_audio)
+    asyncio.run(agent.start_session(SimpleNamespace(), text_rehearsal=text_rehearsal))
+
+    options = captured["room_options"]
+    if text_rehearsal:
+        # No track for the agent's speech-to-text to hear, nothing played to our caller.
+        assert options.audio_input is False
+        assert options.audio_output is False
+        assert background == []
+    else:
+        assert options.audio_input is not False
+        assert options.audio_output is not False
+        assert len(background) == 1
+    # The agent's replies are still read as text either way.
+    assert options.text_output is True
+
+
+def test_text_rehearsal_turns_off_recording_and_barge_in_whatever_the_rate(
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv("HARNESS_CALLER_BARGE_IN_RATE", "1")
+    engine = LiveKitEngine()
+    seen: list[dict] = []
+
+    async def _fake_run_case(*_args, **kwargs):
+        seen.append(kwargs)
+        return livekit._CaseOutcome(status=CaseStatus.COMPLETED)
+
+    monkeypatch.setattr(engine, "_run_single_test_case", _fake_run_case)
+    for text_rehearsal in (False, True):
+        asyncio.run(
+            engine.run(
+                agent_definition=_agent(room_mode="managed"),
+                scenario=_scenario(),
+                record_audio=True,
+                text_rehearsal=text_rehearsal,
+            )
+        )
+
+    spoken, rehearsed = seen
+    assert (
+        spoken["record_audio"],
+        spoken["barge_in_selected"],
+        spoken["text_rehearsal"],
+    ) == (
+        True,
+        True,
+        False,
+    )
+    assert (
+        rehearsed["record_audio"],
+        rehearsed["barge_in_selected"],
+        rehearsed["text_rehearsal"],
+    ) == (False, False, True)
+
+
+def test_text_rehearsal_of_a_phone_agent_is_refused_before_any_dial(
+    monkeypatch,
+) -> None:
+    calls: list = []
+    engine = _install_engine_fakes(monkeypatch, calls, target_identity="sip-target")
+    agent = _agent(
+        room_mode="managed",
+        room_name="sdk-suite-{test_case_id}",
+        target_participant_identity="sip-target",
+        transport={
+            "kind": "sip_outbound",
+            "sip_trunk_id": "ST_test",
+            "sip_number": "+12068956991",
+            "sip_call_to": "+14155551234",
+        },
+    )
+
+    report = asyncio.run(
+        engine.run(
+            agent_definition=agent,
+            scenario=_scenario(),
+            run_id="run_text_sip",
+            min_turn_messages=2,
+            text_rehearsal=True,
+        )
+    )
+
+    failure = report.results[0].metadata["failure"]
+    assert report.results[0].metadata["status"] == CaseStatus.FAILED.value
+    assert failure["code"] == "text_rehearsal_unsupported_transport"
+    assert failure["stage"] == FailureStage.PREPARING.value
+    assert failure["retryable"] is False
+    assert "sip_outbound" in failure["message"]
+    assert not [
+        call for call in calls if call[0] in {"sip_dial", "create_room", "dispatch"}
+    ]
+
+
+def test_a_text_rehearsal_our_caller_ended_before_any_line_keeps_the_usual_ending(
+    monkeypatch,
+) -> None:
+    calls: list = []
+    engine = _install_engine_fakes(monkeypatch, calls)
+
+    report = asyncio.run(
+        engine.run(
+            agent_definition=_agent(
+                room_mode="managed",
+                agent_name="registered-agent",
+                target_participant_identity="target-agent",
+            ),
+            scenario=_scenario(),
+            run_id="run_text_silent",
+            min_turn_messages=2,
+            text_rehearsal=True,
+        )
+    )
+
+    # No line of ours went out, so a missing reply explains nothing: the ending is a spoken call's.
+    result = report.results[0]
+    assert result.metadata["stop_reason"] == "simulator_end_call"
+    assert result.metadata["status"] == CaseStatus.COMPLETED.value
+    assert "failure" not in result.metadata
+    assert result.metadata["mode"] == "text_rehearsal"
+
+
+def test_a_greeting_that_ends_after_our_first_line_is_not_a_reply_in_a_full_run(
+    monkeypatch, caplog
+) -> None:
+    caplog.set_level(logging.INFO, logger=livekit.logger.name)
+    calls: list = []
+    engine = _install_engine_fakes(monkeypatch, calls)
+    # A stalled call listens on for the agent's last words for seconds; none come here.
+    monkeypatch.setattr(livekit, "_TARGET_REPLY_GRACE_SECONDS", 0.0)
+    monkeypatch.setattr(livekit, "_TARGET_TURN_SETTLE_SECONDS", 0.0)
+    greeting_text = "Hi, thanks for calling. How can I help?"
+
+    class Room(_FakeRoomAudio):
+        def __init__(self) -> None:
+            super().__init__("target-agent")
+            agent = self.remote_participants.pop("target")
+            agent.attributes = {"lk.agent.state": "listening"}
+            # Keyed by identity, as LiveKit keys them: the engine reads the agent's state so.
+            self.remote_participants = {agent.identity: agent}
+            self.listeners: dict[str, list] = {}
+            self.handlers: dict[str, object] = {}
+            self.sent: list[tuple[str, str]] = []
+            room = self
+
+            class _Local:
+                async def send_text(self, text, *, topic):
+                    room.sent.append((text, topic))
+
+            self.local_participant = _Local()
+
+        def on(self, event, callback=None):
+            self.listeners.setdefault(event, []).append(callback)
+            return callback
+
+        def register_text_stream_handler(self, topic, handler=None):
+            self.handlers[topic] = handler
+            return handler
+
+    class Session(_FakeReplySession):
+        def __init__(self) -> None:
+            super().__init__()
+            self.callbacks: dict[str, list] = {}
+            self.history.items = []
+            self.input = SimpleNamespace(set_audio_enabled=lambda _on: None)
+            self.current_speech = None
+
+        def on(self, event, callback):
+            # Never closes on its own: the call ends by the stall alone.
+            self.callbacks.setdefault(event, []).append(callback)
+
+        def clear_user_turn(self) -> None:
+            pass
+
+        def shutdown(self, *, drain=True) -> None:
+            pass
+
+    class Greeting(_FakeTranscriptionReader):
+        def __init__(self) -> None:
+            super().__init__(greeting_text)
+            self.opened = asyncio.Event()
+            self.release = asyncio.Event()
+
+        async def read_all(self) -> str:
+            self.opened.set()
+            await self.release.wait()
+            return self._text
+
+    class Caller(_FakeCustomerAgent):
+        def __init__(self) -> None:
+            super().__init__()
+            # Unset: our caller never hangs up, so the call ends as a stall.
+            self.end_requested = asyncio.Event()
+
+        async def start_session(self, _room, **_kwargs):
+            return session
+
+    room = Room()
+    session = Session()
+    monkeypatch.setattr(livekit.rtc, "Room", lambda: room)
+
+    async def create_caller(_p, _s, **_kwargs):
+        return Caller(), None
+
+    monkeypatch.setattr(engine, "_create_customer_agent", create_caller)
+    script_errors: list[Exception] = []
+
+    async def until(done) -> None:
+        for _ in range(300):
+            if done():
+                return
+            await asyncio.sleep(0.01)
+        raise AssertionError("the scripted call never got there")
+
+    async def say(text: str) -> None:
+        sent = len(room.sent)
+        item = SimpleNamespace(type="message", role="assistant", text_content=text)
+        session.history.items.append(item)
+        for callback in session.callbacks["conversation_item_added"]:
+            callback(SimpleNamespace(item=item))
+        await until(lambda: len(room.sent) > sent)
+        await asyncio.sleep(0.01)
+
+    async def scripted_call_then_stall(*_args, **_kwargs) -> None:
+        # The stall monitor starts once the call is wired, so the script plays here.
+        try:
+            greeting = Greeting()
+            room.handlers[livekit.TOPIC_TRANSCRIPTION](greeting, "target-agent")
+            await asyncio.wait_for(greeting.opened.wait(), 2)
+            await asyncio.sleep(0.01)
+            # The agent's greeting is under way when our first line goes out ...
+            await say("Hi, I need to move my booking.")
+            # ... and ends only after it.
+            greeting.release.set()
+            await until(lambda: session.reply_inputs)
+            await say("Can you move it to Friday morning?")
+            # The agent stays listening, and says nothing more.
+            agent = room.remote_participants["target-agent"]
+            for callback in room.listeners.get("participant_attributes_changed", []):
+                callback({"lk.agent.state": "listening"}, agent)
+        except Exception as exc:  # noqa: BLE001 - asserted after the run
+            script_errors.append(exc)
+
+    monkeypatch.setattr(
+        livekit, "_wait_for_conversation_silence", scripted_call_then_stall
+    )
+
+    report = asyncio.run(
+        engine.run(
+            agent_definition=_agent(
+                room_mode="managed",
+                agent_name="registered-agent",
+                target_participant_identity="target-agent",
+            ),
+            scenario=_scenario(),
+            run_id="run_text_greeting",
+            min_turn_messages=2,
+            text_rehearsal=True,
+        )
+    )
+
+    assert script_errors == []
+    assert room.sent == [
+        ("Hi, I need to move my booking.", "lk.chat"),
+        ("Can you move it to Friday morning?", "lk.chat"),
+    ]
+    result = report.results[0]
+    assert greeting_text in result.transcript
+    assert result.metadata["mode"] == "text_rehearsal"
+    # The call ended as a stall. Read from the engine's log: only the usual ending's metadata
+    # carries a stop reason, and the mode's own ending replaces it.
+    ended = [
+        record.getMessage()
+        for record in caplog.records
+        if record.getMessage().startswith("livekit_conversation_ended ")
+    ]
+    assert len(ended) == 1
+    assert ended[0].startswith(
+        "livekit_conversation_ended stop_reason=conversation_stalled "
+    )
+    assert result.metadata.get("stop_reason") in (None, "conversation_stalled")
+    # The agent's only turn began before our first line: a greeting, not a reply to us.
+    failure = result.metadata.get("failure") or {}
+    assert failure.get("code") == "text_rehearsal_no_reply"
+    # No line answered at all; a greeting counted by when it closed would answer our first.
+    assert "sent no text reply" in failure["message"]
+    assert "one reply came" not in failure["message"]
+    assert failure["retryable"] is False
+    assert failure["details"]["caller_lines_sent"] == "2"
+
+
+def test_a_text_rehearsal_reply_is_captured_without_any_time() -> None:
+    from fi.simulate.simulation.engines.livekit_text import TargetTurnGate
+
+    session = _FakeReplySession()
+    captured: list[dict] = []
+    gate = TargetTurnGate(lambda: None)
+
+    asyncio.run(
+        livekit._forward_target_transcription(
+            _FakeTranscriptionReader("  How can I help you today? "),
+            session,
+            conversation_ended=asyncio.Event(),
+            captured_target_turns=captured,
+            text_turn=gate,
+        )
+    )
+
+    assert captured == [{"content": "How can I help you today?"}]
+    assert session.reply_inputs == ["How can I help you today?"]
+
+
+def test_a_text_rehearsal_reply_in_two_pieces_is_answered_once() -> None:
+    from fi.simulate.simulation.engines.livekit_text import TargetTurnGate
+
+    session = _FakeReplySession()
+    captured: list[dict] = []
+    state = {"now": "thinking"}
+    gate = TargetTurnGate(lambda: state["now"], grace=0.02, poll=0.001)
+
+    async def exercise() -> None:
+        ended = asyncio.Event()
+        first = asyncio.ensure_future(
+            livekit._forward_target_transcription(
+                _FakeTranscriptionReader("Let me check that for you."),
+                session,
+                conversation_ended=ended,
+                captured_target_turns=captured,
+                text_turn=gate,
+            )
+        )
+        await asyncio.sleep(0.01)
+        second = asyncio.ensure_future(
+            livekit._forward_target_transcription(
+                _FakeTranscriptionReader("You are booked for seven."),
+                session,
+                conversation_ended=ended,
+                captured_target_turns=captured,
+                text_turn=gate,
+            )
+        )
+        await asyncio.sleep(0.01)
+        state["now"] = "listening"
+        await asyncio.gather(first, second)
+
+    asyncio.run(exercise())
+
+    assert session.reply_inputs == [
+        "Let me check that for you. You are booked for seven."
+    ]
+    assert captured == [
+        {"content": "Let me check that for you."},
+        {"content": "You are booked for seven."},
+    ]
+
+
+def test_the_end_of_a_text_rehearsal_names_a_missing_reply_and_a_lost_line() -> None:
+    from fi.simulate.simulation.engines.livekit_text import CallerLineSender
+
+    lines = CallerLineSender(lambda _text: asyncio.sleep(0))
+    lines.sent = 2
+
+    outcome = livekit._text_rehearsal_end(
+        None, stop_reason="timeout", replied=False, caller_lines=lines
+    )
+    assert outcome is not None and outcome.failure is not None
+    assert outcome.status == CaseStatus.FAILED
+    assert outcome.failure.code == "text_rehearsal_no_reply"
+    assert outcome.failure.stage == FailureStage.RUNNING
+    assert outcome.failure.retryable is False
+    assert outcome.failure.details == {"caller_lines_sent": "2"}
+    # The person's side first, then ours; never a claim that the agent takes no text.
+    words = outcome.failure.message
+    assert words.index("text input") < words.index("linked to")
+    assert "takes no text" not in words and "2" in words
+
+    lines.errors.append("caller_line:RuntimeError")
+    lost = livekit._text_rehearsal_end(
+        None, stop_reason="timeout", replied=False, caller_lines=lines
+    )
+    assert lost is not None and lost.failure is not None
+    assert lost.failure.code == "text_rehearsal_line_not_sent"
+    assert lost.failure.details == {
+        "caller_lines_sent": "2",
+        "caller_line_errors": "caller_line:RuntimeError",
+    }
+
+    # A reply came, or the person stopped the call: the usual ending decides.
+    for stop_reason, replied in (("timeout", True), ("user_canceled", False)):
+        kept = livekit._text_rehearsal_end(
+            None, stop_reason=stop_reason, replied=replied, caller_lines=lines
+        )
+        assert kept is None
+    earlier = livekit._CaseOutcome(status=CaseStatus.FAILED)
+    kept = livekit._text_rehearsal_end(
+        earlier, stop_reason=None, replied=False, caller_lines=None
+    )
+    assert kept is earlier
+
+
+def test_an_actor_line_keeps_its_place_and_no_row_keeps_a_time() -> None:
+    timed = [
+        {"role": "user", "content": "Hi", "created_at": 1.0},
+        {
+            "role": "user",
+            "content": "Still there?",
+            "created_at": 3.0,
+            "e2e_latency": 0.4,
+        },
+    ]
+    events = [
+        {
+            "kind": "delivered",
+            "actor": "Sam",
+            "text": "Who is it?",
+            "at": 2.0,
+            "ended_at": 2.5,
+        }
+    ]
+
+    spoken = livekit._final_messages(timed, events, text_rehearsal=False)
+    rehearsed = livekit._final_messages(timed, events, text_rehearsal=True)
+
+    assert [one["content"] for one in rehearsed] == [one["content"] for one in spoken]
+    assert (
+        rehearsed[0]["content"] == "Hi" and rehearsed[-1]["content"] == "Still there?"
+    )
+    assert len(rehearsed) == 3
+    assert not [
+        key
+        for one in rehearsed
+        for key in one
+        if key.endswith("_at") or "latency" in key
+    ]
+
+
+def test_a_scenario_with_speaking_actors_is_refused_before_any_dial(
+    monkeypatch,
+) -> None:
+    calls: list = []
+    engine = _install_engine_fakes(monkeypatch, calls)
+    monkeypatch.setenv(
+        livekit.ACTOR_VOICES_ALIAS, json.dumps([{"id": "sam", "voice": "v1"}])
+    )
+
+    report = asyncio.run(
+        engine.run(
+            agent_definition=_agent(
+                room_mode="managed",
+                agent_name="registered-agent",
+                target_participant_identity="target-agent",
+            ),
+            scenario=_scenario(),
+            run_id="run_text_actor",
+            min_turn_messages=2,
+            text_rehearsal=True,
+        )
+    )
+
+    failure = report.results[0].metadata["failure"]
+    assert failure["code"] == "text_rehearsal_call_actors_unsupported"
+    assert failure["stage"] == FailureStage.PREPARING.value
+    assert failure["retryable"] is False
+    assert "spoken call" in failure["message"]
+    assert "mode" not in report.results[0].metadata
+    assert not [
+        call for call in calls if call[0] in {"sip_dial", "create_room", "dispatch"}
+    ]
+
+
+@pytest.mark.parametrize("text_rehearsal", [False, True])
+def test_an_agent_with_no_audio_track_is_said_not_to_be_rehearsable(
+    monkeypatch, text_rehearsal
+) -> None:
+    calls: list = []
+    engine = _install_engine_fakes(monkeypatch, calls)
+
+    async def never_ready(*_args, **_kwargs):
+        raise asyncio.TimeoutError
+
+    monkeypatch.setattr(livekit, "_wait_for_target_audio", never_ready)
+
+    report = asyncio.run(
+        engine.run(
+            agent_definition=_agent(
+                room_mode="managed",
+                agent_name="registered-agent",
+                target_participant_identity="target-agent",
+            ),
+            scenario=_scenario(),
+            run_id="run_text_no_audio",
+            min_turn_messages=2,
+            text_rehearsal=text_rehearsal,
+        )
+    )
+
+    failure = report.results[0].metadata["failure"]
+    assert failure["code"] == "agent_unavailable"
+    assert ("audio output off" in failure["message"]) is text_rehearsal
+
+
+@pytest.mark.parametrize("asked", [False, True])
+def test_the_voice_run_hands_text_rehearsal_to_the_engine(monkeypatch, asked) -> None:
+    import fi.simulate.simulation.engines as engines
+    from fi.simulate.voice import run_voice_simulation
+
+    seen: dict = {}
+
+    class _Engine:
+        async def run(self, **kwargs):
+            seen.update(kwargs)
+            return "report"
+
+    monkeypatch.setattr(engines, "LiveKitEngine", _Engine)
+
+    report = asyncio.run(
+        run_voice_simulation(
+            agent_definition=_agent(), scenario=_scenario(), text_rehearsal=asked
+        )
+    )
+
+    assert report == "report"
+    assert seen["text_rehearsal"] is asked
+
+
+@pytest.mark.parametrize(
+    "stop_reason", ["conversation_stalled", "conversation_silence_timeout"]
+)
+def test_a_stall_after_a_lost_caller_line_is_ours_not_the_agents(stop_reason) -> None:
+    from fi.simulate.simulation.engines.livekit_text import CallerLineSender
+
+    lines = CallerLineSender(lambda _text: asyncio.sleep(0))
+    lines.sent = 1
+    lines.errors.append("caller_line:RuntimeError")
+
+    outcome = livekit._text_rehearsal_end(
+        None, stop_reason=stop_reason, replied=True, caller_lines=lines
+    )
+    assert outcome is not None and outcome.failure is not None
+    assert outcome.failure.code == "text_rehearsal_line_not_sent"
+    assert outcome.failure.retryable is True
+    assert "caller_line:RuntimeError" in outcome.failure.message
+
+    # Every line reached the agent, and it answered before stalling: its own stall, as on audio.
+    lines.errors.clear()
+    kept = livekit._text_rehearsal_end(
+        None, stop_reason=stop_reason, replied=True, caller_lines=lines
+    )
+    assert kept is None
+
+
+def test_a_greeting_alone_is_not_a_reply_to_the_caller() -> None:
+    from fi.simulate.simulation.engines.livekit_text import CallerLineSender
+
+    async def exercise() -> CallerLineSender:
+        # The greeting began before our line went out.
+        lines = CallerLineSender(lambda _text: asyncio.sleep(0), opened=lambda: [0.0])
+        lines.on_item_added(
+            SimpleNamespace(
+                item=SimpleNamespace(role="assistant", text_content="Hi there.")
+            )
+        )
+        await lines.settle(1.0)
+        return lines
+
+    lines = asyncio.run(exercise())
+    outcome = livekit._text_rehearsal_end(
+        None,
+        stop_reason="conversation_stalled",
+        replied=lines.answered(),
+        caller_lines=lines,
+    )
+
+    assert outcome is not None and outcome.failure is not None
+    assert outcome.failure.code == "text_rehearsal_no_reply"
+    assert outcome.failure.details == {"caller_lines_sent": "1"}
+
+
+@pytest.mark.parametrize(
+    "stop_reason",
+    [
+        "room_disconnected",
+        "target_disconnected",
+        "session_closed",
+        "monitor_failed",
+        "simulator_end_call",
+    ],
+)
+def test_a_call_that_ends_for_another_reason_keeps_its_usual_ending(
+    stop_reason,
+) -> None:
+    from fi.simulate.simulation.engines.livekit_text import CallerLineSender
+
+    lines = CallerLineSender(lambda _text: asyncio.sleep(0))
+    lines.sent = 2
+
+    kept = livekit._text_rehearsal_end(
+        None, stop_reason=stop_reason, replied=False, caller_lines=lines
+    )
+    assert kept is None
+
+    lines.errors.append("caller_line:RuntimeError")
+    kept = livekit._text_rehearsal_end(
+        None, stop_reason=stop_reason, replied=False, caller_lines=lines
+    )
+    assert kept is None
+
+
+@pytest.mark.parametrize("stop_reason", ["conversation_stalled", "timeout"])
+def test_no_line_of_ours_sent_is_not_a_missing_reply(stop_reason) -> None:
+    from fi.simulate.simulation.engines.livekit_text import CallerLineSender
+
+    lines = CallerLineSender(lambda _text: asyncio.sleep(0), opened=lambda: [0.0])
+
+    kept = livekit._text_rehearsal_end(
+        None, stop_reason=stop_reason, replied=lines.answered(), caller_lines=lines
+    )
+    assert kept is None
+    assert (
+        livekit._text_rehearsal_end(
+            None, stop_reason=stop_reason, replied=False, caller_lines=None
+        )
+        is None
+    )
+
+
+def test_one_answer_in_doubt_says_both_readings() -> None:
+    from fi.simulate.simulation.engines.livekit_text import CallerLineSender
+
+    times = iter((10.0, 20.0)).__next__
+    lines = CallerLineSender(
+        lambda _text: asyncio.sleep(0), opened=lambda: [12.0], clock=times
+    )
+
+    async def exercise() -> None:
+        for text in ("Hello?", "A table for two."):
+            lines.on_item_added(
+                SimpleNamespace(
+                    item=SimpleNamespace(role="assistant", text_content=text)
+                )
+            )
+            await asyncio.gather(*lines.tasks)
+
+    asyncio.run(exercise())
+    outcome = livekit._text_rehearsal_end(
+        None,
+        stop_reason="conversation_stalled",
+        replied=lines.answered(),
+        caller_lines=lines,
+    )
+
+    assert outcome is not None and outcome.failure is not None
+    assert outcome.failure.code == "text_rehearsal_no_reply"
+    assert outcome.failure.retryable is False
+    words = outcome.failure.message
+    assert "greeting" in words and "stopped answering" in words
+    assert "Lines of ours sent: 2" in words
+
+
+def test_a_segment_that_never_reaches_the_gate_strands_no_reply() -> None:
+    from fi.simulate.simulation.engines.livekit_text import TargetTurnGate
+
+    session = _FakeReplySession()
+    gate = TargetTurnGate(lambda: "listening", grace=0.02, poll=0.001)
+
+    async def forward(text: str) -> None:
+        await livekit._forward_target_transcription(
+            _FakeTranscriptionReader(text),
+            session,
+            conversation_ended=asyncio.Event(),
+            captured_target_turns=[],
+            text_turn=gate,
+        )
+
+    async def exercise() -> None:
+        real = asyncio.ensure_future(forward("Your table is booked for seven."))
+        await asyncio.sleep(0.005)
+        await forward("   ")  # opened after the reply, then dropped: empty once trimmed
+        await real
+        await forward("Anything else?")
+
+    asyncio.run(exercise())
+
+    assert session.reply_inputs == ["Your table is booked for seven.", "Anything else?"]
+
+
+def test_a_silent_caller_is_not_a_speech_fault_in_text_rehearsal() -> None:
+    # The caller never speaks in text rehearsal, so its untimed lines say nothing about speech.
+    messages = [
+        {
+            "role": "assistant",
+            "content": "Hi Dana, where should the driver pick you up?",
+        },
+        {"role": "user", "content": "Hi, I'd like to book a ride from 88 King Street."},
+    ]
+
+    outcome = livekit._conversation_outcome(
+        "conversation_silence_timeout",
+        messages,
+        min_turn_messages=6,
+        text_rehearsal=True,
+    )
+
+    assert outcome.failure is not None
+    assert outcome.failure.code == "conversation_silence_timeout"

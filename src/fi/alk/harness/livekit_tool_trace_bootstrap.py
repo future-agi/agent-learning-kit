@@ -571,6 +571,8 @@ def _install_declared_python_tools() -> None:
     )
 
     def matches_module(frame: Any, module: str) -> bool:
+        # The world's door applies the same file rule at start under route mode
+        # (`in_process_door_bootstrap.module_started_from_file`); keep the two alike.
         loaded_as = frame.f_globals.get("__name__")
         if loaded_as == module:
             return True
@@ -1086,6 +1088,14 @@ if os.environ.get("ALK_WORLD_DOOR_URL", "").strip():
     try:
         import in_process_door_bootstrap
 
-        in_process_door_bootstrap.install()
+        _world_door_installed = in_process_door_bootstrap.install()
     except Exception:  # noqa: BLE001 - the door must never cost the agent its tools
+        _world_door_installed = False
         sys.stderr.write("world door hook: failed\n")
+    if not _world_door_installed and os.environ.get("ALK_WORLD_DOOR_ROUTE") == "mcp":
+        # Under route mode the agent's own backend is not in the world: without the
+        # door its tools would run their own bodies against it, so the process
+        # stops before any of them can.
+        sys.stderr.write("world door hook: not installed, so no tool can be routed\n")
+        sys.stderr.flush()
+        os._exit(1)

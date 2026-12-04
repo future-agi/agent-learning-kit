@@ -7489,15 +7489,53 @@ def test_a_fetched_prompt_the_sanitizer_changed_is_not_taken(prompt):
     assert whole_prompt(profile) is None
 
 
-def test_a_fetched_prompt_the_sanitizer_left_alone_is_taken():
+@pytest.mark.parametrize("provider", ["retell", "vapi"])
+@pytest.mark.parametrize(
+    "link",
+    [
+        "https://acme.example/kb?x=1",
+        "https://acme.example/kb#top",
+    ],
+)
+def test_a_fetched_prompt_with_an_inline_link_query_or_fragment_is_cleaned_and_not_taken(
+    provider, link
+):
     from fi.alk.harness.provider_import import inspect_provider_target, whole_prompt
 
-    prompt = "You are Ava. See https://acme.example/kb?x=1 for more."
+    prompt = f"You are Ava. See {link} for more."
+    request = (
+        _retell_answering(prompt) if provider == "retell" else _vapi_answering([prompt])
+    )
     profile = inspect_provider_target(
-        "retell",
+        provider,
         source_target_id="agent-1",
-        api_key="retell-secret",
-        request=_retell_answering(prompt),
+        api_key="provider-secret",
+        request=request,
+    )
+
+    cleaned = (
+        profile["general_prompt"]
+        if provider == "retell"
+        else profile["model"]["messages"][0]["content"]
+    )
+    assert cleaned == "You are Ava. See https://acme.example/kb for more."
+    assert profile["prompt_check"] == "changed"
+    assert whole_prompt(profile) is None
+
+
+@pytest.mark.parametrize("provider", ["retell", "vapi"])
+def test_a_fetched_prompt_the_sanitizer_left_alone_is_taken(provider):
+    from fi.alk.harness.provider_import import inspect_provider_target, whole_prompt
+
+    prompt = "You are Ava. See https://acme.example/kb for more."
+    request = (
+        _retell_answering(prompt) if provider == "retell" else _vapi_answering([prompt])
+    )
+    profile = inspect_provider_target(
+        provider,
+        source_target_id="agent-1",
+        api_key="provider-secret",
+        request=request,
     )
 
     assert profile["prompt_check"] == "unchanged"

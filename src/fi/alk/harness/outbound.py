@@ -261,8 +261,10 @@ UtcMillisDatetime = Annotated[datetime, AfterValidator(_require_utc_millis)]
 # way a bearer token appears in git/registry output) -- a bare userinfo token is masked outright
 # rather than left verbatim on the theory that "a username alone is not a secret," which is false
 # for a token.
+# The scheme is held to 64 characters: unbounded, every start in a long run of letters and digits
+# with no "://" would scan to its end, so the time grows with the square of the run's length.
 _USERINFO_PATTERN = re.compile(
-    r"([a-zA-Z][a-zA-Z0-9+.\-]*://)([^\s:/?#@]*)(:[^\s/?#]*)?@"
+    r"([a-zA-Z][a-zA-Z0-9+.\-]{0,63}://)([^\s:/?#@]*)(:[^\s/?#]*)?@"
 )
 
 
@@ -275,7 +277,12 @@ def _mask_userinfo(match: re.Match[str]) -> str:
 _SHORTEST_REDACTABLE_SECRET = 8
 
 
-def redact_outbound_text(value: str, extra_secret_values: tuple[str, ...] = ()) -> str:
+def redact_outbound_text(
+    value: str,
+    extra_secret_values: tuple[str, ...] = (),
+    *,
+    hits: list[str] | None = None,
+) -> str:
     """Scrubs a single free-text field before it can leave the sandbox on any of the three
     channels (outbound-channels.md v1.3 "Redaction (enforced before emit)"; hosted-execution-
     seams.md v1.11 §3 "any outbound projection ... redacts userinfo"). Three things, applied in
@@ -298,16 +305,24 @@ def redact_outbound_text(value: str, extra_secret_values: tuple[str, ...] = ()) 
 
     Step 2 removes a URL's userinfo outright, so `https://user:pw@host` now comes out as
     `https://host`, not `https://user:***@host`.
+
+    With `hits`, the kinds masked are added to it and nothing is logged: a caller cleaning many
+    strings of one artifact logs once (`artifact_masking`).
     """
     redacted = value
     for secret in extra_secret_values:
         if len(secret) >= _SHORTEST_REDACTABLE_SECRET:
             redacted = redacted.replace(secret, "***")
+    if hits is not None and redacted != value:
+        hits.append("declared value")
     refused: list[str] = []
-    hits: list[str] = []
-    cleaned = _redact_text(redacted, refused, hits)
-    if (refused or hits) and cleaned != redacted:
-        _log_redacted(refused, hits)
+    found: list[str] = []
+    cleaned = _redact_text(redacted, refused, found)
+    if (refused or found) and cleaned != redacted:
+        if hits is None:
+            _log_redacted(refused, found)
+        else:
+            hits.extend(found or ["url"])
     return _USERINFO_PATTERN.sub(_mask_userinfo, cleaned)
 
 
@@ -2603,6 +2618,8 @@ class CallSummary(BaseModel):
     target_metrics: dict[str, Any] | None = None
     # Writes the world applied twice after the agent's answer was lost; sent only when there were some.
     duplicate_commits: int = Field(default=0, ge=0)
+    # Sent only for an agent driven with text instead of speech; such a call has no speed figures.
+    mode: Literal["text_rehearsal"] | None = None
 
     @model_validator(mode="after")
     def _validate(self) -> "CallSummary":
@@ -2648,7 +2665,9 @@ def _unset_default_fields(model: BaseModel, prefix: str = "") -> list[str]:
     return names
 
 
-_LATER_CALL_FIELDS = frozenset({"stop_reason", "target_metrics", "duplicate_commits"})
+_LATER_CALL_FIELDS = frozenset(
+    {"stop_reason", "target_metrics", "duplicate_commits", "mode"}
+)
 
 
 def _without_unsent_fields(body: dict[str, Any], draft: "ResultReceiptDraft") -> None:
