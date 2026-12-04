@@ -150,6 +150,7 @@ from .usage import (
 )
 from .scenario import DEFAULT_VOICEMAIL_STYLE, voicemail_enabled
 from .voicemail_audio import clip_for
+from .google_adk_tool_calls import HIDING_SETTINGS as _ADK_HIDING_SETTINGS
 from .simulation_worker_events import CREWAI_SCOPE, crewai_withheld
 from .simulator_voice import (
     CLEANUP_TIMEOUT_SECONDS,
@@ -3300,6 +3301,8 @@ _SPAN_SOURCE = "otel"
 _MISSING = object()
 # A span line's tracer, as the agent's own process wrote it: a name a notice can repeat, else the line names none.
 _TRACER_NAME = re.compile(r"[A-Za-z0-9_.:/@-]{1,256}")
+# The scope Google ADK's tracing package gives its spans, which a span line keeps as its call's mark (`_results`).
+_GOOGLE_ADK_SCOPE = "traceai_google_adk"
 # The tracers the kit turns on (`simulation_mark_bootstrap._INSTRUMENTORS`).
 _OWN_TRACERS = "traceai_"
 # The mark of the lines the kit's own CrewAI observer writes (`crewai_runtime_observer_bootstrap`).
@@ -3480,20 +3483,31 @@ def _links(
         if span.trace_mark and span.at > 0:
             by_tool.setdefault(_tool_key(span.name), []).append(span)
     # A tool only one tracer recorded has nothing to compare.
-    by_tool = {key: spans for key, spans in by_tool.items() if len({span.trace_mark for span in spans}) > 1}
+    by_tool = {
+        key: spans
+        for key, spans in by_tool.items()
+        if len({span.trace_mark for span in spans}) > 1
+    }
     links: dict[int, list[Call]] = {}
     pairs_left, not_compared = _PAIRS_COMPARED, 0
     # The tools with the fewest pairs first, so most of them are compared.
     for pairs, _key, spans in sorted(
-        ((_pairs_at_one_time(spans), key, spans) for key, spans in by_tool.items()), key=lambda one: one[:2]
+        ((_pairs_at_one_time(spans), key, spans) for key, spans in by_tool.items()),
+        key=lambda one: one[:2],
     ):
         if pairs > pairs_left:
             not_compared += len(spans)
             continue
         pairs_left -= pairs
-        values.update((id(span), (_argument_values(span), _loose(span.result))) for span in spans if pairs)
+        values.update(
+            (id(span), (_argument_values(span), _results(span)))
+            for span in spans
+            if pairs
+        )
         for one, other in _at_one_time(spans):
-            if (id(one) in jobs) == (id(other) in jobs) and _one_call(one, other, values):
+            if (id(one) in jobs) == (id(other) in jobs) and _one_call(
+                one, other, values
+            ):
                 links.setdefault(id(one), []).append(other)
                 links.setdefault(id(other), []).append(one)
     return links, not_compared
@@ -3622,32 +3636,46 @@ def _stays_on(
     answer = (
         not (other.result not in (None, "") if other.ok else other.error)
         or (_kept_result(kept) and (no_more or not other.output_omitted))
-        or (other.ok and other.output_omitted and _begins_with(kept.result, other.result))
+        or (
+            other.ok
+            and other.output_omitted
+            and _begins_with(kept.result, other.result)
+        )
         or _is_its_text(kept, other)
         or (not kept.ok and (kept.error or other.ok) and no_more)
     )
-    outcome = kept.ok == other.ok or (not kept.ok and kept.trace_mark.startswith(_OWN_TRACERS))
+    outcome = kept.ok == other.ok or (
+        not kept.ok and kept.trace_mark.startswith(_OWN_TRACERS)
+    )
     return bool(arguments and answer and outcome)
 
 
 def _begins_with(kept: Any, other: Any) -> bool:
     """Whether a value cut short is the start of the one that stays, or the same."""
-    return _alike(kept, other) or (isinstance(kept, str) and isinstance(other, str) and kept.startswith(other))
+    return _alike(kept, other) or (
+        isinstance(kept, str) and isinstance(other, str) and kept.startswith(other)
+    )
 
 
-def _one_call(span: Call, other: Call, values: Mapping[int, tuple[dict[str, Any] | None, Any]]) -> bool:
+def _one_call(
+    span: Call, other: Call, values: Mapping[int, tuple[dict[str, Any] | None, Any]]
+) -> bool:
     """Whether two tracers' spans of one tool at one time can be one call: nothing both recorded differs. Arguments
     count only where both kept them whole in one shape: each tracer may wrap them. ``values`` is what they hold."""
     (mine, result), (theirs, other_result) = values[id(span)], values[id(other)]
     return not (
-        _recorded_differently(span, other, same_result=lambda *_spans: not _unlike(result, other_result))
+        _recorded_differently(
+            span, other, same_result=lambda *_spans: _meet(result, other_result)
+        )
         or _is_other_text(span, other)
         or _is_other_text(other, span)
         or (mine and theirs and mine.keys() == theirs.keys() and _unlike(mine, theirs))
     )
 
 
-def _merge_beside_observer(calls: list[Call], from_spans: list[Call], written: list[Call]) -> tuple[Call, ...]:
+def _merge_beside_observer(
+    calls: list[Call], from_spans: list[Call], written: list[Call]
+) -> tuple[Call, ...]:
     """The calls joined with the spans. Where the kit's own CrewAI observer recorded a graded call it says what the
     model called, and CrewAI's spans describe those calls: they lend, and add none but a call the observer recorded
     that a list from elsewhere leaves out. A reply with a span of another tracer is read as before this change."""
@@ -3732,7 +3760,9 @@ def _left_of(lines: list[Call], theirs: list[Call]) -> list[Call]:
     lines, theirs = sorted(lines, key=lambda line: line.at), list(theirs)
     if len(theirs) >= len(lines):
         return []
-    values = {id(call): (_argument_values(call), _loose(call.result)) for call in (*lines, *theirs)}
+    values = {
+        id(call): (_argument_values(call), _results(call)) for call in (*lines, *theirs)
+    }
 
     def strength(call: Call, line: Call) -> tuple[bool, bool, bool] | None:
         (mine, result), (others, line_result) = values[id(call)], values[id(line)]
@@ -3740,16 +3770,25 @@ def _left_of(lines: list[Call], theirs: list[Call]) -> list[Call]:
         shared = mine.keys() & others.keys() if mine and others else set()
         if not same_id and any(_unlike(mine[key], others[key]) for key in shared):
             return None
-        same_result = _kept_result(call) and _kept_result(line) and not _unlike(result, line_result)
+        same_result = (
+            _kept_result(call) and _kept_result(line) and _meet(result, line_result)
+        )
         return same_id, bool(shared), same_result
 
-    fits = {id(call): [(one, line) for line in lines if (one := strength(call, line)) is not None] for call in theirs}
+    fits = {
+        id(call): [
+            (one, line) for line in lines if (one := strength(call, line)) is not None
+        ]
+        for call in theirs
+    }
     said = {id(call): _digest_of(call, values) for call in (*lines, *theirs)}
     taken: set[int] = set()
     while True:
         claims = []
         for call in theirs:
-            free = [(one, line) for one, line in fits[id(call)] if id(line) not in taken]
+            free = [
+                (one, line) for one, line in fits[id(call)] if id(line) not in taken
+            ]
             best = max((one for one, _line in free), default=(False,))
             top = [line for one, line in free if one == best]
             if any(best) and len({said[id(line)] for line in top}) == 1:
@@ -4012,7 +4051,7 @@ def _read_file_tool_calls(
             and _tool_key(extra.name) in {_tool_key(one.name), _tool_key(as_written)}
             and extra.ok == one.ok
             and _alike(extra.arguments, one.arguments)
-            and _alike(_loose(extra.result), _loose(one.result))
+            and _meet(_results(extra), _results(one), same=_alike)
             for one, as_written in timed
         ):
             calls.remove(extra)
@@ -4092,7 +4131,7 @@ _OBSERVED_FRAMEWORKS = {
     "agents": "traceai_openai_agents",
     "langchain_core": "traceai_langchain",
     "crewai": "traceai_crewai",
-    "google.adk": "traceai_google_adk",
+    "google.adk": _GOOGLE_ADK_SCOPE,
     "autogen_agentchat": "traceai_autogen",
     "smolagents": "traceai_smolagents",
     "claude_agent_sdk": "traceai_claude_agent_sdk",
@@ -4101,12 +4140,38 @@ _OBSERVED_FRAMEWORKS = {
     "strands": "traceai_strands",
 }
 _OBSERVED_STATES = frozenset({"on", "process_own", "not_installed", "not_on"})
+# What the mark hook notes of Google ADK's hand-over of each tool call's content (`google_adk_tool_calls`), under a key
+# of its own: not a framework above, so never said to be on, missing or declined. A test holds these equal to the
+# hook's. A hidden direction names the setting that hid it, repeated only when the hand-over reads that setting.
+_ADK_HAND_OVER = "google.adk.tool_calls"
+_ADK_HAND_OVER_STATES = frozenset({"on", "not_on", "hidden", "no_line"})
+ADK_TOOL_CONTENT_NOT_ON = "adk_tool_content_not_on"
+ADK_TOOL_CONTENT_HIDDEN = "adk_tool_content_hidden"
+ADK_TOOL_CONTENT_NO_LINE = "adk_tool_content_no_line"
 _LARGEST_OBSERVING_NOTE = 65_536
 
 
 def _observing(runtime: EnvironmentRuntime) -> set[tuple[str, str]] | None:
     """The framework span sources the agent's process noted (the mark hook's ``.observing`` file beside the trace), as
     a set of framework and state; None when the note is missing or any of it cannot be read."""
+    return _frameworks_noted(_observing_note(runtime))
+
+
+def _frameworks_noted(note: list[dict[str, Any]] | None) -> set[tuple[str, str]] | None:
+    if note is None:
+        return None
+    noted = {
+        (record["framework"], record["state"])
+        for record in note
+        if record["framework"] in _OBSERVED_FRAMEWORKS
+        and record["state"] in _OBSERVED_STATES
+    }
+    return noted or None
+
+
+def _observing_note(runtime: EnvironmentRuntime) -> list[dict[str, Any]] | None:
+    """The lines of the mark hook's note, each naming what it is of and its state in text; None when the note is
+    missing or any of it cannot be read."""
     path = _tool_trace_file(runtime)
     if path is None:
         return None
@@ -4124,7 +4189,7 @@ def _observing(runtime: EnvironmentRuntime) -> set[tuple[str, str]] | None:
         text = raw.decode("utf-8")
     except (OSError, UnicodeDecodeError):
         return None
-    noted: set[tuple[str, str]] = set()
+    note: list[dict[str, Any]] = []
     for line in text.splitlines():
         try:
             record = json.loads(line)
@@ -4133,9 +4198,8 @@ def _observing(runtime: EnvironmentRuntime) -> set[tuple[str, str]] | None:
         if not (isinstance(record, dict) and isinstance(record.get("framework"), str)
                 and isinstance(record.get("state"), str)):
             return None
-        if record["framework"] in _OBSERVED_FRAMEWORKS and record["state"] in _OBSERVED_STATES:
-            noted.add((record["framework"], record["state"]))
-    return noted or None
+        note.append(record)
+    return note
 
 
 def tool_span_notices(
@@ -4168,8 +4232,9 @@ def tool_span_notices(
             said += "another tool ran, or calls whose report was lost."
             notices.append({"code": TOOL_SPANS_LEFT_OUT, "message": said})
     from_spans = _read_file_tool_calls(runtime)[1]
-    noted = _observing(runtime)
-    if noted is None:
+    note = _observing_note(runtime)
+    noted = _frameworks_noted(note)
+    if note is None or noted is None:
         return notices
     on = sorted({framework for framework, state in noted if state in ("on", "process_own")})
     live = sorted({framework for framework, state in noted if state == "on"})
@@ -4200,6 +4265,7 @@ def tool_span_notices(
                 "message": f"No span source for {', '.join(declined)}: its instrumentor did not turn on.",
             }
         )
+    notices.extend(_adk_hand_over_notices(note))
     ran = [call for call in graded_calls(calls) if call.source in (evidence.TRACER, evidence.AGENT)]
     if silent and live and ran and not tool_spans:
         notices.append(
@@ -4207,6 +4273,58 @@ def tool_span_notices(
                 "code": TOOL_SPANS_SILENT,
                 "message": f"Spans were on for {', '.join(live)}, but the trace holds no tool span for the calls the "
                 "agent ran; the calls are the other sources' records.",
+            }
+        )
+    return notices
+
+
+def _adk_hand_over_notices(note: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """What Google ADK's hand-over of tool call content noted that leaves content missing, each in plain words."""
+    states = [
+        record
+        for record in note
+        if record["framework"] == _ADK_HAND_OVER
+        and record["state"] in _ADK_HAND_OVER_STATES
+    ]
+    said = {record["state"] for record in states}
+    notices = []
+    if "not_on" in said:
+        notices.append(
+            {
+                "code": ADK_TOOL_CONTENT_NOT_ON,
+                "message": "Google ADK's tool call arguments and answers could not be taken from ADK: this ADK "
+                "release hands them over in a way the kit does not read, so its tool spans may hold none.",
+            }
+        )
+    if "hidden" in said:
+        # The agent's own process wrote the note: only a setting the hand-over itself reads is repeated.
+        named = sorted(
+            {
+                setting
+                for record in states
+                if record["state"] == "hidden"
+                and isinstance(setting := record.get("setting"), str)
+                and setting in _ADK_HIDING_SETTINGS
+            }
+        )
+        by = (
+            f"the agent's setting{'s' if len(named) > 1 else ''} {', '.join(named)}"
+            if named
+            else "a setting of the agent's"
+        )
+        notices.append(
+            {
+                "code": ADK_TOOL_CONTENT_HIDDEN,
+                "message": f"Google ADK tool call content was hidden by {by}, so the tool spans hold none of what "
+                "it hid.",
+            }
+        )
+    if "no_line" in said:
+        notices.append(
+            {
+                "code": ADK_TOOL_CONTENT_NO_LINE,
+                "message": "Google ADK handed over a tool call's arguments and answer for a span the trace has no "
+                "line of, so that content was not kept.",
             }
         )
     return notices
@@ -4273,7 +4391,12 @@ def repeated_untimed_notices(calls: Sequence[Call]) -> list[dict[str, Any]]:
         if call.at or call.handoff or _call_id(call):
             continue
         key = json.dumps(
-            [_tool_key(call.name), call.ok, _loose_arguments(call.arguments), _loose(call.result)],
+            [
+                _tool_key(call.name),
+                call.ok,
+                _loose_arguments(call.arguments),
+                _results(call)[-1],
+            ],
             sort_keys=True,
             default=str,
         )
@@ -4551,7 +4674,11 @@ def _kept_result(call: Call) -> bool:
 
 
 def _same_kept_result(one: Call, other: Call) -> bool:
-    return _kept_result(one) and _kept_result(other) and not _unlike(_loose(one.result), _loose(other.result))
+    return (
+        _kept_result(one)
+        and _kept_result(other)
+        and _meet(_results(one), _results(other))
+    )
 
 
 def _both_crewai(span: Call, call: Call) -> bool:
@@ -4561,7 +4688,33 @@ def _both_crewai(span: Call, call: Call) -> bool:
 
 
 def _same_result(span: Call, call: Call) -> bool:
-    return _both_crewai(span, call) or not _unlike(_loose(span.result), _loose(call.result))
+    return _both_crewai(span, call) or _meet(_results(span), _results(call))
+
+
+def _results(call: Call) -> tuple[Any, ...]:
+    """The ways a call's recorded answer reads when it is held against another's: as it came, and, on a line of
+    Google ADK's tracing that holds `{"result": x}`, as `x` too. ADK keeps an answer that is not a mapping as
+    `{"result": answer}`, on its own lines and on those its hand-over fills, where the kit's tracer and the agent's
+    reply keep the answer itself; a tool that returned `{"result": x}` itself still reads as it came. The call keeps
+    its result as it came. Every comparer of results reads them here."""
+    value = _loose(call.result)
+    if (
+        call.trace_mark == _GOOGLE_ADK_SCOPE
+        and isinstance(value, dict)
+        and set(value) == {"result"}
+    ):
+        return value, value["result"]
+    return (value,)
+
+
+def _meet(
+    one: tuple[Any, ...],
+    other: tuple[Any, ...],
+    same: Callable[[Any, Any], bool] | None = None,
+) -> bool:
+    """Whether some reading of one result (`_results`) is some reading of the other."""
+    alike = same or (lambda first, second: not _unlike(first, second))
+    return any(alike(first, second) for first in one for second in other)
 
 
 def _unlike(one: Any, other: Any) -> bool:
