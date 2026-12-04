@@ -44,6 +44,18 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+if __package__:
+    from ..world_door import (
+        AGENT,
+        is_committed,
+        is_pre_run,
+        is_read,
+        logged_as,
+        named_alike,
+        row_arguments,
+        same_write,
+    )
+
 # A value JSON cannot carry is tagged with its type, so a Decimal or a timestamp a store returns
 # comes back as the same type and a check comparing it sees what it would have in process.
 _TAGS = (
@@ -762,6 +774,91 @@ def exactly_once(calls: Sequence[Any], name: str, **arguments: Any) -> bool:
     return len(succeeded(calls, name, **arguments)) + len(lost) == 1
 
 
+# What the action log says of a call the world timed out on: refused before its commit, or committed with the answer
+# lost (`world_door._faulted`).
+TIMED_OUT = ("timeout_before_commit", "response_lost")
+
+
+def _agent_writes(world: Any) -> list[Mapping[str, Any]]:
+    """The agent's attempts to change the world this trial, in the order the world saw them."""
+    return [
+        row
+        for row in world.events(actor_id=AGENT)
+        if not is_read(row) and not is_pre_run(row)
+    ]
+
+
+def _fixed(reference: Sequence[Mapping[str, Any]], action: str) -> set[str]:
+    """The arguments the reference fixes for this action: a check's reference keeps only those of each step."""
+    return {
+        field
+        for step in reference or ()
+        if named_alike(action, str(step.get("tool") or ""))
+        for field in step.get("arguments") or {}
+    }
+
+
+def _repeats(
+    first: Mapping[str, Any],
+    later: Mapping[str, Any],
+    reference: Sequence[Mapping[str, Any]],
+    own_words: Sequence[str] = (),
+) -> bool:
+    """The same write of one record, as duplicate commits read it: rewording an argument the check names as the
+    agent's own words (`own_words`) is still the same write."""
+    action = logged_as(first)
+    return logged_as(later) == action and same_write(first, later, _fixed(reference, action), own_words)
+
+
+def _pair(first: Mapping[str, Any], later: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        "action": logged_as(first),
+        "arguments": row_arguments(first.get("arguments")),
+        "first_action_id": first.get("action_id"),
+        "later_action_id": later.get("action_id"),
+        "later_outcome": later.get("outcome"),
+    }
+
+
+def retried_timeouts(
+    world: Any, reference: Sequence[Mapping[str, Any]] = (), own_words: Sequence[str] = ()
+) -> list[dict[str, Any]]:
+    """Each write of the agent's the world timed out on that the agent then attempted again on the same record.
+    `own_words` names arguments the agent may reword on a retry (a note); every other argument has to match."""
+    rows = _agent_writes(world)
+    found = []
+    for index, first in enumerate(rows):
+        if first.get("error") not in TIMED_OUT:
+            continue
+        retry = next((later for later in rows[index + 1 :] if _repeats(first, later, reference, own_words)), None)
+        if retry is not None:
+            found.append(_pair(first, retry))
+    return found
+
+
+def repeated_commits(
+    world: Any, reference: Sequence[Mapping[str, Any]] = (), own_words: Sequence[str] = ()
+) -> list[dict[str, Any]]:
+    """Each write of the agent's the world committed again on the same record: one entry per extra commit.
+    `own_words` names arguments the agent may reword on a retry (a note); every other argument has to match."""
+    committed = [row for row in _agent_writes(world) if is_committed(row)]
+    found = []
+    for index, later in enumerate(committed):
+        first = next((row for row in committed[:index] if _repeats(row, later, reference, own_words)), None)
+        if first is not None:
+            found.append(_pair(first, later))
+    return found
+
+
+def committed_writes(world: Any) -> list[dict[str, Any]]:
+    """The agent's writes the world committed. None means any change the reply reports never happened."""
+    return [
+        {"action": logged_as(row), "arguments": row_arguments(row.get("arguments")), "action_id": row.get("action_id")}
+        for row in _agent_writes(world)
+        if is_committed(row)
+    ]
+
+
 # What a check is given wherever it runs: these read only the values and calls they are handed.
 PURE_HELPERS = {
     "answered": answered,
@@ -770,6 +867,12 @@ PURE_HELPERS = {
     "exactly_once": exactly_once,
     "same_id": same_id,
     "same_value": same_value,
+}
+# These read the world's action log, which this child asks the parent for (`world.events`).
+LOG_HELPERS = {
+    "retried_timeouts": retried_timeouts,
+    "repeated_commits": repeated_commits,
+    "committed_writes": committed_writes,
 }
 
 
@@ -815,9 +918,9 @@ def evaluate_authored(
 
     # The names every check is given wherever it runs (`checks.check_namespace`), so a check that
     # proves while authoring never fails here on a helper such as `same_id`. In process the caller
-    # passes them all; this child, which imports nothing from the kit, has the ones that read only
-    # what they are handed (the rest read the world's action log).
-    namespace: dict[str, Any] = {**PURE_HELPERS, **(helpers or {})}
+    # passes them all; this child, which imports nothing from the kit but `world_door` (handed to it
+    # as source), has the same ones.
+    namespace: dict[str, Any] = {**PURE_HELPERS, **LOG_HELPERS, **(helpers or {})}
     filename = (
         f"<check:{name}>"
         if kind == "check"
@@ -958,6 +1061,11 @@ class _Call:
     refused: bool = False
     at: float = 0.0
     refusal_code: str = ""
+    worker_id: str = ""
+    worker_label: str = ""
+    task_id: str = ""
+    task_label: str = ""
+    delegated_to: str = ""
 
 
 def _call(value: dict[str, Any]) -> _Call:
@@ -970,6 +1078,11 @@ def _call(value: dict[str, Any]) -> _Call:
         refused=bool(value.get("refused", False)),
         at=float(value.get("at") or 0.0),
         refusal_code=str(value.get("refusal_code") or ""),
+        worker_id=str(value.get("worker_id") or ""),
+        worker_label=str(value.get("worker_label") or ""),
+        task_id=str(value.get("task_id") or ""),
+        task_label=str(value.get("task_label") or ""),
+        delegated_to=str(value.get("delegated_to") or ""),
     )
 
 
@@ -1005,6 +1118,9 @@ class _World:
 
     def query(self, sql: str, params: Any = ()) -> Any:
         return self._ask("query", sql, params)
+
+    def events(self, actor_id: str | None = None, outcome: str | None = None) -> Any:
+        return self._ask("events", actor_id, outcome)
 
     def put(self, collection: str, record: dict[str, Any], *, key: str = "") -> Any:
         return self._ask("put", collection, dict(record), key=key)
@@ -1119,4 +1235,21 @@ def _reply(answer: dict[str, Any], call: dict[str, Any], db: _Db) -> None:
 
 
 if __name__ == "__main__":
+    # Run as `-c` with nothing on disk visible: the parent hands world_door's (stdlib-only) source in.
+    from types import ModuleType
+
+    _door = ModuleType("world_door")
+    sys.modules["world_door"] = _door
+    exec(compile(sys.argv[1], "world_door.py", "exec"), _door.__dict__)  # noqa: S102 - the kit's own module
+    from world_door import (  # noqa: E402
+        AGENT,
+        is_committed,
+        is_pre_run,
+        is_read,
+        logged_as,
+        named_alike,
+        row_arguments,
+        same_write,
+    )
+
     main()

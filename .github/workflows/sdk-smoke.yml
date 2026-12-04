@@ -52,6 +52,7 @@ jobs:
         run: >-
           python -m pip install . pytest
           -r examples/harness/langgraph_support/requirements.txt
+          'traceai-langchain==0.2.1'
       - name: Run the reference on its pins, failing if it skips
         shell: bash
         run: |
@@ -225,6 +226,8 @@ jobs:
         run: >-
           python -m pip install '.[livekit]' pytest pytest-asyncio 'hypothesis>=6.140'
           'livekit-agents==1.8.3'
+          'livekit-plugins-anthropic==1.8.3'
+          'anthropic>=0.41,<1'
           'livekit-plugins-cartesia==1.8.3'
           'livekit-plugins-deepgram==1.8.3'
           'livekit-plugins-elevenlabs==1.8.3'
@@ -315,14 +318,17 @@ jobs:
       - name: Install test dependencies on the newest versions
         if: matrix.dependencies == 'newest'
         run: |
-          python -m pip install . pytest pytest-asyncio 'hypothesis>=6.140'
+          python -m pip install '.[documents]' pytest pytest-asyncio 'hypothesis>=6.140'
           python -c "import importlib.metadata as m; print({p: m.version(p) for p in ('openai', 'litellm', 'httpx2')})"
       - name: Install test dependencies
         if: matrix.dependencies == 'minimum-livekit'
         # Exercise the minimum LiveKit version supported by pyproject.toml. It needs openai 2.
+        # The documents extra, as the hosted image has it, so cited PDFs are read in tests.
         run: >-
-          python -m pip install '.[livekit]' pytest pytest-asyncio 'hypothesis>=6.140'
+          python -m pip install '.[livekit,documents]' pytest pytest-asyncio 'hypothesis>=6.140'
           'livekit-agents==1.8.3'
+          'livekit-plugins-anthropic==1.8.3'
+          'anthropic>=0.41,<1'
           'livekit-plugins-cartesia==1.8.3'
           'livekit-plugins-deepgram==1.8.3'
           'livekit-plugins-elevenlabs==1.8.3'
@@ -357,6 +363,7 @@ jobs:
           tests/test_retell_evidence.py
           tests/test_retell_webcall_bridge.py
           tests/harness/test_process_runtime.py
+          tests/harness/test_provider_import.py
           tests/harness/test_multi_agent_compatibility_references.py
           tests/harness/test_source_folder.py
           tests/test_harness_sandbox_server.py
@@ -374,6 +381,7 @@ jobs:
           tests/harness/test_http_sse_stream.py
           tests/test_harness_secrets.py
           tests/test_evals_openai_instrumentor.py
+          tests/test_cloud_engine_history_roles.py
           tests/test_live_mcp_worker_errors.py
           tests/harness/test_grade.py
           tests/harness/test_vertex_gemini_backend.py
@@ -422,6 +430,7 @@ jobs:
           tests/harness/test_observability.py
           tests/harness/test_scenario_source_provision_agent.py
           tests/harness/test_outbound.py
+          tests/harness/test_artifact_masking.py
           tests/harness/test_contract_writer.py
           tests/harness/test_framework_detection.py
           tests/harness/test_framework_support.py
@@ -434,6 +443,7 @@ jobs:
           tests/harness/test_google_adk_reference.py
           tests/harness/test_http_streamed_tool_calls.py
           tests/harness/test_livekit_reference.py
+          tests/harness/test_livekit_claude_reference.py
           tests/harness/test_python_source_codecs.py
           tests/harness/test_executor_completed_counts.py
           tests/harness/test_deep_agents_reference.py
@@ -461,12 +471,20 @@ jobs:
           tests/test_release_workflow.py
           tests/test_e2b_template_build_id.py
           tests/test_release_pr_step.py
+          tests/test_source_scenarios.py
+          tests/test_reviewed_design_sources.py
+          tests/test_connected_reviewed_sources.py
+          tests/test_genuine_agent_source_scenarios.py
+          tests/test_environment_source_audiences.py
+          tests/test_environment_inputs.py
+          tests/test_environment_source_transport.py
           tests/episode
-      - name: Run the LiveKit reference on the version it pins, failing if it skips
+      - name: Run the LiveKit references on the version they pin, failing if any skips
         if: matrix.dependencies == 'minimum-livekit'
-        # This row installs livekit-agents 1.8.3, the reference's pin. The newest row has no
-        # livekit extra, so the tests that import the example skip there.
+        # This row installs livekit-agents 1.8.3 and its plugins, the references' pins. The
+        # newest row has no livekit extra, so the tests that import an example skip there.
         shell: bash
         run: |
-          python -m pytest -q -rs tests/harness/test_livekit_reference.py | tee livekit.out
+          python -m pytest -q -rs tests/harness/test_livekit_reference.py \
+            tests/harness/test_livekit_claude_reference.py | tee livekit.out
           ! grep -q "skipped" livekit.out

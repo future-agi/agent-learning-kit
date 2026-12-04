@@ -4,6 +4,84 @@ All notable release changes for Agent Learning Kit are tracked here.
 
 ## Unreleased
 
+- A run reported to the platform now links to its connected agent, `/dashboard/agents/connected/{id}/overview`
+  (a page added in platform v1.53.0, so a self-hosted platform before v1.53.0 shows a missing page there),
+  instead of the old simulation view (`/dashboard/simulate/test/...`), which is being retired. A platform `ui_url`
+  (a plain `/dashboard/` path) is used first. `platform.json` now keeps `agent_definition_id`, so later runs in
+  the same session keep the link; sessions saved before this keep the old link. The hosted live-run card uses
+  the same link and accepts only a UUID-shaped agent id from `platform.json`.
+  Minimum platform for the new link: v1.53.0.
+- Calls that use the old Simulate API now raise a `FutureWarning` saying it will be removed no earlier than
+  1 February 2027: TestRunner cloud mode (`run_id` / `run_test_name`, and `CloudEngine` directly), and the
+  studio's platform scenario generation (`generate_scenario`, `ensure_platform_agent`, `fetch_scenario`) and
+  `pull_scenarios`. Use Environments instead. Local text and LiveKit runs and `pull_personas` do not warn.
+  The warning goes to stderr, appears once per calling line, and `generate_scenario` warns once even though
+  it calls the other two.
+- A hosted chat conversation whose lease the platform refuses (HTTP 401: expired, inactive or invalid) now ends
+  instead of calling the conversation endpoints again. Before, a turn kept polling for commands every half second
+  and the activity and event streams kept posting, each refused, until the process was stopped. The client logs the
+  refusal once and sends no further request, including a call that was already waiting to retry or a workspace
+  checkpoint that was being packed; the running turn is stopped, events still queued for it are dropped quietly,
+  and the process exits with the error.
+  `ConversationLeaseEnded` (in `fi.alk.harness.hosted_conversation`) is raised for it and is a
+  `ConversationTransportError` with `status` 401, so existing handlers still catch it.
+- Hosted Vapi and Retell runs keep their clones' tool and webhook URLs working for the whole attempt. The
+  guest asked the platform for a public URL lasting a fixed 2 hours, and a clone keeps that URL for the run,
+  so tool calls and webhooks failed in attempts that ran longer. It now asks for the rest of the attempt
+  (`provider_expires_at` less the current time), at least 2 hours and at most a day, for imported clones and
+  repository lifecycle targets alike. With no attempt end known it asks for 2 hours, as before.
+- Cleaning up an imported Vapi or Retell clone tries every resource the run made, even after one delete
+  fails, and tries a rate limit, provider 5xx, timeout or connection error twice more after a short wait.
+  Before, the first failed delete stopped the cleanup, and the tools, Retell LLM or conversation flow after
+  it stayed in the customer's account. `destroy_imported_target` now raises `ProviderCleanupIncomplete` (a
+  `ProviderImportError`) whose `remaining` lists what is still there; the runtime keeps those, never the
+  source agent, tries them once more on its next cleanup pass with the import settings that made them, and
+  logs any it still could not delete. A connection the provider drops while answering (for example
+  `ConnectionResetError` or `RemoteDisconnected`) is now a `provider_api_unavailable` error like a timeout,
+  instead of escaping the cleanup. A delete counts as done on a 404 only when the provider answered the
+  delete itself with 404, and is tried again only after a timeout, a dropped connection, a 429 or a 5xx;
+  the provider's error text is no longer searched for a status. Each cleanup delete waits at most 10
+  seconds, one cleanup pass sends no delete after 20 seconds, and a pass retrying earlier leftovers
+  spends at most 10 seconds on them, so deleting imported clones no longer runs past the run's flush
+  window during a provider outage; what it did not reach is reported like any other leftover.
+- Stopping a hosted run deletes the provider targets the run made (imported clones and repository
+  lifecycle targets) before the guest sends its canceled terminal event, since the platform may delete the
+  sandbox as soon as that event arrives. The terminal waits at most half of what is left of the flush
+  window's best-effort share and goes out whatever happens. When the cleanup ends in that time, resources
+  that could not be deleted, including a repository lifecycle target whose destroy command failed, are
+  named in a log event sent ahead of it; otherwise the cleanup goes on until the pool closes, which logs
+  what is still left. A cleanup pass starts no repository destroy command after its 20 seconds: that
+  target is named as left over and destroyed by the next pass (when a bundle change rebuilds the worlds
+  instead, it is only named, until the run ends). One already started runs to its own timeout from
+  `alk.yaml`, which the pass does not cut short. A repository lifecycle target whose destroy command
+  failed while a world was rebuilt mid-run is now named by every later cleanup pass instead of only in
+  that moment's log.
+- The platform's review of a Build from scratch design can send the person's changes with their approval. The design question offers `design_edits` (the proposal's digest, the editable sections and a 2000 character rule limit); an approve answer carrying `design_edits` removes or rewords items by section and index, applied in full or refused in full on a stale digest or a bad change. The builder is told what was removed or reworded and to drop what depended on it, the summary included. On a design built from reviewed sources, a rule or record an approved source case rests on cannot be removed or reworded (`design_edit_source_locked`): it changes in the source review. When changes are refused, the `question_answered` event carries `design_edits_refused` (`code` and `message`) so the platform can tell the person why. Plain answers behave as before.
+- A row counts as written before the run only when it is an actor's, keyed `<trial>:<actor>:h<n>` with that
+  actor's own id. Before, any row whose idempotency key ended in `:h` and a number did, so an agent that sent such
+  a key in its `Idempotency-Key` header had those writes left out of its checks, duplicate commits, its line of
+  changes and actors' triggers. `is_pre_run` (in `fi.alk.harness.world_door`, and re-exported from
+  `fi.alk.harness.actors`) now takes the action-log row, with its `actor_id` and `idempotency_key`, not the key.
+- In cloud chat simulations, the agent's own earlier replies reach it as `assistant` messages again. From the
+  second turn on, every message in `AgentInput.messages` had the role `user`, so wrappers that forward the
+  history sent the model a conversation with no assistant turns, and that conversation was the one graded.
+  A turn where the simulated customer said nothing now ends the call with a status ("completed" after at
+  least one answer, else "failed") instead of leaving it ongoing until the platform timed it out.
+- Each trial now reads only its own tool calls from the agent's tool-call trace, also when per-user isolation keeps
+  the harness from removing that trace between trials. Before, every trial after the first in a world read the
+  earlier trials' calls too, counted them against its own door rows, and was graded unmeasured.
+- The contract's `model` takes a `setting`: the environment variable the code reads the model from
+  (`OPENAI_MODEL` in `os.getenv("OPENAI_MODEL", "gpt-4o")` or `process.env.OPENAI_MODEL ?? "gpt-4o"`),
+  with `name` then only the default written for it. The save checks that the cited statement reads
+  the setting and that the name is its default, in any language, and refuses a setting or a name
+  shaped like a credential. A name given alone that is a model setting's default is refused once,
+  asking for the setting. The stored agent document carries the setting as
+  `extension.model_source` (`setting`, `path`, `line`), so the platform can say where the model is
+  set instead of showing the default as the model in use. A model with no setting is stored as
+  before, with the same setup hash.
+- The model check no longer takes a plain word a Python call gives to `metavar=` for an environment
+  variable: the default of `p.add_argument("--model", metavar="MODEL", default="gpt-4o")` is recorded
+  as the model, with no setting.
 - A voice agent's built-in suite evals now send `agent_prompt` only when the contract save copied the
   agent's instructions whole (the new `system_prompt_copied`): the lines the reading named in the
   source, as written, or a provider agent's whole prompt from its own definition. The provider's

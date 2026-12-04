@@ -10,8 +10,10 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from http.client import HTTPException
 from typing import Any, Literal
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
@@ -34,6 +36,14 @@ from .provider_lifecycle import (
 
 class ProviderImportError(RuntimeError):
     """The provider definition could not be copied without guessing."""
+
+
+class ProviderCleanupIncomplete(ProviderImportError):
+    """Cleanup tried every owned resource, and ``remaining`` are the ones still not deleted."""
+
+    def __init__(self, message: str, remaining: list[ProviderResource]) -> None:
+        super().__init__(message)
+        self.remaining = remaining
 
 
 class ProviderImportSpec(BaseModel):
@@ -377,7 +387,12 @@ def inspect_provider_target(
 
 
 def _request_json(
-    method: str, url: str, api_key: str, body: Mapping[str, Any] | None
+    method: str,
+    url: str,
+    api_key: str,
+    body: Mapping[str, Any] | None,
+    *,
+    timeout: float = 30,
 ) -> dict[str, Any]:
     data = None if body is None else json.dumps(body).encode("utf-8")
     request = Request(
@@ -395,7 +410,7 @@ def _request_json(
         },
     )
     try:
-        with urlopen(request, timeout=30) as response:  # noqa: S310 - fixed provider hosts
+        with urlopen(request, timeout=timeout) as response:  # noqa: S310 - fixed provider hosts
             raw = response.read()
     except HTTPError as exc:
         # Provider APIs commonly return a safe machine-readable explanation (for
@@ -411,7 +426,10 @@ def _request_json(
         raise ProviderImportError(
             f"provider_api_error: {method} returned HTTP {exc.code}{suffix}"
         ) from exc
-    except (URLError, TimeoutError) as exc:
+    except (URLError, OSError, HTTPException) as exc:
+        # urllib wraps only errors raised while sending in URLError: a connection the provider
+        # drops while answering arrives as itself (RemoteDisconnected, ConnectionResetError,
+        # IncompleteRead), and is as unavailable as a timeout.
         raise ProviderImportError(
             f"provider_api_unavailable: {method} {type(exc).__name__}"
         ) from exc
@@ -1316,13 +1334,67 @@ def clone_provider_target(
     )
 
 
+# Waits before the second and third try of a cleanup DELETE that failed for a reason that can
+# pass (rate limit, provider 5xx, timeout, connection error).
+_CLEANUP_RETRY_DELAYS_SECONDS = (1.0, 2.0)
+# The status `_request_json` puts at the start of a provider's error answer. Read only there:
+# the rest of the message is up to 512 bytes of the provider's own body, which can say anything.
+_PROVIDER_HTTP_STATUS = re.compile(r"provider_api_error: \w+ returned HTTP (\d{3})\b")
+# A cleanup DELETE waits less than an import request: cleanup runs inside the run's flush window.
+_CLEANUP_REQUEST_TIMEOUT_SECONDS = 10.0
+_NOT_TRIED_BEFORE_DEADLINE = "not tried before the cleanup deadline"
+
+
+def _cleanup_request_json(
+    method: str, url: str, api_key: str, body: Mapping[str, Any] | None
+) -> dict[str, Any]:
+    return _request_json(
+        method, url, api_key, body, timeout=_CLEANUP_REQUEST_TIMEOUT_SECONDS
+    )
+
+
+def _provider_http_status(message: str) -> int | None:
+    matched = _PROVIDER_HTTP_STATUS.match(message)
+    return int(matched.group(1)) if matched else None
+
+
+def _transient_cleanup_error(message: str) -> bool:
+    if message.startswith("provider_api_unavailable:"):
+        return True
+    status = _provider_http_status(message)
+    return status is not None and (status == 429 or 500 <= status <= 599)
+
+
+def _cleanup_path(spec: ProviderImportSpec, resource: ProviderResource) -> str | None:
+    if spec.type is ProviderType.VAPI:
+        return "assistant" if resource.kind == "assistant" else "tool"
+    return {
+        "voice_agent": "delete-agent",
+        "chat_agent": "delete-chat-agent",
+        "retell_llm": "delete-retell-llm",
+        "conversation_flow": "delete-conversation-flow",
+    }.get(resource.kind)
+
+
 def destroy_imported_target(
     spec: ProviderImportSpec,
     *,
     receipt: ProviderProvisionReceipt,
     api_key: str,
-    request: JsonRequest = _request_json,
+    request: JsonRequest = _cleanup_request_json,
+    sleep: Callable[[float], None] = time.sleep,
+    deadline: float | None = None,
+    clock: Callable[[], float] = time.monotonic,
+    retry: bool = True,
 ) -> None:
+    """Delete every owned resource the receipt records.
+
+    A failed delete does not stop the others: every resource is tried once, then a rate
+    limit, provider 5xx, timeout or connection error is tried again after a short wait; a
+    404 counts as deleted. ``retry=False`` tries each resource once only. Once ``deadline``
+    (a ``clock`` reading) is reached no further delete is sent and no wait is started.
+    When any resource is still there at the end, ``ProviderCleanupIncomplete`` names them.
+    """
     base = (
         spec.api_base_url
         or (
@@ -1332,47 +1404,73 @@ def destroy_imported_target(
         )
     ).rstrip("/")
     # Reverse dependency order: target first, then tools/response engine.
+    targets: list[tuple[ProviderResource, str]] = []
     for resource in reversed(receipt.resources):
         if not resource.owned:
             continue
-        if spec.type is ProviderType.VAPI:
-            path = "assistant" if resource.kind == "assistant" else "tool"
+        path = _cleanup_path(spec, resource)
+        if path is not None:
+            targets.append((resource, f"{base}/{path}/{resource.id}"))
+    errors: dict[int, str] = {}
+    pending = targets
+    delays = _CLEANUP_RETRY_DELAYS_SECONDS if retry else ()
+    for delay in (None, *delays):
+        if not pending:
+            break
+        if delay is not None:
+            if deadline is not None and clock() + delay >= deadline:
+                # Each one left already has its error recorded.
+                break
+            sleep(delay)
+        again: list[tuple[ProviderResource, str]] = []
+        for resource, url in pending:
+            if deadline is not None and clock() >= deadline:
+                errors.setdefault(id(resource), _NOT_TRIED_BEFORE_DEADLINE)
+                continue
             try:
-                request("DELETE", f"{base}/{path}/{resource.id}", api_key, None)
+                request("DELETE", url, api_key, None)
             except ProviderImportError as exc:
-                if "HTTP 404" not in str(exc):
-                    raise
-        elif resource.kind in {"voice_agent", "chat_agent"}:
-            delete_path = (
-                "delete-chat-agent" if resource.kind == "chat_agent" else "delete-agent"
-            )
-            try:
-                request("DELETE", f"{base}/{delete_path}/{resource.id}", api_key, None)
-            except ProviderImportError as exc:
-                if "HTTP 404" not in str(exc):
-                    raise
-        elif resource.kind == "retell_llm":
-            try:
-                request(
-                    "DELETE", f"{base}/delete-retell-llm/{resource.id}", api_key, None
+                message = str(exc)
+                if _provider_http_status(message) == 404:
+                    errors.pop(id(resource), None)
+                    continue
+                transient = _transient_cleanup_error(message)
+            except Exception as exc:  # noqa: BLE001 - one failed delete never stops the others
+                transient = isinstance(exc, (OSError, HTTPException))
+                message = (
+                    f"provider_api_unavailable: DELETE {type(exc).__name__}"
+                    if transient
+                    else f"provider_cleanup_error: DELETE {type(exc).__name__}"
                 )
-            except ProviderImportError as exc:
-                if "HTTP 404" not in str(exc):
-                    raise
-        elif resource.kind == "conversation_flow":
-            try:
-                request(
-                    "DELETE",
-                    f"{base}/delete-conversation-flow/{resource.id}",
-                    api_key,
-                    None,
-                )
-            except ProviderImportError as exc:
-                if "HTTP 404" not in str(exc):
-                    raise
+            else:
+                errors.pop(id(resource), None)
+                continue
+            errors[id(resource)] = message
+            if transient:
+                again.append((resource, url))
+        pending = again
+    failed = [
+        (resource, errors[id(resource)])
+        for resource, _url in targets
+        if id(resource) in errors
+    ]
+    if failed:
+        failed_ids = {id(resource) for resource, _message in failed}
+        remaining = [
+            resource for resource in receipt.resources if id(resource) in failed_ids
+        ]
+        details = "; ".join(
+            f"{resource.kind} {resource.id} ({message})" for resource, message in failed
+        )
+        raise ProviderCleanupIncomplete(
+            f"provider_cleanup_incomplete: {len(failed)} provider resource(s) were not "
+            f"deleted: {details}",
+            remaining,
+        )
 
 
 __all__ = [
+    "ProviderCleanupIncomplete",
     "ProviderImportError",
     "ProviderImportSpec",
     "ToolAdmission",

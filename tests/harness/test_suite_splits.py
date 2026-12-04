@@ -202,13 +202,16 @@ def test_load_refuses_a_sealed_split_it_cannot_trust(built, tmp_path, content, c
     assert refused.value.code == code
 
 
-def test_a_release_sealed_before_splits_loads_and_the_sdk_computes_its_split(built, tmp_path):
+def test_a_release_sealed_before_splits_loads_but_declares_no_split(built, tmp_path):
+    """A split is read, and decided only when a root suite is sealed: never computed after."""
     suite = tmp_path / "suite"
     shutil.copytree(built / "suite", suite)
     (suite / SPLITS).unlink()
     _remanifest(suite)
     load_suite_release(suite)
-    assert split_suite(suite) == _declared(built / "suite")  # what sealing it again would write
+    with pytest.raises(ReleaseError) as refused:
+        split_suite(suite)
+    assert refused.value.code == "suite_splits_unknown"
 
 
 def test_an_ungraded_scenario_keeps_its_entry_but_has_no_split(built, tmp_path):
@@ -230,8 +233,9 @@ def test_tampered_suite_is_refused(built, tmp_path):
     raw = json.loads((suite / SPLITS).read_text())
     key = next(k for k, v in raw["splits"].items() if v == "test")
     (suite / SPLITS).write_text(json.dumps({**raw, "splits": {**raw["splits"], key: "train"}}))
-    with pytest.raises(ReleaseError):
+    with pytest.raises(ReleaseError) as refused:
         split_suite(suite)
+    assert refused.value.code == "release_file_changed"
 
 
 def test_empty_use_case_is_pooled_like_platform(built, tmp_path):
@@ -306,14 +310,16 @@ def test_a_child_that_changes_its_parents_split_is_refused(built, tmp_path):
     assert refused.value.code == "suite_splits_changed"
 
 
-def test_a_child_of_a_release_sealed_before_splits_pins_its_computed_split(built, tmp_path):
+def test_a_child_of_a_release_sealed_before_splits_gets_no_split(built, tmp_path):
+    """Nothing is computed for the parent, so the child carries no file and Platform seats it."""
     parent = tmp_path / "parent"
     shutil.copytree(built / "suite", parent)
     (parent / SPLITS).unlink()
     _remanifest(parent)
     child, entries = _child(built, tmp_path, parent)
     _reseal(built, child, scenarios=entries, parent_root=parent)
-    assert _declared(child) == split_suite(parent) == _declared(built / "suite")
+    assert not (child / SPLITS).exists()
+    load_suite_release(child)
 
 
 def test_a_copy_sealed_before_splits_has_no_split_and_its_child_gets_none(built, tmp_path):
@@ -324,7 +330,7 @@ def test_a_copy_sealed_before_splits_has_no_split_and_its_child_gets_none(built,
     _remanifest(child)
     load_suite_release(child)
     with pytest.raises(ReleaseError) as refused:
-        split_suite(child)  # the rule over the copy's roster is not its root's split
+        split_suite(child)  # no file: a split is decided only at seal time
     assert refused.value.code == "suite_splits_unknown"
     grandchild, entries = _child(built, tmp_path / "b", child, custom=False)
     _reseal(built, grandchild, scenarios=entries, parent_root=child)

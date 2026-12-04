@@ -111,6 +111,14 @@ FIXTURE_SHAPES = [  # (name, size, n_cats, single, assigned_frac)
     ("blank categories only", 30, 0, 0, 0), ("grown suite, half assigned", 100, 6, 2, 0.5),
     ("grown suite, mostly assigned", 100, 6, 2, 0.9), ("everything assigned", 80, 5, 0, 1.0),
     ("shrunk below share", 40, 4, 0, 0.9, 0.6),
+    # Growth and shrink with earlier assignments: what a re-seal of an edited suite sees.
+    ("grown past the floor, mostly assigned", 61, 4, 0, 0.85),
+    ("grown across 300, mostly assigned", 310, 8, 0, 0.9),
+    ("grown, few assigned", 200, 8, 2, 0.2),
+    ("grown with new single-task categories", 60, 4, 10, 0.5),
+    ("shrunk to the floor, test-heavy assignments", 60, 4, 0, 0.9, 0.8),
+    ("shrunk below 300, test-heavy assignments", 290, 8, 0, 0.95, 0.5),
+    ("shrunk to a handful, all assigned", 8, 2, 0, 1.0, 0.5),
 ]
 
 
