@@ -46,6 +46,7 @@ from .chat_call_runner import (
     tool_world,
     _within_stop_bound,
 )
+from .chat_turns import create_chat_turn_emitter
 from .contract import AgentContract
 from fi.simulate.runtime.failures import (
     PROVIDER_THROTTLE_STATUS_CODES,
@@ -457,9 +458,23 @@ class RetellChatCallRunner:
         started = datetime.now(timezone.utc)
         transcript: Transcript | None = None
         failure: CallAborted | None = None
+        turn_emitter = create_chat_turn_emitter(
+            self._context,
+            scenario_key=scenario.scenario_key,
+            agent_name=(self._contract.agent or "").strip() or "agent",
+            world_calls=getattr(target_world, "calls", None),
+        )
         try:
             transcript = await _drive_conversation(
-                target, conversation_scenario, self._contract, self._context.bundle_dir
+                target,
+                conversation_scenario,
+                self._contract,
+                self._context.bundle_dir,
+                **(
+                    {"on_exchange": turn_emitter.on_exchange}
+                    if turn_emitter is not None
+                    else {}
+                ),
             )
         except CallAborted as exc:
             if isinstance(exc, ProviderRateLimitedError):
@@ -507,7 +522,11 @@ class RetellChatCallRunner:
         finally:
             sealing.set()
             try:
-                await _within_stop_bound(self._context.stop_requested, wrapper.aclose())
+                try:
+                    await _within_stop_bound(self._context.stop_requested, wrapper.aclose())
+                finally:
+                    if turn_emitter is not None:
+                        await turn_emitter.drain()
             finally:
                 await _record_text_usage(
                     self._context.usage_reporter,

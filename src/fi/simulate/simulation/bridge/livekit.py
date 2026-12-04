@@ -51,6 +51,10 @@ class LiveKitAudioBridge:
     def call_id(self) -> str | None:
         return self._connector.call_id
 
+    @property
+    def listen_url(self) -> str | None:
+        return getattr(self._connector, "listen_url", None)
+
     async def connect(self) -> None:
         loop = asyncio.get_running_loop()
         self._track_future = loop.create_future()

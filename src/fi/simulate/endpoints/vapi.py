@@ -15,7 +15,7 @@ import os
 import re
 import uuid
 from collections.abc import AsyncIterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import urlsplit
@@ -75,10 +75,35 @@ async def _raise_vapi_status(response: httpx.Response) -> None:
         raise err from exc
 
 
+_MAX_LISTEN_URL_LENGTH = 2048
+
+
+def _valid_listen_url(raw: object) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    candidate = raw.strip()
+    if (
+        not candidate
+        or len(candidate) > _MAX_LISTEN_URL_LENGTH
+        or any(char.isspace() for char in candidate)
+    ):
+        return None
+    try:
+        parsed = urlsplit(candidate)
+        hostname = parsed.hostname
+        _ = parsed.port
+    except ValueError:
+        return None
+    if parsed.scheme not in ("ws", "wss") or not parsed.netloc or not hostname:
+        return None
+    return candidate
+
+
 @dataclass(frozen=True)
 class VapiCall:
     call_id: str
     status: str | None
+    listen_url: str | None = field(default=None, repr=False)
 
 
 class VapiCallOriginator:
@@ -176,6 +201,7 @@ class VapiCallOriginator:
                 "name": self._call_marker,
                 "assistantOverrides": {
                     "monitorPlan": {
+                        "listenEnabled": True,
                         "controlEnabled": True,
                         "controlAuthenticationEnabled": bool(self._public_api_key),
                     }
@@ -189,9 +215,14 @@ class VapiCallOriginator:
         if not isinstance(call_id, str) or not call_id.strip():
             raise ValueError("vapi_call_response_missing_id")
         status = payload.get("status") if isinstance(payload, dict) else None
+        monitor = payload.get("monitor") if isinstance(payload, dict) else None
+        raw_listen_url = (
+            monitor.get("listenUrl") if isinstance(monitor, dict) else None
+        )
         return VapiCall(
             call_id=call_id,
             status=str(status) if status is not None else None,
+            listen_url=_valid_listen_url(raw_listen_url),
         )
 
     async def stop(self, call_id: str) -> None:

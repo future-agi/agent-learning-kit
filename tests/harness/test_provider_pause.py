@@ -237,6 +237,12 @@ class _RecordingOutbound:
             )
         )
 
+    async def scenario_grading(self, *, scenario_key: str) -> None:
+        self.events.append(("scenario_grading", {"scenario_key": scenario_key}))
+
+    async def scenario_turn(self, payload: dict[str, Any]) -> None:
+        self.events.append(("scenario_turn", dict(payload)))
+
     async def scenario_retried(
         self, *, scenario_key: str, from_world: int, to_world: int, cause: str
     ) -> None:

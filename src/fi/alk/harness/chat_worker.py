@@ -4,12 +4,16 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import json
 import logging
 import os
+import select
 import socket
 import sys
-from collections.abc import Callable
+import threading
+import time
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
@@ -39,13 +43,22 @@ from .hosted_scheduler import (
 )
 from .isolated_process import (
     CHANNEL_FD_ENV,
+    MAX_CHANNEL_MESSAGE_BYTES,
     IsolatedWorkerError,
-    WorkerChannelClient,
+    encode_message,
+    receive_message,
     run_json_worker,
     run_worker,
+    send_message,
     stop_requested,
 )
-from .outbound import ArtifactKind
+from .outbound import (
+    SCENARIO_TURN_MAX_TOOL_CALLS,
+    SCENARIO_TURN_PARTICIPANT_MAX_CHARS,
+    ArtifactKind,
+    ScenarioTurnRole,
+    _LOG_TRUNCATION_MARKER,
+)
 from .privilege import IsolationMode, isolation_mode
 from .process_runtime import EnvironmentRuntime, _allowlisted_ambient_env
 from .usage import simulator_funding
@@ -86,7 +99,6 @@ _CHAT_ENV = frozenset(
 )
 
 
-logger = logging.getLogger(__name__)
 _PROVIDER_THROTTLED_SEND_SECONDS = 10.0
 
 
@@ -145,6 +157,491 @@ def _valid_rate_limit_payload(raw: Any) -> tuple[str, int, int] | None:
     ):
         return provider.strip().lower(), status_code, retry_after_s
     return None
+
+
+_SCENARIO_TURN_DRAIN_SECONDS = 5.0
+_CHAT_TURN_IPC_TIMEOUT_SECONDS = 7.0
+
+
+class _ScenarioTurnBridge:
+    """Non-blocking parent-side receiver for isolated chat worker turns.
+
+    `isolated_process._serve` invokes `serve()` on the default thread executor.
+    Handing off payloads with `call_soon_threadsafe` avoids holding an executor
+    thread while waiting on `scenario_turn` (which itself spools via `to_thread`),
+    eliminating nested-executor stalls under parallel isolated chat trials.
+    """
+
+    def __init__(
+        self,
+        scenario_turn: Callable[[Mapping[str, Any]], Awaitable[None]],
+        scenario_key: str,
+        loop: asyncio.AbstractEventLoop,
+        *,
+        drain_timeout_seconds: float = _SCENARIO_TURN_DRAIN_SECONDS,
+    ) -> None:
+        self._scenario_turn = scenario_turn
+        self._scenario_key = scenario_key
+        self._loop = loop
+        self._drain_timeout_seconds = drain_timeout_seconds
+        self._queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+        self._worker: asyncio.Task[None] | None = None
+        self._closed = False
+
+    def _enqueue_on_loop(self, payload: dict[str, Any]) -> None:
+        if self._closed:
+            return
+        self._queue.put_nowait(payload)
+        if self._worker is None or self._worker.done():
+            self._worker = self._loop.create_task(self._drain_loop())
+
+    async def _drain_loop(self) -> None:
+        while True:
+            payload = await self._queue.get()
+            if payload is None:
+                return
+            try:
+                await self._scenario_turn(payload)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - best-effort telemetry, never fails the call
+                logger.warning(
+                    "scenario_turn_not_sent scenario=%s: %s",
+                    self._scenario_key,
+                    type(exc).__name__,
+                )
+
+    def serve(self, request: dict[str, Any]) -> dict[str, Any]:
+        seq = request.get("seq")
+        reply: dict[str, Any] = {"seq": seq} if isinstance(seq, int) else {}
+        payload = request.get("payload")
+        if request.get("op") != "scenario_turn" or not isinstance(payload, dict):
+            return reply
+        # Pin scenario_key in the parent so a worker cannot emit turns for another trial.
+        bound_payload = {**payload, "scenario_key": self._scenario_key}
+        try:
+            self._loop.call_soon_threadsafe(self._enqueue_on_loop, bound_payload)
+        except RuntimeError:
+            return reply
+        return reply
+
+    async def drain(self) -> None:
+        current = asyncio.current_task()
+        if current is not None and getattr(current, "cancelling", lambda: 0)() > 0:
+            self._closed = True
+            if self._worker is not None and not self._worker.done():
+                self._worker.cancel()
+                with contextlib.suppress(BaseException):
+                    await self._worker
+            return
+        # Flush any `call_soon_threadsafe` enqueues scheduled just before the channel closed.
+        await asyncio.sleep(0)
+        self._closed = True
+        if self._worker is None or self._worker.done():
+            return
+        self._queue.put_nowait(None)
+        try:
+            await asyncio.wait_for(self._worker, timeout=self._drain_timeout_seconds)
+        except asyncio.CancelledError:
+            if not self._worker.done():
+                self._worker.cancel()
+                with contextlib.suppress(BaseException):
+                    await self._worker
+            raise
+        except Exception as exc:  # noqa: BLE001 - best-effort drain never fails a trial
+            if not self._worker.done():
+                self._worker.cancel()
+                with contextlib.suppress(BaseException):
+                    await self._worker
+            logger.warning(
+                "scenario_turn_bridge_drain_failed scenario=%s: %s",
+                self._scenario_key,
+                type(exc).__name__,
+            )
+
+
+_VALID_TURN_ROLES = frozenset(role.value for role in ScenarioTurnRole)
+_TOOL_CALL_ID_MAX_CHARS = 128
+_TOOL_CALL_NAME_MAX_CHARS = 255
+
+
+def _encode_turn_frame(seq: int, payload: Mapping[str, Any]) -> bytes:
+    return encode_message({"op": "scenario_turn", "seq": seq, "payload": dict(payload)})
+
+
+def _json_str_bytes(value: str) -> int:
+    return len(json.dumps(value))
+
+
+def _fallback_participant(payload: Mapping[str, Any]) -> str:
+    role = payload.get("role")
+    if isinstance(role, str) and role in _VALID_TURN_ROLES:
+        return role
+    return ""
+
+
+def _safe_turn_index(payload: Mapping[str, Any]) -> int:
+    turn = payload.get("turn")
+    if isinstance(turn, int) and not isinstance(turn, bool) and turn >= 0:
+        return turn
+    return 0
+
+
+def _replace_oversized_metadata(
+    bounded: dict[str, Any],
+    tool_calls: list[Any],
+    *,
+    top_budget: int,
+    call_id_budget: int,
+    call_name_budget: int,
+) -> bool:
+    changed = False
+    participant = bounded.get("participant")
+    if isinstance(participant, str) and _json_str_bytes(participant) > top_budget:
+        bounded["participant"] = _fallback_participant(bounded)
+        changed = True
+    handoff = bounded.get("handoff")
+    if isinstance(handoff, Mapping):
+        updated_handoff = dict(handoff)
+        handoff_changed = False
+        for key in ("from", "to"):
+            party = updated_handoff.get(key)
+            if isinstance(party, str) and _json_str_bytes(party) > top_budget:
+                updated_handoff[key] = "unknown"
+                handoff_changed = True
+        if handoff_changed:
+            bounded["handoff"] = updated_handoff
+            changed = True
+    turn_index = _safe_turn_index(bounded)
+    for index, entry in enumerate(tool_calls):
+        if not isinstance(entry, dict):
+            continue
+        call_id = entry.get("id")
+        if isinstance(call_id, str) and _json_str_bytes(call_id) > call_id_budget:
+            fallback_id = f"call-{turn_index}-{index}"
+            entry["id"] = (
+                fallback_id
+                if len(fallback_id) <= _TOOL_CALL_ID_MAX_CHARS
+                else f"call-{index}"
+            )
+            changed = True
+        name = entry.get("name")
+        if isinstance(name, str) and _json_str_bytes(name) > call_name_budget:
+            entry["name"] = "tool"
+            changed = True
+    return changed
+
+
+def _shrink_oversized_turn_payload(
+    seq: int, payload: Mapping[str, Any], *, max_bytes: int
+) -> bytes | None:
+    """Fit an oversized turn into `max_bytes` using wholesale replacements only.
+
+    Never slices unredacted strings mid-value so arbitrary-length parent-only secrets
+    can never leak a prefix across an IPC boundary.
+    """
+    bounded: dict[str, Any] = dict(payload)
+    bounded["truncated"] = True
+    raw_tool_calls = bounded.get("tool_calls")
+    if isinstance(raw_tool_calls, list):
+        sliced_list = len(raw_tool_calls) > SCENARIO_TURN_MAX_TOOL_CALLS
+        tool_calls: list[Any] = [
+            dict(entry) if isinstance(entry, Mapping) else entry
+            for entry in raw_tool_calls[:SCENARIO_TURN_MAX_TOOL_CALLS]
+        ]
+        bounded["tool_calls"] = tool_calls
+        if sliced_list:
+            encoded = _encode_turn_frame(seq, bounded)
+            if len(encoded) <= max_bytes:
+                return encoded
+    else:
+        tool_calls = []
+
+    if tool_calls:
+        per_preview_budget = max(256, max_bytes // (4 * len(tool_calls)))
+        changed = False
+        for entry in tool_calls:
+            if not isinstance(entry, dict):
+                continue
+            for key in ("args_preview", "result_preview"):
+                raw_preview = entry.get(key)
+                if (
+                    isinstance(raw_preview, str)
+                    and raw_preview
+                    and _json_str_bytes(raw_preview) > per_preview_budget
+                ):
+                    entry[key] = _LOG_TRUNCATION_MARKER
+                    changed = True
+        if changed:
+            encoded = _encode_turn_frame(seq, bounded)
+            if len(encoded) <= max_bytes:
+                return encoded
+
+    per_call_meta_budget = max(512, max_bytes // (8 * max(len(tool_calls), 1)))
+    if _replace_oversized_metadata(
+        bounded,
+        tool_calls,
+        top_budget=max(512, max_bytes // 16),
+        call_id_budget=per_call_meta_budget,
+        call_name_budget=per_call_meta_budget,
+    ):
+        encoded = _encode_turn_frame(seq, bounded)
+        if len(encoded) <= max_bytes:
+            return encoded
+
+    text = bounded.get("text")
+    text_budget = max(1024, max_bytes // 4)
+    if isinstance(text, str) and text and _json_str_bytes(text) > text_budget:
+        bounded["text"] = _LOG_TRUNCATION_MARKER
+        encoded = _encode_turn_frame(seq, bounded)
+        if len(encoded) <= max_bytes:
+            return encoded
+
+    if tool_calls:
+        changed = False
+        for entry in tool_calls:
+            if not isinstance(entry, dict):
+                continue
+            for key in ("args_preview", "result_preview"):
+                raw_preview = entry.get(key)
+                if (
+                    isinstance(raw_preview, str)
+                    and raw_preview
+                    and raw_preview != _LOG_TRUNCATION_MARKER
+                ):
+                    entry[key] = _LOG_TRUNCATION_MARKER
+                    changed = True
+        if changed:
+            encoded = _encode_turn_frame(seq, bounded)
+            if len(encoded) <= max_bytes:
+                return encoded
+
+    text = bounded.get("text")
+    if isinstance(text, str) and text and text != _LOG_TRUNCATION_MARKER:
+        bounded["text"] = _LOG_TRUNCATION_MARKER
+        encoded = _encode_turn_frame(seq, bounded)
+        if len(encoded) <= max_bytes:
+            return encoded
+
+    if _replace_oversized_metadata(
+        bounded,
+        tool_calls,
+        top_budget=SCENARIO_TURN_PARTICIPANT_MAX_CHARS,
+        call_id_budget=_TOOL_CALL_ID_MAX_CHARS,
+        call_name_budget=_TOOL_CALL_NAME_MAX_CHARS,
+    ):
+        encoded = _encode_turn_frame(seq, bounded)
+        if len(encoded) <= max_bytes:
+            return encoded
+
+    if tool_calls:
+        for entry in tool_calls:
+            if not isinstance(entry, dict):
+                continue
+            for key in ("args_preview", "result_preview"):
+                if isinstance(entry.get(key), str):
+                    entry[key] = ""
+        encoded = _encode_turn_frame(seq, bounded)
+        if len(encoded) <= max_bytes:
+            return encoded
+
+        low, high = 0, len(tool_calls)
+        best_encoded: bytes | None = None
+        best_prefix: list[Any] = []
+        while low <= high:
+            mid = (low + high) // 2
+            candidate_calls = tool_calls[:mid]
+            candidate_encoded = _encode_turn_frame(
+                seq, {**bounded, "tool_calls": candidate_calls}
+            )
+            if len(candidate_encoded) <= max_bytes:
+                best_prefix = candidate_calls
+                best_encoded = candidate_encoded
+                low = mid + 1
+            else:
+                high = mid - 1
+        bounded["tool_calls"] = best_prefix
+        if best_encoded is not None:
+            return best_encoded
+
+    if isinstance(bounded.get("text"), str) and bounded["text"]:
+        bounded["text"] = ""
+    if isinstance(bounded.get("participant"), str):
+        bounded["participant"] = _fallback_participant(bounded)
+    if isinstance(bounded.get("handoff"), Mapping):
+        bounded["handoff"] = {"from": "unknown", "to": "unknown"}
+    if isinstance(bounded.get("scenario_key"), str):
+        bounded["scenario_key"] = ""
+    encoded = _encode_turn_frame(seq, bounded)
+    if len(encoded) <= max_bytes:
+        return encoded
+    return None
+
+
+def _fit_turn_payload_for_ipc(
+    seq: int,
+    payload: Mapping[str, Any],
+    *,
+    max_bytes: int = MAX_CHANNEL_MESSAGE_BYTES,
+) -> bytes | None:
+    encoded = _encode_turn_frame(seq, payload)
+    if len(encoded) <= max_bytes:
+        return encoded
+    original_bytes = len(encoded)
+    fitted = _shrink_oversized_turn_payload(seq, payload, max_bytes=max_bytes)
+    if fitted is None:
+        logger.warning("chat_worker_turn_payload_too_large bytes=%s", original_bytes)
+        return None
+    logger.warning(
+        "chat_worker_turn_payload_truncated_for_ipc original_bytes=%s fitted_bytes=%s",
+        original_bytes,
+        len(fitted),
+    )
+    return fitted
+
+
+class _ChatTurnAnnouncer:
+    """Forwards `scenario_turn` payloads from an isolated chat worker to its parent."""
+
+    def __init__(
+        self, fd: int, *, timeout_seconds: float = _CHAT_TURN_IPC_TIMEOUT_SECONDS
+    ) -> None:
+        self._channel = socket.socket(fileno=fd)
+        self._channel.settimeout(timeout_seconds)
+        self._timeout_seconds = timeout_seconds
+        self._lock = threading.Lock()
+        self._next_seq = 0
+        self._broken = False
+
+    def _wait_for_ack(self, expected_seq: int) -> None:
+        deadline = time.monotonic() + self._timeout_seconds
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                logger.warning("chat_worker_turn_ack_timeout seq=%s", expected_seq)
+                return
+            readable, _, _ = select.select([self._channel], [], [], remaining)
+            if not readable:
+                logger.warning("chat_worker_turn_ack_timeout seq=%s", expected_seq)
+                return
+            reply = receive_message(self._channel, limit=MAX_CHANNEL_MESSAGE_BYTES)
+            reply_seq = reply.get("seq")
+            if not isinstance(reply_seq, int) or reply_seq >= expected_seq:
+                return
+
+    def _send_sync(self, payload: Mapping[str, Any]) -> None:
+        with self._lock:
+            if self._broken:
+                return
+            seq = self._next_seq
+            self._next_seq += 1
+            try:
+                encoded = _fit_turn_payload_for_ipc(
+                    seq, payload, max_bytes=MAX_CHANNEL_MESSAGE_BYTES
+                )
+            except Exception as exc:  # noqa: BLE001 - best-effort telemetry, never fails the call
+                logger.warning(
+                    "chat_worker_turn_encode_failed: %s", type(exc).__name__
+                )
+                return
+            if encoded is None:
+                return
+            try:
+                send_message(self._channel, encoded)
+                self._wait_for_ack(seq)
+            except Exception as exc:  # noqa: BLE001 - best-effort telemetry, never fails the call
+                self._broken = True
+                logger.warning(
+                    "chat_worker_turn_channel_failed: %s", type(exc).__name__
+                )
+
+    async def __call__(self, payload: Mapping[str, Any]) -> None:
+        if self._broken:
+            return
+        loop = asyncio.get_running_loop()
+        answered: asyncio.Future[None] = loop.create_future()
+
+        def settle() -> None:
+            if not answered.done():
+                answered.set_result(None)
+
+        def run() -> None:
+            try:
+                self._send_sync(payload)
+            finally:
+                with contextlib.suppress(RuntimeError):
+                    loop.call_soon_threadsafe(settle)
+
+        threading.Thread(target=run, name="chat-turn-announcer", daemon=True).start()
+        await answered
+
+    def _send_provider_throttled_sync(
+        self, provider: str, status_code: int, retry_after_s: int
+    ) -> None:
+        with self._lock:
+            if self._broken:
+                return
+            try:
+                encoded = encode_message(
+                    {
+                        "op": "provider_throttled",
+                        "provider": provider,
+                        "status_code": status_code,
+                        "retry_after_s": retry_after_s,
+                    }
+                )
+                send_message(self._channel, encoded)
+                deadline = time.monotonic() + self._timeout_seconds
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return
+                    readable, _, _ = select.select([self._channel], [], [], remaining)
+                    if not readable:
+                        return
+                    reply = receive_message(
+                        self._channel, limit=MAX_CHANNEL_MESSAGE_BYTES
+                    )
+                    if not isinstance(reply.get("seq"), int):
+                        return
+            except Exception as exc:  # noqa: BLE001 - best-effort early signal
+                self._broken = True
+                logger.warning(
+                    "chat_worker_throttle_channel_failed: %s", type(exc).__name__
+                )
+
+    async def send_provider_throttled(
+        self, provider: str, status_code: int, retry_after_s: int
+    ) -> None:
+        if self._broken:
+            return
+        loop = asyncio.get_running_loop()
+        answered: asyncio.Future[None] = loop.create_future()
+
+        def settle() -> None:
+            if not answered.done():
+                answered.set_result(None)
+
+        def run() -> None:
+            try:
+                self._send_provider_throttled_sync(provider, status_code, retry_after_s)
+            finally:
+                with contextlib.suppress(RuntimeError):
+                    loop.call_soon_threadsafe(settle)
+
+        threading.Thread(
+            target=run, name="chat-throttle-announcer", daemon=True
+        ).start()
+        await answered
+
+    def close(self) -> None:
+        self._broken = True
+        with contextlib.suppress(OSError):
+            self._channel.shutdown(socket.SHUT_RDWR)
+        with self._lock:
+            with contextlib.suppress(OSError):
+                self._channel.close()
+
 
 
 class IsolatedChatCallRunner:
@@ -223,9 +720,19 @@ class IsolatedChatCallRunner:
             assert parent_on_throttled is not None
             await parent_on_throttled(provider, status_code, retry_after_s)  # type: ignore[arg-type]
 
+        loop = asyncio.get_running_loop()
         throttle_server = _provider_throttle_server(
             forward_worker_throttle if parent_on_throttled is not None else None,
-            asyncio.get_running_loop(),
+            loop,
+        )
+        turn_bridge = (
+            _ScenarioTurnBridge(
+                context.scenario_turn,
+                scenario.scenario_key,
+                loop,
+            )
+            if context.scenario_turn is not None
+            else None
         )
         try:
             handler_fd = handlers.sock.fileno() if handlers is not None else None
@@ -235,8 +742,18 @@ class IsolatedChatCallRunner:
                 "stop_requested": context.stop_requested,
                 "pass_fds": (handler_fd,) if handler_fd is not None else (),
             }
-            if throttle_server is not None:
+            if throttle_server is not None and turn_bridge is not None:
+
+                def _combined_serve(request: dict[str, Any]) -> dict[str, Any]:
+                    if request.get("op") == "provider_throttled":
+                        return throttle_server(request)
+                    return turn_bridge.serve(request)
+
+                worker_kwargs["serve"] = _combined_serve
+            elif throttle_server is not None:
                 worker_kwargs["serve"] = throttle_server
+            elif turn_bridge is not None:
+                worker_kwargs["serve"] = turn_bridge.serve
             result = await run_json_worker(
                 "fi.alk.harness.chat_worker",
                 {
@@ -271,6 +788,8 @@ class IsolatedChatCallRunner:
             # This side's copy of the socket goes with the child, once the worker is done.
             if handlers is not None:
                 handlers.close()
+            if turn_bridge is not None:
+                await turn_bridge.drain()
         # The worker sealed the call: what follows delivers it, and a stop no longer cuts that.
         call_sealed()
         if "error" in result and not early_throttle_signaled:
@@ -418,27 +937,16 @@ async def main() -> None:
     payload = json.load(sys.stdin)
     collector = _ArtifactCollector()
     usage = _UsageCollector()
-    channel_client: WorkerChannelClient | None = None
+    announcer: _ChatTurnAnnouncer | None = None
     throttle_token = None
-    if channel_fd := os.environ.get(CHANNEL_FD_ENV):
-        channel_client = WorkerChannelClient(int(channel_fd))
-
-        async def announce_throttled(
-            provider: str, status_code: int, retry_after_s: int
-        ) -> None:
-            try:
-                await channel_client.send(
-                    {
-                        "op": "provider_throttled",
-                        "provider": provider,
-                        "status_code": status_code,
-                        "retry_after_s": retry_after_s,
-                    }
-                )
-            except Exception as exc:  # noqa: BLE001 - best-effort early signal
-                logger.warning("chat_worker_throttle_channel_failed: %s", type(exc).__name__)
-
-        throttle_token = bind_provider_throttle_callback(announce_throttled)
+    if channel_fd_raw := os.environ.get(CHANNEL_FD_ENV):
+        try:
+            announcer = _ChatTurnAnnouncer(int(channel_fd_raw))
+            throttle_token = bind_provider_throttle_callback(
+                announcer.send_provider_throttled
+            )
+        except (ValueError, OSError) as exc:
+            logger.warning("chat_worker_turn_channel_unavailable: %s", type(exc).__name__)
     try:
         isolated = payload.get("process_isolation") == IsolationMode.PER_USER.value
         native = (
@@ -471,6 +979,7 @@ async def main() -> None:
             handler_channel=HandlerChannel(socket.socket(fileno=handler_fd))
             if handler_fd is not None
             else None,
+            scenario_turn=announcer,
         )
         runner_type = {
             "retell_chat": RetellChatCallRunner,
@@ -521,8 +1030,8 @@ async def main() -> None:
     finally:
         if throttle_token is not None:
             throttle_token.var.reset(throttle_token)
-        if channel_client is not None:
-            channel_client.close()
+        if announcer is not None:
+            announcer.close()
     result["usage"] = usage.records
     fd = os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "w") as stream:

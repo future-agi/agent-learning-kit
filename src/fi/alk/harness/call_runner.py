@@ -259,6 +259,8 @@ _RUN_SECONDS_PAD_SECONDS = 60.0
 _OUTER_WAIT_FOR_PAD_SECONDS = 60.0
 # How long a placed call waits for the platform to hear its provider id before it goes on anyway.
 _CALL_CONNECTED_SEND_SECONDS = 10.0
+# How long a completed turn waits to be spooled on the parent before the worker continues anyway.
+_SCENARIO_TURN_SEND_SECONDS = 5.0
 
 # Unpinned by any contract and no producer exists yet. Isolated as one
 # constant + two functions (`_clear_tool_trace_calls`, `collect_tool_trace_calls`) so a real
@@ -528,10 +530,17 @@ def _call_connected_server(
     scenario_key: str,
     loop: asyncio.AbstractEventLoop,
     *,
+    call_monitor: Callable[[str, str, str, str | None], Awaitable[None]] | None = None,
+    scenario_turn: Callable[[Mapping[str, Any]], Awaitable[None]] | None = None,
     on_provider_throttled: ProviderThrottleCallback | None = None,
 ) -> Callable[[dict[str, Any]], dict[str, Any]] | None:
-    """Answers the call worker's channel messages (placed call id and early provider throttle)."""
-    if call_connected is None and on_provider_throttled is None:
+    """Answers the call worker's live announcements (provider call id, call monitor, per-turn updates, and early provider throttle)."""
+    if (
+        call_connected is None
+        and call_monitor is None
+        and scenario_turn is None
+        and on_provider_throttled is None
+    ):
         return None
 
     def serve(request: dict[str, Any]) -> dict[str, Any]:
@@ -563,20 +572,71 @@ def _call_connected_server(
                     type(exc).__name__,
                 )
             return {}
-        provider_call_id = request.get("provider_call_id")
-        if (
-            call_connected is None
-            or op != "call_connected"
-            or not isinstance(provider_call_id, str)
-            or not provider_call_id
-        ):
+        if op == "call_connected":
+            provider_call_id = request.get("provider_call_id")
+            if (
+                call_connected is None
+                or not isinstance(provider_call_id, str)
+                or not provider_call_id
+            ):
+                return {}
+            sent = asyncio.run_coroutine_threadsafe(
+                call_connected(scenario_key, provider_call_id), loop
+            )
+            try:
+                sent.result(timeout=_CALL_CONNECTED_SEND_SECONDS)
+            except Exception as exc:  # noqa: BLE001 - best-effort telemetry, never fails the call
+                sent.cancel()
+                logger.warning(
+                    "call_connected_not_sent scenario=%s: %s",
+                    scenario_key,
+                    type(exc).__name__,
+                )
             return {}
-        sent = asyncio.run_coroutine_threadsafe(call_connected(scenario_key, provider_call_id), loop)
-        try:
-            sent.result(timeout=_CALL_CONNECTED_SEND_SECONDS)
-        except Exception as exc:  # noqa: BLE001 - best-effort telemetry, never fails the call
-            sent.cancel()
-            logger.warning("call_connected_not_sent scenario=%s: %s", scenario_key, type(exc).__name__)
+        if op == "call_monitor":
+            provider = request.get("provider")
+            listen_url = request.get("listen_url")
+            expires_at = request.get("expires_at")
+            if (
+                call_monitor is None
+                or not isinstance(provider, str)
+                or not provider
+                or not isinstance(listen_url, str)
+                or not listen_url
+                or (expires_at is not None and not isinstance(expires_at, str))
+            ):
+                return {}
+            sent = asyncio.run_coroutine_threadsafe(
+                call_monitor(scenario_key, provider, listen_url, expires_at), loop
+            )
+            try:
+                sent.result(timeout=_CALL_CONNECTED_SEND_SECONDS)
+            except Exception as exc:  # noqa: BLE001 - best-effort telemetry, never fails the call
+                sent.cancel()
+                logger.warning(
+                    "call_monitor_not_sent scenario=%s: %s",
+                    scenario_key,
+                    type(exc).__name__,
+                )
+            return {}
+        if op == "scenario_turn":
+            turn = request.get("turn")
+            if scenario_turn is None or not isinstance(turn, Mapping):
+                return {}
+            turn_payload = {**dict(turn), "scenario_key": scenario_key}
+            sent = asyncio.run_coroutine_threadsafe(
+                scenario_turn(turn_payload), loop
+            )
+            try:
+                sent.result(timeout=_SCENARIO_TURN_SEND_SECONDS)
+            except Exception as exc:  # noqa: BLE001 - best-effort telemetry, never fails the call
+                sent.cancel()
+                logger.warning(
+                    "scenario_turn_not_sent scenario=%s: %s",
+                    scenario_key,
+                    type(exc).__name__,
+                )
+            return {}
         return {}
 
     return serve
@@ -616,9 +676,13 @@ class CallRunnerContext:
     # Tells the platform the provider's id for a call the moment it is placed (scenario key, provider call id), so a
     # stop can check that call by id. None sends nothing.
     call_connected: Callable[[str, str], Awaitable[None]] | None = None
+    call_monitor: Callable[[str, str, str, str | None], Awaitable[None]] | None = None
     # Under per-user isolation, where the conversation's tool calls run: a handler child's
     # socket. None runs them in this process, as with one fixed user.
     handler_channel: "HandlerChannel | None" = None
+    # Best-effort per-turn live telemetry spooled for <= 2 s periodic flush. None sends nothing.
+    scenario_turn: Callable[[Mapping[str, Any]], Awaitable[None]] | None = None
+    monotonic_clock: Callable[[], float] = time.monotonic
 
 
 # --- pre-dial validation -----------------------------------------------------------------------
@@ -3273,16 +3337,45 @@ def _tool_trace_file(runtime: EnvironmentRuntime) -> Path | None:
     return Path(raw) if isinstance(raw, str) and raw.strip() else None
 
 
+# Where this trial's lines start in the agent's tool-call trace, when the trace could not be removed between trials.
+_TRACE_FROM = "tool_trace_from"
+
+
 def _clear_file_tool_calls(runtime: EnvironmentRuntime) -> None:
+    """Start a trial with no earlier trial's calls. The trace is removed; where it cannot be (under per-user isolation
+    the agent's own user owns its world directory, which the harness may pass through but not change), the trial reads
+    only what is written after this point."""
     path = _tool_trace_file(runtime)
+    runtime.metadata.pop(_TRACE_FROM, None)
     if path is None:
         return
     try:
         path.unlink(missing_ok=True)
-    except OSError:
-        logger.debug(
-            "file tool_trace clear failed; continuing without blocking the call"
+        return
+    except OSError as exc:
+        reason = type(exc).__name__
+    try:
+        # Counted in characters, as the trial's reader reads the text.
+        runtime.metadata[_TRACE_FROM] = len(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        # This trial then reads the whole trace, earlier trials' calls included.
+        logger.warning(
+            "file tool_trace kept between trials could not be read; this trial reads all of it: path=%s error=%s",
+            path,
+            type(exc).__name__,
         )
+        return
+    logger.info("file tool_trace kept between trials; reading this trial's lines only: %s", reason)
+
+
+def _trial_trace_text(runtime: EnvironmentRuntime, path: Path) -> str:
+    """The trace's text written during this trial. A trace now shorter than where the trial started was replaced, so
+    all of it is this trial's."""
+    text = path.read_text(encoding="utf-8")
+    start = runtime.metadata.get(_TRACE_FROM)
+    if isinstance(start, int) and not isinstance(start, bool) and 0 < start <= len(text):
+        return text[start:]
+    return text
 
 
 # Marks lines written by livekit_tool_trace_bootstrap._record. That module is copied into the
@@ -3403,7 +3496,7 @@ def _read_file_tool_calls(
     # Hand-offs written when the worker started: kept only for a tool call that never wrote its own line.
     opened: list[Call] = []
     try:
-        lines = path.read_text(encoding="utf-8").splitlines()
+        lines = _trial_trace_text(runtime, path).splitlines()
     except OSError as exc:
         if strict:
             raise ToolCaptureFailed(
@@ -3712,7 +3805,7 @@ def hand_off_notices(runtime: Any) -> list[dict[str, Any]]:
     if path is None or not path.is_file():
         return []
     try:
-        lines = path.read_text(encoding="utf-8").splitlines()
+        lines = _trial_trace_text(runtime, path).splitlines()
     except OSError:
         return [
             {
@@ -5106,6 +5199,8 @@ class CallRunnerImpl:
                     self._context.call_connected,
                     scenario.scenario_key,
                     asyncio.get_running_loop(),
+                    call_monitor=self._context.call_monitor,
+                    scenario_turn=self._context.scenario_turn,
                     on_provider_throttled=forward_early_throttle
                     if on_throttled is not None
                     else None,
