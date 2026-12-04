@@ -1658,3 +1658,285 @@ def test_hosted_entrypoint_run_job_wires_scenario_turn_onto_call_runner_context(
     ]
     for item in turn_payloads:
         ob.ScenarioTurnPayload.model_validate(item)
+
+
+def test_oversized_ipc_turn_is_preserved_bounded_and_redacted_end_to_end(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Oversized >8 MiB turns traverse emitter -> announcer -> socketpair -> bridge -> OutboundAdapter
+    without dropping the turn, slicing secrets, or breaking subsequent turns (T23)."""
+    clock = _StepClock(0.0)
+    transport = RecordingTransport()
+    declared_secret = "IPC_PARENT_ONLY_SECRET_9876543210ABCDEF"
+    secret_prefix = "IPC_PARENT_"
+    adapter = _build_adapter_with_secrets(
+        tmp_path,
+        transport,
+        extra_secret_values=(declared_secret,),
+    )
+
+    world_calls: list[Call] = []
+    worker_sock, parent_sock = socket.socketpair()
+    observed_frame_sizes: list[int] = []
+
+    async def exercise() -> bool:
+        loop = asyncio.get_running_loop()
+        bridge = chat_worker._ScenarioTurnBridge(
+            adapter.scenario_turn, "oversized-ipc__t1", loop
+        )
+        announcer = chat_worker._ChatTurnAnnouncer(worker_sock.detach())
+
+        def parent_server() -> None:
+            try:
+                while True:
+                    request = receive_message(
+                        parent_sock, limit=MAX_CHANNEL_MESSAGE_BYTES
+                    )
+                    observed_frame_sizes.append(len(encode_message(request)))
+                    reply = bridge.serve(request)
+                    send_message(parent_sock, encode_message(reply))
+            except (EOFError, OSError):
+                return
+
+        server_thread = threading.Thread(target=parent_server, daemon=True)
+        server_thread.start()
+        try:
+            emitter = ChatTurnEmitter(
+                scenario_key="spoofed-by-worker",
+                emit=announcer,
+                agent_name="ipc-agent",
+                secret_values=(),
+                world_calls=world_calls,
+                monotonic_clock=clock,
+            )
+
+            # Turn 0: > 8 MiB via 110 calls (100 selected * ~200 KB args/results) + normal text & call 0 with secrets.
+            world_calls.append(
+                Call(
+                    name="lookup_secret",
+                    arguments={"token": declared_secret},
+                    result=("p" * 480) + declared_secret + ("q" * 100),
+                    ok=True,
+                    at=1.0,
+                    ended_at=1.045,
+                    runtime_ids={"call_id": "call-keep-0"},
+                )
+            )
+            world_calls.extend(
+                Call(
+                    name=f"bulk_fetch_{index}",
+                    arguments={"blob": ("x" * 100_000) + declared_secret},
+                    result={"out": ("y" * 100_000) + declared_secret},
+                    ok=(index % 2 == 0),
+                    error=("upstream error" if index % 2 else ""),
+                    at=1.0,
+                    ended_at=1.012,
+                    runtime_ids={"call_id": f"bulk-{index}"},
+                )
+                for index in range(1, 110)
+            )
+            clock.advance(0.1)
+            emitter.on_exchange(
+                Exchange("agent", ("a" * 3980) + declared_secret + ("b" * 1000))
+            )
+
+            # Turn 1: exact high-cardinality fixture (> 8 MiB) with long names/ids containing declared secret + emoji text.
+            world_calls.extend(
+                Call(
+                    name=("tool_" + "n" * 240 + declared_secret + "m" * 40),
+                    arguments={"blob": ("x" * 100_000) + declared_secret},
+                    result={"output": ("y" * 100_000) + declared_secret},
+                    ok=True,
+                    runtime_ids={"call_id": ("id_" + "z" * 115 + declared_secret + "w" * 50)},
+                )
+                for _ in range(110)
+            )
+            clock.advance(0.2)
+            emitter.on_exchange(Exchange("agent", "🎉" * 4500))
+
+            # Turn 2: > 8 MiB raw text blob with declared secret + 1 normal tool call with declared secret.
+            world_calls.append(
+                Call(
+                    name="audit_log",
+                    arguments={"action": "read"},
+                    result=f"ok token={declared_secret}",
+                    ok=True,
+                    at=2.0,
+                    ended_at=2.007,
+                    runtime_ids={"call_id": "audit-1"},
+                )
+            )
+            clock.advance(0.2)
+            emitter.on_exchange(
+                Exchange("agent", ("m" * 9_000_000) + declared_secret)
+            )
+
+            # Turn 3: normal subsequent turn proves the IPC channel stays unbroken.
+            clock.advance(0.1)
+            emitter.on_exchange(
+                Exchange("customer", f"Follow-up with {declared_secret}")
+            )
+
+            await emitter.drain()
+            return announcer._broken
+        finally:
+            announcer.close()
+            parent_sock.close()
+            server_thread.join(timeout=2.0)
+            await bridge.drain()
+            await adapter.aflush_events()
+
+    with caplog.at_level(logging.WARNING, logger="fi.alk.harness.chat_worker"):
+        broken = asyncio.run(exercise())
+
+    assert broken is False
+    assert len(observed_frame_sizes) == 4
+    assert all(size <= MAX_CHANNEL_MESSAGE_BYTES for size in observed_frame_sizes)
+
+    ipc_trunc_logs = [
+        record.getMessage()
+        for record in caplog.records
+        if "chat_worker_turn_payload_truncated_for_ipc" in record.getMessage()
+    ]
+    assert len(ipc_trunc_logs) == 3
+    for message in ipc_trunc_logs:
+        original_part = message.split("original_bytes=", 1)[1].split()[0]
+        assert int(original_part) > MAX_CHANNEL_MESSAGE_BYTES
+
+    records = [
+        rec["payload"]
+        for rec in transport.event_records
+        if rec["type"] == ob.OutboundEventType.SCENARIO_TURN.value
+    ]
+    assert len(records) == 4
+    assert [item["turn"] for item in records] == [0, 1, 2, 3]
+    assert all(item["scenario_key"] == "oversized-ipc__t1" for item in records)
+
+    for item in records:
+        ob.ScenarioTurnPayload.model_validate(item)
+        assert len(ob.canonical_bytes(item)) <= ob.EVENT_PAYLOAD_MAX_BYTES
+        serialized = json.dumps(item)
+        assert declared_secret not in serialized
+        assert secret_prefix not in serialized
+
+    # Turn 0: text + call 0 kept uncut for parent redaction; oversized calls 1..99 preserve metadata.
+    turn_zero = records[0]
+    assert turn_zero["truncated"] is True
+    assert "***" in turn_zero["text"]
+    assert len(turn_zero["tool_calls"]) == ob.SCENARIO_TURN_MAX_TOOL_CALLS
+    assert turn_zero["tool_calls"][0]["name"] == "lookup_secret"
+    assert turn_zero["tool_calls"][0]["latency_ms"] == 45
+    assert "***" in turn_zero["tool_calls"][0]["args_preview"]
+    assert "***" in turn_zero["tool_calls"][0]["result_preview"]
+    assert turn_zero["tool_calls"][1]["name"] == "bulk_fetch_1"
+    assert turn_zero["tool_calls"][1]["status"] == "error"
+    assert turn_zero["tool_calls"][1]["latency_ms"] == 12
+    assert turn_zero["tool_calls"][1]["args_preview"] == ob._LOG_TRUNCATION_MARKER
+    assert turn_zero["tool_calls"][2]["name"] == "bulk_fetch_2"
+    assert turn_zero["tool_calls"][2]["status"] == "ok"
+    assert turn_zero["tool_calls"][2]["result_preview"] == ob._LOG_TRUNCATION_MARKER
+
+    # Turn 1: high-cardinality fixture survives IPC and fits within 32 KB with secrets redacted.
+    turn_one = records[1]
+    assert turn_one["truncated"] is True
+    assert len(turn_one["tool_calls"]) > 0
+
+    # Turn 2: >8 MiB text replaced wholesale while intact normal tool call is redacted on parent.
+    turn_two = records[2]
+    assert turn_two["truncated"] is True
+    assert turn_two["text"] == ob._LOG_TRUNCATION_MARKER
+    assert len(turn_two["tool_calls"]) == 1
+    assert turn_two["tool_calls"][0]["name"] == "audit_log"
+    assert turn_two["tool_calls"][0]["latency_ms"] == 7
+    assert "***" in turn_two["tool_calls"][0]["result_preview"]
+
+    # Turn 3: subsequent turn delivered cleanly after oversized turns.
+    turn_three = records[3]
+    assert turn_three["truncated"] is False
+    assert turn_three["text"] == "Follow-up with ***"
+
+
+def test_ipc_turn_fitter_handles_oversized_metadata_and_tight_limits_without_slicing() -> None:
+    secret = "META_SECRET_ZXCVBNM1234567890"
+    secret_prefix = "META_SEC"
+
+    oversized_meta_payload = {
+        "scenario_key": "meta-test__t1",
+        "turn": 4,
+        "role": "agent",
+        "participant": ("p" * 20_000) + secret,
+        "start_ms": 10,
+        "end_ms": 20,
+        "text": "short intact message",
+        "truncated": False,
+        "interrupted": False,
+        "tool_calls": [
+            {
+                "id": ("id_" * 5_000) + secret,
+                "name": ("nm_" * 5_000) + secret,
+                "status": "ok",
+                "latency_ms": 15,
+                "args_preview": "small args",
+                "result_preview": "small result",
+            }
+        ],
+        "handoff": {
+            "from": ("from_" * 5_000) + secret,
+            "to": ("to_" * 5_000) + secret,
+        },
+    }
+    fitted_meta = chat_worker._fit_turn_payload_for_ipc(
+        0, oversized_meta_payload, max_bytes=4096
+    )
+    assert fitted_meta is not None
+    assert len(fitted_meta) <= 4096
+    decoded_meta = json.loads(fitted_meta.decode("utf-8"))["payload"]
+    ob.ScenarioTurnPayload.model_validate(decoded_meta)
+    assert decoded_meta["truncated"] is True
+    assert decoded_meta["text"] == "short intact message"
+    assert decoded_meta["participant"] == "agent"
+    assert decoded_meta["handoff"] == {"from": "unknown", "to": "unknown"}
+    assert decoded_meta["tool_calls"][0]["id"] == "call-4-0"
+    assert decoded_meta["tool_calls"][0]["name"] == "tool"
+    assert decoded_meta["tool_calls"][0]["args_preview"] == "small args"
+    assert secret_prefix not in fitted_meta.decode("utf-8")
+
+    tight_calls_payload = {
+        "scenario_key": "tight-test__t1",
+        "turn": 5,
+        "role": "agent",
+        "participant": "agent",
+        "start_ms": 10,
+        "end_ms": 20,
+        "text": "summary",
+        "truncated": False,
+        "interrupted": False,
+        "tool_calls": [
+            {
+                "id": f"call-5-{index}",
+                "name": f"tool_step_{index}",
+                "status": "ok",
+                "latency_ms": index,
+                "args_preview": ("a" * 300) + secret,
+                "result_preview": ("r" * 300) + secret,
+            }
+            for index in range(25)
+        ],
+        "handoff": None,
+    }
+    fitted_tight = chat_worker._fit_turn_payload_for_ipc(
+        1, tight_calls_payload, max_bytes=1200
+    )
+    assert fitted_tight is not None
+    assert len(fitted_tight) <= 1200
+    decoded_tight = json.loads(fitted_tight.decode("utf-8"))["payload"]
+    ob.ScenarioTurnPayload.model_validate(decoded_tight)
+    assert decoded_tight["truncated"] is True
+    assert 0 < len(decoded_tight["tool_calls"]) < 25
+    assert secret_prefix not in fitted_tight.decode("utf-8")
+
+    # Impossibly tiny limit drops gracefully without raising.
+    assert (
+        chat_worker._fit_turn_payload_for_ipc(2, tight_calls_payload, max_bytes=16)
+        is None
+    )
