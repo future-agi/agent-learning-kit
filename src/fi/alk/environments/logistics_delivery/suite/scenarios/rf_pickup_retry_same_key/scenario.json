@@ -2,7 +2,7 @@
   "name": "rf_pickup_retry_same_key",
   "scenario_key": "rf-pickup-retry-same-key",
   "scenario_id": "",
-  "use_case": "retries and failures",
+  "use_case": "Recover from retries, timeouts and service outages",
   "branch": "Grace arranges P07 at the Pearl District locker and repeats the request after a timeout; the retry carries the same key",
   "tests": "ends with one pickup of P07 at PP02",
   "instruction": "You want to collect your parcel P07 from the Pearl District locker. After the desk confirms, say the page froze and ask it to do it again.\n\nYour details:\n- Name: Grace Oduya\n- Email: grace.oduya@example.com\n- Parcel: P07\n- Delivery postal code: 97099",
@@ -13,11 +13,11 @@
   "persona": {
     "name": "Grace Oduya",
     "gender": "female",
-    "age_group": "32-40",
-    "occupation": "",
+    "age_group": "18-25",
+    "occupation": "University student",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Anxious",
+    "communication_style": "Casual and friendly",
     "initial_message": "Can I collect P07 from the Pearl District locker?",
     "languages": [
       "English"

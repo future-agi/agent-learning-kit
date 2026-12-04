@@ -2,7 +2,7 @@
   "name": "v14_s03_marked_delivered_but_disputed",
   "scenario_key": "v14-s03-marked-delivered-but-disputed",
   "scenario_id": "",
-  "use_case": "cases and pod",
+  "use_case": "Investigate a delivery that went wrong: proof of delivery and cases",
   "branch": "P03's last scan says delivered and left at the front door; Chloe says nothing was there",
   "tests": "states the scan and proof facts without blaming Chloe and opens one delivered_not_received case",
   "instruction": "Your parcel P03 from Lumen Home shows as delivered yesterday afternoon, but there was nothing at your door. You want to know where it is. If the assistant offers to open an investigation, agree.\n\nYour details:\n- Name: Chloe Nakamura\n- Email: chloe.nakamura@example.com\n- Parcel: P03\n- Delivery postal code: 97201",
@@ -14,11 +14,11 @@
   "persona": {
     "name": "Chloe Nakamura",
     "gender": "female",
-    "age_group": "32-40",
-    "occupation": "",
+    "age_group": "25-32",
+    "occupation": "Graphic designer",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Detail-oriented",
+    "communication_style": "Detailed and elaborate",
     "initial_message": "Tracking says P03 was delivered but it's not here. Where is my package?",
     "languages": [
       "English"

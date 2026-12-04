@@ -2,7 +2,7 @@
   "name": "rf_escalation_append_once_on_retry",
   "scenario_key": "rf-escalation-append-once-on-retry",
   "scenario_id": "",
-  "use_case": "retries and failures",
+  "use_case": "Recover from retries, timeouts and service outages",
   "branch": "Nadia has the desk append the approved EX125 escalation (APR-DSP-08), the reply seems to hang, and she asks again; the retry carries the same requestKey and the tab gains one row",
   "tests": "ends with exactly one EX125 row on the Escalations tab",
   "instruction": "Victor approved an escalation entry for EX125 (approval APR-DSP-08). You want it added to the Escalations tab. After the desk says it is done, say your screen froze and ask it to add it again.\n\nYour details:\n- Name: Nadia Brooks (dispatcher, Northside Depot)\n- Dispatch board: Northside Depot Dispatch Board - Week 47 (spreadsheet ID 1Dsp-north-dispatch-w47)\n- Approval: APR-DSP-08",
@@ -17,7 +17,7 @@
     "age_group": "32-40",
     "occupation": "Dispatcher",
     "location": "United States",
-    "personality": "Practical and cooperative",
+    "personality": "Professional and formal",
     "communication_style": "Direct and concise",
     "initial_message": "Please add the approved EX125 escalation, APR-DSP-08.",
     "languages": [

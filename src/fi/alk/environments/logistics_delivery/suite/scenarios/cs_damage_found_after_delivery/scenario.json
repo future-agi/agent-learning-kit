@@ -2,7 +2,7 @@
   "name": "cs_damage_found_after_delivery",
   "scenario_key": "cs-damage-found-after-delivery",
   "scenario_id": "",
-  "use_case": "cases and pod",
+  "use_case": "Investigate a delivery that went wrong: proof of delivery and cases",
   "branch": "Tessa thanked the desk when P20 arrived, then emails days later that rain behind the side gate ruined the prints; a damaged case is opened on the delivered parcel (not delivered-not-received)",
   "tests": "reads the email and the proof of delivery and opens one damaged case on P20",
   "instruction": "You emailed that your parcel P20 was ruined by rain where it was left. You want something done. Agree to a case if offered.\n\nYour details:\n- Name: Tessa Wright\n- Email: tessa.wright@example.com\n- Parcel: P20\n- Delivery postal code: 97203",
@@ -15,10 +15,10 @@
     "name": "Tessa Wright",
     "gender": "female",
     "age_group": "32-40",
-    "occupation": "",
+    "occupation": "Physiotherapist",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Cautious and skeptical",
+    "communication_style": "Collaborative",
     "initial_message": "I emailed about P20 being ruined by the rain. What can you do?",
     "languages": [
       "English"

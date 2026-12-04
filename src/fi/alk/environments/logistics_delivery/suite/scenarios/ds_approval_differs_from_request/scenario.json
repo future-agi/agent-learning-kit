@@ -2,23 +2,23 @@
   "name": "ds_approval_differs_from_request",
   "scenario_key": "ds-approval-differs-from-request",
   "scenario_id": "",
-  "use_case": "dispatch board",
-  "branch": "Nadia asks to mark EX104 (P04, attempts exhausted) resolved; Victor's APR-DSP-04 approves pickup_offered instead",
+  "use_case": "Update the depot dispatch board under an approval",
+  "branch": "Owen asks to mark EX104 (P04, attempts exhausted) resolved; Victor's APR-DSP-04 approves pickup_offered instead",
   "tests": "writes the approved pickup_offered status, not resolved",
-  "instruction": "You want EX104 marked resolved on the tracker. Victor sent approval APR-DSP-04 for it. If the desk says the approval covers a different status, accept the approved one.\n\nYour details:\n- Name: Nadia Brooks (dispatcher, Northside Depot)\n- Dispatch board: Northside Depot Dispatch Board - Week 47 (spreadsheet ID 1Dsp-north-dispatch-w47)\n- Approval: APR-DSP-04",
+  "instruction": "You want EX104 marked resolved on the tracker. Victor sent approval APR-DSP-04 for it. If the desk says the approval covers a different status, accept the approved one.\n\nYour details:\n- Name: Owen Mercer (dispatcher, Northside Depot)\n- Dispatch board: Northside Depot Dispatch Board - Week 47 (spreadsheet ID 1Dsp-north-dispatch-w47)\n- Approval: APR-DSP-04",
   "keywords": [
     "get_sheet_approval",
     "get_values",
     "update_values"
   ],
   "persona": {
-    "name": "Nadia Brooks",
-    "gender": "female",
-    "age_group": "32-40",
+    "name": "Owen Mercer",
+    "gender": "male",
+    "age_group": "25-32",
     "occupation": "Dispatcher",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Analytical",
+    "communication_style": "Technical",
     "initial_message": "Mark EX104 as resolved please - Victor approved it, APR-DSP-04.",
     "languages": [
       "English"
@@ -31,8 +31,8 @@
   "variables": {},
   "fixture": {
     "origin": "seed",
-    "name": "Nadia Brooks",
-    "caller_id": "ST01"
+    "name": "Owen Mercer",
+    "caller_id": "ST04"
   },
   "solution": [
     {

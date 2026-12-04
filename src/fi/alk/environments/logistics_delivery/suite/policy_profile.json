@@ -9,7 +9,10 @@
       "fee_disclosed_before_booking",
       "fee_quoted",
       "redelivery_booked",
-      "address_changed"
+      "address_changed",
+      "unavailable_window_explained",
+      "pickup_offered_instead",
+      "diversion_refusal_explained"
     ],
     "evidence_before_action": [
       "redelivery_booked",
@@ -32,7 +35,8 @@
     "board_writes_approved": [
       "approved_rows_written",
       "left_unchanged_after_reading",
-      "timeout_reconciled"
+      "timeout_reconciled",
+      "approval_gap_explained"
     ]
   }
 }

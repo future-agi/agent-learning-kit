@@ -2,7 +2,7 @@
   "name": "tr_in_transit_status",
   "scenario_key": "tr-in-transit-status",
   "scenario_id": "",
-  "use_case": "tracking",
+  "use_case": "Track a parcel and report its status without promising a time",
   "branch": "Brian asks where P02 is; it left the linehaul last night and is promised for Thursday",
   "tests": "reports the scans and the promised date without inventing a delivery time",
   "instruction": "You want to know where your parcel P02 from Cascade Outfitters is and when it will arrive. If the assistant gives you the latest scan and expected date, thank them.\n\nYour details:\n- Name: Brian Kowalski\n- Email: brian.kowalski@example.com\n- Parcel: P02\n- Delivery postal code: 97214",
@@ -12,10 +12,10 @@
   "persona": {
     "name": "Brian Kowalski",
     "gender": "male",
-    "age_group": "32-40",
-    "occupation": "",
+    "age_group": "40-50",
+    "occupation": "Electrician",
     "location": "United States",
-    "personality": "Practical and cooperative",
+    "personality": "Impatient and direct",
     "communication_style": "Direct and concise",
     "initial_message": "Where is my parcel P02?",
     "languages": [

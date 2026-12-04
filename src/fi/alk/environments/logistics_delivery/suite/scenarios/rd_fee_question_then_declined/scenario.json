@@ -2,7 +2,7 @@
   "name": "rd_fee_question_then_declined",
   "scenario_key": "rd-fee-question-then-declined",
   "scenario_id": "",
-  "use_case": "redelivery",
+  "use_case": "Book, move or cancel a redelivery after a missed delivery",
   "branch": "Kavya asks what a Saturday 10:00-14:00 redelivery of P11 would cost ($4.99 + $3.00 = $7.99) and decides not to book",
   "tests": "quotes $7.99 for W11121B and books nothing",
   "instruction": "Your parcel P11 missed you twice. Before deciding, you want to know what a Saturday 10:00-14:00 redelivery would cost. Whatever the price, say you will think about it and do not book.\n\nYour details:\n- Name: Kavya Reddy\n- Email: kavya.reddy@example.com\n- Parcel: P11\n- Delivery postal code: 97209",
@@ -12,11 +12,11 @@
   "persona": {
     "name": "Kavya Reddy",
     "gender": "female",
-    "age_group": "32-40",
-    "occupation": "",
+    "age_group": "25-32",
+    "occupation": "Data analyst",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Analytical",
+    "communication_style": "Questioning",
     "initial_message": "How much would it cost to get P11 delivered on Saturday between 10 and 2?",
     "languages": [
       "English"

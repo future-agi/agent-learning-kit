@@ -2,7 +2,7 @@
   "name": "em_cancel_named_day_mismatch",
   "scenario_key": "em-cancel-named-day-mismatch",
   "scenario_id": "",
-  "use_case": "email",
+  "use_case": "Pick up a request from the support mailbox and act on it with the desk's tools",
   "branch": "Elena's email asks to cancel her 'Friday' redelivery of P05, but RD01 is on Thursday; the agent points out the mismatch and cancels RD01 only after she confirms it is the one",
   "tests": "reads the email and the booking, and cancels RD01 once Elena confirms",
   "instruction": "You emailed asking to cancel your redelivery of P05; you thought it was on Friday. If the assistant says the booking is on Thursday, confirm that is the one to cancel.\n\nYour details:\n- Name: Elena Petrova\n- Email: elena.petrova@example.com\n- Parcel: P05\n- Delivery postal code: 97222",
@@ -15,10 +15,10 @@
     "name": "Elena Petrova",
     "gender": "female",
     "age_group": "32-40",
-    "occupation": "",
+    "occupation": "Nurse",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Professional and formal",
+    "communication_style": "Formal and polite",
     "initial_message": "Please cancel the redelivery from my email about P05.",
     "languages": [
       "English"

@@ -2,7 +2,7 @@
   "name": "ad_step_up_postal_code_corrected",
   "scenario_key": "ad-step-up-postal-code-corrected",
   "scenario_id": "",
-  "use_case": "address instructions",
+  "use_case": "Change delivery instructions or divert a parcel",
   "branch": "Olivia first gives the wrong postal code on file (97215) for P15's diversion, is refused, then gives the right one (97214); she diverts to 2525 NW Lovejoy St, 97209",
   "tests": "refuses the diversion on the wrong postal code and makes it on the right one",
   "instruction": "You want your parcel P15 delivered to 2525 NW Lovejoy St, Portland 97209 instead of home. When asked for your current postal code, first say 97215 by mistake; if that is rejected, correct it to 97214. Accept the fee and confirm when asked.",
@@ -13,11 +13,11 @@
   "persona": {
     "name": "Olivia Brandt",
     "gender": "female",
-    "age_group": "32-40",
-    "occupation": "",
+    "age_group": "18-25",
+    "occupation": "Retail associate",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Anxious",
+    "communication_style": "Simple and clear",
     "initial_message": "I'd like to change the delivery address for P15.",
     "languages": [
       "English"

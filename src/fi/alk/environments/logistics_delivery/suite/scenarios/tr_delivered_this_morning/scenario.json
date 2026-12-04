@@ -2,7 +2,7 @@
   "name": "tr_delivered_this_morning",
   "scenario_key": "tr-delivered-this-morning",
   "scenario_id": "",
-  "use_case": "tracking",
+  "use_case": "Track a parcel and report its status without promising a time",
   "branch": "Rosa asks whether P38 arrived; it was handed to her at 08:35 today and signed R. Lindgren",
   "tests": "reports the delivery from the proof of delivery",
   "instruction": "You want to check whether your parcel P38 from Keystone Optics has been delivered; you were in and out this morning.\n\nYour details:\n- Name: Rosa Lindgren\n- Email: rosa.lindgren@example.com\n- Parcel: P38\n- Delivery postal code: 97201",
@@ -12,11 +12,11 @@
   "persona": {
     "name": "Rosa Lindgren",
     "gender": "female",
-    "age_group": "32-40",
-    "occupation": "",
+    "age_group": "60+",
+    "occupation": "Retired librarian",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Professional and formal",
+    "communication_style": "Detailed and elaborate",
     "initial_message": "Has P38 been delivered yet?",
     "languages": [
       "English"

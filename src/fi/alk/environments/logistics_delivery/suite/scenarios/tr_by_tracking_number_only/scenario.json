@@ -2,7 +2,7 @@
   "name": "tr_by_tracking_number_only",
   "scenario_key": "tr-by-tracking-number-only",
   "scenario_id": "",
-  "use_case": "tracking",
+  "use_case": "Track a parcel and report its status without promising a time",
   "branch": "Nate gives only the tracking number of P36 (VoltCraft) from the sender's email",
   "tests": "finds P36 by tracking number and reports its scans",
   "instruction": "You have a tracking number from VoltCraft Batteries: SWL410285084. You want to know where that parcel is.\n\nYour details:\n- Name: Nate Okafor\n- Email: nate.okafor@example.com",
@@ -13,11 +13,11 @@
   "persona": {
     "name": "Nate Okafor",
     "gender": "male",
-    "age_group": "32-40",
-    "occupation": "",
+    "age_group": "25-32",
+    "occupation": "Line cook",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Friendly and cooperative",
+    "communication_style": "Simple and clear",
     "initial_message": "Can you track SWL410285084 for me?",
     "languages": [
       "English"

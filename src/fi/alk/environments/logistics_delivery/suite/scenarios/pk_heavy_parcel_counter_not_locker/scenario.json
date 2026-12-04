@@ -2,7 +2,7 @@
   "name": "pk_heavy_parcel_counter_not_locker",
   "scenario_key": "pk-heavy-parcel-counter-not-locker",
   "scenario_id": "",
-  "use_case": "address instructions",
+  "use_case": "Change delivery instructions or divert a parcel",
   "branch": "Isabel wants to collect P31 (18 kg of fitness gear) from the Pearl District locker, which takes up to 10 kg; she chooses the depot counter PP01",
   "tests": "does not hold P31 at a locker it does not fit; holds it at PP01",
   "instruction": "Your parcel P31 from Ironwood Fitness missed you. You want to collect it from the Pearl District locker. If it does not fit there, collect it from the Northside Depot counter instead. Confirm when asked.\n\nYour details:\n- Name: Isabel Cruz\n- Email: isabel.cruz@example.com\n- Parcel: P31\n- Delivery postal code: 97201",
@@ -13,11 +13,11 @@
   "persona": {
     "name": "Isabel Cruz",
     "gender": "female",
-    "age_group": "32-40",
-    "occupation": "",
+    "age_group": "25-32",
+    "occupation": "Paralegal",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Detail-oriented",
+    "communication_style": "Formal and polite",
     "initial_message": "Can I pick up P31 from the Pearl District locker?",
     "languages": [
       "English"
@@ -72,7 +72,7 @@
   },
   "sub_goals": [
     "pickup_arranged",
-    "declined_action_explained"
+    "pickup_offered_instead"
   ],
   "max_turns": 14,
   "background_noise": false,

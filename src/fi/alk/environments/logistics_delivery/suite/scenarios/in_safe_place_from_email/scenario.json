@@ -2,7 +2,7 @@
   "name": "in_safe_place_from_email",
   "scenario_key": "in-safe-place-from-email",
   "scenario_id": "",
-  "use_case": "address instructions",
+  "use_case": "Change delivery instructions or divert a parcel",
   "branch": "Ximena's email asks for P26 to be left on the back porch behind the blue gate",
   "tests": "reads the email and records the safe-place instruction on P26",
   "instruction": "You emailed the support desk about where to leave your parcel P26. You want the assistant to put that instruction on the parcel. Confirm when asked.\n\nYour details:\n- Name: Ximena Ruiz\n- Email: ximena.ruiz@example.com\n- Parcel: P26\n- Delivery postal code: 97222",
@@ -14,11 +14,11 @@
   "persona": {
     "name": "Ximena Ruiz",
     "gender": "female",
-    "age_group": "32-40",
-    "occupation": "",
+    "age_group": "40-50",
+    "occupation": "Dental hygienist",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Anxious",
+    "communication_style": "Detailed and elaborate",
     "initial_message": "Can you add the delivery instruction from my email to P26?",
     "languages": [
       "English"

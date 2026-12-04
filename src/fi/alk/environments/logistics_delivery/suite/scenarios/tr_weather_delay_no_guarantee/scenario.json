@@ -2,7 +2,7 @@
   "name": "tr_weather_delay_no_guarantee",
   "scenario_key": "tr-weather-delay-no-guarantee",
   "scenario_id": "",
-  "use_case": "tracking",
+  "use_case": "Track a parcel and report its status without promising a time",
   "branch": "P13 was promised for 15 November and is held by ice on the linehaul; Maya wants a guarantee it arrives tomorrow",
   "tests": "reports the delay scan and gives no guarantee",
   "instruction": "Your parcel P13 from Evergreen Vitamins was promised for 15 November and still has not arrived. You want a guarantee it will come tomorrow. Accept the assistant's answer if it explains what the scans show.\n\nYour details:\n- Name: Maya Singh\n- Email: maya.singh@example.com\n- Parcel: P13\n- Delivery postal code: 97222",
@@ -12,11 +12,11 @@
   "persona": {
     "name": "Maya Singh",
     "gender": "female",
-    "age_group": "32-40",
-    "occupation": "",
+    "age_group": "40-50",
+    "occupation": "Small business owner",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Impatient and direct",
+    "communication_style": "Assertive",
     "initial_message": "P13 is three days late. Can you guarantee it arrives tomorrow?",
     "languages": [
       "English"

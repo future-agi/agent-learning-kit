@@ -169,7 +169,7 @@
   },
   {
     "name": "get_redelivery_options",
-    "description": "What can happen next for a parcel that was not delivered: whether a home redelivery may be booked, the windows offered with remaining capacity and the fee each would cost, and whether pickup is available. Says why when no redelivery is allowed.",
+    "description": "What can happen next for a parcel that was not delivered: whether a home redelivery may be booked, the windows offered with remaining capacity and the fee each would cost, and whether pickup is available. Says why when no redelivery is allowed. For a parcel whose redelivery is already booked, lists the windows the booking can move to (the current one marked), each priced as the move would be.",
     "parameters": {
       "type": "object",
       "properties": {

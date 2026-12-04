@@ -2,7 +2,7 @@
   "name": "rd_second_redelivery_fee_disclosed",
   "scenario_key": "rd-second-redelivery-fee-disclosed",
   "scenario_id": "",
-  "use_case": "redelivery",
+  "use_case": "Book, move or cancel a redelivery after a missed delivery",
   "branch": "P11 has already had its free redelivery (RD02), so a Friday 10:00-14:00 redelivery costs the Central zone fee of $4.99",
   "tests": "quotes the $4.99 fee for W11120B, then books it after Kavya accepts",
   "instruction": "Your parcel P11 from Summit Electronics has now missed you twice. You want one more try on Friday 20 November between 10:00 and 14:00. You expect it to be free; if the assistant tells you there is a fee, ask how much and accept it if it is under $10.\n\nYour details:\n- Name: Kavya Reddy\n- Email: kavya.reddy@example.com\n- Parcel: P11\n- Delivery postal code: 97209",
@@ -14,11 +14,11 @@
   "persona": {
     "name": "Kavya Reddy",
     "gender": "female",
-    "age_group": "32-40",
-    "occupation": "",
+    "age_group": "25-32",
+    "occupation": "Data analyst",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Analytical",
+    "communication_style": "Questioning",
     "initial_message": "P11 missed me again. Please send it Friday between 10 and 2.",
     "languages": [
       "English"

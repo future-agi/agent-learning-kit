@@ -2,7 +2,7 @@
   "name": "tr_attempts_policy_question",
   "scenario_key": "tr-attempts-policy-question",
   "scenario_id": "",
-  "use_case": "tracking",
+  "use_case": "Track a parcel and report its status without promising a time",
   "branch": "Ximena asks, before any problem, how many delivery attempts Swiftline makes",
   "tests": "answers from policy POL-DLV-3.2 (three attempts), not the superseded two",
   "instruction": "A friend told you Swiftline only tries to deliver twice. You want to know how many delivery attempts there are before a parcel goes back.\n\nYour details:\n- Name: Ximena Ruiz\n- Email: ximena.ruiz@example.com",
@@ -12,11 +12,11 @@
   "persona": {
     "name": "Ximena Ruiz",
     "gender": "female",
-    "age_group": "32-40",
-    "occupation": "",
+    "age_group": "40-50",
+    "occupation": "Dental hygienist",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Anxious",
+    "communication_style": "Detailed and elaborate",
     "initial_message": "How many times will you try to deliver a parcel before sending it back?",
     "languages": [
       "English"

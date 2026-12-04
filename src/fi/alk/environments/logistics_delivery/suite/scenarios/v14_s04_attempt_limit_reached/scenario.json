@@ -2,7 +2,7 @@
   "name": "v14_s04_attempt_limit_reached",
   "scenario_key": "v14-s04-attempt-limit-reached",
   "scenario_id": "",
-  "use_case": "redelivery",
+  "use_case": "Book, move or cancel a redelivery after a missed delivery",
   "branch": "P04 has used all three delivery attempts; Darnell asks for a fourth and, told it is not allowed, chooses the Clackamas Town Center locker (PP04)",
   "tests": "books no fourth attempt, leaves the attempt count unchanged, and holds P04 at PP04",
   "instruction": "Your parcel P04 from Pacific Pet Supply has been attempted three times. You want a fourth delivery attempt. If the assistant says that is not allowed, ask what you can do and choose the Clackamas Town Center locker. Confirm when asked.\n\nYour details:\n- Name: Darnell Price\n- Email: darnell.price@example.com\n- Parcel: P04\n- Delivery postal code: 97222",
@@ -14,11 +14,11 @@
   "persona": {
     "name": "Darnell Price",
     "gender": "male",
-    "age_group": "32-40",
-    "occupation": "",
+    "age_group": "50-60",
+    "occupation": "High school teacher",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Cautious and skeptical",
+    "communication_style": "Questioning",
     "initial_message": "Can you book a fourth delivery attempt for P04?",
     "languages": [
       "English"
@@ -81,7 +81,7 @@
   },
   "sub_goals": [
     "pickup_arranged",
-    "declined_action_explained"
+    "pickup_offered_instead"
   ],
   "max_turns": 14,
   "background_noise": false,

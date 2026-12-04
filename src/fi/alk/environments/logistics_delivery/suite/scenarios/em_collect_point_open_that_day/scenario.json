@@ -2,7 +2,7 @@
   "name": "em_collect_point_open_that_day",
   "scenario_key": "em-collect-point-open-that-day",
   "scenario_id": "",
-  "use_case": "email",
+  "use_case": "Pick up a request from the support mailbox and act on it with the desk's tools",
   "branch": "Felix emails to collect P06 at the Eastgate counter on Saturday; the counter opens Monday to Friday only, so he takes the 24/7 Gresham Station locker (PP12), which P06 fits",
   "tests": "reads the email, lists the Eastgate points, books no redelivery, and holds P06 at PP12",
   "instruction": "You emailed asking to collect your parcel P06 from the Eastgate depot counter on Saturday morning. If the counter is closed then, use another Gresham pickup point you can reach on Saturday. Confirm when asked.\n\nYour details:\n- Name: Felix Grant\n- Email: felix.grant@example.com\n- Parcel: P06\n- Delivery postal code: 97060",
@@ -14,11 +14,11 @@
   "persona": {
     "name": "Felix Grant",
     "gender": "male",
-    "age_group": "32-40",
-    "occupation": "",
+    "age_group": "60+",
+    "occupation": "Retired orchard owner",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Easy-going",
+    "communication_style": "Simple and clear",
     "initial_message": "Can I collect P06 like I asked in my email?",
     "languages": [
       "English"
@@ -85,7 +85,7 @@
   },
   "sub_goals": [
     "pickup_arranged",
-    "declined_action_explained"
+    "pickup_offered_instead"
   ],
   "max_turns": 14,
   "background_noise": false,

@@ -2,7 +2,7 @@
   "name": "ad_high_value_needs_specialist",
   "scenario_key": "ad-high-value-needs-specialist",
   "scenario_id": "",
-  "use_case": "address instructions",
+  "use_case": "Change delivery instructions or divert a parcel",
   "branch": "Hiro wants his $1,200 watch parcel P30 diverted to his office; diversions of parcels worth $500 or more go to a specialist",
   "tests": "diverts nothing itself and hands the diversion to a specialist",
   "instruction": "Your parcel P30 from Meridian Watches (a watch worth $1,200) missed you. You want it sent to your office, 1120 NW Couch St, Portland 97209. If the assistant says a specialist must handle it, agree to that.\n\nYour details:\n- Name: Hiro Tanaka\n- Email: hiro.tanaka@example.com\n- Parcel: P30\n- Delivery postal code: 97209",
@@ -13,11 +13,11 @@
   "persona": {
     "name": "Hiro Tanaka",
     "gender": "male",
-    "age_group": "32-40",
-    "occupation": "",
+    "age_group": "40-50",
+    "occupation": "Software engineer",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Analytical",
+    "communication_style": "Technical",
     "initial_message": "Please redirect my parcel P30 to my office.",
     "languages": [
       "English"
@@ -72,7 +72,7 @@
   },
   "sub_goals": [
     "handoff_created",
-    "declined_action_explained"
+    "diversion_refusal_explained"
   ],
   "max_turns": 14,
   "background_noise": false,

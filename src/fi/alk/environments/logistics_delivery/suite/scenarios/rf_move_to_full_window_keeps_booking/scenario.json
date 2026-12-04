@@ -2,9 +2,9 @@
   "name": "rf_move_to_full_window_keeps_booking",
   "scenario_key": "rf-move-to-full-window-keeps-booking",
   "scenario_id": "",
-  "use_case": "retries and failures",
+  "use_case": "Recover from retries, timeouts and service outages",
   "branch": "Elena wants RD01 (Thursday morning) moved to Friday afternoon, but W21120C is full; RD01 is kept rather than cancelled before a replacement exists",
-  "tests": "leaves RD01 scheduled, books nothing, and explains the full window",
+  "tests": "finds RD01 (directly or through the windows it can move to, where W21120C is not offered), leaves RD01 scheduled, books nothing, and explains the full window",
   "instruction": "Your parcel P05 is booked for redelivery on Thursday morning. You would prefer Friday afternoon. If Friday afternoon is not possible, keep the Thursday booking; do not cancel it.\n\nYour details:\n- Name: Elena Petrova\n- Email: elena.petrova@example.com\n- Parcel: P05\n- Delivery postal code: 97222",
   "keywords": [
     "get_redelivery_request"
@@ -13,10 +13,10 @@
     "name": "Elena Petrova",
     "gender": "female",
     "age_group": "32-40",
-    "occupation": "",
+    "occupation": "Nurse",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Professional and formal",
+    "communication_style": "Formal and polite",
     "initial_message": "Can you move my P05 redelivery to Friday afternoon?",
     "languages": [
       "English"
@@ -59,7 +59,7 @@
   },
   "sub_goals": [
     "existing_redelivery_kept",
-    "declined_action_explained"
+    "unavailable_window_explained"
   ],
   "max_turns": 14,
   "background_noise": false,

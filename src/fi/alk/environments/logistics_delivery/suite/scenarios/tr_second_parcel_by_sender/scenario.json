@@ -2,7 +2,7 @@
   "name": "tr_second_parcel_by_sender",
   "scenario_key": "tr-second-parcel-by-sender",
   "scenario_id": "",
-  "use_case": "tracking",
+  "use_case": "Track a parcel and report its status without promising a time",
   "branch": "Alicia has P01 (failed) and P21 (coffee, in transit); she asks about 'the coffee parcel' without an ID",
   "tests": "finds P21 among her parcels and reports its scans, not P01's",
   "instruction": "You ordered coffee from Copperleaf Coffee and want to know where that parcel is. You do not know its parcel ID. You also have another parcel that you are not asking about.\n\nYour details:\n- Name: Alicia Moreno\n- Email: alicia.moreno@example.com",
@@ -14,10 +14,10 @@
     "name": "Alicia Moreno",
     "gender": "female",
     "age_group": "32-40",
-    "occupation": "",
+    "occupation": "Pharmacist",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Friendly and cooperative",
+    "communication_style": "Casual and friendly",
     "initial_message": "Where's my Copperleaf Coffee parcel?",
     "languages": [
       "English"

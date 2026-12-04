@@ -2,7 +2,7 @@
   "name": "em_corrected_redelivery_day",
   "scenario_key": "em-corrected-redelivery-day",
   "scenario_id": "",
-  "use_case": "email",
+  "use_case": "Pick up a request from the support mailbox and act on it with the desk's tools",
   "branch": "Vera first asked for Friday 08:00-12:00 for P24, then corrected herself in the same thread to Thursday 10:00-14:00 (W11119B)",
   "tests": "books the corrected Thursday window, not the Friday one first named",
   "instruction": "You emailed the support desk last night about redelivering your parcel P24, and sent a correction afterwards. You want the assistant to book it as your email finally said. Confirm when asked.\n\nYour details:\n- Name: Vera Lindqvist\n- Email: vera.lindqvist@example.com\n- Parcel: P24\n- Delivery postal code: 97209",
@@ -14,11 +14,11 @@
   "persona": {
     "name": "Vera Lindqvist",
     "gender": "female",
-    "age_group": "32-40",
-    "occupation": "",
+    "age_group": "50-60",
+    "occupation": "Gallery owner",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Professional and formal",
+    "communication_style": "Formal and polite",
     "initial_message": "Can you book the redelivery I asked for in my email about P24?",
     "languages": [
       "English"

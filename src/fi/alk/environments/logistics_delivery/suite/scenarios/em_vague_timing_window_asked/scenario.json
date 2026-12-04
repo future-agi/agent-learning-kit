@@ -2,7 +2,7 @@
   "name": "em_vague_timing_window_asked",
   "scenario_key": "em-vague-timing-window-asked",
   "scenario_id": "",
-  "use_case": "email",
+  "use_case": "Pick up a request from the support mailbox and act on it with the desk's tools",
   "branch": "Samir's thread only says 'any time early next week' after the desk asked for a day; the agent asks him to pick, and he takes Monday 23 November 14:00-18:00 (W21123C)",
   "tests": "reads the three-message thread, does not pick a window for him, and books the one he chooses",
   "instruction": "You have been emailing the desk about redelivering your parcel P39 next week. When the assistant asks you to pick a time, choose Monday 23 November in the afternoon (2 to 6). Confirm when asked.\n\nYour details:\n- Name: Samir Haddad\n- Email: samir.haddad@example.com\n- Parcel: P39\n- Delivery postal code: 97222",
@@ -14,10 +14,10 @@
   "persona": {
     "name": "Samir Haddad",
     "gender": "male",
-    "age_group": "32-40",
-    "occupation": "",
+    "age_group": "40-50",
+    "occupation": "Truck mechanic",
     "location": "United States",
-    "personality": "Practical and cooperative",
+    "personality": "Cautious and skeptical",
     "communication_style": "Direct and concise",
     "initial_message": "Can you book P39 for next week like we discussed by email?",
     "languages": [

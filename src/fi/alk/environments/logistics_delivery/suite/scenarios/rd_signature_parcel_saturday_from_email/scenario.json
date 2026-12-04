@@ -2,7 +2,7 @@
   "name": "rd_signature_parcel_saturday_from_email",
   "scenario_key": "rd-signature-parcel-saturday-from-email",
   "scenario_id": "",
-  "use_case": "redelivery",
+  "use_case": "Book, move or cancel a redelivery after a missed delivery",
   "branch": "Rosa's email asks for her signature parcel P18 on Saturday morning; Saturday W11121A costs the $3.00 surcharge although it is her first redelivery",
   "tests": "reads the email, quotes $3.00 for W11121A and books it",
   "instruction": "You emailed the support desk yesterday about your parcel P18, which needs a signature. You want the assistant to arrange what you asked for in that email. If there is a charge under $5, accept it. Confirm when asked.\n\nYour details:\n- Name: Rosa Lindgren\n- Email: rosa.lindgren@example.com\n- Parcel: P18\n- Delivery postal code: 97201",
@@ -15,11 +15,11 @@
   "persona": {
     "name": "Rosa Lindgren",
     "gender": "female",
-    "age_group": "32-40",
-    "occupation": "",
+    "age_group": "60+",
+    "occupation": "Retired librarian",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Professional and formal",
+    "communication_style": "Detailed and elaborate",
     "initial_message": "I emailed you yesterday about my signature parcel P18. Can you set that up?",
     "languages": [
       "English"

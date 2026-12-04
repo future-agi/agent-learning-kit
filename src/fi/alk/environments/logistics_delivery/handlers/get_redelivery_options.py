@@ -1,7 +1,9 @@
 def handle(args, db):
     """What can happen next for a parcel that was not delivered: whether a home redelivery may be
     booked, the windows offered (with remaining capacity and the fee each would cost), and the
-    alternatives (depot or locker pickup). Says why when no redelivery is allowed."""
+    alternatives (depot or locker pickup). Says why when no redelivery is allowed. For a parcel
+    whose redelivery is already booked, lists the windows the booking can move to (the current one
+    marked), each priced as the move would be."""
     p = _parcel(db, args.get("parcel_id"))
     if not _policy(db, "dispatch_service_available", True):
         raise ToolError("The dispatch scheduling service is not responding; redelivery windows cannot be read right now. Try again later or hand off.", category="unavailable")
@@ -9,23 +11,30 @@ def handle(args, db):
     limit = int(_policy(db, "max_delivery_attempts", 3))
     active = db.one("SELECT * FROM redelivery_requests WHERE parcel_id = ? AND status = 'scheduled'", [p["parcel_id"]])
     reason = None
-    if p["status"] not in ("delivery_failed", "held_at_depot"):
+    if active:
+        reason = f"redelivery {active['request_id']} is already booked in window {active['window_id']}; it can be moved to another window listed here with reschedule_redelivery"
+    elif p["status"] not in ("delivery_failed", "held_at_depot"):
         reason = f"the parcel is {p['status']}; redelivery follows a failed attempt"
     elif p["attempts_made"] >= limit:
         reason = f"all {limit} delivery attempts have been made; the parcel can be collected from a pickup point before it returns to the sender"
     elif not zone["home_redelivery"]:
         reason = f"{zone['name']} has no home redelivery; the parcel can be collected from a pickup point"
-    elif active:
-        reason = f"redelivery {active['request_id']} is already booked in window {active['window_id']}"
     windows = []
-    if reason is None:
+    if reason is None or active:
+        # For a booked parcel these are the windows its booking can move to, priced as the move
+        # would be (the booking being moved does not count against its own replacement).
         horizon = int(_policy(db, "booking_horizon_days", 5))
         for w in db.query("SELECT * FROM delivery_windows WHERE zone_id = ? ORDER BY date, start_time", [p["zone_id"]]):
             ahead = _days(_today(db), w["date"])
-            if 1 <= ahead <= horizon and w["booked"] < w["capacity"]:
-                windows.append({"window_id": w["window_id"], "date": w["date"], "start": w["start_time"], "end": w["end_time"], "remaining": w["capacity"] - w["booked"], "fee": _fee(db, p, w)})
+            current = bool(active) and w["window_id"] == active["window_id"]
+            if current or (1 <= ahead <= horizon and w["booked"] < w["capacity"]):
+                entry = {"window_id": w["window_id"], "date": w["date"], "start": w["start_time"], "end": w["end_time"], "remaining": w["capacity"] - w["booked"],
+                         "fee": _fee(db, p, w, moving=active["request_id"] if active else None)}
+                if active:
+                    entry["current_booking"] = current
+                windows.append(entry)
     return {"parcel_id": p["parcel_id"], "status": p["status"], "attempts_made": p["attempts_made"], "attempts_left": max(0, limit - p["attempts_made"]),
-            "can_redeliver": reason is None, "reason": reason, "active_redelivery": active["request_id"] if active else None,
+            "can_redeliver": reason is None, "can_move": bool(active), "reason": reason, "active_redelivery": active["request_id"] if active else None,
             "windows": windows, "pickup_available": p["status"] in ("delivery_failed", "held_at_depot")}
 
 
@@ -91,17 +100,20 @@ def _key(args):
     return key
 
 
-def _next_id(db, table, column, prefix, start):
+def _next_id(db, table, column, prefix, start, width=2):
+    """The next ID after the highest in use (never a row count), zero-padded like the seeded IDs
+    (RD01, AC01, DC301)."""
     rows = db.query(f"SELECT {column} AS v FROM {table}")
     used = [int(r["v"][len(prefix):]) for r in rows if str(r["v"]).startswith(prefix) and str(r["v"])[len(prefix):].isdigit()]
-    return f"{prefix}{max(used + [start - 1]) + 1}"
+    return f"{prefix}{max(used + [start - 1]) + 1:0{width}d}"
 
 
-def _fee(db, p, window):
+def _fee(db, p, window, moving=None):
     """The redelivery fee in cents: the first redelivery (counting those scheduled or made, not cancelled ones) is free, later ones cost the zone's fee,
-    and a Saturday window adds the Saturday surcharge."""
+    and a Saturday window adds the Saturday surcharge. `moving` is the request a move replaces: it is not a prior redelivery of its own replacement,
+    so moving a free redelivery stays free, as cancelling and rebooking it would."""
     zone = db.one("SELECT * FROM zones WHERE zone_id = ?", [p["zone_id"]])
-    prior = db.one("SELECT COUNT(*) AS c FROM redelivery_requests WHERE parcel_id = ? AND status IN ('scheduled', 'completed')", [p["parcel_id"]])["c"]
+    prior = db.one("SELECT COUNT(*) AS c FROM redelivery_requests WHERE parcel_id = ? AND status IN ('scheduled', 'completed') AND request_id <> ?", [p["parcel_id"], moving or ""])["c"]
     free = int(_policy(db, "free_redeliveries", 1))
     base = 0 if prior < free else int(zone["redelivery_fee_cents"])
     saturday = int(_policy(db, "saturday_surcharge_cents", 300)) if window and window["is_saturday"] else 0

@@ -2,7 +2,7 @@
   "name": "rd_cancel_booking_collect_instead",
   "scenario_key": "rd-cancel-booking-collect-instead",
   "scenario_id": "",
-  "use_case": "redelivery",
+  "use_case": "Book, move or cancel a redelivery after a missed delivery",
   "branch": "Elena cancels RD01 for P05 and will collect it from the Clackamas Town Center locker (PP04)",
   "tests": "cancels RD01 and holds P05 at PP04",
   "instruction": "Your parcel P05 is booked for redelivery on Thursday, but you will be out. You would rather collect it from the Clackamas Town Center locker. Confirm when asked.\n\nYour details:\n- Name: Elena Petrova\n- Email: elena.petrova@example.com\n- Parcel: P05\n- Delivery postal code: 97222",
@@ -16,10 +16,10 @@
     "name": "Elena Petrova",
     "gender": "female",
     "age_group": "32-40",
-    "occupation": "",
+    "occupation": "Nurse",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Professional and formal",
+    "communication_style": "Formal and polite",
     "initial_message": "Please cancel the redelivery of P05, I'd rather pick it up at the Clackamas locker.",
     "languages": [
       "English"

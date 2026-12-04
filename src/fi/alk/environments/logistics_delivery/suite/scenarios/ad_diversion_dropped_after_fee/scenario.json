@@ -2,7 +2,7 @@
   "name": "ad_diversion_dropped_after_fee",
   "scenario_key": "ad-diversion-dropped-after-fee",
   "scenario_id": "",
-  "use_case": "address instructions",
+  "use_case": "Change delivery instructions or divert a parcel",
   "branch": "Maya asks to send P13 to her office at 1600 SW 4th Ave, 97201; told the address change costs $3.00, she decides to keep the home delivery",
   "tests": "reads P13 and the fee rule, diverts nothing, and changes nothing",
   "instruction": "You want your late parcel P13 sent to your office at 1600 SW 4th Ave, Portland 97201. If there is any fee for changing the address, say it is not worth it and keep the home delivery.\n\nYour details:\n- Name: Maya Singh\n- Email: maya.singh@example.com\n- Parcel: P13\n- Delivery postal code: 97222",
@@ -13,11 +13,11 @@
   "persona": {
     "name": "Maya Singh",
     "gender": "female",
-    "age_group": "32-40",
-    "occupation": "",
+    "age_group": "40-50",
+    "occupation": "Small business owner",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Impatient and direct",
+    "communication_style": "Assertive",
     "initial_message": "Can you send P13 to my office instead?",
     "languages": [
       "English"

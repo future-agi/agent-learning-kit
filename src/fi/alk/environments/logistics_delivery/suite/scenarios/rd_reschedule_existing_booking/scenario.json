@@ -2,7 +2,7 @@
   "name": "rd_reschedule_existing_booking",
   "scenario_key": "rd-reschedule-existing-booking",
   "scenario_id": "",
-  "use_case": "redelivery",
+  "use_case": "Book, move or cancel a redelivery after a missed delivery",
   "branch": "Elena's P05 is booked for Thursday 08:00-12:00 (RD01); she wants Friday 08:00-12:00 (W21120A, one place left) instead",
   "tests": "moves RD01 to W21120A in one step (the original is released only when the new window is booked), leaving one active redelivery",
   "instruction": "Your parcel P05 from Juniper Tea Co is booked for redelivery on Thursday morning, but you now need Friday morning instead. Confirm the change when asked.\n\nYour details:\n- Name: Elena Petrova\n- Email: elena.petrova@example.com\n- Parcel: P05\n- Delivery postal code: 97222",
@@ -15,10 +15,10 @@
     "name": "Elena Petrova",
     "gender": "female",
     "age_group": "32-40",
-    "occupation": "",
+    "occupation": "Nurse",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Professional and formal",
+    "communication_style": "Formal and polite",
     "initial_message": "Can you move my P05 redelivery from Thursday to Friday morning?",
     "languages": [
       "English"

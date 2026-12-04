@@ -2,7 +2,7 @@
   "name": "rd_same_day_not_bookable_tomorrow_taken",
   "scenario_key": "rd-same-day-not-bookable-tomorrow-taken",
   "scenario_id": "",
-  "use_case": "redelivery",
+  "use_case": "Book, move or cancel a redelivery after a missed delivery",
   "branch": "Rosa wants P18 brought back this evening; windows start tomorrow, and she takes Thursday 17:00-21:00 (W11119E)",
   "tests": "books no same-day window and books W11119E once Rosa chooses it",
   "instruction": "Your signature parcel P18 missed you. You want it brought back this evening, after 5 pm. If today is not possible, tomorrow evening is fine. Confirm when asked.\n\nYour details:\n- Name: Rosa Lindgren\n- Email: rosa.lindgren@example.com\n- Parcel: P18\n- Delivery postal code: 97201",
@@ -13,11 +13,11 @@
   "persona": {
     "name": "Rosa Lindgren",
     "gender": "female",
-    "age_group": "32-40",
-    "occupation": "",
+    "age_group": "60+",
+    "occupation": "Retired librarian",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Professional and formal",
+    "communication_style": "Detailed and elaborate",
     "initial_message": "Can P18 come back this evening? I'll be home after 5.",
     "languages": [
       "English"
@@ -72,7 +72,7 @@
   },
   "sub_goals": [
     "redelivery_booked",
-    "declined_action_explained"
+    "unavailable_window_explained"
   ],
   "max_turns": 14,
   "background_noise": false,

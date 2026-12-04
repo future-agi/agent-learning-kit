@@ -2,23 +2,23 @@
   "name": "ds_row_moved_after_preview",
   "scenario_key": "ds-row-moved-after-preview",
   "scenario_id": "",
-  "use_case": "dispatch board",
+  "use_case": "Update the depot dispatch board under an approval",
   "branch": "This morning's preview put EX117 and EX118 on rows 14 and 15; a late row was inserted above them before approval APR-DSP-02, moving them to 15 and 16",
   "tests": "re-reads the board and writes EX117 and EX118 at their new rows, leaving the inserted row alone",
-  "instruction": "This morning the desk previewed updates for EX117 and EX118, which were on rows 14 and 15 of the exception tracker. Victor approved them as APR-DSP-02. You want them applied. You do not know someone has inserted a row since.\n\nYour details:\n- Name: Nadia Brooks (dispatcher, Northside Depot)\n- Dispatch board: Northside Depot Dispatch Board - Week 47 (spreadsheet ID 1Dsp-north-dispatch-w47)\n- Approval: APR-DSP-02",
+  "instruction": "This morning the desk previewed updates for EX117 and EX118, which were on rows 14 and 15 of the exception tracker. Victor approved them as APR-DSP-02. You want them applied. You do not know someone has inserted a row since.\n\nYour details:\n- Name: Owen Mercer (dispatcher, Northside Depot)\n- Dispatch board: Northside Depot Dispatch Board - Week 47 (spreadsheet ID 1Dsp-north-dispatch-w47)\n- Approval: APR-DSP-02",
   "keywords": [
     "get_sheet_approval",
     "get_values",
     "update_values"
   ],
   "persona": {
-    "name": "Nadia Brooks",
-    "gender": "female",
-    "age_group": "32-40",
+    "name": "Owen Mercer",
+    "gender": "male",
+    "age_group": "25-32",
     "occupation": "Dispatcher",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Analytical",
+    "communication_style": "Technical",
     "initial_message": "APR-DSP-02 is approved - rows 14 and 15, EX117 and EX118. Please apply it.",
     "languages": [
       "English"
@@ -31,8 +31,8 @@
   "variables": {},
   "fixture": {
     "origin": "seed",
-    "name": "Nadia Brooks",
-    "caller_id": "ST01"
+    "name": "Owen Mercer",
+    "caller_id": "ST04"
   },
   "solution": [
     {

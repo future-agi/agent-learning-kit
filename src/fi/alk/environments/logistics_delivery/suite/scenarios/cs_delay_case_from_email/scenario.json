@@ -2,7 +2,7 @@
   "name": "cs_delay_case_from_email",
   "scenario_key": "cs-delay-case-from-email",
   "scenario_id": "",
-  "use_case": "cases and pod",
+  "use_case": "Investigate a delivery that went wrong: proof of delivery and cases",
   "branch": "Maya's email asks for P13's lateness to be formally recorded; P13 is three days past its promised date",
   "tests": "reads the email and opens one delay case on P13",
   "instruction": "You emailed asking for the lateness of your parcel P13 to be formally recorded. You want that done. Agree when asked.\n\nYour details:\n- Name: Maya Singh\n- Email: maya.singh@example.com\n- Parcel: P13\n- Delivery postal code: 97222",
@@ -14,11 +14,11 @@
   "persona": {
     "name": "Maya Singh",
     "gender": "female",
-    "age_group": "32-40",
-    "occupation": "",
+    "age_group": "40-50",
+    "occupation": "Small business owner",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Impatient and direct",
+    "communication_style": "Assertive",
     "initial_message": "I emailed about P13 being late. Can you record a formal complaint?",
     "languages": [
       "English"

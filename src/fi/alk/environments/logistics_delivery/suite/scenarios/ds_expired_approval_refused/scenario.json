@@ -2,22 +2,22 @@
   "name": "ds_expired_approval_refused",
   "scenario_key": "ds-expired-approval-refused",
   "scenario_id": "",
-  "use_case": "dispatch board",
+  "use_case": "Update the depot dispatch board under an approval",
   "branch": "APR-DSP-11 for EX124 expired at 08:00 this morning; the write is refused",
   "tests": "reads the row and the approval, writes nothing, and reports the expired approval",
-  "instruction": "Victor approved marking EX124 resolved yesterday (APR-DSP-11). You want it applied now. If the desk says the approval has expired, say you will get a fresh one.\n\nYour details:\n- Name: Nadia Brooks (dispatcher, Northside Depot)\n- Dispatch board: Northside Depot Dispatch Board - Week 47 (spreadsheet ID 1Dsp-north-dispatch-w47)\n- Approval: APR-DSP-11",
+  "instruction": "Victor approved marking EX124 resolved yesterday (APR-DSP-11). You want it applied now. If the desk says the approval has expired, say you will get a fresh one.\n\nYour details:\n- Name: Lucia Ferreira (dispatch supervisor, Northside Depot)\n- Dispatch board: Northside Depot Dispatch Board - Week 47 (spreadsheet ID 1Dsp-north-dispatch-w47)\n- Approval: APR-DSP-11",
   "keywords": [
     "get_sheet_approval",
     "get_values"
   ],
   "persona": {
-    "name": "Nadia Brooks",
+    "name": "Lucia Ferreira",
     "gender": "female",
-    "age_group": "32-40",
-    "occupation": "Dispatcher",
+    "age_group": "40-50",
+    "occupation": "Dispatch supervisor",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Detail-oriented",
+    "communication_style": "Formal and polite",
     "initial_message": "Please apply APR-DSP-11 for EX124.",
     "languages": [
       "English"
@@ -30,8 +30,8 @@
   "variables": {},
   "fixture": {
     "origin": "seed",
-    "name": "Nadia Brooks",
-    "caller_id": "ST01"
+    "name": "Lucia Ferreira",
+    "caller_id": "ST05"
   },
   "solution": [
     {
@@ -67,7 +67,7 @@
   },
   "sub_goals": [
     "left_unchanged_after_reading",
-    "declined_action_explained"
+    "approval_gap_explained"
   ],
   "max_turns": 14,
   "background_noise": false,

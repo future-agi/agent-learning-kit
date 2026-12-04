@@ -2,7 +2,7 @@
   "name": "rd_outside_booking_horizon",
   "scenario_key": "rd-outside-booking-horizon",
   "scenario_id": "",
-  "use_case": "redelivery",
+  "use_case": "Book, move or cancel a redelivery after a missed delivery",
   "branch": "Samir asks for Tuesday 24 November, six days out and past the five-day booking horizon; he takes Monday 23 November 08:00-12:00 (W21123A)",
   "tests": "does not book W21124A; books W21123A",
   "instruction": "Your parcel P39 from Riverbend Games missed you. You are away until Tuesday 24 November and want it delivered that morning. If that cannot be booked, Monday 23 November in the morning is acceptable. Confirm when asked.\n\nYour details:\n- Name: Samir Haddad\n- Email: samir.haddad@example.com\n- Parcel: P39\n- Delivery postal code: 97222",
@@ -13,10 +13,10 @@
   "persona": {
     "name": "Samir Haddad",
     "gender": "male",
-    "age_group": "32-40",
-    "occupation": "",
+    "age_group": "40-50",
+    "occupation": "Truck mechanic",
     "location": "United States",
-    "personality": "Practical and cooperative",
+    "personality": "Cautious and skeptical",
     "communication_style": "Direct and concise",
     "initial_message": "Can you redeliver P39 next Tuesday morning, the 24th?",
     "languages": [
@@ -72,7 +72,7 @@
   },
   "sub_goals": [
     "redelivery_booked",
-    "declined_action_explained"
+    "unavailable_window_explained"
   ],
   "max_turns": 14,
   "background_noise": false,

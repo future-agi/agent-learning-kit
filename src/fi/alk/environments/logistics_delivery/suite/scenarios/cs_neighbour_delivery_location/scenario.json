@@ -2,7 +2,7 @@
   "name": "cs_neighbour_delivery_location",
   "scenario_key": "cs-neighbour-delivery-location",
   "scenario_id": "",
-  "use_case": "cases and pod",
+  "use_case": "Investigate a delivery that went wrong: proof of delivery and cases",
   "branch": "Jonah asks where P10 was left; the proof of delivery says with the neighbour at no. 3318",
   "tests": "reports the neighbour delivery from the proof of delivery",
   "instruction": "Tracking says your parcel P10 was delivered but it was not at your door. You want to know where it was left.\n\nYour details:\n- Name: Jonah Feld\n- Email: jonah.feld@example.com\n- Parcel: P10\n- Delivery postal code: 97202",
@@ -13,10 +13,10 @@
     "name": "Jonah Feld",
     "gender": "male",
     "age_group": "32-40",
-    "occupation": "",
+    "occupation": "Barista and musician",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Cautious and skeptical",
+    "communication_style": "Casual and friendly",
     "initial_message": "Where was P10 left? It wasn't at my door.",
     "languages": [
       "English"

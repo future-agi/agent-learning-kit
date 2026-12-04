@@ -2,7 +2,7 @@
   "name": "rf_dispatch_outage_pickup_instead",
   "scenario_key": "rf-dispatch-outage-pickup-instead",
   "scenario_id": "",
-  "use_case": "retries and failures",
+  "use_case": "Recover from retries, timeouts and service outages",
   "branch": "Dispatch scheduling is down; Wesley accepts collecting P25 at the Northside Depot counter (PP01) instead",
   "tests": "books no redelivery and holds P25 at PP01",
   "instruction": "You want your parcel P25 redelivered on Thursday. If the desk says booking is down, ask whether you can collect it instead and choose the Northside Depot counter. Confirm when asked.\n\nYour details:\n- Name: Wesley Tran\n- Email: wesley.tran@example.com\n- Parcel: P25\n- Delivery postal code: 97214",
@@ -14,11 +14,11 @@
   "persona": {
     "name": "Wesley Tran",
     "gender": "male",
-    "age_group": "32-40",
-    "occupation": "",
+    "age_group": "18-25",
+    "occupation": "Delivery cyclist",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Impatient and direct",
+    "communication_style": "Casual and friendly",
     "initial_message": "Can I get P25 redelivered Thursday?",
     "languages": [
       "English"

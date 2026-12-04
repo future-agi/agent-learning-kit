@@ -78,17 +78,20 @@ def _key(args):
     return key
 
 
-def _next_id(db, table, column, prefix, start):
+def _next_id(db, table, column, prefix, start, width=2):
+    """The next ID after the highest in use (never a row count), zero-padded like the seeded IDs
+    (RD01, AC01, DC301)."""
     rows = db.query(f"SELECT {column} AS v FROM {table}")
     used = [int(r["v"][len(prefix):]) for r in rows if str(r["v"]).startswith(prefix) and str(r["v"])[len(prefix):].isdigit()]
-    return f"{prefix}{max(used + [start - 1]) + 1}"
+    return f"{prefix}{max(used + [start - 1]) + 1:0{width}d}"
 
 
-def _fee(db, p, window):
+def _fee(db, p, window, moving=None):
     """The redelivery fee in cents: the first redelivery (counting those scheduled or made, not cancelled ones) is free, later ones cost the zone's fee,
-    and a Saturday window adds the Saturday surcharge."""
+    and a Saturday window adds the Saturday surcharge. `moving` is the request a move replaces: it is not a prior redelivery of its own replacement,
+    so moving a free redelivery stays free, as cancelling and rebooking it would."""
     zone = db.one("SELECT * FROM zones WHERE zone_id = ?", [p["zone_id"]])
-    prior = db.one("SELECT COUNT(*) AS c FROM redelivery_requests WHERE parcel_id = ? AND status IN ('scheduled', 'completed')", [p["parcel_id"]])["c"]
+    prior = db.one("SELECT COUNT(*) AS c FROM redelivery_requests WHERE parcel_id = ? AND status IN ('scheduled', 'completed') AND request_id <> ?", [p["parcel_id"], moving or ""])["c"]
     free = int(_policy(db, "free_redeliveries", 1))
     base = 0 if prior < free else int(zone["redelivery_fee_cents"])
     saturday = int(_policy(db, "saturday_surcharge_cents", 300)) if window and window["is_saturday"] else 0

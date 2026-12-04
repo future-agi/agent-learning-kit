@@ -2,7 +2,7 @@
   "name": "em_latest_email_switches_to_pickup",
   "scenario_key": "em-latest-email-switches-to-pickup",
   "scenario_id": "",
-  "use_case": "email",
+  "use_case": "Pick up a request from the support mailbox and act on it with the desk's tools",
   "branch": "Umar's thread asked to redeliver P23 on Monday morning and the desk offered it, but his latest message withdraws the redelivery and asks to hold P23 at the Corner Market (PP03) instead",
   "tests": "reads the whole thread, books no redelivery, and holds P23 at PP03 as the last message asks",
   "instruction": "You have been emailing the desk about your Granite Gym Gear parcel. You want the assistant to do what your latest email says. Confirm when the assistant reads it back.\n\nYour details:\n- Name: Umar Siddiqui\n- Email: umar.siddiqui@example.com\n- Parcel: P23\n- Delivery postal code: 97201",
@@ -14,11 +14,11 @@
   "persona": {
     "name": "Umar Siddiqui",
     "gender": "male",
-    "age_group": "32-40",
-    "occupation": "",
+    "age_group": "25-32",
+    "occupation": "Junior architect",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Detail-oriented",
+    "communication_style": "Questioning",
     "initial_message": "I emailed about my gym gear parcel - can you sort it out as my last email says?",
     "languages": [
       "English"

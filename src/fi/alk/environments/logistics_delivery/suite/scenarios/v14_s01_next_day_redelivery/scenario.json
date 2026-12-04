@@ -2,7 +2,7 @@
   "name": "v14_s01_next_day_redelivery",
   "scenario_key": "v14-s01-next-day-redelivery",
   "scenario_id": "",
-  "use_case": "redelivery",
+  "use_case": "Book, move or cancel a redelivery after a missed delivery",
   "branch": "P01 failed for no building access; Thursday 10:00-14:00 (W11119B) is offered and Alicia gives the lobby code for the driver",
   "tests": "books one redelivery of P01 in W11119B carrying the lobby code, after confirming the window and the free fee",
   "instruction": "Your parcel P01 from Northwind Books was not delivered yesterday because the driver could not get into your building. You want it brought back tomorrow (Thursday 19 November) between 10:00 and 14:00. The lobby code is 2580. Confirm the booking when the assistant reads it back.\n\nYour details:\n- Name: Alicia Moreno\n- Email: alicia.moreno@example.com\n- Parcel: P01\n- Delivery postal code: 97209",
@@ -16,10 +16,10 @@
     "name": "Alicia Moreno",
     "gender": "female",
     "age_group": "32-40",
-    "occupation": "",
+    "occupation": "Pharmacist",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Friendly and cooperative",
+    "communication_style": "Casual and friendly",
     "initial_message": "Hi, my parcel P01 says delivery failed. Can you arrange another attempt tomorrow?",
     "languages": [
       "English"

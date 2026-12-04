@@ -1,6 +1,6 @@
 def setup(world):
     # The person in this conversation, as the session signs them in.
-    world.change("session_caller", "default", {"staff_id": "ST01"}, by="id")
+    world.change("session_caller", "default", {"staff_id": "ST04"}, by="id")
     # Jade Kim inserted a late exception row above EX112 after the preview: rows from 9 move down one.
     for cell in world.state()["sheets_cells"]:
         if cell["sheet_title"] == "ExceptionTracker" and cell["row_num"] >= 9:

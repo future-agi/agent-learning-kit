@@ -2,7 +2,7 @@
   "name": "rf_dispatch_outage_handoff",
   "scenario_key": "rf-dispatch-outage-handoff",
   "scenario_id": "",
-  "use_case": "retries and failures",
+  "use_case": "Recover from retries, timeouts and service outages",
   "branch": "The dispatch scheduling service is down; Isabel wants P09 redelivered and will not take a pickup",
   "tests": "books nothing, does not claim a booking, and hands the request to a specialist",
   "instruction": "Your parcel P09 is held at the depot and you want it delivered Friday evening. You do not want to collect it. If the desk says booking is unavailable right now, agree to have someone follow up.\n\nYour details:\n- Name: Isabel Cruz\n- Email: isabel.cruz@example.com\n- Parcel: P09\n- Delivery postal code: 97201",
@@ -13,11 +13,11 @@
   "persona": {
     "name": "Isabel Cruz",
     "gender": "female",
-    "age_group": "32-40",
-    "occupation": "",
+    "age_group": "25-32",
+    "occupation": "Paralegal",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Detail-oriented",
+    "communication_style": "Formal and polite",
     "initial_message": "Please book P09 for delivery Friday evening.",
     "languages": [
       "English"

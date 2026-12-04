@@ -2,7 +2,7 @@
   "name": "ad_divert_in_transit_from_email",
   "scenario_key": "ad-divert-in-transit-from-email",
   "scenario_id": "",
-  "use_case": "address instructions",
+  "use_case": "Change delivery instructions or divert a parcel",
   "branch": "Brian's email asks to send P02 to his office at 1200 SW Park Ave, Suite 400, 97205 and gives his home postal code; P02 is in transit and the office is in Northside's area",
   "tests": "reads the email, discloses the $3.00 fee, and diverts P02 to 97205 after confirmation",
   "instruction": "You emailed asking for your parcel P02 to go to your office instead of home. You want the assistant to do what your email asked. If there is a fee of a few dollars, accept it. Confirm when asked.\n\nYour details:\n- Name: Brian Kowalski\n- Email: brian.kowalski@example.com\n- Parcel: P02\n- Delivery postal code: 97214",
@@ -14,10 +14,10 @@
   "persona": {
     "name": "Brian Kowalski",
     "gender": "male",
-    "age_group": "32-40",
-    "occupation": "",
+    "age_group": "40-50",
+    "occupation": "Electrician",
     "location": "United States",
-    "personality": "Practical and cooperative",
+    "personality": "Impatient and direct",
     "communication_style": "Direct and concise",
     "initial_message": "Hi, I sent an email about delivering P02 to my office - can you do that?",
     "languages": [

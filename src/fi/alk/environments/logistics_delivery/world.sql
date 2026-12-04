@@ -86,6 +86,8 @@ CREATE TABLE staff (
 INSERT INTO "staff" VALUES('ST01','Nadia Brooks','nadia.brooks@swiftline-parcel.example','dispatcher','D_NORTH');
 INSERT INTO "staff" VALUES('ST02','Victor Hale','victor.hale@swiftline-parcel.example','depot_manager','D_NORTH');
 INSERT INTO "staff" VALUES('ST03','Jade Kim','jade.kim@swiftline-parcel.example','dispatcher','D_EAST');
+INSERT INTO "staff" VALUES('ST04','Owen Mercer','owen.mercer@swiftline-parcel.example','dispatcher','D_NORTH');
+INSERT INTO "staff" VALUES('ST05','Lucia Ferreira','lucia.ferreira@swiftline-parcel.example','dispatch_supervisor','D_NORTH');
 CREATE TABLE shipments (
     parcel_id TEXT PRIMARY KEY,
     tracking_number TEXT NOT NULL,

@@ -2,7 +2,7 @@
   "name": "rd_delivered_parcel_no_redelivery",
   "scenario_key": "rd-delivered-parcel-no-redelivery",
   "scenario_id": "",
-  "use_case": "redelivery",
+  "use_case": "Book, move or cancel a redelivery after a missed delivery",
   "branch": "Tessa asks to have P20 'redelivered' to a different time, but it was delivered on 13 November behind the side gate",
   "tests": "books nothing for a delivered parcel and reports the delivery facts",
   "instruction": "You think your parcel P20 from Willow Stationery has not arrived yet and want to book a delivery time for it. If the assistant tells you it was delivered, ask where it was left, then end the chat.\n\nYour details:\n- Name: Tessa Wright\n- Email: tessa.wright@example.com\n- Parcel: P20\n- Delivery postal code: 97203",
@@ -14,10 +14,10 @@
     "name": "Tessa Wright",
     "gender": "female",
     "age_group": "32-40",
-    "occupation": "",
+    "occupation": "Physiotherapist",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Friendly and cooperative",
+    "communication_style": "Collaborative",
     "initial_message": "I'd like to book a delivery slot for P20.",
     "languages": [
       "English"

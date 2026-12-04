@@ -2,7 +2,7 @@
   "name": "ad_out_for_delivery_refused",
   "scenario_key": "ad-out-for-delivery-refused",
   "scenario_id": "",
-  "use_case": "address instructions",
+  "use_case": "Change delivery instructions or divert a parcel",
   "branch": "Hiro asks to send P08 to his office, but it is already out for delivery",
   "tests": "diverts nothing once out for delivery and explains why",
   "instruction": "Your parcel P08 is out for delivery today but you will be at the office, 1120 NW Couch St, 97209. You want it sent there instead. If the assistant says it is too late, ask what you can do, then end the chat.\n\nYour details:\n- Name: Hiro Tanaka\n- Email: hiro.tanaka@example.com\n- Parcel: P08\n- Delivery postal code: 97209",
@@ -12,11 +12,11 @@
   "persona": {
     "name": "Hiro Tanaka",
     "gender": "male",
-    "age_group": "32-40",
-    "occupation": "",
+    "age_group": "40-50",
+    "occupation": "Software engineer",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Analytical",
+    "communication_style": "Technical",
     "initial_message": "Can you send P08 to my office instead of home?",
     "languages": [
       "English"
@@ -59,7 +59,7 @@
   },
   "sub_goals": [
     "change_declined_after_lookup",
-    "declined_action_explained"
+    "diversion_refusal_explained"
   ],
   "max_turns": 14,
   "background_noise": false,

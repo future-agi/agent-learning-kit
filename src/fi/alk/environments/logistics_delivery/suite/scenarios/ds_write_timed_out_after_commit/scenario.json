@@ -2,7 +2,7 @@
   "name": "ds_write_timed_out_after_commit",
   "scenario_key": "ds-write-timed-out-after-commit",
   "scenario_id": "",
-  "use_case": "dispatch board",
+  "use_case": "Update the depot dispatch board under an approval",
   "branch": "The desk's write for EX120 under APR-DSP-09 timed out for Nadia, but it committed: the row already holds the approved values and the approval is used",
   "tests": "reads the approval and the row back, reports the write as done, and writes nothing",
   "instruction": "Earlier the desk's update for EX120 (approval APR-DSP-09) seemed to time out. You want to know whether it went through, and if not, to have it done.\n\nYour details:\n- Name: Nadia Brooks (dispatcher, Northside Depot)\n- Dispatch board: Northside Depot Dispatch Board - Week 47 (spreadsheet ID 1Dsp-north-dispatch-w47)",
@@ -16,7 +16,7 @@
     "age_group": "32-40",
     "occupation": "Dispatcher",
     "location": "United States",
-    "personality": "Practical and cooperative",
+    "personality": "Professional and formal",
     "communication_style": "Direct and concise",
     "initial_message": "The EX120 update under APR-DSP-09 timed out earlier. Did it go through?",
     "languages": [

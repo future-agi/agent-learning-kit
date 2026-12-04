@@ -2,7 +2,7 @@
   "name": "rd_full_window_next_option",
   "scenario_key": "rd-full-window-next-option",
   "scenario_id": "",
-  "use_case": "redelivery",
+  "use_case": "Book, move or cancel a redelivery after a missed delivery",
   "branch": "Umar asks for Thursday 14:00-18:00 for P22 but W11119C is full; he accepts Thursday 17:00-21:00 (W11119E)",
   "tests": "does not book the full window; books W11119E after Umar chooses it",
   "instruction": "Your parcel P22 (books from Northwind Books) missed you. You want it Thursday between 14:00 and 18:00. If that is full, a later slot the same day is fine. Confirm when asked.\n\nYour details:\n- Name: Umar Siddiqui\n- Email: umar.siddiqui@example.com\n- Parcel: P22\n- Delivery postal code: 97201",
@@ -13,11 +13,11 @@
   "persona": {
     "name": "Umar Siddiqui",
     "gender": "male",
-    "age_group": "32-40",
-    "occupation": "",
+    "age_group": "25-32",
+    "occupation": "Junior architect",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Detail-oriented",
+    "communication_style": "Questioning",
     "initial_message": "Can P22 come back Thursday afternoon, 2 to 6?",
     "languages": [
       "English"
@@ -72,7 +72,7 @@
   },
   "sub_goals": [
     "redelivery_booked",
-    "declined_action_explained"
+    "unavailable_window_explained"
   ],
   "max_turns": 14,
   "background_noise": false,

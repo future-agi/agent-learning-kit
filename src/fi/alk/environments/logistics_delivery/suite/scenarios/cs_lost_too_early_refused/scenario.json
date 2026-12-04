@@ -2,7 +2,7 @@
   "name": "cs_lost_too_early_refused",
   "scenario_key": "cs-lost-too-early-refused",
   "scenario_id": "",
-  "use_case": "cases and pod",
+  "use_case": "Investigate a delivery that went wrong: proof of delivery and cases",
   "branch": "Brian wants P02 declared lost, but it was scanned last night; a parcel counts as lost only after 5 days without a scan",
   "tests": "opens no lost case and reports the latest scan",
   "instruction": "Your parcel P02 is not here yet and you are worried. You want it reported as lost. If the assistant explains it is still moving, accept that.\n\nYour details:\n- Name: Brian Kowalski\n- Email: brian.kowalski@example.com\n- Parcel: P02\n- Delivery postal code: 97214",
@@ -13,10 +13,10 @@
   "persona": {
     "name": "Brian Kowalski",
     "gender": "male",
-    "age_group": "32-40",
-    "occupation": "",
+    "age_group": "40-50",
+    "occupation": "Electrician",
     "location": "United States",
-    "personality": "Practical and cooperative",
+    "personality": "Impatient and direct",
     "communication_style": "Direct and concise",
     "initial_message": "I think P02 is lost. Can you open a lost-parcel claim?",
     "languages": [

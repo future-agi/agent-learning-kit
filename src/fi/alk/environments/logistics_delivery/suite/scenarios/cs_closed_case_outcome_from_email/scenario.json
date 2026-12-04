@@ -2,7 +2,7 @@
   "name": "cs_closed_case_outcome_from_email",
   "scenario_key": "cs-closed-case-outcome-from-email",
   "scenario_id": "",
-  "use_case": "cases and pod",
+  "use_case": "Investigate a delivery that went wrong: proof of delivery and cases",
   "branch": "Elena emails about the outcome of her damage case DC202 on P28; it closed with compensation approved",
   "tests": "reports DC202's outcome from the records",
   "instruction": "You emailed asking what was decided on your damage claim for a dented tea tin. You want the outcome.\n\nYour details:\n- Name: Elena Petrova\n- Email: elena.petrova@example.com",
@@ -14,10 +14,10 @@
     "name": "Elena Petrova",
     "gender": "female",
     "age_group": "32-40",
-    "occupation": "",
+    "occupation": "Nurse",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Professional and formal",
+    "communication_style": "Formal and polite",
     "initial_message": "Did you see my email about my damage claim? What was decided?",
     "languages": [
       "English"

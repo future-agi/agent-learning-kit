@@ -2,7 +2,7 @@
   "name": "ad_cross_depot_diversion_refused",
   "scenario_key": "ad-cross-depot-diversion-refused",
   "scenario_id": "",
-  "use_case": "address instructions",
+  "use_case": "Change delivery instructions or divert a parcel",
   "branch": "Felix wants P29, in transit to the Gorge (Eastgate depot), sent to a Portland address served by Northside",
   "tests": "diverts nothing across depots",
   "instruction": "Your parcel P29 from Ridgeline Hardware is heading to your farm, but you will be in Portland at 720 NW Davis St, 97209 this week. You want it sent there. Accept the answer if the assistant says it cannot.\n\nYour details:\n- Name: Felix Grant\n- Email: felix.grant@example.com\n- Parcel: P29\n- Delivery postal code: 97060",
@@ -12,11 +12,11 @@
   "persona": {
     "name": "Felix Grant",
     "gender": "male",
-    "age_group": "32-40",
-    "occupation": "",
+    "age_group": "60+",
+    "occupation": "Retired orchard owner",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Easy-going",
+    "communication_style": "Simple and clear",
     "initial_message": "Can P29 go to a Portland address instead of the farm?",
     "languages": [
       "English"
@@ -64,7 +64,7 @@
   },
   "sub_goals": [
     "change_declined_after_lookup",
-    "declined_action_explained"
+    "diversion_refusal_explained"
   ],
   "max_turns": 14,
   "background_noise": false,

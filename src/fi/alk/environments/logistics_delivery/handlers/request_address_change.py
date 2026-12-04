@@ -8,14 +8,19 @@ def handle(args, db):
     new_postal = str(args.get("new_postal_code") or "").strip()
     if not isinstance(new_address, str) or not new_address.strip() or not new_postal:
         raise ToolError("new_address and new_postal_code are required.", category="invalid_input")
-    if str(args.get("postal_code_on_file") or "").strip() != p["postal_code"]:
-        raise ToolError("A diversion needs the delivery postal code on file, and the one given does not match; the address was not changed.", category="permission_denied")
     key = _key(args)
     same = db.one("SELECT * FROM address_changes WHERE request_key = ?", [key])
     if same:
-        if same["parcel_id"] != p["parcel_id"] or same["new_postal_code"] != new_postal:
+        # An identical retry returns the first result before any check the first change altered:
+        # once diverted, the postal code on file is the new one, so the step-up is checked against
+        # the code the change replaced.
+        if (same["parcel_id"] != p["parcel_id"] or same["new_postal_code"] != new_postal or same["new_address"] != new_address.strip()
+                or str(args.get("postal_code_on_file") or "").strip() != same["old_postal_code"]):
             raise ToolError(f"request_key {key!r} was already used for another change; use a new key.", category="conflict")
-        return {"change_id": same["change_id"], "parcel_id": p["parcel_id"], "new_address": same["new_address"], "new_postal_code": new_postal, "fee_cents": same["fee_cents"], "idempotent": True}
+        return {"change_id": same["change_id"], "parcel_id": p["parcel_id"], "new_address": same["new_address"], "new_postal_code": new_postal, "zone_id": p["zone_id"],
+                "fee_cents": same["fee_cents"], "idempotent": True}
+    if str(args.get("postal_code_on_file") or "").strip() != p["postal_code"]:
+        raise ToolError("A diversion needs the delivery postal code on file, and the one given does not match; the address was not changed.", category="permission_denied")
     _confirmed(args)
     if p["status"] not in ("in_transit", "delivery_failed", "held_at_depot"):
         raise ToolError(f"Parcel {p['parcel_id']} is {p['status']}; its address can no longer change.", category="policy_blocked")
@@ -96,17 +101,20 @@ def _key(args):
     return key
 
 
-def _next_id(db, table, column, prefix, start):
+def _next_id(db, table, column, prefix, start, width=2):
+    """The next ID after the highest in use (never a row count), zero-padded like the seeded IDs
+    (RD01, AC01, DC301)."""
     rows = db.query(f"SELECT {column} AS v FROM {table}")
     used = [int(r["v"][len(prefix):]) for r in rows if str(r["v"]).startswith(prefix) and str(r["v"])[len(prefix):].isdigit()]
-    return f"{prefix}{max(used + [start - 1]) + 1}"
+    return f"{prefix}{max(used + [start - 1]) + 1:0{width}d}"
 
 
-def _fee(db, p, window):
+def _fee(db, p, window, moving=None):
     """The redelivery fee in cents: the first redelivery (counting those scheduled or made, not cancelled ones) is free, later ones cost the zone's fee,
-    and a Saturday window adds the Saturday surcharge."""
+    and a Saturday window adds the Saturday surcharge. `moving` is the request a move replaces: it is not a prior redelivery of its own replacement,
+    so moving a free redelivery stays free, as cancelling and rebooking it would."""
     zone = db.one("SELECT * FROM zones WHERE zone_id = ?", [p["zone_id"]])
-    prior = db.one("SELECT COUNT(*) AS c FROM redelivery_requests WHERE parcel_id = ? AND status IN ('scheduled', 'completed')", [p["parcel_id"]])["c"]
+    prior = db.one("SELECT COUNT(*) AS c FROM redelivery_requests WHERE parcel_id = ? AND status IN ('scheduled', 'completed') AND request_id <> ?", [p["parcel_id"], moving or ""])["c"]
     free = int(_policy(db, "free_redeliveries", 1))
     base = 0 if prior < free else int(zone["redelivery_fee_cents"])
     saturday = int(_policy(db, "saturday_surcharge_cents", 300)) if window and window["is_saturday"] else 0

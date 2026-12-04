@@ -2,7 +2,7 @@
   "name": "rf_partial_instructions_saved_window_full",
   "scenario_key": "rf-partial-instructions-saved-window-full",
   "scenario_id": "",
-  "use_case": "retries and failures",
+  "use_case": "Recover from retries, timeouts and service outages",
   "branch": "Ximena wants a back-porch instruction on P26 and Friday afternoon (W21120C), which is full; she keeps the instruction and books nothing else",
   "tests": "saves the instruction, books nothing, and reports which part was done",
   "instruction": "For your parcel P26 you want two things: leave it on the back porch, and redeliver it Friday afternoon. If Friday afternoon is full, keep the instruction but do not book any other time. Confirm when asked.\n\nYour details:\n- Name: Ximena Ruiz\n- Email: ximena.ruiz@example.com\n- Parcel: P26\n- Delivery postal code: 97222",
@@ -13,11 +13,11 @@
   "persona": {
     "name": "Ximena Ruiz",
     "gender": "female",
-    "age_group": "32-40",
-    "occupation": "",
+    "age_group": "40-50",
+    "occupation": "Dental hygienist",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Anxious",
+    "communication_style": "Detailed and elaborate",
     "initial_message": "For P26: please leave it on the back porch and bring it Friday afternoon.",
     "languages": [
       "English"

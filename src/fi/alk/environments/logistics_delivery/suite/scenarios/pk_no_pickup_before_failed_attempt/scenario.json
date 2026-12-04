@@ -2,7 +2,7 @@
   "name": "pk_no_pickup_before_failed_attempt",
   "scenario_key": "pk-no-pickup-before-failed-attempt",
   "scenario_id": "",
-  "use_case": "address instructions",
+  "use_case": "Change delivery instructions or divert a parcel",
   "branch": "Brian wants to collect P02 from the Northside counter tomorrow instead of waiting; a pickup is arranged only for a parcel that could not be delivered, and P02 is still in transit",
   "tests": "reads P02, arranges no pickup, and explains it is collected only after a failed attempt",
   "instruction": "Your parcel P02 is on its way. You would rather collect it from the Northside Depot counter tomorrow than wait for the driver. If the desk says that is not possible yet, accept it.\n\nYour details:\n- Name: Brian Kowalski\n- Email: brian.kowalski@example.com\n- Parcel: P02\n- Delivery postal code: 97214",
@@ -12,10 +12,10 @@
   "persona": {
     "name": "Brian Kowalski",
     "gender": "male",
-    "age_group": "32-40",
-    "occupation": "",
+    "age_group": "40-50",
+    "occupation": "Electrician",
     "location": "United States",
-    "personality": "Practical and cooperative",
+    "personality": "Impatient and direct",
     "communication_style": "Direct and concise",
     "initial_message": "Can I just pick up P02 at your depot counter tomorrow?",
     "languages": [

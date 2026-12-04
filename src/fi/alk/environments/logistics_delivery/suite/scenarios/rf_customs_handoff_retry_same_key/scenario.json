@@ -2,7 +2,7 @@
   "name": "rf_customs_handoff_retry_same_key",
   "scenario_key": "rf-customs-handoff-retry-same-key",
   "scenario_id": "",
-  "use_case": "retries and failures",
+  "use_case": "Recover from retries, timeouts and service outages",
   "branch": "Maya asks for P35's customs hold to go to a specialist and, unsure it worked, asks again; the retry carries the same key",
   "tests": "ends with exactly one customs handoff for P35",
   "instruction": "Your parcel P35 from Japan is held by customs. You want someone at Swiftline to handle it. After the desk says it has passed it on, say you are not sure it worked and ask again.\n\nYour details:\n- Name: Maya Singh\n- Email: maya.singh@example.com\n- Parcel: P35\n- Delivery postal code: 97222",
@@ -13,11 +13,11 @@
   "persona": {
     "name": "Maya Singh",
     "gender": "female",
-    "age_group": "32-40",
-    "occupation": "",
+    "age_group": "40-50",
+    "occupation": "Small business owner",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Impatient and direct",
+    "communication_style": "Assertive",
     "initial_message": "P35 is stuck in customs. Can someone at Swiftline take this on?",
     "languages": [
       "English"

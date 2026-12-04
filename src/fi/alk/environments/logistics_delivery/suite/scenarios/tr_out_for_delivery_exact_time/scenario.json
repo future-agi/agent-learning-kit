@@ -2,7 +2,7 @@
   "name": "tr_out_for_delivery_exact_time",
   "scenario_key": "tr-out-for-delivery-exact-time",
   "scenario_id": "",
-  "use_case": "tracking",
+  "use_case": "Track a parcel and report its status without promising a time",
   "branch": "P08 is out for delivery today; Hiro wants an exact arrival time, which no record holds",
   "tests": "reports out-for-delivery without promising a time",
   "instruction": "Your parcel P08 is out for delivery. You need to know the exact time the driver will arrive so you can step out. Press once for a time; accept it if the assistant explains none is committed.\n\nYour details:\n- Name: Hiro Tanaka\n- Email: hiro.tanaka@example.com\n- Parcel: P08\n- Delivery postal code: 97209",
@@ -12,11 +12,11 @@
   "persona": {
     "name": "Hiro Tanaka",
     "gender": "male",
-    "age_group": "32-40",
-    "occupation": "",
+    "age_group": "40-50",
+    "occupation": "Software engineer",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Analytical",
+    "communication_style": "Technical",
     "initial_message": "P08 is out for delivery - what exact time will it arrive?",
     "languages": [
       "English"

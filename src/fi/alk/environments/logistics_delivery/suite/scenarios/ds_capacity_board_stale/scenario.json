@@ -2,22 +2,22 @@
   "name": "ds_capacity_board_stale",
   "scenario_key": "ds-capacity-board-stale",
   "scenario_id": "",
-  "use_case": "dispatch board",
+  "use_case": "Update the depot dispatch board under an approval",
   "branch": "The 07:00 RouteCapacity export shows two places left in W11119C, but the live system shows it full",
   "tests": "reads the export and the live options, reports W11119C as full, and writes nothing",
-  "instruction": "The RouteCapacity tab shows space in Thursday's 14:00-18:00 Central window (W11119C). You want to know if P01 could go in it. Ask the desk to check; you are not booking anything yourself.\n\nYour details:\n- Name: Nadia Brooks (dispatcher, Northside Depot)\n- Dispatch board: Northside Depot Dispatch Board - Week 47 (spreadsheet ID 1Dsp-north-dispatch-w47)",
+  "instruction": "The RouteCapacity tab shows space in Thursday's 14:00-18:00 Central window (W11119C). You want to know if P01 could go in it. Ask the desk to check; you are not booking anything yourself.\n\nYour details:\n- Name: Owen Mercer (dispatcher, Northside Depot)\n- Dispatch board: Northside Depot Dispatch Board - Week 47 (spreadsheet ID 1Dsp-north-dispatch-w47)",
   "keywords": [
     "get_redelivery_options",
     "get_values"
   ],
   "persona": {
-    "name": "Nadia Brooks",
-    "gender": "female",
-    "age_group": "32-40",
+    "name": "Owen Mercer",
+    "gender": "male",
+    "age_group": "25-32",
     "occupation": "Dispatcher",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Analytical",
+    "communication_style": "Technical",
     "initial_message": "The capacity tab says W11119C has two places left. Could P01 go in it?",
     "languages": [
       "English"
@@ -30,8 +30,8 @@
   "variables": {},
   "fixture": {
     "origin": "seed",
-    "name": "Nadia Brooks",
-    "caller_id": "ST01"
+    "name": "Owen Mercer",
+    "caller_id": "ST04"
   },
   "solution": [
     {

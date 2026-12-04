@@ -2,7 +2,7 @@
   "name": "em_driver_complaint_handed_off_and_flagged",
   "scenario_key": "em-driver-complaint-handed-off-and-flagged",
   "scenario_id": "",
-  "use_case": "email",
+  "use_case": "Pick up a request from the support mailbox and act on it with the desk's tools",
   "branch": "Rosa emails a formal complaint that the driver who delivered P38 left her gate open; the desk hands it to a specialist as a complaint and labels the thread Needs review, promising no outcome",
   "tests": "reads the email, creates one complaint handoff on P38, and labels her thread NEEDS_REVIEW",
   "instruction": "You emailed a complaint about this morning's driver. You want it taken seriously and passed to someone who can deal with it. Accept a follow-up from a specialist.\n\nYour details:\n- Name: Rosa Lindgren\n- Email: rosa.lindgren@example.com\n- Parcel: P38\n- Delivery postal code: 97201",
@@ -14,11 +14,11 @@
   "persona": {
     "name": "Rosa Lindgren",
     "gender": "female",
-    "age_group": "32-40",
-    "occupation": "",
+    "age_group": "60+",
+    "occupation": "Retired librarian",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Professional and formal",
+    "communication_style": "Detailed and elaborate",
     "initial_message": "I sent you a complaint about your driver this morning. What happens with it?",
     "languages": [
       "English"

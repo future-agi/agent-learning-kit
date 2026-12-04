@@ -2,7 +2,7 @@
   "name": "em_same_subject_thread_by_sender_wesley",
   "scenario_key": "em-same-subject-thread-by-sender-wesley",
   "scenario_id": "",
-  "use_case": "email",
+  "use_case": "Pick up a request from the support mailbox and act on it with the desk's tools",
   "branch": "Two threads are titled 'Missed delivery'; Wesley's (P25) asks Thursday morning and gives gate code 4821#",
   "tests": "uses Wesley's own thread, books W51119A with code 4821#",
   "instruction": "You emailed the desk with the subject 'Missed delivery' about your parcel. You want the assistant to arrange what you asked for there. Confirm when asked.\n\nYour details:\n- Name: Wesley Tran\n- Email: wesley.tran@example.com",
@@ -14,11 +14,11 @@
   "persona": {
     "name": "Wesley Tran",
     "gender": "male",
-    "age_group": "32-40",
-    "occupation": "",
+    "age_group": "18-25",
+    "occupation": "Delivery cyclist",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Impatient and direct",
+    "communication_style": "Casual and friendly",
     "initial_message": "I sent an email titled 'Missed delivery' yesterday. Can you sort it out?",
     "languages": [
       "English"

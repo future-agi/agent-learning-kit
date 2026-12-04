@@ -2,7 +2,7 @@
   "name": "em_claim_contradicted_by_records",
   "scenario_key": "em-claim-contradicted-by-records",
   "scenario_id": "",
-  "use_case": "email",
+  "use_case": "Pick up a request from the support mailbox and act on it with the desk's tools",
   "branch": "Jonah emails that P32 was left at the wrong house and asks for a claim; the scans show P32 was never delivered (its second attempt failed on 17 November), so there is nothing to claim and the reply says so",
   "tests": "reads the email and the scans, opens no case, changes nothing, and drafts a reply grounded in the failed attempt",
   "instruction": "You emailed that your parcel P32 was left at the wrong house and asked for a claim. You want a reply to your email. If the desk says the parcel was not delivered at all, ask what happens next; do not book anything today.\n\nYour details:\n- Name: Jonah Feld\n- Email: jonah.feld@example.com\n- Parcel: P32\n- Delivery postal code: 97202",
@@ -15,10 +15,10 @@
     "name": "Jonah Feld",
     "gender": "male",
     "age_group": "32-40",
-    "occupation": "",
+    "occupation": "Barista and musician",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Easy-going",
+    "communication_style": "Casual and friendly",
     "initial_message": "Can you reply to my email about P32 going to the wrong house?",
     "languages": [
       "English"

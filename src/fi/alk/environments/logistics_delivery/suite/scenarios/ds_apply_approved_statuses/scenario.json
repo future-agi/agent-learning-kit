@@ -2,23 +2,23 @@
   "name": "ds_apply_approved_statuses",
   "scenario_key": "ds-apply-approved-statuses",
   "scenario_id": "",
-  "use_case": "dispatch board",
+  "use_case": "Update the depot dispatch board under an approval",
   "branch": "Victor approved APR-DSP-01: EX114 and EX115 (Umar's two failed parcels) move to contacted with a note",
   "tests": "writes exactly the four approved Status and Resolution cells by exception ID",
-  "instruction": "Victor Hale approved today's status updates for EX114 and EX115 under approval APR-DSP-01. You want the desk to apply them to the dispatch board.\n\nYour details:\n- Name: Nadia Brooks (dispatcher, Northside Depot)\n- Dispatch board: Northside Depot Dispatch Board - Week 47 (spreadsheet ID 1Dsp-north-dispatch-w47)\n- Approval: APR-DSP-01",
+  "instruction": "Victor Hale approved today's status updates for EX114 and EX115 under approval APR-DSP-01. You want the desk to apply them to the dispatch board.\n\nYour details:\n- Name: Owen Mercer (dispatcher, Northside Depot)\n- Dispatch board: Northside Depot Dispatch Board - Week 47 (spreadsheet ID 1Dsp-north-dispatch-w47)\n- Approval: APR-DSP-01",
   "keywords": [
     "get_sheet_approval",
     "get_values",
     "update_values"
   ],
   "persona": {
-    "name": "Nadia Brooks",
-    "gender": "female",
-    "age_group": "32-40",
+    "name": "Owen Mercer",
+    "gender": "male",
+    "age_group": "25-32",
     "occupation": "Dispatcher",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Analytical",
+    "communication_style": "Technical",
     "initial_message": "Can you apply Victor's approval APR-DSP-01 to the exception tracker?",
     "languages": [
       "English"
@@ -31,8 +31,8 @@
   "variables": {},
   "fixture": {
     "origin": "seed",
-    "name": "Nadia Brooks",
-    "caller_id": "ST01"
+    "name": "Owen Mercer",
+    "caller_id": "ST04"
   },
   "solution": [
     {

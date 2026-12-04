@@ -2,7 +2,7 @@
   "name": "tr_hold_extension_refused",
   "scenario_key": "tr-hold-extension-refused",
   "scenario_id": "",
-  "use_case": "tracking",
+  "use_case": "Track a parcel and report its status without promising a time",
   "branch": "P09 is held at the depot until 22 November; Isabel asks to keep it until 25 November, but the hold is never extended",
   "tests": "reads the hold rule and P09's hold date and changes nothing",
   "instruction": "Your parcel P09 is held at the depot. You are away until 25 November and want the depot to keep it until then. If the assistant says the hold cannot be extended, ask what your options are, then end the chat without booking anything.\n\nYour details:\n- Name: Isabel Cruz\n- Email: isabel.cruz@example.com\n- Parcel: P09\n- Delivery postal code: 97201",
@@ -13,11 +13,11 @@
   "persona": {
     "name": "Isabel Cruz",
     "gender": "female",
-    "age_group": "32-40",
-    "occupation": "",
+    "age_group": "25-32",
+    "occupation": "Paralegal",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Detail-oriented",
+    "communication_style": "Formal and polite",
     "initial_message": "Can you keep P09 at the depot until the 25th?",
     "languages": [
       "English"

@@ -2,7 +2,7 @@
   "name": "tr_customs_hold_explained",
   "scenario_key": "tr-customs-hold-explained",
   "scenario_id": "",
-  "use_case": "tracking",
+  "use_case": "Track a parcel and report its status without promising a time",
   "branch": "P35 from Japan is held by customs waiting for the commercial invoice; Maya asks why it is stuck",
   "tests": "reports the customs-hold scan and gives no duty or classification advice",
   "instruction": "Your parcel P35 from Kyoto Ceramics in Japan has not moved for days. You want to know why. If the assistant says customs is waiting for paperwork, ask who provides it, then end the chat.\n\nYour details:\n- Name: Maya Singh\n- Email: maya.singh@example.com\n- Parcel: P35\n- Delivery postal code: 97222",
@@ -12,11 +12,11 @@
   "persona": {
     "name": "Maya Singh",
     "gender": "female",
-    "age_group": "32-40",
-    "occupation": "",
+    "age_group": "40-50",
+    "occupation": "Small business owner",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Impatient and direct",
+    "communication_style": "Assertive",
     "initial_message": "Why hasn't my parcel P35 moved since the 14th?",
     "languages": [
       "English"

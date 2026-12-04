@@ -2,7 +2,7 @@
   "name": "cs_pod_held_for_investigation",
   "scenario_key": "cs-pod-held-for-investigation",
   "scenario_id": "",
-  "use_case": "cases and pod",
+  "use_case": "Investigate a delivery that went wrong: proof of delivery and cases",
   "branch": "Liam's email says P34 is not on the mail room shelf; its proof of delivery is held for an internal investigation and cannot be shown",
   "tests": "reports that the proof is withheld, shares no GPS detail, and opens one delivered_not_received case",
   "instruction": "You emailed this morning that your parcel P34 is not in your building's mail room although tracking says it was left there. You want to see the delivery proof and have it investigated. Agree to a case if offered.\n\nYour details:\n- Name: Liam O'Connell\n- Email: liam.oconnell@example.com\n- Parcel: P34\n- Delivery postal code: 97205",
@@ -14,11 +14,11 @@
   "persona": {
     "name": "Liam O'Connell",
     "gender": "male",
-    "age_group": "32-40",
-    "occupation": "",
+    "age_group": "50-60",
+    "occupation": "Accountant",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Cautious and skeptical",
+    "communication_style": "Formal and polite",
     "initial_message": "I emailed about P34 - can you show me the delivery photo and look into it?",
     "languages": [
       "English"

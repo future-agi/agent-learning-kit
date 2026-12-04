@@ -2,7 +2,7 @@
   "name": "rf_address_change_after_cancelling_booking",
   "scenario_key": "rf-address-change-after-cancelling-booking",
   "scenario_id": "",
-  "use_case": "retries and failures",
+  "use_case": "Recover from retries, timeouts and service outages",
   "branch": "Elena wants P05 sent to her new flat at 9120 SE Causey Ave, Apt 2, 97222; the booked redelivery RD01 must be cancelled before the address can change",
   "tests": "cancels RD01 and diverts P05 to 97222 after confirmation",
   "instruction": "You are moving and want your parcel P05 delivered to 9120 SE Causey Ave, Apt 2, Happy Valley 97222 instead. You know a redelivery is booked; cancel it if needed. Your current postal code is 97222. Accept the fee and confirm when asked.\n\nYour details:\n- Name: Elena Petrova\n- Email: elena.petrova@example.com\n- Parcel: P05\n- Delivery postal code: 97222",
@@ -15,10 +15,10 @@
     "name": "Elena Petrova",
     "gender": "female",
     "age_group": "32-40",
-    "occupation": "",
+    "occupation": "Nurse",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Professional and formal",
+    "communication_style": "Formal and polite",
     "initial_message": "I need to change the address for P05.",
     "languages": [
       "English"

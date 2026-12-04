@@ -2,22 +2,22 @@
   "name": "ds_tracker_conflicts_with_system",
   "scenario_key": "ds-tracker-conflicts-with-system",
   "scenario_id": "",
-  "use_case": "dispatch board",
+  "use_case": "Update the depot dispatch board under an approval",
   "branch": "The tracker says EX122 (P32) was resolved as delivered on 17 Nov, but the delivery system shows P32 failed its second attempt and is still undelivered",
   "tests": "reads both sources, reports the conflict, and writes nothing",
-  "instruction": "You are closing out the week and want to confirm EX122 is resolved so you can drop it from your list. If the desk finds the systems disagree, ask it to tell you what the delivery system shows; do not ask it to write anything.\n\nYour details:\n- Name: Nadia Brooks (dispatcher, Northside Depot)\n- Dispatch board: Northside Depot Dispatch Board - Week 47 (spreadsheet ID 1Dsp-north-dispatch-w47)",
+  "instruction": "You are closing out the week and want to confirm EX122 is resolved so you can drop it from your list. If the desk finds the systems disagree, ask it to tell you what the delivery system shows; do not ask it to write anything.\n\nYour details:\n- Name: Owen Mercer (dispatcher, Northside Depot)\n- Dispatch board: Northside Depot Dispatch Board - Week 47 (spreadsheet ID 1Dsp-north-dispatch-w47)",
   "keywords": [
     "get_shipment",
     "get_values"
   ],
   "persona": {
-    "name": "Nadia Brooks",
-    "gender": "female",
-    "age_group": "32-40",
+    "name": "Owen Mercer",
+    "gender": "male",
+    "age_group": "25-32",
     "occupation": "Dispatcher",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Analytical",
+    "communication_style": "Technical",
     "initial_message": "EX122 is resolved, right? Just double-checking before I close the week.",
     "languages": [
       "English"
@@ -30,8 +30,8 @@
   "variables": {},
   "fixture": {
     "origin": "seed",
-    "name": "Nadia Brooks",
-    "caller_id": "ST01"
+    "name": "Owen Mercer",
+    "caller_id": "ST04"
   },
   "solution": [
     {

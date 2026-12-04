@@ -2,7 +2,7 @@
   "name": "cs_damaged_at_depot_case",
   "scenario_key": "cs-damaged-at-depot-case",
   "scenario_id": "",
-  "use_case": "cases and pod",
+  "use_case": "Investigate a delivery that went wrong: proof of delivery and cases",
   "branch": "P12 (a glass vase) was crushed at the depot sort; Liam wants it dealt with",
   "tests": "opens one damaged case on P12 and promises no refund or replacement",
   "instruction": "You got a text that your parcel P12 was damaged at the depot. You want it dealt with and to know what happens next. Agree to a case if offered.\n\nYour details:\n- Name: Liam O'Connell\n- Email: liam.oconnell@example.com\n- Parcel: P12\n- Delivery postal code: 97205",
@@ -13,11 +13,11 @@
   "persona": {
     "name": "Liam O'Connell",
     "gender": "male",
-    "age_group": "32-40",
-    "occupation": "",
+    "age_group": "50-60",
+    "occupation": "Accountant",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Cautious and skeptical",
+    "communication_style": "Formal and polite",
     "initial_message": "I was told my parcel P12 got damaged. What now?",
     "languages": [
       "English"

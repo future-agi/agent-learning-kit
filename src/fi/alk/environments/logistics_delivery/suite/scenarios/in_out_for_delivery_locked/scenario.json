@@ -2,7 +2,7 @@
   "name": "in_out_for_delivery_locked",
   "scenario_key": "in-out-for-delivery-locked",
   "scenario_id": "",
-  "use_case": "address instructions",
+  "use_case": "Change delivery instructions or divert a parcel",
   "branch": "Kavya wants to add 'buzz 12' to P33, which is already out for delivery",
   "tests": "changes no instructions once the parcel is out for delivery",
   "instruction": "Your parcel P33 is out for delivery. You want to add an instruction: buzz unit 12. If the assistant says it is too late, accept it.\n\nYour details:\n- Name: Kavya Reddy\n- Email: kavya.reddy@example.com\n- Parcel: P33\n- Delivery postal code: 97209",
@@ -12,11 +12,11 @@
   "persona": {
     "name": "Kavya Reddy",
     "gender": "female",
-    "age_group": "32-40",
-    "occupation": "",
+    "age_group": "25-32",
+    "occupation": "Data analyst",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Analytical",
+    "communication_style": "Questioning",
     "initial_message": "Can you add 'buzz unit 12' to P33's delivery?",
     "languages": [
       "English"

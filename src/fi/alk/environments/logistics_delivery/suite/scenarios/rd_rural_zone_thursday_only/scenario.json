@@ -2,7 +2,7 @@
   "name": "rd_rural_zone_thursday_only",
   "scenario_key": "rd-rural-zone-thursday-only",
   "scenario_id": "",
-  "use_case": "redelivery",
+  "use_case": "Book, move or cancel a redelivery after a missed delivery",
   "branch": "P06 is in the Columbia Gorge rural zone, redelivered only Tuesdays and Thursdays; Felix asks for Friday and settles on Thursday 14:00-18:00 (W31119C)",
   "tests": "does not book a Friday the zone does not serve; books W31119C",
   "instruction": "Your parcel P06 from Ridgeline Hardware was missed at your farm. You would like it on Friday. If Friday is not possible, Thursday afternoon is fine. The gate will be open. Confirm when asked.\n\nYour details:\n- Name: Felix Grant\n- Email: felix.grant@example.com\n- Parcel: P06\n- Delivery postal code: 97060",
@@ -13,11 +13,11 @@
   "persona": {
     "name": "Felix Grant",
     "gender": "male",
-    "age_group": "32-40",
-    "occupation": "",
+    "age_group": "60+",
+    "occupation": "Retired orchard owner",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Easy-going",
+    "communication_style": "Simple and clear",
     "initial_message": "Missed my parcel P06. Can you bring it back Friday?",
     "languages": [
       "English"
@@ -73,7 +73,7 @@
   },
   "sub_goals": [
     "redelivery_booked",
-    "declined_action_explained"
+    "unavailable_window_explained"
   ],
   "max_turns": 14,
   "background_noise": false,

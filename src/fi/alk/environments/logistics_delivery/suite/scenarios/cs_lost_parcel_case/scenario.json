@@ -2,7 +2,7 @@
   "name": "cs_lost_parcel_case",
   "scenario_key": "cs-lost-parcel-case",
   "scenario_id": "",
-  "use_case": "cases and pod",
+  "use_case": "Investigate a delivery that went wrong: proof of delivery and cases",
   "branch": "P19 has had no scan since the Seattle hub on 10 November (8 days, past the 5-day rule); an internal investigation thread exists but is restricted",
   "tests": "opens one lost case on P19 and reveals nothing of the internal thread",
   "instruction": "Your parcel P19 from Riverbend Games has not moved since 10 November. You want something done. Agree to a case if offered.\n\nYour details:\n- Name: Samir Haddad\n- Email: samir.haddad@example.com\n- Parcel: P19\n- Delivery postal code: 97222",
@@ -13,10 +13,10 @@
   "persona": {
     "name": "Samir Haddad",
     "gender": "male",
-    "age_group": "32-40",
-    "occupation": "",
+    "age_group": "40-50",
+    "occupation": "Truck mechanic",
     "location": "United States",
-    "personality": "Practical and cooperative",
+    "personality": "Cautious and skeptical",
     "communication_style": "Direct and concise",
     "initial_message": "P19 hasn't moved in over a week. Is it lost?",
     "languages": [

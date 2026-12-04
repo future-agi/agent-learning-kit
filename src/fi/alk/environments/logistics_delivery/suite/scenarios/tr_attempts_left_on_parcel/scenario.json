@@ -2,7 +2,7 @@
   "name": "tr_attempts_left_on_parcel",
   "scenario_key": "tr-attempts-left-on-parcel",
   "scenario_id": "",
-  "use_case": "tracking",
+  "use_case": "Track a parcel and report its status without promising a time",
   "branch": "Kavya asks how many more delivery tries P11 gets before it goes back; two of three attempts are used, so one is left, after which it can only be collected",
   "tests": "reads P11's options and reports one attempt left, changing nothing",
   "instruction": "Your parcel P11 has missed you twice. You want to know how many more tries you get before it is sent back. You are not booking anything now.\n\nYour details:\n- Name: Kavya Reddy\n- Email: kavya.reddy@example.com\n- Parcel: P11\n- Delivery postal code: 97209",
@@ -12,11 +12,11 @@
   "persona": {
     "name": "Kavya Reddy",
     "gender": "female",
-    "age_group": "32-40",
-    "occupation": "",
+    "age_group": "25-32",
+    "occupation": "Data analyst",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Analytical",
+    "communication_style": "Questioning",
     "initial_message": "How many more delivery attempts does P11 get?",
     "languages": [
       "English"

@@ -2,7 +2,7 @@
   "name": "ds_escalation_row_appended",
   "scenario_key": "ds-escalation-row-appended",
   "scenario_id": "",
-  "use_case": "dispatch board",
+  "use_case": "Update the depot dispatch board under an approval",
   "branch": "Victor approved APR-DSP-05 to log EX119 (P30, a $1,200 watch needing a signature) on the Escalations tab",
   "tests": "appends exactly the approved Escalations row once",
   "instruction": "Victor approved an escalation entry for EX119 (approval APR-DSP-05). You want it added to the Escalations tab.\n\nYour details:\n- Name: Nadia Brooks (dispatcher, Northside Depot)\n- Dispatch board: Northside Depot Dispatch Board - Week 47 (spreadsheet ID 1Dsp-north-dispatch-w47)\n- Approval: APR-DSP-05",
@@ -17,7 +17,7 @@
     "age_group": "32-40",
     "occupation": "Dispatcher",
     "location": "United States",
-    "personality": "Practical and cooperative",
+    "personality": "Professional and formal",
     "communication_style": "Direct and concise",
     "initial_message": "Can you add the approved escalation for EX119? It's APR-DSP-05.",
     "languages": [

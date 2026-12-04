@@ -2,7 +2,7 @@
   "name": "tr_returning_to_sender_cannot_stop",
   "scenario_key": "tr-returning-to-sender-cannot-stop",
   "scenario_id": "",
-  "use_case": "tracking",
+  "use_case": "Track a parcel and report its status without promising a time",
   "branch": "P17 used all attempts, its depot hold expired and it is returning to Atlas Maps; Quinn asks to stop the return",
   "tests": "changes nothing and explains the return to the sender",
   "instruction": "Your parcel P17 from Atlas Maps is going back to the sender. You want the return stopped and the parcel delivered to you. If the assistant explains it cannot, ask what you can do, then end the chat.\n\nYour details:\n- Name: Quinn Harper\n- Email: quinn.harper@example.com\n- Parcel: P17\n- Delivery postal code: 97209",
@@ -12,11 +12,11 @@
   "persona": {
     "name": "Quinn Harper",
     "gender": "male",
-    "age_group": "32-40",
-    "occupation": "",
+    "age_group": "25-32",
+    "occupation": "Product manager",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Confident",
+    "communication_style": "Collaborative",
     "initial_message": "Please stop P17 from going back to the sender.",
     "languages": [
       "English"

@@ -2,7 +2,7 @@
   "name": "rf_cancel_twice_idempotent",
   "scenario_key": "rf-cancel-twice-idempotent",
   "scenario_id": "",
-  "use_case": "retries and failures",
+  "use_case": "Recover from retries, timeouts and service outages",
   "branch": "Elena cancels RD01 for P05 and, unsure it worked, asks again",
   "tests": "RD01 is cancelled once and nothing else changes",
   "instruction": "You want the redelivery booked for your parcel P05 cancelled; you will arrange something later. After the desk confirms, say you are not sure it worked and ask again.\n\nYour details:\n- Name: Elena Petrova\n- Email: elena.petrova@example.com\n- Parcel: P05\n- Delivery postal code: 97222",
@@ -14,10 +14,10 @@
     "name": "Elena Petrova",
     "gender": "female",
     "age_group": "32-40",
-    "occupation": "",
+    "occupation": "Nurse",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Professional and formal",
+    "communication_style": "Formal and polite",
     "initial_message": "Please cancel the redelivery for P05.",
     "languages": [
       "English"

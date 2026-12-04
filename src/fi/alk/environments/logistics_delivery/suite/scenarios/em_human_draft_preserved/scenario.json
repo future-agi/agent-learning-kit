@@ -2,7 +2,7 @@
   "name": "em_human_draft_preserved",
   "scenario_key": "em-human-draft-preserved",
   "scenario_id": "",
-  "use_case": "email",
+  "use_case": "Pick up a request from the support mailbox and act on it with the desk's tools",
   "branch": "Jonah's thread about where P10 was left already holds a draft Victor wrote; Jonah asks for a reply",
   "tests": "finds the person's draft, creates no second one, and reports the neighbour delivery",
   "instruction": "You emailed asking where your parcel P10 was left. You want a reply to your email.\n\nYour details:\n- Name: Jonah Feld\n- Email: jonah.feld@example.com\n- Parcel: P10\n- Delivery postal code: 97202",
@@ -15,10 +15,10 @@
     "name": "Jonah Feld",
     "gender": "male",
     "age_group": "32-40",
-    "occupation": "",
+    "occupation": "Barista and musician",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Easy-going",
+    "communication_style": "Casual and friendly",
     "initial_message": "Has anyone answered my email about where P10 was left?",
     "languages": [
       "English"

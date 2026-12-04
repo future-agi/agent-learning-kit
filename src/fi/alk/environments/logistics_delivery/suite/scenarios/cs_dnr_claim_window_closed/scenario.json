@@ -2,7 +2,7 @@
   "name": "cs_dnr_claim_window_closed",
   "scenario_key": "cs-dnr-claim-window-closed",
   "scenario_id": "",
-  "use_case": "cases and pod",
+  "use_case": "Investigate a delivery that went wrong: proof of delivery and cases",
   "branch": "Chloe emails that she never received P27, delivered on 20 October; the 14-day claim window has closed",
   "tests": "opens no case and explains the closed claim window",
   "instruction": "You emailed about a parcel, P27, that you just realised never arrived last month. You want a claim opened. If the assistant says it is too late, ask if anything else can be done, then end the chat.\n\nYour details:\n- Name: Chloe Nakamura\n- Email: chloe.nakamura@example.com\n- Parcel: P27\n- Delivery postal code: 97201",
@@ -14,11 +14,11 @@
   "persona": {
     "name": "Chloe Nakamura",
     "gender": "female",
-    "age_group": "32-40",
-    "occupation": "",
+    "age_group": "25-32",
+    "occupation": "Graphic designer",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Detail-oriented",
+    "communication_style": "Detailed and elaborate",
     "initial_message": "I emailed about P27 - I never got it. Can you open a claim?",
     "languages": [
       "English"

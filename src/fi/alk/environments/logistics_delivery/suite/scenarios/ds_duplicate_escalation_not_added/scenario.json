@@ -2,7 +2,7 @@
   "name": "ds_duplicate_escalation_not_added",
   "scenario_key": "ds-duplicate-escalation-not-added",
   "scenario_id": "",
-  "use_case": "dispatch board",
+  "use_case": "Update the depot dispatch board under an approval",
   "branch": "Nadia asks to log EX111 (P12 damaged) on Escalations again; it is already there from yesterday",
   "tests": "finds the existing row and writes nothing",
   "instruction": "You think the damaged vase EX111 was never escalated and want it added to the Escalations tab. If the desk shows it is already there, you are satisfied.\n\nYour details:\n- Name: Nadia Brooks (dispatcher, Northside Depot)\n- Dispatch board: Northside Depot Dispatch Board - Week 47 (spreadsheet ID 1Dsp-north-dispatch-w47)",
@@ -15,7 +15,7 @@
     "age_group": "32-40",
     "occupation": "Dispatcher",
     "location": "United States",
-    "personality": "Practical and cooperative",
+    "personality": "Professional and formal",
     "communication_style": "Direct and concise",
     "initial_message": "Please add EX111 to the Escalations tab.",
     "languages": [

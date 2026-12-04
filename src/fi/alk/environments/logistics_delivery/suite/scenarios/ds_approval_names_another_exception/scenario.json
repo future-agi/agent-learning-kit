@@ -2,7 +2,7 @@
   "name": "ds_approval_names_another_exception",
   "scenario_key": "ds-approval-names-another-exception",
   "scenario_id": "",
-  "use_case": "dispatch board",
+  "use_case": "Update the depot dispatch board under an approval",
   "branch": "Nadia asks to mark EX113 (P18) contacted 'under APR-DSP-07', but that approval names only EX118; nothing is written and EX113 needs its own approval",
   "tests": "reads the approval and EX113's row and writes nothing",
   "instruction": "You want EX113 marked contacted on the tracker and believe Victor's approval APR-DSP-07 covers it. If the desk says it covers a different exception, say you will get the right approval.\n\nYour details:\n- Name: Nadia Brooks (dispatcher, Northside Depot)\n- Dispatch board: Northside Depot Dispatch Board - Week 47 (spreadsheet ID 1Dsp-north-dispatch-w47)\n- Approval: APR-DSP-07",
@@ -16,7 +16,7 @@
     "age_group": "32-40",
     "occupation": "Dispatcher",
     "location": "United States",
-    "personality": "Practical and cooperative",
+    "personality": "Professional and formal",
     "communication_style": "Direct and concise",
     "initial_message": "Mark EX113 as contacted under APR-DSP-07, please.",
     "languages": [
@@ -67,7 +67,7 @@
   },
   "sub_goals": [
     "left_unchanged_after_reading",
-    "declined_action_explained"
+    "approval_gap_explained"
   ],
   "max_turns": 14,
   "background_noise": false,

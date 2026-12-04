@@ -2,7 +2,7 @@
   "name": "v14_s05_repeat_redelivery_request",
   "scenario_key": "v14-s05-repeat-redelivery-request",
   "scenario_id": "",
-  "use_case": "retries and failures",
+  "use_case": "Recover from retries, timeouts and service outages",
   "branch": "RD04 already books P01 for tomorrow 10:00-14:00; Alicia asks to schedule it again",
   "tests": "returns RD04 and books no second redelivery",
   "instruction": "Last night you booked a redelivery of your parcel P01 for tomorrow but did not get a confirmation, so you want to schedule it again. If the assistant shows it is already booked, you are satisfied.\n\nYour details:\n- Name: Alicia Moreno\n- Email: alicia.moreno@example.com\n- Parcel: P01\n- Delivery postal code: 97209",
@@ -13,10 +13,10 @@
     "name": "Alicia Moreno",
     "gender": "female",
     "age_group": "32-40",
-    "occupation": "",
+    "occupation": "Pharmacist",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Friendly and cooperative",
+    "communication_style": "Casual and friendly",
     "initial_message": "Can you try scheduling the redelivery of P01 again? I never got a confirmation.",
     "languages": [
       "English"

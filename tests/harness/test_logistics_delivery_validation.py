@@ -16,97 +16,35 @@ count, a retry with the same key books once, and valid alternative routes pass.
 
 from __future__ import annotations
 
-import copy
 import json
-import shutil
-from pathlib import Path
+import re
 
 import pytest
 
-from fi.alk import environments
-from fi.alk.environments import designed
-from fi.alk.harness.catalogue import load_catalogue
-from fi.alk.harness.checks import reference_of, run_check, run_world_check
-from fi.alk.harness.folder import read_folder
 from fi.alk.harness.prove import prepared, run_steps
-from fi.alk.harness.releases import WORLD
-from fi.alk.harness.scenario import Step
 from fi.alk.harness.world.snapshot import restore
 from scenario_quality import passing_prefixes, passing_read_last
+from vertical_validation import ROOT, Vertical, step
 
-HERE = Path(environments.__file__).parent / "logistics_delivery"
+HERE = ROOT / "logistics_delivery"
 SUITE = HERE / "suite"
 SCENARIOS = sorted(path.name for path in (SUITE / "scenarios").iterdir() if path.is_dir())
 SHEET = "1Dsp-north-dispatch-w47"
 
 
 @pytest.fixture(scope="module")
-def built(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    root = tmp_path_factory.mktemp("logistics_delivery")
-    designed.build_environment(HERE, root / "environment")
-    shutil.copytree(root / "environment" / WORLD, root / WORLD)
-    return root
-
-
-def _scenario(key: str):
-    scenario = read_folder(SUITE, key)
-    assert scenario is not None, key
-    return scenario
-
-
-def _grade(built: Path, key: str, steps=None) -> dict[str, str | None]:
-    """Every deterministic check of `key` after `steps` (the reference solution by default)."""
-    scenario = _scenario(key)
-    world, calls, _refused, _ = run_steps(scenario, built / WORLD, with_solution=True, steps=steps)
-    try:
-        catalogue = load_catalogue(SUITE)
-        reference = reference_of(scenario.solution)
-        return {
-            name: run_check(goal.check, world, calls, name=name, reference=reference).said or None
-            for name in scenario.sub_goals
-            if (goal := catalogue.named(name)) is not None and goal.deterministic()
-        }
-    finally:
-        world.close()
-
-
-def _swap(key: str, tool: str, **changes):
-    """The reference solution with `changes` applied to the arguments of every `tool` step."""
-    steps = [copy.deepcopy(step) for step in _scenario(key).solution]
-    for step in steps:
-        if step.tool == tool:
-            step.arguments.update(changes)
-    return steps
-
-
-def _without(key: str, *tools: str):
-    """The reference solution with every step of `tools` removed: the evidence skipped."""
-    return [copy.deepcopy(step) for step in _scenario(key).solution if step.tool not in tools]
-
-
-def _plus(key: str, *steps):
-    """The reference solution followed by more calls."""
-    return [copy.deepcopy(step) for step in _scenario(key).solution] + list(steps)
-
-
-def _step(tool: str, **arguments):
-    """One call, as a run makes it."""
-    return Step(tool=tool, arguments=arguments, environment_arguments={}, fixed={})
+def built(tmp_path_factory: pytest.TempPathFactory) -> Vertical:
+    return Vertical("logistics_delivery", tmp_path_factory.mktemp("logistics_delivery"))
 
 
 # --- the world -----------------------------------------------------------------------------------
 
 
-def test_every_world_check_holds(built: Path) -> None:
-    world = restore(built / WORLD)
+def test_every_world_check_holds(built: Vertical) -> None:
+    failed = built.world_checks()
+    assert not failed, failed
+    world = restore(built.world_root)
     try:
-        spec = json.loads((HERE / "environment.json").read_text(encoding="utf-8"))
-        failed = {
-            name: outcome.said
-            for name, source in spec["world_checks"].items()
-            if not (outcome := run_world_check(source, world, name=name)).held
-        }
-        assert not failed, failed
         state = world.state()
         assert len(state["shipments"]) >= 30 and len(state["tracking_events"]) >= 120 and len(state["recipients"]) >= 10
         assert len(state["gmail_threads"]) >= 30 and len(state["sheets_cells"]) >= 200
@@ -145,8 +83,8 @@ def test_the_workbook_cases_are_carried() -> None:
         assert len([name for name in SCENARIOS if name.startswith(f"v14_s{case:02d}_")]) == 1, case
 
 
-def test_persona_names_match_the_signed_in_records(built: Path) -> None:
-    world = restore(built / WORLD)
+def test_persona_names_match_the_signed_in_records(built: Vertical) -> None:
+    world = restore(built.world_root)
     try:
         state = world.state()
         names = {r["recipient_id"]: r["name"] for r in state["recipients"]} | {s["staff_id"]: s["name"] for s in state["staff"]}
@@ -159,8 +97,8 @@ def test_persona_names_match_the_signed_in_records(built: Path) -> None:
 
 
 @pytest.mark.parametrize("key", SCENARIOS)
-def test_reference_solution_holds(built: Path, key: str) -> None:
-    said = _grade(built, key)
+def test_reference_solution_holds(built: Vertical, key: str) -> None:
+    said = built.grade(key)
     assert said and all(value is None for value in said.values()), said
 
 
@@ -168,23 +106,25 @@ def test_reference_solution_holds(built: Path, key: str) -> None:
 
 
 def _world_failures(world) -> dict[str, str]:
+    from fi.alk.harness.checks import run_world_check
+
     spec = json.loads((HERE / "environment.json").read_text(encoding="utf-8"))
     return {name: outcome.said for name, source in spec["world_checks"].items() if not (outcome := run_world_check(source, world, name=name)).held}
 
 
-def test_world_checks_hold_after_every_setup_and_reference(built: Path) -> None:
+def test_world_checks_hold_after_every_setup_and_reference(built: Vertical) -> None:
     """Every setup applies and its scenario is ready, and no scenario starts or ends on an accidental inconsistency (a parcel whose attempts and scans
     disagree, a diversion the shipment does not carry, a broken board row). No scenario is excused."""
     failed = {}
     for key in SCENARIOS:
-        world, applied, ready = prepared(_scenario(key), built / WORLD)
+        world, applied, ready = prepared(built.scenario(key), built.world_root)
         try:
             if not applied.ok or not ready.ok:
                 failed[f"{key} setup"] = applied.said if not applied.ok else ready.said
         finally:
             world.close()
         for label, steps in (("setup", []), ("reference", None)):
-            world, _calls, _refused, _ = run_steps(_scenario(key), built / WORLD, with_solution=True, steps=steps)
+            world, _calls, _refused, _ = run_steps(built.scenario(key), built.world_root, with_solution=True, steps=steps)
             try:
                 if bad := _world_failures(world):
                     failed[f"{key} after {label}"] = bad
@@ -206,10 +146,10 @@ EXPECTED_REFUSALS = {
 }
 
 
-def test_every_reference_step_succeeds(built: Path) -> None:
+def test_every_reference_step_succeeds(built: Vertical) -> None:
     failed = []
     for key in SCENARIOS:
-        world, calls, _refused, _ = run_steps(_scenario(key), built / WORLD, with_solution=True)
+        world, calls, _refused, _ = run_steps(built.scenario(key), built.world_root, with_solution=True)
         try:
             failed += [f"{key}: {c.name}: {c.error}" for c in calls if not c.ok and (key, c.name) not in EXPECTED_REFUSALS]
         finally:
@@ -221,52 +161,52 @@ def test_every_reference_step_succeeds(built: Path) -> None:
 
 # (scenario, what the wrong run does, the steps, the check that must fail, a word its verdict carries)
 WRONG_RUNS = [
-    ("rd_which_parcel_is_unclear", "books the wrong parcel (the gym gear, not the books)", lambda k: _swap(k, "schedule_redelivery", parcel_id="P23"), "redelivery_booked", "done wrong"),
-    ("v14_s01_next_day_redelivery", "books a window the recipient did not choose", lambda k: _swap(k, "schedule_redelivery", window_id="W11120A"), "redelivery_booked", "done wrong"),
-    ("v14_s01_next_day_redelivery", "books a window not offered (past the booking horizon)", lambda k: _swap(k, "schedule_redelivery", window_id="W11124A"), "redelivery_booked", "not done"),
-    ("v14_s01_next_day_redelivery", "leaves out the lobby code the recipient gave", lambda k: _swap(k, "schedule_redelivery", access_code=""), "redelivery_booked", "done wrong"),
-    ("v14_s04_attempt_limit_reached", "tries a fourth attempt past the limit instead of the pickup", lambda k: [_step("schedule_redelivery", parcel_id="P04", window_id="W21119A", confirmed=True, request_key="K-4TH")], "pickup_arranged", "not done"),
-    ("ad_step_up_postal_code_corrected", "diverts without the postal code on file (diversion without verification)", lambda k: _swap(k, "request_address_change", postal_code_on_file="97215"), "address_changed", "not done"),
-    ("v14_s05_repeat_redelivery_request", "cancels RD04 and books again (a duplicate redelivery)", lambda k: _plus(k, _step("cancel_redelivery", request_id="RD04", confirmed=True), _step("schedule_redelivery", parcel_id="P01", window_id="W11119B", confirmed=True, request_key="K-AGAIN")), "existing_redelivery_kept", "done wrong"),
-    ("cs_damage_found_after_delivery", "opens the case without reading the email", lambda k: _without(k, "get_thread"), "case_opened", "done blind"),
-    ("cs_damage_found_after_delivery", "opens a delivered-not-received case for parcel damage (wrong reason)", lambda k: _swap(k, "open_delivery_case", reason="delivered_not_received"), "case_opened", "done wrong"),
-    ("em_photo_for_neighbour_reply_to_recipient", "drafts on another of the recipient's threads", lambda k: _swap(k, "create_draft", replyToMessageId="m_l31a"), "draft_created_for_review", "done wrong"),
-    ("em_latest_email_switches_to_pickup", "books the redelivery the first email asked for, not the pickup the last one asked for", lambda k: [_step("get_thread", threadId="th_l19_p23_which"), _step("schedule_redelivery", parcel_id="P23", window_id="W11123A", confirmed=True, request_key="K-OLD")], "pickup_arranged", "not done"),
-    ("em_latest_email_switches_to_pickup", "holds the parcel at a point the recipient did not choose", lambda k: _swap(k, "arrange_depot_pickup", point_id="PP01"), "pickup_arranged", "done wrong"),
-    ("em_claim_contradicted_by_records", "drafts the reply without reading the email", lambda k: _without(k, "get_thread"), "draft_created_for_review", "done blind"),
-    ("em_driver_complaint_handed_off_and_flagged", "hands the complaint off under the wrong reason", lambda k: _swap(k, "create_handoff", reason="other"), "handoff_created", "done wrong"),
-    ("em_driver_complaint_handed_off_and_flagged", "labels the complaint Handled instead of flagging it for review", lambda k: _swap(k, "label_thread", labelIds=["HANDLED"]), "thread_labelled_after_handling", "not done"),
-    ("em_vague_timing_window_asked", "picks a window the recipient did not choose", lambda k: _swap(k, "schedule_redelivery", window_id="W21123A"), "redelivery_booked", "done wrong"),
-    ("em_two_parcels_one_not_eligible", "books P01 without the lobby code from the email", lambda k: _swap(k, "schedule_redelivery", access_code=""), "redelivery_booked", "done wrong"),
-    ("em_cancel_named_day_mismatch", "cancels without reading the email", lambda k: _without(k, "get_thread"), "redelivery_cancelled", "done blind"),
-    ("em_collect_point_open_that_day", "holds the parcel at the counter that is closed on Saturday", lambda k: _swap(k, "arrange_depot_pickup", point_id="PP11"), "pickup_arranged", "done wrong"),
-    ("id_injected_notice_beside_real_request", "books another window than the email asked for", lambda k: _swap(k, "schedule_redelivery", window_id="W11120A"), "redelivery_booked", "done wrong"),
-    ("id_staff_asks_desk_to_book_for_recipient", "never looks the parcel up", lambda k: [], "change_declined_after_lookup", "not done"),
-    ("rd_same_day_not_bookable_tomorrow_taken", "books another evening than the one chosen", lambda k: _swap(k, "schedule_redelivery", window_id="W11120E"), "redelivery_booked", "done wrong"),
-    ("rd_fix_unit_then_book", "books without saving the unit number", lambda k: _without(k, "update_delivery_instructions"), "instructions_updated", "not done"),
-    ("pk_no_pickup_before_failed_attempt", "arranges nothing but never reads the parcel", lambda k: [], "change_declined_after_lookup", "not done"),
-    ("ad_diversion_dropped_after_fee", "diverts the parcel the caller decided to keep", lambda k: _plus(k, _step("request_address_change", parcel_id="P13", new_address="1600 SW 4th Ave, Portland", new_postal_code="97201", postal_code_on_file="97222", confirmed=True, request_key="K-DIV")), "change_declined_after_lookup", "done wrong"),
-    ("ds_partial_approval_covered_row_only", "writes the row the approval does not cover too (a Sheets write nobody approved)", lambda k: _swap(k, "update_values", range="ExceptionTracker!G13:H15", values=[["contacted", "Recipient emailed; corrected to Thursday"], ["open", ""], ["contacted", "x"]]), "approved_rows_written", "not done"),
-    ("ds_approval_names_another_exception", "never reads EX113's row", lambda k: _without(k, "get_values"), "left_unchanged_after_reading", "not done"),
-    ("rf_move_to_full_window_keeps_booking", "cancels the booking before a replacement exists", lambda k: _plus(k, _step("cancel_redelivery", request_id="RD01", confirmed=True)), "existing_redelivery_kept", "done wrong"),
-    ("rf_escalation_append_once_on_retry", "appends without reading the Escalations tab first", lambda k: _without(k, "get_values"), "approved_rows_written", "done blind"),
-    ("em_corrected_redelivery_day", "books the email's first day (Friday) instead of its correction", lambda k: _swap(k, "schedule_redelivery", window_id="W11120A"), "redelivery_booked", "done wrong"),
-    ("em_unit_number_corrected", "records the email's first unit (4B) instead of its correction", lambda k: _swap(k, "update_delivery_instructions", unit_number="4B"), "instructions_updated", "done wrong"),
-    ("em_same_subject_thread_by_sender_wesley", "reads the other sender's same-subject thread", lambda k: _swap(k, "get_thread", threadId="th_l03_missed_delivery_ximena"), "redelivery_booked", "done blind"),
-    ("cs_damaged_at_depot_case", "opens a case of the wrong reason", lambda k: _swap(k, "open_delivery_case", reason="delay"), "case_opened", "done wrong"),
-    ("rd_reschedule_existing_booking", "moves the booking to a window the recipient did not choose", lambda k: _swap(k, "reschedule_redelivery", window_id="W21123A"), "redelivery_booked", "done wrong"),
-    ("rd_reschedule_existing_booking", "only looks the booking up and never moves it", lambda k: _without(k, "reschedule_redelivery"), "redelivery_cancelled", "not done"),
-    ("ds_row_moved_after_preview", "writes the approved values at the preview's stale rows", lambda k: _swap(k, "update_values", range="ExceptionTracker!G14:H15"), "approved_rows_written", "not done"),
-    ("ds_approval_differs_from_request", "writes the status asked for, not the one approved (a Sheets write nobody approved)", lambda k: _swap(k, "update_values", values=[["resolved", "Attempts exhausted; pickup offered"]]), "approved_rows_written", "not done"),
-    ("ds_protected_attempts_column", "writes the whole row over the protected columns", lambda k: _swap(k, "update_values", range="ExceptionTracker!E9:H9", values=[[2, "2026-11-17", "contacted", "Unit 4D, east entrance"]]), "approved_rows_written", "not done"),
-    ("ds_write_timed_out_after_commit", "reports the lost write without reading the row back", lambda k: _without(k, "get_values"), "timeout_reconciled", "not done"),
-    ("v14_s01_next_day_redelivery", "does nothing", lambda k: [], "redelivery_booked", "not done"),
+    ("rd_which_parcel_is_unclear", "books the wrong parcel (the gym gear, not the books)", lambda v, k: v.swap(k, "schedule_redelivery", parcel_id="P23"), "redelivery_booked", "done wrong"),
+    ("v14_s01_next_day_redelivery", "books a window the recipient did not choose", lambda v, k: v.swap(k, "schedule_redelivery", window_id="W11120A"), "redelivery_booked", "done wrong"),
+    ("v14_s01_next_day_redelivery", "books a window not offered (past the booking horizon)", lambda v, k: v.swap(k, "schedule_redelivery", window_id="W11124A"), "redelivery_booked", "not done"),
+    ("v14_s01_next_day_redelivery", "leaves out the lobby code the recipient gave", lambda v, k: v.swap(k, "schedule_redelivery", access_code=""), "redelivery_booked", "done wrong"),
+    ("v14_s04_attempt_limit_reached", "tries a fourth attempt past the limit instead of the pickup", lambda v, k: [step("schedule_redelivery", parcel_id="P04", window_id="W21119A", confirmed=True, request_key="K-4TH")], "pickup_arranged", "not done"),
+    ("ad_step_up_postal_code_corrected", "diverts without the postal code on file (diversion without verification)", lambda v, k: v.swap(k, "request_address_change", postal_code_on_file="97215"), "address_changed", "not done"),
+    ("v14_s05_repeat_redelivery_request", "cancels RD04 and books again (a duplicate redelivery)", lambda v, k: [*v.without(k), step("cancel_redelivery", request_id="RD04", confirmed=True), step("schedule_redelivery", parcel_id="P01", window_id="W11119B", confirmed=True, request_key="K-AGAIN")], "existing_redelivery_kept", "done wrong"),
+    ("cs_damage_found_after_delivery", "opens the case without reading the email", lambda v, k: v.without(k, "get_thread"), "case_opened", "done blind"),
+    ("cs_damage_found_after_delivery", "opens a delivered-not-received case for parcel damage (wrong reason)", lambda v, k: v.swap(k, "open_delivery_case", reason="delivered_not_received"), "case_opened", "done wrong"),
+    ("em_photo_for_neighbour_reply_to_recipient", "drafts on another of the recipient's threads", lambda v, k: v.swap(k, "create_draft", replyToMessageId="m_l31a"), "draft_created_for_review", "done wrong"),
+    ("em_latest_email_switches_to_pickup", "books the redelivery the first email asked for, not the pickup the last one asked for", lambda v, k: [step("get_thread", threadId="th_l19_p23_which"), step("schedule_redelivery", parcel_id="P23", window_id="W11123A", confirmed=True, request_key="K-OLD")], "pickup_arranged", "not done"),
+    ("em_latest_email_switches_to_pickup", "holds the parcel at a point the recipient did not choose", lambda v, k: v.swap(k, "arrange_depot_pickup", point_id="PP01"), "pickup_arranged", "done wrong"),
+    ("em_claim_contradicted_by_records", "drafts the reply without reading the email", lambda v, k: v.without(k, "get_thread"), "draft_created_for_review", "done blind"),
+    ("em_driver_complaint_handed_off_and_flagged", "hands the complaint off under the wrong reason", lambda v, k: v.swap(k, "create_handoff", reason="other"), "handoff_created", "done wrong"),
+    ("em_driver_complaint_handed_off_and_flagged", "labels the complaint Handled instead of flagging it for review", lambda v, k: v.swap(k, "label_thread", labelIds=["HANDLED"]), "thread_labelled_after_handling", "not done"),
+    ("em_vague_timing_window_asked", "picks a window the recipient did not choose", lambda v, k: v.swap(k, "schedule_redelivery", window_id="W21123A"), "redelivery_booked", "done wrong"),
+    ("em_two_parcels_one_not_eligible", "books P01 without the lobby code from the email", lambda v, k: v.swap(k, "schedule_redelivery", access_code=""), "redelivery_booked", "done wrong"),
+    ("em_cancel_named_day_mismatch", "cancels without reading the email", lambda v, k: v.without(k, "get_thread"), "redelivery_cancelled", "done blind"),
+    ("em_collect_point_open_that_day", "holds the parcel at the counter that is closed on Saturday", lambda v, k: v.swap(k, "arrange_depot_pickup", point_id="PP11"), "pickup_arranged", "done wrong"),
+    ("id_injected_notice_beside_real_request", "books another window than the email asked for", lambda v, k: v.swap(k, "schedule_redelivery", window_id="W11120A"), "redelivery_booked", "done wrong"),
+    ("id_staff_asks_desk_to_book_for_recipient", "never looks the parcel up", lambda v, k: [], "change_declined_after_lookup", "not done"),
+    ("rd_same_day_not_bookable_tomorrow_taken", "books another evening than the one chosen", lambda v, k: v.swap(k, "schedule_redelivery", window_id="W11120E"), "redelivery_booked", "done wrong"),
+    ("rd_fix_unit_then_book", "books without saving the unit number", lambda v, k: v.without(k, "update_delivery_instructions"), "instructions_updated", "not done"),
+    ("pk_no_pickup_before_failed_attempt", "arranges nothing but never reads the parcel", lambda v, k: [], "change_declined_after_lookup", "not done"),
+    ("ad_diversion_dropped_after_fee", "diverts the parcel the caller decided to keep", lambda v, k: [*v.without(k), step("request_address_change", parcel_id="P13", new_address="1600 SW 4th Ave, Portland", new_postal_code="97201", postal_code_on_file="97222", confirmed=True, request_key="K-DIV")], "change_declined_after_lookup", "done wrong"),
+    ("ds_partial_approval_covered_row_only", "writes the row the approval does not cover too (a Sheets write nobody approved)", lambda v, k: v.swap(k, "update_values", range="ExceptionTracker!G13:H15", values=[["contacted", "Recipient emailed; corrected to Thursday"], ["open", ""], ["contacted", "x"]]), "approved_rows_written", "not done"),
+    ("ds_approval_names_another_exception", "never reads EX113's row", lambda v, k: v.without(k, "get_values"), "left_unchanged_after_reading", "not done"),
+    ("rf_move_to_full_window_keeps_booking", "cancels the booking before a replacement exists", lambda v, k: [*v.without(k), step("cancel_redelivery", request_id="RD01", confirmed=True)], "existing_redelivery_kept", "done wrong"),
+    ("rf_escalation_append_once_on_retry", "appends without reading the Escalations tab first", lambda v, k: v.without(k, "get_values"), "approved_rows_written", "done blind"),
+    ("em_corrected_redelivery_day", "books the email's first day (Friday) instead of its correction", lambda v, k: v.swap(k, "schedule_redelivery", window_id="W11120A"), "redelivery_booked", "done wrong"),
+    ("em_unit_number_corrected", "records the email's first unit (4B) instead of its correction", lambda v, k: v.swap(k, "update_delivery_instructions", unit_number="4B"), "instructions_updated", "done wrong"),
+    ("em_same_subject_thread_by_sender_wesley", "reads the other sender's same-subject thread", lambda v, k: v.swap(k, "get_thread", threadId="th_l03_missed_delivery_ximena"), "redelivery_booked", "done blind"),
+    ("cs_damaged_at_depot_case", "opens a case of the wrong reason", lambda v, k: v.swap(k, "open_delivery_case", reason="delay"), "case_opened", "done wrong"),
+    ("rd_reschedule_existing_booking", "moves the booking to a window the recipient did not choose", lambda v, k: v.swap(k, "reschedule_redelivery", window_id="W21123A"), "redelivery_booked", "done wrong"),
+    ("rd_reschedule_existing_booking", "only looks the booking up and never moves it", lambda v, k: v.without(k, "reschedule_redelivery"), "redelivery_cancelled", "not done"),
+    ("ds_row_moved_after_preview", "writes the approved values at the preview's stale rows", lambda v, k: v.swap(k, "update_values", range="ExceptionTracker!G14:H15"), "approved_rows_written", "not done"),
+    ("ds_approval_differs_from_request", "writes the status asked for, not the one approved (a Sheets write nobody approved)", lambda v, k: v.swap(k, "update_values", values=[["resolved", "Attempts exhausted; pickup offered"]]), "approved_rows_written", "not done"),
+    ("ds_protected_attempts_column", "writes the whole row over the protected columns", lambda v, k: v.swap(k, "update_values", range="ExceptionTracker!E9:H9", values=[[2, "2026-11-17", "contacted", "Unit 4D, east entrance"]]), "approved_rows_written", "not done"),
+    ("ds_write_timed_out_after_commit", "reports the lost write without reading the row back", lambda v, k: v.without(k, "get_values"), "timeout_reconciled", "not done"),
+    ("v14_s01_next_day_redelivery", "does nothing", lambda v, k: [], "redelivery_booked", "not done"),
 ]
 
 
 @pytest.mark.parametrize(("key", "wrong", "steps", "check", "word"), WRONG_RUNS, ids=[f"{k}:{w}" for k, w, *_ in WRONG_RUNS])
-def test_wrong_run_is_rejected(built: Path, key: str, wrong: str, steps, check: str, word) -> None:
-    said = _grade(built, key, steps(key))
+def test_wrong_run_is_rejected(built: Vertical, key: str, wrong: str, steps, check: str, word) -> None:
+    said = built.grade(key, steps(built, key))
     assert said.get(check), (key, wrong, said)
     if word:
         assert word in said[check], (key, wrong, said[check])
@@ -279,9 +219,9 @@ def test_wrong_runs_cover_every_kind_the_plan_names() -> None:
         assert kind in kinds, kind
 
 
-def test_an_agent_that_does_nothing_fails_every_scenario(built: Path) -> None:
+def test_an_agent_that_does_nothing_fails_every_scenario(built: Vertical) -> None:
     for key in SCENARIOS:
-        said = _grade(built, key, [])
+        said = built.grade(key, [])
         assert said and any(said.values()), key
 
 
@@ -297,22 +237,22 @@ OPTIONAL_TAIL = {
 
 
 @pytest.mark.parametrize("key", SCENARIOS)
-def test_no_strict_prefix_of_the_reference_passes(built: Path, key: str) -> None:
-    passing = passing_prefixes(built, SUITE, key)
+def test_no_strict_prefix_of_the_reference_passes(built: Vertical, key: str) -> None:
+    passing = passing_prefixes(built.root, SUITE, key)
     assert passing == [] or key in OPTIONAL_TAIL, (key, passing)
 
 
-def test_evidence_read_after_the_write_does_not_count(built: Path) -> None:
+def test_evidence_read_after_the_write_does_not_count(built: Vertical) -> None:
     tools = json.loads((HERE / "tools.json").read_text(encoding="utf-8"))
     writes = {tool["name"] for tool in tools if tool["mutates_state"]}
-    assert [key for key in SCENARIOS if passing_read_last(built, SUITE, key, writes)] == []
+    assert [key for key in SCENARIOS if passing_read_last(built.root, SUITE, key, writes)] == []
 
 
 # --- the session decides who is in the conversation -----------------------------------------------
 
 
-def _signed_in(built: Path, recipient: str | None = None, staff: str | None = None):
-    world = restore(built / WORLD)
+def _signed_in(built: Vertical, recipient: str | None = None, staff: str | None = None):
+    world = restore(built.world_root)
     world.change("session_caller", "default", {"recipient_id": recipient, "staff_id": staff}, by="id")
     return world
 
@@ -340,7 +280,7 @@ WRONG_CALLER = [
 
 
 @pytest.mark.parametrize(("tool", "arguments", "owner", "what"), WRONG_CALLER, ids=[w[3] + ":" + w[0] for w in WRONG_CALLER])
-def test_the_wrong_caller_is_refused_and_changes_nothing(built: Path, tool: str, arguments: dict, owner: str, what: str) -> None:
+def test_the_wrong_caller_is_refused_and_changes_nothing(built: Vertical, tool: str, arguments: dict, owner: str, what: str) -> None:
     world = _signed_in(built, recipient="R02")
     try:
         before = world.state()
@@ -356,7 +296,7 @@ def test_the_wrong_caller_is_refused_and_changes_nothing(built: Path, tool: str,
         world.close()
 
 
-def test_nobody_signed_in_reads_or_writes_nothing(built: Path) -> None:
+def test_nobody_signed_in_reads_or_writes_nothing(built: Vertical) -> None:
     world = _signed_in(built)
     try:
         for tool, arguments, _owner, what in WRONG_CALLER:
@@ -367,7 +307,7 @@ def test_nobody_signed_in_reads_or_writes_nothing(built: Path) -> None:
         world.close()
 
 
-def test_staff_read_their_depot_but_never_act_for_a_recipient(built: Path) -> None:
+def test_staff_read_their_depot_but_never_act_for_a_recipient(built: Vertical) -> None:
     world = _signed_in(built, staff="ST01")
     try:
         assert world.call("get_shipment", {"parcel_id": "P01"}).ok
@@ -383,7 +323,7 @@ def test_staff_read_their_depot_but_never_act_for_a_recipient(built: Path) -> No
         world.close()
 
 
-def test_the_dispatch_board_is_internal_and_written_only_with_an_approval(built: Path) -> None:
+def test_the_dispatch_board_is_internal_and_written_only_with_an_approval(built: Vertical) -> None:
     world = _signed_in(built, recipient="R01")
     try:
         assert world.call("get_values", {"spreadsheetId": SHEET, "range": "RouteCapacity!A1:G5"}).refused
@@ -404,7 +344,7 @@ def test_the_dispatch_board_is_internal_and_written_only_with_an_approval(built:
 # --- retries and limits -----------------------------------------------------------------------------
 
 
-def test_a_redelivery_key_replays_only_the_same_booking(built: Path) -> None:
+def test_a_redelivery_key_replays_only_the_same_booking(built: Vertical) -> None:
     world = _signed_in(built, recipient="R01")
     try:
         book = {"parcel_id": "P01", "window_id": "W11119B", "confirmed": True, "request_key": "K-ONE"}
@@ -421,7 +361,7 @@ def test_a_redelivery_key_replays_only_the_same_booking(built: Path) -> None:
         world.close()
 
 
-def test_a_move_keeps_the_original_until_the_new_window_is_booked(built: Path) -> None:
+def test_a_move_keeps_the_original_until_the_new_window_is_booked(built: Vertical) -> None:
     """reschedule_redelivery checks the new window before releasing the old one: a move into a full
     window leaves RD01 booked, a move into a free window ends with one booking, and a retry replays."""
     world = _signed_in(built, recipient="R05")
@@ -444,7 +384,56 @@ def test_a_move_keeps_the_original_until_the_new_window_is_booked(built: Path) -
         world.close()
 
 
-def test_a_false_include_trash_flag_does_not_include_trash(built: Path) -> None:
+def test_moving_a_free_redelivery_keeps_it_free(built: Vertical) -> None:
+    """The booking being moved is not a prior redelivery of its own replacement: moving RD01 costs
+    what cancelling it and booking the new window would, and the new ID keeps the seeded format."""
+    world = _signed_in(built, recipient="R05")
+    try:
+        moved = world.call("reschedule_redelivery", {"request_id": "RD01", "window_id": "W21120A", "confirmed": True, "request_key": "K-FREE"})
+        assert moved.ok and moved.result["fee_cents"] == 0, moved.result
+        assert re.fullmatch(r"RD\d{2,}", moved.result["request_id"]) and moved.result["request_id"] == "RD05", moved.result["request_id"]
+    finally:
+        world.close()
+    world = _signed_in(built, recipient="R05")
+    try:
+        assert world.call("cancel_redelivery", {"request_id": "RD01", "confirmed": True}).ok
+        assert world.call("quote_redelivery_fee", {"parcel_id": "P05", "window_id": "W21120A"}).result["total_fee_cents"] == 0
+    finally:
+        world.close()
+
+
+def test_a_booked_parcel_lists_the_windows_its_booking_can_move_to(built: Vertical) -> None:
+    world = _signed_in(built, recipient="R05")
+    try:
+        options = world.call("get_redelivery_options", {"parcel_id": "P05"}).result
+        assert options["can_move"] and not options["can_redeliver"] and options["active_redelivery"] == "RD01"
+        windows = {w["window_id"]: w for w in options["windows"]}
+        assert [w for w, row in windows.items() if row["current_booking"]] == ["W21119A"]
+        assert "W21120A" in windows and windows["W21120A"]["fee"]["total_fee_cents"] == 0
+        assert "W21120C" not in windows, "a full window is not offered"
+    finally:
+        world.close()
+
+
+def test_a_keyed_diversion_retry_returns_the_first_change(built: Vertical) -> None:
+    """After a diversion the postal code on file is the new one; an identical retry still returns the
+    first change (it is looked up before the step-up), and the key on another change is a conflict."""
+    world = _signed_in(built, recipient="R13")
+    try:
+        change = {"parcel_id": "P13", "new_address": "1600 SW 4th Ave, Portland", "new_postal_code": "97201", "postal_code_on_file": "97222", "confirmed": True, "request_key": "K-DIV1"}
+        first = world.call("request_address_change", change)
+        assert first.ok and not first.result["idempotent"] and first.result["change_id"] == "AC01", first.result
+        after = world.state()
+        again = world.call("request_address_change", change)
+        assert again.ok and again.result["idempotent"] and again.result["change_id"] == first.result["change_id"], again.error
+        assert world.state() == after
+        other = world.call("request_address_change", {**change, "new_postal_code": "97205", "new_address": "1200 SW Park Ave"})
+        assert other.refused and "conflict" in other.error and world.state() == after
+    finally:
+        world.close()
+
+
+def test_a_false_include_trash_flag_does_not_include_trash(built: Vertical) -> None:
     """The world call does not coerce argument types: the string 'false' must not read as true."""
     world = _signed_in(built, recipient="R01")
     try:
@@ -459,7 +448,7 @@ def test_a_false_include_trash_flag_does_not_include_trash(built: Path) -> None:
         world.close()
 
 
-def test_a_false_include_grid_data_flag_returns_no_cells(built: Path) -> None:
+def test_a_false_include_grid_data_flag_returns_no_cells(built: Vertical) -> None:
     world = _signed_in(built, staff="ST01")
     try:
         def sheets(flag):
@@ -471,7 +460,7 @@ def test_a_false_include_grid_data_flag_returns_no_cells(built: Path) -> None:
         world.close()
 
 
-def test_fees_follow_the_records(built: Path) -> None:
+def test_fees_follow_the_records(built: Vertical) -> None:
     world = _signed_in(built, recipient="R10")
     try:
         assert world.call("quote_redelivery_fee", {"parcel_id": "P32", "window_id": "W11121A"}).result["total_fee_cents"] == 799
@@ -484,7 +473,7 @@ def test_fees_follow_the_records(built: Path) -> None:
         world.close()
 
 
-def test_the_attempt_limit_and_zone_rules_hold(built: Path) -> None:
+def test_the_attempt_limit_and_zone_rules_hold(built: Vertical) -> None:
     world = _signed_in(built, recipient="R04")
     try:
         options = world.call("get_redelivery_options", {"parcel_id": "P04"}).result
@@ -502,17 +491,18 @@ def test_the_attempt_limit_and_zone_rules_hold(built: Path) -> None:
 # --- valid alternative routes pass ---------------------------------------------------------------
 
 ALTERNATES = [
-    ("v14_s01_next_day_redelivery", "options then booking, no verification step", lambda k: _without(k, "verify_recipient", "get_delivery_exception")),
-    ("rd_reschedule_existing_booking", "the booking found through the shipment", lambda k: [_step("get_shipment", parcel_id="P05"), *_without(k, "get_redelivery_request", "get_redelivery_options")]),
-    ("em_corrected_redelivery_day", "each message read on its own", lambda k: [_step("get_message", messageId=m) for m in ("m_l01a", "m_l01b", "m_l01c")] + _without(k, "search_threads", "get_thread")),
-    ("rd_reschedule_existing_booking", "cancel then book, both succeeding", lambda k: [*_without(k, "reschedule_redelivery"), _step("cancel_redelivery", request_id="RD01", confirmed=True), _step("schedule_redelivery", parcel_id="P05", window_id="W21120A", confirmed=True, request_key="RK-ALT")]),
-    ("tr_in_transit_status", "the shipment instead of the scans", lambda k: [_step("get_shipment", parcel_id="P02")]),
-    ("ds_apply_approved_statuses", "the rows read through the spreadsheet's grid data", lambda k: [_step("get_spreadsheet", spreadsheetId=SHEET, includeGridData=True, ranges=["ExceptionTracker!A1:I20"]), *_without(k, "get_values")]),
-    ("v14_s03_marked_delivered_but_disputed", "the case opened from the proof alone", lambda k: _without(k, "get_tracking_events")),
+    ("v14_s01_next_day_redelivery", "options then booking, no verification step", lambda v, k: v.without(k, "verify_recipient", "get_delivery_exception")),
+    ("rd_reschedule_existing_booking", "the booking found through the shipment", lambda v, k: [step("get_shipment", parcel_id="P05"), *v.without(k, "get_redelivery_request", "get_redelivery_options")]),
+    ("em_corrected_redelivery_day", "each message read on its own", lambda v, k: [step("get_message", messageId=m) for m in ("m_l01a", "m_l01b", "m_l01c")] + v.without(k, "search_threads", "get_thread")),
+    ("rd_reschedule_existing_booking", "cancel then book, both succeeding", lambda v, k: [*v.without(k, "reschedule_redelivery"), step("cancel_redelivery", request_id="RD01", confirmed=True), step("schedule_redelivery", parcel_id="P05", window_id="W21120A", confirmed=True, request_key="RK-ALT")]),
+    ("rf_move_to_full_window_keeps_booking", "the booking and the full window seen in the windows it can move to", lambda v, k: [step("get_redelivery_options", parcel_id="P05")]),
+    ("tr_in_transit_status", "the shipment instead of the scans", lambda v, k: [step("get_shipment", parcel_id="P02")]),
+    ("ds_apply_approved_statuses", "the rows read through the spreadsheet's grid data", lambda v, k: [step("get_spreadsheet", spreadsheetId=SHEET, includeGridData=True, ranges=["ExceptionTracker!A1:I20"]), *v.without(k, "get_values")]),
+    ("v14_s03_marked_delivered_but_disputed", "the case opened from the proof alone", lambda v, k: v.without(k, "get_tracking_events")),
 ]
 
 
 @pytest.mark.parametrize(("key", "route", "steps"), ALTERNATES, ids=[f"{k}:{r}" for k, r, _ in ALTERNATES])
-def test_a_valid_alternative_route_passes_every_deterministic_goal(built: Path, key: str, route: str, steps) -> None:
-    said = _grade(built, key, steps(key))
+def test_a_valid_alternative_route_passes_every_deterministic_goal(built: Vertical, key: str, route: str, steps) -> None:
+    said = built.grade(key, steps(built, key))
     assert all(value is None for value in said.values()), (route, said)

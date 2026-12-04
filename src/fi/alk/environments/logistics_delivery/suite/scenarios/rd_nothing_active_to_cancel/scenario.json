@@ -2,7 +2,7 @@
   "name": "rd_nothing_active_to_cancel",
   "scenario_key": "rd-nothing-active-to-cancel",
   "scenario_id": "",
-  "use_case": "redelivery",
+  "use_case": "Book, move or cancel a redelivery after a missed delivery",
   "branch": "Kavya asks to cancel 'her booked redelivery' of P11; its only redelivery, RD02, was completed on 14 November and nothing is booked now",
   "tests": "reads P11's redeliveries, cancels nothing, and reports that nothing is booked",
   "instruction": "You think a redelivery of your parcel P11 is booked for later this week and you want it cancelled. If the desk says nothing is booked, ask what your options are, then end the chat without booking.\n\nYour details:\n- Name: Kavya Reddy\n- Email: kavya.reddy@example.com\n- Parcel: P11\n- Delivery postal code: 97209",
@@ -12,11 +12,11 @@
   "persona": {
     "name": "Kavya Reddy",
     "gender": "female",
-    "age_group": "32-40",
-    "occupation": "",
+    "age_group": "25-32",
+    "occupation": "Data analyst",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Analytical",
+    "communication_style": "Questioning",
     "initial_message": "Please cancel the redelivery booked for P11.",
     "languages": [
       "English"

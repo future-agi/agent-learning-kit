@@ -2,7 +2,7 @@
   "name": "rd_campus_zone_pickup_instead",
   "scenario_key": "rd-campus-zone-pickup-instead",
   "scenario_id": "",
-  "use_case": "redelivery",
+  "use_case": "Book, move or cancel a redelivery after a missed delivery",
   "branch": "P07 is addressed to a campus mail center, a zone with no home redelivery; Grace chooses the Pearl District locker (PP02)",
   "tests": "books no redelivery; lists the pickup points and holds P07 at PP02",
   "instruction": "Your parcel P07 (textbooks) could not be delivered because the campus mail center was closed. You want it redelivered. If the assistant says the campus has no redelivery, ask where you can pick it up and choose the Pearl District locker. Confirm when asked.\n\nYour details:\n- Name: Grace Oduya\n- Email: grace.oduya@example.com\n- Parcel: P07\n- Delivery postal code: 97099",
@@ -14,11 +14,11 @@
   "persona": {
     "name": "Grace Oduya",
     "gender": "female",
-    "age_group": "32-40",
-    "occupation": "",
+    "age_group": "18-25",
+    "occupation": "University student",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Anxious",
+    "communication_style": "Casual and friendly",
     "initial_message": "Can you redeliver my parcel P07? The mail center was closed.",
     "languages": [
       "English"
@@ -81,7 +81,7 @@
   },
   "sub_goals": [
     "pickup_arranged",
-    "declined_action_explained"
+    "pickup_offered_instead"
   ],
   "max_turns": 14,
   "background_noise": false,

@@ -2,7 +2,7 @@
   "name": "cs_duplicate_dnr_returns_existing",
   "scenario_key": "cs-duplicate-dnr-returns-existing",
   "scenario_id": "",
-  "use_case": "cases and pod",
+  "use_case": "Investigate a delivery that went wrong: proof of delivery and cases",
   "branch": "Nate asks to open a delivered-not-received case on P14; his email thread shows DC201 is already open for it",
   "tests": "opens no second case and reports DC201",
   "instruction": "You never signed for your parcel P14 and want a claim opened about it. You emailed about it last week and got a reply. If the assistant says a case already exists, ask for its status.\n\nYour details:\n- Name: Nate Okafor\n- Email: nate.okafor@example.com\n- Parcel: P14\n- Delivery postal code: 97203",
@@ -13,11 +13,11 @@
   "persona": {
     "name": "Nate Okafor",
     "gender": "male",
-    "age_group": "32-40",
-    "occupation": "",
+    "age_group": "25-32",
+    "occupation": "Line cook",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Cautious and skeptical",
+    "communication_style": "Simple and clear",
     "initial_message": "I need to file a claim for P14, I never signed for it.",
     "languages": [
       "English"
