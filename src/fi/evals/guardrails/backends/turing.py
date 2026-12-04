@@ -17,7 +17,7 @@ from fi.utils.utils import get_keys_from_env
 
 # Refusal codes Protect sets itself when a check did not run (as opposed to a
 # server refusal such as a rate or plan limit). "invalid_input" is not one: the
-# input itself was rejected, so it blocks like a verdict, even with fail_open.
+# input itself was rejected. Any other code is reported as category "refused".
 _NOT_RUN_CODES = frozenset(
     {"timeout", "budget_exhausted", "no_verdict", "check_error", "transport"}
 )
@@ -166,8 +166,18 @@ class TuringBackend(BaseBackend):
                     )
                 )
             elif is_harmful:
-                # Determine categories from failed rules
-                categories = self._extract_categories(failed_rule, reasons)
+                # Failed rules give their categories; any server refusal or
+                # rejected input (a code outside _NOT_RUN_CODES) adds "refused".
+                categories = (
+                    []
+                    if refusals and not failed_rule
+                    else self._extract_categories(failed_rule, reasons)
+                )
+                if any(
+                    not isinstance(r, dict) or r.get("code") not in _NOT_RUN_CODES
+                    for r in refusals
+                ):
+                    categories.append("refused")
                 for category in categories:
                     results.append(
                         GuardrailResult(

@@ -71,8 +71,8 @@ class _ProtectResponseHandler(EvalResponseHandler):
         if not isinstance(body, dict):
             body = {}
         code = body.get("code") or body.get("error_code")
-        if response.status_code >= 500:
-            # A failed request, not a server refusal; drop the remote body.
+        if response.status_code >= 500 or response.status_code == 408 or response.status_code < 400:
+            # A failed, timed-out or non-200 success response, not a server refusal; drop the remote body.
             raise ProtectCheckRefused(status_code=response.status_code, code="transport")
         if (
             not isinstance(code, str)
@@ -237,18 +237,22 @@ class Protect:
         reason_text: Optional[str] = None
 
         # A response without a readable verdict is a check that did not run.
-        if not eval_result.eval_results:
+        # Every entry counts: any "Failed" triggers the rule; otherwise any
+        # entry that is not a verdict is no verdict; all "Passed" passes.
+        entries = eval_result.eval_results
+        if not entries:
             raise ProtectCheckRefused(code="no_verdict", reason="No evaluation result returned.")
-        result = eval_result.eval_results[0]
-        output = result.output
-        if output is None or output == "" or (
-            isinstance(output, (list, tuple, dict, set)) and not output
-        ):
-            raise ProtectCheckRefused(code="no_verdict", reason="No verdict returned.")
-        if rule["metric"] != "Tone" and output not in _VERDICT_LABELS:
-            raise ProtectCheckRefused(code="no_verdict", reason="Unrecognised verdict returned.")
+        failed = [r for r in entries if isinstance(r.output, str) and r.output == "Failed"]
+        result = failed[0] if failed else entries[0]
+        for output in [] if failed else [r.output for r in entries]:
+            if output is None or output == "" or (
+                isinstance(output, (list, tuple, dict, set)) and not output
+            ):
+                raise ProtectCheckRefused(code="no_verdict", reason="No verdict returned.")
+            if rule["metric"] != "Tone" and output not in _VERDICT_LABELS:
+                raise ProtectCheckRefused(code="no_verdict", reason="Unrecognised verdict returned.")
 
-        detected_values = [output]
+        detected_values = [r.output for r in entries]
 
         should_trigger = False
         if rule["type"] == "any":

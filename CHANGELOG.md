@@ -11,10 +11,12 @@ All notable release changes for Agent Learning Kit are tracked here.
   list is checked, a flash request error or rejected input returns a `"failed"` result instead of raising, a
   missing or unrecognised verdict is `"failed"` instead of `"error"`, `timeout=0` returns `budget_exhausted`
   without a request, and a server refusal keeps the server's code (for example a 402 or 429 limit) instead of
-  `transport`, as without flash. `TuringBackend` maps a check that did not run to an `error` result. Input that
-  Protect rejects (`invalid_input`, such as a `data:text/plain` URI or a GitHub, Drive, Dropbox or OneDrive preview
-  link) and a server refusal block as `harmful_content`, so `Guardrails` blocks them even with `fail_open=True`;
-  with flash, a 402 or 429 refusal now blocks this way too. A 4xx response without a usable code is a server
+  `transport`, as without flash. A 408 response is `transport`. A rule reads every evaluation entry: any `"Failed"`
+  fails it, any other entry that is not `"Passed"` is `no_verdict`. `TuringBackend` maps a check that did not run to
+  an `error` result. Input that Protect rejects (`invalid_input`, such as a `data:text/plain` URI or a GitHub, Drive,
+  Dropbox or OneDrive preview link) and a server refusal (for example a 401, 402, 403 or 429, with or without flash)
+  are reported as category `"refused"`, which always blocks, even with `fail_open=True`. A real `"Failed"` verdict
+  is still reported as `harmful_content` or its rule's category. A 4xx response without a usable code is a server
   refusal with code `rejected` (it can be the input itself being refused), never a check that did not run.
 - Guardrails now block where they used to pass. With `fail_open=False` (the default), `Guardrails` blocks on any
   backend or scanner error, timeout or empty result, even when other checks pass; before, an error only blocked
