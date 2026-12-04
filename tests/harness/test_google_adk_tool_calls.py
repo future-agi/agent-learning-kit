@@ -167,3 +167,76 @@ def test_any_explicit_no_wins_over_a_yes_set_elsewhere() -> None:
         "SPAN_AND_EVENT",
     )
     assert said == {"arguments": None, "result": "FI_HIDE_OUTPUTS"}
+
+
+# --------------------------------------------------------------------------- what is taken, as ADK passes it
+
+
+def _event(*responses):
+    parts = [
+        SimpleNamespace(function_response=SimpleNamespace(response=response))
+        for response in responses
+    ]
+    return SimpleNamespace(content=SimpleNamespace(parts=parts))
+
+
+def test_the_arguments_and_answer_are_taken_as_adk_writes_them() -> None:
+    taken = adk.handed(
+        {"order_id": "A1001", "note": "trop petit, déjà"},
+        _event({"result": "Order A1001: delivered."}),
+    )
+
+    assert taken == {
+        "arguments": '{"order_id": "A1001", "note": "trop petit, déjà"}',
+        "output": '{"result": "Order A1001: delivered."}',
+    }
+
+
+def test_an_answer_that_is_a_mapping_is_kept_as_the_tool_gave_it() -> None:
+    taken = adk.handed({}, _event({"status": "delivered", "items": [1, 2]}))
+
+    assert taken["output"] == '{"status": "delivered", "items": [1, 2]}'
+
+
+def test_an_answer_that_is_not_a_mapping_is_wrapped_as_adk_wraps_it() -> None:
+    assert adk.handed({}, _event("delivered"))["output"] == '{"result": "delivered"}'
+
+
+def test_a_model_object_is_written_through_its_own_dump_and_anything_else_unwritable_says_so() -> (
+    None
+):
+    class Order:
+        def model_dump(self, mode="python"):
+            return {"id": "A1001", "mode": mode}
+
+    taken = adk.handed({"order": Order()}, _event({"result": object()}))
+
+    assert taken["arguments"] == '{"order": {"id": "A1001", "mode": "json"}}'
+    assert taken["output"] == '{"result": "<not serializable>"}'
+
+
+def test_the_first_answer_part_is_the_call_s_answer_as_adk_reads_it() -> None:
+    taken = adk.handed({}, _event({"result": "first"}, {"result": "second"}))
+
+    assert taken["output"] == '{"result": "first"}'
+
+
+@pytest.mark.parametrize(
+    "event",
+    [
+        pytest.param(None, id="no event: the tool raised"),
+        pytest.param(SimpleNamespace(content=None), id="no content"),
+        pytest.param(SimpleNamespace(content=SimpleNamespace(parts=[])), id="no parts"),
+        pytest.param(
+            SimpleNamespace(
+                content=SimpleNamespace(parts=[SimpleNamespace(function_response=None)])
+            ),
+            id="no answer part",
+        ),
+        pytest.param(_event(None), id="an answer of nothing"),
+    ],
+)
+def test_a_call_with_no_answer_takes_only_its_arguments(event) -> None:
+    assert adk.handed({"order_id": "A1001"}, event) == {
+        "arguments": '{"order_id": "A1001"}'
+    }
