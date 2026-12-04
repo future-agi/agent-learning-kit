@@ -116,6 +116,7 @@ _SECRET_MARKERS = (
 # Too short to look for anywhere in a key, so only where a word ends: `auth` is not `author`.
 _SECRET_ENDINGS = ("auth", "pass", "pwd")
 # Query parameters a signed or keyed address carries, and the longest value of another that is kept.
+# Frozen: changing these breaks every binding sealed before all inline links were cleaned.
 _SIGNED_ENDINGS = ("sig", "signature", "key", "code", "jwt", "session", "sid")
 _LONGEST_PLAIN_QUERY_VALUE = 15
 # Maps whose names say nothing about whether a value is a credential (`X-Client-Auth`,

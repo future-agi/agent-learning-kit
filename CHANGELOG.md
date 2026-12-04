@@ -19,9 +19,10 @@ All notable release changes for Agent Learning Kit are tracked here.
   `"unchanged"` and copied whole. Existing sealed provider bindings whose text held such an inline
   link keep running without re-adapting because the pre-run drift check also accepts fingerprints
   from the previous cleaning rule (rolling back to an older kit still refuses bindings newly adapted
-  after this change). A malformed address in fetched provider text (such as `https://[bad`) is now
-  redacted during profile inspection and handled without raising `ValueError` during pre-run drift
-  checks (before, it raised `ValueError`).
+  after this change).
+- A malformed address in text fetched from Vapi or Retell (such as `https://[bad`) no longer raises
+  `ValueError`: inspection replaces it with `[redacted]`, and the pre-run drift check compares it like
+  any other text.
 - A run reported to the platform now links to its connected agent, `/dashboard/agents/connected/{id}/overview`
   (a page added in platform v1.53.0, so a self-hosted platform before v1.53.0 shows a missing page there),
   instead of the old simulation view (`/dashboard/simulate/test/...`), which is being retired. A platform `ui_url`
