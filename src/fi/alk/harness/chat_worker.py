@@ -37,7 +37,13 @@ from .isolated_process import (
     send_message,
     stop_requested,
 )
-from .outbound import ArtifactKind
+from .outbound import (
+    SCENARIO_TURN_MAX_TOOL_CALLS,
+    SCENARIO_TURN_PARTICIPANT_MAX_CHARS,
+    ArtifactKind,
+    ScenarioTurnRole,
+    _LOG_TRUNCATION_MARKER,
+)
 from .privilege import IsolationMode, isolation_mode
 from .process_runtime import EnvironmentRuntime, _allowlisted_ambient_env
 from .usage import simulator_funding
@@ -179,6 +185,246 @@ class _ScenarioTurnBridge:
             )
 
 
+_VALID_TURN_ROLES = frozenset(role.value for role in ScenarioTurnRole)
+_TOOL_CALL_ID_MAX_CHARS = 128
+_TOOL_CALL_NAME_MAX_CHARS = 255
+
+
+def _encode_turn_frame(seq: int, payload: Mapping[str, Any]) -> bytes:
+    return encode_message({"op": "scenario_turn", "seq": seq, "payload": dict(payload)})
+
+
+def _json_str_bytes(value: str) -> int:
+    return len(json.dumps(value))
+
+
+def _fallback_participant(payload: Mapping[str, Any]) -> str:
+    role = payload.get("role")
+    if isinstance(role, str) and role in _VALID_TURN_ROLES:
+        return role
+    return ""
+
+
+def _safe_turn_index(payload: Mapping[str, Any]) -> int:
+    turn = payload.get("turn")
+    if isinstance(turn, int) and not isinstance(turn, bool) and turn >= 0:
+        return turn
+    return 0
+
+
+def _replace_oversized_metadata(
+    bounded: dict[str, Any],
+    tool_calls: list[Any],
+    *,
+    top_budget: int,
+    call_id_budget: int,
+    call_name_budget: int,
+) -> bool:
+    changed = False
+    participant = bounded.get("participant")
+    if isinstance(participant, str) and _json_str_bytes(participant) > top_budget:
+        bounded["participant"] = _fallback_participant(bounded)
+        changed = True
+    handoff = bounded.get("handoff")
+    if isinstance(handoff, Mapping):
+        updated_handoff = dict(handoff)
+        handoff_changed = False
+        for key in ("from", "to"):
+            party = updated_handoff.get(key)
+            if isinstance(party, str) and _json_str_bytes(party) > top_budget:
+                updated_handoff[key] = "unknown"
+                handoff_changed = True
+        if handoff_changed:
+            bounded["handoff"] = updated_handoff
+            changed = True
+    turn_index = _safe_turn_index(bounded)
+    for index, entry in enumerate(tool_calls):
+        if not isinstance(entry, dict):
+            continue
+        call_id = entry.get("id")
+        if isinstance(call_id, str) and _json_str_bytes(call_id) > call_id_budget:
+            fallback_id = f"call-{turn_index}-{index}"
+            entry["id"] = (
+                fallback_id
+                if len(fallback_id) <= _TOOL_CALL_ID_MAX_CHARS
+                else f"call-{index}"
+            )
+            changed = True
+        name = entry.get("name")
+        if isinstance(name, str) and _json_str_bytes(name) > call_name_budget:
+            entry["name"] = "tool"
+            changed = True
+    return changed
+
+
+def _shrink_oversized_turn_payload(
+    seq: int, payload: Mapping[str, Any], *, max_bytes: int
+) -> bytes | None:
+    """Fit an oversized turn into `max_bytes` using wholesale replacements only.
+
+    Never slices unredacted strings mid-value so arbitrary-length parent-only secrets
+    can never leak a prefix across an IPC boundary.
+    """
+    bounded: dict[str, Any] = dict(payload)
+    bounded["truncated"] = True
+    raw_tool_calls = bounded.get("tool_calls")
+    if isinstance(raw_tool_calls, list):
+        sliced_list = len(raw_tool_calls) > SCENARIO_TURN_MAX_TOOL_CALLS
+        tool_calls: list[Any] = [
+            dict(entry) if isinstance(entry, Mapping) else entry
+            for entry in raw_tool_calls[:SCENARIO_TURN_MAX_TOOL_CALLS]
+        ]
+        bounded["tool_calls"] = tool_calls
+        if sliced_list:
+            encoded = _encode_turn_frame(seq, bounded)
+            if len(encoded) <= max_bytes:
+                return encoded
+    else:
+        tool_calls = []
+
+    if tool_calls:
+        per_preview_budget = max(256, max_bytes // (4 * len(tool_calls)))
+        changed = False
+        for entry in tool_calls:
+            if not isinstance(entry, dict):
+                continue
+            for key in ("args_preview", "result_preview"):
+                raw_preview = entry.get(key)
+                if (
+                    isinstance(raw_preview, str)
+                    and raw_preview
+                    and _json_str_bytes(raw_preview) > per_preview_budget
+                ):
+                    entry[key] = _LOG_TRUNCATION_MARKER
+                    changed = True
+        if changed:
+            encoded = _encode_turn_frame(seq, bounded)
+            if len(encoded) <= max_bytes:
+                return encoded
+
+    per_call_meta_budget = max(512, max_bytes // (8 * max(len(tool_calls), 1)))
+    if _replace_oversized_metadata(
+        bounded,
+        tool_calls,
+        top_budget=max(512, max_bytes // 16),
+        call_id_budget=per_call_meta_budget,
+        call_name_budget=per_call_meta_budget,
+    ):
+        encoded = _encode_turn_frame(seq, bounded)
+        if len(encoded) <= max_bytes:
+            return encoded
+
+    text = bounded.get("text")
+    text_budget = max(1024, max_bytes // 4)
+    if isinstance(text, str) and text and _json_str_bytes(text) > text_budget:
+        bounded["text"] = _LOG_TRUNCATION_MARKER
+        encoded = _encode_turn_frame(seq, bounded)
+        if len(encoded) <= max_bytes:
+            return encoded
+
+    if tool_calls:
+        changed = False
+        for entry in tool_calls:
+            if not isinstance(entry, dict):
+                continue
+            for key in ("args_preview", "result_preview"):
+                raw_preview = entry.get(key)
+                if (
+                    isinstance(raw_preview, str)
+                    and raw_preview
+                    and raw_preview != _LOG_TRUNCATION_MARKER
+                ):
+                    entry[key] = _LOG_TRUNCATION_MARKER
+                    changed = True
+        if changed:
+            encoded = _encode_turn_frame(seq, bounded)
+            if len(encoded) <= max_bytes:
+                return encoded
+
+    text = bounded.get("text")
+    if isinstance(text, str) and text and text != _LOG_TRUNCATION_MARKER:
+        bounded["text"] = _LOG_TRUNCATION_MARKER
+        encoded = _encode_turn_frame(seq, bounded)
+        if len(encoded) <= max_bytes:
+            return encoded
+
+    if _replace_oversized_metadata(
+        bounded,
+        tool_calls,
+        top_budget=SCENARIO_TURN_PARTICIPANT_MAX_CHARS,
+        call_id_budget=_TOOL_CALL_ID_MAX_CHARS,
+        call_name_budget=_TOOL_CALL_NAME_MAX_CHARS,
+    ):
+        encoded = _encode_turn_frame(seq, bounded)
+        if len(encoded) <= max_bytes:
+            return encoded
+
+    if tool_calls:
+        for entry in tool_calls:
+            if not isinstance(entry, dict):
+                continue
+            for key in ("args_preview", "result_preview"):
+                if isinstance(entry.get(key), str):
+                    entry[key] = ""
+        encoded = _encode_turn_frame(seq, bounded)
+        if len(encoded) <= max_bytes:
+            return encoded
+
+        low, high = 0, len(tool_calls)
+        best_encoded: bytes | None = None
+        best_prefix: list[Any] = []
+        while low <= high:
+            mid = (low + high) // 2
+            candidate_calls = tool_calls[:mid]
+            candidate_encoded = _encode_turn_frame(
+                seq, {**bounded, "tool_calls": candidate_calls}
+            )
+            if len(candidate_encoded) <= max_bytes:
+                best_prefix = candidate_calls
+                best_encoded = candidate_encoded
+                low = mid + 1
+            else:
+                high = mid - 1
+        bounded["tool_calls"] = best_prefix
+        if best_encoded is not None:
+            return best_encoded
+
+    if isinstance(bounded.get("text"), str) and bounded["text"]:
+        bounded["text"] = ""
+    if isinstance(bounded.get("participant"), str):
+        bounded["participant"] = _fallback_participant(bounded)
+    if isinstance(bounded.get("handoff"), Mapping):
+        bounded["handoff"] = {"from": "unknown", "to": "unknown"}
+    if isinstance(bounded.get("scenario_key"), str):
+        bounded["scenario_key"] = ""
+    encoded = _encode_turn_frame(seq, bounded)
+    if len(encoded) <= max_bytes:
+        return encoded
+    return None
+
+
+def _fit_turn_payload_for_ipc(
+    seq: int,
+    payload: Mapping[str, Any],
+    *,
+    max_bytes: int = MAX_CHANNEL_MESSAGE_BYTES,
+) -> bytes | None:
+    encoded = _encode_turn_frame(seq, payload)
+    if len(encoded) <= max_bytes:
+        return encoded
+    original_bytes = len(encoded)
+    fitted = _shrink_oversized_turn_payload(seq, payload, max_bytes=max_bytes)
+    if fitted is None:
+        logger.warning("chat_worker_turn_payload_too_large bytes=%s", original_bytes)
+        return None
+    logger.warning(
+        "chat_worker_turn_payload_truncated_for_ipc original_bytes=%s fitted_bytes=%s",
+        original_bytes,
+        len(fitted),
+    )
+    return fitted
+
+
 class _ChatTurnAnnouncer:
     """Forwards `scenario_turn` payloads from an isolated chat worker to its parent."""
 
@@ -214,13 +460,16 @@ class _ChatTurnAnnouncer:
                 return
             seq = self._next_seq
             self._next_seq += 1
-            encoded = encode_message(
-                {"op": "scenario_turn", "seq": seq, "payload": dict(payload)}
-            )
-            if len(encoded) > MAX_CHANNEL_MESSAGE_BYTES:
-                logger.warning(
-                    "chat_worker_turn_payload_too_large bytes=%s", len(encoded)
+            try:
+                encoded = _fit_turn_payload_for_ipc(
+                    seq, payload, max_bytes=MAX_CHANNEL_MESSAGE_BYTES
                 )
+            except Exception as exc:  # noqa: BLE001 - best-effort telemetry, never fails the call
+                logger.warning(
+                    "chat_worker_turn_encode_failed: %s", type(exc).__name__
+                )
+                return
+            if encoded is None:
                 return
             try:
                 send_message(self._channel, encoded)
