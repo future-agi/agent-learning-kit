@@ -638,6 +638,16 @@ def test_hosted_event_requires_sequence_but_draft_does_not() -> None:
             {"scenario_key": "k", "provider_call_id": "call-1"},
         ),
         (
+            OutboundEventType.CALL_MONITOR,
+            HarnessStage.RUNNING,
+            {
+                "scenario_key": "k",
+                "provider": "vapi",
+                "listen_url": "wss://phone-call-websocket.vapi.ai/call-1/listen",
+                "expires_at": None,
+            },
+        ),
+        (
             OutboundEventType.LOG,
             HarnessStage.RUNNING,
             {"level": "warning", "message": "m"},

@@ -4,6 +4,7 @@ import json
 import logging
 import os
 from collections.abc import AsyncIterator
+from urllib.parse import urlparse
 
 import aiohttp
 
@@ -13,6 +14,23 @@ from fi.simulate.simulation.bridge.connector import ConnectorConfig, ProviderCon
 
 logger = logging.getLogger(__name__)
 VAPI_SAMPLE_RATE = 16000
+_MAX_LISTEN_URL_LENGTH = 2048
+
+
+def _valid_listen_url(raw: object) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    candidate = raw.strip()
+    if (
+        not candidate
+        or len(candidate) > _MAX_LISTEN_URL_LENGTH
+        or any(char.isspace() for char in candidate)
+    ):
+        return None
+    parsed = urlparse(candidate)
+    if parsed.scheme not in ("ws", "wss") or not parsed.netloc:
+        return None
+    return candidate
 
 
 class VapiWebSocketConnector(ProviderConnector):
@@ -21,6 +39,7 @@ class VapiWebSocketConnector(ProviderConnector):
         self._session: aiohttp.ClientSession | None = None
         self._ws: aiohttp.ClientWebSocketResponse | None = None
         self._call_id: str | None = None
+        self._listen_url: str | None = None
         self._connected = False
         self._resamplers: dict[int, PCMResampler] = {}
 
@@ -80,15 +99,16 @@ class VapiWebSocketConnector(ProviderConnector):
                     },
                 },
             }
-            overrides: dict[str, object] = {}
+            overrides: dict[str, object] = {
+                "monitorPlan": {"listenEnabled": True},
+            }
             if self._config.first_message_mode:
                 overrides["firstMessageMode"] = self._config.first_message_mode
             if self._config.call_metadata:
                 overrides["metadata"] = dict(self._config.call_metadata)
             if self._config.call_variables:
                 overrides["variableValues"] = dict(self._config.call_variables)
-            if overrides:
-                payload["assistantOverrides"] = overrides
+            payload["assistantOverrides"] = overrides
             async with self._session.post(
                 self._config.api_url,
                 headers={"Authorization": f"Bearer {self._config.api_key}"},
@@ -101,10 +121,14 @@ class VapiWebSocketConnector(ProviderConnector):
                 payload = await response.json()
             call_id = payload.get("id") if isinstance(payload, dict) else None
             transport = payload.get("transport") if isinstance(payload, dict) else None
+            monitor = payload.get("monitor") if isinstance(payload, dict) else None
             websocket_url = (
                 transport.get("websocketCallUrl")
                 if isinstance(transport, dict)
                 else None
+            )
+            raw_listen_url = (
+                monitor.get("listenUrl") if isinstance(monitor, dict) else None
             )
             if not isinstance(call_id, str) or not call_id.strip():
                 raise ValueError("vapi_websocket_response_missing_call_id")
@@ -113,6 +137,7 @@ class VapiWebSocketConnector(ProviderConnector):
             ):
                 raise ValueError("vapi_websocket_response_missing_url")
             self._call_id = call_id
+            self._listen_url = _valid_listen_url(raw_listen_url)
             self._ws = await self._session.ws_connect(websocket_url)
             self._connected = True
             logger.info("vapi_websocket_connected", extra={"call_id": call_id})
@@ -170,6 +195,7 @@ class VapiWebSocketConnector(ProviderConnector):
 
     async def disconnect(self) -> None:
         self._connected = False
+        self._listen_url = None
         if self._ws and not self._ws.closed:
             await self._ws.close()
         if self._session and not self._session.closed:
@@ -182,3 +208,7 @@ class VapiWebSocketConnector(ProviderConnector):
     @property
     def call_id(self) -> str | None:
         return self._call_id
+
+    @property
+    def listen_url(self) -> str | None:
+        return self._listen_url

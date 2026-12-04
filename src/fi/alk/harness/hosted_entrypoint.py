@@ -1216,6 +1216,34 @@ _MANIFEST_REQUIRED_KINDS = frozenset(
 _MANIFEST_RESERVE_FRACTION = 0.25
 
 
+def _redact_rejected_event_record(body: bytes) -> tuple[bytes, str | None]:
+    """Scrub capability listen URLs from a rejected call_monitor record before writing any log artifact."""
+    try:
+        decoded = json.loads(body.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return body, None
+    if (
+        not isinstance(decoded, dict)
+        or decoded.get("type") != ob.OutboundEventType.CALL_MONITOR.value
+    ):
+        return body, None
+    payload = decoded.get("payload")
+    secret_url: str | None = None
+    if isinstance(payload, dict):
+        raw_url = payload.get("listen_url")
+        if isinstance(raw_url, str) and raw_url:
+            secret_url = raw_url
+        redacted_payload = {
+            key: value for key, value in payload.items() if key != "listen_url"
+        }
+        redacted_payload["redacted"] = True
+        decoded["payload"] = redacted_payload
+    redacted_bytes = json.dumps(
+        decoded, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    ).encode("utf-8")
+    return redacted_bytes, secret_url
+
+
 class OutboundAdapter:
     """Implements `hosted_scheduler.OutboundPort` plus the extra surface the entrypoint itself
     needs (`stage_changed`, `baseline_frozen`, `parallelism_degraded`, `upload_artifact`,
@@ -1462,9 +1490,9 @@ class OutboundAdapter:
         stage: HarnessStage,
         type_: ob.OutboundEventType,
         payload: dict[str, Any],
-    ) -> None:
+    ) -> int | None:
         if self.is_fenced:
-            return  # "stop emitting" -- no event of any type once fenced.
+            return None  # "stop emitting" -- no event of any type once fenced.
         if self._terminal_emitted:
             # `_bounded_close()` runs after the terminal is spooled -- an in-flight reconcile
             # inside it can still call back into world_unhealthy/log. v1.3's "terminal ... exactly
@@ -1478,7 +1506,7 @@ class OutboundAdapter:
                 type_.value,
                 stage.value,
             )
-            return
+            return None
         event_id = f"event_{uuid.uuid4().hex}"
         record = self._event_builder(
             event_id=event_id,
@@ -1491,6 +1519,7 @@ class OutboundAdapter:
         if type_ is ob.OutboundEventType.TERMINAL:
             self._terminal_sequence = spooled.sequence
         self._current_stage = stage
+        return spooled.sequence
 
     async def _aemit_event(
         self,
@@ -1498,12 +1527,21 @@ class OutboundAdapter:
         stage: HarnessStage,
         type_: ob.OutboundEventType,
         payload: dict[str, Any],
-    ) -> None:
+    ) -> int | None:
         # the spool append fsyncs the file AND its directory -- routed off the event loop so
         # it never stalls every other concurrently-running scenario at W>1.
-        await asyncio.to_thread(
+        return await asyncio.to_thread(
             self._emit_event, stage=stage, type_=type_, payload=payload
         )
+
+    async def _aflush_through(self, sequence: int | None) -> None:
+        if sequence is None:
+            return
+        while not self.is_fenced and self._spool.watermark() < sequence:
+            before = self._spool.watermark()
+            await self.aflush_events()
+            if self._spool.watermark() <= before:
+                break
 
     def stage_changed(self, to: HarnessStage) -> None:
         frm = self._current_stage.value if self._stage_started else None
@@ -1555,16 +1593,23 @@ class OutboundAdapter:
         }
         for entry in result.rejected:
             sequence = entry.get("sequence")
+            record = dropped_by_sequence.get(sequence)
+            redacted_body: bytes | None = None
+            secret_url: str | None = None
+            if record is not None:
+                redacted_body, secret_url = _redact_rejected_event_record(record.body)
+            rejection_message = str(entry.get("message", ""))
+            if secret_url:
+                rejection_message = rejection_message.replace(secret_url, "[redacted]")
             await self.log(
                 level="error",
                 message=(
                     f"event sequence={sequence} rejected by the platform: "
-                    f"{entry.get('code', 'unknown')}: {entry.get('message', '')}"
+                    f"{entry.get('code', 'unknown')}: {rejection_message}"
                 ),
             )
-            record = dropped_by_sequence.get(sequence)
-            if record is not None:
-                await self.upload_artifact(record.body, kind=ob.ArtifactKind.LOG)
+            if redacted_body is not None:
+                await self.upload_artifact(redacted_body, kind=ob.ArtifactKind.LOG)
 
     # -- OutboundPort (hosted_scheduler.py) ----------------------------------------------------
 
@@ -1585,13 +1630,34 @@ class OutboundAdapter:
         await self.aflush_events()
 
     async def call_connected(self, *, scenario_key: str, provider_call_id: str) -> None:
-        await self._aemit_event(
+        sequence = await self._aemit_event(
             stage=HarnessStage.RUNNING,
             type_=ob.OutboundEventType.CALL_CONNECTED,
             payload={"scenario_key": scenario_key, "provider_call_id": provider_call_id},
         )
         # Sent while the call is live: a stop checks this call with its provider by id.
-        await self.aflush_events()
+        await self._aflush_through(sequence)
+
+    async def call_monitor(
+        self,
+        *,
+        scenario_key: str,
+        provider: str,
+        listen_url: str,
+        expires_at: str | None = None,
+    ) -> None:
+        sequence = await self._aemit_event(
+            stage=HarnessStage.RUNNING,
+            type_=ob.OutboundEventType.CALL_MONITOR,
+            payload={
+                "scenario_key": scenario_key,
+                "provider": provider,
+                "listen_url": listen_url,
+                "expires_at": expires_at,
+            },
+        )
+        # Sent immediately after call_connected so the live view can offer Listen live.
+        await self._aflush_through(sequence)
 
     async def scenario_retried(
         self, *, scenario_key: str, from_world: int, to_world: int, cause: str = ""
@@ -3103,6 +3169,12 @@ async def run_job(
             stop_requested=cancel_requested,
             call_connected=lambda scenario_key, provider_call_id: adapter.call_connected(
                 scenario_key=scenario_key, provider_call_id=provider_call_id
+            ),
+            call_monitor=lambda scenario_key, provider, listen_url, expires_at: adapter.call_monitor(
+                scenario_key=scenario_key,
+                provider=provider,
+                listen_url=listen_url,
+                expires_at=expires_at,
             ),
         )
         call_runner = deps.build_call_runner(adapter, call_runner_context)

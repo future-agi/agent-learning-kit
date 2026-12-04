@@ -66,6 +66,7 @@ from pydantic import (
     JsonValue,
     ValidationError,
     field_serializer,
+    field_validator,
     model_validator,
 )
 from fi.simulate.results.futureagi import MAX_TARGET_LATENCY_TURNS
@@ -630,6 +631,7 @@ class OutboundEventType(str, Enum):
     SCENARIO_STARTED = "scenario_started"
     SCENARIO_RETRIED = "scenario_retried"
     CALL_CONNECTED = "call_connected"
+    CALL_MONITOR = "call_monitor"
     LOG = "log"
     TERMINAL = "terminal"
 
@@ -701,6 +703,49 @@ class CallConnectedPayload(BaseModel):
 
     scenario_key: str = Field(min_length=1, max_length=255, pattern=r"\S")
     provider_call_id: str = Field(min_length=1, max_length=255, pattern=r"\S")
+
+
+class CallMonitorProvider(str, Enum):
+    VAPI = "vapi"
+
+
+class CallMonitorPayload(BaseModel):
+    """Ephemeral capability WebSocket URL for live audio monitoring."""
+
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    scenario_key: str = Field(min_length=1, max_length=255, pattern=r"\S")
+    provider: CallMonitorProvider
+    listen_url: str = Field(
+        min_length=1,
+        max_length=2048,
+        pattern=r"^wss?://\S+$",
+        repr=False,
+    )
+    expires_at: str | None
+
+    @field_validator("listen_url")
+    @classmethod
+    def _validate_listen_url(cls, value: str) -> str:
+        parsed = urlparse(value)
+        if parsed.scheme not in ("ws", "wss") or not parsed.netloc:
+            raise ValueError("call_monitor_listen_url_invalid")
+        return value
+
+    @field_validator("expires_at")
+    @classmethod
+    def _validate_expires_at(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if not value.strip() or ("T" not in value and "t" not in value):
+            raise ValueError("call_monitor_expires_at_invalid")
+        try:
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError as exc:
+            raise ValueError("call_monitor_expires_at_invalid") from exc
+        if parsed.tzinfo is None:
+            raise ValueError("call_monitor_expires_at_naive")
+        return value
 
 
 class ScenarioRetriedPayload(BaseModel):
@@ -821,6 +866,7 @@ _PAYLOAD_MODELS: dict[OutboundEventType, type[BaseModel]] = {
     OutboundEventType.SCENARIO_STARTED: ScenarioStartedPayload,
     OutboundEventType.SCENARIO_RETRIED: ScenarioRetriedPayload,
     OutboundEventType.CALL_CONNECTED: CallConnectedPayload,
+    OutboundEventType.CALL_MONITOR: CallMonitorPayload,
     OutboundEventType.LOG: LogPayload,
     OutboundEventType.TERMINAL: TerminalPayload,
 }
@@ -833,7 +879,7 @@ class HostedEventDraft(BaseModel):
     payload bytes.
     """
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
     event_id: str = Field(min_length=1, max_length=64)
     job_id: str = Field(min_length=1)
@@ -868,8 +914,13 @@ class HostedEventDraft(BaseModel):
         try:
             model_cls.model_validate(self.payload)
         except ValidationError as exc:
+            detail = (
+                _redact_validation_error(exc)
+                if self.type is OutboundEventType.CALL_MONITOR
+                else str(exc)
+            )
             raise ValueError(
-                f"event_payload_invalid: {self.type.value}: {exc}"
+                f"event_payload_invalid: {self.type.value}: {detail}"
             ) from exc
 
         if (
@@ -2244,6 +2295,17 @@ def _encode_events_batch(records: list[SpooledRecord]) -> bytes:
     )
 
 
+def _is_call_monitor_record(record: SpooledRecord) -> bool:
+    try:
+        decoded = record.decode()
+    except ValueError:
+        return False
+    return (
+        isinstance(decoded, dict)
+        and decoded.get("type") == OutboundEventType.CALL_MONITOR.value
+    )
+
+
 class EventsClient:
     """Delivers `OutboundSpool`-backed Channel 1 events to `endpoints.events`. One `flush()` call
     sends one batch (<= `EVENTS_MAX_BATCH` events, <= `EVENTS_MAX_BATCH_BYTES`) of everything
@@ -2462,6 +2524,17 @@ class EventsClient:
                 ack_out_of_range=True,
                 dropped_records=dropped_records,
             )
+
+        acked_sensitive_sequences = {
+            record.sequence
+            for record in batch
+            if record.sequence is not None
+            and record.sequence <= acked_through
+            and record.sequence not in rejected_sequences
+            and _is_call_monitor_record(record)
+        }
+        if acked_sensitive_sequences and not self._spool.is_corrupt:
+            self._spool.drop_many(acked_sensitive_sequences)
 
         delivered_count = sum(
             1
@@ -3344,6 +3417,8 @@ __all__ = [
     "ScenarioRetriedPayload",
     "ScenarioStartedPayload",
     "CallConnectedPayload",
+    "CallMonitorPayload",
+    "CallMonitorProvider",
     "ScenarioStatus",
     "SpooledRecord",
     "StageChangedPayload",

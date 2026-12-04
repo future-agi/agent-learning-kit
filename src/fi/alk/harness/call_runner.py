@@ -452,21 +452,48 @@ def _call_connected_server(
     call_connected: Callable[[str, str], Awaitable[None]] | None,
     scenario_key: str,
     loop: asyncio.AbstractEventLoop,
+    *,
+    call_monitor: Callable[[str, str, str, str | None], Awaitable[None]] | None = None,
 ) -> Callable[[dict[str, Any]], dict[str, Any]] | None:
-    """Answers the call worker's word that a call was placed by telling the platform, before the call goes on."""
-    if call_connected is None:
+    """Answers the call worker's live call notifications by telling the platform, before the call goes on."""
+    if call_connected is None and call_monitor is None:
         return None
 
     def serve(request: dict[str, Any]) -> dict[str, Any]:
-        provider_call_id = request.get("provider_call_id")
-        if request.get("op") != "call_connected" or not isinstance(provider_call_id, str) or not provider_call_id:
+        op = request.get("op")
+        if op == "call_connected":
+            provider_call_id = request.get("provider_call_id")
+            if call_connected is None or not isinstance(provider_call_id, str) or not provider_call_id:
+                return {}
+            sent = asyncio.run_coroutine_threadsafe(call_connected(scenario_key, provider_call_id), loop)
+            try:
+                sent.result(timeout=_CALL_CONNECTED_SEND_SECONDS)
+            except Exception as exc:  # noqa: BLE001 - best-effort telemetry, never fails the call
+                sent.cancel()
+                logger.warning("call_connected_not_sent scenario=%s: %s", scenario_key, type(exc).__name__)
             return {}
-        sent = asyncio.run_coroutine_threadsafe(call_connected(scenario_key, provider_call_id), loop)
-        try:
-            sent.result(timeout=_CALL_CONNECTED_SEND_SECONDS)
-        except Exception as exc:  # noqa: BLE001 - best-effort telemetry, never fails the call
-            sent.cancel()
-            logger.warning("call_connected_not_sent scenario=%s: %s", scenario_key, type(exc).__name__)
+        if op == "call_monitor":
+            provider = request.get("provider")
+            listen_url = request.get("listen_url")
+            expires_at = request.get("expires_at")
+            if (
+                call_monitor is None
+                or not isinstance(provider, str)
+                or not provider
+                or not isinstance(listen_url, str)
+                or not listen_url
+                or (expires_at is not None and not isinstance(expires_at, str))
+            ):
+                return {}
+            sent = asyncio.run_coroutine_threadsafe(
+                call_monitor(scenario_key, provider, listen_url, expires_at), loop
+            )
+            try:
+                sent.result(timeout=_CALL_CONNECTED_SEND_SECONDS)
+            except Exception as exc:  # noqa: BLE001 - best-effort telemetry, never fails the call
+                sent.cancel()
+                logger.warning("call_monitor_not_sent scenario=%s: %s", scenario_key, type(exc).__name__)
+            return {}
         return {}
 
     return serve
@@ -506,6 +533,7 @@ class CallRunnerContext:
     # Tells the platform the provider's id for a call the moment it is placed (scenario key, provider call id), so a
     # stop can check that call by id. None sends nothing.
     call_connected: Callable[[str, str], Awaitable[None]] | None = None
+    call_monitor: Callable[[str, str, str, str | None], Awaitable[None]] | None = None
     # Under per-user isolation, where the conversation's tool calls run: a handler child's
     # socket. None runs them in this process, as with one fixed user.
     handler_channel: "HandlerChannel | None" = None
@@ -4968,6 +4996,7 @@ class CallRunnerImpl:
                     self._context.call_connected,
                     scenario.scenario_key,
                     asyncio.get_running_loop(),
+                    call_monitor=self._context.call_monitor,
                 ),
             )
             return SimulationReport.model_validate(result)

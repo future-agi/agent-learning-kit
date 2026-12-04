@@ -243,3 +243,429 @@ def test_an_announcement_still_waiting_at_cleanup_is_cancelled() -> None:
         return task.cancelled()
 
     assert asyncio.run(run()) is True
+
+
+def _make_engine_fakes(
+    monkeypatch,
+    *,
+    target_identity: str = "target-agent",
+    sip_response: object = None,
+    sip_participant_attrs: dict[str, str] | None = None,
+    sip_error: Exception | None = None,
+    dispatch_error: Exception | None = None,
+):
+    from fi.simulate.agent.definition import AgentDefinition
+    from fi.simulate.simulation.models import Persona, Scenario
+
+    monkeypatch.setenv("LIVEKIT_API_KEY", "key")
+    monkeypatch.setenv("LIVEKIT_API_SECRET", "secret")
+    monkeypatch.setenv("HARNESS_CALLER_BARGE_IN_RATE", "0")
+
+    audio_kind = livekit.rtc.TrackKind.KIND_AUDIO
+
+    class _FakeRoom:
+        def __init__(self) -> None:
+            self.remote_participants = {
+                "target": SimpleNamespace(
+                    identity=target_identity,
+                    sid="participant-target",
+                    attributes={},
+                    track_publications={
+                        "track-target": SimpleNamespace(sid="track-target", kind=audio_kind)
+                    },
+                )
+            }
+
+        async def connect(self, _url, _token):
+            pass
+
+        async def disconnect(self):
+            pass
+
+        def on(self, _event, callback=None):
+            return callback
+
+        def off(self, _event, _callback):
+            pass
+
+        def register_text_stream_handler(self, _topic, handler=None):
+            return handler
+
+        def unregister_text_stream_handler(self, _topic):
+            pass
+
+    room = _FakeRoom()
+
+    class _FakeSession:
+        def __init__(self) -> None:
+            self.history = SimpleNamespace(
+                items=[
+                    SimpleNamespace(type="message", role="user", text_content="hi"),
+                    SimpleNamespace(type="message", role="assistant", text_content="ok"),
+                ]
+            )
+
+        def on(self, event, callback):
+            if event == "close":
+                asyncio.get_running_loop().call_soon(callback, None)
+
+        def shutdown(self, *, drain=True):
+            pass
+
+        async def wait_for_inactive(self):
+            pass
+
+    class _FakeCustomerAgent:
+        def __init__(self) -> None:
+            self.end_requested = asyncio.Event()
+            self.end_requested.set()
+
+        def end_of_call(self):
+            pass
+
+        async def start_session(self, _room, **_kwargs):
+            return _FakeSession()
+
+        def open_conversation(self):
+            pass
+
+    class _FakeSip:
+        async def create_sip_participant(self, request):
+            if sip_error is not None:
+                raise sip_error
+            attributes = {"sip.callStatus": "active", **(sip_participant_attrs or {})}
+            room.remote_participants[request.participant_identity] = SimpleNamespace(
+                identity=request.participant_identity,
+                sid="participant-sip",
+                attributes=attributes,
+                track_publications={
+                    "track-sip": SimpleNamespace(sid="track-sip", kind=audio_kind)
+                },
+            )
+            return sip_response
+
+    class _FakeRoomApi:
+        async def create_room(self, _request):
+            pass
+
+        async def delete_room(self, _request):
+            pass
+
+    class _FakeDispatch:
+        async def create_dispatch(self, _request):
+            if dispatch_error is not None:
+                raise dispatch_error
+            return SimpleNamespace(id="AD_dispatch_1")
+
+    class _FakeApi:
+        def __init__(self) -> None:
+            self.room = _FakeRoomApi()
+            self.agent_dispatch = _FakeDispatch()
+            self.sip = _FakeSip()
+
+        async def aclose(self):
+            pass
+
+    class _FakeToken:
+        def __init__(self, *_args):
+            pass
+
+        def with_identity(self, _identity):
+            return self
+
+        def with_grants(self, _grants):
+            return self
+
+        def to_jwt(self):
+            return "jwt-token"
+
+    monkeypatch.setattr(livekit.rtc, "Room", lambda: room)
+    monkeypatch.setattr(livekit.api, "LiveKitAPI", lambda *_args: _FakeApi())
+    monkeypatch.setattr(livekit, "AccessToken", _FakeToken)
+    engine = livekit.LiveKitEngine()
+
+    async def _fake_create(_persona, _scenario, **_kwargs):
+        return _FakeCustomerAgent(), None
+
+    monkeypatch.setattr(engine, "_create_customer_agent", _fake_create)
+
+    scenario = Scenario(
+        name="voice",
+        dataset=[
+            Persona(
+                persona={"name": "Caller"},
+                situation="Need help.",
+                outcome="Resolved.",
+            )
+        ],
+    )
+    return engine, AgentDefinition, scenario
+
+
+def test_phone_sip_outbound_emits_call_connected_with_sip_call_id(monkeypatch) -> None:
+    engine, AgentDefinition, scenario = _make_engine_fakes(
+        monkeypatch,
+        target_identity="sip-target",
+        sip_response=SimpleNamespace(sip_call_id="SCL_phone_123", participant_id="PA_1"),
+    )
+    heard: list[str] = []
+
+    async def listen(provider_call_id: str) -> None:
+        heard.append(provider_call_id)
+
+    agent = AgentDefinition(
+        name="phone-target",
+        url="wss://livekit.example.com",
+        room_name="phone-room-{test_case_id}",
+        room_mode="managed",
+        system_prompt="Answer calls.",
+        target_participant_identity="sip-target",
+        transport={
+            "kind": "sip_outbound",
+            "sip_trunk_id": "ST_trunk",
+            "sip_number": "+12065550100",
+            "sip_call_to": "+14155550199",
+        },
+    )
+
+    async def run() -> None:
+        token = CALL_CONNECTED.set(listen)
+        try:
+            await engine.run(
+                agent_definition=agent,
+                scenario=scenario,
+                run_id="run_phone_1",
+                min_turn_messages=2,
+            )
+        finally:
+            CALL_CONNECTED.reset(token)
+
+    asyncio.run(run())
+    assert heard == ["SCL_phone_123"]
+
+
+def test_phone_sip_outbound_falls_back_to_participant_attribute_then_room_name(monkeypatch) -> None:
+    engine, AgentDefinition, scenario = _make_engine_fakes(
+        monkeypatch,
+        target_identity="sip-target",
+        sip_response=None,
+        sip_participant_attrs={"sip.callID": "sip-attr-call-42"},
+    )
+    heard: list[str] = []
+
+    async def listen(provider_call_id: str) -> None:
+        heard.append(provider_call_id)
+
+    agent = AgentDefinition(
+        name="phone-target",
+        url="wss://livekit.example.com",
+        room_name="phone-room-{test_case_id}",
+        room_mode="managed",
+        system_prompt="Answer calls.",
+        target_participant_identity="sip-target",
+        transport={
+            "kind": "sip_outbound",
+            "sip_trunk_id": "ST_trunk",
+            "sip_number": "+12065550100",
+            "sip_call_to": "+14155550199",
+        },
+    )
+
+    async def run() -> None:
+        token = CALL_CONNECTED.set(listen)
+        try:
+            await engine.run(
+                agent_definition=agent,
+                scenario=scenario,
+                run_id="run_phone_attr",
+                min_turn_messages=2,
+            )
+        finally:
+            CALL_CONNECTED.reset(token)
+
+    asyncio.run(run())
+    assert heard == ["sip-attr-call-42"]
+
+    engine2, AgentDefinition2, scenario2 = _make_engine_fakes(
+        monkeypatch,
+        target_identity="sip-target",
+        sip_response=None,
+        sip_participant_attrs={},
+    )
+    heard_fallback: list[str] = []
+
+    async def listen_fallback(provider_call_id: str) -> None:
+        heard_fallback.append(provider_call_id)
+
+    agent2 = AgentDefinition2(
+        name="phone-target",
+        url="wss://livekit.example.com",
+        room_name="phone-fallback-{test_case_id}",
+        room_mode="managed",
+        system_prompt="Answer calls.",
+        target_participant_identity="sip-target",
+        transport={
+            "kind": "sip_outbound",
+            "sip_trunk_id": "ST_trunk",
+            "sip_number": "+12065550100",
+            "sip_call_to": "+14155550199",
+        },
+    )
+
+    async def run_fallback() -> object:
+        token = CALL_CONNECTED.set(listen_fallback)
+        try:
+            return await engine2.run(
+                agent_definition=agent2,
+                scenario=scenario2,
+                run_id="run_phone_room",
+                min_turn_messages=2,
+            )
+        finally:
+            CALL_CONNECTED.reset(token)
+
+    report = asyncio.run(run_fallback())
+    assert heard_fallback == [report.results[0].metadata["room_name"]]
+
+
+def test_phone_sip_outbound_failure_does_not_emit_call_connected(monkeypatch) -> None:
+    engine, AgentDefinition, scenario = _make_engine_fakes(
+        monkeypatch,
+        target_identity="sip-target",
+        sip_error=RuntimeError("dial refused"),
+    )
+    heard: list[str] = []
+
+    async def listen(provider_call_id: str) -> None:
+        heard.append(provider_call_id)
+
+    agent = AgentDefinition(
+        name="phone-target",
+        url="wss://livekit.example.com",
+        room_name="phone-fail-{test_case_id}",
+        room_mode="managed",
+        system_prompt="Answer calls.",
+        target_participant_identity="sip-target",
+        transport={
+            "kind": "sip_outbound",
+            "sip_trunk_id": "ST_trunk",
+            "sip_number": "+12065550100",
+            "sip_call_to": "+14155550199",
+        },
+    )
+
+    async def run() -> None:
+        token = CALL_CONNECTED.set(listen)
+        try:
+            await engine.run(
+                agent_definition=agent,
+                scenario=scenario,
+                run_id="run_phone_fail",
+                min_turn_messages=2,
+            )
+        finally:
+            CALL_CONNECTED.reset(token)
+
+    asyncio.run(run())
+    assert heard == []
+
+
+def test_livekit_managed_emits_call_connected_with_room_name(monkeypatch) -> None:
+    engine, AgentDefinition, scenario = _make_engine_fakes(monkeypatch)
+    heard: list[str] = []
+
+    async def listen(provider_call_id: str) -> None:
+        heard.append(provider_call_id)
+
+    agent = AgentDefinition(
+        name="lk-target",
+        url="wss://livekit.example.com",
+        room_name="harness-lk-room",
+        room_mode="managed",
+        system_prompt="Help caller.",
+        transport={"kind": "webrtc"},
+    )
+
+    async def run() -> object:
+        token = CALL_CONNECTED.set(listen)
+        try:
+            return await engine.run(
+                agent_definition=agent,
+                scenario=scenario,
+                run_id="run_lk_1",
+                min_turn_messages=2,
+            )
+        finally:
+            CALL_CONNECTED.reset(token)
+
+    report = asyncio.run(run())
+    room_name = report.results[0].metadata["room_name"]
+    assert room_name.startswith("harness-lk-room")
+    assert heard == [room_name]
+
+
+def test_livekit_managed_dispatch_failure_does_not_emit_call_connected(monkeypatch) -> None:
+    engine, AgentDefinition, scenario = _make_engine_fakes(
+        monkeypatch,
+        dispatch_error=RuntimeError("dispatch failed"),
+    )
+    heard: list[str] = []
+
+    async def listen(provider_call_id: str) -> None:
+        heard.append(provider_call_id)
+
+    agent = AgentDefinition(
+        name="lk-target",
+        url="wss://livekit.example.com",
+        room_name="harness-lk-fail",
+        room_mode="managed",
+        system_prompt="Help caller.",
+        transport={"kind": "webrtc"},
+    )
+
+    async def run() -> None:
+        token = CALL_CONNECTED.set(listen)
+        try:
+            await engine.run(
+                agent_definition=agent,
+                scenario=scenario,
+                run_id="run_lk_fail",
+                min_turn_messages=2,
+            )
+        finally:
+            CALL_CONNECTED.reset(token)
+
+    asyncio.run(run())
+    assert heard == []
+
+
+def test_livekit_external_room_emits_call_connected_with_room_name(monkeypatch) -> None:
+    engine, AgentDefinition, scenario = _make_engine_fakes(monkeypatch)
+    heard: list[str] = []
+
+    async def listen(provider_call_id: str) -> None:
+        heard.append(provider_call_id)
+
+    agent = AgentDefinition(
+        name="lk-external",
+        url="wss://livekit.example.com",
+        room_name="external-livekit-room",
+        room_mode="external",
+        system_prompt="Help caller.",
+        transport={"kind": "webrtc"},
+    )
+
+    async def run() -> None:
+        token = CALL_CONNECTED.set(listen)
+        try:
+            await engine.run(
+                agent_definition=agent,
+                scenario=scenario,
+                run_id="run_lk_ext",
+                min_turn_messages=2,
+            )
+        finally:
+            CALL_CONNECTED.reset(token)
+
+    asyncio.run(run())
+    assert heard == ["external-livekit-room"]
