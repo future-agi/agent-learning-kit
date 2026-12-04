@@ -8,6 +8,13 @@ on:
   push:
   pull_request:
 
+# Only first-attempt PR runs share a group; keep pushes and explicit reruns independent.
+concurrency:
+  group: >-
+    ${{ github.workflow }}-${{ github.event_name }}-${{
+      github.event_name == 'pull_request' && github.run_attempt == '1' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == '1' }}
+
 jobs:
   openai-agents-sdk:
     # The kit's hook against the real OpenAI Agents SDK, pinned to the version its internals were
@@ -355,17 +362,20 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
+      # uv makes the agent's own venv on another Python for the handler child's interpreter test.
+      - uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4 # v10.1.0
       - name: Install test dependencies on the newest versions
         if: matrix.dependencies == 'newest'
         run: |
-          python -m pip install '.[documents]' pytest pytest-asyncio 'hypothesis>=6.140'
+          python -m pip install '.[documents,harness-stores]' pytest pytest-asyncio 'hypothesis>=6.140'
           python -c "import importlib.metadata as m; print({p: m.version(p) for p in ('openai', 'litellm', 'httpx2')})"
       - name: Install test dependencies
         if: matrix.dependencies == 'minimum-livekit'
         # Exercise the minimum LiveKit version supported by pyproject.toml. It needs openai 2.
-        # The documents extra, as the hosted image has it, so cited PDFs are read in tests.
+        # The documents extra, as the hosted image has it, so cited PDFs are read in tests. The store driver too,
+        # which the handler host imports.
         run: >-
-          python -m pip install '.[livekit,documents]' pytest pytest-asyncio 'hypothesis>=6.140'
+          python -m pip install '.[livekit,documents,harness-stores]' pytest pytest-asyncio 'hypothesis>=6.140'
           'livekit-agents==1.8.3'
           'livekit-plugins-anthropic==1.8.3'
           'anthropic>=0.41,<1'
@@ -417,6 +427,8 @@ jobs:
           tests/harness/test_call_runner.py
           tests/harness/test_tool_evidence.py
           tests/harness/test_chat_call_runner.py
+          tests/harness/test_handler_child.py
+          tests/harness/test_handler_host.py
           tests/harness/test_http_completed_events.py
           tests/harness/test_http_native_response.py
           tests/harness/test_http_sse_stream.py

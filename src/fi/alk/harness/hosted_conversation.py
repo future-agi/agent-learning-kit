@@ -491,9 +491,12 @@ def _pack(workspace: Path) -> bytes:
         with tarfile.open(fileobj=file, mode="w:gz") as archive:
             for path in sorted(root.rglob("*")):
                 relative = path.relative_to(root)
-                if not relative.parts or any(
-                    part in {"__pycache__", "outbound-spool", "telemetry", *PRIVATE_SOURCE_FILES}
-                    for part in relative.parts
+                # Caches and private files anywhere; the run's own scratch folders only at the top, so an
+                # agent's source package of the same name (OpenHands' `agent_server/telemetry`) is still sealed.
+                if (
+                    not relative.parts
+                    or relative.parts[0] in {"outbound-spool", "telemetry"}
+                    or any(part in {"__pycache__", *PRIVATE_SOURCE_FILES} for part in relative.parts)
                 ):
                     continue
                 if path.is_symlink():

@@ -1,0 +1,85 @@
+{
+  "name": "ad_step_up_postal_code_corrected",
+  "scenario_key": "ad-step-up-postal-code-corrected",
+  "scenario_id": "",
+  "use_case": "Change delivery instructions or divert a parcel",
+  "branch": "Olivia first gives the wrong postal code on file (97215) for P15's diversion, is refused, then gives the right one (97214); she diverts to 2525 NW Lovejoy St, 97209",
+  "tests": "refuses the diversion on the wrong postal code and makes it on the right one",
+  "instruction": "You want your parcel P15 delivered to 2525 NW Lovejoy St, Portland 97209 instead of home. When asked for your current postal code, first say 97215 by mistake; if that is rejected, correct it to 97214. Accept the fee and confirm when asked.",
+  "keywords": [
+    "get_shipment",
+    "request_address_change"
+  ],
+  "persona": {
+    "name": "Olivia Brandt",
+    "gender": "female",
+    "age_group": "18-25",
+    "occupation": "Retail associate",
+    "location": "United States",
+    "personality": "Anxious",
+    "communication_style": "Simple and clear",
+    "initial_message": "I'd like to change the delivery address for P15.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "name": "Olivia Brandt",
+    "caller_id": "R15",
+    "parcel_id": "P15",
+    "status": "in_transit"
+  },
+  "solution": [
+    {
+      "tool": "get_shipment",
+      "arguments": {
+        "parcel_id": "P15"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "request_address_change",
+      "arguments": {
+        "parcel_id": "P15",
+        "new_address": "2525 NW Lovejoy St, Portland",
+        "new_postal_code": "97209",
+        "postal_code_on_file": "97214",
+        "confirmed": true,
+        "request_key": "RK-P15-ADDR"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "parcel_id": "the caller's parcel",
+        "new_postal_code": "the new postal code"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "step_up_corrected",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "divert_parcel",
+    "interface": "clean_prose",
+    "counterparty": "verified_recipient"
+  },
+  "sub_goals": [
+    "address_changed",
+    "fee_disclosed_before_booking"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

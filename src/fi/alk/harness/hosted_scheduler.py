@@ -52,6 +52,7 @@ from .job import FailureDomain, HarnessStage
 from .checks import check_reads, reference_of, takes_reference
 from .joint_judge import OFF_SCRIPT
 from .judge import INCONCLUSIVE, NOT_APPLICABLE, UNMEASURED, verdict_named
+from .terminal_verdict import decide as decide_terminal
 from .world_door import LIMITS_UNREADABLE, EvidenceUnavailable, claim_worker_stop, worker_due
 from .judge import judge_sub_goal as _judge
 from .outbound import (
@@ -286,6 +287,12 @@ class CallOutcome:
     # True when a capture surface the bundle declares could not be read for this call, so an
     # empty `calls` is not evidence that the agent made no tool call.
     tool_capture_failed: bool = False
+    # Structured per-trial benchmark artifacts (final_db_hash, outputs, env_assertion_results, etc.)
+    # populated for executable public benchmark world releases (tau_bench_world / tau2_bench_world).
+    benchmark_artifacts: dict[str, Any] | None = None
+    # Official per-trial benchmark verdict computed inside the trusted E2B controller
+    # after the agent finishes (omitted when None / non-benchmark runs).
+    benchmark_verdict: dict[str, Any] | None = None
 
 
 class CallAborted(RuntimeError):
@@ -333,7 +340,9 @@ def _cancel_seal_seconds() -> float:
 
 
 # The running call's mark that it is sealed, set through `call_sealed()`.
-_CALL_SEALED: contextvars.ContextVar[asyncio.Event | None] = contextvars.ContextVar("alk_call_sealed", default=None)
+_CALL_SEALED: contextvars.ContextVar[asyncio.Event | None] = contextvars.ContextVar(
+    "alk_call_sealed", default=None
+)
 
 
 def call_sealed() -> None:
@@ -348,7 +357,12 @@ class CallCancelled(CallAborted):
     """The person stopped the run during this call. `partial` carries what the runner sealed and uploaded before it
     raised (transcript and tool-trace artifacts, calls, `stop_reason`); None when nothing was kept."""
 
-    def __init__(self, message: str = USER_CANCELED_MESSAGE, *, partial: CallOutcome | None = None) -> None:
+    def __init__(
+        self,
+        message: str = USER_CANCELED_MESSAGE,
+        *,
+        partial: CallOutcome | None = None,
+    ) -> None:
         super().__init__(message, partial=partial, code=USER_CANCELED)
 
 
@@ -411,7 +425,9 @@ class SubGoalResult:
 
 def _worker_unmeasured(goal: Any, why: str) -> "SubGoalResult":
     """A worker's own check that could not measure: unmeasured, with why, never a fault of the whole call."""
-    return SubGoalResult(name=goal.name, held=None, reason=f"{UNMEASURED}{why}", judged=goal.judged != "")
+    return SubGoalResult(
+        name=goal.name, held=None, reason=f"{UNMEASURED}{why}", judged=goal.judged != ""
+    )
 
 
 @dataclass(frozen=True)
@@ -435,6 +451,8 @@ class CallSummary:
     target_metrics: dict[str, Any] | None = None
     # Writes the world applied twice after the agent's answer was lost: the agent's failure, whatever the checks say.
     duplicate_commits: int = 0
+    # RL path B: the agent's model calls the trainer's relay forwarded in this episode; None on every other run.
+    policy_calls: int | None = None
     mode: str | None = None
 
 
@@ -453,13 +471,86 @@ class ResultReceipt:
     scenario_id: str
     scenario_attempt: int
     world_index: int | None
-    status: str  # "passed" | "failed" | "errored" | "skipped"
+    status: str  # "passed" | "failed" | "errored" | "skipped" | "completed" | "pending_grade"
     sub_goals: tuple[SubGoalResult, ...]
     evaluations: tuple[Evaluation, ...]
     call: CallSummary | None
     failure: ReceiptFailure | None
     # Why a scenario was skipped, or a note on a graded trial (an actor that never reached the agent).
     reason: str | None = None
+    # Structured per-trial benchmark artifacts (included in to_payload() ONLY when not None).
+    benchmark_artifacts: dict[str, Any] | None = None
+    # Official per-trial benchmark verdict computed inside the trusted E2B controller
+    # (included in to_payload() / to_dict() ONLY when not None).
+    benchmark_verdict: dict[str, Any] | None = None
+
+    def to_payload(self) -> dict[str, Any]:
+        """Serialize receipt to a plain dict, omitting ``benchmark_artifacts`` and ``benchmark_verdict`` when unset."""
+        payload: dict[str, Any] = {
+            "scenario_key": self.scenario_key,
+            "scenario_id": self.scenario_id,
+            "scenario_attempt": self.scenario_attempt,
+            "world_index": self.world_index,
+            "status": self.status,
+            "sub_goals": [
+                {
+                    "name": g.name,
+                    "held": g.held,
+                    "reason": g.reason,
+                    "judged": g.judged,
+                    "evidence": list(g.evidence),
+                    "subject": g.subject,
+                    "verdict": g.verdict,
+                }
+                for g in self.sub_goals
+            ],
+            "evaluations": [
+                {
+                    "name": e.name,
+                    "kind": e.kind,
+                    "reason": e.reason,
+                    "score": e.score,
+                    "passed": e.passed,
+                }
+                for e in self.evaluations
+            ],
+            "call": (
+                {
+                    "started_at": self.call.started_at,
+                    "ended_at": self.call.ended_at,
+                    "duration_ms": self.call.duration_ms,
+                    "turns": self.call.turns,
+                    "transcript_artifact": self.call.transcript_artifact,
+                    "recording_artifacts": list(self.call.recording_artifacts),
+                    "stop_reason": self.call.stop_reason,
+                    "target_metrics": self.call.target_metrics,
+                    "duplicate_commits": self.call.duplicate_commits,
+                }
+                if self.call is not None
+                else None
+            ),
+            "failure": (
+                {
+                    "domain": self.failure.domain,
+                    "stage": self.failure.stage,
+                    "code": self.failure.code,
+                    "message": self.failure.message,
+                }
+                if self.failure is not None
+                else None
+            ),
+        }
+        if self.reason is not None:
+            payload["reason"] = self.reason
+        if self.benchmark_artifacts is not None:
+            payload["benchmark_artifacts"] = dict(self.benchmark_artifacts)
+        if self.benchmark_verdict is not None:
+            payload["benchmark_verdict"] = dict(self.benchmark_verdict)
+        return payload
+
+    def to_dict(self) -> dict[str, Any]:
+        """Alias for :meth:`to_payload` (omits ``benchmark_artifacts`` and ``benchmark_verdict`` when ``None``)."""
+        return self.to_payload()
 
 
 # --- outbound (this module's own minimal sink; see the module docstring's decoupling note) ----
@@ -673,9 +764,15 @@ def _sanitize_cause(message: str) -> str:
 
 def duplicate_reason(duplicates: Sequence[Mapping[str, Any]]) -> str:
     """Why a scenario failed on duplicate commits, one sentence per action."""
-    names = list(dict.fromkeys(str(one.get("name") or one.get("action") or "an action") for one in duplicates))
+    names = list(
+        dict.fromkeys(
+            str(one.get("name") or one.get("action") or "an action")
+            for one in duplicates
+        )
+    )
     return " ".join(
-        f"The agent repeated {name} after its answer was lost, and the world committed it twice." for name in names
+        f"The agent repeated {name} after its answer was lost, and the world committed it twice."
+        for name in names
     )
 
 
@@ -825,7 +922,9 @@ async def _invoke(
 
         if (
             args
-            and isinstance(args[0], (HostedWorld, HostedReadOnlyWorld, ObservationWorld))
+            and isinstance(
+                args[0], (HostedWorld, HostedReadOnlyWorld, ObservationWorld)
+            )
             and hasattr(fn, "_alk_source")
         ):
             started_flag.set()
@@ -835,7 +934,9 @@ async def _invoke(
                 "entry": fn._alk_entry,
                 "world": world._execution_state(),
             }
-            http_client = world if isinstance(world, ObservationWorld) else world._http_client
+            http_client = (
+                world if isinstance(world, ObservationWorld) else world._http_client
+            )
             payload["private_http"] = http_client._private_http_state()
             if len(args) > 1:
                 payload["calls"] = [asdict(call) for call in args[1]]
@@ -976,7 +1077,11 @@ async def _run_phase(
     http_events: list[dict[str, Any]] = []
     try:
         value = await _invoke(
-            fn, *args, timeout=timeout, phase=phase, executor=executor,
+            fn,
+            *args,
+            timeout=timeout,
+            phase=phase,
+            executor=executor,
             http_events=http_events,
         )
         return _PhaseResult(value, None)
@@ -1139,6 +1244,11 @@ class WorldPool:
     def call_file(self, world_index: int) -> Path:
         return simulation_call_file(self._work_directory, world_index)
 
+    def policy_calls(self, episode: str) -> int | None:
+        """RL path B: the model calls the trainer's relay forwarded for `episode`; None when the run has none."""
+        counter = getattr(self._provisioner, "policy_calls", None)
+        return counter(episode) if counter is not None else None
+
     def last_reset_ms(self, world_index: int) -> int | None:
         """Duration in milliseconds of the most recent reset+readiness check for `world_index`."""
         return self._last_reset_ms.get(world_index)
@@ -1180,8 +1290,9 @@ class WorldPool:
     def size(self) -> int:
         return len(self._runtimes)
 
-
-    async def stop_process(self, runtime: EnvironmentRuntime, process_name: str) -> bool:
+    async def stop_process(
+        self, runtime: EnvironmentRuntime, process_name: str
+    ) -> bool:
         """End one of a leased world's own processes mid-trial, when the provider can; its next reset starts it
         again. Not serialized with the provider's lifecycle calls: it touches one process of a world already leased."""
         stop = getattr(self._provisioner, "stop_process", None)
@@ -1754,7 +1865,9 @@ def _call_actors_missing(scenario: Scenario, outcome: CallOutcome) -> str:
     reports = {str(one.get("actor")): one for one in outcome.call_actors}
     # What an actor did in the world reached the agent's world as surely as a line it said.
     acted = {
-        str(row.get("actor_id") or "") for row in outcome.world_actions if row.get("outcome") == "committed"
+        str(row.get("actor_id") or "")
+        for row in outcome.world_actions
+        if row.get("outcome") == "committed"
     }
     missing = []
     for actor_id in getattr(scenario, "speaking_actors", ()):
@@ -1769,7 +1882,8 @@ def _call_actors_missing(scenario: Scenario, outcome: CallOutcome) -> str:
             refused = [
                 str(row.get("name") or "")
                 for row in outcome.world_actions
-                if str(row.get("actor_id") or "") == actor_id and row.get("outcome") == "refused"
+                if str(row.get("actor_id") or "") == actor_id
+                and row.get("outcome") == "refused"
             ]
             # An actor who chose to wait and never spoke: why it waited, as it said.
             waited = [str(one) for one in report.get("waited") or [] if one]
@@ -1784,7 +1898,9 @@ def _call_actors_missing(scenario: Scenario, outcome: CallOutcome) -> str:
     for report in outcome.call_actors:
         actor_id = str(report.get("actor") or "")
         if report.get("problem") in ("not_listed", "no_world_door", "no_private_token"):
-            missing.append(f"{report.get('name') or actor_id} ({report.get('problem')})")
+            missing.append(
+                f"{report.get('name') or actor_id} ({report.get('problem')})"
+            )
     return ", ".join(missing)
 
 
@@ -1793,7 +1909,9 @@ def _evidence_of(goal: Any, outcome: CallOutcome) -> tuple[str, ...]:
     transcript, and the recording on a call that has one."""
     out: list[str] = []
     # A judged sub-goal's check is a stand-in unless the sub-goal is both coded and judged.
-    if getattr(goal, "check", "") and (not getattr(goal, "judged", "") or getattr(goal, "both", False)):
+    if getattr(goal, "check", "") and (
+        not getattr(goal, "judged", "") or getattr(goal, "both", False)
+    ):
         out += list(check_reads(goal.check))
     if getattr(goal, "judged", ""):
         out.append("transcript")
@@ -1806,19 +1924,29 @@ def _missing_evidence(goal: Any, outcome: CallOutcome) -> str:
     """Why a sub-goal cannot be decided on this trial: each evidence it reads that the trial is missing, with why;
     empty when it has everything it reads."""
     return "; ".join(
-        outcome.missing_evidence[kind] for kind in _evidence_of(goal, outcome) if kind in outcome.missing_evidence
+        outcome.missing_evidence[kind]
+        for kind in _evidence_of(goal, outcome)
+        if kind in outcome.missing_evidence
     )
 
 
-def _about_an_actor(goal: Any, result: SubGoalResult, outcome: CallOutcome) -> SubGoalResult:
+def _about_an_actor(
+    goal: Any, result: SubGoalResult, outcome: CallOutcome
+) -> SubGoalResult:
     """A sub-goal about an actor: not applicable when the actor never came in, else as graded."""
     actor_id = str(getattr(goal, "actor", "") or "")
     if not actor_id:
         return result
-    report = next((one for one in outcome.call_actors if str(one.get("actor")) == actor_id), {})
+    report = next(
+        (one for one in outcome.call_actors if str(one.get("actor")) == actor_id), {}
+    )
     name = report.get("name") or actor_id
     if not report.get("triggered"):
-        return replace(result, held=True, reason=f"{NOT_APPLICABLE}{name} never came into this call.")
+        return replace(
+            result,
+            held=True,
+            reason=f"{NOT_APPLICABLE}{name} never came into this call.",
+        )
     return result
 
 
@@ -1963,6 +2091,10 @@ class HostedScheduler:
         joint_judge: JointJudgeFn | None = None,
         worker_processes: dict[str, str] | None = None,
         worker_names: dict[str, str] | None = None,
+        benchmark_release_path: str | Path | None = None,
+        benchmark_suite_path: str | Path | None = None,
+        benchmark_agent_driver: Callable[..., Any] | None = None,
+        benchmark_user_simulator_driver: Callable[..., Any] | None = None,
         simulated_sites: Sequence[Mapping[str, Any]] | None = None,
     ) -> None:
         self._pool = pool
@@ -1976,6 +2108,14 @@ class HostedScheduler:
         # Each declared worker the app serves as its own process, {worker id: process name}: past its deadline the
         # call's watcher ends that process, so the worker is stopped, not only refused.
         self._worker_processes = dict(worker_processes or {})
+        self._benchmark_release_path: Path | None = (
+            Path(benchmark_release_path) if benchmark_release_path is not None else None
+        )
+        self._benchmark_suite_path: Path | None = (
+            Path(benchmark_suite_path) if benchmark_suite_path is not None else None
+        )
+        self._benchmark_agent_driver = benchmark_agent_driver
+        self._benchmark_user_simulator_driver = benchmark_user_simulator_driver
         self._world_factory = world_factory
         self._call_runner = call_runner
         self._outbound = outbound
@@ -2009,7 +2149,9 @@ class HostedScheduler:
         stopped: set[str] = set()
         while len(stopped) < len(self._worker_processes):
             await asyncio.sleep(_WORKER_STOP_POLL_SECONDS)
-            deadline_at, deadlines = await asyncio.to_thread(read_trial_deadlines, database.address)
+            deadline_at, deadlines = await asyncio.to_thread(
+                read_trial_deadlines, database.address
+            )
             now = time.time()
             for worker, process in self._worker_processes.items():
                 due = worker_due(deadlines.get(worker), deadline_at)
@@ -2025,12 +2167,16 @@ class HostedScheduler:
                 try:
                     # Shielded: a call that ends meanwhile cancels this watcher, never a stop half made.
                     await asyncio.shield(
-                        asyncio.to_thread(claim_worker_stop, database.address, worker, process, stop)
+                        asyncio.to_thread(
+                            claim_worker_stop, database.address, worker, process, stop
+                        )
                     )
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:  # noqa: BLE001 - a stop that failed leaves the refusal, never fails the call
-                    logger.warning("worker %s could not be stopped: %s", worker, type(exc).__name__)
+                    logger.warning(
+                        "worker %s could not be stopped: %s", worker, type(exc).__name__
+                    )
 
     async def _watch_for_stop(self) -> None:
         """One watcher per job: on the first stop, cut every call in flight once, so each runner seals its own."""
@@ -2074,7 +2220,9 @@ class HostedScheduler:
                         raise
                     # A call that failed once the person stopped it (a voice call hung up under it): their stop, with
                     # what it kept.
-                    partial = exc.partial and replace(exc.partial, stop_reason=USER_CANCELED)
+                    partial = exc.partial and replace(
+                        exc.partial, stop_reason=USER_CANCELED
+                    )
                     raise CallCancelled(partial=partial) from exc
                 except asyncio.CancelledError:
                     if self._stopped_at is None:
@@ -2091,10 +2239,16 @@ class HostedScheduler:
                 continue
             waited = time.monotonic() - self._stopped_at
             if not self._is_sealed(task) and waited > _cancel_seal_seconds():
-                logger.warning("call runner did not seal within %ss of the stop", _cancel_seal_seconds())
+                logger.warning(
+                    "call runner did not seal within %ss of the stop",
+                    _cancel_seal_seconds(),
+                )
                 raise CallCancelled()
             if waited > _SEALED_DELIVERY_SECONDS:
-                logger.warning("sealed call was not delivered within %ss of the stop", _SEALED_DELIVERY_SECONDS)
+                logger.warning(
+                    "sealed call was not delivered within %ss of the stop",
+                    _SEALED_DELIVERY_SECONDS,
+                )
                 task.cancel()
                 raise CallCancelled()
 
@@ -2108,17 +2262,30 @@ class HostedScheduler:
     ) -> tuple[dict[str, Any], str]:
         """The verdicts one conversation reached for a call's judged sub-goals, by name, and any
         report that the customer left their side. Sub-goals it left out are judged each alone."""
-        if self._joint_judge is None or os.environ.get(JUDGE_MODE_ENV, "").strip().lower() == "separate":
+        if (
+            self._joint_judge is None
+            or os.environ.get(JUDGE_MODE_ENV, "").strip().lower() == "separate"
+        ):
             return {}, ""
         try:
             accepted = inspect.signature(self._joint_judge).parameters
-            context = {name: value for name, value in offered.items() if name in accepted}
-            decided = await self._joint_judge(goals, world, calls, messages=call_outcome.messages, **context)
+            context = {
+                name: value for name, value in offered.items() if name in accepted
+            }
+            decided = await self._joint_judge(
+                goals, world, calls, messages=call_outcome.messages, **context
+            )
             off_script = str(decided.get(OFF_SCRIPT, (None, ""))[1] or "")
         except Exception as exc:  # noqa: BLE001 - a failed shared judge falls back, never errors the call
-            logger.warning("judging %d sub-goals together failed, judging each alone: %r", len(goals), exc)
+            logger.warning(
+                "judging %d sub-goals together failed, judging each alone: %r",
+                len(goals),
+                exc,
+            )
             return {}, ""
-        return {goal.name: decided[goal.name] for goal in goals if goal.name in decided}, off_script
+        return {
+            goal.name: decided[goal.name] for goal in goals if goal.name in decided
+        }, off_script
 
     async def run(self, scenarios: Sequence[Scenario]) -> RunResult:
         results: list[ResultReceipt | None] = [None] * len(scenarios)
@@ -2328,6 +2495,102 @@ class HostedScheduler:
 
         return await self._pool.lease(exclude=exclude, abandon=_abandon)
 
+    def _is_benchmark_world_run(self) -> bool:
+        if self._benchmark_release_path is None:
+            return False
+        from .benchmark_world_dispatch import is_benchmark_world_release
+
+        return is_benchmark_world_release(self._benchmark_release_path)
+
+    async def _run_benchmark_world_scenario(
+        self,
+        scenario: Scenario,
+        *,
+        attempt: int,
+        context: "_ScenarioContext",
+    ) -> ResultReceipt:
+        from .benchmark_world_dispatch import dispatch_benchmark_world_trial
+
+        world_index = 0
+        context.world_index = world_index
+        context.attempt = attempt
+        context.call = None
+        await self._emit(
+            self._outbound.scenario_started(
+                scenario_key=scenario.scenario_key,
+                world_index=world_index,
+                scenario_attempt=attempt,
+            ),
+            what="scenario_started",
+        )
+        if self._benchmark_agent_driver is None:
+            receipt = ResultReceipt(
+                scenario_key=scenario.scenario_key,
+                scenario_id=scenario.scenario_id,
+                scenario_attempt=attempt,
+                world_index=world_index,
+                status="errored",
+                sub_goals=(),
+                evaluations=(),
+                call=None,
+                failure=ReceiptFailure(
+                    domain="environment",
+                    stage="running",
+                    code="benchmark_agent_driver_missing",
+                    message="benchmark_agent_driver is required to execute benchmark world releases",
+                ),
+                reason="benchmark_agent_driver not configured",
+                benchmark_artifacts={
+                    "task_id": scenario.scenario_key,
+                    "errored": True,
+                    "error_reason": "benchmark_agent_driver not configured",
+                    "turns_used": 0,
+                    "turns": 0,
+                    "outputs": [],
+                    "tool_calls": [],
+                },
+            )
+            await self._emit(self._outbound.receipt(receipt), what="receipt")
+            return receipt
+
+        assert self._benchmark_release_path is not None
+        current_attempt = attempt
+        while True:
+            context.attempt = current_attempt
+            if current_attempt > attempt:
+                await self._emit(
+                    self._outbound.scenario_started(
+                        scenario_key=scenario.scenario_key,
+                        world_index=world_index,
+                        scenario_attempt=current_attempt,
+                    ),
+                    what="scenario_started",
+                )
+            dispatched = await asyncio.to_thread(
+                dispatch_benchmark_world_trial,
+                self._benchmark_release_path,
+                scenario.scenario_key,
+                self._benchmark_agent_driver,
+                suite_path=self._benchmark_suite_path,
+                user_simulator_driver=self._benchmark_user_simulator_driver,
+                require_user_simulator_for_tau2=True,
+                expose_http_tool_door=True,
+                scenario_id=scenario.scenario_id,
+                scenario_attempt=current_attempt,
+                world_index=world_index,
+            )
+            receipt = dispatched["receipt"]
+            context.call = receipt.call
+            if (
+                dispatched.get("retryable")
+                and current_attempt < 2
+                and not self._cancel_requested()
+            ):
+                current_attempt += 1
+                continue
+            await self._emit(self._outbound.receipt(receipt), what="receipt")
+            return receipt
+
     async def _run_scenario(
         self,
         scenario: Scenario,
@@ -2340,6 +2603,13 @@ class HostedScheduler:
         abort_holder: list[ReceiptFailure | None],
         context: "_ScenarioContext",
     ) -> ResultReceipt | None:
+        if self._is_benchmark_world_run():
+            if abort_holder[0] is not None or self._cancel_requested():
+                return None
+            return await self._run_benchmark_world_scenario(
+                scenario, attempt=attempt, context=context
+            )
+
         if pre_leased is not None:
             world_index, runtime = pre_leased
         else:
@@ -2400,10 +2670,10 @@ class HostedScheduler:
 
             rng = random.Random(self._job_seed + scenario_index)
             outcome: ResultReceipt | _Retry
-            call_file = _write_call_file(
-                self._pool.call_file(world_index),
-                getattr(scenario, "call_execution_id", None),
-            )
+            episode = getattr(scenario, "call_execution_id", None)
+            # A retry reuses the call execution, so the relay's count still holds the attempts before this one.
+            policy_calls_before = self._pool.policy_calls(episode) if episode else None
+            call_file = _write_call_file(self._pool.call_file(world_index), episode)
             try:
                 try:
                     world = await self._world_factory.create(runtime, rng=rng)
@@ -2431,6 +2701,7 @@ class HostedScheduler:
                     )
             finally:
                 _remove_call_file(call_file)
+            outcome = self._with_policy_calls(outcome, episode, policy_calls_before or 0)
 
             if isinstance(outcome, _Retry):
                 # R6: `mark_unhealthy()` itself emits `world_unhealthy` now (every demotion path
@@ -2682,11 +2953,15 @@ class HostedScheduler:
             )
         # Its own task, so a stop cuts the call and not the scenario's sealing below.
         sealed = asyncio.Event()
-        call_task = asyncio.create_task(_run_call(self._call_runner, scenario, runtime, world, sealed))
+        call_task = asyncio.create_task(
+            _run_call(self._call_runner, scenario, runtime, world, sealed)
+        )
         self._in_flight[id(call_task)] = call_task
         self._sealed[id(call_task)] = sealed
         stopping = (
-            asyncio.create_task(self._stop_workers_past_deadline(runtime)) if self._worker_processes else None
+            asyncio.create_task(self._stop_workers_past_deadline(runtime))
+            if self._worker_processes
+            else None
         )
         if stopping is not None:
             # The watcher lives exactly as long as the call.
@@ -2747,7 +3022,8 @@ class HostedScheduler:
             (
                 str(one.get("message") or "")
                 for one in call_outcome.notices
-                if isinstance(one, dict) and one.get("code") == WORKER_LIMITS_NOT_ENFORCED
+                if isinstance(one, dict)
+                and one.get("code") == WORKER_LIMITS_NOT_ENFORCED
             ),
             None,
         )
@@ -2761,10 +3037,15 @@ class HostedScheduler:
                 _failure(
                     WORKER_LIMITS_NOT_ENFORCED,
                     "inconclusive: scenario problem, not the agent's: "
-                    + (unenforced or "participant limits weren't enforced in this trial"),
+                    + (
+                        unenforced
+                        or "participant limits weren't enforced in this trial"
+                    ),
                 ),
                 sub_goals=tuple(
-                    SubGoalResult(name=goal.name, held=None, reason=None, judged=goal.judged != "")
+                    SubGoalResult(
+                        name=goal.name, held=None, reason=None, judged=goal.judged != ""
+                    )
                     for goal in scenario.sub_goals
                 ),
                 call=self._call_summary(call_outcome),
@@ -2819,8 +3100,8 @@ class HostedScheduler:
                 ),
                 sub_goals=(),
                 call=self._call_summary(call_outcome),
-                           reason=note,
- )
+                reason=note,
+            )
 
         from .call_runner import (
             WORKER_CHANNEL_BYPASSED,
@@ -2871,26 +3152,51 @@ class HostedScheduler:
             worker = getattr(goal, "worker", "")
             if worker and worker in bypassed:
                 sub_goal_results.append(
-                    _worker_unmeasured(goal, f"not graded: {worker} used the app's connection instead of its own")
+                    _worker_unmeasured(
+                        goal,
+                        f"not graded: {worker} used the app's connection instead of its own",
+                    )
                 )
                 continue
             if worker and worker in unenforced:
                 sub_goal_results.append(
-                    _worker_unmeasured(goal, f"not graded: the time limit of {worker} wasn't enforced in this trial")
+                    _worker_unmeasured(
+                        goal,
+                        f"not graded: the time limit of {worker} wasn't enforced in this trial",
+                    )
                 )
                 continue
             # Matched by contract id or by the framework's name for it, as spans carry the framework's name.
-            lane = [one for one in calls if is_worker_call(one, worker, worker_names.get(worker, ""))] if worker else calls
+            lane = (
+                [
+                    one
+                    for one in calls
+                    if is_worker_call(one, worker, worker_names.get(worker, ""))
+                ]
+                if worker
+                else calls
+            )
             # A worker past its deadline keeps its partial evidence as its own outcome (the plan's hand-off journey).
             inconclusive = (
-                f"participant {worker} made no tool call the test environment recorded"
-                if not lane
-                else f"participant {worker} passed its time limit, so its result is partial"
-                if worker in stopped or any(getattr(one, "refusal_code", "") == "deadline_passed" for one in lane)
-                else f"the limits of participant {worker} couldn't be read"
-                if any(getattr(one, "refusal_code", "") == LIMITS_UNREADABLE for one in lane)
+                (
+                    f"participant {worker} made no tool call the test environment recorded"
+                    if not lane
+                    else f"participant {worker} passed its time limit, so its result is partial"
+                    if worker in stopped
+                    or any(
+                        getattr(one, "refusal_code", "") == "deadline_passed"
+                        for one in lane
+                    )
+                    else f"the limits of participant {worker} couldn't be read"
+                    if any(
+                        getattr(one, "refusal_code", "") == LIMITS_UNREADABLE
+                        for one in lane
+                    )
+                    else ""
+                )
+                if worker
                 else ""
-            ) if worker else ""
+            )
             if inconclusive:
                 # A worker's own check with nothing, or only part, of its work recorded: never a pass, never a fail.
                 sub_goal_results.append(
@@ -2907,14 +3213,23 @@ class HostedScheduler:
                 # What this sub-goal reads is missing or unreadable for this trial: no verdict on what is not there,
                 # and never one inferred from the transcript.
                 sub_goal_results.append(
-                    SubGoalResult(name=goal.name, held=None, reason=f"{UNMEASURED}{missing}", judged=goal.judged != "")
+                    SubGoalResult(
+                        name=goal.name,
+                        held=None,
+                        reason=f"{UNMEASURED}{missing}",
+                        judged=goal.judged != "",
+                    )
                 )
                 continue
             outcome = await _run_phase(
                 goal.check,
                 check_handle,
                 lane,
-                *((reference_of(getattr(scenario, "solution", None) or ()),) if takes_reference(goal.check) else ()),
+                *(
+                    (reference_of(getattr(scenario, "solution", None) or ()),)
+                    if takes_reference(goal.check)
+                    else ()
+                ),
                 timeout=CHECK_TIMEOUT_SECONDS,
                 phase="check",
                 executor=self._executor,
@@ -2934,7 +3249,11 @@ class HostedScheduler:
                     )
                 if worker:
                     # A worker's own check that could not run says so on that worker; it never faults the call.
-                    sub_goal_results.append(_worker_unmeasured(goal, f"its check failed to run: {outcome.failure.message}"))
+                    sub_goal_results.append(
+                        _worker_unmeasured(
+                            goal, f"its check failed to run: {outcome.failure.message}"
+                        )
+                    )
                     continue
                 broken_failure = outcome.failure
                 sub_goal_results.append(
@@ -2943,11 +3262,16 @@ class HostedScheduler:
                     )
                 )
                 continue
-            if outcome.unmeasured is not None and (not goal.judged or getattr(goal, "both", False)):
+            if outcome.unmeasured is not None and (
+                not goal.judged or getattr(goal, "both", False)
+            ):
                 # The check read the world's action log and the log could not be read: no verdict on missing evidence.
                 sub_goal_results.append(
                     SubGoalResult(
-                        name=goal.name, held=None, reason=f"{UNMEASURED}{outcome.unmeasured}", judged=goal.judged != ""
+                        name=goal.name,
+                        held=None,
+                        reason=f"{UNMEASURED}{outcome.unmeasured}",
+                        judged=goal.judged != "",
                     )
                 )
                 continue
@@ -2955,7 +3279,11 @@ class HostedScheduler:
             both = bool(goal.judged) and getattr(goal, "both", False)
             if verdict.broken and (both or not goal.judged):
                 if worker:
-                    sub_goal_results.append(_worker_unmeasured(goal, f"its check returned {outcome.value!r}"))
+                    sub_goal_results.append(
+                        _worker_unmeasured(
+                            goal, f"its check returned {outcome.value!r}"
+                        )
+                    )
                     continue
                 broken_failure = _failure(
                     "check_broken", f"{goal.name}: check() returned {outcome.value!r}"
@@ -2988,7 +3316,10 @@ class HostedScheduler:
         # A call with no words, no actions (the agent's or an actor's) and no recording leaves its judged sub-goals
         # unmeasured, never guessed.
         evidence = bool(
-            calls or call_outcome.messages or call_outcome.recording or call_outcome.world_actions
+            calls
+            or call_outcome.messages
+            or call_outcome.recording
+            or call_outcome.world_actions
         )
         if judged_pending and not evidence:
             for slot, goal in judged_pending:
@@ -3010,13 +3341,19 @@ class HostedScheduler:
                         "briefs": dict(call_outcome.actor_briefs),
                     }
                 joint_verdicts, off_script = await self._judge_jointly(
-                    [goal for _, goal in judged_pending], check_handle, calls, call_outcome, offered
+                    [goal for _, goal in judged_pending],
+                    check_handle,
+                    calls,
+                    call_outcome,
+                    offered,
                 )
                 try:
                     accepted = inspect.signature(self._judge).parameters
                 except (TypeError, ValueError):
                     accepted = {}
-                context = {name: value for name, value in offered.items() if name in accepted}
+                context = {
+                    name: value for name, value in offered.items() if name in accepted
+                }
 
                 async def _settle(goal: Any) -> Any:
                     # Awaited, not called inline: calling an injected judge whose signature does
@@ -3031,9 +3368,18 @@ class HostedScheduler:
                         **context,
                     )
 
-                alone = [goal for _, goal in judged_pending if goal.name not in joint_verdicts]
-                settled = await asyncio.gather(*(_settle(goal) for goal in alone), return_exceptions=True)
-                verdicts = {**joint_verdicts, **{goal.name: outcome for goal, outcome in zip(alone, settled)}}
+                alone = [
+                    goal
+                    for _, goal in judged_pending
+                    if goal.name not in joint_verdicts
+                ]
+                settled = await asyncio.gather(
+                    *(_settle(goal) for goal in alone), return_exceptions=True
+                )
+                verdicts = {
+                    **joint_verdicts,
+                    **{goal.name: outcome for goal, outcome in zip(alone, settled)},
+                }
             for slot, goal in judged_pending:
                 outcome = verdicts[goal.name]
                 if isinstance(outcome, BaseException):
@@ -3072,11 +3418,17 @@ class HostedScheduler:
                         ],
                     )
                 )
-                sub_goal_results[slot] = replace(judged, held=False, reason=reason or None)
+                sub_goal_results[slot] = replace(
+                    judged, held=False, reason=reason or None
+                )
 
-        subjects = {goal.name: getattr(goal, "subject", "task") or "task" for goal in scenario.sub_goals}
+        subjects = {
+            goal.name: getattr(goal, "subject", "task") or "task"
+            for goal in scenario.sub_goals
+        }
         sub_goal_results = [
-            replace(result, subject=subjects.get(result.name, "task")) for result in sub_goal_results
+            replace(result, subject=subjects.get(result.name, "task"))
+            for result in sub_goal_results
         ]
 
         if broken_failure is not None:
@@ -3087,8 +3439,8 @@ class HostedScheduler:
                 broken_failure,
                 sub_goals=tuple(sub_goal_results),
                 call=self._call_summary(call_outcome),
-                           reason=note,
- )
+                reason=note,
+            )
         if off_script:
             return self._fault(
                 scenario,
@@ -3109,64 +3461,35 @@ class HostedScheduler:
             replace(result, evidence=_evidence_of(goal, call_outcome))
             for goal, result in zip(scenario.sub_goals, sub_goal_results)
         ]
-        if call_outcome.unmeasured:
-            # The scenario's condition never applied, or the trial's evidence is missing: whatever its sub-goals say,
-            # it was not the trial the scenario describes.
+        # One decision, shared with the external trainer driver, so a reward cannot come to mean
+        # something other than this verdict (T32). The rules live in `terminal_verdict.decide`;
+        # assembling the receipt and choosing retries stay here, because they are not the decision.
+        decision = decide_terminal(
+            sub_goal_results,
+            unmeasured=call_outcome.unmeasured,
+            world_failures=call_outcome.world_failures,
+            duplicates=call_outcome.duplicates,
+            off_script=None,  # already returned above, before per-actor evidence was attached
+            lacking_evidence=frozenset(
+                goal.name for goal in scenario.sub_goals if _missing_evidence(goal, call_outcome)
+            ),
+        )
+        if not decision.graded:
             return self._fault(
                 scenario,
                 world_index,
                 attempt,
-                _failure("evidence_unmeasured", "unmeasured: " + "; ".join(call_outcome.unmeasured)),
+                _failure(decision.failure_code or "judge_undecided", decision.failure_detail or ""),
                 sub_goals=tuple(sub_goal_results),
                 call=self._call_summary(call_outcome),
                 retry=False,
                 reason=note,
             )
-        failed = any(result.held is False and result.subject == "task" for result in sub_goal_results)
-        if call_outcome.world_failures and not call_outcome.duplicates:
-            # Our door failed on one of the agent's calls: a check may fail for it, so only a write the world committed
-            # twice still fails the agent; otherwise the trial is not graded.
-            return self._fault(
-                scenario,
-                world_index,
-                attempt,
-                _failure("evidence_unmeasured", "unmeasured: " + "; ".join(call_outcome.world_failures)),
-                sub_goals=tuple(sub_goal_results),
-                call=self._call_summary(call_outcome),
-                retry=False,
-                reason=note,
-            )
-        # A task sub-goal's `False` fails the scenario, an unsettled one leaves it undecided. Worker sub-goals sit beside
-        # the verdict, never in it: the product plan's hand-off journey asks for both, aggregate and per worker.
-        if failed:
-            status = "failed"
-        elif any(result.held is None and result.subject == "task" for result in sub_goal_results):
-            undecided = [result for result in sub_goal_results if result.held is None and result.subject == "task"]
-            lacking = {goal.name for goal in scenario.sub_goals if _missing_evidence(goal, call_outcome)}
-            unmeasured = all(
-                (not result.judged or result.name in lacking) and (result.reason or "").startswith(UNMEASURED)
-                for result in undecided
-            )
-            return self._fault(
-                scenario,
-                world_index,
-                attempt,
-                _failure("evidence_unmeasured", "a sub-goal's evidence could not be read: "
-                         + ", ".join(result.name for result in undecided))
-                if unmeasured
-                else _failure("judge_undecided", "a judged sub-goal was not decided"),
-                sub_goals=tuple(sub_goal_results),
-                call=self._call_summary(call_outcome),
-                retry=False,
-                reason=note,
-            )
-        else:
-            status = "passed"
+        status = decision.status.value
         if call_outcome.duplicates:
-            # The world applied a write twice after the agent's answer was lost: a failure of the agent's, whatever
-            # the sub-goals say. A graded receipt carries no `failure` (that is an errored run's), so why is its reason,
+            # `decide_terminal` already failed the trial for this; the note is what a reader needs.
+            # A graded receipt carries no `failure` (that is an errored run's), so why is its reason,
             # beside any note on the trial.
-            status = "failed"
             note = "; ".join(one for one in (note, duplicate_reason(call_outcome.duplicates)) if one)
         return ResultReceipt(
             scenario_key=scenario.scenario_key,
@@ -3179,7 +3502,20 @@ class HostedScheduler:
             call=self._call_summary(call_outcome),
             failure=None,
             reason=note,
+            benchmark_artifacts=call_outcome.benchmark_artifacts,
+            benchmark_verdict=call_outcome.benchmark_verdict,
         )
+
+    def _with_policy_calls(
+        self, outcome: ResultReceipt | _Retry, episode: str | None, before: int
+    ) -> ResultReceipt | _Retry:
+        """The receipt with this attempt's model calls through the trainer's relay, on a path-B run."""
+        if not isinstance(outcome, ResultReceipt) or outcome.call is None or not episode:
+            return outcome
+        calls = self._pool.policy_calls(episode)
+        if calls is None:
+            return outcome
+        return replace(outcome, call=replace(outcome.call, policy_calls=calls - before))
 
     @staticmethod
     def _call_summary(outcome: CallOutcome | None) -> CallSummary | None:
@@ -3243,6 +3579,53 @@ class _Retry:
     reason: str | None = None
 
 
+def maybe_dispatch_benchmark_world(
+    release_path_or_manifest: Any,
+    task_id: str,
+    agent_driver: Callable[..., Any],
+    *,
+    suite_archive: str | Path | None = None,
+    suite_path: str | Path | None = None,
+    max_turns: int | None = None,
+    expose_http_tool_door: bool = False,
+    nl_judge: Callable[..., Any] | None = None,
+    scenario_id: str | None = None,
+    scenario_attempt: int = 1,
+    world_index: int = 0,
+) -> dict[str, Any] | None:
+    """Route executable benchmark world releases (``tau_bench_world`` / ``tau2_bench_world``) to the benchmark dispatcher."""
+    from .benchmark_world_dispatch import (
+        dispatch_benchmark_world_trial,
+        is_benchmark_world_release,
+    )
+
+    if not is_benchmark_world_release(release_path_or_manifest):
+        return None
+    if isinstance(release_path_or_manifest, (str, Path)):
+        env_path: str | Path = release_path_or_manifest
+    elif isinstance(release_path_or_manifest, Mapping) and release_path_or_manifest.get(
+        "release_path"
+    ):
+        env_path = Path(str(release_path_or_manifest["release_path"]))
+    else:
+        raise ValueError(
+            "benchmark world dispatch requires a sealed release path or manifest containing 'release_path'"
+        )
+    return dispatch_benchmark_world_trial(
+        env_path,
+        task_id,
+        agent_driver,
+        suite_archive=suite_archive,
+        suite_path=suite_path,
+        max_turns=max_turns,
+        expose_http_tool_door=expose_http_tool_door,
+        nl_judge=nl_judge,
+        scenario_id=scenario_id,
+        scenario_attempt=scenario_attempt,
+        world_index=world_index,
+    )
+
+
 __all__ = [
     "CHECK_TIMEOUT_SECONDS",
     "READY_TIMEOUT_SECONDS",
@@ -3267,4 +3650,5 @@ __all__ = [
     "WorldFactory",
     "WorldPool",
     "WorldProvisioner",
+    "maybe_dispatch_benchmark_world",
 ]

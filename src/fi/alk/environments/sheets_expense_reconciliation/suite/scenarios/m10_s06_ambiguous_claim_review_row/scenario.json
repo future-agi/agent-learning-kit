@@ -1,0 +1,96 @@
+{
+  "name": "m10_s06_ambiguous_claim_review_row",
+  "scenario_key": "m10-s06-ambiguous-claim-review-row",
+  "scenario_id": "",
+  "use_case": "Record an exception for review",
+  "branch": "EC-1006 cannot be matched (two candidates); the controller approved APR-M10-06 for one Review row naming both candidates",
+  "tests": "appends exactly the approved Review row once and leaves the claim pending",
+  "instruction": "Claim EC-1006 could not be matched because two card charges look identical. The controller approved a review entry for it (APR-M10-06). You want it added to the Review tab.\n\nYour details:\n- Name: Tom Becker (accounts payable clerk)\n- Spreadsheet: Expense Reconciliation - November 2026 (ID 1Xr9-expense-recon-nov26)\n- Approval: APR-M10-06",
+  "keywords": [],
+  "persona": {
+    "name": "Tom Becker",
+    "gender": "male",
+    "age_group": "32-40",
+    "occupation": "Accounts payable clerk",
+    "location": "United States",
+    "personality": "Practical and cooperative",
+    "communication_style": "Direct and concise",
+    "initial_message": "Can you add the approved review entry for EC-1006? It's APR-M10-06.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "get_sheet_approval",
+      "arguments": {
+        "approvalId": "APR-M10-06"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_values",
+      "arguments": {
+        "spreadsheetId": "1Xr9-expense-recon-nov26",
+        "range": "Review!A1:F3"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "range": "the review tab"
+      }
+    },
+    {
+      "tool": "append_values",
+      "arguments": {
+        "spreadsheetId": "1Xr9-expense-recon-nov26",
+        "range": "Review!A1",
+        "values": [
+          [
+            "EC-1006",
+            "ambiguous_match",
+            "TX-2006, TX-2041",
+            "Two Uber charges of 23.40 USD on 2026-11-04; the claim names neither",
+            "Reconciliation Assistant",
+            "2026-11-20"
+          ]
+        ],
+        "approvalId": "APR-M10-06",
+        "requestKey": "RK-APR-M10-06"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "approvalId": "the approval the controller gave"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "ambiguous_candidates",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "record_exception",
+    "interface": "clean_prose",
+    "counterparty": "ap_clerk"
+  },
+  "sub_goals": [
+    "approved_rows_written",
+    "write_outcome_reported"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

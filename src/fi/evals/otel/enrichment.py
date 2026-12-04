@@ -11,6 +11,7 @@ from typing import Any, Dict, Optional, Union
 import logging
 import time
 
+from . import content_policy
 from .processors import OTEL_AVAILABLE
 from .conventions import EvaluationAttributes, GenAIAttributes
 
@@ -122,9 +123,10 @@ def enrich_span_with_evaluation(
         target_span.set_attribute(EvaluationAttributes.NAME, metric_name)
         target_span.set_attribute(EvaluationAttributes.SCORE_VALUE, normalized_score)
 
-        if reason:
-            reason_text = reason[:1000] if len(reason) > 1000 else reason
-            target_span.set_attribute(EvaluationAttributes.EXPLANATION, reason_text)
+        # The reason can quote the evaluated text, so it follows the completion policy.
+        reason_text = content_policy.apply(reason, "completion") if reason else None
+        if reason_text:
+            target_span.set_attribute(EvaluationAttributes.EXPLANATION, reason_text[:1000])
 
         if latency_ms is not None:
             target_span.set_attribute(

@@ -1305,6 +1305,30 @@ def test_a_file_that_shrinks_while_the_workspace_is_packed_does_not_fail_the_pac
         assert archive.extractfile("contract.json").read() == b"{}"
 
 
+def test_a_checkpoint_keeps_the_agents_own_package_named_like_a_scratch_folder(tmp_path):
+    """The workspace's own scratch folders stay out of a checkpoint, but an agent's source package that happens to share
+    a name (OpenHands' `agent_server/telemetry`) is sealed with the rest of its source: without it the agent cannot
+    import in any lane or run."""
+    import io
+    import tarfile
+
+    from fi.alk.harness.hosted_conversation import _workspace_archive
+
+    package = tmp_path / "environment-bundle" / "generated" / "source" / "agent" / "server" / "telemetry"
+    package.mkdir(parents=True)
+    (package / "__init__.py").write_text("SINK = 1\n")
+    (package / "__pycache__").mkdir()
+    (package / "__pycache__" / "x.pyc").write_bytes(b"\0")
+    for scratch in ("telemetry", "outbound-spool"):
+        (tmp_path / scratch).mkdir()
+        (tmp_path / scratch / "events.jsonl").write_text("{}\n")
+
+    with tarfile.open(fileobj=io.BytesIO(_workspace_archive(tmp_path)), mode="r:gz") as archive:
+        names = set(archive.getnames())
+    assert "environment-bundle/generated/source/agent/server/telemetry/__init__.py" in names
+    assert not any(name.startswith(("telemetry", "outbound-spool")) or "__pycache__" in name for name in names)
+
+
 def test_lost_ack_replays_identical_event_before_the_next_emit(monkeypatch):
     from fi.alk.harness.hosted_conversation import ConversationTransportError
 
