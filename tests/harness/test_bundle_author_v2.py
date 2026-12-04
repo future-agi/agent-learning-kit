@@ -2814,7 +2814,19 @@ def test_bundle_maps_structured_dict_and_list_data_schema_to_jsonb(
                         "display_name": {"type": "string", "nullable": False},
                         "in_stock": {"type": "boolean"},
                         "status": ["open", "closed"],
-                    }
+                    },
+                    "tickets_empty": {
+                        "id": "string",
+                        "status": ["open", "closed"],
+                        "labels": ["string"],
+                        "metadata": {"priority": "integer"},
+                    },
+                    "tickets_null": {
+                        "id": "string",
+                        "status": ["open", "closed"],
+                        "labels": ["string"],
+                        "metadata": {"priority": "integer"},
+                    },
                 },
             }
         ),
@@ -2851,6 +2863,24 @@ def test_bundle_maps_structured_dict_and_list_data_schema_to_jsonb(
                 "open",
             ),
         )
+        database.execute(
+            "CREATE TABLE tickets_empty ("
+            "id TEXT PRIMARY KEY NOT NULL, "
+            "status TEXT, "
+            "labels JSON, "
+            "metadata TEXT)"
+        )
+        database.execute(
+            "CREATE TABLE tickets_null ("
+            "id TEXT PRIMARY KEY NOT NULL, "
+            "status TEXT, "
+            "labels JSON, "
+            "metadata TEXT)"
+        )
+        database.execute(
+            "INSERT INTO tickets_null VALUES (?, ?, ?, ?)",
+            ("T1", None, None, None),
+        )
         database.commit()
     finally:
         database.close()
@@ -2877,6 +2907,18 @@ def test_bundle_maps_structured_dict_and_list_data_schema_to_jsonb(
     assert '\'{"pros": ["battery"], "rating": 4.4}\'' in compiled_world
     assert '\'["5g", "featured"]\'' in compiled_world
     assert "'Alice', TRUE, 'open');" in compiled_world
+    # Empty and all-NULL tables: list declarations on TEXT stay text (enum values),
+    # while JSON-declared list columns and nested dict schemas compile to jsonb.
+    assert (
+        'CREATE TABLE IF NOT EXISTS "tickets_empty" '
+        '("id" text PRIMARY KEY, "status" text, "labels" jsonb, "metadata" jsonb);'
+        in compiled_world
+    )
+    assert (
+        'CREATE TABLE IF NOT EXISTS "tickets_null" '
+        '("id" text PRIMARY KEY, "status" text, "labels" jsonb, "metadata" jsonb);'
+        in compiled_world
+    )
 
 
 def test_sqlite_value_rejects_invalid_json_with_bundle_author_error() -> None:

@@ -513,7 +513,7 @@ def _sqlite_value(value: Any, sql_type: str, *, column_ref: str = "") -> Any:
     if value is not None and sql_type == "jsonb" and isinstance(value, str):
         try:
             return json.loads(value)
-        except (TypeError, ValueError, json.JSONDecodeError) as exc:
+        except ValueError as exc:
             location = f" ({column_ref})" if column_ref else ""
             raise BundleAuthorError(
                 f"sqlite_json_value_invalid{location}: expected valid JSON"
@@ -576,7 +576,7 @@ def _contract_column_declarations(
                     declarations[(str(table), str(column))] = "jsonb"
                 continue
             if isinstance(declaration, list):
-                declarations[(str(table), str(column))] = "jsonb"
+                declarations[(str(table), str(column))] = json.dumps(declaration)
                 continue
             text = str(declaration).strip()
             if text:
@@ -715,16 +715,21 @@ def _sqlite_sql(
             for row in info:
                 name = str(row[1])
                 declaration = contract_declarations.get((table, name), "")
+                sqlite_declared = str(row[2] or "")
                 column_values = [record[name] for record in selected]
                 inferred_type = _sqlite_json_type(
                     column_values,
-                    _sqlite_type(str(row[2] or "")),
+                    _sqlite_type(sqlite_declared),
                 )
                 contract_type = _contract_sql_type(declaration)
-                if contract_type == "jsonb" and any(
-                    value is not None for value in column_values
-                ):
-                    if _sqlite_json_type(column_values, "text") != "jsonb":
+                if contract_type == "jsonb":
+                    if any(value is not None for value in column_values):
+                        if _sqlite_json_type(column_values, "text") != "jsonb":
+                            contract_type = None
+                    elif (
+                        declaration.strip().startswith("[")
+                        and "JSON" not in sqlite_declared.upper()
+                    ):
                         contract_type = None
                 sql_type = contract_type or inferred_type
                 # SQLite reports the ordinal of every column in a composite key.  Marking each
