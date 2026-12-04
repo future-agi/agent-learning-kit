@@ -276,6 +276,8 @@ def _reuse_certified_bundle(
     ):
         raise BundleAuthorError("public_material_admission_policy_changed")
     source_digest = source_fingerprint(source)
+    # A certificate the gate refuses raises its own CertificationGateError, whose code (certification_mismatch,
+    # certification_incomplete, ...) the hosted entrypoint reports as the build's failure code.
     certificate = verify_runtime_certification(
         certificate_path,
         bundle_digest=manifest.digest,
@@ -507,14 +509,39 @@ def _postgres_text_array_literal(value: Any) -> str:
     return "{" + ",".join(escaped) + "}"
 
 
-def _sqlite_value(value: Any, sql_type: str) -> Any:
+def _sqlite_value(value: Any, sql_type: str, *, column_ref: str = "") -> Any:
     if value is not None and sql_type == "boolean":
         return bool(value)
     if value is not None and sql_type == "jsonb" and isinstance(value, str):
-        return json.loads(value)
+        try:
+            return json.loads(value)
+        except ValueError as exc:
+            location = f" ({column_ref})" if column_ref else ""
+            raise BundleAuthorError(
+                f"sqlite_json_value_invalid{location}: expected valid JSON"
+            ) from exc
     if value is not None and sql_type == "text[]":
         return _postgres_text_array_literal(value)
     return value
+
+
+_COLUMN_DESCRIPTOR_KEYS = frozenset(
+    {
+        "type",
+        "nullable",
+        "default",
+        "description",
+        "enum",
+        "values",
+        "required",
+        "primary_key",
+        "unique",
+        "example",
+        "examples",
+        "format",
+        "items",
+    }
+)
 
 
 def _contract_column_declarations(
@@ -525,23 +552,44 @@ def _contract_column_declarations(
     SQLite affinity erases semantic types (notably BOOLEAN -> INTEGER and
     TIMESTAMPTZ -> TEXT). The contract is the authoritative schema description,
     so retain its safe type/default hints while still deriving keys and indexes
-    from the executable SQLite world.
+    from the executable SQLite world. Structured dict/list column schemas
+    represent JSON objects/arrays and map to ``jsonb`` rather than being
+    stringified and matched against nested field type names; JSON-Schema-style
+    descriptors such as ``{"type": "boolean"}`` preserve their declared type.
     """
 
     schema = contract.get("data_schema")
     if not isinstance(schema, dict):
         return {}
-    return {
-        (str(table), str(column)): str(declaration).strip()
-        for table, raw_columns in schema.items()
-        if isinstance(raw_columns, dict)
-        for column, declaration in raw_columns.items()
-        if str(declaration).strip()
-    }
+    declarations: dict[tuple[str, str], str] = {}
+    for table, raw_columns in schema.items():
+        if not isinstance(raw_columns, dict):
+            continue
+        for column, declaration in raw_columns.items():
+            if isinstance(declaration, dict):
+                declared_type = declaration.get("type")
+                if (
+                    isinstance(declared_type, str)
+                    and declared_type.strip()
+                    and set(declaration) <= _COLUMN_DESCRIPTOR_KEYS
+                ):
+                    declarations[(str(table), str(column))] = declared_type.strip()
+                else:
+                    declarations[(str(table), str(column))] = "jsonb"
+                continue
+            if isinstance(declaration, list):
+                declarations[(str(table), str(column))] = json.dumps(declaration)
+                continue
+            text = str(declaration).strip()
+            if text:
+                declarations[(str(table), str(column))] = text
+    return declarations
 
 
 def _contract_sql_type(declaration: str) -> str | None:
     normalized = declaration.strip().upper()
+    if normalized.startswith(("{", "[")):
+        return "jsonb"
     tokens = set(re.findall(r"[A-Z][A-Z0-9_]*", normalized))
     language_type = "|" in normalized or normalized.startswith(
         ("UNION[", "OPTIONAL[", "LIST[", "DICT[", "MAPPING[", "TUPLE[", "SET[")
@@ -669,10 +717,23 @@ def _sqlite_sql(
             for row in info:
                 name = str(row[1])
                 declaration = contract_declarations.get((table, name), "")
-                sql_type = _contract_sql_type(declaration) or _sqlite_json_type(
-                    [record[name] for record in selected],
-                    _sqlite_type(str(row[2] or "")),
+                sqlite_declared = str(row[2] or "")
+                column_values = [record[name] for record in selected]
+                inferred_type = _sqlite_json_type(
+                    column_values,
+                    _sqlite_type(sqlite_declared),
                 )
+                contract_type = _contract_sql_type(declaration)
+                if contract_type == "jsonb":
+                    if any(value is not None for value in column_values):
+                        if _sqlite_json_type(column_values, "text") != "jsonb":
+                            contract_type = None
+                    elif (
+                        declaration.strip().startswith("[")
+                        and "JSON" not in sqlite_declared.upper()
+                    ):
+                        contract_type = None
+                sql_type = contract_type or inferred_type
                 # SQLite reports the ordinal of every column in a composite key.  Marking each
                 # such column as an inline PostgreSQL primary key creates multiple conflicting
                 # constraints.  Only a single-column key is emitted inline; composite keys are
@@ -751,7 +812,13 @@ def _sqlite_sql(
                     _identifier(column) for column, _sql_type in populated
                 )
                 values = ", ".join(
-                    _sql_literal(_sqlite_value(record[column], sql_type))
+                    _sql_literal(
+                        _sqlite_value(
+                            record[column],
+                            sql_type,
+                            column_ref=f"{table}.{column}",
+                        )
+                    )
                     for column, sql_type in populated
                 )
                 statements.append(
