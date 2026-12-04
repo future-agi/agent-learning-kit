@@ -615,3 +615,49 @@ def test_a_scenario_writer_and_an_editor_can_set_a_worker_budget(tmp_path):
         shapes = tools[name].input_schema["properties"]["worker_budget_seconds"]["anyOf"]
         # One number for all workers, or a number per named worker.
         assert [shape["type"] for shape in shapes] == ["integer", "object"]
+
+
+def _command_graded_row(rc, reward):
+    from fi.alk.bench._coding import _coding_row
+    from fi.alk.bench._grader import _result_from_grader
+
+    graded = _result_from_grader(rc, reward, {"grader_exit": rc})
+    return _coding_row({"id": "t"}, graded, evidence_class="captured_fixture", sandbox="subprocess")
+
+
+def test_a_command_graded_verdict_is_the_grader_exit_code_not_its_score():
+    failed = _command_graded_row(1, {"score": 1})
+    assert failed["verdict"] == "fail"
+    assert failed["result"]["scalar"] == 1.0
+
+    partial = _command_graded_row(0, {"score": 0.9})
+    assert partial["verdict"] == "pass"
+    assert partial["result"]["scalar"] == 0.9
+
+    assert _command_graded_row(0, None)["verdict"] == "pass"
+    assert _command_graded_row(2, None)["verdict"] == "fail"
+
+
+def test_a_command_graded_score_outside_zero_to_one_is_ignored():
+    import math
+
+    from fi.alk.bench import _coding_aggregate
+
+    rows = []
+    for rc, score in ((0, 5), (1, -1), (0, float("nan")), (1, float("inf")), (0, 10**400)):
+        row = _command_graded_row(rc, {"score": score})
+        assert row["result"]["scalar"] == (1.0 if rc == 0 else 0.0), score
+        assert row["raw"]["rejected_reward_score"] == repr(score)
+        rows.append(row)
+    mean = _coding_aggregate(rows)["mean_score"]
+    assert math.isfinite(mean) and 0.0 <= mean <= 1.0
+    assert mean == 0.6
+
+
+def test_a_failing_grader_exit_stays_in_pass_fail_beside_its_checks():
+    row = _command_graded_row(1, {"score": 1, "checks": {"case_0": True, "grader": True}})
+    assert row["result"]["pass_fail"] == {"case_0": True, "grader": False}
+    assert row["verdict"] == "fail"
+
+    passed = _command_graded_row(0, {"checks": {"case_0": True}})
+    assert passed["result"]["pass_fail"] == {"case_0": True, "grader": True}

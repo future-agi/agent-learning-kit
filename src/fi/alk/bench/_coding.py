@@ -100,8 +100,14 @@ def _coding_row(
 ) -> dict[str, Any]:
     result = dict(verdict_obj["result"])
     scalar = result.get("scalar")
-    # All-or-nothing: a coding task is resolved only if EVERY held-out check passes.
-    verdict = "pass" if scalar is not None and float(scalar) >= 1.0 else "fail"
+    components = result.get("components") or {}
+    if "grader_exit_ok" in components:
+        # Command-graded: the grader's exit code is the verdict; its scalar may be
+        # partial credit and never decides pass/fail.
+        verdict = "pass" if components["grader_exit_ok"] == 1.0 else "fail"
+    else:
+        # All-or-nothing: a coding task is resolved only if EVERY held-out check passes.
+        verdict = "pass" if scalar is not None and float(scalar) >= 1.0 else "fail"
     return {
         "task_id": str(task["id"]),
         "modality": "coding",
