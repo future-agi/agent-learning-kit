@@ -8,9 +8,11 @@ import contextlib
 import json
 import logging
 import os
+import select
 import socket
 import sys
 import threading
+import time
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import asdict
 from datetime import datetime
@@ -76,38 +78,105 @@ _CHAT_ENV = frozenset(
 )
 
 
-_SCENARIO_TURN_SEND_SECONDS = 5.0
-_CHAT_TURN_IPC_TIMEOUT_SECONDS = 5.0
+_SCENARIO_TURN_DRAIN_SECONDS = 5.0
+_CHAT_TURN_IPC_TIMEOUT_SECONDS = 7.0
 
 
-def _scenario_turn_server(
-    scenario_turn: Callable[[Mapping[str, Any]], Awaitable[None]] | None,
-    scenario_key: str,
-    loop: asyncio.AbstractEventLoop,
-) -> Callable[[dict[str, Any]], dict[str, Any]] | None:
-    """Spool per-turn payloads announced by the chat worker onto the parent event loop."""
-    if scenario_turn is None:
-        return None
+class _ScenarioTurnBridge:
+    """Non-blocking parent-side receiver for isolated chat worker turns.
 
-    def serve(request: dict[str, Any]) -> dict[str, Any]:
+    `isolated_process._serve` invokes `serve()` on the default thread executor.
+    Handing off payloads with `call_soon_threadsafe` avoids holding an executor
+    thread while waiting on `scenario_turn` (which itself spools via `to_thread`),
+    eliminating nested-executor stalls under parallel isolated chat trials.
+    """
+
+    def __init__(
+        self,
+        scenario_turn: Callable[[Mapping[str, Any]], Awaitable[None]],
+        scenario_key: str,
+        loop: asyncio.AbstractEventLoop,
+        *,
+        drain_timeout_seconds: float = _SCENARIO_TURN_DRAIN_SECONDS,
+    ) -> None:
+        self._scenario_turn = scenario_turn
+        self._scenario_key = scenario_key
+        self._loop = loop
+        self._drain_timeout_seconds = drain_timeout_seconds
+        self._queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+        self._worker: asyncio.Task[None] | None = None
+        self._closed = False
+
+    def _enqueue_on_loop(self, payload: dict[str, Any]) -> None:
+        if self._closed:
+            return
+        self._queue.put_nowait(payload)
+        if self._worker is None or self._worker.done():
+            self._worker = self._loop.create_task(self._drain_loop())
+
+    async def _drain_loop(self) -> None:
+        while True:
+            payload = await self._queue.get()
+            if payload is None:
+                return
+            try:
+                await self._scenario_turn(payload)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - best-effort telemetry, never fails the call
+                logger.warning(
+                    "scenario_turn_not_sent scenario=%s: %s",
+                    self._scenario_key,
+                    type(exc).__name__,
+                )
+
+    def serve(self, request: dict[str, Any]) -> dict[str, Any]:
+        seq = request.get("seq")
+        reply: dict[str, Any] = {"seq": seq} if isinstance(seq, int) else {}
         payload = request.get("payload")
         if request.get("op") != "scenario_turn" or not isinstance(payload, dict):
-            return {}
+            return reply
         # Pin scenario_key in the parent so a worker cannot emit turns for another trial.
-        bound_payload = {**payload, "scenario_key": scenario_key}
-        sent = asyncio.run_coroutine_threadsafe(scenario_turn(bound_payload), loop)
+        bound_payload = {**payload, "scenario_key": self._scenario_key}
         try:
-            sent.result(timeout=_SCENARIO_TURN_SEND_SECONDS)
-        except Exception as exc:  # noqa: BLE001 - best-effort telemetry, never fails the call
-            sent.cancel()
+            self._loop.call_soon_threadsafe(self._enqueue_on_loop, bound_payload)
+        except RuntimeError:
+            return reply
+        return reply
+
+    async def drain(self) -> None:
+        current = asyncio.current_task()
+        if current is not None and getattr(current, "cancelling", lambda: 0)() > 0:
+            self._closed = True
+            if self._worker is not None and not self._worker.done():
+                self._worker.cancel()
+                with contextlib.suppress(BaseException):
+                    await self._worker
+            return
+        # Flush any `call_soon_threadsafe` enqueues scheduled just before the channel closed.
+        await asyncio.sleep(0)
+        self._closed = True
+        if self._worker is None or self._worker.done():
+            return
+        self._queue.put_nowait(None)
+        try:
+            await asyncio.wait_for(self._worker, timeout=self._drain_timeout_seconds)
+        except asyncio.CancelledError:
+            if not self._worker.done():
+                self._worker.cancel()
+                with contextlib.suppress(BaseException):
+                    await self._worker
+            raise
+        except Exception as exc:  # noqa: BLE001 - best-effort drain never fails a trial
+            if not self._worker.done():
+                self._worker.cancel()
+                with contextlib.suppress(BaseException):
+                    await self._worker
             logger.warning(
-                "scenario_turn_not_sent scenario=%s: %s",
-                scenario_key,
+                "scenario_turn_bridge_drain_failed scenario=%s: %s",
+                self._scenario_key,
                 type(exc).__name__,
             )
-        return {}
-
-    return serve
 
 
 class _ChatTurnAnnouncer:
@@ -118,19 +187,41 @@ class _ChatTurnAnnouncer:
     ) -> None:
         self._channel = socket.socket(fileno=fd)
         self._channel.settimeout(timeout_seconds)
+        self._timeout_seconds = timeout_seconds
         self._lock = threading.Lock()
+        self._next_seq = 0
         self._broken = False
+
+    def _wait_for_ack(self, expected_seq: int) -> None:
+        deadline = time.monotonic() + self._timeout_seconds
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                logger.warning("chat_worker_turn_ack_timeout seq=%s", expected_seq)
+                return
+            readable, _, _ = select.select([self._channel], [], [], remaining)
+            if not readable:
+                logger.warning("chat_worker_turn_ack_timeout seq=%s", expected_seq)
+                return
+            reply = receive_message(self._channel, limit=MAX_CHANNEL_MESSAGE_BYTES)
+            reply_seq = reply.get("seq")
+            if not isinstance(reply_seq, int) or reply_seq >= expected_seq:
+                return
 
     def _send_sync(self, payload: Mapping[str, Any]) -> None:
         with self._lock:
             if self._broken:
                 return
+            seq = self._next_seq
+            self._next_seq += 1
             try:
                 send_message(
                     self._channel,
-                    encode_message({"op": "scenario_turn", "payload": dict(payload)}),
+                    encode_message(
+                        {"op": "scenario_turn", "seq": seq, "payload": dict(payload)}
+                    ),
                 )
-                receive_message(self._channel, limit=MAX_CHANNEL_MESSAGE_BYTES)
+                self._wait_for_ack(seq)
             except Exception as exc:  # noqa: BLE001 - best-effort telemetry, never fails the call
                 self._broken = True
                 logger.warning(
@@ -161,8 +252,9 @@ class _ChatTurnAnnouncer:
         self._broken = True
         with contextlib.suppress(OSError):
             self._channel.shutdown(socket.SHUT_RDWR)
-        with contextlib.suppress(OSError):
-            self._channel.close()
+        with self._lock:
+            with contextlib.suppress(OSError):
+                self._channel.close()
 
 
 class IsolatedChatCallRunner:
@@ -225,13 +317,17 @@ class IsolatedChatCallRunner:
                 if handlers is not None:
                     handlers.close()
             raise
-        try:
-            handler_fd = handlers.sock.fileno() if handlers is not None else None
-            serve = _scenario_turn_server(
+        turn_bridge = (
+            _ScenarioTurnBridge(
                 context.scenario_turn,
                 scenario.scenario_key,
                 asyncio.get_running_loop(),
             )
+            if context.scenario_turn is not None
+            else None
+        )
+        try:
+            handler_fd = handlers.sock.fileno() if handlers is not None else None
             result = await run_json_worker(
                 "fi.alk.harness.chat_worker",
                 {
@@ -259,7 +355,7 @@ class IsolatedChatCallRunner:
                 work_directory=context.work_directory / "chat-workers",
                 stop_requested=context.stop_requested,
                 pass_fds=(handler_fd,) if handler_fd is not None else (),
-                **({"serve": serve} if serve is not None else {}),
+                **({"serve": turn_bridge.serve} if turn_bridge is not None else {}),
             )
         except IsolatedWorkerError:
             if not context.stop_requested():
@@ -270,6 +366,8 @@ class IsolatedChatCallRunner:
             # This side's copy of the socket goes with the child, once the worker is done.
             if handlers is not None:
                 handlers.close()
+            if turn_bridge is not None:
+                await turn_bridge.drain()
         # The worker sealed the call: what follows delivers it, and a stop no longer cuts that.
         call_sealed()
         await _record_worker_usage(context.usage_reporter, result.get("usage") or [], funding)

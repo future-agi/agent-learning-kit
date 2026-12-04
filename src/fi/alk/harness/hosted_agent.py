@@ -30,7 +30,6 @@ from .call_runner import (
     _upload_tool_trace,
 )
 from .chat_call_runner import (
-    ChatTurnEmitter,
     _conversation_scenario,
     _duration_ms,
     _record_text_usage,
@@ -39,6 +38,7 @@ from .chat_call_runner import (
     _stopped_call,
     _with_scenario_edits,
 )
+from .chat_turns import create_chat_turn_emitter
 from .contract import AgentContract
 from .hosted_scheduler import CallAborted, CallCancelled, CallOutcome, Scenario, World
 from .outbound import ArtifactKind, format_rfc3339_millis
@@ -234,22 +234,14 @@ class HostedAgentCallRunner:
         started = datetime.now(timezone.utc)
         transcript: Transcript | None = None
         failure: CallAborted | None = None
-        turn_emitter = (
-            ChatTurnEmitter(
-                scenario_key=scenario.scenario_key,
-                emit=self._context.scenario_turn,
-                agent_name=(
-                    self._spec.name.strip()
-                    or (self._contract.agent or "").strip()
-                    or "agent"
-                ),
-                secret_values=tuple(
-                    self._context.target_provider_secret_values.values()
-                ),
-                monotonic_clock=self._context.monotonic_clock,
-            )
-            if self._context.scenario_turn is not None
-            else None
+        turn_emitter = create_chat_turn_emitter(
+            self._context,
+            scenario_key=scenario.scenario_key,
+            agent_name=(
+                self._spec.name.strip()
+                or (self._contract.agent or "").strip()
+                or "agent"
+            ),
         )
         try:
             transcript = await converse(
@@ -257,10 +249,8 @@ class HostedAgentCallRunner:
                 conversation_scenario,
                 self._contract,
                 world_root=self._context.bundle_dir,
-                **(
-                    {"on_exchange": turn_emitter.on_exchange}
-                    if turn_emitter is not None
-                    else {}
+                on_exchange=(
+                    turn_emitter.on_exchange if turn_emitter is not None else None
                 ),
             )
         except CallAborted as exc:

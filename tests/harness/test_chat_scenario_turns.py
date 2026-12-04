@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import contextlib
 import io
 import json
@@ -29,6 +30,7 @@ from test_live_heartbeat_flush import (
 
 from fi.alk.harness import (
     chat_call_runner,
+    chat_turns,
     chat_worker,
     hosted_agent,
     hosted_entrypoint,
@@ -36,11 +38,8 @@ from fi.alk.harness import (
 from fi.alk.harness import outbound as ob
 from fi.alk.harness import retell_chat_call_runner as retell
 from fi.alk.harness.call_runner import CallRunnerContext
-from fi.alk.harness.chat_call_runner import (
-    ChatTurnEmitter,
-    HostedChatCallRunner,
-    HostedChatTarget,
-)
+from fi.alk.harness.chat_call_runner import HostedChatCallRunner, HostedChatTarget
+from fi.alk.harness.chat_turns import ChatTurnEmitter
 from fi.alk.harness.hosted_scheduler import CallCancelled
 from fi.alk.harness.isolated_process import (
     CHANNEL_FD_ENV,
@@ -132,6 +131,26 @@ def _retell_context(
         target_provider_secret_values={"RETELL_API_KEY": "retell-secret-value-12345"},
         **context_overrides,
     )
+
+
+def _build_adapter_with_secrets(
+    tmp_path: Path,
+    transport: RecordingTransport,
+    *,
+    extra_secret_values: tuple[str, ...] = (),
+) -> hosted_entrypoint.OutboundAdapter:
+    adapter = _build_adapter(
+        tmp_path,
+        transport,
+        heartbeat_interval_seconds=None,
+        flush_interval_seconds=None,
+    )
+    if extra_secret_values:
+        adapter._extra_secret_values = extra_secret_values
+        adapter._event_builder = adapter._capabilities.event_builder(
+            extra_secret_values=extra_secret_values
+        )
+    return adapter
 
 
 def test_hosted_chat_runner_emits_live_monotonic_turns_with_inline_tools_and_redaction(
@@ -275,14 +294,18 @@ def test_hosted_chat_runner_emits_live_monotonic_turns_with_inline_tools_and_red
     assert emitted[4]["tool_calls"] == []
 
 
-def test_hosted_agent_runner_emits_turns_and_drains_partial_turns_on_stop(
+def test_hosted_agent_runner_drains_partial_turns_on_real_stop_cancel_sequence(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Drives the real Stop path: task.cancel() with stop_requested=True -> _stopped_call uncancel -> drain."""
     clock = _StepClock(50.0)
     emitted: list[dict[str, Any]] = []
     stopped = {"value": False}
+    turns_queued = asyncio.Event()
+    emit_gate = asyncio.Event()
 
-    async def capture_turn(payload: Mapping[str, Any]) -> None:
+    async def gated_capture_turn(payload: Mapping[str, Any]) -> None:
+        await emit_gate.wait()
         emitted.append(dict(payload))
 
     monkeypatch.setattr(hosted_agent, "_client", lambda: None)
@@ -305,29 +328,48 @@ def test_hosted_agent_runner_emits_turns_and_drains_partial_turns_on_stop(
         clock.advance(0.35)
         ex1 = Exchange("agent", "Checking order 1043 now.")
         on_exchange(ex1)
-        stopped["value"] = True
-        exc = asyncio.CancelledError()
-        setattr(exc, "partial_transcript", Transcript(exchanges=[ex0, ex1]))
-        raise exc
+        transcript = Transcript(exchanges=[ex0, ex1])
+        turns_queued.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError as exc:
+            setattr(exc, "partial_transcript", transcript)
+            raise
+        return transcript
 
     monkeypatch.setattr(hosted_agent, "converse", fake_converse)
     context = replace(
         _hosted_agent_context(tmp_path, usage=None),
         stop_requested=lambda: stopped["value"],
-        scenario_turn=capture_turn,
+        scenario_turn=gated_capture_turn,
         monotonic_clock=clock,
     )
     runner = hosted_agent.HostedAgentCallRunner(_Adapter(), context)
 
-    with pytest.raises(CallCancelled) as raised:
-        asyncio.run(
+    async def exercise() -> CallCancelled:
+        task = asyncio.create_task(
             runner.run(
-                SimpleNamespace(scenario_key="hosted-agent__t1", source_scenario_key="one", scenario_id="id-1"),
+                SimpleNamespace(
+                    scenario_key="hosted-agent__t1",
+                    source_scenario_key="one",
+                    scenario_id="id-1",
+                ),
                 _hosted_agent_runtime(),
             )
         )
+        await turns_queued.wait()
+        # Neither turn has finished emitting yet; now trigger a real user Stop cancel.
+        assert emitted == []
+        stopped["value"] = True
+        task.cancel()
+        # Allow drain() to deliver both queued turns after _stopped_call uncancels the task.
+        emit_gate.set()
+        with pytest.raises(CallCancelled) as raised:
+            await task
+        return raised.value
 
-    assert raised.value.partial is not None
+    cancelled = asyncio.run(exercise())
+    assert cancelled.partial is not None
     assert len(emitted) == 2
     assert [item["turn"] for item in emitted] == [0, 1]
     assert [item["role"] for item in emitted] == ["caller", "agent"]
@@ -361,7 +403,7 @@ def test_retell_chat_runner_emits_turns_including_tool_calls_and_final_ended_mes
                 tool_responses=[
                     {
                         "tool_call_id": "retell-tc-1",
-                        "content": '{"balance": 124}',
+                        "content": json.dumps({"balance": 124}),
                         "success": True,
                     }
                 ],
@@ -480,64 +522,259 @@ def test_retell_chat_runner_emits_turns_including_tool_calls_and_final_ended_mes
         ob.ScenarioTurnPayload.model_validate(item)
 
 
-def test_truncation_enforces_4000_char_limit_32kb_cap_and_secret_boundary_redaction() -> None:
+def test_silent_final_agent_tool_calls_are_emitted_on_drain() -> None:
+    """F11: tool calls from a silent final turn (e.g. TargetConversationEnded()) flush on drain."""
     clock = _StepClock(0.0)
     emitted: list[dict[str, Any]] = []
+    world_calls: list[Call] = []
 
     async def capture(payload: Mapping[str, Any]) -> None:
         emitted.append(dict(payload))
 
-    secret = "sk_live_boundary_secret_9876543210"
-    boundary_text = ("a" * 3990) + secret + ("b" * 1000)
+    async def exercise() -> None:
+        emitter = ChatTurnEmitter(
+            scenario_key="silent-end__t1",
+            emit=capture,
+            agent_name="closer-agent",
+            world_calls=world_calls,
+            monotonic_clock=clock,
+        )
+        clock.advance(0.1)
+        emitter.on_exchange(Exchange("customer", "Please hang up and close account."))
+        clock.advance(0.25)
+        world_calls.append(
+            Call(
+                name="close_account",
+                arguments={"account_id": "acc-99"},
+                result={"closed": True},
+                ok=True,
+                runtime_ids={"call_id": "close-1"},
+            )
+        )
+        # Target ended silently (no agent Exchange recorded before drain).
+        await emitter.drain()
+
+    asyncio.run(exercise())
+
+    assert len(emitted) == 2
+    assert emitted[0]["role"] == "caller"
+    assert emitted[1]["turn"] == 1
+    assert emitted[1]["role"] == "agent"
+    assert emitted[1]["participant"] == "closer-agent"
+    assert emitted[1]["text"] == ""
+    assert emitted[1]["start_ms"] == 100
+    assert emitted[1]["end_ms"] == 350
+    assert len(emitted[1]["tool_calls"]) == 1
+    assert emitted[1]["tool_calls"][0]["name"] == "close_account"
+    for item in emitted:
+        ob.ScenarioTurnPayload.model_validate(item)
+
+
+def test_redact_all_declared_secrets_before_truncation_and_enforce_32kb_cap(
+    tmp_path: Path,
+) -> None:
+    """F1 + F4 + T23: declared secrets unknown to the worker straddling cut boundaries are masked
+    before final 4000-char / 500-char / 32 KB truncation (fails if truncation runs before redaction)."""
+    clock = _StepClock(0.0)
+    transport = RecordingTransport()
+    declared_secret = "TOOLSECRET_1234567890ABCDEF"
+    secret_prefix = "TOOLSECR"
+    adapter = _build_adapter_with_secrets(
+        tmp_path,
+        transport,
+        extra_secret_values=(declared_secret,),
+    )
+
+    # Place the declared secret at index 3980 so `TOOLSECR` (chars 3980..3988) sits INSIDE the
+    # kept prefix while the remainder crosses the 4000-char cut (3988 + len("…[truncated]") == 4000).
+    # If truncation ran before parent redaction, `TOOLSECR` would survive verbatim and `***` would be absent.
+    text_straddling_cut = ("a" * 3980) + declared_secret + ("b" * 1000)
+
+    # Same for tool result_preview straddling the 500-char preview cut (488 + 12 == 500).
+    preview_straddling_cut = ("p" * 480) + declared_secret + ("q" * 1000)
+
+    world_calls = [
+        Call(
+            name="read_vault",
+            arguments={"query": "x"},
+            result=preview_straddling_cut,
+            ok=True,
+            runtime_ids={"call_id": "vault-1"},
+        )
+    ]
 
     many_calls = [
         Call(
             name=("tool_" + "n" * 300),
-            arguments={"blob": "x" * 1500},
-            result={"output": "y" * 1500},
+            arguments={"blob": "x" * 100_000},
+            result={"output": "y" * 100_000},
             ok=True,
             runtime_ids={"call_id": "id_" + "z" * 200},
         )
         for _ in range(110)
     ]
 
-    async def run() -> None:
+    async def exercise() -> None:
+        # Worker-side emitter does NOT know `declared_secret` (only target secrets live in worker).
         emitter = ChatTurnEmitter(
-            scenario_key="truncation-case__t1",
-            emit=capture,
+            scenario_key="redact-before-cut__t1",
+            emit=adapter.scenario_turn,
             agent_name="A" * 180,
-            secret_values=(secret,),
-            world_calls=many_calls,
+            secret_values=(),
+            world_calls=world_calls,
             monotonic_clock=clock,
         )
-        # Rewind seen cursor so all 110 calls attach to the next agent turn.
         emitter._seen_calls = 0
 
         clock.advance(0.1)
-        emitter.on_exchange(Exchange("customer", boundary_text))
+        emitter.on_exchange(Exchange("agent", text_straddling_cut))
+
+        # Second turn: > 100 tool calls + multi-byte emoji text exceeding 32 KB.
+        world_calls.extend(many_calls)
         clock.advance(0.2)
         emitter.on_exchange(Exchange("agent", "🎉" * 4500))
         await emitter.drain()
+        await adapter.aflush_events()
 
-    asyncio.run(run())
+    asyncio.run(exercise())
 
-    assert len(emitted) == 2
+    records = [
+        rec["payload"]
+        for rec in transport.event_records
+        if rec["type"] == ob.OutboundEventType.SCENARIO_TURN.value
+    ]
+    assert len(records) == 2
 
-    caller_turn = emitted[0]
-    assert caller_turn["truncated"] is True
-    assert len(caller_turn["text"]) <= ob.SCENARIO_TURN_TEXT_MAX_CHARS
-    assert secret not in caller_turn["text"]
-    assert "sk_live_boundary" not in caller_turn["text"]
-    assert len(ob.canonical_bytes(caller_turn)) <= ob.EVENT_PAYLOAD_MAX_BYTES
-    ob.ScenarioTurnPayload.model_validate(caller_turn)
+    first_turn = records[0]
+    assert first_turn["truncated"] is True
+    assert len(first_turn["text"]) <= ob.SCENARIO_TURN_TEXT_MAX_CHARS
+    assert secret_prefix not in first_turn["text"]
+    assert "***" in first_turn["text"]
+    assert len(first_turn["tool_calls"]) == 1
+    result_preview = first_turn["tool_calls"][0]["result_preview"]
+    assert len(result_preview) <= ob.SCENARIO_TURN_TOOL_PREVIEW_MAX_CHARS
+    assert secret_prefix not in result_preview
+    assert "***" in result_preview
+    assert len(ob.canonical_bytes(first_turn)) <= ob.EVENT_PAYLOAD_MAX_BYTES
+    ob.ScenarioTurnPayload.model_validate(first_turn)
 
-    agent_turn = emitted[1]
-    assert agent_turn["truncated"] is True
-    assert len(agent_turn["participant"]) <= ob.SCENARIO_TURN_PARTICIPANT_MAX_CHARS
-    assert len(agent_turn["text"]) <= ob.SCENARIO_TURN_TEXT_MAX_CHARS
-    assert len(agent_turn["tool_calls"]) <= ob.SCENARIO_TURN_MAX_TOOL_CALLS
-    assert len(ob.canonical_bytes(agent_turn)) <= ob.EVENT_PAYLOAD_MAX_BYTES
-    ob.ScenarioTurnPayload.model_validate(agent_turn)
+    second_turn = records[1]
+    assert second_turn["truncated"] is True
+    assert len(second_turn["participant"]) <= ob.SCENARIO_TURN_PARTICIPANT_MAX_CHARS
+    assert len(second_turn["text"]) <= ob.SCENARIO_TURN_TEXT_MAX_CHARS
+    assert len(second_turn["tool_calls"]) <= ob.SCENARIO_TURN_MAX_TOOL_CALLS
+    assert len(ob.canonical_bytes(second_turn)) <= ob.EVENT_PAYLOAD_MAX_BYTES
+    ob.ScenarioTurnPayload.model_validate(second_turn)
+
+
+def test_emitter_caps_tool_calls_and_previews_before_redaction() -> None:
+    """F13: >100 tool calls and huge tool outputs are bounded before serialization/redaction."""
+    emitted: list[dict[str, Any]] = []
+
+    async def capture(payload: Mapping[str, Any]) -> None:
+        emitted.append(dict(payload))
+
+    huge_calls = [
+        Call(
+            name=f"tool_{index}",
+            arguments={"blob": "a" * 50_000},
+            result="r" * 50_000,
+            ok=True,
+        )
+        for index in range(120)
+    ]
+
+    async def exercise() -> None:
+        emitter = ChatTurnEmitter(
+            scenario_key="bound-work__t1",
+            emit=capture,
+            world_calls=huge_calls,
+        )
+        emitter._seen_calls = 0
+        emitter.on_exchange(Exchange("agent", "Done."))
+        await emitter.drain()
+
+    asyncio.run(exercise())
+
+    assert len(emitted) == 1
+    payload = emitted[0]
+    assert payload["truncated"] is True
+    assert len(payload["tool_calls"]) == ob.SCENARIO_TURN_MAX_TOOL_CALLS
+    for entry in payload["tool_calls"]:
+        assert len(entry["args_preview"]) <= chat_turns._RAW_PREVIEW_BOUND_CHARS
+        assert len(entry["result_preview"]) <= chat_turns._RAW_PREVIEW_BOUND_CHARS
+
+
+def test_hosted_chat_runner_cancels_actors_before_draining_turn_emitter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F12: actor cancellation/settle runs before slow turn_emitter.drain()."""
+    events: list[str] = []
+    drain_gate = asyncio.Event()
+
+    async def slow_emit(_payload: Mapping[str, Any]) -> None:
+        await drain_gate.wait()
+        events.append("turn_emitted")
+
+    class FakeDispatcher:
+        pre_run = False
+        briefs: dict[str, str] = {}
+
+        async def replay(self) -> None:
+            return None
+
+        async def run(self) -> None:
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                events.append("actor_cancelled")
+                raise
+
+        async def settle(self) -> None:
+            events.append("actor_settled")
+            # Release drain only AFTER actors are cancelled and settled; if drain ran before
+            # acting.cancel(), this test would time out / order would invert.
+            drain_gate.set()
+
+        def record(self) -> list[dict[str, Any]]:
+            return []
+
+    class FakeWrapper:
+        def __init__(self, **_kwargs: Any) -> None:
+            pass
+
+    async def fake_drive(
+        target: HostedChatTarget,
+        scenario: Any,
+        contract: Any,
+        bundle_dir: Path,
+        actors: Any = None,
+        on_exchange: Any = None,
+    ) -> Transcript:
+        del target, scenario, contract, bundle_dir, actors
+        assert on_exchange is not None
+        await asyncio.sleep(0)
+        ex = Exchange("customer", "Hello")
+        on_exchange(ex)
+        return Transcript(exchanges=[ex], ended=FINISHED)
+
+    from fi.alk.harness import actor_dispatch
+
+    monkeypatch.setattr(actor_dispatch, "build_dispatcher", lambda *_a, **_kw: FakeDispatcher())
+    monkeypatch.setattr(chat_call_runner, "HTTPAgentWrapper", FakeWrapper)
+    monkeypatch.setattr(chat_call_runner, "tool_world", lambda *_args: _ToolWorld())
+    monkeypatch.setattr(chat_call_runner, "_drive_conversation", fake_drive)
+
+    context = replace(_chat_context(tmp_path), scenario_turn=slow_emit)
+    outcome = asyncio.run(
+        HostedChatCallRunner(_Adapter(), context).run(
+            SimpleNamespace(scenario_key="actor-order__t1", source_scenario_key="one", scenario_id="ao-1"),
+            _http_runtime(),
+        )
+    )
+
+    assert outcome.turns == 1
+    assert events == ["actor_cancelled", "actor_settled", "turn_emitted"]
 
 
 def test_best_effort_error_isolation_never_aborts_chat_on_emit_clock_or_drain_failure(
@@ -583,7 +820,7 @@ def test_best_effort_error_isolation_never_aborts_chat_on_emit_clock_or_drain_fa
     monkeypatch.setattr(chat_call_runner, "tool_world", lambda *_args: _ToolWorld())
     monkeypatch.setattr(chat_call_runner, "_drive_conversation", fake_drive)
 
-    with caplog.at_level(logging.WARNING, logger="fi.alk.harness.chat_call_runner"):
+    with caplog.at_level(logging.WARNING, logger="fi.alk.harness.chat_turns"):
         outcome = asyncio.run(
             HostedChatCallRunner(_Adapter(), context).run(
                 SimpleNamespace(scenario_key="best-effort__t1", source_scenario_key="one", scenario_id="id-be"),
@@ -632,10 +869,77 @@ def test_best_effort_error_isolation_never_aborts_chat_on_emit_clock_or_drain_fa
     asyncio.run(test_broken_clock_and_hung_drain())
 
 
-def test_chat_worker_ipc_bridges_turns_pins_scenario_key_and_isolates_failures(
+def test_parent_turn_bridge_does_not_deadlock_constrained_default_executor(
+    tmp_path: Path,
+) -> None:
+    """F2: concurrent isolated turn serves never block default executor threads waiting on `to_thread`."""
+    transport = RecordingTransport()
+    adapter = _build_adapter(
+        tmp_path,
+        transport,
+        heartbeat_interval_seconds=None,
+        flush_interval_seconds=None,
+    )
+
+    async def exercise() -> list[dict[str, Any]]:
+        loop = asyncio.get_running_loop()
+        # Deliberately constrain the default executor to 2 threads while 8 trials serve concurrently.
+        executor = concurrent.futures.ThreadPoolExecutor(max_workers=2)
+        loop.set_default_executor(executor)
+        try:
+            bridges = [
+                chat_worker._ScenarioTurnBridge(
+                    adapter.scenario_turn, f"parallel-{index}", loop
+                )
+                for index in range(8)
+            ]
+
+            async def send_one(index: int, bridge: chat_worker._ScenarioTurnBridge) -> None:
+                req = {
+                    "op": "scenario_turn",
+                    "seq": 0,
+                    "payload": {
+                        "scenario_key": "ignored",
+                        "turn": 0,
+                        "role": "caller",
+                        "participant": "caller",
+                        "start_ms": 0,
+                        "end_ms": 10,
+                        "text": f"hello {index}",
+                        "truncated": False,
+                        "interrupted": False,
+                        "tool_calls": [],
+                        "handoff": None,
+                    },
+                }
+                # Runs `bridge.serve` via `asyncio.to_thread` just like `isolated_process._serve`.
+                reply = await asyncio.to_thread(bridge.serve, req)
+                assert reply == {"seq": 0}
+
+            await asyncio.gather(
+                *(send_one(index, bridge) for index, bridge in enumerate(bridges))
+            )
+            await asyncio.gather(*(bridge.drain() for bridge in bridges))
+            await adapter.aflush_events()
+            return list(transport.event_records)
+        finally:
+            executor.shutdown(wait=True)
+
+    records = asyncio.run(exercise())
+    keys = sorted(
+        rec["payload"]["scenario_key"]
+        for rec in records
+        if rec["type"] == ob.OutboundEventType.SCENARIO_TURN.value
+    )
+    assert keys == [f"parallel-{index}" for index in range(8)]
+
+
+def test_chat_worker_ipc_bridges_turns_pins_scenario_key_and_recovers_from_slow_parent(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # 1. Direct socketpair round-trip: pins scenario_key and ignores unknown ops.
+    """F2 + F3 + F14: pins scenario_key, recovers after ack timeout without latching, and
+    completes IsolatedChatCallRunner -> chat_worker.main even when parent scenario_turn is slow."""
+    # 1. Direct socketpair round-trip: pins scenario_key, ignores unknown ops, tolerates parent error.
     worker_end, harness_end = socket.socketpair()
     received: list[dict[str, Any]] = []
 
@@ -646,15 +950,14 @@ def test_chat_worker_ipc_bridges_turns_pins_scenario_key_and_isolates_failures(
 
     async def run_socketpair() -> None:
         loop = asyncio.get_running_loop()
-        serve = chat_worker._scenario_turn_server(parent_emit, "pinned-key__t1", loop)
-        assert serve is not None
+        bridge = chat_worker._ScenarioTurnBridge(parent_emit, "pinned-key__t1", loop)
         announcer = chat_worker._ChatTurnAnnouncer(worker_end.detach())
 
         def server_thread() -> None:
             try:
                 while True:
                     req = receive_message(harness_end, limit=MAX_CHANNEL_MESSAGE_BYTES)
-                    reply = serve(req)
+                    reply = bridge.serve(req)
                     send_message(harness_end, encode_message(reply))
             except (EOFError, OSError):
                 return
@@ -665,12 +968,13 @@ def test_chat_worker_ipc_bridges_turns_pins_scenario_key_and_isolates_failures(
             await announcer({"scenario_key": "spoofed-key", "turn": 0, "text": "hello"})
             await announcer({"scenario_key": "spoofed-key", "turn": 1, "text": "boom"})
             await announcer({"scenario_key": "spoofed-key", "turn": 2, "text": "after-boom"})
-            # Unknown op directly on server is ignored.
-            assert serve({"op": "other", "payload": {"turn": 99}}) == {}
+            # Unknown op directly on bridge is ignored.
+            assert bridge.serve({"op": "other", "seq": 9, "payload": {"turn": 99}}) == {"seq": 9}
         finally:
             announcer.close()
             harness_end.close()
             thread.join(timeout=2.0)
+            await bridge.drain()
 
     asyncio.run(run_socketpair())
     assert [(item["scenario_key"], item["turn"]) for item in received] == [
@@ -678,7 +982,50 @@ def test_chat_worker_ipc_bridges_turns_pins_scenario_key_and_isolates_failures(
         ("pinned-key__t1", 2),
     ]
 
-    # 2. Closed channel never fails chat_worker emission.
+    # 2. F3: Ack timeout on turn 0 does NOT latch channel broken; turns 0, 1, and 2 all arrive.
+    slow_worker, slow_parent = socket.socketpair()
+    slow_received: list[int] = []
+    release_first_ack = threading.Event()
+    first_req_seen = threading.Event()
+
+    async def run_slow_ack_recovery() -> None:
+        # Reduced timeout triggers a controlled ack timeout on turn 0 without blocking long.
+        announcer = chat_worker._ChatTurnAnnouncer(
+            slow_worker.detach(), timeout_seconds=0.02
+        )
+
+        def delayed_server() -> None:
+            try:
+                while True:
+                    req = receive_message(slow_parent, limit=MAX_CHANNEL_MESSAGE_BYTES)
+                    turn = int(req["payload"]["turn"])
+                    slow_received.append(turn)
+                    if turn == 0:
+                        first_req_seen.set()
+                        release_first_ack.wait(timeout=2.0)
+                    send_message(slow_parent, encode_message({"seq": req["seq"]}))
+            except (EOFError, OSError):
+                return
+
+        thread = threading.Thread(target=delayed_server, daemon=True)
+        thread.start()
+        try:
+            await announcer({"scenario_key": "s", "turn": 0})
+            assert first_req_seen.is_set()
+            assert announcer._broken is False
+            release_first_ack.set()
+            await announcer({"scenario_key": "s", "turn": 1})
+            await announcer({"scenario_key": "s", "turn": 2})
+            assert announcer._broken is False
+        finally:
+            announcer.close()
+            slow_parent.close()
+            thread.join(timeout=2.0)
+
+    asyncio.run(run_slow_ack_recovery())
+    assert slow_received == [0, 1, 2]
+
+    # 3. Closed channel never fails chat_worker emission.
     closed_worker, closed_parent = socket.socketpair()
     closed_parent.close()
     broken_announcer = chat_worker._ChatTurnAnnouncer(closed_worker.detach())
@@ -686,11 +1033,19 @@ def test_chat_worker_ipc_bridges_turns_pins_scenario_key_and_isolates_failures(
     assert broken_announcer._broken is True
     broken_announcer.close()
 
-    # 3. Full IsolatedChatCallRunner -> chat_worker.main -> HostedChatCallRunner via socketpair.
+    # 4. F14: Full IsolatedChatCallRunner -> chat_worker.main where parent `scenario_turn` is
+    # blocked past a reduced child timeout; later turns still arrive and main() returns cleanly.
     bridged: list[dict[str, Any]] = []
+    first_turn_blocked = asyncio.Event()
+    release_slow_parent = asyncio.Event()
 
-    async def capture_bridged(payload: Mapping[str, Any]) -> None:
+    async def slow_parent_capture(payload: Mapping[str, Any]) -> None:
+        if payload.get("turn") == 0:
+            first_turn_blocked.set()
+            await release_slow_parent.wait()
         bridged.append(dict(payload))
+
+    monkeypatch.setattr(chat_worker, "_CHAT_TURN_IPC_TIMEOUT_SECONDS", 0.02)
 
     async def in_process_worker_with_ipc(
         module: str,
@@ -732,6 +1087,7 @@ def test_chat_worker_ipc_bridges_turns_pins_scenario_key_and_isolates_failures(
             ):
                 await chat_worker.main()
         finally:
+            release_slow_parent.set()
             with contextlib.suppress(OSError):
                 parent_sock.shutdown(socket.SHUT_RDWR)
             parent_sock.close()
@@ -742,7 +1098,7 @@ def test_chat_worker_ipc_bridges_turns_pins_scenario_key_and_isolates_failures(
         def __init__(self, **_kwargs: Any) -> None:
             pass
 
-    async def two_turn_drive(
+    async def three_turn_drive(
         target: HostedChatTarget,
         scenario: Any,
         contract: Any,
@@ -755,17 +1111,21 @@ def test_chat_worker_ipc_bridges_turns_pins_scenario_key_and_isolates_failures(
         exchanges = [
             Exchange("customer", "Hi over IPC"),
             Exchange("agent", "Hello back over IPC"),
+            Exchange("customer", "Thanks!"),
         ]
-        for exchange in exchanges:
-            on_exchange(exchange)
+        on_exchange(exchanges[0])
+        await first_turn_blocked.wait()
+        # Parent scenario_turn is still blocked on turn 0 while worker emits turns 1 and 2.
+        on_exchange(exchanges[1])
+        on_exchange(exchanges[2])
         return Transcript(exchanges=exchanges, ended=FINISHED)
 
     monkeypatch.setattr(chat_call_runner, "HTTPAgentWrapper", FakeWrapper)
     monkeypatch.setattr(chat_call_runner, "tool_world", lambda *_args: _ToolWorld())
-    monkeypatch.setattr(chat_call_runner, "_drive_conversation", two_turn_drive)
+    monkeypatch.setattr(chat_call_runner, "_drive_conversation", three_turn_drive)
     monkeypatch.setattr(chat_worker, "run_json_worker", in_process_worker_with_ipc)
 
-    iso_context = replace(_chat_context(tmp_path), scenario_turn=capture_bridged)
+    iso_context = replace(_chat_context(tmp_path), scenario_turn=slow_parent_capture)
     outcome = asyncio.run(
         chat_worker.IsolatedChatCallRunner(_Adapter(), iso_context).run(
             SimpleNamespace(
@@ -777,10 +1137,14 @@ def test_chat_worker_ipc_bridges_turns_pins_scenario_key_and_isolates_failures(
         )
     )
 
-    assert outcome.turns == 2
-    assert [(item["scenario_key"], item["turn"], item["role"], item["text"]) for item in bridged] == [
+    assert outcome.turns == 3
+    assert [
+        (item["scenario_key"], item["turn"], item["role"], item["text"])
+        for item in bridged
+    ] == [
         ("isolated-chat__t1", 0, "caller", "Hi over IPC"),
         ("isolated-chat__t1", 1, "agent", "Hello back over IPC"),
+        ("isolated-chat__t1", 2, "caller", "Thanks!"),
     ]
     for item in bridged:
         ob.ScenarioTurnPayload.model_validate(item)
@@ -953,7 +1317,9 @@ def test_real_converse_loop_and_event_started_scenario_emit_turns_in_order(
             return None
 
     monkeypatch.setattr(conv, "Stage", FakeCustomerStage)
-    contract = AgentContract.model_validate({"agent": "refund-bot", "modality": "chat", "tools": []})
+    contract = AgentContract.model_validate(
+        {"agent": "refund-bot", "modality": "chat", "tools": []}
+    )
     scenario = ConversationScenario.model_validate(
         {"name": "refund-88", "instruction": "Ask for a refund on order 88", "max_turns": 4}
     )
@@ -979,7 +1345,10 @@ def test_real_converse_loop_and_event_started_scenario_emit_turns_in_order(
 
     transcript = asyncio.run(run_normal())
     assert transcript.ended == FINISHED
-    assert [(item["turn"], item["role"], item["participant"], item["text"]) for item in emitted] == [
+    assert [
+        (item["turn"], item["role"], item["participant"], item["text"])
+        for item in emitted
+    ] == [
         (0, "caller", "caller", "Hi, I need a refund for order 88."),
         (1, "agent", "refund-bot", "Refund for order 88 has been processed."),
         (2, "caller", "caller", "Great, thank you!"),
@@ -1191,7 +1560,10 @@ def test_hosted_entrypoint_run_job_wires_scenario_turn_onto_call_runner_context(
         if record["type"] == ob.OutboundEventType.SCENARIO_TURN.value
     ]
     assert len(turn_payloads) == 2
-    assert [(item["scenario_key"], item["turn"], item["role"], item["text"]) for item in turn_payloads] == [
+    assert [
+        (item["scenario_key"], item["turn"], item["role"], item["text"])
+        for item in turn_payloads
+    ] == [
         ("chat-0", 0, "caller", "Hello from run_job"),
         ("chat-0", 1, "agent", "Hi back from run_job"),
     ]

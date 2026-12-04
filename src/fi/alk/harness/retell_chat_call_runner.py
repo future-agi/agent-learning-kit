@@ -34,7 +34,6 @@ from .call_runner import (
     graded_calls,
 )
 from .chat_call_runner import (
-    ChatTurnEmitter,
     HostedChatTarget,
     _check_text_usage,
     _conversation_scenario,
@@ -47,6 +46,7 @@ from .chat_call_runner import (
     tool_world,
     _within_stop_bound,
 )
+from .chat_turns import create_chat_turn_emitter
 from .contract import AgentContract
 from .hosted_scheduler import CallAborted, CallCancelled, CallOutcome, Scenario, World
 from .run.conversation import Transcript
@@ -402,19 +402,11 @@ class RetellChatCallRunner:
         started = datetime.now(timezone.utc)
         transcript: Transcript | None = None
         failure: CallAborted | None = None
-        turn_emitter = (
-            ChatTurnEmitter(
-                scenario_key=scenario.scenario_key,
-                emit=self._context.scenario_turn,
-                agent_name=(self._contract.agent or "").strip() or "agent",
-                secret_values=tuple(
-                    self._context.target_provider_secret_values.values()
-                ),
-                world_calls=getattr(target_world, "calls", None),
-                monotonic_clock=self._context.monotonic_clock,
-            )
-            if self._context.scenario_turn is not None
-            else None
+        turn_emitter = create_chat_turn_emitter(
+            self._context,
+            scenario_key=scenario.scenario_key,
+            agent_name=(self._contract.agent or "").strip() or "agent",
+            world_calls=getattr(target_world, "calls", None),
         )
         try:
             transcript = await _drive_conversation(
@@ -449,10 +441,10 @@ class RetellChatCallRunner:
             sealing.set()
             try:
                 try:
+                    await _within_stop_bound(self._context.stop_requested, wrapper.aclose())
+                finally:
                     if turn_emitter is not None:
                         await turn_emitter.drain()
-                finally:
-                    await _within_stop_bound(self._context.stop_requested, wrapper.aclose())
             finally:
                 await _record_text_usage(
                     self._context.usage_reporter,
