@@ -36,7 +36,9 @@ from .contract import AgentContract
 from .privilege import IsolationMode, isolation_mode
 from .hosted_scheduler import WORKER_LIMITS_NOT_ENFORCED, CallAborted, CallCancelled, CallOutcome, Scenario, World
 from .chat_turns import ChatTurnEmitter, create_chat_turn_emitter
+from .bundle_v2 import EvidenceSeam
 from .outbound import ArtifactKind, format_rfc3339_millis
+from .releases import MCP_CLIENT, WORLD_MCP_CAPABILITY
 from .process_runtime import EnvironmentRuntime
 from .run.conversation import ChatActors, Exchange, TargetConversationEnded, Transcript, converse
 from .scenario import Scenario as ConversationScenario
@@ -1275,6 +1277,11 @@ class HostedChatCallRunner:
                 if dispatcher.pre_run:
                     await asyncio.to_thread(self._records.rebase, id(runtime), records_dsn)
                 acting = asyncio.create_task(dispatcher.run())
+            enable_db_trace = (
+                self._context.job.agent.connector == MCP_CLIENT
+                or WORLD_MCP_CAPABILITY in runtime.endpoints
+                or self._context.evidence_seam is EvidenceSeam.TOOL_TRACE
+            )
             turn_emitter = create_chat_turn_emitter(
                 self._context,
                 scenario_key=scenario.scenario_key,
@@ -1283,7 +1290,13 @@ class HostedChatCallRunner:
                 extra_secret_values=tuple(
                     getattr(runtime, "_local_auth_values", {}).values()
                 ),
+                runtime=runtime,
+                worker_names=contract_worker_names(self._context.bundle_dir),
+                enable_db_trace=enable_db_trace,
+                db_trace_min_at=started.timestamp(),
             )
+            if turn_emitter is not None:
+                turn_emitter.start_trace_polling()
             transcript = await _drive_conversation(
                 target,
                 conversation_scenario,

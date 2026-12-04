@@ -17,8 +17,11 @@ carry state into the next scenario.
 from __future__ import annotations
 
 import contextlib
+import json
+import logging
 import os
-from collections.abc import AsyncIterator
+import time
+from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from typing import Any
 
@@ -47,7 +50,24 @@ class _Endpoint:
         await self._manager.handle_request(scope, receive, send)
 
 
-def build_app(world: WorldTools) -> Starlette:
+logger = logging.getLogger(__name__)
+
+
+def _append_mcp_trace(trace_path: Path, record: dict[str, Any]) -> None:
+    try:
+        trace_path.parent.mkdir(parents=True, exist_ok=True)
+        with trace_path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(record, sort_keys=True, default=str) + "\n")
+    except OSError as exc:
+        logger.debug("world_mcp_trace_append_failed: %s", type(exc).__name__)
+
+
+def build_app(
+    world: WorldTools,
+    *,
+    trace_path: Path | None = None,
+    on_tool_call: Callable[[dict[str, Any]], None] | None = None,
+) -> Starlette:
     server: Server[Any, Any] = Server("world")
 
     @server.list_tools()
@@ -65,8 +85,29 @@ def build_app(world: WorldTools) -> Starlette:
     # the refusal is answered by the environment and recorded like any other call.
     @server.call_tool(validate_input=False)
     async def call_tool(name: str, arguments: dict[str, Any]) -> types.CallToolResult:
+        started_at = time.time()
+        started_mono = time.monotonic()
         outcome = await anyio.to_thread.run_sync(lambda: world.call(name, arguments))
+        ended_at = time.time()
+        latency_ms = max(0, int(round((time.monotonic() - started_mono) * 1000.0)))
         ok = outcome.status == "ok"
+        if trace_path is not None or on_tool_call is not None:
+            record = {
+                "name": name,
+                "arguments": arguments,
+                "output": outcome.content if ok else None,
+                "error": None if ok else (outcome.error or outcome.status),
+                "is_error": not ok,
+                "at": started_at,
+                "ended_at": ended_at,
+                "latency_ms": latency_ms,
+                "source": "mcp",
+            }
+            if trace_path is not None:
+                await anyio.to_thread.run_sync(_append_mcp_trace, trace_path, record)
+            if on_tool_call is not None:
+                with contextlib.suppress(Exception):
+                    on_tool_call(record)
         return types.CallToolResult(
             content=[
                 types.TextContent(
@@ -118,8 +159,10 @@ def main() -> None:
             load_servers(here), os.environ.get("WORLD_READER_DATABASE_URL"), cwd=here
         ),
     )
+    raw_trace = os.environ.get("HARNESS_TOOL_TRACE", "").strip()
+    trace_path = Path(raw_trace) if raw_trace else None
     uvicorn.run(
-        build_app(world),
+        build_app(world, trace_path=trace_path),
         host="0.0.0.0",  # the world's own port, reached from inside the sandbox
         port=int(os.environ["PORT"]),
         log_level="warning",

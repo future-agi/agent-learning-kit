@@ -407,7 +407,12 @@ class RetellChatCallRunner:
             scenario_key=scenario.scenario_key,
             agent_name=(self._contract.agent or "").strip() or "agent",
             world_calls=getattr(target_world, "calls", None),
+            runtime=runtime,
+            enable_db_trace=traced,
+            db_trace_min_at=started.timestamp(),
         )
+        if turn_emitter is not None:
+            turn_emitter.start_trace_polling()
         try:
             transcript = await _drive_conversation(
                 target,

@@ -152,6 +152,7 @@ from .simulator_voice import (
     voice_providers,
 )
 from . import tool_evidence as evidence
+from .tool_trace_stream import CompositeToolTraceTailer, VoiceTurnTraceCoordinator
 from .world.errors import WorldUnavailable
 from . import request_binding
 from .world.runtime import (
@@ -541,8 +542,6 @@ class CallRunnerContext:
     # Tells the platform the provider's id for a call the moment it is placed (scenario key, provider call id), so a
     # stop can check that call by id. None sends nothing.
     call_connected: Callable[[str, str], Awaitable[None]] | None = None
-    # Best-effort per-turn live telemetry spooled for <= 2 s periodic flush. None sends nothing.
-    scenario_turn: Callable[[Mapping[str, Any]], Awaitable[None]] | None = None
     # Under per-user isolation, where the conversation's tool calls run: a handler child's
     # socket. None runs them in this process, as with one fixed user.
     handler_channel: "HandlerChannel | None" = None
@@ -5014,6 +5013,25 @@ class CallRunnerImpl:
         outer_timeout = run_seconds + _OUTER_WAIT_FOR_PAD_SECONDS
         # What the person is told about how this trial's worker deadlines were held, set when the trial starts.
         deadline_notices: list[dict[str, Any]] = []
+        voice_trace_coordinator: VoiceTurnTraceCoordinator | None = None
+        if self._context.scenario_turn is not None:
+            voice_trace_tailer = CompositeToolTraceTailer.from_runtime(
+                runtime,
+                agent_name=agent_name or "agent",
+                worker_names=contract_worker_names(self._context.bundle_dir),
+                enable_db_trace=(
+                    self._context.evidence_seam is EvidenceSeam.TOOL_TRACE
+                    and _find_postgres_endpoint(runtime) is not None
+                ),
+                db_min_at=started_at.timestamp(),
+            )
+            voice_trace_coordinator = VoiceTurnTraceCoordinator(
+                scenario_key=scenario.scenario_key,
+                emit=self._context.scenario_turn,
+                trace_tailer=voice_trace_tailer,
+                secret_values=tuple(self._context.target_provider_secret_values.values()),
+                monotonic_clock=self._context.monotonic_clock,
+            )
 
         async def place() -> SimulationReport:
             if self._place_call is not None:
@@ -5037,7 +5055,11 @@ class CallRunnerImpl:
                     self._context.call_connected,
                     scenario.scenario_key,
                     asyncio.get_running_loop(),
-                    scenario_turn=self._context.scenario_turn,
+                    scenario_turn=(
+                        voice_trace_coordinator.on_voice_turn
+                        if voice_trace_coordinator is not None
+                        else self._context.scenario_turn
+                    ),
                 ),
             )
             return SimulationReport.model_validate(result)
@@ -5092,6 +5114,8 @@ class CallRunnerImpl:
                 if isinstance(actors.read_log, _ActionLog):
                     await asyncio.to_thread(actors.read_log.close)
 
+        if voice_trace_coordinator is not None:
+            voice_trace_coordinator.start_polling()
         try:
             report = await asyncio.wait_for(place_with_actors(), timeout=outer_timeout)
         except asyncio.CancelledError:
@@ -5115,6 +5139,11 @@ class CallRunnerImpl:
                 f"voice_call_runner_crashed: {type(exc).__name__}: {exc}",
                 partial=self._timing_only_outcome(started_at),
             ) from exc
+        finally:
+            if voice_trace_coordinator is not None:
+                await voice_trace_coordinator.stop_and_drain(
+                    skip_final_poll=self._context.stop_requested()
+                )
 
         # The call ended with the engine's report: what follows reads and delivers it, and a stop no longer cuts that.
         call_sealed()

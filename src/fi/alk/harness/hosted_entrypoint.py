@@ -1269,18 +1269,20 @@ def _build_scenario_turn_payload(
         else max(resolved_start_ms, _coerce_non_negative_int(end_ms, default=resolved_start_ms))
     )
 
+    del extra_secret_values  # full declared-secret redaction runs uncut in _prepare_scenario_turn_payload / build_event_record
+    was_truncated = bool(truncated)
+    bounded_calls = tuple(tool_calls or ())
+    if len(bounded_calls) > ob.SCENARIO_TURN_MAX_TOOL_CALLS:
+        was_truncated = True
+        bounded_calls = bounded_calls[: ob.SCENARIO_TURN_MAX_TOOL_CALLS]
     normalized_tool_calls: list[dict[str, Any]] = []
-    for index, raw_call in enumerate(tool_calls or (), start=1):
+    for index, raw_call in enumerate(bounded_calls, start=1):
         if not isinstance(raw_call, Mapping):
             continue
-        raw_id = ob.redact_outbound_text(
-            str(raw_call.get("id") or ""), extra_secret_values
-        ).strip()
-        tool_id = (raw_id or f"tool-{index}")[:128]
-        raw_name = ob.redact_outbound_text(
-            str(raw_call.get("name") or ""), extra_secret_values
-        ).strip()
-        tool_name = (raw_name or "unknown_tool")[:255]
+        raw_id = str(raw_call.get("id") or "").strip()
+        tool_id = raw_id or f"tool-{index}"
+        raw_name = str(raw_call.get("name") or "").strip()
+        tool_name = raw_name or "unknown_tool"
         raw_status = raw_call.get("status")
         status_text = (
             raw_status.value
@@ -1308,16 +1310,12 @@ def _build_scenario_turn_payload(
 
     normalized_handoff: dict[str, str] | None = None
     if isinstance(handoff, Mapping):
-        from_participant = ob.redact_outbound_text(
-            str(handoff.get("from") or ""), extra_secret_values
-        ).strip()
-        to_participant = ob.redact_outbound_text(
-            str(handoff.get("to") or ""), extra_secret_values
-        ).strip()
+        from_participant = str(handoff.get("from") or "").strip()
+        to_participant = str(handoff.get("to") or "").strip()
         if from_participant and to_participant:
             normalized_handoff = {
-                "from": from_participant[: ob.SCENARIO_TURN_PARTICIPANT_MAX_CHARS],
-                "to": to_participant[: ob.SCENARIO_TURN_PARTICIPANT_MAX_CHARS],
+                "from": from_participant,
+                "to": to_participant,
             }
 
     return {
@@ -1328,7 +1326,7 @@ def _build_scenario_turn_payload(
         "start_ms": resolved_start_ms,
         "end_ms": resolved_end_ms,
         "text": "" if text is None else str(text),
-        "truncated": bool(truncated),
+        "truncated": was_truncated,
         "interrupted": bool(interrupted),
         "tool_calls": normalized_tool_calls,
         "handoff": normalized_handoff,
@@ -2246,14 +2244,20 @@ class OutboundAdapter:
                 updated = dict(entry)
                 if isinstance(updated.get("id"), str):
                     cleaned_id = scrub_and_bound(
-                        updated["id"], 128 + 256, track_truncation=False
+                        updated["id"], 128 + 256, track_truncation=True
                     )
-                    updated["id"] = ob.redact_outbound_text(cleaned_id)[:128] or "call"
+                    redacted_id = ob.redact_outbound_text(cleaned_id)
+                    if len(redacted_id) > ob.SCENARIO_TURN_TOOL_ID_MAX_CHARS:
+                        was_truncated = True
+                    updated["id"] = redacted_id[: ob.SCENARIO_TURN_TOOL_ID_MAX_CHARS] or "call"
                 if isinstance(updated.get("name"), str):
                     cleaned_name = scrub_and_bound(
-                        updated["name"], 255 + 256, track_truncation=False
+                        updated["name"], 255 + 256, track_truncation=True
                     )
-                    updated["name"] = ob.redact_outbound_text(cleaned_name)[:255] or "tool"
+                    redacted_name = ob.redact_outbound_text(cleaned_name)
+                    if len(redacted_name) > ob.SCENARIO_TURN_TOOL_NAME_MAX_CHARS:
+                        was_truncated = True
+                    updated["name"] = redacted_name[: ob.SCENARIO_TURN_TOOL_NAME_MAX_CHARS] or "tool"
                 for key in ("args_preview", "result_preview"):
                     updated[key] = scrub_and_bound(
                         updated.get(key), preview_bound, track_truncation=True
@@ -2266,12 +2270,13 @@ class OutboundAdapter:
             for key in ("from", "to"):
                 if isinstance(updated_handoff.get(key), str):
                     cleaned_party = scrub_and_bound(
-                        updated_handoff[key], participant_bound, track_truncation=False
+                        updated_handoff[key], participant_bound, track_truncation=True
                     )
+                    redacted_party = ob.redact_outbound_text(cleaned_party)
+                    if len(redacted_party) > ob.SCENARIO_TURN_PARTICIPANT_MAX_CHARS:
+                        was_truncated = True
                     updated_handoff[key] = (
-                        ob.redact_outbound_text(cleaned_party)[
-                            : ob.SCENARIO_TURN_PARTICIPANT_MAX_CHARS
-                        ]
+                        redacted_party[: ob.SCENARIO_TURN_PARTICIPANT_MAX_CHARS]
                         or "unknown"
                     )
             result["handoff"] = updated_handoff
