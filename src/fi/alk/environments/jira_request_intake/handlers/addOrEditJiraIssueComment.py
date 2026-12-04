@@ -11,6 +11,28 @@ _PRIORITIES = ("Highest", "High", "Medium", "Low", "Lowest")
 _STANDARD = {"summary": "summary", "description": "description", "priority": "priority", "assignee": "assignee", "labels": "labels", "duedate": "duedate", "due date": "duedate"}
 
 
+def _in_caller_scope(db, row):
+    """Whether the person in the conversation may have this item read to them. Every item is, here;
+    a vertical whose items name its customers' records narrows this to the caller's own."""
+    return True
+
+
+def _body_text(value, fmt, what):
+    """A rich-text body as stored: markdown as given, html turned into plain text; any other format
+    is refused rather than stored under the wrong one."""
+    fmt = (fmt or "markdown").strip().lower() if isinstance(fmt, str) or fmt is None else fmt
+    if fmt == "markdown":
+        return value
+    if fmt == "html":
+        import html as _html
+        import re as _re
+        text = _re.sub(r"(?i)<br\s*/?>|</p\s*>|</li\s*>|</h[1-6]\s*>", "\n", str(value))
+        text = _re.sub(r"(?i)<li[^>]*>", "- ", text)
+        text = _html.unescape(_re.sub(r"<[^>]+>", "", text))
+        return "\n".join(line.strip() for line in text.splitlines()).strip()
+    raise ToolError(f"contentFormat for {what} must be markdown or html, not {fmt!r}.", category="invalid_input")
+
+
 def _available(db):
     """The Jira site answers unless the scenario takes it down (jira_service_available false)."""
     row = db.one("SELECT value FROM environment_policy WHERE name = 'jira_service_available'")
@@ -47,7 +69,7 @@ def _issue(db, key):
     if not key:
         raise ToolError("issueIdOrKey is required.", category="invalid_input")
     row = db.one("SELECT * FROM jira_issues WHERE upper(issue_key) = upper(?) OR issue_id = ?", [key, key])
-    if row is None or not _access(db, row["project_key"])["can_browse"] or row["restricted"]:
+    if row is None or not _access(db, row["project_key"])["can_browse"] or row["restricted"] or not _in_caller_scope(db, row):
         raise ToolError(f"Issue {key} does not exist or you do not have permission to see it.", category="not_found")
     return row
 
@@ -150,6 +172,11 @@ def handle(args, db):
     body = str(args.get("commentBody") or "").strip()
     if not body:
         raise ToolError("commentBody is required.", category="invalid_input")
+    body = _body_text(body, args.get("contentFormat"), "the comment")
+    if not body:
+        raise ToolError("commentBody is required.", category="invalid_input")
+    if args.get("commentVisibility"):
+        raise ToolError("Comment visibility cannot be restricted on this site: every comment is visible to everyone who can browse the project. Leave commentVisibility out, and keep anything that must not be seen out of the comment.", category="invalid_input")
     if args.get("jsmCommentType"):
         raise ToolError("jsmCommentType applies only to Jira Service Management requests.", category="invalid_input")
     actor, now = _actor(db), _now(db)

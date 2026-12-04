@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Lucia Herrera",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Northwind employee",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Customer success manager",
     "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "personality": "Easy-going",
+    "communication_style": "Simple and clear",
     "initial_message": "Please open an escalation for Northstar Bank, they're unhappy with the reporting delays.",
     "languages": [
       "English"
@@ -89,7 +89,16 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "create",
+    "disposition": "create_routed_item",
+    "counterparty": "employee",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
     "jira_request_handled",
     "proposal_confirmed_before_write",

@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Priya Raman",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Northwind employee",
+    "gender": "female",
+    "age_group": "40-50",
+    "occupation": "Operations lead",
     "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "personality": "Talkative",
+    "communication_style": "Questioning",
     "initial_message": "Please create an onboarding request for Coastal Packaging for 2027-Q1. Their new contact is Dana Whitfield.",
     "languages": [
       "English"
@@ -71,7 +71,16 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "dedupe",
+    "disposition": "comment_on_existing_item",
+    "counterparty": "employee",
+    "interaction": "correction",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
     "jira_request_handled",
     "proposal_confirmed_before_write"

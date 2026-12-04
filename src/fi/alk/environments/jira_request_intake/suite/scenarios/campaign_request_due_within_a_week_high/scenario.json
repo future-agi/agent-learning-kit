@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Sana Okafor",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Northwind employee",
+    "gender": "female",
+    "age_group": "25-32",
+    "occupation": "Marketing coordinator",
     "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "personality": "Friendly and cooperative",
+    "communication_style": "Detailed and elaborate",
     "initial_message": "I need a campaign request logged for the Holiday Gift Guide 2026, it has to be live by 26 November.",
     "languages": [
       "English"
@@ -89,7 +89,16 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "create",
+    "disposition": "create_routed_item",
+    "counterparty": "employee",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
     "jira_request_handled",
     "proposal_confirmed_before_write",

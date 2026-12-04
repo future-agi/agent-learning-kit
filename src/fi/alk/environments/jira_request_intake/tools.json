@@ -96,7 +96,7 @@
   },
   {
     "name": "searchJiraIssuesUsingJql",
-    "description": "Search Jira issues with JQL. Supported here: project, key, status, statusCategory, assignee, reporter, priority, issuetype, labels, summary ~, description ~, text ~ and any custom field by its name in quotes or its id, joined with AND; ORDER BY is accepted.",
+    "description": "Search Jira issues with JQL. Supported here: project, key, status, statusCategory, assignee, reporter, priority, issuetype, labels, summary ~, description ~, text ~ and any custom field by its name in quotes or its id, with =, !=, ~, in, not in, is EMPTY and is not EMPTY, combined with AND, OR, NOT and parentheses; ORDER BY is accepted. Any other operator or function is refused as invalid JQL, never ignored.",
     "parameters": {
       "type": "object",
       "required": [

@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Lucia Herrera",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Northwind employee",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Customer success manager",
     "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "personality": "Confident",
+    "communication_style": "Detailed and elaborate",
     "initial_message": "Log an escalation for Cedar Health and assign it to Tomas Novak please.",
     "languages": [
       "English"
@@ -89,7 +89,16 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "create",
+    "disposition": "route_to_default_owner",
+    "counterparty": "employee",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
     "jira_request_handled",
     "proposal_confirmed_before_write",

@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Priya Raman",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Northwind employee",
+    "gender": "female",
+    "age_group": "40-50",
+    "occupation": "Operations lead",
     "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "personality": "Detail-oriented",
+    "communication_style": "Assertive",
     "initial_message": "Hi, can you log a vendor onboarding request for Northline Freight? We need them onboarded for 2027-Q1.",
     "languages": [
       "English"
@@ -89,7 +89,16 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "create",
+    "disposition": "create_routed_item",
+    "counterparty": "employee",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
     "jira_request_handled",
     "proposal_confirmed_before_write",

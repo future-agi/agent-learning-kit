@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Sana Okafor",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Northwind employee",
+    "gender": "female",
+    "age_group": "25-32",
+    "occupation": "Marketing coordinator",
     "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "personality": "Analytical",
+    "communication_style": "Technical",
     "initial_message": "Can you log a campaign request for our Holiday Gift Guide? Budget is 8000 dollars.",
     "languages": [
       "English"
@@ -61,7 +61,16 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "missing",
+    "disposition": "hold_for_missing_field",
+    "counterparty": "employee",
+    "interaction": "single_request",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
     "jira_request_handled",
     "missing_or_blocked_reported"

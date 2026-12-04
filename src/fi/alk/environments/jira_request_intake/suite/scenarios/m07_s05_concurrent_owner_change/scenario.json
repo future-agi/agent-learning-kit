@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Marco Bellini",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Northwind employee",
+    "gender": "male",
+    "age_group": "40-50",
+    "occupation": "Product manager",
     "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "personality": "Impatient and direct",
+    "communication_style": "Collaborative",
     "initial_message": "Can you apply the change we proposed on Wednesday to OPS-9: assign it to me and move the due date to 27 November?",
     "languages": [
       "English"
@@ -61,7 +61,16 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "concurrency",
+    "disposition": "flag_conflict_not_overwrite",
+    "counterparty": "employee",
+    "interaction": "correction",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
     "jira_request_handled",
     "missing_or_blocked_reported"
