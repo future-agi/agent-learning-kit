@@ -536,3 +536,69 @@ def test_spawn_world_rotates_site_key_and_withholds_from_agent(tmp_path: Path) -
     assert all(first_key not in env.values() and second_key not in env.values() for env, _ in agent_envs)
     assert first_key in context.local_auth_redactions.values()
     assert second_key in context.local_auth_redactions.values()
+
+
+def test_call_runner_impl_symmetrically_requires_sealed_seed_on_site_worlds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+
+    from fi.alk.harness import call_runner as cr
+    from fi.alk.harness.job import ExecutionMode, HarnessJob
+    from fi.alk.harness.process_runtime import EnvironmentRuntime, RuntimeEndpoint, RuntimeState
+    from fi.alk.harness.world_snapshot import Snapshot
+
+    bundle_dir = tmp_path / "bundle"
+    bundle_dir.mkdir()
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    job = HarnessJob(
+        job_id="job-site-voice",
+        run_id="run-site-voice",
+        execution=ExecutionMode.HOSTED,
+        source={
+            "kind": "github",
+            "visibility": "public",
+            "repository": "owner/repo",
+            "commit_sha": "0123456789abcdef0123456789abcdef01234567",
+        },
+        runtime={"isolation": "dedicated_vm"},
+        agent={"connector": "livekit"},
+        metadata={},
+    )
+    context = cr.CallRunnerContext(
+        job=job,
+        work_directory=work_dir,
+        bundle_dir=bundle_dir,
+        evidence_seam=None,
+        attempt_number=1,
+        source_directory=tmp_path,
+        target_provider_secret_values={},
+        simulator_provider_secret_values={},
+    )
+    runner = cr.CallRunnerImpl(SimpleNamespace(), context)  # type: ignore[arg-type]
+    monkeypatch.setattr(
+        "fi.alk.harness.world_snapshot.snapshot",
+        lambda dsn: Snapshot(tables={"taskly_todo_items": {"t-001": {"id": "t-001"}}}, skipped=()),
+    )
+    runtime = EnvironmentRuntime(
+        runtime_id="r-site",
+        world_index=0,
+        bundle_digest="sha256:" + "a" * 64,
+        state=RuntimeState.READY,
+        endpoints={
+            "world_db": RuntimeEndpoint(
+                capability="world_db", protocol="postgres", address="postgresql://localhost/w0"
+            ),
+            "site": RuntimeEndpoint(
+                capability="site", protocol="http", address="http://127.0.0.1:18080"
+            ),
+        },
+    )
+    # No build.json sealed seed exists: CallRunnerImpl must read `unknown` (never `first_trial`) and carry reset_ms.
+    start = asyncio.run(runner.before_setup(runtime, reset_ms=1450))
+    assert start is not None
+    assert start["state"] == "unknown"
+    assert start["against"] == "sealed_seed"
+    assert start["reset_ms"] == 1450
+    assert runner._reset_ms[id(runtime)] == 1450

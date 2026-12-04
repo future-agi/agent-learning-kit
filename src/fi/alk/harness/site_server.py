@@ -35,18 +35,21 @@ from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from fi.alk.harness.releases import SITE_KEY_HEADER
 from fi.alk.harness.world_tools import WorldTools, attach_servers, load_handlers
 
 logger = logging.getLogger(__name__)
 
 HEALTH_PATH = "/healthz"
 SITE_DIRECTORY = "site"
-SITE_KEY_HEADER = "x-alk-site-key"
 SITE_DIRECT_ACCESS = "site_direct_access"
 DIRECT_ACCESS_MESSAGE = "Direct access to the simulated site is refused."
 CSP_HEADER = "default-src 'self'"
 CACHE_CONTROL_HEADER = "no-store"
 NOSNIFF_HEADER = "nosniff"
+MAX_API_BODY_BYTES = 1024 * 1024
+_MAX_STATIC_PATH_BYTES = 1024
+_MAX_PATH_SEGMENT_BYTES = 255
 
 _CONTENT_TYPES: dict[str, str] = {
     ".html": "text/html; charset=utf-8",
@@ -83,12 +86,16 @@ def record_direct_access(
     always still receives 403.
     """
     try:
-        with psycopg.connect(database_url, autocommit=True, connect_timeout=5) as connection:
+        with psycopg.connect(
+            database_url, autocommit=True, connect_timeout=5
+        ) as connection:
             cursor = connection.execute("SELECT * FROM _alk_tool_trace LIMIT 0")
             logged = {col.name for col in cursor.description or ()}
             row: dict[str, Any] = {
                 "name": name,
-                "arguments": json.dumps({"method": method, "path": path}, sort_keys=True),
+                "arguments": json.dumps(
+                    {"method": method, "path": path}, sort_keys=True
+                ),
                 "result": json.dumps(None),
                 "ok": False,
                 "error": DIRECT_ACCESS_MESSAGE,
@@ -141,7 +148,9 @@ class _SecurityHeadersMiddleware:
                 ]
                 headers.append((b"content-security-policy", CSP_HEADER.encode("ascii")))
                 headers.append((b"cache-control", CACHE_CONTROL_HEADER.encode("ascii")))
-                headers.append((b"x-content-type-options", NOSNIFF_HEADER.encode("ascii")))
+                headers.append(
+                    (b"x-content-type-options", NOSNIFF_HEADER.encode("ascii"))
+                )
                 message = {**message, "headers": headers}
             await send(message)
 
@@ -156,8 +165,22 @@ def _media_type(path: Path) -> str:
     return guessed or "application/octet-stream"
 
 
+def _is_valid_static_path(raw_path: str) -> bool:
+    """Reject NUL bytes and overlong paths/segments before touching the filesystem."""
+    if "\x00" in raw_path:
+        return False
+    if len(raw_path.encode("utf-8")) > _MAX_STATIC_PATH_BYTES:
+        return False
+    return all(
+        len(segment.encode("utf-8")) <= _MAX_PATH_SEGMENT_BYTES
+        for segment in raw_path.split("/")
+    )
+
+
 def _resolve_static_file(site_root: Path, raw_path: str) -> Path | None:
     """Resolve `raw_path` under `site_root`, falling back to `index.html` for page routes."""
+    if "\x00" in raw_path:
+        return None
     rel = raw_path.lstrip("/")
     if not rel:
         index = site_root / "index.html"
@@ -165,23 +188,47 @@ def _resolve_static_file(site_root: Path, raw_path: str) -> Path | None:
     rel_path = Path(rel)
     if rel_path.is_absolute() or ".." in rel_path.parts:
         return None
-    candidate = (site_root / rel_path).resolve()
     try:
+        candidate = (site_root / rel_path).resolve()
         candidate.relative_to(site_root)
-    except ValueError:
+        is_file = candidate.is_file()
+        is_dir = False if is_file else candidate.is_dir()
+    except (OSError, ValueError):
         return None
-    if candidate.is_file():
+    if is_file:
         return candidate
-    if candidate.is_dir():
+    if is_dir:
         nested_index = candidate / "index.html"
-        if nested_index.is_file():
-            return nested_index
+        try:
+            if nested_index.is_file():
+                return nested_index
+        except OSError:
+            return None
         return None
     # A missing static asset with an extension fails 404 rather than serving HTML as JS/CSS.
     if rel_path.suffix:
         return None
     index = site_root / "index.html"
     return index if index.is_file() else None
+
+
+async def _read_bounded_body(request: Request, limit: int) -> bytes | None:
+    """Read up to `limit` bytes from `request`; return None if the body exceeds `limit`."""
+    content_length = request.headers.get("content-length")
+    if content_length is not None:
+        try:
+            if int(content_length.strip()) > limit:
+                return None
+        except ValueError:
+            pass
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in request.stream():
+        total += len(chunk)
+        if total > limit:
+            return None
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 def _direct_access_name(path: str) -> str:
@@ -234,13 +281,21 @@ def build_app(
         if denied is not None:
             return denied
         tool = str(request.path_params.get("tool") or "").strip()
-        raw = await request.body()
+        raw = await _read_bounded_body(request, MAX_API_BODY_BYTES)
+        if raw is None:
+            return JSONResponse(
+                {
+                    "ok": False,
+                    "error": "Request body exceeds the maximum allowed size.",
+                },
+                status_code=413,
+            )
         if not raw or not raw.strip():
             arguments: Any = {}
         else:
             try:
                 arguments = json.loads(raw)
-            except ValueError:
+            except (UnicodeDecodeError, ValueError, RecursionError):
                 return JSONResponse(
                     {"ok": False, "error": "Request body must be valid JSON."},
                     status_code=400,
@@ -273,6 +328,11 @@ def build_app(
             return JSONResponse(
                 {"ok": False, "error": "Method not allowed."},
                 status_code=405,
+            )
+        if not _is_valid_static_path(rel):
+            return JSONResponse(
+                {"ok": False, "error": "Invalid request path."},
+                status_code=400,
             )
         target = _resolve_static_file(site_root, rel)
         if target is None:

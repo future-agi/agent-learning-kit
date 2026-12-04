@@ -109,6 +109,7 @@ from .browser_runtime import (
     close_browsers,
     contract_needs_browser,
     read_browser_allowed_sites,
+    read_simulated_sites,
     stop_browser,
     world_browser_environment,
 )
@@ -5415,9 +5416,13 @@ class SpawnContext:
     # The hosts a controlled run allows (job.json `metadata`); None when egress is not controlled.
     egress_allowed_hosts: tuple[str, ...] | None = None
     egress_proxies: dict[int, EgressProxy] = field(default_factory=dict, repr=False)
-    # The sites the environment's browser may open (job.json `metadata.browser_allowed_sites`); None when the
-    # environment has no browser. A browser is started only where the agent also needs one (`needs_browser`).
+    # The sites the environment's browser may open (job.json `metadata.browser_allowed_sites` and/or
+    # bundle `metadata.simulated_sites`); None when the environment has no browser. A browser is started
+    # only where the agent also needs one (`needs_browser`).
     browser_allowed_sites: tuple[str, ...] | None = None
+    # Validated `(host, capability)` simulated sites from bundle `metadata.simulated_sites`, routed through
+    # the world's browser proxy with the per-lease `SITE_KEY`.
+    simulated_sites: tuple[tuple[str, str], ...] = ()
     needs_browser: bool = False
     # Each world's browser (`kit_browser.KitBrowser`), and how one is made: by world index and its action log.
     browsers: dict[int, Any] = field(default_factory=dict, repr=False)
@@ -9196,7 +9201,10 @@ class ProcessRuntimeProvider:
             )
             self._diagnostic_work_directory = work_directory
             job_id = _read_job_id(work_directory)
-            browser_sites = read_browser_allowed_sites(work_directory)
+            simulated_sites = read_simulated_sites(bundle.metadata)
+            browser_sites = read_browser_allowed_sites(
+                work_directory, bundle_metadata=bundle.metadata
+            )
             context = SpawnContext(
                 work_directory=work_directory,
                 port_plan=port_plan,
@@ -9210,9 +9218,10 @@ class ProcessRuntimeProvider:
                 ),
                 egress_allowed_hosts=_read_egress_allowed_hosts(work_directory),
                 browser_allowed_sites=browser_sites,
-                # Read only where the job has sites: a job with no browser never parses the contract for one.
+                simulated_sites=simulated_sites,
+                # Read only where the job or bundle has sites: a job with no browser never parses the contract for one.
                 needs_browser=contract_needs_browser(bundle_dir)
-                if browser_sites is not None
+                if (browser_sites is not None or simulated_sites)
                 else False,
                 runner=self._runner,
                 sync_run=self._sync_run,
@@ -10246,6 +10255,7 @@ class ProcessRuntimeProvider:
         self._destroy_provider_target(world_index)
         if self._context is not None:
             close_browsers(self._context, world_index)
+            self._context.site_keys.pop(world_index, None)
         handles = self._world_handles.pop(world_index, {})
         # N12, p6-review-r2 (MINOR): reversed — `handles`' insertion order is `spawn_world`'s own
         # `_topological_order` (dependencies first), so terminating it forward sends SIGTERM to a

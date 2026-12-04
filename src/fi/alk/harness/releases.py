@@ -2301,6 +2301,7 @@ WORLD_MCP = "world-mcp"
 WORLD_MCP_CAPABILITY = "world_mcp"
 SITE_SERVER = "site-server"
 SITE_CAPABILITY = "site"
+SITE_KEY_HEADER = "x-alk-site-key"
 SIMULATED_SITES = "simulated_sites"
 _COMPOSABLE_CONNECTORS = {"retell_chat", "retell", "vapi", HOSTED_AGENT, MCP_CLIENT}
 CHAT_CONNECTORS = frozenset({"retell_chat", HOSTED_AGENT, MCP_CLIENT})

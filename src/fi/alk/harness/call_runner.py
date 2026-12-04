@@ -5339,7 +5339,14 @@ class CallRunnerImpl:
         # A place-call that takes `stop_when`, and the call worker, which gets the stop as a signal, hang up at the
         # next turn boundary on a user stop; the scheduler gives them the seal bound to do so before it cuts the task.
         self.stops_at_turn_boundary = place_call is None or _takes_stop_when(place_call)
-        self._records = TrialRecords(sealed_seed(context.work_directory))
+        self._is_site = is_site_bundle(
+            context.bundle_dir, metadata=getattr(context.job, "metadata", None)
+        )
+        self._records = TrialRecords(
+            sealed_seed(context.work_directory),
+            require_sealed_seed=self._is_site,
+        )
+        self._reset_ms: dict[int, int] = {}
         simulator_secret_values = _canonical_simulator_secrets(
             context.simulator_provider_secret_values
         )
@@ -5480,9 +5487,15 @@ class CallRunnerImpl:
         self, runtime: EnvironmentRuntime, *, reset_ms: int | None = None
     ) -> dict[str, Any] | None:
         """Read the trial's start on its reset world, before the scenario's setup writes."""
+        if runtime.endpoints.get("site") is not None:
+            self._records.enable_sealed_seed_requirement()
         world_database = _find_postgres_endpoint(runtime)
         dsn = world_database.address if world_database is not None else None
         await asyncio.to_thread(self._records.before_setup, id(runtime), dsn)
+        if reset_ms is not None:
+            self._reset_ms[id(runtime)] = reset_ms
+        else:
+            self._reset_ms.pop(id(runtime), None)
         state = self._records.peek_start(id(runtime))
         if state is None:
             return None
@@ -5843,6 +5856,10 @@ class CallRunnerImpl:
 
         async def place_with_world_actors() -> SimulationReport:
             # The trial's starting records, after its reset: whether it started from the seed.
+            if self._is_site or is_site_bundle(
+                self._context.bundle_dir, runtime, getattr(self._context.job, "metadata", None)
+            ):
+                self._records.enable_sealed_seed_requirement()
             await asyncio.to_thread(self._records.begin, id(runtime), records_dsn)
             if actors is None:
                 return await place()
@@ -6081,6 +6098,9 @@ class CallRunnerImpl:
             if case is not None and door_seen
             else {}
         )
+        reset_ms = self._reset_ms.pop(id(runtime), None)
+        if records and reset_ms is not None and isinstance(records.get("start"), dict):
+            records["start"] = {**records["start"], "reset_ms": reset_ms}
         # A worker the world told apart is kept beside the actors, so its refused attempts are never lost.
         workers_acted = any(str(entry.get("who") or "").startswith("worker:") for entry in changes or ())
         if records:
