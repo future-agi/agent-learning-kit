@@ -129,7 +129,9 @@ def _assembled(
     return source, authoring, job_path
 
 
-def _certifying_validate(calls: list[str]):
+def _certifying_validate(
+    calls: list[str], world_isolation: CheckStatus = CheckStatus.PASSED
+):
     """Stand-in for the runtime gate: build, record evidence and freeze, as validate_once does."""
 
     async def validate(job, source, authoring):
@@ -158,7 +160,7 @@ def _certifying_validate(calls: list[str]):
                     tool_contract="0/0",
                     action_behavior="0/0",
                     reset_equivalence=CheckStatus.PASSED,
-                    world_isolation=CheckStatus.PASSED,
+                    world_isolation=world_isolation,
                 ),
             )
         )
@@ -1828,3 +1830,28 @@ def test_a_kept_rejected_certification_is_cut_to_the_kept_size_without_splitting
     kept = (tmp_path / "tool-certification-rejected.log").read_bytes()
     assert 0 < len(kept) <= _KEPT_LOG_BYTES
     kept.decode("utf-8")
+
+
+def test_a_certificate_the_gate_refuses_fails_reuse_with_a_named_error(
+    tmp_path, monkeypatch
+) -> None:
+    # A check left NOT_RUN (here concurrent world isolation with no parallelism recorded) is refused by the
+    # certificate gate; re-entering authoring must name that, not escape as an unexpected error.
+    source, authoring, job_path = _assembled(tmp_path, {"one": ["works"]})
+    _forbid_models(monkeypatch)
+    _use_validator(
+        monkeypatch, _certifying_validate([], world_isolation=CheckStatus.NOT_RUN)
+    )
+    _hosted(tmp_path, monkeypatch, _argv(source, authoring, job_path, tmp_path / "bundle"))
+    job = HarnessJob.model_validate_json(job_path.read_text())
+
+    from fi.alk.harness.certification import CertificationGateError
+
+    with pytest.raises(CertificationGateError) as raised:
+        bundle_author._reuse_certified_bundle(
+            source=source, job=job, authoring=authoring, output=tmp_path / "again"
+        )
+
+    # The code is what the hosted entrypoint reports as the build's failure (`_SECTION_2E_CODES`).
+    assert raised.value.code == "certification_incomplete"
+    assert "world_isolation" in str(raised.value)
