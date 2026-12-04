@@ -59,6 +59,18 @@ def _get_eval_class(name: str) -> Optional[Type]:
     return None
 
 
+def _scanner_names() -> List[str]:
+    """The scanner names a configuration may use."""
+    names = set(_SCANNER_CLASS_REGISTRY)
+    try:
+        from fi.evals.guardrails import scanners as scanner_module
+
+        names.update(n for n in getattr(scanner_module, "__all__", ()) if n.endswith("Scanner"))
+    except ImportError:
+        pass
+    return sorted(names)
+
+
 def _get_scanner_class(name: str) -> Optional[Type]:
     """Get scanner class by name."""
     # Try direct registry lookup first
@@ -337,8 +349,10 @@ class AutoEvalPipeline:
 
             scanner_class = _get_scanner_class(scanner_config.name)
             if scanner_class is None:
-                logger.warning(f"Scanner class not found: {scanner_config.name}")
-                continue
+                # An unknown scanner must not be skipped: content would pass unscanned.
+                raise ValueError(
+                    f"unknown scanner {scanner_config.name!r}; valid: {', '.join(_scanner_names())}"
+                )
 
             try:
                 instance = scanner_class(**scanner_config.params)

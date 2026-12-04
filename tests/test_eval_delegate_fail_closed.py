@@ -748,3 +748,21 @@ def test_padded_mixed_case_aggregation_builds():
     assert len(pipeline._scanner_instances) == 1
     assert pipeline._scanner_instances[0].aggregation == "any"
     assert pipeline._scanner_pipeline is not None
+
+
+@pytest.mark.parametrize("name", ["jailbreak", "JailbreakScaner"])
+def test_unknown_scanner_name_fails_pipeline_build(name):
+    # A scanner's registered name (what blocked_by reports) or a typo is not a
+    # configurable scanner name; the build must refuse it, not skip it.
+    from fi.evals.autoeval import AutoEvalPipeline
+    from fi.evals.autoeval.config import AutoEvalConfig, ScannerConfig
+
+    pipeline = AutoEvalPipeline.from_config(
+        AutoEvalConfig(name="unknown_scanner", scanners=[ScannerConfig(name=name, action="block")])
+    )
+
+    with pytest.raises(ValueError, match=f"unknown scanner '{name}'") as excinfo:
+        pipeline._build_scanner_pipeline()
+
+    assert "JailbreakScanner" in str(excinfo.value)
+    assert pipeline._scanner_pipeline is None

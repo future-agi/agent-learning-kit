@@ -31,6 +31,8 @@ All notable release changes for Agent Learning Kit are tracked here.
   `content_moderation` evaluation (the template it named is not served), which also covers violence and
   harassment; and it accepts `"any"` or `"all"` (or an `AggregationStrategy` member) for `aggregation` and raises
   `ValueError` for anything else. Set `fail_open=True` to keep passing checks that did not run.
+  `AutoEvalPipeline` now raises `ValueError` when it builds a configured scanner it cannot construct or whose
+  name it does not know (the error lists the valid names), instead of skipping that scanner.
 - Known issue: `ALL` and `MAJORITY` aggregation currently count passing scanner results as votes, so a single
   backend detection can be outvoted. Use `ANY` (the default) for blocking decisions until this is fixed.
 - A run reported to the platform now links to its connected agent, `/dashboard/agents/connected/{id}/overview`

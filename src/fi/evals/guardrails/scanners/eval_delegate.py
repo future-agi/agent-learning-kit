@@ -252,7 +252,7 @@ class EvalDelegateScanner(BaseScanner):
             enabled: Whether scanner is enabled
             fail_open: Pass when a check could not run (error, timeout,
                 no evaluator, no verdict). Default False fails the scan.
-                A check the server refused (400, 402, 429) blocks either way.
+                A check the server refused (any 4xx but 408) blocks either way.
             api_secret: Secret key for cloud evaluation
         """
         super().__init__(action=action, enabled=enabled)
