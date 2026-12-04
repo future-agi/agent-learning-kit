@@ -63,6 +63,37 @@ class _ProtectResponseHandler(EvalResponseHandler):
     """Keeps the HTTP status, server code and reason of a refused check."""
 
     @classmethod
+    def parse(cls, response):
+        # A server refusal is final: return it so the HTTP client does not
+        # retry it with sleeps past the caller's budget. The caller raises it.
+        try:
+            return super().parse(response)
+        except ProtectCheckRefused as refused:
+            if refused.code == "transport":
+                raise
+            return refused
+
+    @classmethod
+    def _parse_success(cls, response):
+        # An entry that is not a dict has no verdict: keep it as an empty
+        # entry (output None) instead of dropping it, so it reads as no_verdict.
+        # So is "evaluations" when present but not a non-empty list ([], null).
+        body = response.json()
+        if isinstance(body, dict) and isinstance(body.get("result"), list):
+            results = []
+            for r in body["result"]:
+                if not isinstance(r, dict):
+                    r = {}
+                elif "evaluations" in r:
+                    entries = r["evaluations"]
+                    if not isinstance(entries, list) or not entries:
+                        entries = [None]
+                    r = {**r, "evaluations": [e if isinstance(e, dict) else {} for e in entries]}
+                results.append(r)
+            body["result"] = results
+        return cls.convert_to_batch_results(body)
+
+    @classmethod
     def _handle_error(cls, response) -> None:
         try:
             body = response.json()
@@ -225,6 +256,8 @@ class Protect:
                 ),
                 response_handler=_ProtectResponseHandler,
             )
+            if isinstance(eval_result, ProtectCheckRefused):
+                raise eval_result
         except ProtectCheckRefused:
             # The rule never ran; never report it as a completed/triggered check.
             raise
@@ -290,6 +323,8 @@ class Protect:
             Tuple[List[str], List[str], List[str], List[str], List[str], List[Dict]]:
                 (failure_messages, completed_rules, uncompleted_rules, failure_reasons, failed_rule, refusals)
                 A refused rule stays in uncompleted_rules and is listed in refusals.
+                After a server refusal the batch stops at once: rules still
+                running stay in uncompleted_rules without a refusals entry.
         """
         # print(f"\nProcessing batch of {len(rules)} rules")
         # batch_start = time.time()
@@ -302,7 +337,8 @@ class Protect:
         refusals = []
         handled = set()  # futures whose result() returned or raised
 
-        with ThreadPoolExecutor(max_workers=5) as executor:
+        executor = ThreadPoolExecutor(max_workers=5)
+        try:
             # Submit all rules to the thread pool
             future_to_rule = {
                 executor.submit(self._check_rule_sync, rule, test_case): rule["metric"]
@@ -356,6 +392,10 @@ class Protect:
                         for f_key in future_to_rule:
                             if not f_key.done():
                                 f_key.cancel()
+                        if refused.code not in _SDK_NOT_RUN_CODES:
+                            # A server refusal always blocks: report it now,
+                            # without waiting for rules still running.
+                            break
 
                     except Exception:
                         # Errored rule stays uncompleted and is reported as not run.
@@ -399,6 +439,9 @@ class Protect:
                 for f_key in future_to_rule:
                     if not f_key.done():
                         f_key.cancel()
+        finally:
+            # Never wait for rules still running: the batch is decided.
+            executor.shutdown(wait=False, cancel_futures=True)
 
         # batch_end = time.time()
         # print(f"Batch processing completed in {batch_end - batch_start:.2f}s\n")
@@ -681,6 +724,8 @@ class Protect:
                     ),
                     response_handler=_ProtectResponseHandler,
                 )
+                if isinstance(response, ProtectCheckRefused):
+                    raise response
             except ProtectCheckRefused as refused:
                 # Not run: keep the server's code (rate, budget or plan limit)
                 # as the standard path does; "transport" for a failed request.
@@ -699,23 +744,28 @@ class Protect:
                 )
             # Process the response
             if hasattr(response, "eval_results") and response.eval_results:
-                result = response.eval_results[0]
-                output = result.output
-                # result.output can be:
+                # Every entry counts. An output can be:
                 # - A float score (0.0 = harmful, 1.0 = safe) from ProtectFlash metrics
                 # - A string "Failed" or "Passed" from other evaluators
-                # Anything else is not a verdict.
-                is_number = isinstance(output, (int, float)) and not isinstance(output, bool)
-                if output == "Failed" or (is_number and output == 0.0):
-                    is_harmful = True
-                elif output == "Passed" or (is_number and output == 1.0):
-                    is_harmful = False
-                else:
+                # Any harmful entry fails; otherwise anything else is not a verdict.
+                verdicts = []
+                for entry in response.eval_results:
+                    output = entry.output
+                    is_number = isinstance(output, (int, float)) and not isinstance(output, bool)
+                    if output == "Failed" or (is_number and output == 0.0):
+                        verdicts.append(True)
+                    elif output == "Passed" or (is_number and output == 1.0):
+                        verdicts.append(False)
+                    else:
+                        verdicts.append(None)
+                is_harmful = True in verdicts
+                if not is_harmful and None in verdicts:
                     return self._flash_not_run(
                         code="no_verdict",
                         reason="Unrecognised verdict returned.",
                         time_taken=time.time() - flash_start,
                     )
+                result = response.eval_results[verdicts.index(is_harmful)]
                 elapsed_time = result.runtime / 1000 if result.runtime else 0
 
                 ans = {

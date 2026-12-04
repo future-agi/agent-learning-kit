@@ -7,6 +7,7 @@ Uses FutureAGI's Turing API for content screening.
 """
 
 import time
+from collections import Counter
 from typing import Dict, List, Optional, Any
 
 from fi.evals.guardrails.backends.base import BaseBackend
@@ -186,6 +187,31 @@ class TuringBackend(BaseBackend):
                             score=1.0,
                             model=self.model_name,
                             reason=reasons[0] if reasons else None,
+                            action="block",
+                            latency_ms=elapsed_ms,
+                        )
+                    )
+                # A sibling check that did not run is an error next to them:
+                # a not-run refusal, or an uncompleted rule with no refusals
+                # entry (cancelled, or still running when the batch stopped).
+                sibling_codes = [
+                    r["code"] for r in refusals
+                    if isinstance(r, dict) and r.get("code") in _NOT_RUN_CODES
+                ]
+                unaccounted = Counter(uncompleted_rules) - Counter(
+                    r.get("rule") for r in refusals if isinstance(r, dict)
+                )
+                sibling_codes += ["cancelled"] * sum(unaccounted.values())
+                not_run_codes = ", ".join(sibling_codes)
+                if not_run_codes:
+                    results.append(
+                        GuardrailResult(
+                            passed=False,
+                            category="error",
+                            score=0.0,
+                            model=self.model_name,
+                            reason="Error during classification: check did not run "
+                            f"({not_run_codes})",
                             action="block",
                             latency_ms=elapsed_ms,
                         )
