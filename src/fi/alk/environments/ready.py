@@ -40,17 +40,14 @@ from fi.alk.harness.releases import ReleaseError
 SCHEMA = "futureagi.ready-environments.v1"
 MANIFEST = "ready-environments.json"
 READY_ENVIRONMENTS = (
-    "automotive_services",
     "banking",
     "clinic_scheduling",
     "finance_operations",
-    "hospitality",
     "hr",
     "internal_it",
     "internal_knowledge",
     "logistics_delivery",
     "procurement",
-    "property_management",
     "retail",
     "saas_subscriptions",
     "sales_intake",

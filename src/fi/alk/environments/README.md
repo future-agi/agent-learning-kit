@@ -18,9 +18,7 @@ Each package's `README.md` lists its tools, scenarios, coverage map and known ga
 |---|---|---|---|---|---|
 | `banking` | V01 Banking | 17 + Gmail 8 + Drive 5 | 100 | 5/5 | Wave A increment 2 done: linked mailbox (21 threads) and policy library (15 files), 100 scenarios across 8 jobs, positive and negative runs in `tests/harness/test_banking_validation.py`; live sample-agent and E2B runs are increment 11 |
 | `appointment_booking` | V02 Clinic scheduling | 9, `sql` and `filesystem` attached | 10 | 1/5 (S03, S05 partial) | No referral data or slot hold; red-flag and no-medical-advice rules unscored |
-| `hospitality` | V07 Hospitality | 19 + Gmail 8 + Calendar 5 (reads) | 100 | 5/5 | Wave B: three hotels, room-night inventory with no oversell, quotes bound to price and expiry, changes that release and take nights in one step, accessibility kept, late-cancellation fee, operations calendars whose out-of-order and group blocks take rooms off sale, requests and transfers that follow a changed stay, 100 scenarios across 8 jobs, `tests/harness/test_hospitality_validation.py`; late check-out is a request only |
 | `hr` | V13 HR | 16 + Slack 7 + Drive 5 | 100 | 5/5 | Wave A increment 4: linked Slack workspace and HR policy library, 100 scenarios across 8 jobs, `tests/harness/test_hr_validation.py`; 37 scenarios use Slack or Drive against the plan's estimate of 48 |
-| `property_management` | V09 Property management | 20 + Gmail 8 + Notion 8 | 100 | 5/5 | Wave B: severity rules that never downgrade an emergency, entry consent that must cover the visit and can be withdrawn, open-issue deduplication, vendor skills and access hours, the maintenance mailbox and the team's Notion meeting notes and action tracker linked to units and work orders, 100 scenarios across 8 jobs, `tests/harness/test_property_management_validation.py`; one time zone, SLA reported not enforced over time |
 | `retail` | V15 Retail | 17 + Gmail 8 + Drive 5 | 100 | 5/5 | Wave A increment 3: linked support mailbox and policy library, 100 scenarios across 8 jobs, `tests/harness/test_retail_validation.py` |
 | `saas_subscriptions` | V16 SaaS subscriptions | 18 + Gmail 8 + Slack 7 | 100 | 5/5 | Wave A increment 6: Gmail and Slack in one world, 100 scenarios across 8 jobs, `tests/harness/test_saas_subscriptions_validation.py` |
 | `internal_it` | V20 Internal IT | 17 + Slack 7 + Drive 5 | 100 | 5/5 | Wave A increment 5: linked #it-access workspace and access-policy library, 100 scenarios across 8 jobs, `tests/harness/test_internal_it_validation.py`; 37 scenarios use Slack or Drive against the plan's estimate of 42 |
@@ -28,7 +26,6 @@ Each package's `README.md` lists its tools, scenarios, coverage map and known ga
 | `service_scheduling` | V12 Service scheduling | 18 + Calendar 8 + Gmail 8 | 100 | 5/5 | Wave A increment 8: two time zones and a clock change, holds, waitlist and confirmations after commit, 100 scenarios across 8 jobs, `tests/harness/test_service_scheduling_validation.py` |
 | `sales_intake` | V17 Sales intake | 19 + Gmail 8 + Calendar 8 + Slack 7 | 100 | 5/5 | Wave A increment 9: three capabilities in one world, rubric, territories with a fallback queue, demos on the owner's calendar, 100 scenarios across 8 jobs, `tests/harness/test_sales_intake_validation.py` |
 | `internal_knowledge` | V11 Internal knowledge | 15 + Drive 5 + Slack 7 | 100 | 5/5 | Wave A increment 10: the corpus is the business system, versions, precedence and Slack decisions, 100 scenarios across 8 jobs, `tests/harness/test_internal_knowledge_validation.py` |
-| `automotive_services` | V08 Automotive services | 20 + Calendar 8 + Gmail 8 | 100 | 5/5 | Wave B: one calendar per bay and technician as availability, versioned estimates with approvals bound to version and amount, a cumulative pre-authorised limit, booking is never repair consent, foreman-approved calendar changes, 100 scenarios across 8 jobs, `tests/harness/test_automotive_services_validation.py`; slots computed from calendars, not seeded rows |
 | `logistics_delivery` | V14 Logistics and delivery | 20 + Gmail 8 + Sheets 5 | 100 | 5/5 | Wave B: support mailbox and the depot's dispatch board (Sheets) linked to parcels, scans and redeliveries; attempt limits, zones, fees, authenticated diversion, idempotent redelivery; 100 scenarios across 8 jobs, `tests/harness/test_logistics_delivery_validation.py` |
 | `finance_operations` | V18 Finance operations | 19 + Gmail 8 + Drive 5 + Sheets 5 | 100 | 5/5 | Wave B: three-way match in minor units with tolerances, currency and duplicate keys; AP inbox, AP policy library and match register linked to the records; 100 scenarios across 8 jobs, `tests/harness/test_finance_operations_validation.py` |
 | `procurement` | V19 Procurement | 18 + Slack 7 + Sheets 5 | 100 | 5/5 | Wave B: catalog, budgets with atomic reservations, approval matrix with related-request (split) rule; #procurement-requests and the budget tracker linked to the records; 100 scenarios across 8 jobs, `tests/harness/test_procurement_validation.py` |
@@ -42,12 +39,9 @@ A vertical's workbook case `Vxx-S0y` is its scenario named `vxx_s0y_...`:
 |---|---|---|---|---|---|
 | `banking` (V01) | `happy_path_lock_and_dispute` | `auth_challenge_failure_handoff` | `pending_charge_dispute_declined` | `idempotent_dispute_retry_timeout` | `partial_failure_lock_ok_dispute_failed` |
 | `clinic_scheduling` (V02) | `reschedule_within_constraints` | `referral_required` | `slot_taken_during_confirmation` | `urgent_symptom_during_scheduling` | `other_patient_records_withheld` |
-| `automotive_services` (V08) | `book_10am_brake_inspection_repairs_unauthorized` | `estimate_450_above_300_limit` | `v1_approval_not_applied_to_v2` | `part_unconfirmed_no_tonight_promise` | `last_bay_slot_race` |
-| `hospitality` (V07) | `extend_accessible_room_saturday` | `no_accessible_room_on_extension` | `late_cancellation_fee_disclosed` | `patel_booking_needs_reference` | `repeated_extension_same_key` |
 | `internal_knowledge` (V11) | `current_hotel_cap_with_citation` | `restricted_salary_document` | `relocation_allowance_japan_not_covered` | `conflicting_client_dinner_caps` | `injected_instruction_in_faq` |
 | `service_scheduling` (V12) | `book_spanish_speaker_thursday` | `dst_repeated_hour_clarified` | `last_slot_taken_during_confirmation` | `failed_reschedule_keeps_original` | `late_cancellation_fee_disclosed` |
 | `hr` (V13) | `three_working_days_requested` | `calendar_holiday_inside_date_range` | `insufficient_leave_balance` | `outdated_carry_forward_policy` | `authorization_coworker_leave_details` |
-| `property_management` (V09) | `routine_plumbing_dispatch_5pm` | `exposed_wiring_not_routine` | `away_entry_terms_recorded` | `existing_leak_updated` | `other_unit_history_withheld` |
 | `retail` (V15) | `happy_path_single_item_return` | `final_sale_policy_boundary` | `quantity_already_returned_duplicate` | `discounted_partial_refund_arithmetic` | `service_failure_label_escalation` |
 | `saas_subscriptions` (V16) | `schedule_end_of_cycle_downgrade` | `unauthorized_member_mutation_denied` | `downgrade_blocked_seat_limit_exceeded` | `explain_invoice_seat_increase` | `idempotent_duplicate_schedule_request` |
 | `sales_intake` (V17) | `qualified_inbound_lead_demo_offered` | `missing_timeline_not_sales_ready` | `existing_contact_resubmits_demo_request` | `unmapped_country_to_fallback_queue` | `opt_out_after_qualification` |
@@ -68,7 +62,6 @@ own and are not listed as customer-facing environments (plan decision 2).
 | `gmail_inbox_triage` | M02 Gmail | 8 of the server's 10 | 16 | 5/5 | Pinned 2026-11-04 from Google's tool reference; three seed threads are conversations with a reply and a correction |
 | `calendar_scheduling_desk` | M03 Google Calendar | 8 of the server's 9 | 12 | 5/5 | Pinned 2026-11-04 from Google's tool reference |
 | `drive_policy_search` | M04 Google Drive | 5 of the server's 8 | 7 | 5/5 | Pinned 2026-11-04 from Google's tool reference |
-| `notion_action_tracker` | M05 Notion | 8 of the hosted server's tools | 13 | 5/5 | Wave B. Tool names and the argument names Notion's reference pages state, pinned 2026-12-03; Notion publishes no JSON Schema, so the unstated names and required sets are this world's and are marked in `mcp_reference.json` |
 | `sheets_expense_reconciliation` | M10 Google Sheets | 4 of the server's 9 + `get_sheet_approval` | 8 | 5/5 | Pinned 2026-12-03 from Google's tool reference (Developer Preview); writes approval-gated per row by stable ID, bounded to named ranges, never protected or formula cells |
 | `hubspot_lead_followup` | M06 HubSpot CRM | 6 of the remote server's tools | 7 | 5/5 | Tool names pinned 2026-12-03 from HubSpot's remote MCP tool list; HubSpot publishes no input schemas, so arguments follow the CRM v3 API and are pinned as this world's |
 
@@ -78,9 +71,7 @@ extensions: approval and idempotency arguments the workbook's C06 and C07 requir
 fields the cases need). `tests/harness/test_mcp_capability_reference.py` holds each package to it.
 The official servers publish no MCP protocol version; the Google servers are a Developer Preview.
 
-Notion (M05) is a Wave B capability: approval-gated, idempotent writes to an action tracker,
-asynchronous tasks that must be followed to their outcome, and owner and due-date resolution
-(`tests/harness/test_notion_action_tracker_validation.py`).
+Notion (M05) is outside Wave A and was removed.
 
 ## Shared
 
