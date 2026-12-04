@@ -1276,6 +1276,30 @@ def test_a_timeout_fault_on_a_call_the_world_refused_still_reaches_the_agent_as_
         bootstrap.door("issue_refund")(lambda order: order)(7)
 
 
+def test_a_timeout_fault_on_a_write_the_world_refused_is_never_said_to_have_run_outside_the_door():
+    """The door logged the refused call with the fault on it, so the notice says the world refused it, never that
+    the agent made it in its own process."""
+    from fi.alk.harness.call_runner import fault_notices
+    from fi.alk.harness.world.runtime import Call
+    from fi.alk.harness.world_door import Executed
+
+    class _Refuses:
+        def run(self, call):
+            return Executed(422, None, error="unknown order")
+
+    fault = {"action": "refunds.create", "mode": "timeout_after_commit", "on_call": 1, "delay_seconds": 0}
+    log = MemoryLog()
+    door = WorldDoor(_Refuses(), log, DictRoster({}), faults=lambda: [fault])
+    door.enter(ToolCall(action="refunds.create", name="create", arguments={"order_id": "nope"}))
+    [row] = log.rows()
+    assert row["outcome"] == "refused" and row["fault"]
+
+    [notice] = fault_notices([fault], log.rows(), [Call(name="create", arguments={}, ok=False)])
+
+    assert "outside the world's door" not in notice["message"]
+    assert "world refused that call" in notice["message"]
+
+
 @pytest.mark.parametrize(
     ("raised", "faults"),
     [("UndefinedTable", []), ("OperationalError", None)],

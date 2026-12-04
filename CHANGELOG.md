@@ -61,6 +61,9 @@ All notable release changes for Agent Learning Kit are tracked here.
   idempotency conflict, a call not permitted) no longer takes call 1, so an `on_call: 1` fault beside
   `approval_required` on the same write lands on the write made after the approval, as the proof expects. Before,
   it never landed and the trial was left unmeasured, saying the call was made outside the world's door.
+- A `timeout_after_commit` fault on a call the world refused (a 4xx) now says the world refused that call, so
+  nothing committed for the fault to act on. Before, the trial's notice said the agent made the call outside the
+  world's door, though the door had logged it with the fault on it. The trial is still unmeasured.
 - A run reported to the platform now links to its connected agent, `/dashboard/agents/connected/{id}/overview`
   (a page added in platform v1.53.0, so a self-hosted platform before v1.53.0 shows a missing page there),
   instead of the old simulation view (`/dashboard/simulate/test/...`), which is being retired. A platform `ui_url`

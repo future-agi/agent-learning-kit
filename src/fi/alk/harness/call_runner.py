@@ -2469,6 +2469,13 @@ def fault_notices(
                             "message": f"The {mode} fault on call {on_call} of {action} could not be applied: the "
                                        "world failed on that call before the fault could take effect."})
             continue
+        # The door logged the call, so it never ran outside it: the world refused it, so nothing committed for the
+        # fault to act on (a timeout_after_commit row keeps the world's refusal under the agent's timeout).
+        if own is not None and own.get("outcome") == "refused":
+            notices.append({**base, "code": "fault_not_applied",
+                            "message": f"The {mode} fault on call {on_call} of {action} could not be applied: the "
+                                       "world refused that call before the fault could take effect."})
+            continue
         # A call the door logged as another action with the same last part is that action's.
         others = sum(
             1
