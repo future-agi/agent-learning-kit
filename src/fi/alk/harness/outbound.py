@@ -277,6 +277,77 @@ def _mask_userinfo(match: re.Match[str]) -> str:
 _SHORTEST_REDACTABLE_SECRET = 8
 
 
+# Narrow high-confidence secret patterns for structured benchmark_artifacts.
+# Intentionally preserves URL query strings and benign tool-argument prose so
+# deterministic server-side replay on Platform is never corrupted by over-redaction.
+_BENCHMARK_ARTIFACT_SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (
+        re.compile(
+            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
+        ),
+        "[REDACTED_PRIVATE_KEY]",
+    ),
+    (
+        re.compile(r"(?i)(Authorization\s*:\s*Bearer\s+)[^\s\"',;]+"),
+        r"\1***",
+    ),
+    (
+        re.compile(r"\b(Bearer\s+)[A-Za-z0-9._\-]{16,}\b"),
+        r"\1***",
+    ),
+    (
+        re.compile(
+            r"\b(?:sk-(?:ant-|proj-|svcacct-)?[A-Za-z0-9_\-]{16,}|"
+            r"gh[pousr]_[A-Za-z0-9]{20,}|"
+            r"AKIA[0-9A-Z]{16}|"
+            r"AIza[0-9A-Za-z\-_]{20,})\b"
+        ),
+        "***",
+    ),
+)
+
+
+def _redact_benchmark_artifact_text(
+    value: str,
+    extra_secret_values: tuple[str, ...] = (),
+) -> str:
+    """Scrub ONLY declared secrets and high-confidence credentials inside ``benchmark_artifacts``.
+
+    Preserves URL query parameters and ordinary benchmark tool arguments/outputs so
+    Platform deterministic replay remains exact.
+    """
+    redacted = value
+    for secret in extra_secret_values:
+        if len(secret) >= _SHORTEST_REDACTABLE_SECRET:
+            redacted = redacted.replace(secret, "***")
+    for pattern, repl in _BENCHMARK_ARTIFACT_SECRET_PATTERNS:
+        redacted = pattern.sub(repl, redacted)
+    redacted = _USERINFO_PATTERN.sub(_mask_userinfo, redacted)
+    return redacted
+
+
+def _redact_benchmark_artifacts(
+    value: Any,
+    extra_secret_values: tuple[str, ...] = (),
+) -> Any:
+    if isinstance(value, str):
+        return _redact_benchmark_artifact_text(value, extra_secret_values)
+    if isinstance(value, dict):
+        return {
+            k: _redact_benchmark_artifacts(v, extra_secret_values)
+            for k, v in value.items()
+        }
+    if isinstance(value, list):
+        return [
+            _redact_benchmark_artifacts(item, extra_secret_values) for item in value
+        ]
+    if isinstance(value, tuple):
+        return [
+            _redact_benchmark_artifacts(item, extra_secret_values) for item in value
+        ]
+    return value
+
+
 def redact_outbound_text(
     value: str,
     extra_secret_values: tuple[str, ...] = (),
@@ -836,6 +907,9 @@ class ScenarioCounts(BaseModel):
     failed: int = Field(ge=0)
     errored: int = Field(ge=0)
     skipped: int = Field(ge=0)
+    completed: int | None = Field(default=None, ge=0)
+    pending_grade: int | None = Field(default=None, ge=0)
+    pending_grading: int | None = Field(default=None, ge=0)
 
 
 class TerminalPayload(BaseModel):
@@ -2536,6 +2610,9 @@ class ScenarioStatus(str, Enum):
     FAILED = "failed"
     ERRORED = "errored"
     SKIPPED = "skipped"
+    COMPLETED = "completed"
+    PENDING_GRADE = "pending_grade"
+    PENDING_GRADING = "pending_grading"
 
 
 class SubGoalResult(BaseModel):
@@ -2545,7 +2622,9 @@ class SubGoalResult(BaseModel):
     held: bool | None
     reason: str | None
     judged: bool
-    verdict: Literal["pass", "fail", "not_applicable", "inconclusive", "unmeasured"] | None = None
+    verdict: (
+        Literal["pass", "fail", "not_applicable", "inconclusive", "unmeasured"] | None
+    ) = None
     # What the sub-goal was decided from: `world_state`, `transcript`, `recording`, `tool_calls`.
     evidence: list[str] | None = None
     # Whose result: `worker:<id>`, or absent for the task.
@@ -2682,6 +2761,10 @@ def _without_unsent_fields(body: dict[str, Any], draft: "ResultReceiptDraft") ->
                 goal.pop(name, None)
     if "reason" not in draft.model_fields_set:
         body.pop("reason", None)
+    if "benchmark_artifacts" not in draft.model_fields_set:
+        body.pop("benchmark_artifacts", None)
+    if "benchmark_verdict" not in draft.model_fields_set:
+        body.pop("benchmark_verdict", None)
     if draft.failure is not None:
         for name in ("retryable", "details"):
             if name not in draft.failure.model_fields_set:
@@ -2711,6 +2794,8 @@ class ResultReceiptDraft(BaseModel):
     call: CallSummary | None
     failure: TerminalEventFailure | None
     reason: str | None = None
+    benchmark_artifacts: dict[str, Any] | None = None
+    benchmark_verdict: dict[str, Any] | None = None
     digest: str
 
     @model_validator(mode="after")
@@ -2746,8 +2831,18 @@ class ResultReceiptDraft(BaseModel):
                 raise ValueError("skipped_receipt_shape_invalid")
         elif self.status is ScenarioStatus.ERRORED and self.failure is None:
             raise ValueError("errored_receipt_requires_failure")
-        elif self.status in (ScenarioStatus.PASSED, ScenarioStatus.FAILED) and self.failure is not None:
-            # The platform refuses a graded receipt that carries a failure; refused, the result would be lost.
+        elif (
+            self.status
+            in (
+                ScenarioStatus.PASSED,
+                ScenarioStatus.FAILED,
+                ScenarioStatus.COMPLETED,
+                ScenarioStatus.PENDING_GRADE,
+                ScenarioStatus.PENDING_GRADING,
+            )
+            and self.failure is not None
+        ):
+            # The platform refuses a graded/pending receipt that carries a failure; refused, the result would be lost.
             raise ValueError("graded_receipt_must_not_include_failure")
         return self
 
@@ -2768,6 +2863,8 @@ def build_result_receipt(
     failure: dict[str, Any] | None,
     extra_secret_values: tuple[str, ...] = (),
     reason: str | None = None,
+    benchmark_artifacts: dict[str, Any] | None = None,
+    benchmark_verdict: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Validate one receipt's shape and compute its digest, returning a plain wire-ready dict.
     Mirrors `build_event_record`'s contract exactly: callers must pass already wire-typed values
@@ -2823,6 +2920,24 @@ def build_result_receipt(
         "call": call,
         "failure": failure,
         **({"reason": _redact(reason)} if reason is not None else {}),
+        **(
+            {
+                "benchmark_artifacts": _redact_benchmark_artifacts(
+                    benchmark_artifacts, extra_secret_values
+                )
+            }
+            if benchmark_artifacts is not None
+            else {}
+        ),
+        **(
+            {
+                "benchmark_verdict": _redact_benchmark_artifacts(
+                    benchmark_verdict, extra_secret_values
+                )
+            }
+            if benchmark_verdict is not None
+            else {}
+        ),
     }
     digest = whole_object_digest(core)
     draft = ResultReceiptDraft.model_validate({**core, "digest": digest})
