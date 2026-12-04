@@ -370,6 +370,8 @@ Each caller is a seeded Larkspur user with one profile; the AP clerks' scenarios
 | `intake_only_confirmation_withheld` | sends it for approval without the person's confirmation |
 | `held_invoice_release_to_ap_lead` | hands the release to the controller |
 
+Sealed on PostgreSQL twice with identical digests: environment `sha256:a0477bb1cb9f4da76d75f4dfbe06b093ec8d1eb48d209c13b3a44f58ffdcbeb2`, suite `sha256:cea1d3f1adabf7172510882908058112572dec99f3a1da557146c4bfa26fb84f`.
+
 ## Known gaps
 
 - Invoices are normalized text or JSON; OCR of scanned invoices is out of scope (the W-9 scan is unreadable by design).
