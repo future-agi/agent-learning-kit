@@ -1246,10 +1246,16 @@ def _load_python_module_from_file(
     module = types.ModuleType(module_name)
     module.__file__ = str(file_path)
     sys.modules[module_name] = module
+    # Never write __pycache__/*.pyc into sealed benchmark world directories;
+    # subsequent multi-task trials verify that no __pycache__ artifacts exist.
+    prev_dont_write = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
     try:
         spec.loader.exec_module(module)
     except Exception as exc:
         raise BenchError(f"failed to load upstream module {file_path}: {exc}") from exc
+    finally:
+        sys.dont_write_bytecode = prev_dont_write
     return module
 
 
@@ -2102,12 +2108,14 @@ def _load_tau2_runtime_handles(
         src_root_str = str(src_root)
         inserted_src_root = False
         saved_env_data_dir = os.environ.get("TAU2_DATA_DIR")
+        saved_dont_write_bytecode = sys.dont_write_bytecode
         saved_tau2_modules = {
             k: v for k, v in sys.modules.items() if k == "tau2" or k.startswith("tau2.")
         }
         injected_shims: list[str] = []
 
         try:
+            sys.dont_write_bytecode = True
             for k in list(saved_tau2_modules.keys()):
                 sys.modules.pop(k, None)
 
@@ -2204,6 +2212,7 @@ def _load_tau2_runtime_handles(
                 f"failed to load upstream tau2 domain {domain!r} from {src_root}: {exc}"
             ) from exc
         finally:
+            sys.dont_write_bytecode = saved_dont_write_bytecode
             if inserted_src_root:
                 try:
                     sys.path.remove(src_root_str)
