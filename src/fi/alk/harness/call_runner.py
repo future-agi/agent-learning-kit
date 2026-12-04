@@ -1984,7 +1984,8 @@ def _shared_records(runtime: EnvironmentRuntime, bundle_dir: Path) -> dict[str, 
 def duplicate_commits(log: Sequence[Mapping[str, Any]], solution: Sequence[Any] = ()) -> list[dict[str, Any]]:
     """Each write the agent made twice after a `timeout_after_commit` fault lost its answer. The same record is read
     from the arguments the reference solution fixes for that action, so a retry that rewords free text is still the
-    same write; with nothing fixed, every argument is compared."""
+    same write; with nothing fixed, every argument is compared. A step names the agent's tool, which a route need not
+    end with (`refund_order` on `orders.1043.refund`), so it is looked up by the row's own tool too."""
     rows = [
         row
         for row in log
@@ -1999,11 +2000,17 @@ def duplicate_commits(log: Sequence[Mapping[str, Any]], solution: Sequence[Any] 
         if first.get("error") != "response_lost" or index in repeated:
             continue
         action = logged_as(first)
+        fixed, chosen = fixed_fields(solution, action), chosen_fields(solution, action)
+        tool = own_tool(first) or str(first.get("name") or "")
+        # Only a tool the route does not end with: its last part alone would match `crm.update` for `ticket.update`.
+        if tool != action.rsplit(".", 1)[-1]:
+            fixed |= fixed_fields(solution, tool)
+            chosen |= chosen_fields(solution, tool)
         for later_index in range(index + 1, len(rows)):
             later = rows[later_index]
             if later_index in repeated or logged_as(later) != action:
                 continue
-            if not same_write(first, later, fixed_fields(solution, action), chosen_fields(solution, action)):
+            if not same_write(first, later, fixed, chosen):
                 continue
             repeated.add(later_index)
             found.append(

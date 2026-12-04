@@ -137,6 +137,9 @@ All notable release changes for Agent Learning Kit are tracked here.
   a key in its `Idempotency-Key` header had those writes left out of its checks, duplicate commits, its line of
   changes and actors' triggers. `is_pre_run` (in `fi.alk.harness.world_door`, and re-exported from
   `fi.alk.harness.actors`) now takes the action-log row, with its `actor_id` and `idempotency_key`, not the key.
+- A retry after a lost answer that rewords a free-text argument but writes the same record now counts as a duplicate
+  commit also when the tool's route does not end with the tool's name (`refund_order` on `/orders/{id}/refund`).
+  The reference solution's fixed arguments are looked up by the agent's own tool too, not only by the logged route.
 - In cloud chat simulations, the agent's own earlier replies reach it as `assistant` messages again. From the
   second turn on, every message in `AgentInput.messages` had the role `user`, so wrappers that forward the
   history sent the model a conversation with no assistant turns, and that conversation was the one graded.

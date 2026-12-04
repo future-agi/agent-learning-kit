@@ -4853,6 +4853,47 @@ def test_writes_to_two_records_named_by_text_ids_are_not_a_duplicate():
     assert len(duplicate_commits(reworded, chosen)) == 1
 
 
+def test_a_reworded_retry_is_a_duplicate_when_the_route_ends_with_another_name_than_the_tool():
+    """The tool proxy logs the route (`orders.1043.refund`) beside the agent's own tool; the reference step names the
+    tool (`refund_order`), so the record it fixes is still read for the retry."""
+    from fi.alk.harness.call_runner import duplicate_commits
+
+    def proxied(arguments, **kwargs):
+        return {**_logged("refund", arguments, **kwargs), "action": "orders.1043.refund", "agent_tool": "refund_order"}
+
+    solution = [{"tool": "refund_order", "arguments": {"order_id": "1043", "note": "x"}, "fixed": {"order_id": "caller"}}]
+    log = [
+        proxied({"order_id": "1043", "note": "refund for late delivery"}, error="response_lost", action_id="a1"),
+        proxied({"order_id": "1043", "note": "refunding late delivery"}, action_id="a2"),
+    ]
+    [found] = duplicate_commits(log, solution)
+    assert (found["action"], found["first_action_id"], found["repeat_action_id"]) == ("orders.1043.refund", "a1", "a2")
+    # Another record is another write.
+    other = [log[0], proxied({"order_id": "1044", "note": "refunding late delivery"})]
+    assert duplicate_commits(other, solution) == []
+    # A release world's row names its environment operation, not the customer's tool it records.
+    released = [{**row, "status": 200} for row in log]
+    assert duplicate_commits(released, solution) == []
+
+
+def test_a_reworded_retry_through_the_chat_door_is_a_duplicate_when_the_route_ends_with_another_name():
+    """The chat door logs the tool's route as the action and the tool itself as the name."""
+    from fi.alk.harness.call_runner import duplicate_commits
+
+    def chat_row(arguments, **kwargs):
+        return {**_logged("check_status", arguments, **kwargs), "action": "get_status"}
+
+    solution = [{"tool": "check_status", "arguments": {"ticket": 7, "note": "x"}, "fixed": {"ticket": "caller"}}]
+    log = [
+        chat_row({"ticket": 7, "note": "first try"}, error="response_lost"),
+        chat_row({"ticket": 7, "note": "retrying"}),
+    ]
+    assert len(duplicate_commits(log, solution)) == 1
+    # A tool its route ends with is not read again by its last part alone: `crm.update` is never `ticket.update`.
+    other_service = [{**row, "name": "update", "action": "ticket.update"} for row in log]
+    assert duplicate_commits(other_service, [{**solution[0], "tool": "crm.update"}]) == []
+
+
 def test_an_unreadable_action_log_leaves_duplicates_unknown_never_cleared(monkeypatch):
     from types import SimpleNamespace
 
