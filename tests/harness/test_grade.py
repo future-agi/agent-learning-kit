@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import random
 import threading
 from dataclasses import dataclass, field
@@ -12,6 +13,7 @@ from typing import Any
 import pytest
 
 from fi.alk.harness import hosted_scheduler as hs
+from fi.alk.harness import scenario_clock
 from fi.alk.harness.catalogue import Catalogue, SubGoal
 from fi.alk.harness.process_runtime import EnvironmentRuntime, RuntimeState
 from fi.alk.harness.run.grade import Result, ungraded_sub_goals
@@ -872,6 +874,8 @@ class _ClockWorldFactory:
 @dataclass
 class _DatedScenario(FakeScenario):
     solution: list[dict[str, Any]] = field(default_factory=list)
+    source_scenario_key: str | None = None
+    presented_fields: dict[str, Any] = field(default_factory=dict)
 
 
 def _booking(day: str) -> list[dict[str, Any]]:
@@ -1089,3 +1093,500 @@ def test_a_clock_read_that_overruns_runs_the_trial_and_discards_its_world(monkey
     assert ("mark_unhealthy", 0) in seen
     causes = [body["cause"] for event, body in outbound.events if event == "world_unhealthy"]
     assert any("clock read overran" in cause for cause in causes)
+
+
+# --- an authored world is moved to the run's date; a release-composed one never is ---
+
+_WORLD_ROWS = {
+    "clock": [{"now": "2026-11-01T09:00:00"}],
+    "slots": [{"slot_id": "S1", "day": "2026-11-06", "note": "keep 12345"}],
+}
+_ASKED = "Book 2026-11-06, say {date:+5}"
+# The moved-world tests' run date: 33 days past the clock, so 35 up to whole weeks.
+_MOVE_DATE = date(2026, 12, 4)
+
+
+@dataclass
+class _Schema:
+    """What a `_MovableWorld` reports of its database, and what was done to it: each table's
+    primary key, the tables `state()` leaves out (as it does one over its row cap), the
+    UNIQUE columns a change may not duplicate, the change numbered `fail_at` taking nothing,
+    and every change and clock read, in order."""
+
+    keys: dict[str, str] = field(default_factory=lambda: {"slots": "slot_id"})
+    hidden: tuple[str, ...] = ()
+    unique: tuple[tuple[str, str], ...] = ()
+    fail_at: int | None = None
+    writes: list[tuple[str, str, dict[str, Any]]] = field(default_factory=list)
+    clock_reads: int = 0
+
+
+class _MovableWorld(InMemoryWorld):
+    """A world whose rows its read-only handle shares and whose `change` really writes."""
+
+    def __init__(
+        self,
+        world_index: int,
+        rng: random.Random,
+        store: dict[str, Any],
+        schema: _Schema,
+        *,
+        read_only: bool = False,
+    ) -> None:
+        super().__init__(world_index, rng, read_only=read_only)
+        self.rows = store
+        self.schema = schema
+
+    def state(self, table: str | None = None) -> dict[str, list[dict[str, Any]]]:
+        if table == "clock":
+            self.schema.clock_reads += 1
+        if table is None:
+            names = [name for name in self.rows if name not in self.schema.hidden]
+        else:
+            names = [table]
+        return {name: [dict(row) for row in self.rows.get(name, [])] for name in names}
+
+    def query(self, sql: str, params: Any = ()) -> list[dict[str, Any]]:
+        if "pg_tables" in sql:
+            return [{"tablename": name} for name in self.rows]
+        indexes = [(table, column, True) for table, column in self.schema.keys.items()]
+        indexes += [(table, column, False) for table, column in self.schema.unique]
+        return [
+            {"index_id": f"{table}.{column}", "table_name": table, "column_name": column, "is_primary": primary}
+            for table, column, primary in indexes
+        ]
+
+    def change(self, collection: str, key: str, changes: dict[str, Any], *, by: str = "") -> int:
+        if self._read_only:
+            raise WorldReadOnly("read-only world")
+        self.schema.writes.append((collection, key, dict(changes)))
+        if self.schema.fail_at == len(self.schema.writes):
+            return 0
+        rows = self.rows[collection]
+        others = [row for row in rows if str(row[by]) != key]
+        for table, column in self.schema.unique:
+            if table == collection and column in changes:
+                if any(row[column] == changes[column] for row in others):
+                    raise RuntimeError(f"duplicate key value violates unique {column}")
+        hit = [row for row in rows if str(row[by]) == key]
+        for row in hit:
+            row.update(changes)
+        return len(hit)
+
+    def read_only(self) -> "_MovableWorld":
+        return _MovableWorld(self.world_index, self.rng, self.rows, self.schema, read_only=True)
+
+
+class _MovableWorldFactory:
+    def __init__(self, stores: list[dict[str, Any]], schema: _Schema) -> None:
+        self._stores = stores
+        self._schema = schema
+
+    async def create(self, runtime: EnvironmentRuntime, *, rng: random.Random) -> _MovableWorld:
+        store = self._stores[runtime.world_index]
+        return _MovableWorld(runtime.world_index, rng, store, self._schema)
+
+
+class _DatedRunner(FakeCallRunner):
+    """A runner that can be told how far a trial's dates moved, and reads its document as
+    the real runners do (`_with_scenario_edits`: edits by the scenario's own key, dates by
+    the trial's). Each call first waits, up to a bound, until `together` trials have been
+    told of their move, so one trial's move lands while another's call is under way."""
+
+    def __init__(self, *keys: str, together: int = 0) -> None:
+        booked = _call_outcome(calls=(hs.Call(name="book_appointment", arguments={}, ok=True),))
+        super().__init__({key: booked for key in keys or ("s1",)})
+        self.metadata: dict[str, Any] = {}
+        self.noted: list[tuple[tuple[str, ...], Any, int]] = []
+        self.seen: list[tuple[Any, dict[str, Any], dict[str, Any]]] = []
+        self._together = together
+
+    def shift_dates(self, keys: Any, anchor: Any, days: int) -> None:
+        self.noted.append((tuple(keys), anchor, days))
+        scenario_clock.record_date_shift(self.metadata, keys, anchor, days)
+
+    async def run(self, scenario: Any, runtime: EnvironmentRuntime, *, world: Any = None) -> hs.CallOutcome:
+        import asyncio
+
+        from fi.alk.harness.call_runner import _with_scenario_edits
+
+        for _ in range(100):
+            if len({keys for keys, _anchor, _days in self.noted}) >= self._together:
+                break
+            await asyncio.sleep(0.02)
+        if self._together:
+            # Whatever the other trials still have to note, they note now, mid-call.
+            await asyncio.sleep(0.1)
+        source = getattr(scenario, "source_scenario_key", None) or scenario.scenario_key
+        document = _with_scenario_edits(
+            {"instruction": _ASKED}, self.metadata, source, scenario.scenario_key
+        )
+        self.seen.append((scenario, document, world.state()))
+        return await super().run(scenario, runtime)
+
+
+def _dated(
+    key: str = "s1",
+    *,
+    day: str = "2026-11-06",
+    source: str | None = None,
+    sub_goals: list[Any] | None = None,
+    presented_fields: dict[str, Any] | None = None,
+) -> _DatedScenario:
+    if sub_goals is None:
+        sub_goals = [FakeSubGoal("booked", lambda w, c: None), FakeSubGoal("on_the_day", lambda w, c: None)]
+    return _DatedScenario(
+        key,
+        f"id-{key}",
+        sub_goals=sub_goals,
+        solution=_booking(day),
+        source_scenario_key=source,
+        presented_fields=presented_fields or {},
+    )
+
+
+@dataclass
+class _Moved:
+    receipts: list[hs.ResultReceipt]
+    runner: _DatedRunner
+    schema: _Schema
+    seen: list[tuple[str, int]]
+    stores: list[dict[str, Any]]
+
+    @property
+    def receipt(self) -> hs.ResultReceipt:
+        return self.receipts[0]
+
+
+def _moving(
+    *stores: dict[str, Any],
+    scenarios: list[Any] | None = None,
+    schema: _Schema | None = None,
+    runner: _DatedRunner | None = None,
+    pinned_clock: bool = False,
+    today: date = _MOVE_DATE,
+) -> _Moved:
+    """Runs `scenarios` (one booking of 2026-11-06 by default) on one world per store (a copy
+    of `_WORLD_ROWS` by default); the receipts come back in scenario-key order."""
+    import asyncio
+
+    worlds = list(stores) or [copy.deepcopy(_WORLD_ROWS)]
+    held = schema or _Schema()
+    given = scenarios or [_dated()]
+    calls = runner or _DatedRunner()
+
+    async def scenario() -> tuple[list[hs.ResultReceipt], list[tuple[str, int]]]:
+        outbound = FakeOutbound()
+        pool, _ = _pool(len(worlds), outbound=outbound)
+        await pool.start()
+        seen = _spy_world_outcomes(pool)
+        scheduler = hs.HostedScheduler(
+            pool=pool,
+            world_factory=_MovableWorldFactory(worlds, held),
+            call_runner=calls,
+            outbound=outbound,
+            job_seed=1,
+            pinned_clock=pinned_clock,
+            today=lambda: today,
+        )
+        result = await asyncio.wait_for(scheduler.run(given), timeout=10.0)
+        await pool.close()
+        return sorted(result.receipts, key=lambda one: one.scenario_key), seen
+
+    receipts, seen = asyncio.run(scenario())
+    return _Moved(receipts, calls, held, seen, worlds)
+
+
+def test_an_authored_world_a_month_past_its_clock_is_moved_and_not_held() -> None:
+    given = _dated(presented_fields={"instruction": "Book 2026-11-06"})
+    moved = _moving(scenarios=[given])
+
+    assert moved.receipt.failure is None
+    assert moved.receipt.status == "passed"
+    # Anchor 1 Nov, run 4 Dec: 33 days, up to 35.
+    assert moved.runner.noted == [(("s1",), None, 0), (("s1",), date(2026, 11, 1), 35)]
+    scenario, document, seen_world = moved.runner.seen[0]
+    # The reference, the situation shown to the judge, what the caller is told and the world
+    # all name the same moved day; text is untouched.
+    assert scenario.solution[0]["arguments"] == {"date": "2026-12-11", "time": "10:00"}
+    assert scenario.presented_fields == {"instruction": "Book 2026-12-11"}
+    assert document["instruction"] == "Book 2026-12-11, say 2026-12-11"
+    assert seen_world["slots"] == [{"slot_id": "S1", "day": "2026-12-11", "note": "keep 12345"}]
+    assert seen_world["clock"] == [{"now": "2026-12-06T09:00:00"}]
+    # Every other table first, the clock last: a world that fails part way reads as it was.
+    assert [table for table, _key, _changes in moved.schema.writes] == ["slots", "clock"]
+    assert given.solution[0]["arguments"]["date"] == "2026-11-06"
+
+
+def test_a_release_composed_bundle_sees_its_dates_byte_for_byte() -> None:
+    given = _dated()
+    moved = _moving(scenarios=[given], pinned_clock=True)
+
+    assert moved.receipt.failure is None
+    assert moved.runner.noted == []
+    scenario, document, seen_world = moved.runner.seen[0]
+    assert scenario.solution is given.solution
+    assert document == {"instruction": _ASKED}
+    assert moved.schema.clock_reads == 0
+    assert moved.stores[0] == _WORLD_ROWS
+    assert seen_world == _WORLD_ROWS
+
+
+def test_trials_of_one_scenario_on_worlds_moved_differently_each_read_their_own_move() -> None:
+    # Two worlds, two trials of one authored scenario; each call reads its document only once
+    # both trials have been told of their move.
+    early = copy.deepcopy(_WORLD_ROWS)
+    early["clock"] = [{"now": "2026-10-25T09:00:00"}]
+    trials = [_dated("s1-t1", source="s1"), _dated("s1-t2", source="s1")]
+    runner = _DatedRunner("s1-t1", "s1-t2", together=2)
+
+    moved = _moving(copy.deepcopy(_WORLD_ROWS), early, scenarios=trials, runner=runner)
+
+    assert [one.status for one in moved.receipts] == ["passed", "passed"]
+    # Each trial's note is its own: the scenario's shared key is never written or cleared.
+    assert {keys for keys, _anchor, _days in runner.noted} == {("s1-t1",), ("s1-t2",)}
+    assert set(runner.metadata[scenario_clock.METADATA_KEY]) == {"s1-t1", "s1-t2"}
+    days = []
+    for scenario, document, world in runner.seen:
+        day = world["slots"][0]["day"]
+        days.append(day)
+        # The reference and what the caller is told match the world this trial ran on.
+        assert scenario.solution[0]["arguments"]["date"] == day
+        assert document["instruction"].startswith(f"Book {day}, ")
+    # 1 Nov moved 35 days, 25 Oct moved 42.
+    assert sorted(days) == ["2026-12-11", "2026-12-18"]
+
+
+def test_a_trial_whose_world_cannot_move_leaves_another_trial_s_move_alone() -> None:
+    stuck = copy.deepcopy(_WORLD_ROWS)
+    # Two dated rows and no key to tell them apart by: this world cannot be moved.
+    stuck["notes"] = [{"text": "from 2026-11-02"}, {"text": "from 2026-11-03"}]
+    before = copy.deepcopy(stuck)
+    trials = [_dated("s1-t1", source="s1"), _dated("s1-t2", source="s1")]
+    runner = _DatedRunner("s1-t1", "s1-t2", together=2)
+
+    moved = _moving(copy.deepcopy(_WORLD_ROWS), stuck, scenarios=trials, runner=runner)
+
+    held = [one for one in moved.receipts if one.status == "errored"]
+    ran = [one for one in moved.receipts if one.status == "passed"]
+    assert len(held) == 1 and len(ran) == 1
+    assert held[0].failure is not None
+    assert held[0].failure.code == hs.SCENARIO_DATES_PASSED
+    assert "2026-11-06" in held[0].failure.message
+    [(scenario, document, world)] = runner.seen
+    assert scenario.scenario_key == ran[0].scenario_key
+    assert world["slots"][0]["day"] == "2026-12-11"
+    assert document["instruction"] == "Book 2026-12-11, say 2026-12-11"
+    assert moved.stores[1] == before
+    assert ("mark_unhealthy", 1) not in moved.seen
+
+
+def test_a_move_that_fails_part_way_holds_the_trial_and_discards_its_world() -> None:
+    rows = copy.deepcopy(_WORLD_ROWS)
+    rows["slots"].append({"slot_id": "S2", "day": "2026-11-13", "note": ""})
+
+    moved = _moving(rows, schema=_Schema(fail_at=2))
+
+    failure = moved.receipt.failure
+    assert failure is not None
+    assert failure.code == hs.SCENARIO_DATES_PASSED
+    assert "could not be moved 35 days" in failure.message
+    assert moved.runner.calls == []
+    # The latest slot moved first; the second did not take, so the clock was never reached.
+    assert [key for _table, key, _changes in moved.schema.writes] == ["S2", "S1"]
+    assert rows["clock"] == _WORLD_ROWS["clock"]
+    assert ("mark_unhealthy", 0) in moved.seen
+
+
+def test_a_world_whose_dated_rows_cannot_be_addressed_is_held_and_never_written() -> None:
+    rows = copy.deepcopy(_WORLD_ROWS)
+    rows["notes"] = [{"text": "from 2026-11-02"}, {"text": "from 2026-11-03"}]
+
+    moved = _moving(rows)
+
+    failure = moved.receipt.failure
+    assert failure is not None
+    assert failure.code == hs.SCENARIO_DATES_PASSED
+    assert "2026-11-06" in failure.message
+    assert moved.schema.writes == []
+    assert moved.runner.calls == []
+    assert ("mark_unhealthy", 0) not in moved.seen
+
+
+@pytest.mark.parametrize("hidden,runs", [("history", False), ("_alk_tool_trace", True)])
+def test_a_table_state_leaves_out_holds_the_trial_unless_it_is_the_harness_s_own(
+    hidden: str, runs: bool
+) -> None:
+    rows = copy.deepcopy(_WORLD_ROWS)
+    rows[hidden] = [{"id": 1, "at": "2026-10-30T10:00:00"}]
+
+    moved = _moving(rows, schema=_Schema(keys={"slots": "slot_id", hidden: "id"}, hidden=(hidden,)))
+
+    if runs:
+        assert moved.receipt.failure is None
+        assert rows["slots"][0]["day"] == "2026-12-11"
+    else:
+        failure = moved.receipt.failure
+        assert failure is not None
+        assert failure.code == hs.SCENARIO_DATES_PASSED
+        assert moved.schema.writes == []
+        assert moved.runner.calls == []
+    # A table left out of the snapshot is never written either way.
+    assert rows[hidden] == [{"id": 1, "at": "2026-10-30T10:00:00"}]
+
+
+def test_a_unique_date_column_moves_latest_first_and_never_collides() -> None:
+    # Fourteen consecutive days moved one week: in key order ('9', '8', '7', ...) day 7 would
+    # land on day 14 before it moved.
+    rows = {
+        "clock": [{"now": "2026-11-01T09:00:00"}],
+        "slots": [{"id": number, "day": date(2026, 11, number)} for number in range(1, 15)],
+    }
+    schema = _Schema(keys={"slots": "id"}, unique=(("slots", "day"),))
+
+    moved = _moving(rows, schema=schema, today=date(2026, 11, 8))
+
+    assert moved.receipt.failure is None
+    order = [key for table, key, _changes in schema.writes if table == "slots"]
+    assert order == [str(number) for number in range(14, 0, -1)]
+    assert [row["day"] for row in rows["slots"]] == [
+        date(2026, 11, number + 7) for number in range(1, 15)
+    ]
+    assert rows["clock"] == [{"now": "2026-11-08T09:00:00"}]
+
+
+def test_a_date_key_moves_by_its_own_value_not_another_column_s() -> None:
+    # Latest by `expires` would move 6 Nov onto 13 Nov while 13 Nov still holds it.
+    rows = {
+        "clock": [{"now": "2026-11-01T09:00:00"}],
+        "slots": [
+            {"day": "2026-11-06", "expires": "2026-12-31"},
+            {"day": "2026-11-13", "expires": "2026-11-14"},
+        ],
+    }
+
+    moved = _moving(rows, schema=_Schema(keys={"slots": "day"}), today=date(2026, 11, 8))
+
+    assert moved.receipt.failure is None
+    assert [key for _table, key, _changes in moved.schema.writes] == [
+        "2026-11-13",
+        "2026-11-06",
+        "2026-11-01T09:00:00",
+    ]
+    assert [row["day"] for row in rows["slots"]] == ["2026-11-13", "2026-11-20"]
+
+
+def test_unique_columns_the_planned_order_would_collide_on_hold_before_any_write() -> None:
+    # Latest first over `opens` and `closes`, the row opening 6 Nov goes first and would land
+    # on the 13 Nov another row still opens on.
+    rows = {
+        "clock": [{"now": "2026-11-01T09:00:00"}],
+        "slots": [
+            {"id": 1, "opens": "2026-11-06", "closes": "2026-11-20"},
+            {"id": 2, "opens": "2026-11-13", "closes": "2026-11-14"},
+        ],
+    }
+    schema = _Schema(keys={"slots": "id"}, unique=(("slots", "opens"), ("slots", "closes")))
+
+    moved = _moving(rows, schema=schema, today=date(2026, 11, 8))
+
+    failure = moved.receipt.failure
+    assert failure is not None
+    assert failure.code == hs.SCENARIO_DATES_PASSED
+    assert schema.writes == []
+    assert moved.runner.calls == []
+    # Nothing was written, so the world goes back to the pool.
+    assert ("release", 0) in moved.seen and ("mark_unhealthy", 0) not in moved.seen
+
+
+@pytest.mark.parametrize(
+    "literal,reason",
+    [("2026-11-06", scenario_clock.CHECKS_HELD), ("{date:+5}", scenario_clock.TOKENS_HELD)],
+    ids=["date", "token"],
+)
+def test_a_check_whose_code_names_a_date_holds_the_trial_and_moves_nothing(
+    literal: str, reason: str
+) -> None:
+    from fi.alk.harness.scenario_source import _compile_entry, _CompiledSubGoal
+
+    source = (
+        "def check(world, calls):\n"
+        f"    booked = [c for c in calls if c.arguments.get('date') == '{literal}']\n"
+        "    return None if booked else 'not booked on the day'\n"
+    )
+    check = _compile_entry(source, label="checks/booked.py", entry="check")
+    goal = _CompiledSubGoal(name="booked", judged="", check=check)
+
+    moved = _moving(scenarios=[_dated(sub_goals=[goal])])
+
+    failure = moved.receipt.failure
+    assert failure is not None
+    assert failure.code == hs.SCENARIO_DATES_PASSED
+    assert reason in failure.message
+    assert moved.schema.writes == []
+    assert moved.runner.calls == []
+
+
+def test_a_token_with_no_clock_to_render_from_holds_the_trial() -> None:
+    rows = copy.deepcopy(_WORLD_ROWS)
+    rows["clock"] = []
+
+    hooked = _moving(rows, scenarios=[_dated(day="{date:+5}")])
+
+    failure = hooked.receipt.failure
+    assert failure is not None
+    assert failure.code == hs.SCENARIO_DATES_PASSED
+    assert scenario_clock.TOKENS_HELD in failure.message
+    assert hooked.runner.calls == []
+
+    # A runner with no way to move the caller's text holds it too.
+    receipt, runner, _, _ = _run_dated(clock=[{"now": "2026-11-01T09:00:00"}], solution=_booking("{date:+5}"))
+    assert receipt.failure is not None
+    assert receipt.failure.code == hs.SCENARIO_DATES_PASSED
+    assert scenario_clock.TOKENS_HELD in receipt.failure.message
+    assert runner.calls == []
+
+
+def test_a_case_whose_dates_are_all_ahead_runs_as_before_with_its_tokens_rendered() -> None:
+    plain = _moving(scenarios=[_dated(day="2026-12-20")])
+
+    assert plain.receipt.failure is None
+    # Nothing has passed and nothing needs rendering: the clock is not even read.
+    assert plain.runner.noted == [(("s1",), None, 0)]
+    assert plain.schema.clock_reads == 0
+    assert plain.schema.writes == []
+
+    tokened = _moving(scenarios=[_dated(day="2026-12-20", presented_fields={"instruction": _ASKED})])
+
+    assert tokened.receipt.failure is None
+    assert tokened.runner.noted == [(("s1",), None, 0), (("s1",), date(2026, 11, 1), 0)]
+    assert tokened.schema.writes == []
+    scenario, document, _world = tokened.runner.seen[0]
+    assert document["instruction"] == "Book 2026-11-06, say 2026-11-06"
+    assert scenario.presented_fields == {"instruction": "Book 2026-11-06, say 2026-11-06"}
+
+
+@pytest.mark.parametrize(
+    "clock,day",
+    [
+        ([{"now": "2026-11-01T09:00:00"}], "2026-12-03"),
+        ([{"now": "2026-11-01T09:00:00"}], "2026-10-20"),
+        ([{"now": "soon"}], "2026-11-06"),
+        ([], "2026-11-06"),
+    ],
+    ids=["a_day_behind", "before_the_clock", "unreadable_clock", "no_clock"],
+)
+def test_a_runner_that_can_move_dates_runs_unmoved_where_the_hold_would_not_fire(
+    clock: Any, day: str
+) -> None:
+    rows = copy.deepcopy(_WORLD_ROWS)
+    rows["clock"] = clock
+    before = copy.deepcopy(rows)
+
+    moved = _moving(rows, scenarios=[_dated(day=day)])
+
+    assert moved.receipt.failure is None
+    assert moved.runner.calls == [("s1", 0)]
+    assert moved.runner.noted == [(("s1",), None, 0)]
+    assert moved.schema.writes == []
+    assert rows == before

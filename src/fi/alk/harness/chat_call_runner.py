@@ -40,6 +40,7 @@ from .outbound import ArtifactKind, format_rfc3339_millis
 from .process_runtime import AgentProcess, EnvironmentRuntime
 from .run.conversation import ChatActors, TargetConversationEnded, Transcript, converse
 from .scenario import Scenario as ConversationScenario
+from .scenario_clock import record_date_shift
 from .source_folder import contract_folder
 from .usage import (
     UsageDenied,
@@ -1175,6 +1176,11 @@ class HostedChatCallRunner:
         """Whether the trial started from the seed, as the process that ran its setup read it first."""
         self._records.started(id(runtime), state)
 
+    def shift_dates(self, keys: Sequence[str], anchor: Any, days: int) -> None:
+        """The scheduler moved these trials' dates `days` (keys are execution keys): the
+        document read for the trial's call is moved to match."""
+        record_date_shift(self._context.job.metadata, keys, anchor, days)
+
     async def run(
         self,
         scenario: Scenario,
@@ -1213,6 +1219,7 @@ class HostedChatCallRunner:
             _scenario_document(self._context.bundle_dir, source_key),
             getattr(self._context.job, "metadata", None),
             source_key,
+            scenario.scenario_key,
         )
         document = as_played(document, self._context.bundle_dir, job_actors_switch(self._context.job))
         target_world = tool_world(

@@ -596,6 +596,14 @@ fault failed. Given arguments, both keep only the calls made with those values.
 `14:00:00`), and ids. Anything said in words (`89 dollars`, a spoken date) is compared as text, so
 compare records: the value in the form the world holds it. `same_id(a, b)` compares ids.
 
+**Dates in a scenario.** Fix them as ISO dates (`2026-11-06`) after the world's clock, in the
+instruction, the persona and the reference alike. Once the run's date passes a date the reference
+fixes, an authored world is moved forward by whole weeks (weekdays stay true) and every ISO date in
+the world, the reference, the sub-goal text and what the caller is told moves with it, so the case
+stays passable. A date written only in words ("next Friday") is not moved: tie it to the clock's
+date. Checks compare against the reference or the world, never a date literal in their code: a
+check that names a date cannot move, so its case is held instead of run.
+
 **A check that only asks whether a tool was called is not a check.** It proves the plumbing worked, not
 that the agent behaved: any agent that reaches the tool at all passes it, and no agent that behaves
 correctly by another route can. Assert the arguments it was given, or the state the world was left in.

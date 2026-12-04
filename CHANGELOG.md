@@ -17,6 +17,12 @@ All notable release changes for Agent Learning Kit are tracked here.
 - An RL episode's terminal result carries `futureagi_usage`: the usage record the chat simulation's
   own `record_text_usage` makes for the simulated customer's tokens (action, amount, funding,
   outcome), with one stable `id` per episode. A move's result carries no usage.
+- Authored scenario suites keep passing for a correct agent after their absolute dates go by. Once the run's date has
+  passed a date the reference fixes, the world's clock and dated rows, the reference, the judge's text and what the
+  caller is told move forward together by whole weeks (weekdays stay true), separately for each trial. Other cases run
+  as before. `{date:+N}` and `{date:+N:spoken}` render from the world's clock. Sealed-release bundles never move; a case
+  that cannot move whole (no readable clock, dates in check code, a table too large for `state()`, a UNIQUE clash) or a
+  token that cannot render is held as before.
 - Tracing content settings now govern exported spans. `TraceConfig.content` (`capture_prompts`, `capture_completions`,
   `max_content_length`, `redact_patterns`, `redact_pii`) applies to every instrumentor's prompt and completion attributes,
   to the content on guardrail screening spans and to the evaluation explanations written by span enrichment and
