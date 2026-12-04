@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from http.client import IncompleteRead, RemoteDisconnected
 from io import BytesIO
 from urllib.error import HTTPError
 
@@ -9,13 +10,20 @@ import pytest
 import fi.alk.harness.provider_import as provider_import
 
 from fi.alk.harness.provider_import import (
+    ProviderCleanupIncomplete,
     ProviderImportError,
     ProviderImportSpec,
     clone_provider_target,
     destroy_imported_target,
     inspect_provider_target,
 )
-from fi.alk.harness.provider_lifecycle import ProviderContext
+from fi.alk.harness.provider_lifecycle import (
+    ProviderCleanupReceipt,
+    ProviderContext,
+    ProviderProvisionReceipt,
+    ProviderResource,
+    ProviderTarget,
+)
 
 
 def _context(provider: str) -> ProviderContext:
@@ -869,3 +877,372 @@ def test_a_map_of_one_header_is_withheld_as_headers_are() -> None:
             }
         ]
     }
+
+
+def _clone_receipt(
+    provider: str, target: tuple[str, str], resources: list[tuple[str, str]]
+) -> ProviderProvisionReceipt:
+    return ProviderProvisionReceipt(
+        schema_version="1",
+        provider=provider,
+        attempt_id="attempt-1",
+        world_id="0",
+        target=ProviderTarget(kind=target[0], id=target[1]),
+        resources=[
+            ProviderResource(kind=kind, id=resource_id, owned=True)
+            for kind, resource_id in resources
+        ],
+        cleanup=ProviderCleanupReceipt(idempotency_key=f"attempt-1:0:{provider}"),
+    )
+
+
+def test_vapi_cleanup_deletes_the_other_resources_when_one_delete_fails() -> None:
+    deletes: list[str] = []
+    waits: list[float] = []
+
+    def request(method, url, _api_key, _body):
+        assert method == "DELETE"
+        deletes.append(url)
+        if url.endswith("/assistant/a1"):
+            raise ProviderImportError("provider_api_error: DELETE returned HTTP 500")
+        return {}
+
+    receipt = _clone_receipt(
+        "vapi", ("assistant", "a1"), [("tool", "t1"), ("tool", "t2"), ("assistant", "a1")]
+    )
+
+    with pytest.raises(ProviderCleanupIncomplete) as raised:
+        destroy_imported_target(
+            ProviderImportSpec(
+                type="vapi", source_target_id="source-assistant", public_capability="tools"
+            ),
+            receipt=receipt,
+            api_key="vapi-secret",
+            request=request,
+            sleep=waits.append,
+        )
+
+    # The tools are still deleted, before the 5xx is tried again (three tries in all).
+    assert deletes == [
+        "https://api.vapi.ai/assistant/a1",
+        "https://api.vapi.ai/tool/t2",
+        "https://api.vapi.ai/tool/t1",
+        "https://api.vapi.ai/assistant/a1",
+        "https://api.vapi.ai/assistant/a1",
+    ]
+    assert waits == [1.0, 2.0]
+    assert [resource.id for resource in raised.value.remaining] == ["a1"]
+    assert "assistant a1" in str(raised.value)
+    assert "HTTP 500" in str(raised.value)
+    assert "vapi-secret" not in str(raised.value)
+
+
+def test_cleanup_retries_a_failure_that_can_pass_but_not_a_refusal() -> None:
+    attempts: dict[str, int] = {}
+    waits: list[float] = []
+
+    def request(_method, url, _api_key, _body):
+        resource_id = url.rsplit("/", 1)[-1]
+        attempts[resource_id] = attempts.get(resource_id, 0) + 1
+        if resource_id == "t1" and attempts[resource_id] == 1:
+            raise ProviderImportError("provider_api_error: DELETE returned HTTP 429")
+        if resource_id == "t1" and attempts[resource_id] == 2:
+            raise ProviderImportError("provider_api_unavailable: DELETE TimeoutError")
+        if resource_id == "t2":
+            raise ProviderImportError("provider_api_error: DELETE returned HTTP 403")
+        if resource_id == "a1":
+            raise ProviderImportError("provider_api_error: DELETE returned HTTP 404")
+        return {}
+
+    receipt = _clone_receipt(
+        "vapi", ("assistant", "a1"), [("tool", "t1"), ("tool", "t2"), ("assistant", "a1")]
+    )
+
+    with pytest.raises(ProviderCleanupIncomplete) as raised:
+        destroy_imported_target(
+            ProviderImportSpec(
+                type="vapi", source_target_id="source-assistant", public_capability="tools"
+            ),
+            receipt=receipt,
+            api_key="vapi-secret",
+            request=request,
+            sleep=waits.append,
+        )
+
+    # A 404 counts as deleted, a 403 is not tried again, a 429 and a timeout are.
+    assert attempts == {"a1": 1, "t2": 1, "t1": 3}
+    assert waits == [1.0, 2.0]
+    assert [resource.id for resource in raised.value.remaining] == ["t2"]
+
+
+def test_retell_cleanup_deletes_the_llm_when_the_agent_delete_keeps_failing() -> None:
+    deletes: list[str] = []
+
+    def request(_method, url, _api_key, _body):
+        deletes.append(url)
+        if "/delete-agent/" in url:
+            raise ProviderImportError("provider_api_error: DELETE returned HTTP 503")
+        return {}
+
+    receipt = _clone_receipt(
+        "retell",
+        ("voice_agent", "cloned-agent"),
+        [("retell_llm", "cloned-llm"), ("voice_agent", "cloned-agent")],
+    )
+
+    with pytest.raises(ProviderCleanupIncomplete) as raised:
+        destroy_imported_target(
+            ProviderImportSpec(
+                type="retell", source_target_id="source-agent", public_capability="tools"
+            ),
+            receipt=receipt,
+            api_key="retell-secret",
+            request=request,
+            sleep=lambda _seconds: None,
+        )
+
+    assert deletes == [
+        "https://api.retellai.com/delete-agent/cloned-agent",
+        "https://api.retellai.com/delete-retell-llm/cloned-llm",
+        "https://api.retellai.com/delete-agent/cloned-agent",
+        "https://api.retellai.com/delete-agent/cloned-agent",
+    ]
+    assert [resource.id for resource in raised.value.remaining] == ["cloned-agent"]
+
+
+def _vapi_spec() -> ProviderImportSpec:
+    return ProviderImportSpec(
+        type="vapi", source_target_id="source-assistant", public_capability="tools"
+    )
+
+
+def test_a_connection_dropped_on_one_delete_is_tried_again_and_the_rest_still_deleted() -> (
+    None
+):
+    deletes: list[str] = []
+    waits: list[float] = []
+
+    def request(_method, url, _api_key, _body):
+        deletes.append(url)
+        if url.endswith("/assistant/a1") and deletes.count(url) == 1:
+            # What urllib raises, unwrapped, when the provider drops the connection mid-answer.
+            raise ConnectionResetError(54, "Connection reset by peer")
+        return {}
+
+    receipt = _clone_receipt(
+        "vapi", ("assistant", "a1"), [("tool", "t1"), ("tool", "t2"), ("assistant", "a1")]
+    )
+
+    destroy_imported_target(
+        _vapi_spec(),
+        receipt=receipt,
+        api_key="vapi-secret",
+        request=request,
+        sleep=waits.append,
+    )
+
+    assert deletes == [
+        "https://api.vapi.ai/assistant/a1",
+        "https://api.vapi.ai/tool/t2",
+        "https://api.vapi.ai/tool/t1",
+        "https://api.vapi.ai/assistant/a1",
+    ]
+    assert waits == [1.0]
+
+
+def test_a_delete_that_fails_for_another_reason_is_not_retried_and_never_stops_the_rest() -> (
+    None
+):
+    deletes: list[str] = []
+
+    def request(_method, url, _api_key, _body):
+        deletes.append(url)
+        if url.endswith("/tool/t2"):
+            raise ValueError("unexpected answer")
+        return {}
+
+    receipt = _clone_receipt(
+        "vapi", ("assistant", "a1"), [("tool", "t1"), ("tool", "t2"), ("assistant", "a1")]
+    )
+
+    with pytest.raises(ProviderCleanupIncomplete) as raised:
+        destroy_imported_target(
+            _vapi_spec(),
+            receipt=receipt,
+            api_key="vapi-secret",
+            request=request,
+            sleep=lambda _seconds: None,
+        )
+
+    assert deletes == [
+        "https://api.vapi.ai/assistant/a1",
+        "https://api.vapi.ai/tool/t2",
+        "https://api.vapi.ai/tool/t1",
+    ]
+    assert [resource.id for resource in raised.value.remaining] == ["t2"]
+    assert "provider_cleanup_error: DELETE ValueError" in str(raised.value)
+
+
+@pytest.mark.parametrize(
+    "dropped",
+    [
+        lambda: RemoteDisconnected("Remote end closed connection without response"),
+        lambda: ConnectionResetError(54, "Connection reset by peer"),
+        lambda: IncompleteRead(b"", 12),
+    ],
+    ids=["remote-disconnected", "connection-reset", "incomplete-read"],
+)
+def test_a_connection_the_provider_drops_while_answering_is_unavailable(
+    monkeypatch: pytest.MonkeyPatch, dropped
+) -> None:
+    def urlopen(_request, timeout):
+        raise dropped()
+
+    monkeypatch.setattr(provider_import, "urlopen", urlopen)
+
+    with pytest.raises(ProviderImportError, match="^provider_api_unavailable: DELETE "):
+        provider_import._request_json(
+            "DELETE", "https://api.vapi.ai/tool/t1", "vapi-secret", None
+        )
+
+
+def test_cleanup_deletes_wait_ten_seconds_at_most(monkeypatch: pytest.MonkeyPatch) -> None:
+    timeouts: list[float] = []
+
+    class Answer:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def read(self) -> bytes:
+            return b""
+
+    def urlopen(_request, timeout):
+        timeouts.append(timeout)
+        return Answer()
+
+    monkeypatch.setattr(provider_import, "urlopen", urlopen)
+
+    destroy_imported_target(
+        _vapi_spec(),
+        receipt=_clone_receipt("vapi", ("assistant", "a1"), [("assistant", "a1")]),
+        api_key="vapi-secret",
+    )
+
+    assert timeouts == [10.0]
+
+
+def test_cleanup_sends_no_delete_and_starts_no_wait_past_its_deadline() -> None:
+    now = [0.0]
+    deletes: list[str] = []
+    waits: list[float] = []
+
+    def request(_method, url, _api_key, _body):
+        deletes.append(url)
+        now[0] += 4.0
+        raise ProviderImportError("provider_api_error: DELETE returned HTTP 503")
+
+    receipt = _clone_receipt(
+        "vapi", ("assistant", "a1"), [("tool", "t1"), ("tool", "t2"), ("assistant", "a1")]
+    )
+
+    with pytest.raises(ProviderCleanupIncomplete) as raised:
+        destroy_imported_target(
+            _vapi_spec(),
+            receipt=receipt,
+            api_key="vapi-secret",
+            request=request,
+            sleep=waits.append,
+            deadline=6.0,
+            clock=lambda: now[0],
+        )
+
+    # Sent at 0 s and 4 s; at 8 s the deadline has passed, so t1 is not tried and no retry waits.
+    assert deletes == ["https://api.vapi.ai/assistant/a1", "https://api.vapi.ai/tool/t2"]
+    assert waits == []
+    assert {resource.id for resource in raised.value.remaining} == {"a1", "t1", "t2"}
+    assert "tool t1 (not tried before the cleanup deadline)" in str(raised.value)
+
+
+def test_cleanup_without_retry_tries_each_resource_once() -> None:
+    deletes: list[str] = []
+    waits: list[float] = []
+
+    def request(_method, url, _api_key, _body):
+        deletes.append(url)
+        raise ProviderImportError("provider_api_error: DELETE returned HTTP 503")
+
+    with pytest.raises(ProviderCleanupIncomplete):
+        destroy_imported_target(
+            _vapi_spec(),
+            receipt=_clone_receipt("vapi", ("assistant", "a1"), [("assistant", "a1")]),
+            api_key="vapi-secret",
+            request=request,
+            sleep=waits.append,
+            retry=False,
+        )
+
+    assert deletes == ["https://api.vapi.ai/assistant/a1"]
+    assert waits == []
+
+
+def _provider_answers(
+    monkeypatch: pytest.MonkeyPatch, status: int, body: bytes
+) -> list[str]:
+    """Every DELETE goes through the real request code and gets this error answer."""
+    tries: list[str] = []
+
+    def urlopen(request, timeout):
+        tries.append(request.full_url)
+        raise HTTPError(request.full_url, status, "error", {}, BytesIO(body))
+
+    monkeypatch.setattr(provider_import, "urlopen", urlopen)
+    return tries
+
+
+@pytest.mark.parametrize(
+    ("status", "tries", "waits"),
+    [(403, 1, []), (500, 3, [1.0, 2.0])],
+    ids=["refused", "provider-error"],
+)
+def test_a_provider_body_that_says_404_never_counts_as_deleted(
+    monkeypatch: pytest.MonkeyPatch, status: int, tries: int, waits: list[float]
+) -> None:
+    # Only the status the request code puts first is read: the provider's body after it is
+    # its own text, and here it names a 404 and a 503 the DELETE itself did not get.
+    sent = _provider_answers(
+        monkeypatch,
+        status,
+        b'{"message":"upstream returned HTTP 404 for /assistant/a1, then HTTP 503"}',
+    )
+    slept: list[float] = []
+
+    with pytest.raises(ProviderCleanupIncomplete) as raised:
+        destroy_imported_target(
+            _vapi_spec(),
+            receipt=_clone_receipt("vapi", ("assistant", "a1"), [("assistant", "a1")]),
+            api_key="vapi-secret",
+            sleep=slept.append,
+        )
+
+    assert sent == ["https://api.vapi.ai/assistant/a1"] * tries
+    assert slept == waits
+    assert [resource.id for resource in raised.value.remaining] == ["a1"]
+    assert f"HTTP {status}" in str(raised.value)
+
+
+def test_a_provider_404_still_counts_as_deleted(monkeypatch: pytest.MonkeyPatch) -> None:
+    sent = _provider_answers(monkeypatch, 404, b'{"message":"Not Found"}')
+    slept: list[float] = []
+
+    destroy_imported_target(
+        _vapi_spec(),
+        receipt=_clone_receipt("vapi", ("assistant", "a1"), [("assistant", "a1")]),
+        api_key="vapi-secret",
+        sleep=slept.append,
+    )
+
+    assert sent == ["https://api.vapi.ai/assistant/a1"]
+    assert slept == []

@@ -26,6 +26,7 @@ import urllib.request
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Union
 
+from fi.simulate._sunset import STUDIO_SCENARIO_PULL, warn_legacy_simulate
 from fi.simulate.simulation.models import (
     Persona,
     PersonaIdentity,
@@ -544,6 +545,7 @@ def pull_scenarios(
     Composes scenario + linked-Dataset rows + persona reads (soft link via
     ``metadata.persona_ids``) client-side. Pulled scenarios stay kind=None —
     legacy untyped is NEVER silently retyped (ARCH §2a)."""
+    warn_legacy_simulate(STUDIO_SCENARIO_PULL)
     cfg = _config(config)
     headers = _headers(cfg)
     base = str(cfg.api_url).rstrip("/")
