@@ -444,6 +444,7 @@ class ReceiptFailure:
     stage: str
     code: str
     message: str
+    details: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -513,6 +514,7 @@ _CODE_DOMAIN: dict[str, FailureDomain] = {
     "worker_limits_not_enforced": FailureDomain.ENVIRONMENT,
     "world_usage": FailureDomain.SIMULATOR,
     "world_unavailable": FailureDomain.ENVIRONMENT,
+    "site_reset_failed": FailureDomain.ENVIRONMENT,
     # Text rehearsal's own endings: the agent's setup or the scenario cannot be driven with text,
     # so another attempt would end the same way (never retried: _NOT_RUN_AGAIN).
     "text_rehearsal_no_reply": FailureDomain.ENVIRONMENT,
@@ -677,13 +679,16 @@ def duplicate_reason(duplicates: Sequence[Mapping[str, Any]]) -> str:
     )
 
 
-def _failure(code: str, message: str) -> ReceiptFailure:
+def _failure(
+    code: str, message: str, *, details: dict[str, Any] | None = None
+) -> ReceiptFailure:
     return ReceiptFailure(
         # C3 §4.5 step 5: `.get(...)`-with-default so an unmapped code cannot KeyError here.
         domain=_domain_for(code).value,
         stage=HarnessStage.RUNNING.value,
         code=code,
         message=_truncate(message),
+        details=details,
     )
 
 
@@ -1096,6 +1101,7 @@ class WorldPool:
         self._fresh: set[int] = (
             set()
         )  # m9: provisioned/recovered but never yet leased/reset
+        self._last_reset_ms: dict[int, int] = {}
         self._effective_size = 0  # R2: the achieved world count `start()` settled on
         # The §2f (code, domain) pair (or `None`) behind the most recent demotion/reconcile-failure
         # for a down world index -- read by `lease()`'s exhaustion check to decide whether a
@@ -1132,6 +1138,36 @@ class WorldPool:
 
     def call_file(self, world_index: int) -> Path:
         return simulation_call_file(self._work_directory, world_index)
+
+    def last_reset_ms(self, world_index: int) -> int | None:
+        """Duration in milliseconds of the most recent reset+readiness check for `world_index`."""
+        return self._last_reset_ms.get(world_index)
+
+    @property
+    def simulated_sites(self) -> list[dict[str, Any]]:
+        """Simulated sites declared on this pool's bundle (`metadata.simulated_sites`), if any."""
+        metadata = getattr(self._bundle, "metadata", None)
+        if metadata is None and isinstance(self._bundle, Mapping):
+            metadata = self._bundle.get("metadata")
+        if isinstance(metadata, Mapping) and isinstance(metadata.get("simulated_sites"), list):
+            return [dict(item) for item in metadata["simulated_sites"] if isinstance(item, Mapping)]
+        manifest_path = Path(self._bundle_dir) / "manifest.json"
+        if manifest_path.is_file():
+            try:
+                raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                raw = None
+            if isinstance(raw, Mapping):
+                bundle_meta = raw.get("metadata")
+                if isinstance(bundle_meta, Mapping) and isinstance(
+                    bundle_meta.get("simulated_sites"), list
+                ):
+                    return [
+                        dict(item)
+                        for item in bundle_meta["simulated_sites"]
+                        if isinstance(item, Mapping)
+                    ]
+        return []
 
     @property
     def effective_size(self) -> int:
@@ -1309,6 +1345,7 @@ class WorldPool:
 
             reset_exc: Exception | None = None
             probed_runtime: EnvironmentRuntime | None = None
+            reset_started = time.monotonic()
             if not skip_reset:
                 async with self._provider_lock:
                     if self._closed:
@@ -1367,6 +1404,9 @@ class WorldPool:
                     self._state_lock.notify_all()
                     continue
                 if is_healthy and runtime.state is RuntimeState.READY:
+                    self._last_reset_ms[world_index] = max(
+                        0, int(round((time.monotonic() - reset_started) * 1000))
+                    )
                     self._state_lock.notify_all()
                     return world_index, runtime
                 cause = (
@@ -1897,6 +1937,17 @@ def _record_scenario(span: Any, receipt: Any, context: Any) -> None:
     )
 
 
+def _takes_keyword(fn: Any, keyword: str) -> bool:
+    try:
+        signature = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    return any(
+        param.kind is inspect.Parameter.VAR_KEYWORD or param.name == keyword
+        for param in signature.parameters.values()
+    )
+
+
 class HostedScheduler:
     """Drains a job's scenario list across a `WorldPool`, one asyncio task per scenario — lease()
     blocking when the pool is saturated is what caps concurrency at W, so nothing here re-derives
@@ -1918,8 +1969,14 @@ class HostedScheduler:
         joint_judge: JointJudgeFn | None = None,
         worker_processes: dict[str, str] | None = None,
         worker_names: dict[str, str] | None = None,
+        simulated_sites: Sequence[Mapping[str, Any]] | None = None,
     ) -> None:
         self._pool = pool
+        self._simulated_sites = (
+            [dict(item) for item in simulated_sites]
+            if simulated_sites is not None
+            else list(getattr(pool, "simulated_sites", ()))
+        )
         # Each declared worker's name as its framework spells it in spans, {worker id: name}.
         self._worker_names = dict(worker_names or {})
         # Each declared worker the app serves as its own process, {worker id: process name}: past its deadline the
@@ -2520,9 +2577,40 @@ class HostedScheduler:
             "world_index": world_index,
             "scenario_attempt": attempt,
         }
+        reset_ms_reader = getattr(self._pool, "last_reset_ms", None)
+        reset_ms = reset_ms_reader(world_index) if callable(reset_ms_reader) else None
         before_setup = getattr(self._call_runner, "before_setup", None)
+        start_state: Any = None
         if before_setup is not None:
-            await before_setup(runtime)
+            if _takes_keyword(before_setup, "reset_ms"):
+                start_state = await before_setup(runtime, reset_ms=reset_ms)
+            else:
+                start_state = await before_setup(runtime)
+        if (
+            self._simulated_sites
+            and isinstance(start_state, Mapping)
+            and start_state.get("state") == "differs"
+        ):
+            primary = self._simulated_sites[0]
+            site_name = str(primary.get("host") or primary.get("name") or "")
+            version = str(primary.get("version") or "")
+            tables = [str(table) for table in (start_state.get("tables") or ())]
+            return self._fault(
+                scenario,
+                world_index,
+                attempt,
+                _failure(
+                    "site_reset_failed",
+                    f"Simulated site {site_name or 'world'} did not reset cleanly to its seed "
+                    f"(tables differ: {', '.join(tables) or 'unknown'}).",
+                    details={
+                        "tables": tables,
+                        "site": site_name,
+                        "version": version,
+                    },
+                ),
+                sub_goals=_unjudged(scenario.sub_goals),
+            )
         setup = await _run_phase(
             scenario.setup,
             world,
@@ -3134,7 +3222,7 @@ class HostedScheduler:
                 failure,
                 sub_goals=sub_goals,
                 call=call,
-                mark_unhealthy=failure.code == "world_unavailable",
+                mark_unhealthy=failure.code in {"world_unavailable", "site_reset_failed"},
                 reason=reason,
             )
         return ResultReceipt(

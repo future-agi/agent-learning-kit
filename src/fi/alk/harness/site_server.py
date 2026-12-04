@@ -1,0 +1,328 @@
+"""The simulated website server a composed site release bundle runs once per world.
+
+Serves the release's static `site/` assets (`GET /<path>` with `index.html` fallback for SPA page
+routes), maps `POST /api/<tool>` onto `WorldTools.call(tool, args)` so every site read and write
+runs through the release's handlers in one transaction with `_alk_tool_trace`, and answers
+`GET /healthz` once ready.
+
+Every request except `GET /healthz` must carry `X-ALK-Site-Key` matching `SITE_KEY` (injected only
+by the kit browser proxy). Missing or wrong keys receive HTTP 403 and leave one refused
+`site_direct_access` row in `_alk_tool_trace` attributed to the agent.
+
+Every response carries `Content-Security-Policy: default-src 'self'` and `Cache-Control: no-store`.
+
+    PORT=8090 DATABASE_URL=postgresql://... SITE_KEY=... python -m fi.alk.harness.site_server
+"""
+
+from __future__ import annotations
+
+import contextlib
+import hmac
+import json
+import logging
+import mimetypes
+import os
+import time
+from collections.abc import AsyncIterator, Callable
+from pathlib import Path
+from typing import Any
+
+import anyio
+import psycopg
+from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.responses import JSONResponse, Response
+from starlette.routing import Route
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
+
+from fi.alk.harness.world_tools import WorldTools, attach_servers, load_handlers
+
+logger = logging.getLogger(__name__)
+
+HEALTH_PATH = "/healthz"
+SITE_DIRECTORY = "site"
+SITE_KEY_HEADER = "x-alk-site-key"
+SITE_DIRECT_ACCESS = "site_direct_access"
+DIRECT_ACCESS_MESSAGE = "Direct access to the simulated site is refused."
+CSP_HEADER = "default-src 'self'"
+CACHE_CONTROL_HEADER = "no-store"
+
+_CONTENT_TYPES: dict[str, str] = {
+    ".html": "text/html; charset=utf-8",
+    ".htm": "text/html; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".js": "application/javascript; charset=utf-8",
+    ".mjs": "application/javascript; charset=utf-8",
+    ".json": "application/json; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".ico": "image/x-icon",
+    ".txt": "text/plain; charset=utf-8",
+}
+
+_ERROR_STATUS = {
+    "refused": 422,
+    "invalid": 400,
+    "fault": 500,
+}
+
+DirectAccessRecorder = Callable[[str, str, str], None]
+
+
+def record_direct_access(
+    database_url: str, *, name: str, method: str, path: str
+) -> None:
+    """Insert one refused `site_direct_access` row directly into `_alk_tool_trace`.
+
+    `WorldTools.call` does not write this row because the request never reached a tool handler;
+    writing it here ensures an agent bypassing the browser proxy shows up as Denied in World
+    changes. Database errors are logged by type only (never leaking DSN credentials) so the caller
+    always still receives 403.
+    """
+    try:
+        with psycopg.connect(database_url, autocommit=True, connect_timeout=5) as connection:
+            cursor = connection.execute("SELECT * FROM _alk_tool_trace LIMIT 0")
+            logged = {col.name for col in cursor.description or ()}
+            row: dict[str, Any] = {
+                "name": name,
+                "arguments": json.dumps({"method": method, "path": path}, sort_keys=True),
+                "result": json.dumps(None),
+                "ok": False,
+                "error": DIRECT_ACCESS_MESSAGE,
+                "at": time.time(),
+            }
+            optional = {
+                "actor_id": "agent",
+                "outcome": "refused",
+                "refusal": DIRECT_ACCESS_MESSAGE,
+                "refusal_code": SITE_DIRECT_ACCESS,
+                "status": "refused",
+                "effect": "write",
+                "method": method,
+                "endpoint": path,
+            }
+            for column, value in optional.items():
+                if column in logged:
+                    row[column] = value
+            connection.execute(
+                f"INSERT INTO _alk_tool_trace ({', '.join(row)}) "  # noqa: S608 - fixed columns
+                f"VALUES ({', '.join(['%s'] * len(row))})",
+                list(row.values()),
+            )
+    except Exception as exc:  # noqa: BLE001 - never leak DSN or replace 403 with 500
+        logger.warning("site_direct_access trace insert failed: %s", type(exc).__name__)
+
+
+class _SecurityHeadersMiddleware:
+    """Attach strict CSP and no-store caching headers to every HTTP response."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self._app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self._app(scope, receive, send)
+            return
+
+        async def send_with_headers(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                headers = [
+                    (k, v)
+                    for k, v in message.get("headers", [])
+                    if k.lower() not in (b"content-security-policy", b"cache-control")
+                ]
+                headers.append((b"content-security-policy", CSP_HEADER.encode("ascii")))
+                headers.append((b"cache-control", CACHE_CONTROL_HEADER.encode("ascii")))
+                message = {**message, "headers": headers}
+            await send(message)
+
+        await self._app(scope, receive, send_with_headers)
+
+
+def _media_type(path: Path) -> str:
+    suffix = path.suffix.lower()
+    if suffix in _CONTENT_TYPES:
+        return _CONTENT_TYPES[suffix]
+    guessed, _ = mimetypes.guess_type(path.name)
+    return guessed or "application/octet-stream"
+
+
+def _resolve_static_file(site_root: Path, raw_path: str) -> Path | None:
+    """Resolve `raw_path` under `site_root`, falling back to `index.html` for page routes."""
+    rel = raw_path.lstrip("/")
+    if not rel:
+        index = site_root / "index.html"
+        return index if index.is_file() else None
+    rel_path = Path(rel)
+    if rel_path.is_absolute() or ".." in rel_path.parts:
+        return None
+    candidate = (site_root / rel_path).resolve()
+    try:
+        candidate.relative_to(site_root)
+    except ValueError:
+        return None
+    if candidate.is_file():
+        return candidate
+    if candidate.is_dir():
+        nested_index = candidate / "index.html"
+        if nested_index.is_file():
+            return nested_index
+        return None
+    # A missing static asset with an extension fails 404 rather than serving HTML as JS/CSS.
+    if rel_path.suffix:
+        return None
+    index = site_root / "index.html"
+    return index if index.is_file() else None
+
+
+def _direct_access_name(path: str) -> str:
+    if path.startswith("/api/"):
+        tail = path[len("/api/") :].strip("/")
+        if tail and "/" not in tail:
+            return tail
+    return SITE_DIRECT_ACCESS
+
+
+def build_app(
+    world: WorldTools,
+    *,
+    site_dir: Path,
+    site_key: str,
+    on_direct_access: DirectAccessRecorder | None = None,
+) -> ASGIApp:
+    """Build the Starlette app serving `site_dir` and `/api/<tool>` backed by `world`."""
+    if not site_key:
+        raise ValueError("site_key must be non-empty")
+    site_root = Path(site_dir).resolve()
+    recorder = on_direct_access or (
+        lambda name, method, path: record_direct_access(
+            world.database_url, name=name, method=method, path=path
+        )
+    )
+
+    async def _check_site_key(request: Request) -> JSONResponse | None:
+        provided = request.headers.get(SITE_KEY_HEADER) or ""
+        if provided and hmac.compare_digest(provided, site_key):
+            return None
+        action_name = _direct_access_name(request.url.path)
+        await anyio.to_thread.run_sync(
+            lambda: recorder(action_name, request.method, request.url.path)
+        )
+        return JSONResponse(
+            {"ok": False, "error": DIRECT_ACCESS_MESSAGE},
+            status_code=403,
+        )
+
+    async def health(_request: Request) -> JSONResponse:
+        return JSONResponse({"ok": True})
+
+    async def api_tool(request: Request) -> JSONResponse:
+        denied = await _check_site_key(request)
+        if denied is not None:
+            return denied
+        tool = str(request.path_params.get("tool") or "").strip()
+        raw = await request.body()
+        if not raw or not raw.strip():
+            arguments: Any = {}
+        else:
+            try:
+                arguments = json.loads(raw)
+            except ValueError:
+                return JSONResponse(
+                    {"ok": False, "error": "Request body must be valid JSON."},
+                    status_code=400,
+                )
+        if not isinstance(arguments, dict):
+            return JSONResponse(
+                {"ok": False, "error": "Request body must be a JSON object."},
+                status_code=400,
+            )
+        outcome = await anyio.to_thread.run_sync(lambda: world.call(tool, arguments))
+        if outcome.status == "ok":
+            return JSONResponse({"ok": True, "result": outcome.result}, status_code=200)
+        status_code = _ERROR_STATUS.get(outcome.status, 500)
+        return JSONResponse(
+            {"ok": False, "error": outcome.error or outcome.status},
+            status_code=status_code,
+        )
+
+    async def static_or_page(request: Request) -> Response:
+        denied = await _check_site_key(request)
+        if denied is not None:
+            return denied
+        rel = str(request.path_params.get("path") or "")
+        if rel == "api" or rel.startswith("api/"):
+            return JSONResponse(
+                {"ok": False, "error": "API endpoints accept POST /api/<tool> only."},
+                status_code=405,
+            )
+        if request.method not in ("GET", "HEAD"):
+            return JSONResponse(
+                {"ok": False, "error": "Method not allowed."},
+                status_code=405,
+            )
+        target = _resolve_static_file(site_root, rel)
+        if target is None:
+            return Response("Not found", status_code=404, media_type="text/plain")
+        body = b"" if request.method == "HEAD" else target.read_bytes()
+        return Response(content=body, status_code=200, media_type=_media_type(target))
+
+    @contextlib.asynccontextmanager
+    async def lifespan(_app: Starlette) -> AsyncIterator[None]:
+        try:
+            yield
+        finally:
+            await anyio.to_thread.run_sync(world.close)
+
+    app = Starlette(
+        routes=[
+            Route(HEALTH_PATH, endpoint=health, methods=["GET"]),
+            Route("/api/{tool:str}", endpoint=api_tool, methods=["POST"]),
+            Route(
+                "/",
+                endpoint=static_or_page,
+                methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"],
+            ),
+            Route(
+                "/{path:path}",
+                endpoint=static_or_page,
+                methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"],
+            ),
+        ],
+        lifespan=lifespan,
+    )
+    return _SecurityHeadersMiddleware(app)
+
+
+def main() -> None:
+    import uvicorn
+
+    from fi.alk.harness.releases import load_servers, load_tools
+
+    here = Path.cwd()
+    database_url = os.environ["DATABASE_URL"]
+    site_key = os.environ.get("SITE_KEY", "").strip()
+    if not site_key:
+        raise RuntimeError("SITE_KEY environment variable is required")
+    site_dir = Path(os.environ.get("SITE_DIR") or (here / SITE_DIRECTORY))
+    world = WorldTools(
+        load_handlers(here / "tools.json", here / "handlers"),
+        load_tools(here),
+        database_url,
+        binding=None,
+        attached=attach_servers(
+            load_servers(here), os.environ.get("WORLD_READER_DATABASE_URL"), cwd=here
+        ),
+    )
+    uvicorn.run(
+        build_app(world, site_dir=site_dir, site_key=site_key),
+        host="0.0.0.0",  # the world's own port, reached from inside the sandbox
+        port=int(os.environ["PORT"]),
+        log_level="warning",
+    )
+
+
+if __name__ == "__main__":
+    main()

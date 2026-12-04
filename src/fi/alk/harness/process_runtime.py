@@ -241,6 +241,7 @@ class EnvironmentRuntime(BaseModel):
     there for logging only, not carried onto each world's own record."""
 
     _local_auth_values: dict[str, str] = PrivateAttr(default_factory=dict)
+    _site_key: str | None = PrivateAttr(default=None)
 
     runtime_id: str
     world_index: int = Field(ge=0)
@@ -1099,6 +1100,7 @@ def render_template(
     world_dir: Path,
     port_plan: PortPlan,
     configuration_addresses: dict[str, str],
+    site_key: str | None = None,
 ) -> str:
     """§2b's closed placeholder vocabulary. `preflight_bundle` has already validated every token
     in `value` against this exact vocabulary before this ever runs, so a token this function
@@ -1116,6 +1118,15 @@ def render_template(
             return str(world_dir)
         if token == "DB_NAME":
             return f"w{world_index}"
+        if token == "SITE_KEY":
+            if site_key is None:
+                raise ProcessRuntimeError(
+                    "render",
+                    "internal_unknown_placeholder",
+                    "{{SITE_KEY}} is only available to svc-tools processes",
+                    process=process_name,
+                )
+            return site_key
         channel = WORKER_CHANNEL_PLACEHOLDER.match(token)
         if channel:
             return _worker_channel(world_dir, channel.group(1))
@@ -1153,6 +1164,7 @@ def render_environment(
     world_dir: Path,
     port_plan: PortPlan,
     configuration_addresses: dict[str, str],
+    site_key: str | None = None,
 ) -> dict[str, str]:
     """`build_environment` is deliberately excluded — §2b: it "takes NO placeholders at all," so
     it is merged raw by the env builders below, never passed through this renderer."""
@@ -1162,6 +1174,7 @@ def render_environment(
             for name, address in configuration_addresses.items()
             if name != WORLD_DOOR_DATABASE_URL
         }
+    effective_site_key = site_key if process.user is ProcessUser.SVC_TOOLS else None
     return {
         key: render_template(
             value,
@@ -1171,6 +1184,7 @@ def render_environment(
             world_dir=world_dir,
             port_plan=port_plan,
             configuration_addresses=configuration_addresses,
+            site_key=effective_site_key,
         )
         for key, value in process.environment.items()
     }
@@ -2601,6 +2615,7 @@ def spawn_source_process(
     chown: user_files.Chown = user_files.chown_no_follow,
     customer_code_environment: dict[str, str] | None = None,
     egress_environment: dict[str, str] | None = None,
+    site_key: str | None = None,
 ) -> SpawnedWorldProcess:
     """§2b: `run_command` "exec'd once per world with cwd `/work/build/<name>/`" — the build tree
     is read-only by convention at run time; `world_dir` (`{{WORLD_DIR}}`) is this process's own
@@ -2726,6 +2741,7 @@ def spawn_source_process(
         world_dir=world_dir,
         port_plan=port_plan,
         configuration_addresses=configuration_addresses,
+        site_key=site_key,
     )
     injected = select_process_secrets(
         process,
@@ -2757,6 +2773,10 @@ def spawn_source_process(
         name: rendered[name]
         for name, value in process.environment.items()
         if not configuration_addresses.keys().isdisjoint(_PLACEHOLDER.findall(value))
+        or (
+            process.user is ProcessUser.SVC_TOOLS
+            and "SITE_KEY" in _PLACEHOLDER.findall(value)
+        )
     }
     # C2 §4a spawn-time override warning: if an injected secret OVERRIDES a guarded knob/name
     # (injected value present AND a rendered value present AND the two differ), surface a warning
@@ -2947,6 +2967,11 @@ def spawn_source_process(
             Path(env["ALK_WORLD_DOOR_MARK"]).unlink(missing_ok=True)
         except OSError:
             pass
+    output_redactions: dict[str, str] = {}
+    if process.local_auth and local_auth_values:
+        output_redactions.update(local_auth_values)
+    if site_key and process.user is ProcessUser.SVC_TOOLS:
+        output_redactions["SITE_KEY"] = site_key
     try:
         handle = runner(
             command,
@@ -2955,7 +2980,7 @@ def spawn_source_process(
             log_path=world_dir / "process.log",
             user=resolved_user.pw_uid if resolved_user is not None else None,
             group=resolved_user.pw_gid if resolved_user is not None else None,
-            **({"output_redactions": local_auth_values} if process.local_auth else {}),
+            **({"output_redactions": output_redactions} if output_redactions else {}),
         )
     except FileNotFoundError as exc:
         raise ProcessRuntimeError(
@@ -4908,6 +4933,7 @@ class SpawnContext:
         default_factory=dict, repr=False
     )
     local_auth_redactions: dict[str, str] = field(default_factory=dict, repr=False)
+    site_keys: dict[int, str] = field(default_factory=dict, repr=False)
 
 
 @dataclass
@@ -4943,6 +4969,20 @@ def spawn_world(
                 context.local_auth_redactions[
                     str(len(context.local_auth_redactions))
                 ] = local_auth_values[name]
+    needs_site_key = bool(manifest.metadata.get("simulated_sites")) or any(
+        isinstance(process, SourceProcess)
+        and process.user is ProcessUser.SVC_TOOLS
+        and any("SITE_KEY" in _PLACEHOLDER.findall(v) for v in process.environment.values())
+        for process in manifest.processes
+    )
+    world_site_key: str | None = None
+    if needs_site_key:
+        # Fresh per-world, per-lease site key: rotated on every spawn/reset and never given to svc-agent.
+        world_site_key = secrets.token_hex(32)
+        context.site_keys[world_index] = world_site_key
+        context.local_auth_redactions[
+            f"site_key_{world_index}_{len(context.local_auth_redactions)}"
+        ] = world_site_key
     endpoints = build_endpoints(
         manifest,
         world_index=world_index,
@@ -5012,6 +5052,7 @@ def spawn_world(
                     )
                     if process.user == ProcessUser.SVC_AGENT
                     else None,
+                    site_key=world_site_key if process.user is ProcessUser.SVC_TOOLS else None,
                 )
             handles[name] = handle
             if isinstance(process, SourceProcess) and process.started_check is not None:
@@ -5212,8 +5253,8 @@ def _datadir_copy_baseline_path(work_directory: Path, process_name: str) -> Path
 
 def sealed_seed_digest(*, host: str, port: int, credentials: EngineCredentials, dbname: str) -> dict[str, str]:
     """The seed's records as one hash per table, read before its template is sealed; empty when they cannot be read,
-    and then trials are compared with the first trial's start instead. An install without the database driver
-    cannot read them either."""
+    in which case non-site trials compare against the first trial's start while simulated-site trials read `unknown`
+    (never `first_trial`). An install without the database driver cannot read them either."""
     try:
         from psycopg.conninfo import make_conninfo
 
@@ -7247,6 +7288,7 @@ def _clone_or_reset_world(
             if name not in job_shared_handles
         )
         and _stores_reset_in_place(manifest)
+        and not manifest.metadata.get("simulated_sites")
         and not any(
             isinstance(p, SourceProcess) and p.workspaces for p in manifest.processes
         )
@@ -9467,6 +9509,7 @@ class ProcessRuntimeProvider:
         self._runtimes[world_index]._local_auth_values = dict(
             self._context.local_auth_values.get(world_index, {})
         )
+        self._runtimes[world_index]._site_key = self._context.site_keys.get(world_index)
 
     def _control_metadata(self, world_index: int) -> dict[str, Any]:
         """Per-world facts the CallRunner needs, surfaced on `EnvironmentRuntime.metadata`:
@@ -9754,6 +9797,7 @@ class ProcessRuntimeProvider:
         if current is None:
             current = runtime
             self._runtimes[world_index] = current
+        current._site_key = self._context.site_keys.get(world_index)
         if not sentinel_ok:
             current.state = RuntimeState.UNHEALTHY
             return
@@ -9940,11 +9984,13 @@ class ProcessRuntimeProvider:
         if self._context:
             self._context.local_auth_values.clear()
             self._context.local_auth_redactions.clear()
+            self._context.site_keys.clear()
             for proxy in self._context.egress_proxies.values():
                 proxy.close()
             self._context.egress_proxies.clear()
         for runtime in self._runtimes.values():
             runtime._local_auth_values.clear()
+            runtime._site_key = None
         self._job_shared_handles = {}
         self._world_handles = {}
         self._runtimes = {}

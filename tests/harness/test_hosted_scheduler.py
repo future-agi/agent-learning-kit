@@ -5818,3 +5818,163 @@ def test_a_text_rehearsal_ending_is_not_run_again_and_a_refused_one_has_no_call(
         await pool.close()
 
     asyncio.run(scenario())
+
+
+def test_site_job_differs_start_retries_fresh_world_then_errors_without_calling_agent() -> None:
+    """On a simulated-site job, a `differs` start after `before_setup` triggers a fresh-world
+    retry and then emits an errored environment receipt `site_reset_failed` with
+    `details={tables, site, version}` without ever running setup or calling the agent."""
+    from fi.alk.harness import outbound as ob
+
+    async def scenario() -> None:
+        outbound = FakeOutbound()
+        pool, provisioner = _pool(2, outbound=outbound)
+        await pool.start()
+
+        seen_reset_ms: list[int | None] = []
+        setup_called = 0
+        call_called = 0
+
+        class Runner:
+            async def before_setup(
+                self, runtime: EnvironmentRuntime, *, reset_ms: int | None = None
+            ) -> dict[str, Any]:
+                seen_reset_ms.append(reset_ms)
+                return {
+                    "state": "differs",
+                    "tables": ["taskly_todo_items"],
+                    "against": "sealed_seed",
+                }
+
+            async def run(self, scenario: FakeScenario, runtime: EnvironmentRuntime) -> hs.CallOutcome:
+                nonlocal call_called
+                call_called += 1
+                return _call_outcome(turns=1)
+
+        def setup_fn(_world):
+            nonlocal setup_called
+            setup_called += 1
+
+        scheduler = hs.HostedScheduler(
+            pool=pool,
+            world_factory=FakeWorldFactory(),
+            call_runner=Runner(),
+            outbound=outbound,
+            job_seed=1,
+            simulated_sites=[{"host": "app.taskly.test", "version": "1.0"}],
+        )
+        result = await scheduler.run(
+            [
+                FakeScenario(
+                    "s1",
+                    "id-1",
+                    setup_fn=setup_fn,
+                    sub_goals=[FakeSubGoal("g", lambda w, c: None)],
+                )
+            ]
+        )
+        receipt = result.receipts[0]
+        assert receipt.status == "errored"
+        assert receipt.scenario_attempt == 2
+        assert receipt.call is None
+        assert setup_called == 0
+        assert call_called == 0
+        assert len(seen_reset_ms) == 2
+        assert all(isinstance(ms, int) and ms >= 0 for ms in seen_reset_ms)
+        assert receipt.failure is not None
+        assert receipt.failure.domain == "environment"
+        assert receipt.failure.code == "site_reset_failed"
+        assert receipt.failure.details == {
+            "tables": ["taskly_todo_items"],
+            "site": "app.taskly.test",
+            "version": "1.0",
+        }
+        # Outbound receipt wire builder preserves failure.details and keeps non-detail receipts untouched.
+        wire = ob.build_result_receipt(
+            job_id="job-1",
+            attempt_id="att-1",
+            attempt_number=1,
+            scenario_key=receipt.scenario_key,
+            scenario_id=receipt.scenario_id,
+            scenario_attempt=receipt.scenario_attempt,
+            world_index=receipt.world_index,
+            status=ob.ScenarioStatus.ERRORED,
+            sub_goals=[],
+            evaluations=[],
+            call=None,
+            failure={
+                "domain": receipt.failure.domain,
+                "stage": receipt.failure.stage,
+                "code": receipt.failure.code,
+                "message": receipt.failure.message,
+                "details": receipt.failure.details,
+            },
+        )
+        assert wire["failure"]["details"] == receipt.failure.details
+        plain_wire = ob.build_result_receipt(
+            job_id="job-1",
+            attempt_id="att-1",
+            attempt_number=1,
+            scenario_key="s2",
+            scenario_id="id-2",
+            scenario_attempt=1,
+            world_index=0,
+            status=ob.ScenarioStatus.ERRORED,
+            sub_goals=[],
+            evaluations=[],
+            call=None,
+            failure={
+                "domain": "environment",
+                "stage": "running",
+                "code": "world_unavailable",
+                "message": "down",
+            },
+        )
+        assert "details" not in plain_wire["failure"]
+        await pool.close()
+
+    asyncio.run(scenario())
+
+
+def test_non_site_job_still_runs_when_start_differs() -> None:
+    async def scenario() -> None:
+        outbound = FakeOutbound()
+        pool, _ = _pool(1, outbound=outbound)
+        await pool.start()
+
+        ran = 0
+
+        class Runner:
+            async def before_setup(
+                self, runtime: EnvironmentRuntime, *, reset_ms: int | None = None
+            ) -> dict[str, Any]:
+                assert isinstance(reset_ms, int) and reset_ms >= 0
+                return {"state": "differs", "tables": ["orders"], "against": "sealed_seed"}
+
+            async def run(self, scenario: FakeScenario, runtime: EnvironmentRuntime) -> hs.CallOutcome:
+                nonlocal ran
+                ran += 1
+                return _call_outcome(turns=1)
+
+        scheduler = hs.HostedScheduler(
+            pool=pool,
+            world_factory=FakeWorldFactory(),
+            call_runner=Runner(),
+            outbound=outbound,
+            job_seed=1,
+        )
+        result = await scheduler.run(
+            [
+                FakeScenario(
+                    "s1",
+                    "id-1",
+                    sub_goals=[FakeSubGoal("g", lambda w, c: None)],
+                    requires_tool_evidence=False,
+                )
+            ]
+        )
+        assert ran == 1
+        assert result.receipts[0].status == "passed"
+        await pool.close()
+
+    asyncio.run(scenario())

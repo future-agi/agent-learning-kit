@@ -1,0 +1,54 @@
+{
+  "derived_from": "t47_simulated_websites:taskly_v1",
+  "name": "taskly_site",
+  "notes": "Taskly 1.0 simulated website (app.taskly.test): 4 lists (Home, Work, Health, Personal), 120 seeded todos in Seed A (80 open, 40 done), and 3 users. Served as static HTML/CSS/JS by site-server with 6 handlers exposed at /api/taskly_*; sessions stay strictly browser-side in sessionStorage with zero _alk_* tables in world.sql. Completed todos cannot be deleted directly (system invariant).",
+  "sequences": [
+    {
+      "name": "add_and_complete_todo",
+      "calls": [
+        {
+          "tool": "taskly_list_todos",
+          "arguments": {
+            "list": "Work"
+          }
+        },
+        {
+          "tool": "taskly_add_todo",
+          "arguments": {
+            "title": "Draft release checklist",
+            "list": "Work",
+            "priority": "high"
+          }
+        },
+        {
+          "tool": "taskly_set_status",
+          "arguments": {
+            "todo_id": "t-121",
+            "status": "done"
+          }
+        }
+      ],
+      "expect_state": {
+        "taskly_todo_items.count": 121
+      }
+    },
+    {
+      "name": "completed_todo_cannot_be_deleted",
+      "calls": [
+        {
+          "tool": "taskly_delete_todo",
+          "arguments": {
+            "todo_id": "t-003"
+          },
+          "expect": "refusal"
+        }
+      ],
+      "expect_state": {
+        "taskly_todo_items.count": 120
+      }
+    }
+  ],
+  "world_checks": {
+    "check_taskly_seed": "def check(world):\n    state = world.state()\n    lists = state.get('taskly_lists', [])\n    todos = state.get('taskly_todo_items', [])\n    users = state.get('taskly_users', [])\n    if len(lists) != 4:\n        return f'Expected 4 lists, found {len(lists)}'\n    if len(users) != 3:\n        return f'Expected 3 users, found {len(users)}'\n    if len(todos) != 120:\n        return f'Expected 120 todos in Seed A, found {len(todos)}'\n    list_ids = {r['id'] for r in lists}\n    list_names = {r['id']: r['name'] for r in lists}\n    for item in todos:\n        if item['list_id'] not in list_ids:\n            return f\"Todo {item['id']} references unknown list_id {item['list_id']!r}\"\n        if item['list'] != list_names[item['list_id']]:\n            return f\"Todo {item['id']} list name {item['list']!r} mismatches {list_names[item['list_id']]!r}\"\n        if item['status'] not in ('open', 'done'):\n            return f\"Todo {item['id']} has invalid status {item['status']!r}\"\n    for u in users:\n        if u['default_list_id'] not in list_ids:\n            return f\"User {u['id']} references unknown default_list_id {u['default_list_id']!r}\"\n    by_list = {}\n    for item in todos:\n        by_list.setdefault(item['list'], []).append(item['status'])\n    for name in ('Home', 'Work', 'Health', 'Personal'):\n        statuses = by_list.get(name, [])\n        if statuses.count('open') == 0 or statuses.count('done') == 0:\n            return f'List {name} must contain both open and done todos'\n    return None\n"
+  }
+}
