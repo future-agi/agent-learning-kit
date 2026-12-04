@@ -16,7 +16,6 @@ import threading
 from typing import Any
 from urllib.parse import urlsplit
 
-
 _MESSAGE_BYTES = 32 * 1024 * 1024
 _GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 

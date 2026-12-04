@@ -582,7 +582,7 @@ class BrowserRecorder:
                 "Target.setAutoAttach",
                 {"autoAttach": True, "waitForDebuggerOnStart": True, "flatten": True},
             )
-        except Exception as exc:  # noqa: BLE001 - the record says it is incomplete; the trial goes on
+        except Exception as exc:  # the record says it is incomplete; the trial goes on
             self.record.broken(
                 f"the recorder could not attach to the browser ({type(exc).__name__})"
             )
@@ -730,7 +730,8 @@ class BrowserRecorder:
                 message = connection.receive()
                 try:
                     self.handle(message)
-                except Exception as exc:  # noqa: BLE001 - one event handled badly never ends the record
+                except Exception as exc:
+                    # One event handled badly never ends the record.
                     self.record.broken(
                         f"an event from the browser was not handled ({type(exc).__name__})"
                     )
@@ -738,7 +739,7 @@ class BrowserRecorder:
                         "browser record: an event from the browser was not handled",
                         exc_info=True,
                     )
-        except Exception as exc:  # noqa: BLE001 - the end of the connection, wanted or not
+        except Exception as exc:  # the end of the connection, wanted or not
             if not self._leaving and connection is self._socket:
                 self.record.broken(
                     f"the browser's DevTools connection ended ({type(exc).__name__})"
@@ -762,7 +763,7 @@ class BrowserRecorder:
             if then is not None:
                 try:
                     then(message)
-                except Exception:  # noqa: BLE001 - one answer handled badly never ends the record
+                except Exception:  # one answer handled badly never ends the record
                     logger.warning(
                         "browser record: an answer from the browser was not handled",
                         exc_info=True,
@@ -966,7 +967,9 @@ class BrowserRecorder:
                 try:
                     self._command("Runtime.runIfWaitingForDebugger", None, session)
                 except Exception:  # noqa: BLE001 - a lost connection lets every held tab go
-                    pass
+                    logger.debug(
+                        "browser record: a held tab was let go with its connection"
+                    )
 
 
 def seal_request_path(record_path: Path) -> Path:

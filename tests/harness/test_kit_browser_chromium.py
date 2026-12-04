@@ -506,7 +506,7 @@ def test_what_the_agent_clicked_and_typed_is_kept_and_a_password_never_is(
     _run(kit, steps)
     body = _settled(kit)
     rows = [row for row in body["rows"] if row["url"] == "http://shop.test/form"]
-    assert [row["target"] for row in rows if row["kind"] == "click"][0] == {
+    assert next(row["target"] for row in rows if row["kind"] == "click") == {
         "tag": "button",
         "text": "Buy now",
     }

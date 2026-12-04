@@ -8,6 +8,7 @@ import hashlib
 import json
 import threading
 from pathlib import Path
+from typing import ClassVar
 
 import pytest
 import yaml
@@ -487,7 +488,7 @@ def devtools_port():
         def log_message(self, *_args: object) -> None:
             return
 
-        def do_GET(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
+        def do_GET(self) -> None:  # BaseHTTPRequestHandler API
             content = json.dumps(
                 {"webSocketDebuggerUrl": "ws://127.0.0.1:1/devtools/browser/x"}
             ).encode()
@@ -838,7 +839,7 @@ def test_an_end_screenshot_answered_after_the_seal_leaves_the_sealed_files_in_pl
     tmp_path, devtools_port
 ) -> None:
     class _LateEnd(_FakeCdp):
-        held: list = []
+        held: ClassVar[list] = []
 
         def send(self, message: dict) -> None:
             if message["method"] == "Page.captureScreenshot" and self.sent_loads >= 1:
@@ -892,7 +893,7 @@ def test_an_end_screenshot_of_a_tab_that_moved_on_while_it_was_taken_is_not_kept
 ) -> None:
     # The end screenshot may show either page once its tab navigates between the ask and the answer: none is kept.
     class _HeldEnd(_FakeCdp):
-        held: list = []
+        held: ClassVar[list] = []
         sent_loads = 0
 
         def send(self, message: dict) -> None:

@@ -17,12 +17,11 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from test_kit_browser_chromium import BINARY, _launch, _run, _stop, site  # noqa: F401 - site is a fixture
 
 from fi.alk.harness.browser_record import BrowserRecorder, sealed_record
 from fi.alk.harness.kit_browser import KitBrowser
 from fi.alk.harness.world_door import MemoryLog
-
-from test_kit_browser_chromium import BINARY, _launch, _run, _stop, site  # noqa: F401 - site is a fixture
 
 pytestmark = pytest.mark.skipif(
     BINARY is None, reason="no Chromium: set ALK_CHROMIUM or put alk-chromium on PATH"
@@ -139,7 +138,12 @@ def test_playwright_connect_over_cdp_runs_the_journey_and_the_record_holds_it(
 
 def _driven(argv: list[str], env: dict[str, str]) -> None:
     done = subprocess.run(
-        argv, env={**os.environ, **env}, capture_output=True, text=True, timeout=180
+        argv,
+        env={**os.environ, **env},
+        capture_output=True,
+        text=True,
+        timeout=180,
+        check=False,
     )
     assert done.returncode == 0, (done.stdout[-4000:], done.stderr[-4000:])
 
