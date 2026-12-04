@@ -360,8 +360,9 @@ def prepare_container_image_workspace(
     """Prepare a standard ALK design workspace from a container image's ``SourceModel``.
 
     Writes ``source_model.json``, ``image_inspection.json``, ``tools.json``, ``policy.json``,
-    ``design.json`` (pre-approved in ``stage="world"``), and ``contract.json`` so ALK's
-    harness sub-agents can author the world handlers, synthetic seed data, and starter suite.
+    ``design.json`` (in ``stage="interview"``, pending caller approval), and ``contract.json``
+    so ALK's harness sub-agents can propose the design and, once approved, author the world
+    handlers, synthetic seed data, and starter suite.
     """
     validated_name = validate_release_name(name)
     if not inspection.source_model.tables or not inspection.tool_definitions:
