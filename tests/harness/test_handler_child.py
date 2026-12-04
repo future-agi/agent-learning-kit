@@ -698,9 +698,12 @@ def test_with_the_agent_s_process_named_the_child_runs_its_interpreter_environme
     import importlib.util
 
     venv = tmp_path / "agent-venv"
-    made = subprocess.run(["uv", "venv", "--python", "3.11", str(venv)], capture_output=True, text=True)
+    # An interpreter the harness does not run, whichever Python runs the tests.
+    other = (3, 12) if sys.version_info[:2] == (3, 11) else (3, 11)
+    version = f"{other[0]}.{other[1]}"
+    made = subprocess.run(["uv", "venv", "--python", version, str(venv)], capture_output=True, text=True)
     if made.returncode != 0:
-        pytest.skip(f"no Python 3.11 for uv: {made.stderr[-200:]}")
+        pytest.skip(f"no Python {version} for uv: {made.stderr[-200:]}")
     site = next(venv.glob("lib/python*/site-packages"))
     (site / "agent_only_th_handler_child.py").write_text("MARK = 'from the agent venv'\n")
     source = tmp_path / "source"
@@ -730,11 +733,11 @@ def test_with_the_agent_s_process_named_the_child_runs_its_interpreter_environme
     assert value == {
         "package": "from the agent venv",
         "env": "agent-env",
-        "python": [3, 11],
+        "python": list(other),
         "cwd": os.path.realpath(directory),
         "account_id": "A-1",
     }
-    assert "AGENT_ONLY_TH" not in os.environ and sys.version_info[:2] != (3, 11)
+    assert "AGENT_ONLY_TH" not in os.environ and sys.version_info[:2] != other
     assert importlib.util.find_spec("agent_only_th_handler_child") is None
 
 
