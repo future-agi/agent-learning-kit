@@ -10,6 +10,11 @@ from urllib.parse import urlparse
 import aiohttp
 
 from fi.simulate.agent.definition import VapiTargetConfig
+from fi.simulate.runtime.failures import (
+    notify_provider_throttle,
+    parse_retry_after_seconds,
+    resolve_provider_retry_after_seconds,
+)
 from fi.simulate.simulation.bridge.audio import PCMResampler
 from fi.simulate.simulation.bridge.connector import ConnectorConfig, ProviderConnector
 
@@ -37,6 +42,31 @@ def _valid_listen_url(raw: object) -> str | None:
     if parsed.scheme not in ("ws", "wss") or not parsed.netloc or not hostname:
         return None
     return candidate
+
+
+class VapiWebSocketError(RuntimeError):
+    provider = "vapi"
+
+    def __init__(
+        self,
+        code: str,
+        status: int | None = None,
+        *,
+        retry_after_s: int | None = None,
+    ) -> None:
+        super().__init__(code if status is None else f"{code}:{status}")
+        self.code = code
+        self.status = status
+        self.retry_after_s = resolve_provider_retry_after_seconds(
+            status=status,
+            retry_after_s=retry_after_s,
+        )
+
+    @property
+    def retryable(self) -> bool:
+        if self.status is not None:
+            return self.status == 429 or self.status >= 500
+        return self.code.endswith("_timeout")
 
 
 class VapiWebSocketConnector(ProviderConnector):
@@ -122,9 +152,20 @@ class VapiWebSocketConnector(ProviderConnector):
                 json=payload,
             ) as response:
                 if response.status != 201:
-                    raise RuntimeError(
-                        f"vapi_websocket_call_create_failed:{response.status}"
+                    err = VapiWebSocketError(
+                        "vapi_websocket_call_create_failed",
+                        response.status,
+                        retry_after_s=parse_retry_after_seconds(
+                            getattr(response, "headers", None)
+                        ),
                     )
+                    if err.retryable:
+                        err._throttle_notified = await notify_provider_throttle(
+                            provider=err.provider,
+                            status=err.status,
+                            retry_after_s=err.retry_after_s,
+                        )
+                    raise err
                 payload = await response.json()
             call_id = payload.get("id") if isinstance(payload, dict) else None
             transport = payload.get("transport") if isinstance(payload, dict) else None
@@ -145,7 +186,23 @@ class VapiWebSocketConnector(ProviderConnector):
                 raise ValueError("vapi_websocket_response_missing_url")
             self._call_id = call_id
             self._listen_url = _valid_listen_url(raw_listen_url)
-            self._ws = await self._session.ws_connect(websocket_url)
+            try:
+                self._ws = await self._session.ws_connect(websocket_url)
+            except aiohttp.WSServerHandshakeError as exc:
+                err = VapiWebSocketError(
+                    "vapi_websocket_handshake_failed",
+                    exc.status,
+                    retry_after_s=parse_retry_after_seconds(
+                        getattr(exc, "headers", None)
+                    ),
+                )
+                if err.retryable:
+                    err._throttle_notified = await notify_provider_throttle(
+                        provider=err.provider,
+                        status=err.status,
+                        retry_after_s=err.retry_after_s,
+                    )
+                raise err from exc
             self._connected = True
             logger.info("vapi_websocket_connected", extra={"call_id": call_id})
         except Exception:
