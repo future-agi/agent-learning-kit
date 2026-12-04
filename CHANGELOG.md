@@ -4,6 +4,9 @@ All notable release changes for Agent Learning Kit are tracked here.
 
 ## Unreleased
 
+- Each trial now reads only its own tool calls from the agent's tool-call trace, also when per-user isolation keeps
+  the harness from removing that trace between trials. Before, every trial after the first in a world read the
+  earlier trials' calls too, counted them against its own door rows, and was graded unmeasured.
 - The contract's `model` takes a `setting`: the environment variable the code reads the model from
   (`OPENAI_MODEL` in `os.getenv("OPENAI_MODEL", "gpt-4o")` or `process.env.OPENAI_MODEL ?? "gpt-4o"`),
   with `name` then only the default written for it. The save checks that the cited statement reads
