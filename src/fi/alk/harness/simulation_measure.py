@@ -248,6 +248,13 @@ def _provider():
                 "x-secret-key": os.environ[_INGEST_SECRET_KEY],
             },
         )
+        # A requests session drops only Authorization on a redirect to another host, so the
+        # ingest keys would follow one. This exporter's own session follows none; without a
+        # session to bound, nothing is measured and no key is sent.
+        session = getattr(exporter, "_session", None)
+        if session is None or not hasattr(session, "max_redirects"):
+            raise RuntimeError("span exporter has no session to bound")
+        session.max_redirects = 0
         # The simulation's pairs only. Resource.create would also read the agent's own
         # OTEL_RESOURCE_ATTRIBUTES and OTEL_SERVICE_NAME, and the collector stores every
         # resource attribute with the span.
