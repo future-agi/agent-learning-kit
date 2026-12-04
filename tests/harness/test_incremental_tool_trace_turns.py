@@ -1947,6 +1947,76 @@ def test_merge_tool_calls_preserves_distinct_explicit_ids_with_identical_args_an
         ("trace-ok", "ok"),
     ]
 
+    # Reversed batch order: distinct ID-less `trace-2` arrives BEFORE explicit `call-a` duplicate!
+    # Reserving explicit-ID matches first ensures `trace-2` is NOT swallowed by `call-a`'s slot.
+    merged_reversed_dup, _ = merge_voice_turn_tool_calls(
+        existing_explicit,
+        [
+            LiveTraceEvent(
+                call_id="trace-2",
+                name="lookup_order",
+                status=ScenarioTurnToolCallStatus.OK,
+                arguments={"order_id": "ORD-1"},
+                result={"status": "open"},
+                explicit_id=False,
+            ),
+            LiveTraceEvent(
+                call_id="call-a",
+                name="lookup_order",
+                status=ScenarioTurnToolCallStatus.OK,
+                arguments={"order_id": "ORD-1"},
+                result={"status": "open"},
+                explicit_id=True,
+            ),
+        ],
+        secret_values=(),
+    )
+    assert [entry["id"] for entry in merged_reversed_dup] == ["call-a", "trace-2"]
+
+    # Reversed batch order for pending -> ok upgrade: ID-less pending/ok arrive BEFORE explicit `call-a`!
+    merged_reversed_upgrade, _ = merge_voice_turn_tool_calls(
+        [
+            {
+                "id": "call-a",
+                "name": "lookup_order",
+                "status": "pending",
+                "args_preview": '{"order_id": "ORD-1"}',
+            }
+        ],
+        [
+            LiveTraceEvent(
+                call_id="trace-pend",
+                name="lookup_order",
+                status=ScenarioTurnToolCallStatus.PENDING,
+                arguments={"order_id": "ORD-1"},
+                explicit_id=False,
+            ),
+            LiveTraceEvent(
+                call_id="trace-ok",
+                name="lookup_order",
+                status=ScenarioTurnToolCallStatus.OK,
+                arguments={"order_id": "ORD-1"},
+                result={"status": "shipped"},
+                explicit_id=False,
+            ),
+            LiveTraceEvent(
+                call_id="call-a",
+                name="lookup_order",
+                status=ScenarioTurnToolCallStatus.OK,
+                latency_ms=35,
+                arguments={"order_id": "ORD-1"},
+                result={"status": "shipped"},
+                explicit_id=True,
+            ),
+        ],
+        secret_values=(),
+    )
+    assert [(entry["id"], entry["status"]) for entry in merged_reversed_upgrade] == [
+        ("call-a", "ok"),
+        ("trace-pend", "pending"),
+        ("trace-ok", "ok"),
+    ]
+
 
 def test_chat_deduplicates_explicit_ids_in_both_arrival_orders_and_preserves_pending_to_terminal(
     tmp_path: Path,
@@ -2489,6 +2559,58 @@ def test_composite_tailer_explicit_id_match_retires_signature_for_subsequent_idl
     assert len(second_3) == 1
     assert second_3[0].source is TraceSource.FILE
     assert second_3[0].explicit_id is False
+
+    # Direction 4 (reversed same-batch order): DB `call-d` first, then FILE batch contains
+    # distinct ID-less call BEFORE explicit `call-d` duplicate -> ID-less call still survives!
+    trace_4 = tmp_path / "dir4.jsonl"
+    db_rows_4: list[dict[str, Any]] = [
+        {
+            "id": 1,
+            "name": "lookup_order",
+            "arguments": {"order_id": "ORD-4"},
+            "result": {"status": "open"},
+            "ok": True,
+            "error": "",
+            "at": 400.0001,
+            "actor_id": "agent",
+            "outcome": "committed",
+            "tool_call_id": "call-d",
+        }
+    ]
+    tailer_4 = CompositeToolTraceTailer(
+        file_tailer=FileToolTraceTailer(trace_4, agent_name="Coordinator"),
+        db_tailer=DbToolTraceTailer(
+            agent_name="Coordinator",
+            row_reader=lambda after_id: [r for r in db_rows_4 if r["id"] > after_id],
+        ),
+    )
+    assert [(e.call_id, e.source) for e in tailer_4.poll()] == [("call-d", TraceSource.DB)]
+    _append_jsonl(
+        trace_4,
+        {
+            "name": "lookup_order",
+            "arguments": {"order_id": "ORD-4"},
+            "output": {"status": "open"},
+            "ok": True,
+            "at": 400.0002,
+        },
+    )
+    _append_jsonl(
+        trace_4,
+        {
+            "event_id": "call-d",
+            "name": "lookup_order",
+            "arguments": {"order_id": "ORD-4"},
+            "output": {"status": "open"},
+            "ok": True,
+            "at": 400.0002,
+        },
+    )
+    second_4 = tailer_4.poll()
+    assert len(second_4) == 1
+    assert second_4[0].source is TraceSource.FILE
+    assert second_4[0].explicit_id is False
+    assert second_4[0].arguments == {"order_id": "ORD-4"}
 
 
 def test_db_tailer_catches_out_of_order_commits_beyond_30s_and_beyond_32_gaps(

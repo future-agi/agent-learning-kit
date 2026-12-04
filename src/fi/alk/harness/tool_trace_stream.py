@@ -1062,6 +1062,16 @@ class CompositeToolTraceTailer:
     def _deduplicate(self, events: list[LiveTraceEvent]) -> list[LiveTraceEvent]:
         if not events:
             return []
+        # Reserve cross-source matches for explicit IDs present in this batch before
+        # running signature fallback so an earlier ID-less event cannot steal their slot.
+        for event in events:
+            if (
+                event.explicit_id
+                and has_reliable_call_id(event.call_id)
+                and event.call_id in self._seen_explicit_status
+            ):
+                self._retire_cross_source_identified(event.call_id, event.source)
+
         accepted: list[LiveTraceEvent] = []
         for event in events:
             reliable_id = event.explicit_id and has_reliable_call_id(event.call_id)
@@ -1300,8 +1310,21 @@ def merge_voice_turn_tool_calls(
         existing_open_slot.pop(matched_idx, None)
         return True
 
-    for event in trace_events:
-        entry = tool_call_dict_from_trace_event(event, secret_values=secret_values)
+    prepared_events = [
+        (
+            event,
+            tool_call_dict_from_trace_event(event, secret_values=secret_values),
+        )
+        for event in trace_events
+    ]
+    # Reserve existing slots that will match an explicit ID in this batch before
+    # applying signature fallback so 1-to-1 matching is independent of batch order.
+    for event, entry in prepared_events:
+        entry_id = entry["id"]
+        if event.explicit_id and has_reliable_call_id(entry_id) and entry_id in index_by_id:
+            _retire_existing_index(index_by_id[entry_id])
+
+    for event, entry in prepared_events:
         entry_id = entry["id"]
         entry_reliable = event.explicit_id and has_reliable_call_id(entry_id)
         if entry_reliable and entry_id in index_by_id:
