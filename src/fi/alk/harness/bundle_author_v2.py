@@ -276,6 +276,8 @@ def _reuse_certified_bundle(
     ):
         raise BundleAuthorError("public_material_admission_policy_changed")
     source_digest = source_fingerprint(source)
+    # A certificate the gate refuses raises its own CertificationGateError, whose code (certification_mismatch,
+    # certification_incomplete, ...) the hosted entrypoint reports as the build's failure code.
     certificate = verify_runtime_certification(
         certificate_path,
         bundle_digest=manifest.digest,
