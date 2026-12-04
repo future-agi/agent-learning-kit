@@ -35,8 +35,9 @@ def test_the_committed_split_is_current_and_a_reseal_moves_nothing(world, tmp_pa
     before = _declared(tmp_path / "suite")
     release = load_suite_release(tmp_path / "suite")
     by_key = {entry.key: entry.path for entry in release.scenarios}
-    # Ten different scenarios copied under new keys, so growth spreads over the categories.
-    for n, key in enumerate(sorted(before)[:: max(1, len(before) // 10)][:10]):
+    # Up to ten different scenarios copied under new keys, so growth spreads over the categories.
+    extras = sorted(before)[:: max(1, len(before) // 10)][:10]
+    for n, key in enumerate(extras):
         copy = tmp_path / "suite" / "scenarios" / f"extra_{n}"
         shutil.copytree(tmp_path / "suite" / by_key[key], copy)
         data = json.loads((copy / "scenario.json").read_text())
@@ -53,4 +54,4 @@ def test_the_committed_split_is_current_and_a_reseal_moves_nothing(world, tmp_pa
     after = _declared(tmp_path / "suite")
     moved = sorted(key for key in before if after.get(key) != before[key])
     assert moved == [], f"a re-seal moved {moved}"
-    assert set(after) - set(before) == {f"extra_{n}" for n in range(10)}
+    assert set(after) - set(before) == {f"extra_{n}" for n in range(len(extras))}

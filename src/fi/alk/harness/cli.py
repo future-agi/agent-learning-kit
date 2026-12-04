@@ -27,6 +27,16 @@ from .build import open_stage as build_stage
 from .build import opening as build_opening
 from .build import require_buildable
 from .agent_type_check import EXIT_REFUSED, failure_message
+from .container_image import (
+    ContainerImageError,
+    ContainerRuntime,
+    inspect_container_image,
+    prepare_container_image_workspace,
+    prove_container_world,
+    seal_container_world,
+)
+from .container_image.models import validate_release_name
+from .container_image.probe import LocalFixtureProbeRunner
 from .releases import ReleaseError
 from .chat import open_conversation
 from .config import (
@@ -773,6 +783,7 @@ async def _simulate(args: argparse.Namespace) -> int:
                 name=platform.display_run_name(args.name),
                 run_test_id=platform.remembered(destination),
                 modality=contract.modality or "text",
+                agent_definition_id=platform.remembered_agent(destination),
             )
             call_ids = {
                 scenario.name: call_id
@@ -1568,6 +1579,122 @@ async def _chat(args: argparse.Namespace) -> int:
     return 0
 
 
+async def _inspect_image(args: argparse.Namespace) -> int:
+    """Inspect a pinned container image, prepare a design workspace, or prove/seal an authored world."""
+    try:
+        using_local_fixtures = bool(
+            args.sqlite or args.ddl or args.openapi or args.mcp_tools
+        )
+        if args.seal and using_local_fixtures:
+            raise ContainerImageError(
+                "fixture_seal_refused",
+                "--seal requires real Docker container image inspection and cannot be used with local fixture flags (--sqlite/--ddl/--openapi/--mcp-tools)",
+            )
+        if args.seal or args.prepare_workspace:
+            if not args.name:
+                raise ContainerImageError(
+                    "container_name_required",
+                    "--name is required when --seal or --prepare-workspace is provided",
+                )
+            validate_release_name(args.name)
+        if (args.prove or args.seal) and not args.world_dir:
+            raise ContainerImageError(
+                "authored_world_missing",
+                "--world-dir pointing to a harness-authored world snapshot is required with --prove or --seal",
+            )
+
+        runner = None
+        if using_local_fixtures:
+            openapi_spec = (
+                json.loads(Path(args.openapi).read_text(encoding="utf-8"))
+                if args.openapi
+                else None
+            )
+            mcp_tools = None
+            if args.mcp_tools:
+                raw_mcp = json.loads(Path(args.mcp_tools).read_text(encoding="utf-8"))
+                mcp_tools = (
+                    raw_mcp.get("tools", []) if isinstance(raw_mcp, dict) else raw_mcp
+                )
+            runner = LocalFixtureProbeRunner(
+                sqlite_path=Path(args.sqlite) if args.sqlite else None,
+                ddl_path=Path(args.ddl) if args.ddl else None,
+                openapi_spec=openapi_spec,
+                mcp_tools=mcp_tools,
+            )
+
+        inspection = await asyncio.to_thread(
+            inspect_container_image,
+            args.image,
+            args.runtime,
+            runner=runner,
+            db_path=args.db_path,
+            ddl_path=args.ddl_path,
+            openapi_path=args.openapi_path,
+            mcp_tools_path=args.mcp_tools_path,
+            timeout_seconds=args.timeout_seconds,
+            memory_mb=args.memory_mb,
+            cpus=args.cpus,
+            pids_limit=args.pids_limit,
+        )
+        payload: dict[str, Any] = {"inspection": inspection.model_dump(mode="json")}
+
+        if args.prepare_workspace:
+            prepared = await asyncio.to_thread(
+                prepare_container_image_workspace,
+                inspection,
+                Path(args.prepare_workspace),
+                name=args.name,
+            )
+            payload["workspace"] = str(prepared)
+
+        suite_dir = Path(args.suite_dir) if args.suite_dir else None
+        proof_passed: bool | None = None
+        if args.seal:
+            sealed = await asyncio.to_thread(
+                seal_container_world,
+                inspection,
+                Path(args.world_dir),
+                Path(args.seal),
+                name=args.name,
+                suite_dir=suite_dir,
+            )
+            payload["proof"] = sealed["proof"]
+            payload["release"] = sealed
+            proof_passed = bool(sealed["proof"].get("all_passed"))
+        elif args.prove:
+            proof = await asyncio.to_thread(
+                prove_container_world,
+                inspection,
+                Path(args.world_dir),
+                suite_dir=suite_dir,
+            )
+            payload["proof"] = proof.model_dump(mode="json")
+            proof_passed = proof.all_passed
+    except ContainerImageError as exc:
+        err_payload: dict[str, Any] = {"error": exc.code, "detail": exc.detail}
+        if exc.failed_stage is not None:
+            err_payload["failed_stage"] = exc.failed_stage
+        if exc.stages:
+            err_payload["stages"] = [s.model_dump(mode="json") for s in exc.stages]
+        print(json.dumps(err_payload), file=sys.stderr)
+        return 1
+    except ReleaseError as exc:
+        print(json.dumps({"error": exc.code, "detail": exc.detail}), file=sys.stderr)
+        return 1
+    except (OSError, ValueError) as exc:
+        print(
+            json.dumps({"error": "image_probe_failed", "detail": str(exc)}),
+            file=sys.stderr,
+        )
+        return 1
+
+    print(json.dumps(payload, indent=2))
+    if proof_passed is False:
+        return 1
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="agent-harness", description=__doc__)
     # Talking to it is the way in, so that is what happens when you just start it.
@@ -1757,6 +1884,117 @@ def build_parser() -> argparse.ArgumentParser:
     )
     chat.add_argument("--out", default=None, help=argparse.SUPPRESS)
     chat.set_defaults(run=_chat)
+
+    inspect_image = sub.add_parser(
+        "inspect-image",
+        help="inspect a pinned container image, optionally prove reset+grading and seal a release",
+    )
+    inspect_image.add_argument(
+        "--image",
+        required=True,
+        help="pinned container image reference (<registry/repo>@sha256:<64 hex>)",
+    )
+    inspect_image.add_argument(
+        "--runtime",
+        required=True,
+        choices=[r.value for r in ContainerRuntime],
+        help="supported container world runtime",
+    )
+    inspect_image.add_argument(
+        "--prepare-workspace",
+        default=None,
+        help="directory to initialize an ALK harness design workspace from the image's SourceModel",
+    )
+    inspect_image.add_argument(
+        "--world-dir",
+        default=None,
+        help="harness-authored world snapshot or workspace directory (required with --prove or --seal)",
+    )
+    inspect_image.add_argument(
+        "--suite-dir",
+        default=None,
+        help="optional authored suite directory containing sub_goals.json and scenarios/ (defaults to --world-dir)",
+    )
+    inspect_image.add_argument(
+        "--prove",
+        action="store_true",
+        help="run the 4-check reset-and-grade proof against the harness-authored world snapshot",
+    )
+    inspect_image.add_argument(
+        "--seal",
+        default=None,
+        help="directory to write a sealed futureagi.environment-release.v1 (requires Docker inspection)",
+    )
+    inspect_image.add_argument(
+        "--name",
+        default=None,
+        help="environment release slug name (required with --seal or --prepare-workspace)",
+    )
+    inspect_image.add_argument(
+        "--timeout-seconds",
+        type=float,
+        default=None,
+        help="override host-derived container inspection timeout in seconds",
+    )
+    inspect_image.add_argument(
+        "--memory-mb",
+        type=int,
+        default=None,
+        help="override host-derived container memory limit in MiB",
+    )
+    inspect_image.add_argument(
+        "--cpus",
+        type=float,
+        default=None,
+        help="override host-derived container CPU limit",
+    )
+    inspect_image.add_argument(
+        "--pids-limit",
+        type=int,
+        default=None,
+        help="override host-derived container PIDs limit",
+    )
+    inspect_image.add_argument(
+        "--db-path",
+        default=None,
+        help="explicit SQLite file path inside the container image",
+    )
+    inspect_image.add_argument(
+        "--ddl-path",
+        default=None,
+        help="explicit SQL DDL/migration file or directory path inside the container image",
+    )
+    inspect_image.add_argument(
+        "--openapi-path",
+        default=None,
+        help="explicit OpenAPI JSON file path inside the container image",
+    )
+    inspect_image.add_argument(
+        "--mcp-tools-path",
+        default=None,
+        help="explicit MCP tools JSON file path inside the container image",
+    )
+    inspect_image.add_argument(
+        "--sqlite",
+        default=None,
+        help="local SQLite database fixture path for offline inspection (cannot be combined with --seal)",
+    )
+    inspect_image.add_argument(
+        "--ddl",
+        default=None,
+        help="local SQL DDL/migration file or directory fixture path for offline inspection (cannot be combined with --seal)",
+    )
+    inspect_image.add_argument(
+        "--openapi",
+        default=None,
+        help="local OpenAPI JSON fixture path for offline inspection (cannot be combined with --seal)",
+    )
+    inspect_image.add_argument(
+        "--mcp-tools",
+        default=None,
+        help="local MCP tools JSON fixture path for offline inspection (cannot be combined with --seal)",
+    )
+    inspect_image.set_defaults(run=_inspect_image)
     return parser
 
 
