@@ -16,7 +16,6 @@ allowing you to use battle-tested LLM-based evaluations as safety scanners.
 """
 
 import math
-import re
 import time
 from enum import Enum
 from typing import Any, Dict, List, Optional
@@ -134,17 +133,6 @@ EVAL_TEMPLATE_MAP: Dict[EvalCategory, Dict[str, Any]] = {
     },
 }
 
-
-# Reasons the cloud evaluator gives a result the server refused or rejected
-# (fi.evals.evaluator): a 400 rejection, a 402/429 usage or rate limit, and a
-# batch denial (default text, or the server's message, which ends with the
-# failed_index hint). A refusal blocks whatever fail_open says.
-_REFUSAL_REASON = re.compile(
-    r"^(?:Evaluation failed with a 400 Bad Request"
-    r"|Error in evaluation: (?:402|429)\b"
-    r"|Evaluation refused by a usage limit \((?:402|429)\))"
-    r"|Retry only items at or after failed_index\.\s*$"
-)
 
 # Sources of a check that did not run (fail_open decides) and of a refusal
 # (always blocks).
@@ -278,7 +266,7 @@ class EvalDelegateScanner(BaseScanner):
         self.parallel = parallel
         # An AggregationStrategy member or its value, in any case; anything else
         # is an error rather than a silent fall back to the permissive "all".
-        value = str(getattr(aggregation, "value", aggregation)).lower()
+        value = str(getattr(aggregation, "value", aggregation)).strip().lower()
         if value not in ("any", "all"):
             raise ValueError(f"aggregation must be 'any' or 'all', not {aggregation!r}")
         self.aggregation = value
@@ -425,8 +413,9 @@ class EvalDelegateScanner(BaseScanner):
         """True when a cloud result with no output is a server refusal."""
         if getattr(eval_result, "output", None) is not None:
             return False
-        reason = getattr(eval_result, "reason", None)
-        return isinstance(reason, str) and bool(_REFUSAL_REASON.search(reason))
+        status = getattr(eval_result, "status_code", None)
+        # Any 4xx but a 408 timeout, as for Protect.
+        return isinstance(status, int) and 400 <= status < 500 and status != 408
 
     def _evaluate_category(
         self,
@@ -493,7 +482,11 @@ class EvalDelegateScanner(BaseScanner):
                     timeout=self.timeout,
                 )
                 if result.eval_results:
-                    eval_result = result.eval_results[0]
+                    # A refused row decides even if the server put other rows first.
+                    eval_result = next(
+                        (r for r in result.eval_results if self._is_refusal(r)),
+                        result.eval_results[0],
+                    )
                     verdict = self._verdict(eval_result.output, threshold, invert)
                     latency = (time.perf_counter() - start_time) * 1000
                     if verdict is None and self._is_refusal(eval_result):

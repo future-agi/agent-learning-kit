@@ -694,19 +694,28 @@ class Guardrails:
 
         # Step 2: Run all backends in parallel
         tasks = [
-            backend.classify_async(content, rail_type, context, metadata)
+            asyncio.ensure_future(backend.classify_async(content, rail_type, context, metadata))
             for backend in self.backends.values()
         ]
 
+        timeout_seconds = self.config.timeout_ms / 1000.0
         try:
-            timeout_seconds = self.config.timeout_ms / 1000.0
-            results_list = await asyncio.wait_for(
-                asyncio.gather(*tasks, return_exceptions=True),
-                timeout=timeout_seconds,
-            )
-        except asyncio.TimeoutError:
+            _, pending = await asyncio.wait(tasks, timeout=timeout_seconds) if tasks else ((), ())
+        finally:
+            # Stop backends still running (timed out, or the caller cancelled us)
+            # and collect their outcome so no exception goes unretrieved.
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+        results_list = [
+            None if t in pending or t.cancelled() else t.exception() or t.result() for t in tasks
+        ]
+        if pending:
             if not self.config.fail_open:
                 # Keep the scanner results and their detections
+                for result in results_list:
+                    if result and not isinstance(result, Exception):
+                        all_results.extend(result)
                 return GuardrailsResponse.create_blocked(
                     content=content,
                     blocked_categories=self._error_block_categories(all_results),
@@ -716,7 +725,6 @@ class Guardrails:
                     reason="Timeout waiting for backends",
                 )
             # Failing open: still aggregate scanner results so hard blocks apply
-            results_list = []
 
         elapsed_ms = (time.time() - start_time) * 1000
 

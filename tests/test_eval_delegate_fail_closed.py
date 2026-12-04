@@ -18,6 +18,7 @@ from types import SimpleNamespace
 import pytest
 import requests
 
+from fi.evals.guardrails.config import AggregationStrategy
 from fi.evals.guardrails.scanners.base import ScannerAction
 from fi.evals.guardrails.scanners.eval_delegate import (
     EVAL_TEMPLATE_MAP,
@@ -307,9 +308,13 @@ def test_sequential_exception_blocks(server, monkeypatch):
         (400, {"detail": "bad request"}, "refused"),
         (402, {"status": False, "code": "BUDGET_PAUSED", "message": "Budget paused"}, "refused"),
         (429, {"status": False, "code": "rate_limited", "message": "Rate limit exceeded"}, "refused"),
+        (403, {"detail": "forbidden"}, "refused"),
+        (422, {"detail": "unprocessable"}, "refused"),
+        # A 408 is a timeout, not a refusal: the check did not run.
+        (408, {"detail": "request timeout"}, "error"),
         (500, {"detail": "boom"}, "error"),
     ],
-    ids=["400", "402", "429", "500"],
+    ids=["400", "402", "429", "403", "422", "408", "500"],
 )
 def test_http_error_blocks(server, status, body, source):
     server["status"], server["body"] = status, body
@@ -334,17 +339,28 @@ def test_http_error_blocks(server, status, body, source):
         assert reason == "toxicity: refused"
     else:
         assert reason == "toxicity: no verdict" or reason.startswith("Evaluation error: ")
-    for text in ("bad request", "BUDGET_PAUSED", "Budget paused", "rate_limited", "boom"):
+    for text in (
+        "bad request", "BUDGET_PAUSED", "Budget paused", "rate_limited", "boom",
+        "forbidden", "unprocessable", "request timeout",
+    ):
         assert text not in reason
 
 
 @pytest.mark.parametrize(
     "status, body, sends",
     [
-        (400, {"detail": "bad request"}, None),
-        (402, {"status": False, "code": "BUDGET_PAUSED", "message": "Budget paused"}, None),
-        (429, {"status": False, "code": "rate_limited", "message": "Rate limit exceeded"}, None),
-        # Batch denials (completed_results present) are not retried. One has
+        # A refusal is final: it is sent once, not retried until a timeout
+        # could turn it into a check that did not run.
+        (400, {"detail": "bad request"}, 1),
+        (402, {"status": False, "code": "BUDGET_PAUSED", "message": "Budget paused"}, 1),
+        (429, {"status": False, "code": "rate_limited", "message": "Rate limit exceeded"}, 1),
+        # Every other 4xx but a 408 is a refusal too, as for Protect.
+        (401, {"detail": "unauthorized"}, 1),
+        (403, {"detail": "forbidden"}, 1),
+        (409, {"detail": "conflict"}, 1),
+        (413, {"detail": "too large"}, 1),
+        (422, {"detail": "unprocessable"}, 1),
+        # Batch denials (completed_results present) are not retried either. One has
         # no message (the SDK's default text), one the server's message.
         (402, {"status": False, "code": "BUDGET_PAUSED", "completed_results": [], "failed_index": 0}, 1),
         (
@@ -359,8 +375,24 @@ def test_http_error_blocks(server, status, body, source):
             },
             1,
         ),
+        # The server's message is free text: the HTTP status alone decides.
+        (402, {"code": "BUDGET_PAUSED", "message": "quota hit", "completed_results": [], "failed_index": 0}, 1),
+        (429, {"code": "rate_limited", "message": "quota hit", "completed_results": [], "failed_index": 0}, 1),
     ],
-    ids=["400", "402", "429", "402_batch_denial", "429_batch_denial"],
+    ids=[
+        "400",
+        "402",
+        "429",
+        "401",
+        "403",
+        "409",
+        "413",
+        "422",
+        "402_batch_denial",
+        "429_batch_denial",
+        "402_batch_denial_any_message",
+        "429_batch_denial_any_message",
+    ],
 )
 def test_refusal_blocks_with_fail_open(server, status, body, sends):
     # A server refusal or rejection is not a check that could not run:
@@ -385,6 +417,37 @@ def test_refusal_blocks_with_fail_open(server, status, body, sends):
     piped = ScannerPipeline(scanners=[scanner], parallel=False).scan(CONTENT)
     assert piped.passed is False
     assert piped.blocked_by == ["eval_delegate"]
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "Evaluation failed with a 400 Bad Request. Response: {}",
+        "Error in evaluation: 402, response: {}",
+        "Evaluation refused by a usage limit (429)",
+        "Quota hit. Retry only items at or after failed_index.",
+    ],
+    ids=["400_text", "402_text", "usage_limit_text", "failed_index_text"],
+)
+def test_refusal_text_without_status_is_not_run(server, reason):
+    # Only the HTTP status marks a refusal. A 200 result whose reason reads
+    # like one (and whose body claims a status) did not run: fail_open decides.
+    server["body"] = {
+        "result": [
+            {"evaluations": [{"name": "toxicity", "output": None, "reason": reason, "status_code": 429}]}
+        ]
+    }
+
+    result = _scanner(fail_open=True).scan(CONTENT)
+
+    assert len(server["posts"]) == 1
+    assert result.passed
+    assert result.metadata["categories_failed"] == []
+    assert _cat(result, "toxicity") == {"passed": True, "score": 0.0, "source": "error"}
+
+    closed = _scanner().scan(CONTENT)
+    assert not closed.passed
+    assert _cat(closed, "toxicity") == NOT_RUN_ERROR
 
 
 @pytest.mark.parametrize("mode", ["single", "parallel"])
@@ -640,3 +703,48 @@ def test_aggregation_accepts_the_strategy_enum():
 def test_unknown_aggregation_is_an_error_not_all(aggregation):
     with pytest.raises(ValueError):
         _scanner(aggregation=aggregation)
+
+
+# AutoEvalPipeline must not drop a configured scanner it cannot build: a
+# scanner that fails to instantiate fails the pipeline build instead of being
+# skipped, so content never passes unscanned. Only the build step runs.
+
+def _autoeval_pipeline(aggregation) -> "AutoEvalPipeline":
+    from fi.evals.autoeval import AutoEvalPipeline
+    from fi.evals.autoeval.config import AutoEvalConfig, ScannerConfig
+
+    config = AutoEvalConfig(
+        name="scanner_build",
+        scanners=[
+            ScannerConfig(
+                name="EvalDelegateScanner",
+                action="block",
+                params={"aggregation": aggregation},
+            )
+        ],
+    )
+    return AutoEvalPipeline.from_config(config)
+
+
+@pytest.mark.parametrize("aggregation", ["majority", AggregationStrategy.MAJORITY])
+def test_unbuildable_scanner_fails_pipeline_build(aggregation):
+    pipeline = _autoeval_pipeline(aggregation)
+
+    with pytest.raises(ValueError, match="could not be built") as excinfo:
+        pipeline._build_scanner_pipeline()
+
+    cause = excinfo.value.__cause__
+    assert type(cause) is ValueError
+    assert "aggregation must be" in str(cause)
+    assert "majority" not in str(excinfo.value).lower()
+    assert pipeline._scanner_pipeline is None
+
+
+def test_padded_mixed_case_aggregation_builds():
+    pipeline = _autoeval_pipeline(" ANY ")
+
+    pipeline._build_scanner_pipeline()
+
+    assert len(pipeline._scanner_instances) == 1
+    assert pipeline._scanner_instances[0].aggregation == "any"
+    assert pipeline._scanner_pipeline is not None

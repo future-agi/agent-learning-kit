@@ -26,10 +26,13 @@ All notable release changes for Agent Learning Kit are tracked here.
   `fail_open` and `api_secret` arguments. Scanner reasons and the response `error` name the check, never the
   error's message text or the checked content; a blocking scanner check that did not run is named as
   `scanner:<name>: error`, also when its block skips the backends. `EvalDelegateScanner` also blocks a server
-  refusal or rejection (400, 402, 429) even with `fail_open=True`; its NSFW category now uses the platform's
+  refusal or rejection (any 4xx response but a 408, as for `Protect`) even with `fail_open=True`, decided by the
+  HTTP status, not the message; the evaluation client no longer retries such a response. Its NSFW category now uses the platform's
   `content_moderation` evaluation (the template it named is not served), which also covers violence and
   harassment; and it accepts `"any"` or `"all"` (or an `AggregationStrategy` member) for `aggregation` and raises
   `ValueError` for anything else. Set `fail_open=True` to keep passing checks that did not run.
+- Known issue: `ALL` and `MAJORITY` aggregation currently count passing scanner results as votes, so a single
+  backend detection can be outvoted. Use `ANY` (the default) for blocking decisions until this is fixed.
 - A run reported to the platform now links to its connected agent, `/dashboard/agents/connected/{id}/overview`
   (a page added in platform v1.53.0, so a self-hosted platform before v1.53.0 shows a missing page there),
   instead of the old simulation view (`/dashboard/simulate/test/...`), which is being retired. A platform `ui_url`

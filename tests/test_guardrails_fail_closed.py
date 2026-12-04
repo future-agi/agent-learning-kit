@@ -729,6 +729,29 @@ def test_refused_blocks_with_fail_open(monkeypatch, mode):
     assert response.blocked_categories == ["error", "refused"]
 
 
+@pytest.mark.parametrize("fail_open", [True, False], ids=["fail_open", "fail_closed"])
+@pytest.mark.parametrize("fast", ["refused", "jailbreak"])
+def test_async_timeout_keeps_results_already_received(monkeypatch, fast, fail_open):
+    # One backend answers at once, the other outlasts timeout_ms. The answer
+    # already received still counts, as on the sync path.
+    results = _refused if fast == "refused" else _jailbreak
+    g = _build(
+        monkeypatch,
+        [_Stub(M1, results=results), _Stub(M2, delay=0.3)],
+        fail_open=fail_open,
+        timeout_ms=50,
+    )
+
+    response = asyncio.run(g.screen_input_async(SAFE_TEXT))
+
+    assert response.passed is False
+    assert response.blocked_categories == ([] if fail_open else ["error"]) + [fast]
+    assert any(r.model == M1.value and r.category == fast for r in response.results)
+    assert not any(r.model == M2.value for r in response.results)
+    if not fail_open:
+        assert response.error == "Timeout waiting for backends"
+
+
 @pytest.mark.parametrize("last", ["refused", "error_result", "raise"])
 @pytest.mark.parametrize("mode", ["parallel", "sequential", "async"])
 def test_weighted_waits_for_a_slower_refusal_or_error(monkeypatch, mode, last):

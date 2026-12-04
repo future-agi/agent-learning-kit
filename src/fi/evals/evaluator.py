@@ -12,7 +12,7 @@ from fi.api.types import HttpMethod, RequestConfig
 from fi.evals.execution import Execution, _normalize_status
 from fi.evals.templates import EvalTemplate
 from fi.evals.types import BatchRunResult, EvalResult
-from fi.utils.errors import EvaluationBatchDenied, InvalidAuthError
+from fi.utils.errors import EvaluationBatchDenied, EvaluationRefused, InvalidAuthError
 from fi.utils.routes import Routes
 
 def _coerce_to_api_input(value: Any) -> Any:
@@ -50,13 +50,20 @@ class EvalResponseHandler(ResponseHandler[BatchRunResult, None]):
     @classmethod
     def _handle_error(cls, response: Response) -> None:
         if response.status_code == 400:
-            raise Exception(
-                f"Evaluation failed with a 400 Bad Request. Please check your input data and evaluation configuration. Response: {response.text}"
+            raise EvaluationRefused(
+                f"Evaluation failed with a 400 Bad Request. Please check your input data and evaluation configuration. Response: {response.text}",
+                status_code=400,
             )
         elif response.status_code == 403:
             raise InvalidAuthError()
-        elif response.status_code in (402, 429):
+        if response.status_code in (402, 429):
             cls._raise_if_batch_denied(response)
+        # Any other 4xx but a 408 timeout is the server refusing the request.
+        if 400 <= response.status_code < 500 and response.status_code != 408:
+            raise EvaluationRefused(
+                f"Error in evaluation: {response.status_code}, response: {response.text}",
+                status_code=response.status_code,
+            )
         raise Exception(
             f"Error in evaluation: {response.status_code}, response: {response.text}"
         )
@@ -387,7 +394,8 @@ class Evaluator(APIKeyAuth):
                     failed_inputs.append(future_to_input[future])
                     all_results.extend(
                         EvalResult(
-                            name=eval_name, output=None, reason=str(denial), runtime=0
+                            name=eval_name, output=None, reason=str(denial), runtime=0,
+                            status_code=denial.status_code,
                         )
                         for _ in range(refused)
                     )
@@ -395,12 +403,17 @@ class Evaluator(APIKeyAuth):
                     input_case = future_to_input[future]
                     logging.error(f"Evaluation failed for input {input_case}: {str(exc)}")
                     failed_inputs.append(input_case)
+                    # Only a server refusal carries its HTTP status.
+                    status = exc.status_code if isinstance(exc, EvaluationRefused) else None
+                    if isinstance(exc, InvalidAuthError):
+                        status = 403
                     all_results.append(
                         EvalResult(
                             name=eval_name,
                             output=None,
                             reason=str(exc),
                             runtime=0,
+                            status_code=status,
                         )
                     )
 

@@ -351,7 +351,11 @@ class AutoEvalPipeline:
                     instance.action = ScannerAction(scanner_config.action)
                 self._scanner_instances.append(instance)
             except Exception as e:
-                logger.warning(f"Failed to instantiate {scanner_config.name}: {e}")
+                # A configured scanner that cannot be built must not be skipped:
+                # content would then pass unscanned.
+                raise ValueError(
+                    f"Scanner {scanner_config.name} could not be built: {type(e).__name__}"
+                ) from e
 
         if self._scanner_instances:
             self._scanner_pipeline = ScannerPipeline(
