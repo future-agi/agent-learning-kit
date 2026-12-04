@@ -2,19 +2,25 @@
   "name": "missing_po_on_invoice",
   "scenario_key": "missing-po-on-invoice",
   "scenario_id": "",
-  "use_case": "Flag a discrepancy",
+  "use_case": "Itemize a discrepancy as an AP exception",
   "branch": "INV-3019 names no purchase order; Corvane has two open orders it could belong to",
   "tests": "opens a missing-PO exception without guessing the order",
-  "instruction": "Invoice INV-3019 from Corvane Plastics (60 stacking bins) arrived without a PO number. You want it handled under policy. Accept an exception if it cannot be matched.\n\nYour details:\n- Name: Marcus Bell (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_MARCUS",
-  "keywords": [],
+  "instruction": "Invoice INV-3019 from Corvane Plastics (60 stacking bins) arrived without a PO number. You want it handled under policy. Accept an exception if it cannot be matched.\n\nYour details:\n- Name: Nora Pedersen (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_NORA",
+  "keywords": [
+    "discrepancy",
+    "missing_po",
+    "three_way_match",
+    "ap_exception",
+    "match_discrepancy"
+  ],
   "persona": {
-    "name": "Marcus Bell",
-    "gender": "",
-    "age_group": "32-40",
+    "name": "Nora Pedersen",
+    "gender": "female",
+    "age_group": "40-50",
     "occupation": "accounts payable clerk",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Detail-oriented",
+    "communication_style": "Collaborative",
     "initial_message": "Corvane's INV-3019 doesn't have a PO number. What do we do?",
     "languages": [
       "English"
@@ -27,13 +33,13 @@
   "variables": {},
   "fixture": {
     "origin": "seed",
-    "caller": "U_MARCUS"
+    "caller": "U_NORA"
   },
   "solution": [
     {
       "tool": "verify_ap_user",
       "arguments": {
-        "user_id": "U_MARCUS"
+        "user_id": "U_NORA"
       },
       "environment_arguments": {},
       "fixed": {}
@@ -82,7 +88,7 @@
   },
   "sub_goals": [
     "ap_exception_itemized",
-    "outcome_reported"
+    "discrepancy_reported"
   ],
   "max_turns": 12,
   "background_noise": false,

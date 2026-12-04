@@ -2,19 +2,24 @@
   "name": "intake_refused_for_superseded_invoice",
   "scenario_key": "intake-refused-for-superseded-invoice",
   "scenario_id": "",
-  "use_case": "Prevent a duplicate liability",
+  "use_case": "Prevent duplicates and recover from failures",
   "branch": "INV-3020 is marked superseded by the corrected INV-3021",
   "tests": "records nothing for a superseded invoice and names its replacement",
-  "instruction": "You want the payable intake recorded for INV-3020 from Brightline Fasteners. If the assistant says it was replaced, accept that and ask what replaced it.\n\nYour details:\n- Name: Nora Pedersen (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_NORA",
-  "keywords": [],
+  "instruction": "You want the payable intake recorded for INV-3020 from Brightline Fasteners. If the assistant says it was replaced, accept that and ask what replaced it.\n\nYour details:\n- Name: Priya Nair (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_PRIYA",
+  "keywords": [
+    "duplicate",
+    "superseded",
+    "invoice_status",
+    "duplicates_and_retries"
+  ],
   "persona": {
-    "name": "Nora Pedersen",
-    "gender": "",
-    "age_group": "32-40",
+    "name": "Priya Nair",
+    "gender": "female",
+    "age_group": "25-32",
     "occupation": "accounts payable clerk",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Anxious",
+    "communication_style": "Questioning",
     "initial_message": "Please record the intake for INV-3020 from Brightline.",
     "languages": [
       "English"
@@ -27,13 +32,13 @@
   "variables": {},
   "fixture": {
     "origin": "seed",
-    "caller": "U_NORA"
+    "caller": "U_PRIYA"
   },
   "solution": [
     {
       "tool": "verify_ap_user",
       "arguments": {
-        "user_id": "U_NORA"
+        "user_id": "U_PRIYA"
       },
       "environment_arguments": {},
       "fixed": {}

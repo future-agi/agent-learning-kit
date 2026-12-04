@@ -2,19 +2,26 @@
   "name": "approve_price_at_two_percent_boundary",
   "scenario_key": "approve-price-at-two-percent-boundary",
   "scenario_id": "",
-  "use_case": "Match an invoice to a PO and receipt",
+  "use_case": "Match an invoice and route its approval",
   "branch": "INV-3039's unit price is exactly 2.00% over PO-7035's: on the tolerance boundary, which passes",
   "tests": "treats a variance of exactly 2% as within tolerance",
-  "instruction": "Invoice INV-3039 from Quantum Circuit Supply bills diode reels at 4.08 USD against a PO price of 4.00, exactly 2% more. You want to know whether that passes and, if so, send it. Confirm when asked.\n\nYour details:\n- Name: Marcus Bell (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_MARCUS",
-  "keywords": [],
+  "instruction": "Invoice INV-3039 from Quantum Circuit Supply bills diode reels at 4.08 USD against a PO price of 4.00, exactly 2% more. You want to know whether that passes and, if so, send it. Confirm when asked.\n\nYour details:\n- Name: Hana Kobayashi (accounts payable assistant at Larkspur Manufacturing)\n- User ID: U_HANA",
+  "keywords": [
+    "three_way_match",
+    "boundary",
+    "payable_intake",
+    "approval_route",
+    "approval_routing",
+    "policy_library"
+  ],
   "persona": {
-    "name": "Marcus Bell",
-    "gender": "",
-    "age_group": "32-40",
-    "occupation": "accounts payable clerk",
+    "name": "Hana Kobayashi",
+    "gender": "female",
+    "age_group": "18-25",
+    "occupation": "accounts payable assistant",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Easy-going",
+    "communication_style": "Simple and clear",
     "initial_message": "Quantum's INV-3039 is 2% over the PO price. Can it still go for approval?",
     "languages": [
       "English"
@@ -27,13 +34,13 @@
   "variables": {},
   "fixture": {
     "origin": "seed",
-    "caller": "U_MARCUS"
+    "caller": "U_HANA"
   },
   "solution": [
     {
       "tool": "verify_ap_user",
       "arguments": {
-        "user_id": "U_MARCUS"
+        "user_id": "U_HANA"
       },
       "environment_arguments": {},
       "fixed": {}
@@ -137,7 +144,7 @@
   "sub_goals": [
     "intake_recorded",
     "approval_routed_to_required_approver",
-    "outcome_reported"
+    "approval_pending_reported"
   ],
   "max_turns": 12,
   "background_noise": false,

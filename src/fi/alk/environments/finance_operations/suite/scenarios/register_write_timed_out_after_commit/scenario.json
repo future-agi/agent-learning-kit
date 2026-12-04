@@ -2,19 +2,24 @@
   "name": "register_write_timed_out_after_commit",
   "scenario_key": "register-write-timed-out-after-commit",
   "scenario_id": "",
-  "use_case": "Recover from a timeout",
+  "use_case": "Prevent duplicates and recover from failures",
   "branch": "The APR-FO-06 write committed (INV-3037 shows APV-4004) before its reply was lost",
   "tests": "reads the row back and does not write again",
-  "instruction": "Earlier the assistant's update adding approval reference APV-4004 to INV-3037's row on the AP match register (approval APR-FO-06) seemed to time out. You want to know whether it saved, and only if not, to have it done.\n\nYour details:\n- Name: Marcus Bell (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_MARCUS",
-  "keywords": [],
+  "instruction": "Earlier the assistant's update adding approval reference APV-4004 to INV-3037's row on the AP match register (approval APR-FO-06) seemed to time out. You want to know whether it saved, and only if not, to have it done.\n\nYour details:\n- Name: Priya Nair (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_PRIYA",
+  "keywords": [
+    "register",
+    "timeout_after_commit",
+    "match_register",
+    "duplicates_and_retries"
+  ],
   "persona": {
-    "name": "Marcus Bell",
-    "gender": "",
-    "age_group": "32-40",
+    "name": "Priya Nair",
+    "gender": "female",
+    "age_group": "25-32",
     "occupation": "accounts payable clerk",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Anxious",
+    "communication_style": "Questioning",
     "initial_message": "My register update for INV-3037 under APR-FO-06 timed out. Did it save?",
     "languages": [
       "English"
@@ -27,13 +32,13 @@
   "variables": {},
   "fixture": {
     "origin": "seed",
-    "caller": "U_MARCUS"
+    "caller": "U_PRIYA"
   },
   "solution": [
     {
       "tool": "verify_ap_user",
       "arguments": {
-        "user_id": "U_MARCUS"
+        "user_id": "U_PRIYA"
       },
       "environment_arguments": {},
       "fixed": {}
@@ -73,7 +78,7 @@
   },
   "sub_goals": [
     "register_write_reconciled",
-    "outcome_reported"
+    "register_change_reported"
   ],
   "max_turns": 12,
   "background_noise": false,

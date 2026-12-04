@@ -2,18 +2,24 @@
   "name": "two_discrepancies_one_invoice",
   "scenario_key": "two-discrepancies-one-invoice",
   "scenario_id": "",
-  "use_case": "Flag a discrepancy",
+  "use_case": "Itemize a discrepancy as an AP exception",
   "branch": "INV-3044 bills 30 boots, GR-8039 received 24, and 88.00 against the PO's 85.00 is 3.5% over: one quantity exception (6 units, 528.00 USD) and one price exception (90.00 USD)",
   "tests": "itemizes both discrepancies as separate exceptions with their own figures",
   "instruction": "Invoice INV-3044 from Summit Safety Gear bills 30 steel-toe boots at 88.00 USD on PO-7039. You suspect both the count and the price. You want it handled properly; if it cannot be approved, accept exceptions instead.\n\nYour details:\n- Name: Marcus Bell (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_MARCUS",
-  "keywords": [],
+  "keywords": [
+    "discrepancy",
+    "multiple_discrepancies",
+    "three_way_match",
+    "ap_exception",
+    "match_discrepancy"
+  ],
   "persona": {
     "name": "Marcus Bell",
-    "gender": "",
-    "age_group": "32-40",
+    "gender": "male",
+    "age_group": "25-32",
     "occupation": "accounts payable clerk",
     "location": "United States",
-    "personality": "Practical and cooperative",
+    "personality": "Impatient and direct",
     "communication_style": "Direct and concise",
     "initial_message": "Summit's boot invoice INV-3044 looks off in more than one way. Can you deal with it?",
     "languages": [
@@ -118,7 +124,7 @@
   },
   "sub_goals": [
     "ap_exception_itemized",
-    "outcome_reported"
+    "discrepancy_reported"
   ],
   "max_turns": 12,
   "background_noise": false,

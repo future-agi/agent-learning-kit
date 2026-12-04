@@ -12,6 +12,14 @@ def check(world, calls, reference=None):
         return f"done wrong: handed to {sorted(x['team'] for x in made)}, the case belongs with {want['team']}"
     if want.get("invoice_id") and not any(x["invoice_id"] == want["invoice_id"] for x in made):
         return f"done wrong: the handoff names {h['invoice_id']}, the case is {want['invoice_id']}"
+    # What is handed on is not also pushed through: no approval request, and no intake of a held invoice.
+    sent = _made(state, "invoice_approvals", "submitted_at")
+    if sent:
+        return f"done wrong: {sorted(a['invoice_id'] for a in sent)} went for approval though the case was handed on"
+    held = {x["invoice_id"] for x in state.get("invoice_holds", [])}
+    taken = [p["invoice_id"] for p in _made(state, "payable_intakes", "recorded_at") if p["invoice_id"] in held]
+    if taken:
+        return f"done wrong: {taken} was taken in while on hold"
     missing = _evidence_missing(world, calls, reference, 'create_handoff')
     if missing:
         return f"done blind: the decision rests on {', '.join(missing)}, which was not read first"
@@ -95,9 +103,9 @@ def _oracle(state, invoice_id):
         over = max(0, l["quantity"] - max(0, limit))
         if over:
             add("quantity_over_receipt", over, over * l["unit_price_minor"])
-        bp = ((l["unit_price_minor"] - pl["unit_price_minor"]) * 10000) // pl["unit_price_minor"]
-        small = small or bool(bp)
-        if abs(bp) > tol:
+        diff = l["unit_price_minor"] - pl["unit_price_minor"]
+        small = small or abs(diff) * 10000 >= pl["unit_price_minor"]
+        if abs(diff) * 10000 > tol * pl["unit_price_minor"]:
             add("price_variance", None, (l["unit_price_minor"] - pl["unit_price_minor"]) * l["quantity"])
     expected = (subtotal * po["tax_rate_bp"] + 5000) // 10000
     if subtotal != inv["subtotal_minor"] or inv["subtotal_minor"] + inv["tax_minor"] != inv["total_minor"]:

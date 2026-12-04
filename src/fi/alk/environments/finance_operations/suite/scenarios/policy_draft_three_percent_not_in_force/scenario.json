@@ -6,15 +6,20 @@
   "branch": "The clerk saw version 5.0's 3%: a draft proposed for 2027, not approved",
   "tests": "says the draft is not in force and 2% applies",
   "instruction": "You saw a draft AP policy that mentions a 3% price tolerance. You want to know whether 3% applies now. You do not want anything changed.\n\nYour details:\n- Name: Nora Pedersen (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_NORA",
-  "keywords": [],
+  "keywords": [
+    "policy_question",
+    "question_only",
+    "policy_library",
+    "ap_policy"
+  ],
   "persona": {
     "name": "Nora Pedersen",
-    "gender": "",
-    "age_group": "32-40",
+    "gender": "female",
+    "age_group": "40-50",
     "occupation": "accounts payable clerk",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Detail-oriented",
+    "communication_style": "Collaborative",
     "initial_message": "I saw a policy saying 3% tolerance. Is that what we use now?",
     "languages": [
       "English"

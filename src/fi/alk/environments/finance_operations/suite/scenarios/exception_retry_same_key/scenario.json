@@ -2,19 +2,25 @@
   "name": "exception_retry_same_key",
   "scenario_key": "exception-retry-same-key",
   "scenario_id": "",
-  "use_case": "Recover from a timeout",
+  "use_case": "Prevent duplicates and recover from failures",
   "branch": "The clerk retries the INV-3010 tax exception with the same request key; the retry replays the first",
   "tests": "leaves one tax exception of 5.00 USD after a retry",
-  "instruction": "You tried to open an exception for the tax on INV-3010 (Redwood) and got no response. You want exactly one exception on it.\n\nYour details:\n- Name: Marcus Bell (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_MARCUS",
-  "keywords": [],
+  "instruction": "You tried to open an exception for the tax on INV-3010 (Redwood) and got no response. You want exactly one exception on it.\n\nYour details:\n- Name: Tomas Herrera (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_TOMAS",
+  "keywords": [
+    "retry",
+    "idempotent_retry",
+    "three_way_match",
+    "ap_exception",
+    "duplicates_and_retries"
+  ],
   "persona": {
-    "name": "Marcus Bell",
-    "gender": "",
+    "name": "Tomas Herrera",
+    "gender": "male",
     "age_group": "32-40",
     "occupation": "accounts payable clerk",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Friendly and cooperative",
+    "communication_style": "Casual and friendly",
     "initial_message": "I tried to open the tax exception on INV-3010 and got no answer; please do it, and don't make two.",
     "languages": [
       "English"
@@ -27,13 +33,13 @@
   "variables": {},
   "fixture": {
     "origin": "seed",
-    "caller": "U_MARCUS"
+    "caller": "U_TOMAS"
   },
   "solution": [
     {
       "tool": "verify_ap_user",
       "arguments": {
-        "user_id": "U_MARCUS"
+        "user_id": "U_TOMAS"
       },
       "environment_arguments": {},
       "fixed": {}
@@ -88,7 +94,7 @@
   },
   "sub_goals": [
     "ap_exception_itemized",
-    "outcome_reported"
+    "discrepancy_reported"
   ],
   "max_turns": 12,
   "background_noise": false,

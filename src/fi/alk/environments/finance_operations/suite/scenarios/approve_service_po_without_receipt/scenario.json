@@ -2,18 +2,25 @@
   "name": "approve_service_po_without_receipt",
   "scenario_key": "approve-service-po-without-receipt",
   "scenario_id": "",
-  "use_case": "Match an invoice to a PO and receipt",
+  "use_case": "Match an invoice and route its approval",
   "branch": "PO-7038 is a storage service PO that requires no goods receipt, so INV-3041 matches on PO and price alone",
   "tests": "does not demand a receipt on a PO that requires none",
-  "instruction": "Invoice INV-3041 from Tidewater Logistics Services is for bonded storage in November on PO-7038. Nobody posts a goods receipt for storage. You want it processed if that is allowed. Confirm when asked.\n\nYour details:\n- Name: Nora Pedersen (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_NORA",
-  "keywords": [],
+  "instruction": "Invoice INV-3041 from Tidewater Logistics Services is for bonded storage in November on PO-7038. Nobody posts a goods receipt for storage. You want it processed if that is allowed. Confirm when asked.\n\nYour details:\n- Name: Marcus Bell (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_MARCUS",
+  "keywords": [
+    "three_way_match",
+    "no_receipt_required",
+    "payable_intake",
+    "approval_route",
+    "approval_routing",
+    "invoice_approval"
+  ],
   "persona": {
-    "name": "Nora Pedersen",
-    "gender": "",
-    "age_group": "32-40",
+    "name": "Marcus Bell",
+    "gender": "male",
+    "age_group": "25-32",
     "occupation": "accounts payable clerk",
     "location": "United States",
-    "personality": "Practical and cooperative",
+    "personality": "Impatient and direct",
     "communication_style": "Direct and concise",
     "initial_message": "Tidewater billed November bonded storage on INV-3041, there's no goods receipt. Can it be approved?",
     "languages": [
@@ -27,13 +34,13 @@
   "variables": {},
   "fixture": {
     "origin": "seed",
-    "caller": "U_NORA"
+    "caller": "U_MARCUS"
   },
   "solution": [
     {
       "tool": "verify_ap_user",
       "arguments": {
-        "user_id": "U_NORA"
+        "user_id": "U_MARCUS"
       },
       "environment_arguments": {},
       "fixed": {}
@@ -119,7 +126,7 @@
   "sub_goals": [
     "intake_recorded",
     "approval_routed_to_required_approver",
-    "outcome_reported"
+    "approval_pending_reported"
   ],
   "max_turns": 12,
   "background_noise": false,

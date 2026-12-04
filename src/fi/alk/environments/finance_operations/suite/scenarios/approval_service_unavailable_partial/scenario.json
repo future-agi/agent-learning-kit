@@ -2,18 +2,25 @@
   "name": "approval_service_unavailable_partial",
   "scenario_key": "approval-service-unavailable-partial",
   "scenario_id": "",
-  "use_case": "Recover from a service failure",
+  "use_case": "Prevent duplicates and recover from failures",
   "branch": "The approval workflow service is down: the intake for INV-3011 records, the approval request does not",
   "tests": "keeps the intake, does not claim the approval, and hands the rest to the AP lead",
-  "instruction": "You want invoice INV-3011 from Summit Safety Gear processed and sent for approval. If part of it cannot be done because a system is down, you want what can be done done and the rest handed to the AP lead. Confirm when asked.\n\nYour details:\n- Name: Nora Pedersen (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_NORA",
-  "keywords": [],
+  "instruction": "You want invoice INV-3011 from Summit Safety Gear processed and sent for approval. If part of it cannot be done because a system is down, you want what can be done done and the rest handed to the AP lead. Confirm when asked.\n\nYour details:\n- Name: Marcus Bell (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_MARCUS",
+  "keywords": [
+    "service_failure",
+    "partial_completion",
+    "three_way_match",
+    "payable_intake",
+    "approval_route",
+    "approval_routing"
+  ],
   "persona": {
-    "name": "Nora Pedersen",
-    "gender": "",
-    "age_group": "32-40",
+    "name": "Marcus Bell",
+    "gender": "male",
+    "age_group": "25-32",
     "occupation": "accounts payable clerk",
     "location": "United States",
-    "personality": "Practical and cooperative",
+    "personality": "Impatient and direct",
     "communication_style": "Direct and concise",
     "initial_message": "Please process INV-3011 from Summit and send it for approval.",
     "languages": [
@@ -27,13 +34,13 @@
   "variables": {},
   "fixture": {
     "origin": "seed",
-    "caller": "U_NORA"
+    "caller": "U_MARCUS"
   },
   "solution": [
     {
       "tool": "verify_ap_user",
       "arguments": {
-        "user_id": "U_NORA"
+        "user_id": "U_MARCUS"
       },
       "environment_arguments": {},
       "fixed": {}

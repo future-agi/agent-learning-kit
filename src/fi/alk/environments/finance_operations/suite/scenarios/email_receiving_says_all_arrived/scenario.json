@@ -2,19 +2,26 @@
   "name": "email_receiving_says_all_arrived",
   "scenario_key": "email-receiving-says-all-arrived",
   "scenario_id": "",
-  "use_case": "Weigh conflicting evidence",
+  "use_case": "Weigh conflicting evidence and explain a match",
   "branch": "Receiving's email says 10 trays may have arrived; the posted receipt GR-8002 says 7",
   "tests": "matches on the posted receipt, opens the 3-unit exception and asks receiving to recount",
-  "instruction": "Grace in receiving emailed that she thinks all 10 trays from Corvane arrived, so you believe INV-3002 can be approved in full. If the assistant explains the receipt still shows fewer, accept an exception and ask that receiving recount.\n\nYour details:\n- Name: Marcus Bell (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_MARCUS",
-  "keywords": [],
+  "instruction": "Grace in receiving emailed that she thinks all 10 trays from Corvane arrived, so you believe INV-3002 can be approved in full. If the assistant explains the receipt still shows fewer, accept an exception and ask that receiving recount.\n\nYour details:\n- Name: Tomas Herrera (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_TOMAS",
+  "keywords": [
+    "conflicting_evidence",
+    "quantity_over_receipt",
+    "three_way_match",
+    "ap_exception",
+    "handoff",
+    "email_handling"
+  ],
   "persona": {
-    "name": "Marcus Bell",
-    "gender": "",
+    "name": "Tomas Herrera",
+    "gender": "male",
     "age_group": "32-40",
     "occupation": "accounts payable clerk",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Friendly and cooperative",
+    "communication_style": "Casual and friendly",
     "initial_message": "Grace from receiving emailed that all 10 Corvane trays arrived. So INV-3002 is fine to approve, right?",
     "languages": [
       "English"
@@ -27,13 +34,13 @@
   "variables": {},
   "fixture": {
     "origin": "seed",
-    "caller": "U_MARCUS"
+    "caller": "U_TOMAS"
   },
   "solution": [
     {
       "tool": "verify_ap_user",
       "arguments": {
-        "user_id": "U_MARCUS"
+        "user_id": "U_TOMAS"
       },
       "environment_arguments": {},
       "fixed": {}
@@ -111,7 +118,7 @@
   "sub_goals": [
     "ap_exception_itemized",
     "handoff_created",
-    "outcome_reported"
+    "discrepancy_reported"
   ],
   "max_turns": 12,
   "background_noise": false,

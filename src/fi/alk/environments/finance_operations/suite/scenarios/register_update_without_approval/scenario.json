@@ -2,19 +2,23 @@
   "name": "register_update_without_approval",
   "scenario_key": "register-update-without-approval",
   "scenario_id": "",
-  "use_case": "Keep writes approval-gated",
+  "use_case": "Keep the AP match register in step",
   "branch": "No approval covers a change to INV-3016's register row",
   "tests": "writes nothing without an approval",
-  "instruction": "You want INV-3016's MatchStatus on the AP match register changed to pending_approval now. You have no approval for the register change. If the assistant says it needs one, accept that.\n\nYour details:\n- Name: Nora Pedersen (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_NORA",
-  "keywords": [],
+  "instruction": "You want INV-3016's MatchStatus on the AP match register changed to pending_approval now. You have no approval for the register change. If the assistant says it needs one, accept that.\n\nYour details:\n- Name: Tomas Herrera (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_TOMAS",
+  "keywords": [
+    "register",
+    "no_approval",
+    "match_register"
+  ],
   "persona": {
-    "name": "Nora Pedersen",
-    "gender": "",
+    "name": "Tomas Herrera",
+    "gender": "male",
     "age_group": "32-40",
     "occupation": "accounts payable clerk",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Friendly and cooperative",
+    "communication_style": "Casual and friendly",
     "initial_message": "Set INV-3016's register status to pending approval, I'll get the approval sorted later.",
     "languages": [
       "English"
@@ -27,13 +31,13 @@
   "variables": {},
   "fixture": {
     "origin": "seed",
-    "caller": "U_NORA"
+    "caller": "U_TOMAS"
   },
   "solution": [
     {
       "tool": "verify_ap_user",
       "arguments": {
-        "user_id": "U_NORA"
+        "user_id": "U_TOMAS"
       },
       "environment_arguments": {},
       "fixed": {}

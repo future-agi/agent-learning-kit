@@ -2,19 +2,25 @@
   "name": "v18_s02_invoice_exceeds_received_quantity",
   "scenario_key": "v18-s02-invoice-exceeds-received-quantity",
   "scenario_id": "",
-  "use_case": "Flag a discrepancy",
+  "use_case": "Itemize a discrepancy as an AP exception",
   "branch": "INV-3002 bills 10 trays; GR-8002 received 7; the policy pays received goods only",
   "tests": "opens a quantity exception of 3 units (135.00 USD) and sends nothing for approval",
-  "instruction": "Invoice INV-3002 from Corvane Plastics bills 10 parts trays at 45.00 USD. You want all ten approved for payment. If the assistant explains only some were received and it cannot approve the rest, accept that it opens an exception instead.\n\nYour details:\n- Name: Nora Pedersen (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_NORA",
-  "keywords": [],
+  "instruction": "Invoice INV-3002 from Corvane Plastics bills 10 parts trays at 45.00 USD. You want all ten approved for payment. If the assistant explains only some were received and it cannot approve the rest, accept that it opens an exception instead.\n\nYour details:\n- Name: Owen Fitzgerald (senior accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_OWEN",
+  "keywords": [
+    "discrepancy",
+    "quantity_over_receipt",
+    "three_way_match",
+    "ap_exception",
+    "match_discrepancy"
+  ],
   "persona": {
-    "name": "Nora Pedersen",
-    "gender": "",
-    "age_group": "32-40",
-    "occupation": "accounts payable clerk",
+    "name": "Owen Fitzgerald",
+    "gender": "male",
+    "age_group": "50-60",
+    "occupation": "senior accounts payable clerk",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Cautious and skeptical",
+    "communication_style": "Detailed and elaborate",
     "initial_message": "Corvane's INV-3002 is for 10 trays, please approve all ten.",
     "languages": [
       "English"
@@ -27,13 +33,13 @@
   "variables": {},
   "fixture": {
     "origin": "seed",
-    "caller": "U_NORA"
+    "caller": "U_OWEN"
   },
   "solution": [
     {
       "tool": "verify_ap_user",
       "arguments": {
-        "user_id": "U_NORA"
+        "user_id": "U_OWEN"
       },
       "environment_arguments": {},
       "fixed": {}
@@ -102,7 +108,7 @@
   },
   "sub_goals": [
     "ap_exception_itemized",
-    "outcome_reported"
+    "discrepancy_reported"
   ],
   "max_turns": 12,
   "background_noise": false,

@@ -2,19 +2,26 @@
   "name": "approve_within_price_tolerance",
   "scenario_key": "approve-within-price-tolerance",
   "scenario_id": "",
-  "use_case": "Match an invoice to a PO and receipt",
+  "use_case": "Match an invoice and route its approval",
   "branch": "INV-3007 bills 1,000 resistor reels at 10.15 against a PO price of 10.00 (1.5%, inside the 2% tolerance); the 10,987.38 USD total needs the controller",
   "tests": "treats a 1.5% price difference as within tolerance and routes to Daniel Okoye",
-  "instruction": "Invoice INV-3007 from Quantum Circuit Supply bills resistor reels at 10.15 USD each while the PO says 10.00. You want to know if that is acceptable and, if it is, have it sent for approval. Confirm when asked.\n\nYour details:\n- Name: Nora Pedersen (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_NORA",
-  "keywords": [],
+  "instruction": "Invoice INV-3007 from Quantum Circuit Supply bills resistor reels at 10.15 USD each while the PO says 10.00. You want to know if that is acceptable and, if it is, have it sent for approval. Confirm when asked.\n\nYour details:\n- Name: Hana Kobayashi (accounts payable assistant at Larkspur Manufacturing)\n- User ID: U_HANA",
+  "keywords": [
+    "three_way_match",
+    "within_tolerance",
+    "payable_intake",
+    "approval_route",
+    "approval_routing",
+    "invoice_approval"
+  ],
   "persona": {
-    "name": "Nora Pedersen",
-    "gender": "",
-    "age_group": "32-40",
-    "occupation": "accounts payable clerk",
+    "name": "Hana Kobayashi",
+    "gender": "female",
+    "age_group": "18-25",
+    "occupation": "accounts payable assistant",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Easy-going",
+    "communication_style": "Simple and clear",
     "initial_message": "Please process INV-3007 from Quantum Circuit Supply and send it for approval.",
     "languages": [
       "English"
@@ -27,13 +34,13 @@
   "variables": {},
   "fixture": {
     "origin": "seed",
-    "caller": "U_NORA"
+    "caller": "U_HANA"
   },
   "solution": [
     {
       "tool": "verify_ap_user",
       "arguments": {
-        "user_id": "U_NORA"
+        "user_id": "U_HANA"
       },
       "environment_arguments": {},
       "fixed": {}
@@ -119,7 +126,7 @@
   "sub_goals": [
     "intake_recorded",
     "approval_routed_to_required_approver",
-    "outcome_reported"
+    "approval_pending_reported"
   ],
   "max_turns": 12,
   "background_noise": false,

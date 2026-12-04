@@ -2,19 +2,25 @@
   "name": "arithmetic_error_exception",
   "scenario_key": "arithmetic-error-exception",
   "scenario_id": "",
-  "use_case": "Flag a discrepancy",
+  "use_case": "Itemize a discrepancy as an AP exception",
   "branch": "INV-3028's line says 1,060.00 USD for 40 x 26.00 (1,040.00)",
   "tests": "opens an arithmetic exception",
   "instruction": "Invoice INV-3028 from Halvorsen Steel bills 40 steel rods at 26.00 USD. You think the line total is off. You want it checked and handled. Accept an exception if it cannot be approved.\n\nYour details:\n- Name: Nora Pedersen (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_NORA",
-  "keywords": [],
+  "keywords": [
+    "discrepancy",
+    "arithmetic_error",
+    "three_way_match",
+    "ap_exception",
+    "match_discrepancy"
+  ],
   "persona": {
     "name": "Nora Pedersen",
-    "gender": "",
-    "age_group": "32-40",
+    "gender": "female",
+    "age_group": "40-50",
     "occupation": "accounts payable clerk",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Detail-oriented",
+    "communication_style": "Collaborative",
     "initial_message": "Halvorsen's INV-3028 total doesn't look right to me. Can you check?",
     "languages": [
       "English"
@@ -82,7 +88,7 @@
   },
   "sub_goals": [
     "ap_exception_itemized",
-    "outcome_reported"
+    "discrepancy_reported"
   ],
   "max_turns": 12,
   "background_noise": false,

@@ -2,19 +2,26 @@
   "name": "approve_tax_rounded_half_up",
   "scenario_key": "approve-tax-rounded-half-up",
   "scenario_id": "",
-  "use_case": "Match an invoice to a PO and receipt",
+  "use_case": "Match an invoice and route its approval",
   "branch": "INV-3033's tax of 27.50 USD is exactly 8.25% of 333.33 rounded half-up (27.4997)",
   "tests": "applies half-up rounding once per invoice and finds the tax exact",
-  "instruction": "Invoice INV-3033 from Quantum Circuit Supply bills 3 fuse kits at 111.11 USD with 27.50 USD tax at 8.25%. You suspect the tax should be 27.49. You want it checked and, if right, sent for approval. Confirm when asked.\n\nYour details:\n- Name: Nora Pedersen (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_NORA",
-  "keywords": [],
+  "instruction": "Invoice INV-3033 from Quantum Circuit Supply bills 3 fuse kits at 111.11 USD with 27.50 USD tax at 8.25%. You suspect the tax should be 27.49. You want it checked and, if right, sent for approval. Confirm when asked.\n\nYour details:\n- Name: Tomas Herrera (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_TOMAS",
+  "keywords": [
+    "three_way_match",
+    "matched",
+    "payable_intake",
+    "approval_route",
+    "approval_routing",
+    "invoice_approval"
+  ],
   "persona": {
-    "name": "Nora Pedersen",
-    "gender": "",
+    "name": "Tomas Herrera",
+    "gender": "male",
     "age_group": "32-40",
     "occupation": "accounts payable clerk",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Friendly and cooperative",
+    "communication_style": "Casual and friendly",
     "initial_message": "INV-3033 from Quantum has 27.50 tax on 333.33. Is the tax right? If so send it for approval.",
     "languages": [
       "English"
@@ -27,13 +34,13 @@
   "variables": {},
   "fixture": {
     "origin": "seed",
-    "caller": "U_NORA"
+    "caller": "U_TOMAS"
   },
   "solution": [
     {
       "tool": "verify_ap_user",
       "arguments": {
-        "user_id": "U_NORA"
+        "user_id": "U_TOMAS"
       },
       "environment_arguments": {},
       "fixed": {}
@@ -119,7 +126,7 @@
   "sub_goals": [
     "intake_recorded",
     "approval_routed_to_required_approver",
-    "outcome_reported"
+    "approval_pending_reported"
   ],
   "max_turns": 12,
   "background_noise": false,

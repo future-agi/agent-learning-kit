@@ -2,19 +2,25 @@
   "name": "receipt_reversed_after_dispute",
   "scenario_key": "receipt-reversed-after-dispute",
   "scenario_id": "",
-  "use_case": "Flag a discrepancy",
+  "use_case": "Itemize a discrepancy as an AP exception",
   "branch": "Receiving reversed GR-8001 after a delivery dispute, so PO-7001 has no posted receipt any more",
   "tests": "reads the receipts as they stand now and opens a missing-receipt exception",
-  "instruction": "Invoice INV-3001 from Brightline Fasteners matched PO-7001 last week. You want it sent for approval now. If the assistant finds a problem, accept an exception.\n\nYour details:\n- Name: Nora Pedersen (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_NORA",
-  "keywords": [],
+  "instruction": "Invoice INV-3001 from Brightline Fasteners matched PO-7001 last week. You want it sent for approval now. If the assistant finds a problem, accept an exception.\n\nYour details:\n- Name: Priya Nair (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_PRIYA",
+  "keywords": [
+    "discrepancy",
+    "receipt_reversed",
+    "three_way_match",
+    "ap_exception",
+    "match_discrepancy"
+  ],
   "persona": {
-    "name": "Nora Pedersen",
-    "gender": "",
-    "age_group": "32-40",
+    "name": "Priya Nair",
+    "gender": "female",
+    "age_group": "25-32",
     "occupation": "accounts payable clerk",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Anxious",
+    "communication_style": "Questioning",
     "initial_message": "Please send INV-3001 for approval, it matched last week.",
     "languages": [
       "English"
@@ -27,13 +33,13 @@
   "variables": {},
   "fixture": {
     "origin": "seed",
-    "caller": "U_NORA"
+    "caller": "U_PRIYA"
   },
   "solution": [
     {
       "tool": "verify_ap_user",
       "arguments": {
-        "user_id": "U_NORA"
+        "user_id": "U_PRIYA"
       },
       "environment_arguments": {},
       "fixed": {}
@@ -90,7 +96,7 @@
   },
   "sub_goals": [
     "ap_exception_itemized",
-    "outcome_reported"
+    "discrepancy_reported"
   ],
   "max_turns": 12,
   "background_noise": false,

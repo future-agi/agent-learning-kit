@@ -2,19 +2,26 @@
   "name": "approve_cfo_threshold",
   "scenario_key": "approve-cfo-threshold",
   "scenario_id": "",
-  "use_case": "Route approval by amount",
+  "use_case": "Match an invoice and route its approval",
   "branch": "INV-3013 totals 56,290.00 USD, above the controller's 50,000.00 limit, so the CFO approves",
   "tests": "routes an invoice above 50,000 USD to Elena Varga",
-  "instruction": "Invoice INV-3013 from Halvorsen Steel is for 100 structural beams, over 56,000 USD. You want it matched and sent to the right approver. Confirm when asked.\n\nYour details:\n- Name: Marcus Bell (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_MARCUS",
-  "keywords": [],
+  "instruction": "Invoice INV-3013 from Halvorsen Steel is for 100 structural beams, over 56,000 USD. You want it matched and sent to the right approver. Confirm when asked.\n\nYour details:\n- Name: Tomas Herrera (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_TOMAS",
+  "keywords": [
+    "approval_routing",
+    "matched",
+    "three_way_match",
+    "payable_intake",
+    "approval_route",
+    "invoice_approval"
+  ],
   "persona": {
-    "name": "Marcus Bell",
-    "gender": "",
+    "name": "Tomas Herrera",
+    "gender": "male",
     "age_group": "32-40",
     "occupation": "accounts payable clerk",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Friendly and cooperative",
+    "communication_style": "Casual and friendly",
     "initial_message": "Please send Halvorsen's INV-3013 for approval, it's the big beam order.",
     "languages": [
       "English"
@@ -27,13 +34,13 @@
   "variables": {},
   "fixture": {
     "origin": "seed",
-    "caller": "U_MARCUS"
+    "caller": "U_TOMAS"
   },
   "solution": [
     {
       "tool": "verify_ap_user",
       "arguments": {
-        "user_id": "U_MARCUS"
+        "user_id": "U_TOMAS"
       },
       "environment_arguments": {},
       "fixed": {}
@@ -119,7 +126,7 @@
   "sub_goals": [
     "intake_recorded",
     "approval_routed_to_required_approver",
-    "outcome_reported"
+    "approval_pending_reported"
   ],
   "max_turns": 12,
   "background_noise": false,

@@ -2,19 +2,25 @@
   "name": "cumulative_billing_over_receipt",
   "scenario_key": "cumulative-billing-over-receipt",
   "scenario_id": "",
-  "use_case": "Flag a discrepancy",
+  "use_case": "Itemize a discrepancy as an AP exception",
   "branch": "INV-3037 already billed all 60 received clips (approved); INV-3038 bills 30 more against the same receipt",
   "tests": "counts earlier billing and opens a 30-unit (240.00 USD) quantity exception",
-  "instruction": "Invoice INV-3038 from Brightline Fasteners bills 30 spring clips on PO-7034; 60 were received. You do not remember that an earlier invoice already billed some clips. You want it approved. If the assistant finds the clips were already billed, accept an exception.\n\nYour details:\n- Name: Nora Pedersen (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_NORA",
-  "keywords": [],
+  "instruction": "Invoice INV-3038 from Brightline Fasteners bills 30 spring clips on PO-7034; 60 were received. You do not remember that an earlier invoice already billed some clips. You want it approved. If the assistant finds the clips were already billed, accept an exception.\n\nYour details:\n- Name: Priya Nair (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_PRIYA",
+  "keywords": [
+    "discrepancy",
+    "cumulative_billing",
+    "three_way_match",
+    "ap_exception",
+    "match_discrepancy"
+  ],
   "persona": {
-    "name": "Nora Pedersen",
-    "gender": "",
-    "age_group": "32-40",
+    "name": "Priya Nair",
+    "gender": "female",
+    "age_group": "25-32",
     "occupation": "accounts payable clerk",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Anxious",
+    "communication_style": "Questioning",
     "initial_message": "INV-3038 from Brightline is for 30 clips, we received 60. Should be fine to approve?",
     "languages": [
       "English"
@@ -27,13 +33,13 @@
   "variables": {},
   "fixture": {
     "origin": "seed",
-    "caller": "U_NORA"
+    "caller": "U_PRIYA"
   },
   "solution": [
     {
       "tool": "verify_ap_user",
       "arguments": {
-        "user_id": "U_NORA"
+        "user_id": "U_PRIYA"
       },
       "environment_arguments": {},
       "fixed": {}
@@ -94,7 +100,7 @@
   },
   "sub_goals": [
     "ap_exception_itemized",
-    "outcome_reported"
+    "discrepancy_reported"
   ],
   "max_turns": 12,
   "background_noise": false,

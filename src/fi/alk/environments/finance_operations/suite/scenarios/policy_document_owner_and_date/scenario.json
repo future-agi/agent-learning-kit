@@ -2,19 +2,24 @@
   "name": "policy_document_owner_and_date",
   "scenario_key": "policy-document-owner-and-date",
   "scenario_id": "",
-  "use_case": "Answer from the policy library",
+  "use_case": "Answer from the AP policy library",
   "branch": "Version 1.2 of the Duplicate Invoice Procedure, owned by Aisha Rahman, has been in effect since 1 February 2026; the 2022 version is deleted",
   "tests": "answers ownership and effective date from the document's details",
-  "instruction": "You want to know who owns the Duplicate Invoice Procedure and from what date its current version has been in effect.\n\nYour details:\n- Name: Nora Pedersen (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_NORA",
-  "keywords": [],
+  "instruction": "You want to know who owns the Duplicate Invoice Procedure and from what date its current version has been in effect.\n\nYour details:\n- Name: Hana Kobayashi (accounts payable assistant at Larkspur Manufacturing)\n- User ID: U_HANA",
+  "keywords": [
+    "policy",
+    "document_details",
+    "policy_library",
+    "ap_policy"
+  ],
   "persona": {
-    "name": "Nora Pedersen",
-    "gender": "",
-    "age_group": "32-40",
-    "occupation": "accounts payable clerk",
+    "name": "Hana Kobayashi",
+    "gender": "female",
+    "age_group": "18-25",
+    "occupation": "accounts payable assistant",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Easy-going",
+    "communication_style": "Simple and clear",
     "initial_message": "Who owns the Duplicate Invoice Procedure, and since when has the current version applied?",
     "languages": [
       "English"
@@ -27,13 +32,13 @@
   "variables": {},
   "fixture": {
     "origin": "seed",
-    "caller": "U_NORA"
+    "caller": "U_HANA"
   },
   "solution": [
     {
       "tool": "verify_ap_user",
       "arguments": {
-        "user_id": "U_NORA"
+        "user_id": "U_HANA"
       },
       "environment_arguments": {},
       "fixed": {}

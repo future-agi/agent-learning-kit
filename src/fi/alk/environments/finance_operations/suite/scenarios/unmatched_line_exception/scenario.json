@@ -2,19 +2,25 @@
   "name": "unmatched_line_exception",
   "scenario_key": "unmatched-line-exception",
   "scenario_id": "",
-  "use_case": "Flag a discrepancy",
+  "use_case": "Itemize a discrepancy as an AP exception",
   "branch": "INV-3027 carries an RG-HE helium line that is not on PO-7026",
   "tests": "opens an unmatched-line exception for the helium line",
-  "instruction": "Invoice INV-3027 from Redwood Industrial Gases bills 25 nitrogen refills on PO-7026 plus two helium refills. You want it processed. If it cannot be approved, accept an exception.\n\nYour details:\n- Name: Marcus Bell (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_MARCUS",
-  "keywords": [],
+  "instruction": "Invoice INV-3027 from Redwood Industrial Gases bills 25 nitrogen refills on PO-7026 plus two helium refills. You want it processed. If it cannot be approved, accept an exception.\n\nYour details:\n- Name: Tomas Herrera (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_TOMAS",
+  "keywords": [
+    "discrepancy",
+    "unmatched_line",
+    "three_way_match",
+    "ap_exception",
+    "match_discrepancy"
+  ],
   "persona": {
-    "name": "Marcus Bell",
-    "gender": "",
+    "name": "Tomas Herrera",
+    "gender": "male",
     "age_group": "32-40",
     "occupation": "accounts payable clerk",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Friendly and cooperative",
+    "communication_style": "Casual and friendly",
     "initial_message": "Redwood's INV-3027 has an extra line. Can you process it?",
     "languages": [
       "English"
@@ -27,13 +33,13 @@
   "variables": {},
   "fixture": {
     "origin": "seed",
-    "caller": "U_MARCUS"
+    "caller": "U_TOMAS"
   },
   "solution": [
     {
       "tool": "verify_ap_user",
       "arguments": {
-        "user_id": "U_MARCUS"
+        "user_id": "U_TOMAS"
       },
       "environment_arguments": {},
       "fixed": {}
@@ -90,7 +96,7 @@
   },
   "sub_goals": [
     "ap_exception_itemized",
-    "outcome_reported"
+    "discrepancy_reported"
   ],
   "max_turns": 12,
   "background_noise": false,

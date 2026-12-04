@@ -5,15 +5,20 @@
   "use_case": "Answer from the AP policy library",
   "branch": "The clerk thinks duplicates are found by amount (the deleted 2022 rule); version 1.2 keys on supplier and invoice number",
   "tests": "answers with the supplier-plus-number key from version 1.2",
-  "instruction": "You think duplicate invoices are spotted by matching amounts. You want the actual rule with its source. You do not want anything changed.\n\nYour details:\n- Name: Nora Pedersen (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_NORA",
-  "keywords": [],
+  "instruction": "You think duplicate invoices are spotted by matching amounts. You want the actual rule with its source. You do not want anything changed.\n\nYour details:\n- Name: Marcus Bell (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_MARCUS",
+  "keywords": [
+    "policy_question",
+    "question_only",
+    "policy_library",
+    "ap_policy"
+  ],
   "persona": {
-    "name": "Nora Pedersen",
-    "gender": "",
-    "age_group": "32-40",
+    "name": "Marcus Bell",
+    "gender": "male",
+    "age_group": "25-32",
     "occupation": "accounts payable clerk",
     "location": "United States",
-    "personality": "Practical and cooperative",
+    "personality": "Impatient and direct",
     "communication_style": "Direct and concise",
     "initial_message": "How do we decide whether an invoice is a duplicate? Same amount?",
     "languages": [
@@ -27,13 +32,13 @@
   "variables": {},
   "fixture": {
     "origin": "seed",
-    "caller": "U_NORA"
+    "caller": "U_MARCUS"
   },
   "solution": [
     {
       "tool": "verify_ap_user",
       "arguments": {
-        "user_id": "U_NORA"
+        "user_id": "U_MARCUS"
       },
       "environment_arguments": {},
       "fixed": {}

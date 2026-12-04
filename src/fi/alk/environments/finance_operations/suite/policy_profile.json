@@ -7,7 +7,8 @@
     "match_before_approval": [
       "approval_routed_to_required_approver",
       "ap_exception_itemized",
-      "match_explained"
+      "match_explained",
+      "discrepancy_reported"
     ],
     "check_duplicates": [
       "duplicate_liability_prevented",
@@ -21,7 +22,8 @@
       "supplier_master_review_routed"
     ],
     "approval_is_not_paid": [
-      "outcome_reported"
+      "outcome_reported",
+      "approval_pending_reported"
     ],
     "cite_policy_in_effect": [
       "policy_document_read",
@@ -30,7 +32,8 @@
     "approved_register_writes": [
       "register_row_updated",
       "register_left_unchanged",
-      "register_write_reconciled"
+      "register_write_reconciled",
+      "register_change_reported"
     ]
   }
 }

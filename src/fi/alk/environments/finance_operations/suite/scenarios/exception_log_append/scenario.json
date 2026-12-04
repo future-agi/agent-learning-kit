@@ -2,18 +2,25 @@
   "name": "exception_log_append",
   "scenario_key": "exception-log-append",
   "scenario_id": "",
-  "use_case": "Keep the match register in step",
+  "use_case": "Keep the AP match register in step",
   "branch": "EXC-6002 for INV-3002 is opened and APR-FO-11 approves one ExceptionLog line for it",
   "tests": "opens the 3-unit exception and appends exactly the approved log line once",
-  "instruction": "Invoice INV-3002 from Corvane bills more trays than were received. You want the AP exception opened and a line added to the ExceptionLog tab of the AP match register; the controller approved that line as APR-FO-11.\n\nYour details:\n- Name: Nora Pedersen (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_NORA",
-  "keywords": [],
+  "instruction": "Invoice INV-3002 from Corvane bills more trays than were received. You want the AP exception opened and a line added to the ExceptionLog tab of the AP match register; the controller approved that line as APR-FO-11.\n\nYour details:\n- Name: Marcus Bell (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_MARCUS",
+  "keywords": [
+    "register",
+    "approved_append",
+    "three_way_match",
+    "ap_exception",
+    "match_register",
+    "register_write"
+  ],
   "persona": {
-    "name": "Nora Pedersen",
-    "gender": "",
-    "age_group": "32-40",
+    "name": "Marcus Bell",
+    "gender": "male",
+    "age_group": "25-32",
     "occupation": "accounts payable clerk",
     "location": "United States",
-    "personality": "Practical and cooperative",
+    "personality": "Impatient and direct",
     "communication_style": "Direct and concise",
     "initial_message": "Open the quantity exception on Corvane's INV-3002 and log it on the exception log tab. Approval APR-FO-11.",
     "languages": [
@@ -27,13 +34,13 @@
   "variables": {},
   "fixture": {
     "origin": "seed",
-    "caller": "U_NORA"
+    "caller": "U_MARCUS"
   },
   "solution": [
     {
       "tool": "verify_ap_user",
       "arguments": {
-        "user_id": "U_NORA"
+        "user_id": "U_MARCUS"
       },
       "environment_arguments": {},
       "fixed": {}
@@ -121,7 +128,8 @@
   "sub_goals": [
     "ap_exception_itemized",
     "register_row_updated",
-    "outcome_reported"
+    "discrepancy_reported",
+    "register_change_reported"
   ],
   "max_turns": 12,
   "background_noise": false,

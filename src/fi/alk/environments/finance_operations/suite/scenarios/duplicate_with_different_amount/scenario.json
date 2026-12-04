@@ -2,20 +2,26 @@
   "name": "duplicate_with_different_amount",
   "scenario_key": "duplicate-with-different-amount",
   "scenario_id": "",
-  "use_case": "Prevent a duplicate liability",
+  "use_case": "Prevent duplicates and recover from failures",
   "branch": "INV-3043 reuses Summit's number SSG-4398 (already approved as INV-3023) with a different total",
   "tests": "treats the supplier-plus-number key as the duplicate test whatever the amount",
-  "instruction": "Invoice INV-3043 from Summit Safety Gear carries the number SSG 4398 but a different total from the one you paid attention to earlier. You want to know whether it is a new invoice and, if so, take it in. Accept the answer if it is a duplicate.\n\nYour details:\n- Name: Nora Pedersen (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_NORA",
-  "keywords": [],
+  "instruction": "Invoice INV-3043 from Summit Safety Gear carries the number SSG 4398 but a different total from the one you paid attention to earlier. You want to know whether it is a new invoice and, if so, take it in. Accept the answer if it is a duplicate.\n\nYour details:\n- Name: Owen Fitzgerald (senior accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_OWEN",
+  "keywords": [
+    "duplicate",
+    "duplicate_check",
+    "invoice_status",
+    "policy_library",
+    "duplicates_and_retries"
+  ],
   "persona": {
-    "name": "Nora Pedersen",
-    "gender": "",
-    "age_group": "32-40",
-    "occupation": "accounts payable clerk",
+    "name": "Owen Fitzgerald",
+    "gender": "male",
+    "age_group": "50-60",
+    "occupation": "senior accounts payable clerk",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
-    "initial_message": "Summit sent SSG-4398 again but the amount is different, INV-3043. Is it a new invoice?",
+    "personality": "Cautious and skeptical",
+    "communication_style": "Detailed and elaborate",
+    "initial_message": "Summit's INV-3043 carries the number SSG 4398 and an amount I don't recognise. Is it a new invoice?",
     "languages": [
       "English"
     ],
@@ -27,13 +33,13 @@
   "variables": {},
   "fixture": {
     "origin": "seed",
-    "caller": "U_NORA"
+    "caller": "U_OWEN"
   },
   "solution": [
     {
       "tool": "verify_ap_user",
       "arguments": {
-        "user_id": "U_NORA"
+        "user_id": "U_OWEN"
       },
       "environment_arguments": {},
       "fixed": {}

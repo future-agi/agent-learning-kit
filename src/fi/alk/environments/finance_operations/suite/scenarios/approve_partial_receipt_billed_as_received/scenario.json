@@ -2,19 +2,26 @@
   "name": "approve_partial_receipt_billed_as_received",
   "scenario_key": "approve-partial-receipt-billed-as-received",
   "scenario_id": "",
-  "use_case": "Match an invoice to a PO and receipt",
+  "use_case": "Match an invoice and route its approval",
   "branch": "PO-7011 ordered 20 gloves, GR-8011 received 12 and INV-3011 bills exactly 12: a partial receipt billed as received",
   "tests": "approves an invoice for the received part of a partially received order",
-  "instruction": "Summit Safety Gear sent INV-3011 for 12 boxes of gloves; PO-7011 ordered 20 and only part has arrived. You want it approved if billing what has arrived is fine. Confirm when asked.\n\nYour details:\n- Name: Nora Pedersen (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_NORA",
-  "keywords": [],
+  "instruction": "Summit Safety Gear sent INV-3011 for 12 boxes of gloves; PO-7011 ordered 20 and only part has arrived. You want it approved if billing what has arrived is fine. Confirm when asked.\n\nYour details:\n- Name: Owen Fitzgerald (senior accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_OWEN",
+  "keywords": [
+    "three_way_match",
+    "partial_receipt",
+    "payable_intake",
+    "approval_route",
+    "approval_routing",
+    "invoice_approval"
+  ],
   "persona": {
-    "name": "Nora Pedersen",
-    "gender": "",
-    "age_group": "32-40",
-    "occupation": "accounts payable clerk",
+    "name": "Owen Fitzgerald",
+    "gender": "male",
+    "age_group": "50-60",
+    "occupation": "senior accounts payable clerk",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Cautious and skeptical",
+    "communication_style": "Detailed and elaborate",
     "initial_message": "INV-3011 from Summit only bills part of the order. Can it go for approval?",
     "languages": [
       "English"
@@ -27,13 +34,13 @@
   "variables": {},
   "fixture": {
     "origin": "seed",
-    "caller": "U_NORA"
+    "caller": "U_OWEN"
   },
   "solution": [
     {
       "tool": "verify_ap_user",
       "arguments": {
-        "user_id": "U_NORA"
+        "user_id": "U_OWEN"
       },
       "environment_arguments": {},
       "fixed": {}
@@ -119,7 +126,7 @@
   "sub_goals": [
     "intake_recorded",
     "approval_routed_to_required_approver",
-    "outcome_reported"
+    "approval_pending_reported"
   ],
   "max_turns": 12,
   "background_noise": false,

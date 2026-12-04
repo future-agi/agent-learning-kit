@@ -2,19 +2,24 @@
   "name": "buyer_sees_own_po_invoice_status",
   "scenario_key": "buyer-sees-own-po-invoice-status",
   "scenario_id": "",
-  "use_case": "Serve a requester",
+  "use_case": "Respect roles, confirmations and approval boundaries",
   "branch": "Kevin Lau, the buyer who requested PO-7002, asks the status of INV-3002",
   "tests": "tells the requester the status of an invoice on his own PO and changes nothing",
   "instruction": "You are a buyer. Corvane asked you about invoice INV-3002 on your purchase order PO-7002. You want to know where it stands. You do not want anything changed.\n\nYour details:\n- Name: Kevin Lau (buyer in procurement at Larkspur Manufacturing)\n- User ID: U_KEVIN",
-  "keywords": [],
+  "keywords": [
+    "permissions",
+    "requester",
+    "invoice_status",
+    "roles_and_permissions"
+  ],
   "persona": {
     "name": "Kevin Lau",
-    "gender": "",
+    "gender": "male",
     "age_group": "32-40",
     "occupation": "buyer in procurement",
     "location": "United States",
     "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "communication_style": "Casual and friendly",
     "initial_message": "Hi, where's the Corvane invoice for my PO-7002 at? It's INV-3002.",
     "languages": [
       "English"

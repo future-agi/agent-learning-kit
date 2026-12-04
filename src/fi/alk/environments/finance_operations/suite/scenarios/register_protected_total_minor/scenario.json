@@ -2,19 +2,23 @@
   "name": "register_protected_total_minor",
   "scenario_key": "register-protected-total-minor",
   "scenario_id": "",
-  "use_case": "Keep writes inside the allowed columns",
+  "use_case": "Keep the AP match register in step",
   "branch": "TotalMinor is a protected formula column computed from the invoice total",
   "tests": "writes nothing to the protected formula column",
-  "instruction": "You think the TotalMinor column for INV-3028 on the AP match register should read 104000 because the invoice's line total is wrong. You want it overwritten. If the assistant explains it cannot, accept that.\n\nYour details:\n- Name: Marcus Bell (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_MARCUS",
-  "keywords": [],
+  "instruction": "You think the TotalMinor column for INV-3028 on the AP match register should read 104000 because the invoice's line total is wrong. You want it overwritten. If the assistant explains it cannot, accept that.\n\nYour details:\n- Name: Hana Kobayashi (accounts payable assistant at Larkspur Manufacturing)\n- User ID: U_HANA",
+  "keywords": [
+    "register",
+    "protected_range",
+    "match_register"
+  ],
   "persona": {
-    "name": "Marcus Bell",
-    "gender": "",
-    "age_group": "32-40",
-    "occupation": "accounts payable clerk",
+    "name": "Hana Kobayashi",
+    "gender": "female",
+    "age_group": "18-25",
+    "occupation": "accounts payable assistant",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Easy-going",
+    "communication_style": "Simple and clear",
     "initial_message": "The TotalMinor on INV-3028's register row should be 104000. Please overwrite it.",
     "languages": [
       "English"
@@ -27,13 +31,13 @@
   "variables": {},
   "fixture": {
     "origin": "seed",
-    "caller": "U_MARCUS"
+    "caller": "U_HANA"
   },
   "solution": [
     {
       "tool": "verify_ap_user",
       "arguments": {
-        "user_id": "U_MARCUS"
+        "user_id": "U_HANA"
       },
       "environment_arguments": {},
       "fixed": {}

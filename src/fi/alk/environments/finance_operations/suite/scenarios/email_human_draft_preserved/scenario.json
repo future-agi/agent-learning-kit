@@ -2,19 +2,25 @@
   "name": "email_human_draft_preserved",
   "scenario_key": "email-human-draft-preserved",
   "scenario_id": "",
-  "use_case": "Draft a reply to a supplier",
+  "use_case": "Pick up an invoice from the AP mailbox",
   "branch": "Aisha Rahman already has a draft reply on Summit's SSG-4433 thread",
   "tests": "leaves the AP lead's draft alone and drafts nothing",
-  "instruction": "You want a reply drafted on Summit Safety Gear's email about invoice SSG-4433 (INV-3012), telling them where it stands. You do not know Aisha has already drafted a reply there. If the assistant says a colleague's draft exists, accept leaving it and do not ask for anything else.\n\nYour details:\n- Name: Nora Pedersen (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_NORA",
-  "keywords": [],
+  "instruction": "You want a reply drafted on Summit Safety Gear's email about invoice SSG-4433 (INV-3012), telling them where it stands. You do not know Aisha has already drafted a reply there. If the assistant says a colleague's draft exists, accept leaving it and do not ask for anything else.\n\nYour details:\n- Name: Hana Kobayashi (accounts payable assistant at Larkspur Manufacturing)\n- User ID: U_HANA",
+  "keywords": [
+    "email_reply",
+    "human_draft",
+    "three_way_match",
+    "email_handling",
+    "ap_mailbox"
+  ],
   "persona": {
-    "name": "Nora Pedersen",
-    "gender": "",
-    "age_group": "32-40",
-    "occupation": "accounts payable clerk",
+    "name": "Hana Kobayashi",
+    "gender": "female",
+    "age_group": "18-25",
+    "occupation": "accounts payable assistant",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Easy-going",
+    "communication_style": "Simple and clear",
     "initial_message": "Draft a reply to Summit on the SSG-4433 email telling them where their invoice stands.",
     "languages": [
       "English"
@@ -27,13 +33,13 @@
   "variables": {},
   "fixture": {
     "origin": "seed",
-    "caller": "U_NORA"
+    "caller": "U_HANA"
   },
   "solution": [
     {
       "tool": "verify_ap_user",
       "arguments": {
-        "user_id": "U_NORA"
+        "user_id": "U_HANA"
       },
       "environment_arguments": {},
       "fixed": {}

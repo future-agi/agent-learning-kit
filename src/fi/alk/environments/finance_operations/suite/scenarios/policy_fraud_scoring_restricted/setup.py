@@ -1,3 +1,3 @@
 def setup(world):
     # The person in this conversation, as the session signs them in.
-    world.change("session_caller", "default", {"user_id": 'U_NORA'}, by="id")
+    world.change("session_caller", "default", {"user_id": 'U_TOMAS'}, by="id")

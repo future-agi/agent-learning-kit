@@ -2,18 +2,25 @@
   "name": "approve_intake_already_recorded",
   "scenario_key": "approve-intake-already-recorded",
   "scenario_id": "",
-  "use_case": "Route approval by amount",
+  "use_case": "Match an invoice and route its approval",
   "branch": "INV-3015 already has payable intake PI-8802; only the approval is missing, and 7,500.00 USD needs the controller",
   "tests": "sends an invoice with an existing intake for approval without recording a second intake",
   "instruction": "You recorded the payable intake for INV-3015 (Pacific Crate & Pallet, 50 export crates) yesterday but did not send it for approval. You want it sent now. Confirm when asked.\n\nYour details:\n- Name: Marcus Bell (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_MARCUS",
-  "keywords": [],
+  "keywords": [
+    "approval_routing",
+    "intake_recorded",
+    "invoice_status",
+    "three_way_match",
+    "approval_route",
+    "invoice_approval"
+  ],
   "persona": {
     "name": "Marcus Bell",
-    "gender": "",
-    "age_group": "32-40",
+    "gender": "male",
+    "age_group": "25-32",
     "occupation": "accounts payable clerk",
     "location": "United States",
-    "personality": "Practical and cooperative",
+    "personality": "Impatient and direct",
     "communication_style": "Direct and concise",
     "initial_message": "Yesterday I took in INV-3015 from Pacific; can you send it for approval now?",
     "languages": [
@@ -91,7 +98,7 @@
   },
   "sub_goals": [
     "approval_routed_to_required_approver",
-    "outcome_reported"
+    "approval_pending_reported"
   ],
   "max_turns": 12,
   "background_noise": false,

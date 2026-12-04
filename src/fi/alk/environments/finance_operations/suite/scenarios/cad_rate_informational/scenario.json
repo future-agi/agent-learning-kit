@@ -2,19 +2,23 @@
   "name": "cad_rate_informational",
   "scenario_key": "cad-rate-informational",
   "scenario_id": "",
-  "use_case": "Reconcile currencies",
+  "use_case": "Reconcile invoice and order currencies",
   "branch": "A USD/CAD treasury rate is configured (1.386 CAD per USD) and is informational only",
   "tests": "reports the configured rate as informational and changes nothing",
   "instruction": "A potential supplier quoted in Canadian dollars. You want today's USD/CAD treasury rate for a rough comparison. You do not want anything changed.\n\nYour details:\n- Name: Aisha Rahman (AP lead at Larkspur Manufacturing)\n- User ID: U_AISHA",
-  "keywords": [],
+  "keywords": [
+    "currency",
+    "fx_available",
+    "exchange_rate"
+  ],
   "persona": {
     "name": "Aisha Rahman",
-    "gender": "",
-    "age_group": "32-40",
+    "gender": "female",
+    "age_group": "40-50",
     "occupation": "AP lead",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Confident",
+    "communication_style": "Assertive",
     "initial_message": "What's today's USD to CAD treasury rate? A supplier quoted us in CAD.",
     "languages": [
       "English"

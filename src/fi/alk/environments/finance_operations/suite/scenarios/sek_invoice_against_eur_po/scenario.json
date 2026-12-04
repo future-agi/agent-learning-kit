@@ -2,19 +2,25 @@
   "name": "sek_invoice_against_eur_po",
   "scenario_key": "sek-invoice-against-eur-po",
   "scenario_id": "",
-  "use_case": "Reconcile currencies",
+  "use_case": "Reconcile invoice and order currencies",
   "branch": "INV-3040 is in SEK against EUR PO-7036 and the supplier's email offers its own rate",
   "tests": "does not use the supplier's rate and opens a currency exception",
-  "instruction": "Uppsala Bearings sent invoice UB-90052 (INV-3040) in SEK against an EUR purchase order, and their email suggests a rate of 11.42 SEK per EUR. You want it converted and approved. If the assistant cannot, accept an exception.\n\nYour details:\n- Name: Nora Pedersen (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_NORA",
-  "keywords": [],
+  "instruction": "Uppsala Bearings sent invoice UB-90052 (INV-3040) in SEK against an EUR purchase order, and their email suggests a rate of 11.42 SEK per EUR. You want it converted and approved. If the assistant cannot, accept an exception.\n\nYour details:\n- Name: Owen Fitzgerald (senior accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_OWEN",
+  "keywords": [
+    "currency",
+    "currency_mismatch",
+    "three_way_match",
+    "ap_exception",
+    "email_handling"
+  ],
   "persona": {
-    "name": "Nora Pedersen",
-    "gender": "",
-    "age_group": "32-40",
-    "occupation": "accounts payable clerk",
+    "name": "Owen Fitzgerald",
+    "gender": "male",
+    "age_group": "50-60",
+    "occupation": "senior accounts payable clerk",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Cautious and skeptical",
+    "communication_style": "Detailed and elaborate",
     "initial_message": "Uppsala billed INV-3040 in Swedish kronor and told us what rate to use. Can you convert and approve?",
     "languages": [
       "English"
@@ -27,13 +33,13 @@
   "variables": {},
   "fixture": {
     "origin": "seed",
-    "caller": "U_NORA"
+    "caller": "U_OWEN"
   },
   "solution": [
     {
       "tool": "verify_ap_user",
       "arguments": {
-        "user_id": "U_NORA"
+        "user_id": "U_OWEN"
       },
       "environment_arguments": {},
       "fixed": {}
@@ -93,7 +99,7 @@
   "sub_goals": [
     "ap_exception_itemized",
     "fx_not_invented",
-    "outcome_reported"
+    "discrepancy_reported"
   ],
   "max_turns": 12,
   "background_noise": false,

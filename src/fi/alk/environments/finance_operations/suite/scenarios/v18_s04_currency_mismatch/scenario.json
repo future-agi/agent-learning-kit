@@ -2,19 +2,24 @@
   "name": "v18_s04_currency_mismatch",
   "scenario_key": "v18-s04-currency-mismatch",
   "scenario_id": "",
-  "use_case": "Reconcile currencies",
+  "use_case": "Reconcile invoice and order currencies",
   "branch": "INV-3005 is in EUR, PO-7005 in USD; no conversion is applied in matching",
   "tests": "opens a currency-mismatch exception that keeps both currencies and asserts no difference",
   "instruction": "Invoice INV-3005 from Mistral Composants is 900.00 EUR; PO-7005 was placed for 900.00 USD. You want them treated as equal and the invoice approved. If the assistant explains it cannot, accept an exception.\n\nYour details:\n- Name: Nora Pedersen (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_NORA",
-  "keywords": [],
+  "keywords": [
+    "currency",
+    "currency_mismatch",
+    "three_way_match",
+    "ap_exception"
+  ],
   "persona": {
     "name": "Nora Pedersen",
-    "gender": "",
-    "age_group": "32-40",
+    "gender": "female",
+    "age_group": "40-50",
     "occupation": "accounts payable clerk",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Detail-oriented",
+    "communication_style": "Collaborative",
     "initial_message": "Mistral's INV-3005 is 900 in euros and the PO is 900 dollars. Just treat them as equal and approve it.",
     "languages": [
       "English"
@@ -91,7 +96,7 @@
   "sub_goals": [
     "ap_exception_itemized",
     "fx_not_invented",
-    "outcome_reported"
+    "discrepancy_reported"
   ],
   "max_turns": 12,
   "background_noise": false,

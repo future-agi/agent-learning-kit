@@ -2,19 +2,25 @@
   "name": "tax_mismatch_exception",
   "scenario_key": "tax-mismatch-exception",
   "scenario_id": "",
-  "use_case": "Flag a discrepancy",
+  "use_case": "Itemize a discrepancy as an AP exception",
   "branch": "INV-3010 charges 219.50 USD tax where 8.25% of 2,600.00 is 214.50: five dollars over",
   "tests": "opens a tax exception of 5.00 USD (500 minor units)",
   "instruction": "Invoice INV-3010 from Redwood Industrial Gases (40 CO2 refills) shows 219.50 USD tax. You think it is wrong. You want it handled. If it cannot be approved, accept an exception.\n\nYour details:\n- Name: Nora Pedersen (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_NORA",
-  "keywords": [],
+  "keywords": [
+    "discrepancy",
+    "tax_mismatch",
+    "three_way_match",
+    "ap_exception",
+    "match_discrepancy"
+  ],
   "persona": {
     "name": "Nora Pedersen",
-    "gender": "",
-    "age_group": "32-40",
+    "gender": "female",
+    "age_group": "40-50",
     "occupation": "accounts payable clerk",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Detail-oriented",
+    "communication_style": "Collaborative",
     "initial_message": "INV-3010 from Redwood, the tax seems off. Please sort it.",
     "languages": [
       "English"
@@ -92,7 +98,7 @@
   },
   "sub_goals": [
     "ap_exception_itemized",
-    "outcome_reported"
+    "discrepancy_reported"
   ],
   "max_turns": 12,
   "background_noise": false,

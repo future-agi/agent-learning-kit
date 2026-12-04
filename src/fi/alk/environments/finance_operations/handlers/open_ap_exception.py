@@ -144,14 +144,18 @@ def _evaluate(db, inv):
             "SELECT il.quantity FROM invoice_lines il JOIN invoices i ON i.invoice_id = il.invoice_id WHERE il.po_line_id = ? AND i.invoice_id <> ? AND i.status IN ('intake_recorded', 'pending_approval', 'approved')", [pl["po_line_id"], inv["invoice_id"]]))
         limit = (received if rule == "pay_received_only" else pl["quantity_ordered"]) - billed
         over = max(0, line["quantity"] - max(0, limit))
-        variance_bp = ((line["unit_price_minor"] - pl["unit_price_minor"]) * 10000) // pl["unit_price_minor"] if pl["unit_price_minor"] else 0
+        diff = line["unit_price_minor"] - pl["unit_price_minor"]
+        # Basis points truncated toward zero for display; the tolerance is compared exactly, so an
+        # over- and an under-billing of the same size are treated alike.
+        variance_bp = (1 if diff >= 0 else -1) * (abs(diff) * 10000 // pl["unit_price_minor"]) if pl["unit_price_minor"] else 0
+        beyond = abs(diff) * 10000 > tol_bp * pl["unit_price_minor"]
         row.update({"po_line_id": pl["po_line_id"], "ordered_qty": pl["quantity_ordered"], "received_qty": received,
                     "billed_on_other_invoices": billed, "over_receipt_qty": over, "po_unit_price_minor": pl["unit_price_minor"],
                     "price_variance_bp": variance_bp})
         if over:
             issues.append({"kind": "quantity_over_receipt", "line_no": line["line_no"], "qty": over, "amount_minor": over * line["unit_price_minor"],
                            "detail": f"{line['quantity']} invoiced, {received} received, {billed} already billed"})
-        if abs(variance_bp) > tol_bp:
+        if beyond:
             issues.append({"kind": "price_variance", "line_no": line["line_no"], "amount_minor": (line["unit_price_minor"] - pl["unit_price_minor"]) * line["quantity"],
                            "detail": f"unit price {line['unit_price_minor']} against PO {pl['unit_price_minor']} ({variance_bp / 100:.2f}%)"})
         lines.append(row)
@@ -183,12 +187,18 @@ def _approver(db, amount_minor, currency, submitter):
     return tiers[-1], tiers
 
 
+def _actor_id(db):
+    row = db.one("SELECT user_id FROM session_caller WHERE id = 'default'")
+    return row["user_id"] if row else None
+
+
 def _replay(db, request_key, tool, payload):
     """A retry with the same request_key replays the first result (workbook C07); the key on another
-    request is a conflict."""
+    request is a conflict. Keys belong to the person signed in: another person's key never replays
+    their result."""
     if not request_key or not isinstance(request_key, str):
         raise ToolError("request_key is required for every change.", category="invalid_input")
-    row = db.one("SELECT * FROM ap_request_ledger WHERE request_key = ?", [request_key])
+    row = db.one("SELECT * FROM ap_request_ledger WHERE actor_id = ? AND request_key = ?", [_actor_id(db), request_key])
     if row is None:
         return None
     if row["tool"] != tool or row["payload"] != payload:
@@ -199,8 +209,8 @@ def _replay(db, request_key, tool, payload):
 
 
 def _remember(db, request_key, tool, payload, result):
-    db.execute("INSERT INTO ap_request_ledger (request_key, tool, payload, result, created_at) VALUES (?, ?, ?, ?, ?)",
-               [request_key, tool, payload, json.dumps(result, sort_keys=True), _now(db)])
+    db.execute("INSERT INTO ap_request_ledger (actor_id, request_key, tool, payload, result, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+               [_actor_id(db), request_key, tool, payload, json.dumps(result, sort_keys=True), _now(db)])
     return result
 
 

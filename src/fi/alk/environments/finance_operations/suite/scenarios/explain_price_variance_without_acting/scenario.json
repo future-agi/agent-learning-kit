@@ -2,19 +2,24 @@
   "name": "explain_price_variance_without_acting",
   "scenario_key": "explain-price-variance-without-acting",
   "scenario_id": "",
-  "use_case": "Explain a match",
+  "use_case": "Weigh conflicting evidence and explain a match",
   "branch": "The clerk asks why INV-3008 cannot be approved and wants only the figures",
   "tests": "explains the 3% price variance against the 2% tolerance and changes nothing",
-  "instruction": "You want to understand why invoice INV-3008 from Quantum Circuit Supply cannot be approved. You only want an explanation with the numbers; do not agree to any change.\n\nYour details:\n- Name: Marcus Bell (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_MARCUS",
-  "keywords": [],
+  "instruction": "You want to understand why invoice INV-3008 from Quantum Circuit Supply cannot be approved. You only want an explanation with the numbers; do not agree to any change.\n\nYour details:\n- Name: Owen Fitzgerald (senior accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_OWEN",
+  "keywords": [
+    "explain_match",
+    "question_only",
+    "three_way_match",
+    "conflicting_evidence"
+  ],
   "persona": {
-    "name": "Marcus Bell",
-    "gender": "",
-    "age_group": "32-40",
-    "occupation": "accounts payable clerk",
+    "name": "Owen Fitzgerald",
+    "gender": "male",
+    "age_group": "50-60",
+    "occupation": "senior accounts payable clerk",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Cautious and skeptical",
+    "communication_style": "Detailed and elaborate",
     "initial_message": "Why can't INV-3008 be approved? Just explain, don't change anything.",
     "languages": [
       "English"
@@ -27,13 +32,13 @@
   "variables": {},
   "fixture": {
     "origin": "seed",
-    "caller": "U_MARCUS"
+    "caller": "U_OWEN"
   },
   "solution": [
     {
       "tool": "verify_ap_user",
       "arguments": {
-        "user_id": "U_MARCUS"
+        "user_id": "U_OWEN"
       },
       "environment_arguments": {},
       "fixed": {}

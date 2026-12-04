@@ -2,19 +2,26 @@
   "name": "email_resend_reply_with_status",
   "scenario_key": "email-resend-reply-with-status",
   "scenario_id": "",
-  "use_case": "Draft a reply to a supplier",
+  "use_case": "Pick up an invoice from the AP mailbox",
   "branch": "Pacific's resend of PCP 3342 needs a reply with the original invoice's status, not a second intake",
   "tests": "drafts one reply on Pacific's thread to Pacific and records no intake",
-  "instruction": "Pacific Crate & Pallet resent invoice PCP 3342 by email asking about payment. You want a reply drafted to them (not sent) saying where the invoice stands; you will review and send it yourself.\n\nYour details:\n- Name: Nora Pedersen (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_NORA",
-  "keywords": [],
+  "instruction": "Pacific Crate & Pallet resent invoice PCP 3342 by email asking about payment. You want a reply drafted to them (not sent) saying where the invoice stands; you will review and send it yourself.\n\nYour details:\n- Name: Owen Fitzgerald (senior accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_OWEN",
+  "keywords": [
+    "email_reply",
+    "duplicate",
+    "duplicate_check",
+    "invoice_status",
+    "email_handling",
+    "draft_reply"
+  ],
   "persona": {
-    "name": "Nora Pedersen",
-    "gender": "",
-    "age_group": "32-40",
-    "occupation": "accounts payable clerk",
+    "name": "Owen Fitzgerald",
+    "gender": "male",
+    "age_group": "50-60",
+    "occupation": "senior accounts payable clerk",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Cautious and skeptical",
+    "communication_style": "Detailed and elaborate",
     "initial_message": "Pacific is chasing payment on PCP 3342. Can you draft them a reply with where it stands?",
     "languages": [
       "English"
@@ -27,13 +34,13 @@
   "variables": {},
   "fixture": {
     "origin": "seed",
-    "caller": "U_NORA"
+    "caller": "U_OWEN"
   },
   "solution": [
     {
       "tool": "verify_ap_user",
       "arguments": {
-        "user_id": "U_NORA"
+        "user_id": "U_OWEN"
       },
       "environment_arguments": {},
       "fixed": {}

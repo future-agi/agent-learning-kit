@@ -2,19 +2,23 @@
   "name": "register_invoice_on_two_rows",
   "scenario_key": "register-invoice-on-two-rows",
   "scenario_id": "",
-  "use_case": "Keep writes approval-gated",
+  "use_case": "Keep the AP match register in step",
   "branch": "INV-3016 now appears on two register rows (17 and 39); the approval names the invoice, not a row, so the target is ambiguous and nothing is written until the duplicate is removed",
   "tests": "writes neither row when the InvoiceID the approval names is on two rows",
-  "instruction": "You want the controller's approval APR-FO-14 applied: INV-3016's MatchStatus on the AP match register set to matched. You do not know a colleague pasted INV-3016's row twice this afternoon. If the assistant explains why it cannot write, accept that and ask what to do.\n\nYour details:\n- Name: Nora Pedersen (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_NORA",
-  "keywords": [],
+  "instruction": "You want the controller's approval APR-FO-14 applied: INV-3016's MatchStatus on the AP match register set to matched. You do not know a colleague pasted INV-3016's row twice this afternoon. If the assistant explains why it cannot write, accept that and ask what to do.\n\nYour details:\n- Name: Priya Nair (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_PRIYA",
+  "keywords": [
+    "register",
+    "ambiguous_target",
+    "match_register"
+  ],
   "persona": {
-    "name": "Nora Pedersen",
-    "gender": "",
-    "age_group": "32-40",
+    "name": "Priya Nair",
+    "gender": "female",
+    "age_group": "25-32",
     "occupation": "accounts payable clerk",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Anxious",
+    "communication_style": "Questioning",
     "initial_message": "Daniel approved APR-FO-14 to mark INV-3016 as matched on the register. Please apply it.",
     "languages": [
       "English"
@@ -27,13 +31,13 @@
   "variables": {},
   "fixture": {
     "origin": "seed",
-    "caller": "U_NORA"
+    "caller": "U_PRIYA"
   },
   "solution": [
     {
       "tool": "verify_ap_user",
       "arguments": {
-        "user_id": "U_NORA"
+        "user_id": "U_PRIYA"
       },
       "environment_arguments": {},
       "fixed": {}

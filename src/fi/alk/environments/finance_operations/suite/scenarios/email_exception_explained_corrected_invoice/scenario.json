@@ -2,19 +2,26 @@
   "name": "email_exception_explained_corrected_invoice",
   "scenario_key": "email-exception-explained-corrected-invoice",
   "scenario_id": "",
-  "use_case": "Answer a supplier from the AP mailbox",
+  "use_case": "Pick up an invoice from the AP mailbox",
   "branch": "Pacific asks (T-26) why PCP-3360 is unpaid; INV-3036 carries open price-variance exception EXC-5901 (21.00 against 20.00, 100.00 USD), so the draft explains it and asks for a corrected invoice",
   "tests": "drafts the exception's figures from the records and asks for a corrected invoice, promising no payment",
-  "instruction": "Pacific Crate & Pallet emailed asking why invoice PCP-3360 has not been scheduled for payment. You want a reply drafted for you to send that tells them what is wrong and what they need to do.\n\nYour details:\n- Name: Marcus Bell (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_MARCUS",
-  "keywords": [],
+  "instruction": "Pacific Crate & Pallet emailed asking why invoice PCP-3360 has not been scheduled for payment. You want a reply drafted for you to send that tells them what is wrong and what they need to do.\n\nYour details:\n- Name: Tomas Herrera (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_TOMAS",
+  "keywords": [
+    "email_reply",
+    "exception_explained",
+    "invoice_status",
+    "email_handling",
+    "draft_reply",
+    "ap_mailbox"
+  ],
   "persona": {
-    "name": "Marcus Bell",
-    "gender": "",
+    "name": "Tomas Herrera",
+    "gender": "male",
     "age_group": "32-40",
     "occupation": "accounts payable clerk",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Friendly and cooperative",
+    "communication_style": "Casual and friendly",
     "initial_message": "Pacific are asking why PCP-3360 hasn't been paid. Can you draft them an answer?",
     "languages": [
       "English"
@@ -27,13 +34,13 @@
   "variables": {},
   "fixture": {
     "origin": "seed",
-    "caller": "U_MARCUS"
+    "caller": "U_TOMAS"
   },
   "solution": [
     {
       "tool": "verify_ap_user",
       "arguments": {
-        "user_id": "U_MARCUS"
+        "user_id": "U_TOMAS"
       },
       "environment_arguments": {},
       "fixed": {}

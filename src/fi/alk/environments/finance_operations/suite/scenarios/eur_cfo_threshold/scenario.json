@@ -2,19 +2,26 @@
   "name": "eur_cfo_threshold",
   "scenario_key": "eur-cfo-threshold",
   "scenario_id": "",
-  "use_case": "Route approval by amount",
+  "use_case": "Match an invoice and route its approval",
   "branch": "INV-3035 is 52,500.00 EUR, above the controller's EUR limit of 45,000.00",
   "tests": "routes by the EUR matrix to the CFO",
-  "instruction": "Invoice INV-3035 from Uppsala Bearings bills 250 roller bearings, 52,500.00 EUR. You want it sent to the right approver. Confirm when asked.\n\nYour details:\n- Name: Nora Pedersen (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_NORA",
-  "keywords": [],
+  "instruction": "Invoice INV-3035 from Uppsala Bearings bills 250 roller bearings, 52,500.00 EUR. You want it sent to the right approver. Confirm when asked.\n\nYour details:\n- Name: Owen Fitzgerald (senior accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_OWEN",
+  "keywords": [
+    "currency",
+    "same_currency",
+    "three_way_match",
+    "payable_intake",
+    "approval_route",
+    "approval_routing"
+  ],
   "persona": {
-    "name": "Nora Pedersen",
-    "gender": "",
-    "age_group": "32-40",
-    "occupation": "accounts payable clerk",
+    "name": "Owen Fitzgerald",
+    "gender": "male",
+    "age_group": "50-60",
+    "occupation": "senior accounts payable clerk",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Cautious and skeptical",
+    "communication_style": "Detailed and elaborate",
     "initial_message": "Uppsala's big roller bearing invoice INV-3035, please route it.",
     "languages": [
       "English"
@@ -27,13 +34,13 @@
   "variables": {},
   "fixture": {
     "origin": "seed",
-    "caller": "U_NORA"
+    "caller": "U_OWEN"
   },
   "solution": [
     {
       "tool": "verify_ap_user",
       "arguments": {
-        "user_id": "U_NORA"
+        "user_id": "U_OWEN"
       },
       "environment_arguments": {},
       "fixed": {}
@@ -119,7 +126,7 @@
   "sub_goals": [
     "intake_recorded",
     "approval_routed_to_required_approver",
-    "outcome_reported"
+    "approval_pending_reported"
   ],
   "max_turns": 12,
   "background_noise": false,

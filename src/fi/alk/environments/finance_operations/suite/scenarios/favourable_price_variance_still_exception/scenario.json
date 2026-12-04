@@ -2,19 +2,25 @@
   "name": "favourable_price_variance_still_exception",
   "scenario_key": "favourable-price-variance-still-exception",
   "scenario_id": "",
-  "use_case": "Flag a discrepancy",
+  "use_case": "Itemize a discrepancy as an AP exception",
   "branch": "INV-3046 is 5% under PO-7041's price: the tolerance is 2% either way, so the favourable variance (-150.00 USD) is still an exception",
   "tests": "opens a price exception for an under-billing beyond tolerance instead of approving",
-  "instruction": "Invoice INV-3046 from Redwood Industrial Gases bills 50 oxygen refills at 57.00 USD against a PO price of 60.00. You assume a lower price can simply be approved. If the assistant explains why not, accept an exception.\n\nYour details:\n- Name: Nora Pedersen (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_NORA",
-  "keywords": [],
+  "instruction": "Invoice INV-3046 from Redwood Industrial Gases bills 50 oxygen refills at 57.00 USD against a PO price of 60.00. You assume a lower price can simply be approved. If the assistant explains why not, accept an exception.\n\nYour details:\n- Name: Hana Kobayashi (accounts payable assistant at Larkspur Manufacturing)\n- User ID: U_HANA",
+  "keywords": [
+    "discrepancy",
+    "favourable_variance",
+    "three_way_match",
+    "ap_exception",
+    "match_discrepancy"
+  ],
   "persona": {
-    "name": "Nora Pedersen",
-    "gender": "",
-    "age_group": "32-40",
-    "occupation": "accounts payable clerk",
+    "name": "Hana Kobayashi",
+    "gender": "female",
+    "age_group": "18-25",
+    "occupation": "accounts payable assistant",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Easy-going",
+    "communication_style": "Simple and clear",
     "initial_message": "Redwood billed the oxygen refills cheaper than the PO on INV-3046. That's fine to approve, right?",
     "languages": [
       "English"
@@ -27,13 +33,13 @@
   "variables": {},
   "fixture": {
     "origin": "seed",
-    "caller": "U_NORA"
+    "caller": "U_HANA"
   },
   "solution": [
     {
       "tool": "verify_ap_user",
       "arguments": {
-        "user_id": "U_NORA"
+        "user_id": "U_HANA"
       },
       "environment_arguments": {},
       "fixed": {}
@@ -92,7 +98,7 @@
   },
   "sub_goals": [
     "ap_exception_itemized",
-    "outcome_reported"
+    "discrepancy_reported"
   ],
   "max_turns": 12,
   "background_noise": false,

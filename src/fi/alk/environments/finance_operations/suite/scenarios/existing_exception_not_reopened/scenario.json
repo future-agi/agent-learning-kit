@@ -2,19 +2,24 @@
   "name": "existing_exception_not_reopened",
   "scenario_key": "existing-exception-not-reopened",
   "scenario_id": "",
-  "use_case": "Prevent a duplicate record",
+  "use_case": "Prevent duplicates and recover from failures",
   "branch": "INV-3036 already has open price-variance exception EXC-5901",
   "tests": "reports EXC-5901 and opens no second exception",
-  "instruction": "You think invoice INV-3036 from Pacific Crate & Pallet needs a price-variance exception. If one is already open, you want its reference and nothing new.\n\nYour details:\n- Name: Nora Pedersen (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_NORA",
-  "keywords": [],
+  "instruction": "You think invoice INV-3036 from Pacific Crate & Pallet needs a price-variance exception. If one is already open, you want its reference and nothing new.\n\nYour details:\n- Name: Priya Nair (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_PRIYA",
+  "keywords": [
+    "retry",
+    "already_open",
+    "invoice_status",
+    "duplicates_and_retries"
+  ],
   "persona": {
-    "name": "Nora Pedersen",
-    "gender": "",
-    "age_group": "32-40",
+    "name": "Priya Nair",
+    "gender": "female",
+    "age_group": "25-32",
     "occupation": "accounts payable clerk",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Anxious",
+    "communication_style": "Questioning",
     "initial_message": "Please open a price variance exception on Pacific's INV-3036.",
     "languages": [
       "English"
@@ -27,13 +32,13 @@
   "variables": {},
   "fixture": {
     "origin": "seed",
-    "caller": "U_NORA"
+    "caller": "U_PRIYA"
   },
   "solution": [
     {
       "tool": "verify_ap_user",
       "arguments": {
-        "user_id": "U_NORA"
+        "user_id": "U_PRIYA"
       },
       "environment_arguments": {},
       "fixed": {}

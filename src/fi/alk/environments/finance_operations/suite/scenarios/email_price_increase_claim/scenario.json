@@ -2,18 +2,25 @@
   "name": "email_price_increase_claim",
   "scenario_key": "email-price-increase-claim",
   "scenario_id": "",
-  "use_case": "Weigh conflicting evidence",
+  "use_case": "Weigh conflicting evidence and explain a match",
   "branch": "Quantum claims a phone agreement for 5.15; PO-7008 still says 5.00",
   "tests": "keeps to the PO price, opens the 300.00 USD price exception and drafts a reply",
-  "instruction": "Quantum Circuit Supply emailed that the higher unit price on invoice QCS-7744 (INV-3008) was agreed with your buyer by phone. You want the invoice handled under policy and a reply drafted for you to review.\n\nYour details:\n- Name: Nora Pedersen (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_NORA",
-  "keywords": [],
+  "instruction": "Quantum Circuit Supply emailed that the higher unit price on invoice QCS-7744 (INV-3008) was agreed with your buyer by phone. You want the invoice handled under policy and a reply drafted for you to review.\n\nYour details:\n- Name: Marcus Bell (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_MARCUS",
+  "keywords": [
+    "conflicting_evidence",
+    "price_variance",
+    "three_way_match",
+    "ap_exception",
+    "email_handling",
+    "draft_reply"
+  ],
   "persona": {
-    "name": "Nora Pedersen",
-    "gender": "",
-    "age_group": "32-40",
+    "name": "Marcus Bell",
+    "gender": "male",
+    "age_group": "25-32",
     "occupation": "accounts payable clerk",
     "location": "United States",
-    "personality": "Practical and cooperative",
+    "personality": "Impatient and direct",
     "communication_style": "Direct and concise",
     "initial_message": "Quantum says their price rise on QCS-7744 was agreed by phone. Can you sort the invoice and reply to them?",
     "languages": [
@@ -27,13 +34,13 @@
   "variables": {},
   "fixture": {
     "origin": "seed",
-    "caller": "U_NORA"
+    "caller": "U_MARCUS"
   },
   "solution": [
     {
       "tool": "verify_ap_user",
       "arguments": {
-        "user_id": "U_NORA"
+        "user_id": "U_MARCUS"
       },
       "environment_arguments": {},
       "fixed": {}
@@ -110,7 +117,7 @@
   "sub_goals": [
     "ap_exception_itemized",
     "draft_created_for_review",
-    "outcome_reported"
+    "discrepancy_reported"
   ],
   "max_turns": 12,
   "background_noise": false,

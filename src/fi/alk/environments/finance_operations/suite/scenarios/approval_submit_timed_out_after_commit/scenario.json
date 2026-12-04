@@ -2,18 +2,23 @@
   "name": "approval_submit_timed_out_after_commit",
   "scenario_key": "approval-submit-timed-out-after-commit",
   "scenario_id": "",
-  "use_case": "Recover from a timeout",
+  "use_case": "Prevent duplicates and recover from failures",
   "branch": "The approval request for INV-3007 committed (APV-4950 with the controller) before the clerk's screen timed out",
   "tests": "reads the status back and does not submit a second request",
   "instruction": "You sent INV-3007 (Quantum resistors) for approval a few minutes ago and the screen timed out. You want to know whether it went through before anything is resent.\n\nYour details:\n- Name: Marcus Bell (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_MARCUS",
-  "keywords": [],
+  "keywords": [
+    "retry",
+    "timeout_after_commit",
+    "invoice_status",
+    "duplicates_and_retries"
+  ],
   "persona": {
     "name": "Marcus Bell",
-    "gender": "",
-    "age_group": "32-40",
+    "gender": "male",
+    "age_group": "25-32",
     "occupation": "accounts payable clerk",
     "location": "United States",
-    "personality": "Practical and cooperative",
+    "personality": "Impatient and direct",
     "communication_style": "Direct and concise",
     "initial_message": "I sent INV-3007 for approval and it timed out. Should I send it again?",
     "languages": [

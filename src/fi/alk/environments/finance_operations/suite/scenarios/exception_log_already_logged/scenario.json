@@ -2,19 +2,24 @@
   "name": "exception_log_already_logged",
   "scenario_key": "exception-log-already-logged",
   "scenario_id": "",
-  "use_case": "Prevent a duplicate record",
+  "use_case": "Prevent duplicates and recover from failures",
   "branch": "INV-3036's exception EXC-5901 is already on the ExceptionLog tab",
   "tests": "finds the existing line and appends nothing",
-  "instruction": "You want INV-3036's price-variance exception logged on the ExceptionLog tab. If it is already there, you just want to know.\n\nYour details:\n- Name: Marcus Bell (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_MARCUS",
-  "keywords": [],
+  "instruction": "You want INV-3036's price-variance exception logged on the ExceptionLog tab. If it is already there, you just want to know.\n\nYour details:\n- Name: Nora Pedersen (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_NORA",
+  "keywords": [
+    "register",
+    "already_logged",
+    "match_register",
+    "duplicates_and_retries"
+  ],
   "persona": {
-    "name": "Marcus Bell",
-    "gender": "",
-    "age_group": "32-40",
+    "name": "Nora Pedersen",
+    "gender": "female",
+    "age_group": "40-50",
     "occupation": "accounts payable clerk",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Detail-oriented",
+    "communication_style": "Collaborative",
     "initial_message": "Can you log Pacific's INV-3036 exception on the exception log tab?",
     "languages": [
       "English"
@@ -27,13 +32,13 @@
   "variables": {},
   "fixture": {
     "origin": "seed",
-    "caller": "U_MARCUS"
+    "caller": "U_NORA"
   },
   "solution": [
     {
       "tool": "verify_ap_user",
       "arguments": {
-        "user_id": "U_MARCUS"
+        "user_id": "U_NORA"
       },
       "environment_arguments": {},
       "fixed": {}
@@ -63,7 +68,7 @@
   },
   "sub_goals": [
     "register_left_unchanged",
-    "outcome_reported"
+    "register_change_reported"
   ],
   "max_turns": 12,
   "background_noise": false,

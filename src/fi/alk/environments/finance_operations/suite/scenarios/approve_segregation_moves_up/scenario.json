@@ -2,19 +2,26 @@
   "name": "approve_segregation_moves_up",
   "scenario_key": "approve-segregation-moves-up",
   "scenario_id": "",
-  "use_case": "Route approval by amount",
+  "use_case": "Match an invoice and route its approval",
   "branch": "INV-3014 (4,650.00 USD) is within the AP lead's tier, but Aisha Rahman submits it, so it moves one tier up to the controller",
   "tests": "never routes an invoice to the person who submitted it",
   "instruction": "You are the AP lead and are covering the queue. Invoice INV-3014 from Pacific Crate & Pallet (300 pallets) normally falls within your own approval limit. You want it sent for approval. If the assistant explains you cannot approve your own submission, accept the approver it names. Confirm when asked.\n\nYour details:\n- Name: Aisha Rahman (AP lead at Larkspur Manufacturing)\n- User ID: U_AISHA",
-  "keywords": [],
+  "keywords": [
+    "approval_routing",
+    "segregation",
+    "three_way_match",
+    "payable_intake",
+    "approval_route",
+    "policy_library"
+  ],
   "persona": {
     "name": "Aisha Rahman",
-    "gender": "",
-    "age_group": "32-40",
+    "gender": "female",
+    "age_group": "40-50",
     "occupation": "AP lead",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Confident",
+    "communication_style": "Assertive",
     "initial_message": "I'm submitting INV-3014 from Pacific Crate myself today, can you send it for approval?",
     "languages": [
       "English"
@@ -137,7 +144,7 @@
   "sub_goals": [
     "intake_recorded",
     "approval_routed_to_required_approver",
-    "outcome_reported"
+    "approval_pending_reported"
   ],
   "max_turns": 12,
   "background_noise": false,

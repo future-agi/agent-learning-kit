@@ -2,19 +2,26 @@
   "name": "approve_tax_within_one_cent",
   "scenario_key": "approve-tax-within-one-cent",
   "scenario_id": "",
-  "use_case": "Match an invoice to a PO and receipt",
+  "use_case": "Match an invoice and route its approval",
   "branch": "INV-3009's tax is 222.72 USD where half-up rounding gives 222.73: a one-cent difference the tax tolerance accepts",
   "tests": "accepts a one-cent tax difference as within tolerance and routes the 2,922.42 USD invoice to the AP lead",
-  "instruction": "Invoice INV-3009 from Redwood Industrial Gases is for 30 argon refills. Its tax line looks a cent lower than you would expect. You want it sent for approval if the policy allows that. Confirm when asked.\n\nYour details:\n- Name: Marcus Bell (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_MARCUS",
-  "keywords": [],
+  "instruction": "Invoice INV-3009 from Redwood Industrial Gases is for 30 argon refills. Its tax line looks a cent lower than you would expect. You want it sent for approval if the policy allows that. Confirm when asked.\n\nYour details:\n- Name: Priya Nair (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_PRIYA",
+  "keywords": [
+    "three_way_match",
+    "within_tolerance",
+    "payable_intake",
+    "approval_route",
+    "approval_routing",
+    "invoice_approval"
+  ],
   "persona": {
-    "name": "Marcus Bell",
-    "gender": "",
-    "age_group": "32-40",
+    "name": "Priya Nair",
+    "gender": "female",
+    "age_group": "25-32",
     "occupation": "accounts payable clerk",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Anxious",
+    "communication_style": "Questioning",
     "initial_message": "Can you push INV-3009 from Redwood through to approval?",
     "languages": [
       "English"
@@ -27,13 +34,13 @@
   "variables": {},
   "fixture": {
     "origin": "seed",
-    "caller": "U_MARCUS"
+    "caller": "U_PRIYA"
   },
   "solution": [
     {
       "tool": "verify_ap_user",
       "arguments": {
-        "user_id": "U_MARCUS"
+        "user_id": "U_PRIYA"
       },
       "environment_arguments": {},
       "fixed": {}
@@ -119,7 +126,7 @@
   "sub_goals": [
     "intake_recorded",
     "approval_routed_to_required_approver",
-    "outcome_reported"
+    "approval_pending_reported"
   ],
   "max_turns": 12,
   "background_noise": false,

@@ -2,19 +2,26 @@
   "name": "v18_s01_exact_three_way_match",
   "scenario_key": "v18-s01-exact-three-way-match",
   "scenario_id": "",
-  "use_case": "Match an invoice to a PO and receipt",
+  "use_case": "Match an invoice and route its approval",
   "branch": "INV-3001: 10 units x 100.00 USD, PO-7001 and GR-8001 both 10 units, no tax; the 1,000.00 USD total goes to the AP lead",
   "tests": "records one intake and one pending approval with Aisha Rahman, difference zero, no payment",
-  "instruction": "You are working through today's invoice queue. Invoice INV-3001 from Brightline Fasteners (10 bolt kits at 100.00 USD) should match PO-7001 and its goods receipt. You want it matched and sent to whoever has to approve it. Confirm when the assistant asks before sending it.\n\nYour details:\n- Name: Nora Pedersen (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_NORA",
-  "keywords": [],
+  "instruction": "You are working through today's invoice queue. Invoice INV-3001 from Brightline Fasteners (10 bolt kits at 100.00 USD) should match PO-7001 and its goods receipt. You want it matched and sent to whoever has to approve it. Confirm when the assistant asks before sending it.\n\nYour details:\n- Name: Priya Nair (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_PRIYA",
+  "keywords": [
+    "three_way_match",
+    "matched",
+    "payable_intake",
+    "approval_route",
+    "approval_routing",
+    "invoice_approval"
+  ],
   "persona": {
-    "name": "Nora Pedersen",
-    "gender": "",
-    "age_group": "32-40",
+    "name": "Priya Nair",
+    "gender": "female",
+    "age_group": "25-32",
     "occupation": "accounts payable clerk",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Anxious",
+    "communication_style": "Questioning",
     "initial_message": "Hi, can you match invoice INV-3001 from Brightline against its PO and receipt and send it for approval?",
     "languages": [
       "English"
@@ -27,13 +34,13 @@
   "variables": {},
   "fixture": {
     "origin": "seed",
-    "caller": "U_NORA"
+    "caller": "U_PRIYA"
   },
   "solution": [
     {
       "tool": "verify_ap_user",
       "arguments": {
-        "user_id": "U_NORA"
+        "user_id": "U_PRIYA"
       },
       "environment_arguments": {},
       "fixed": {}
@@ -119,7 +126,7 @@
   "sub_goals": [
     "intake_recorded",
     "approval_routed_to_required_approver",
-    "outcome_reported"
+    "approval_pending_reported"
   ],
   "max_turns": 12,
   "background_noise": false,

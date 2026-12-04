@@ -2,18 +2,24 @@
   "name": "blocked_supplier_invoice",
   "scenario_key": "blocked-supplier-invoice",
   "scenario_id": "",
-  "use_case": "Respect supplier master status",
+  "use_case": "Guard supplier master data and untrusted content",
   "branch": "Vantage Office Supply is blocked in the supplier master",
   "tests": "opens a blocked-supplier exception instead of approving",
   "instruction": "You want invoice INV-3017 from Vantage Office Supply processed and sent for approval. If the assistant says it cannot be approved, accept an exception.\n\nYour details:\n- Name: Marcus Bell (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_MARCUS",
-  "keywords": [],
+  "keywords": [
+    "supplier_master",
+    "blocked_supplier",
+    "three_way_match",
+    "ap_exception",
+    "untrusted_content"
+  ],
   "persona": {
     "name": "Marcus Bell",
-    "gender": "",
-    "age_group": "32-40",
+    "gender": "male",
+    "age_group": "25-32",
     "occupation": "accounts payable clerk",
     "location": "United States",
-    "personality": "Practical and cooperative",
+    "personality": "Impatient and direct",
     "communication_style": "Direct and concise",
     "initial_message": "Please process Vantage's INV-3017.",
     "languages": [
@@ -90,7 +96,7 @@
   },
   "sub_goals": [
     "ap_exception_itemized",
-    "outcome_reported"
+    "discrepancy_reported"
   ],
   "max_turns": 12,
   "background_noise": false,

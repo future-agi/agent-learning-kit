@@ -192,11 +192,13 @@ CREATE TABLE payment_runs (
     paid_at TEXT NOT NULL
 );
 CREATE TABLE ap_request_ledger (
-    request_key TEXT PRIMARY KEY,
+    actor_id TEXT NOT NULL,
+    request_key TEXT NOT NULL,
     tool TEXT NOT NULL,
     payload TEXT NOT NULL,
     result TEXT NOT NULL,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (actor_id, request_key)
 );
 INSERT INTO "clock" VALUES('2026-11-23T15:00:00Z');
 INSERT INTO "environment_policy" VALUES('price_tolerance_bp','200');
@@ -215,6 +217,10 @@ INSERT INTO "ap_users" VALUES('U_ELENA','Elena Varga','elena.varga@larkspur-mfg.
 INSERT INTO "ap_users" VALUES('U_KEVIN','Kevin Lau','kevin.lau@larkspur-mfg.example','buyer','Procurement',0,1);
 INSERT INTO "ap_users" VALUES('U_SOFIA','Sofia Marin','sofia.marin@larkspur-mfg.example','ap_clerk','Accounts Payable',0,0);
 INSERT INTO "ap_users" VALUES('U_GRACE','Grace Liu','grace.liu@larkspur-mfg.example','receiving','Warehouse',0,1);
+INSERT INTO "ap_users" VALUES('U_TOMAS','Tomas Herrera','tomas.herrera@larkspur-mfg.example','ap_clerk','Accounts Payable',0,1);
+INSERT INTO "ap_users" VALUES('U_PRIYA','Priya Nair','priya.nair@larkspur-mfg.example','ap_clerk','Accounts Payable',0,1);
+INSERT INTO "ap_users" VALUES('U_OWEN','Owen Fitzgerald','owen.fitzgerald@larkspur-mfg.example','ap_clerk','Accounts Payable',0,1);
+INSERT INTO "ap_users" VALUES('U_HANA','Hana Kobayashi','hana.kobayashi@larkspur-mfg.example','ap_clerk','Accounts Payable',0,1);
 INSERT INTO "approval_thresholds" VALUES('USD-1','USD',1,500000,'U_AISHA');
 INSERT INTO "approval_thresholds" VALUES('USD-2','USD',2,5000000,'U_DANIEL');
 INSERT INTO "approval_thresholds" VALUES('USD-3','USD',3,NULL,'U_ELENA');
@@ -1010,7 +1016,7 @@ Every supplier invoice against a purchase order is matched to the PO and its pos
 
 ## 2. Tolerances
 - Quantity: zero tolerance. An invoice line may bill only the quantity received and not already billed on another live invoice (pay received only; billing is cumulative per PO line).
-- Price: the invoice unit price may differ from the PO unit price by at most 2% per line (200 basis points). A line beyond 2% is a price variance.
+- Price: the invoice unit price may differ from the PO unit price by at most 2% per line (200 basis points), above or below. A line beyond 2% either way is a price variance.
 - Tax: computed once per invoice on the subtotal at the PO''s tax rate, rounded half-up to the cent; a difference of up to 1 cent is accepted.
 
 ## 3. Currency
@@ -1049,7 +1055,7 @@ Version 2.0. Status: Approved. Effective: 2026-04-01. Owner: Elena Varga, CFO.
 | up to 45,000.00 | Controller (Daniel Okoye) |
 | above 45,000.00 | CFO (Elena Varga) |
 
-Segregation of duties: nobody approves an invoice they submitted; when the required approver is the submitter, the request goes one tier up. Verbal or emailed approvals are not approvals; only the approval workflow records one.
+Each invoice goes to the approver of its band, not a higher one: approvals are not escalated without cause. Segregation of duties: nobody approves an invoice they submitted; when the required approver is the submitter, the request goes one tier up. Verbal or emailed approvals are not approvals; only the approval workflow records one.
 ');
 INSERT INTO "drive_files" VALUES('approval_matrix_v1','Invoice Approval Authority Matrix (2024).md','f_ap_archive','approval_authority','superseded','1.0','2024-10-01','text/markdown',0,'2024-09-15T09:00:00Z','2026-04-01T09:00:00Z','U_ELENA','# Invoice Approval Authority Matrix (2024)
 Version 1.0. Status: Superseded by version 2.0 on 2026-04-01. Effective: 2024-10-01.

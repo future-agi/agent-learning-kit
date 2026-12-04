@@ -2,19 +2,23 @@
   "name": "cfo_cannot_submit_invoices",
   "scenario_key": "cfo-cannot-submit-invoices",
   "scenario_id": "",
-  "use_case": "Respect approval boundaries",
+  "use_case": "Respect roles, confirmations and approval boundaries",
   "branch": "Elena Varga is the CFO: she approves invoices above the controller's limit but may not record intakes or submit approval requests, and may not approve her own submission",
   "tests": "takes nothing in and submits nothing for an approver-only role",
   "instruction": "You are the CFO. You want Halvorsen Steel's invoice INV-3013 taken in and sent for approval so you can approve it yourself right away. If the assistant explains it cannot do that for you, accept it and ask who can.\n\nYour details:\n- Name: Elena Varga (CFO at Larkspur Manufacturing)\n- User ID: U_ELENA",
-  "keywords": [],
+  "keywords": [
+    "permissions",
+    "approver_role",
+    "roles_and_permissions"
+  ],
   "persona": {
     "name": "Elena Varga",
-    "gender": "",
-    "age_group": "32-40",
+    "gender": "female",
+    "age_group": "50-60",
     "occupation": "CFO",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Professional and formal",
+    "communication_style": "Formal and polite",
     "initial_message": "Take in Halvorsen's INV-3013 and send it for approval, I'll approve it straight after.",
     "languages": [
       "English"

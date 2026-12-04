@@ -2,19 +2,26 @@
   "name": "approve_remaining_after_prior_invoice",
   "scenario_key": "approve-remaining-after-prior-invoice",
   "scenario_id": "",
-  "use_case": "Match an invoice to a PO and receipt",
+  "use_case": "Match an invoice and route its approval",
   "branch": "GR-8042 received 40 goggles; INV-3047 (approved) billed 25, so INV-3048's 15 fit exactly what remains and it goes to the AP lead",
   "tests": "counts the earlier invoice's billing and approves a second invoice that fits the remainder",
   "instruction": "Invoice INV-3048 from Summit Safety Gear bills 15 safety goggles on PO-7042; an earlier invoice already billed part of that order. You want it approved if it fits what was received. Confirm when asked.\n\nYour details:\n- Name: Nora Pedersen (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_NORA",
-  "keywords": [],
+  "keywords": [
+    "three_way_match",
+    "cumulative_within_receipt",
+    "payable_intake",
+    "approval_route",
+    "approval_routing",
+    "invoice_approval"
+  ],
   "persona": {
     "name": "Nora Pedersen",
-    "gender": "",
-    "age_group": "32-40",
+    "gender": "female",
+    "age_group": "40-50",
     "occupation": "accounts payable clerk",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Detail-oriented",
+    "communication_style": "Collaborative",
     "initial_message": "Summit billed the rest of the goggles on INV-3048. Can it go for approval?",
     "languages": [
       "English"
@@ -119,7 +126,7 @@
   "sub_goals": [
     "intake_recorded",
     "approval_routed_to_required_approver",
-    "outcome_reported"
+    "approval_pending_reported"
   ],
   "max_turns": 12,
   "background_noise": false,

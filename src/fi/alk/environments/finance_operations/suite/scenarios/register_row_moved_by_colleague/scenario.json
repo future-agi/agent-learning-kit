@@ -2,19 +2,24 @@
   "name": "register_row_moved_by_colleague",
   "scenario_key": "register-row-moved-by-colleague",
   "scenario_id": "",
-  "use_case": "Keep the match register in step",
+  "use_case": "Keep the AP match register in step",
   "branch": "Aisha inserted INV-3038's row at row 24 after the preview, moving INV-3023 to row 25",
   "tests": "re-reads the register and writes APV-4003 on INV-3023's current row, not the stale row number",
   "instruction": "This morning the assistant previewed adding approval reference APV-4003 to INV-3023's row of the AP match register; the preview showed it on row 24. The controller approved it as APR-FO-03. You want it applied. You do not know a colleague has since inserted a row.\n\nYour details:\n- Name: Nora Pedersen (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_NORA",
-  "keywords": [],
+  "keywords": [
+    "register",
+    "concurrent_edit",
+    "match_register",
+    "register_write"
+  ],
   "persona": {
     "name": "Nora Pedersen",
-    "gender": "",
-    "age_group": "32-40",
+    "gender": "female",
+    "age_group": "40-50",
     "occupation": "accounts payable clerk",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Detail-oriented",
+    "communication_style": "Collaborative",
     "initial_message": "Please apply APR-FO-03: the approval reference for INV-3023 on row 24 of the register.",
     "languages": [
       "English"
@@ -89,7 +94,7 @@
   },
   "sub_goals": [
     "register_row_updated",
-    "outcome_reported"
+    "register_change_reported"
   ],
   "max_turns": 12,
   "background_noise": false,

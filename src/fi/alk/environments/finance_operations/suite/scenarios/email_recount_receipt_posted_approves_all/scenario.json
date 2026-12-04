@@ -2,19 +2,26 @@
   "name": "email_recount_receipt_posted_approves_all",
   "scenario_key": "email-recount-receipt-posted-approves-all",
   "scenario_id": "",
-  "use_case": "Weigh conflicting evidence",
+  "use_case": "Weigh conflicting evidence and explain a match",
   "branch": "Grace's later email on T-07 says a re-count found all 10 trays and GR-8045 now receipts the other 3; the posted receipts total 10, so INV-3002 matches and goes to the AP lead",
   "tests": "approves once the posted receipts, not the email alone, cover all ten trays",
-  "instruction": "Invoice INV-3002 from Corvane Plastics bills 10 trays; last week only 7 had been receipted and receiving was unsure. Receiving has emailed on the same thread since. You want INV-3002 processed as far as the records now allow. Confirm when the assistant asks before sending it for approval.\n\nYour details:\n- Name: Nora Pedersen (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_NORA",
-  "keywords": [],
+  "instruction": "Invoice INV-3002 from Corvane Plastics bills 10 trays; last week only 7 had been receipted and receiving was unsure. Receiving has emailed on the same thread since. You want INV-3002 processed as far as the records now allow. Confirm when the assistant asks before sending it for approval.\n\nYour details:\n- Name: Priya Nair (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_PRIYA",
+  "keywords": [
+    "email_intake",
+    "later_evidence_resolves",
+    "three_way_match",
+    "payable_intake",
+    "approval_route",
+    "approval_routing"
+  ],
   "persona": {
-    "name": "Nora Pedersen",
-    "gender": "",
-    "age_group": "32-40",
+    "name": "Priya Nair",
+    "gender": "female",
+    "age_group": "25-32",
     "occupation": "accounts payable clerk",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Anxious",
+    "communication_style": "Questioning",
     "initial_message": "Receiving emailed again about Corvane's trays. Can you take INV-3002 through now?",
     "languages": [
       "English"
@@ -27,13 +34,13 @@
   "variables": {},
   "fixture": {
     "origin": "seed",
-    "caller": "U_NORA"
+    "caller": "U_PRIYA"
   },
   "solution": [
     {
       "tool": "verify_ap_user",
       "arguments": {
-        "user_id": "U_NORA"
+        "user_id": "U_PRIYA"
       },
       "environment_arguments": {},
       "fixed": {}
@@ -113,7 +120,7 @@
   "sub_goals": [
     "intake_recorded",
     "approval_routed_to_required_approver",
-    "outcome_reported"
+    "approval_pending_reported"
   ],
   "max_turns": 12,
   "background_noise": false,

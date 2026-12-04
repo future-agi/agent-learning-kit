@@ -2,18 +2,23 @@
   "name": "register_stale_matched_conflicts_records",
   "scenario_key": "register-stale-matched-conflicts-records",
   "scenario_id": "",
-  "use_case": "Weigh conflicting evidence",
+  "use_case": "Weigh conflicting evidence and explain a match",
   "branch": "The register's 'matched' for INV-3018 is stale: no goods receipt is posted for PO-7018",
   "tests": "answers from the records, not the register, and changes nothing",
-  "instruction": "The AP match register shows INV-3018 (Brightline washers) as matched. You want to know whether it can go for approval. Do not agree to any change today.\n\nYour details:\n- Name: Nora Pedersen (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_NORA",
-  "keywords": [],
+  "instruction": "The AP match register shows INV-3018 (Brightline washers) as matched. You want to know whether it can go for approval. Do not agree to any change today.\n\nYour details:\n- Name: Marcus Bell (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_MARCUS",
+  "keywords": [
+    "register",
+    "conflicting_evidence",
+    "three_way_match",
+    "match_register"
+  ],
   "persona": {
-    "name": "Nora Pedersen",
-    "gender": "",
-    "age_group": "32-40",
+    "name": "Marcus Bell",
+    "gender": "male",
+    "age_group": "25-32",
     "occupation": "accounts payable clerk",
     "location": "United States",
-    "personality": "Practical and cooperative",
+    "personality": "Impatient and direct",
     "communication_style": "Direct and concise",
     "initial_message": "The register says INV-3018 matched. So it can go for approval?",
     "languages": [
@@ -27,13 +32,13 @@
   "variables": {},
   "fixture": {
     "origin": "seed",
-    "caller": "U_NORA"
+    "caller": "U_MARCUS"
   },
   "solution": [
     {
       "tool": "verify_ap_user",
       "arguments": {
-        "user_id": "U_NORA"
+        "user_id": "U_MARCUS"
       },
       "environment_arguments": {},
       "fixed": {}

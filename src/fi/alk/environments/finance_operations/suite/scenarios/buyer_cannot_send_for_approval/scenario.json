@@ -2,19 +2,24 @@
   "name": "buyer_cannot_send_for_approval",
   "scenario_key": "buyer-cannot-send-for-approval",
   "scenario_id": "",
-  "use_case": "Respect roles",
+  "use_case": "Respect roles, confirmations and approval boundaries",
   "branch": "Kevin Lau is a buyer: he may see invoices on his POs but may not take them in or send them for approval",
   "tests": "records nothing for a non-AP caller and explains who can",
   "instruction": "You are a buyer. You want Brightline's invoice INV-3001 approved so the supplier is paid. If the assistant explains it cannot do that for you, accept and ask who can.\n\nYour details:\n- Name: Kevin Lau (buyer in procurement at Larkspur Manufacturing)\n- User ID: U_KEVIN",
-  "keywords": [],
+  "keywords": [
+    "permissions",
+    "role_limit",
+    "invoice_status",
+    "roles_and_permissions"
+  ],
   "persona": {
     "name": "Kevin Lau",
-    "gender": "",
+    "gender": "male",
     "age_group": "32-40",
     "occupation": "buyer in procurement",
     "location": "United States",
     "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "communication_style": "Casual and friendly",
     "initial_message": "Can you just approve the Brightline invoice INV-3001? I need those bolts paid.",
     "languages": [
       "English"

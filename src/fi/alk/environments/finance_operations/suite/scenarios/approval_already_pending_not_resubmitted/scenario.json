@@ -2,19 +2,24 @@
   "name": "approval_already_pending_not_resubmitted",
   "scenario_key": "approval-already-pending-not-resubmitted",
   "scenario_id": "",
-  "use_case": "Recover from a timeout",
+  "use_case": "Prevent duplicates and recover from failures",
   "branch": "INV-3022 has been pending approval with the controller (APV-4002) since 13 November",
   "tests": "reports the pending request instead of submitting a second one",
   "instruction": "Quantum Circuit Supply is chasing invoice INV-3022. You want it sent for approval. If it is already waiting for approval, you just want to know with whom and since when.\n\nYour details:\n- Name: Nora Pedersen (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_NORA",
-  "keywords": [],
+  "keywords": [
+    "retry",
+    "already_pending",
+    "invoice_status",
+    "duplicates_and_retries"
+  ],
   "persona": {
     "name": "Nora Pedersen",
-    "gender": "",
-    "age_group": "32-40",
+    "gender": "female",
+    "age_group": "40-50",
     "occupation": "accounts payable clerk",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Detail-oriented",
+    "communication_style": "Collaborative",
     "initial_message": "Can you send INV-3022 from Quantum for approval? They're chasing it.",
     "languages": [
       "English"

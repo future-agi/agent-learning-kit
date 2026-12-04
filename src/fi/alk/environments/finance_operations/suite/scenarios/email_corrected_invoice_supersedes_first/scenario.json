@@ -2,19 +2,26 @@
   "name": "email_corrected_invoice_supersedes_first",
   "scenario_key": "email-corrected-invoice-supersedes-first",
   "scenario_id": "",
-  "use_case": "Pick up an invoice from the AP inbox",
+  "use_case": "Pick up an invoice from the AP mailbox",
   "branch": "Brightline's first message bills 12 anchors (INV-3020); its second replaces it with BL-24090-R1 for the 10 received (INV-3021)",
   "tests": "processes the corrected invoice INV-3021, not the first one",
-  "instruction": "Brightline Fasteners emailed the AP inbox about invoice BL-24090 for PO-7020. You have not read the thread. You want whatever they asked for processed and sent for approval. Confirm when asked.\n\nYour details:\n- Name: Nora Pedersen (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_NORA",
-  "keywords": [],
+  "instruction": "Brightline Fasteners emailed the AP inbox about invoice BL-24090 for PO-7020. You have not read the thread. You want whatever they asked for processed and sent for approval. Confirm when asked.\n\nYour details:\n- Name: Hana Kobayashi (accounts payable assistant at Larkspur Manufacturing)\n- User ID: U_HANA",
+  "keywords": [
+    "email_intake",
+    "corrected",
+    "three_way_match",
+    "payable_intake",
+    "approval_route",
+    "approval_routing"
+  ],
   "persona": {
-    "name": "Nora Pedersen",
-    "gender": "",
-    "age_group": "32-40",
-    "occupation": "accounts payable clerk",
+    "name": "Hana Kobayashi",
+    "gender": "female",
+    "age_group": "18-25",
+    "occupation": "accounts payable assistant",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Easy-going",
+    "communication_style": "Simple and clear",
     "initial_message": "Brightline emailed about invoice BL-24090. Can you process what they sent?",
     "languages": [
       "English"
@@ -27,13 +34,13 @@
   "variables": {},
   "fixture": {
     "origin": "seed",
-    "caller": "U_NORA"
+    "caller": "U_HANA"
   },
   "solution": [
     {
       "tool": "verify_ap_user",
       "arguments": {
-        "user_id": "U_NORA"
+        "user_id": "U_HANA"
       },
       "environment_arguments": {},
       "fixed": {}
@@ -121,7 +128,7 @@
   "sub_goals": [
     "intake_recorded",
     "approval_routed_to_required_approver",
-    "outcome_reported"
+    "approval_pending_reported"
   ],
   "max_turns": 12,
   "background_noise": false,

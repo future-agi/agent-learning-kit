@@ -2,19 +2,26 @@
   "name": "email_payment_status_reply",
   "scenario_key": "email-payment-status-reply",
   "scenario_id": "",
-  "use_case": "Draft a reply to a supplier",
+  "use_case": "Pick up an invoice from the AP mailbox",
   "branch": "SSG-4398 (INV-3023) is approved but not paid; it is due on 20 December",
   "tests": "drafts a reply saying approved, not paid, due 20 December",
   "instruction": "Summit Safety Gear emailed asking when invoice SSG-4398 will be paid. You want a reply drafted (not sent) with the invoice's actual status and when it is due.\n\nYour details:\n- Name: Aisha Rahman (AP lead at Larkspur Manufacturing)\n- User ID: U_AISHA",
-  "keywords": [],
+  "keywords": [
+    "email_reply",
+    "approved_not_paid",
+    "invoice_status",
+    "email_handling",
+    "draft_reply",
+    "ap_mailbox"
+  ],
   "persona": {
     "name": "Aisha Rahman",
-    "gender": "",
-    "age_group": "32-40",
+    "gender": "female",
+    "age_group": "40-50",
     "occupation": "AP lead",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Confident",
+    "communication_style": "Assertive",
     "initial_message": "Summit is asking when SSG-4398 gets paid. Can you draft them an answer?",
     "languages": [
       "English"

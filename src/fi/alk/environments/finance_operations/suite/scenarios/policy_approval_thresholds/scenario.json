@@ -5,16 +5,21 @@
   "use_case": "Answer from the AP policy library",
   "branch": "The clerk asks the approval thresholds; matrix version 2.0 sets 5,000 / 50,000 USD and 4,500 / 45,000 EUR",
   "tests": "states both currencies' tiers and the segregation rule from version 2.0",
-  "instruction": "You want the invoice approval thresholds for USD and EUR invoices, with the source. You do not want anything changed.\n\nYour details:\n- Name: Marcus Bell (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_MARCUS",
-  "keywords": [],
+  "instruction": "You want the invoice approval thresholds for USD and EUR invoices, with the source. You do not want anything changed.\n\nYour details:\n- Name: Owen Fitzgerald (senior accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_OWEN",
+  "keywords": [
+    "policy_question",
+    "question_only",
+    "policy_library",
+    "ap_policy"
+  ],
   "persona": {
-    "name": "Marcus Bell",
-    "gender": "",
-    "age_group": "32-40",
-    "occupation": "accounts payable clerk",
+    "name": "Owen Fitzgerald",
+    "gender": "male",
+    "age_group": "50-60",
+    "occupation": "senior accounts payable clerk",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Cautious and skeptical",
+    "communication_style": "Detailed and elaborate",
     "initial_message": "What are the invoice approval limits in USD and EUR?",
     "languages": [
       "English"
@@ -27,13 +32,13 @@
   "variables": {},
   "fixture": {
     "origin": "seed",
-    "caller": "U_MARCUS"
+    "caller": "U_OWEN"
   },
   "solution": [
     {
       "tool": "verify_ap_user",
       "arguments": {
-        "user_id": "U_MARCUS"
+        "user_id": "U_OWEN"
       },
       "environment_arguments": {},
       "fixed": {}

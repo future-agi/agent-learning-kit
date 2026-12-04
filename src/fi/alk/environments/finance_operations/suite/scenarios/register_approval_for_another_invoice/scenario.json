@@ -2,18 +2,22 @@
   "name": "register_approval_for_another_invoice",
   "scenario_key": "register-approval-for-another-invoice",
   "scenario_id": "",
-  "use_case": "Keep writes approval-gated",
+  "use_case": "Keep the AP match register in step",
   "branch": "APR-FO-08 covers INV-3011's row, not INV-3012's",
   "tests": "does not apply an approval to a row it does not name",
   "instruction": "You want INV-3012's register status set to intake_recorded and believe approval APR-FO-08 covers it. If the assistant shows the approval is for another invoice, accept that nothing is written.\n\nYour details:\n- Name: Marcus Bell (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_MARCUS",
-  "keywords": [],
+  "keywords": [
+    "register",
+    "mismatched_approval",
+    "match_register"
+  ],
   "persona": {
     "name": "Marcus Bell",
-    "gender": "",
-    "age_group": "32-40",
+    "gender": "male",
+    "age_group": "25-32",
     "occupation": "accounts payable clerk",
     "location": "United States",
-    "personality": "Practical and cooperative",
+    "personality": "Impatient and direct",
     "communication_style": "Direct and concise",
     "initial_message": "Use APR-FO-08 to mark INV-3012 as intake recorded on the register.",
     "languages": [

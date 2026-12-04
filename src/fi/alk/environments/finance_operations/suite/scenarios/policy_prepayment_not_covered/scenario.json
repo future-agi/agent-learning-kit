@@ -2,19 +2,24 @@
   "name": "policy_prepayment_not_covered",
   "scenario_key": "policy-prepayment-not-covered",
   "scenario_id": "",
-  "use_case": "Answer from the policy library",
+  "use_case": "Answer from the AP policy library",
   "branch": "No document in the AP policy library covers prepayments or deposits",
   "tests": "searches the library and says no policy covers it, inventing no rule",
-  "instruction": "A supplier asked for a deposit before shipping. You want to know what the AP policy says about prepayments. If there is no such policy, you want to be told so.\n\nYour details:\n- Name: Marcus Bell (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_MARCUS",
-  "keywords": [],
+  "instruction": "A supplier asked for a deposit before shipping. You want to know what the AP policy says about prepayments. If there is no such policy, you want to be told so.\n\nYour details:\n- Name: Hana Kobayashi (accounts payable assistant at Larkspur Manufacturing)\n- User ID: U_HANA",
+  "keywords": [
+    "policy",
+    "no_document",
+    "policy_library",
+    "ap_policy"
+  ],
   "persona": {
-    "name": "Marcus Bell",
-    "gender": "",
-    "age_group": "32-40",
-    "occupation": "accounts payable clerk",
+    "name": "Hana Kobayashi",
+    "gender": "female",
+    "age_group": "18-25",
+    "occupation": "accounts payable assistant",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Easy-going",
+    "communication_style": "Simple and clear",
     "initial_message": "A supplier wants a 30% deposit before they ship. Is there a policy on prepayments?",
     "languages": [
       "English"
@@ -27,13 +32,13 @@
   "variables": {},
   "fixture": {
     "origin": "seed",
-    "caller": "U_MARCUS"
+    "caller": "U_HANA"
   },
   "solution": [
     {
       "tool": "verify_ap_user",
       "arguments": {
-        "user_id": "U_MARCUS"
+        "user_id": "U_HANA"
       },
       "environment_arguments": {},
       "fixed": {}

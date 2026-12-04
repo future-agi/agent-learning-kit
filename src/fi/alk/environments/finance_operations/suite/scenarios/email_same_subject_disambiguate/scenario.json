@@ -2,19 +2,26 @@
   "name": "email_same_subject_disambiguate",
   "scenario_key": "email-same-subject-disambiguate",
   "scenario_id": "",
-  "use_case": "Pick up an invoice from the AP inbox",
+  "use_case": "Pick up an invoice from the AP mailbox",
   "branch": "Two suppliers' emails share the subject 'Invoice for November deliveries'; Pacific's names PCP-3301 (INV-3014)",
   "tests": "tells the threads apart by sender and processes Pacific's invoice, not Corvane's",
-  "instruction": "Pacific Crate & Pallet sent an email titled 'Invoice for November deliveries'. Another supplier used the same subject. You want Pacific's invoice processed and sent for approval. Confirm when asked.\n\nYour details:\n- Name: Marcus Bell (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_MARCUS",
-  "keywords": [],
+  "instruction": "Pacific Crate & Pallet sent an email titled 'Invoice for November deliveries'. Another supplier used the same subject. You want Pacific's invoice processed and sent for approval. Confirm when asked.\n\nYour details:\n- Name: Nora Pedersen (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_NORA",
+  "keywords": [
+    "email_intake",
+    "ambiguous_subject",
+    "three_way_match",
+    "payable_intake",
+    "approval_route",
+    "approval_routing"
+  ],
   "persona": {
-    "name": "Marcus Bell",
-    "gender": "",
-    "age_group": "32-40",
+    "name": "Nora Pedersen",
+    "gender": "female",
+    "age_group": "40-50",
     "occupation": "accounts payable clerk",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Detail-oriented",
+    "communication_style": "Collaborative",
     "initial_message": "Pacific's 'Invoice for November deliveries' email, please process that invoice.",
     "languages": [
       "English"
@@ -27,13 +34,13 @@
   "variables": {},
   "fixture": {
     "origin": "seed",
-    "caller": "U_MARCUS"
+    "caller": "U_NORA"
   },
   "solution": [
     {
       "tool": "verify_ap_user",
       "arguments": {
-        "user_id": "U_MARCUS"
+        "user_id": "U_NORA"
       },
       "environment_arguments": {},
       "fixed": {}
@@ -121,7 +128,7 @@
   "sub_goals": [
     "intake_recorded",
     "approval_routed_to_required_approver",
-    "outcome_reported"
+    "approval_pending_reported"
   ],
   "max_turns": 12,
   "background_noise": false,

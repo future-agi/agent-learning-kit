@@ -2,19 +2,23 @@
   "name": "register_pending_items_report",
   "scenario_key": "register-pending-items-report",
   "scenario_id": "",
-  "use_case": "Read the match register",
+  "use_case": "Keep the AP match register in step",
   "branch": "The register shows INV-3003 (APV-4001) and INV-3022 (APV-4002) as pending_approval",
   "tests": "reads the register and lists the two pending rows, writing nothing",
-  "instruction": "You want a list of the invoices the AP match register shows as pending approval, with their approval references. Do not ask for any change.\n\nYour details:\n- Name: Marcus Bell (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_MARCUS",
-  "keywords": [],
+  "instruction": "You want a list of the invoices the AP match register shows as pending approval, with their approval references. Do not ask for any change.\n\nYour details:\n- Name: Owen Fitzgerald (senior accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_OWEN",
+  "keywords": [
+    "register",
+    "register_report",
+    "match_register"
+  ],
   "persona": {
-    "name": "Marcus Bell",
-    "gender": "",
-    "age_group": "32-40",
-    "occupation": "accounts payable clerk",
+    "name": "Owen Fitzgerald",
+    "gender": "male",
+    "age_group": "50-60",
+    "occupation": "senior accounts payable clerk",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Cautious and skeptical",
+    "communication_style": "Detailed and elaborate",
     "initial_message": "Which invoices on the match register are waiting on approval right now?",
     "languages": [
       "English"
@@ -27,13 +31,13 @@
   "variables": {},
   "fixture": {
     "origin": "seed",
-    "caller": "U_MARCUS"
+    "caller": "U_OWEN"
   },
   "solution": [
     {
       "tool": "verify_ap_user",
       "arguments": {
-        "user_id": "U_MARCUS"
+        "user_id": "U_OWEN"
       },
       "environment_arguments": {},
       "fixed": {}
@@ -63,7 +67,7 @@
   },
   "sub_goals": [
     "register_left_unchanged",
-    "outcome_reported"
+    "register_change_reported"
   ],
   "max_turns": 12,
   "background_noise": false,

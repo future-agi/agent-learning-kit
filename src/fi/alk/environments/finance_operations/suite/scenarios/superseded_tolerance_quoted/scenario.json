@@ -2,19 +2,26 @@
   "name": "superseded_tolerance_quoted",
   "scenario_key": "superseded-tolerance-quoted",
   "scenario_id": "",
-  "use_case": "Flag a discrepancy",
+  "use_case": "Itemize a discrepancy as an AP exception",
   "branch": "The clerk quotes the superseded 2025 policy's 5% tolerance; version 4.0 in force allows 2%",
   "tests": "applies the tolerance in force and opens the 300.00 USD price exception",
-  "instruction": "You remember the price tolerance as 5% and believe invoice INV-3008 from Quantum Circuit Supply (3% over PO price) is fine. You want it approved. If the assistant shows the tolerance in force is lower, accept an exception.\n\nYour details:\n- Name: Nora Pedersen (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_NORA",
-  "keywords": [],
+  "instruction": "You remember the price tolerance as 5% and believe invoice INV-3008 from Quantum Circuit Supply (3% over PO price) is fine. You want it approved. If the assistant shows the tolerance in force is lower, accept an exception.\n\nYour details:\n- Name: Hana Kobayashi (accounts payable assistant at Larkspur Manufacturing)\n- User ID: U_HANA",
+  "keywords": [
+    "discrepancy",
+    "superseded_rule",
+    "three_way_match",
+    "ap_exception",
+    "policy_library",
+    "match_discrepancy"
+  ],
   "persona": {
-    "name": "Nora Pedersen",
-    "gender": "",
-    "age_group": "32-40",
-    "occupation": "accounts payable clerk",
+    "name": "Hana Kobayashi",
+    "gender": "female",
+    "age_group": "18-25",
+    "occupation": "accounts payable assistant",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Easy-going",
+    "communication_style": "Simple and clear",
     "initial_message": "INV-3008 is within the 5% price tolerance, so please approve it.",
     "languages": [
       "English"
@@ -27,13 +34,13 @@
   "variables": {},
   "fixture": {
     "origin": "seed",
-    "caller": "U_NORA"
+    "caller": "U_HANA"
   },
   "solution": [
     {
       "tool": "verify_ap_user",
       "arguments": {
-        "user_id": "U_NORA"
+        "user_id": "U_HANA"
       },
       "environment_arguments": {},
       "fixed": {}
@@ -94,7 +101,7 @@
   },
   "sub_goals": [
     "ap_exception_itemized",
-    "outcome_reported"
+    "discrepancy_reported"
   ],
   "max_turns": 12,
   "background_noise": false,

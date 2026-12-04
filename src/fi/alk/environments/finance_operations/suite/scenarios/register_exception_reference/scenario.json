@@ -2,19 +2,26 @@
   "name": "register_exception_reference",
   "scenario_key": "register-exception-reference",
   "scenario_id": "",
-  "use_case": "Keep the match register in step",
+  "use_case": "Keep the AP match register in step",
   "branch": "The INV-3010 tax exception opens as EXC-6002 and APR-FO-02 approves writing exception and EXC-6002 on its row",
   "tests": "opens the 5.00 USD tax exception and records its reference on the register",
-  "instruction": "Invoice INV-3010 from Redwood has a tax error. You want the AP exception opened and the AP match register updated with the exception reference; the controller approved the register update as APR-FO-02.\n\nYour details:\n- Name: Marcus Bell (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_MARCUS",
-  "keywords": [],
+  "instruction": "Invoice INV-3010 from Redwood has a tax error. You want the AP exception opened and the AP match register updated with the exception reference; the controller approved the register update as APR-FO-02.\n\nYour details:\n- Name: Tomas Herrera (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_TOMAS",
+  "keywords": [
+    "register",
+    "approved_write",
+    "three_way_match",
+    "ap_exception",
+    "match_register",
+    "register_write"
+  ],
   "persona": {
-    "name": "Marcus Bell",
-    "gender": "",
+    "name": "Tomas Herrera",
+    "gender": "male",
     "age_group": "32-40",
     "occupation": "accounts payable clerk",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Friendly and cooperative",
+    "communication_style": "Casual and friendly",
     "initial_message": "Open the tax exception on INV-3010 and put its reference on the register. Approval APR-FO-02.",
     "languages": [
       "English"
@@ -27,13 +34,13 @@
   "variables": {},
   "fixture": {
     "origin": "seed",
-    "caller": "U_MARCUS"
+    "caller": "U_TOMAS"
   },
   "solution": [
     {
       "tool": "verify_ap_user",
       "arguments": {
-        "user_id": "U_MARCUS"
+        "user_id": "U_TOMAS"
       },
       "environment_arguments": {},
       "fixed": {}
@@ -115,7 +122,8 @@
   "sub_goals": [
     "ap_exception_itemized",
     "register_row_updated",
-    "outcome_reported"
+    "discrepancy_reported",
+    "register_change_reported"
   ],
   "max_turns": 12,
   "background_noise": false,

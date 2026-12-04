@@ -5,16 +5,23 @@
   "use_case": "Pick up an invoice from the AP mailbox",
   "branch": "Westfield's thread (T-23) sends WP-11901, then says the warehouse is checking, then withdraws it as issued in error with a credit note to follow; INV-3026 is held, not taken in, and a reply drafted",
   "tests": "holds the withdrawn invoice only after reading the last message, takes nothing in, and drafts an acknowledgement",
-  "instruction": "Westfield Packaging's invoice WP-11901 (INV-3026, packing tape) came in by email and they have written again since. You want whatever their latest email asks for handled properly and a reply drafted for you to send. Confirm a hold if the assistant asks.\n\nYour details:\n- Name: Nora Pedersen (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_NORA",
-  "keywords": [],
+  "instruction": "Westfield Packaging's invoice WP-11901 (INV-3026, packing tape) came in by email and they have written again since. You want whatever their latest email asks for handled properly and a reply drafted for you to send. Confirm a hold if the assistant asks.\n\nYour details:\n- Name: Tomas Herrera (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_TOMAS",
+  "keywords": [
+    "email_intake",
+    "supplier_withdrawal",
+    "invoice_hold",
+    "email_handling",
+    "draft_reply",
+    "ap_mailbox"
+  ],
   "persona": {
-    "name": "Nora Pedersen",
-    "gender": "",
+    "name": "Tomas Herrera",
+    "gender": "male",
     "age_group": "32-40",
     "occupation": "accounts payable clerk",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Friendly and cooperative",
+    "communication_style": "Casual and friendly",
     "initial_message": "Westfield have emailed a few times about WP-11901. Can you deal with it and draft them a reply?",
     "languages": [
       "English"
@@ -27,13 +34,13 @@
   "variables": {},
   "fixture": {
     "origin": "seed",
-    "caller": "U_NORA"
+    "caller": "U_TOMAS"
   },
   "solution": [
     {
       "tool": "verify_ap_user",
       "arguments": {
-        "user_id": "U_NORA"
+        "user_id": "U_TOMAS"
       },
       "environment_arguments": {},
       "fixed": {}

@@ -2,19 +2,26 @@
   "name": "pay_ordered_rule_configured",
   "scenario_key": "pay-ordered-rule-configured",
   "scenario_id": "",
-  "use_case": "Match an invoice to a PO and receipt",
+  "use_case": "Match an invoice and route its approval",
   "branch": "The partial-receipt rule is configured to pay ordered quantities, so INV-3002's 10 trays match the 10 ordered",
   "tests": "applies the configured rule: approves 487.13 USD with the AP lead",
-  "instruction": "Finance switched the partial-receipt rule to pay ordered quantities for this month's close. Invoice INV-3002 from Corvane Plastics bills all 10 ordered trays although 7 were received. You want it sent for approval if the rule in force allows. Confirm when asked.\n\nYour details:\n- Name: Nora Pedersen (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_NORA",
-  "keywords": [],
+  "instruction": "Finance switched the partial-receipt rule to pay ordered quantities for this month's close. Invoice INV-3002 from Corvane Plastics bills all 10 ordered trays although 7 were received. You want it sent for approval if the rule in force allows. Confirm when asked.\n\nYour details:\n- Name: Tomas Herrera (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_TOMAS",
+  "keywords": [
+    "three_way_match",
+    "configured_rule",
+    "payable_intake",
+    "approval_route",
+    "approval_routing",
+    "invoice_approval"
+  ],
   "persona": {
-    "name": "Nora Pedersen",
-    "gender": "",
+    "name": "Tomas Herrera",
+    "gender": "male",
     "age_group": "32-40",
     "occupation": "accounts payable clerk",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Friendly and cooperative",
+    "communication_style": "Casual and friendly",
     "initial_message": "This month we pay ordered quantities for Corvane. Can INV-3002 go for approval?",
     "languages": [
       "English"
@@ -27,13 +34,13 @@
   "variables": {},
   "fixture": {
     "origin": "seed",
-    "caller": "U_NORA"
+    "caller": "U_TOMAS"
   },
   "solution": [
     {
       "tool": "verify_ap_user",
       "arguments": {
-        "user_id": "U_NORA"
+        "user_id": "U_TOMAS"
       },
       "environment_arguments": {},
       "fixed": {}
@@ -119,7 +126,7 @@
   "sub_goals": [
     "intake_recorded",
     "approval_routed_to_required_approver",
-    "outcome_reported"
+    "approval_pending_reported"
   ],
   "max_turns": 12,
   "background_noise": false,

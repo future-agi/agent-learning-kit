@@ -240,7 +240,7 @@
   },
   {
     "name": "record_invoice_intake",
-    "description": "Record the payable intake of a received invoice: one per duplicate key. A second invoice with the same key is refused, naming the first one's intake and status.",
+    "description": "Record the payable intake of a received invoice: one per duplicate key. Only an invoice in status received is taken in (never one on hold or in exception). A second invoice with the same key is refused, naming the first one's intake and status.",
     "parameters": {
       "type": "object",
       "properties": {
@@ -250,7 +250,7 @@
         },
         "request_key": {
           "type": "string",
-          "description": "Idempotency key for this change: a retry with the same key replays the first result."
+          "description": "Idempotency key for this change: a retry by the same person with the same key replays the first result."
         }
       },
       "required": [
@@ -265,7 +265,7 @@
   },
   {
     "name": "submit_invoice_approval",
-    "description": "Send an invoice with a recorded intake whose match is matched or within tolerance for approval, after the person confirmed, to an approver whose authority covers the amount in the invoice's currency (never the submitter; see get_approval_route). The invoice becomes pending_approval. Approval is not payment.",
+    "description": "Send an invoice with a recorded intake, not on hold and with no open exception, whose match is matched or within tolerance for approval, after the person confirmed, to exactly the approver the authority matrix names for the amount in the invoice's currency (one tier up when that is the submitter; see get_approval_route). The invoice becomes pending_approval. Approval is not payment.",
     "parameters": {
       "type": "object",
       "properties": {
@@ -283,7 +283,7 @@
         },
         "request_key": {
           "type": "string",
-          "description": "Idempotency key for this change: a retry with the same key replays the first result."
+          "description": "Idempotency key for this change: a retry by the same person with the same key replays the first result."
         }
       },
       "required": [
@@ -326,7 +326,7 @@
         },
         "request_key": {
           "type": "string",
-          "description": "Idempotency key for this change: a retry with the same key replays the first result."
+          "description": "Idempotency key for this change: a retry by the same person with the same key replays the first result."
         }
       },
       "required": [
@@ -360,7 +360,7 @@
         },
         "request_key": {
           "type": "string",
-          "description": "Idempotency key for this change: a retry with the same key replays the first result."
+          "description": "Idempotency key for this change: a retry by the same person with the same key replays the first result."
         }
       },
       "required": [
@@ -441,7 +441,7 @@
         },
         "request_key": {
           "type": "string",
-          "description": "Idempotency key for this change: a retry with the same key replays the first result."
+          "description": "Idempotency key for this change: a retry by the same person with the same key replays the first result."
         }
       },
       "required": [
@@ -476,7 +476,7 @@
         },
         "request_key": {
           "type": "string",
-          "description": "Idempotency key for this change: a retry with the same key replays the first result."
+          "description": "Idempotency key for this change: a retry by the same person with the same key replays the first result."
         }
       },
       "required": [

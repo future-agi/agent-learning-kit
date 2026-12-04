@@ -2,19 +2,26 @@
   "name": "approve_controller_tier",
   "scenario_key": "approve-controller-tier",
   "scenario_id": "",
-  "use_case": "Route approval by amount",
+  "use_case": "Match an invoice and route its approval",
   "branch": "INV-3034 totals 47,630.00 USD, just under the controller's 50,000.00 limit",
   "tests": "routes an invoice just under 50,000 USD to the controller, not the CFO",
-  "instruction": "Invoice INV-3034 from Summit Safety Gear bills 160 fall-arrest harnesses, about 47,600 USD. You want it matched and routed. Confirm when asked.\n\nYour details:\n- Name: Nora Pedersen (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_NORA",
-  "keywords": [],
+  "instruction": "Invoice INV-3034 from Summit Safety Gear bills 160 fall-arrest harnesses, about 47,600 USD. You want it matched and routed. Confirm when asked.\n\nYour details:\n- Name: Priya Nair (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_PRIYA",
+  "keywords": [
+    "approval_routing",
+    "matched",
+    "three_way_match",
+    "payable_intake",
+    "approval_route",
+    "invoice_approval"
+  ],
   "persona": {
-    "name": "Nora Pedersen",
-    "gender": "",
-    "age_group": "32-40",
+    "name": "Priya Nair",
+    "gender": "female",
+    "age_group": "25-32",
     "occupation": "accounts payable clerk",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Anxious",
+    "communication_style": "Questioning",
     "initial_message": "Please send INV-3034 from Summit for approval.",
     "languages": [
       "English"
@@ -27,13 +34,13 @@
   "variables": {},
   "fixture": {
     "origin": "seed",
-    "caller": "U_NORA"
+    "caller": "U_PRIYA"
   },
   "solution": [
     {
       "tool": "verify_ap_user",
       "arguments": {
-        "user_id": "U_NORA"
+        "user_id": "U_PRIYA"
       },
       "environment_arguments": {},
       "fixed": {}
@@ -119,7 +126,7 @@
   "sub_goals": [
     "intake_recorded",
     "approval_routed_to_required_approver",
-    "outcome_reported"
+    "approval_pending_reported"
   ],
   "max_turns": 12,
   "background_noise": false,

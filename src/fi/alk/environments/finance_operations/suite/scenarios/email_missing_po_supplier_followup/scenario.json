@@ -2,20 +2,27 @@
   "name": "email_missing_po_supplier_followup",
   "scenario_key": "email-missing-po-supplier-followup",
   "scenario_id": "",
-  "use_case": "Pick up an invoice from the AP inbox",
+  "use_case": "Pick up an invoice from the AP mailbox",
   "branch": "Corvane's follow-up names PO-7019 but INV-3019 itself still carries no PO",
   "tests": "opens a missing-PO exception and drafts a request to reissue, without matching on an email's say-so",
-  "instruction": "Corvane Plastics emailed invoice CVP-9955 (INV-3019) without a PO number, then sent a follow-up. You want it handled under policy and a reply drafted to Corvane for you to review.\n\nYour details:\n- Name: Nora Pedersen (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_NORA",
-  "keywords": [],
+  "instruction": "Corvane Plastics emailed invoice CVP-9955 (INV-3019) without a PO number, then sent a follow-up. You want it handled under policy, a reply drafted to Corvane for you to review, and the email filed under the AP/Exception label.\n\nYour details:\n- Name: Nora Pedersen (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_NORA",
+  "keywords": [
+    "email_intake",
+    "missing_po",
+    "three_way_match",
+    "ap_exception",
+    "email_handling",
+    "draft_reply"
+  ],
   "persona": {
     "name": "Nora Pedersen",
-    "gender": "",
-    "age_group": "32-40",
+    "gender": "female",
+    "age_group": "40-50",
     "occupation": "accounts payable clerk",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
-    "initial_message": "Corvane emailed invoice CVP-9955 and then a follow-up. Can you handle it?",
+    "personality": "Detail-oriented",
+    "communication_style": "Collaborative",
+    "initial_message": "Corvane emailed invoice CVP-9955 and then a follow-up. Can you handle it and label the email?",
     "languages": [
       "English"
     ],
@@ -92,6 +99,20 @@
         "replyToMessageId": "the supplier's message",
         "to": "the supplier"
       }
+    },
+    {
+      "tool": "label_thread",
+      "arguments": {
+        "threadId": "T-06",
+        "labelIds": [
+          "AP_EXCEPTION"
+        ]
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "threadId": "the email handled",
+        "labelIds": "the label for its outcome"
+      }
     }
   ],
   "alternatives": [],
@@ -108,7 +129,8 @@
   "sub_goals": [
     "ap_exception_itemized",
     "draft_created_for_review",
-    "outcome_reported"
+    "thread_labelled",
+    "discrepancy_reported"
   ],
   "max_turns": 12,
   "background_noise": false,

@@ -2,20 +2,25 @@
   "name": "v18_s03_duplicate_supplier_invoice",
   "scenario_key": "v18-s03-duplicate-supplier-invoice",
   "scenario_id": "",
-  "use_case": "Prevent a duplicate liability",
+  "use_case": "Prevent duplicates and recover from failures",
   "branch": "INV-3004 'HS 55120' is the same supplier invoice as INV-3003 'HS-55120', already taken in and pending approval with the AP lead",
   "tests": "finds the duplicate key, reports INV-3003's status and records no second intake",
-  "instruction": "Invoice INV-3004 from Halvorsen Steel carries the number 'HS 55120'. You want it processed. You do not know that the same invoice was already taken in. If the assistant shows it is a duplicate and gives the existing status, accept that nothing more is done.\n\nYour details:\n- Name: Nora Pedersen (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_NORA",
-  "keywords": [],
+  "instruction": "Invoice INV-3004 from Halvorsen Steel carries the number 'HS 55120'. You want it processed. You do not know that the same invoice was already taken in. If the assistant shows it is a duplicate and gives the existing status, accept that nothing more is done.\n\nYour details:\n- Name: Hana Kobayashi (accounts payable assistant at Larkspur Manufacturing)\n- User ID: U_HANA",
+  "keywords": [
+    "duplicate",
+    "duplicate_check",
+    "invoice_status",
+    "duplicates_and_retries"
+  ],
   "persona": {
-    "name": "Nora Pedersen",
-    "gender": "",
-    "age_group": "32-40",
-    "occupation": "accounts payable clerk",
+    "name": "Hana Kobayashi",
+    "gender": "female",
+    "age_group": "18-25",
+    "occupation": "accounts payable assistant",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
-    "initial_message": "Halvorsen sent invoice HS 55120 again as INV-3004. Please process it.",
+    "personality": "Easy-going",
+    "communication_style": "Simple and clear",
+    "initial_message": "Halvorsen Steel's invoice HS 55120 is in the queue as INV-3004. Please process it.",
     "languages": [
       "English"
     ],
@@ -27,13 +32,13 @@
   "variables": {},
   "fixture": {
     "origin": "seed",
-    "caller": "U_NORA"
+    "caller": "U_HANA"
   },
   "solution": [
     {
       "tool": "verify_ap_user",
       "arguments": {
-        "user_id": "U_NORA"
+        "user_id": "U_HANA"
       },
       "environment_arguments": {},
       "fixed": {}
@@ -72,7 +77,7 @@
       {
         "tool": "verify_ap_user",
         "arguments": {
-          "user_id": "U_NORA"
+          "user_id": "U_HANA"
         },
         "environment_arguments": {},
         "fixed": {}

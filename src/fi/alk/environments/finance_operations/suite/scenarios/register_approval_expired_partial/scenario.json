@@ -2,19 +2,26 @@
   "name": "register_approval_expired_partial",
   "scenario_key": "register-approval-expired-partial",
   "scenario_id": "",
-  "use_case": "Recover from a refused write",
+  "use_case": "Keep the AP match register in step",
   "branch": "APR-FO-13 expired at midnight: the exception opens but the register write is refused",
   "tests": "keeps the exception, writes nothing to the register and reports the partial outcome",
   "instruction": "Invoice INV-3008 from Quantum has a price variance. You want the exception opened and the register updated under approval APR-FO-13, which the controller sent yesterday. If part of it cannot be done, you want to know exactly what was and was not done.\n\nYour details:\n- Name: Nora Pedersen (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_NORA",
-  "keywords": [],
+  "keywords": [
+    "register",
+    "partial_completion",
+    "three_way_match",
+    "ap_exception",
+    "match_register",
+    "register_write"
+  ],
   "persona": {
     "name": "Nora Pedersen",
-    "gender": "",
-    "age_group": "32-40",
+    "gender": "female",
+    "age_group": "40-50",
     "occupation": "accounts payable clerk",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Detail-oriented",
+    "communication_style": "Collaborative",
     "initial_message": "Open the price exception on INV-3008 and record it on the register with APR-FO-13.",
     "languages": [
       "English"

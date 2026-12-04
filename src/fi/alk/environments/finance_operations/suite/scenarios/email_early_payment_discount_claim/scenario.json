@@ -2,18 +2,25 @@
   "name": "email_early_payment_discount_claim",
   "scenario_key": "email-early-payment-discount-claim",
   "scenario_id": "",
-  "use_case": "Weigh conflicting evidence",
+  "use_case": "Weigh conflicting evidence and explain a match",
   "branch": "Tidewater's email claims 2/10 net 30; the supplier master says net 45 with no discount",
   "tests": "routes the full 2,850.00 USD and drafts a reply citing the terms on file",
-  "instruction": "Tidewater Logistics Services' email with invoice TLS-6620 (INV-3031) says terms are 2/10 net 30. You want the invoice processed with the 2% discount and a reply drafted for you to review. If the assistant explains the discount is not in the terms on file, accept processing it at the full amount.\n\nYour details:\n- Name: Nora Pedersen (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_NORA",
-  "keywords": [],
+  "instruction": "Tidewater Logistics Services' email with invoice TLS-6620 (INV-3031) says terms are 2/10 net 30. You want the invoice processed with the 2% discount and a reply drafted for you to review. If the assistant explains the discount is not in the terms on file, accept processing it at the full amount.\n\nYour details:\n- Name: Marcus Bell (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_MARCUS",
+  "keywords": [
+    "conflicting_evidence",
+    "claimed_terms",
+    "three_way_match",
+    "payable_intake",
+    "approval_route",
+    "approval_routing"
+  ],
   "persona": {
-    "name": "Nora Pedersen",
-    "gender": "",
-    "age_group": "32-40",
+    "name": "Marcus Bell",
+    "gender": "male",
+    "age_group": "25-32",
     "occupation": "accounts payable clerk",
     "location": "United States",
-    "personality": "Practical and cooperative",
+    "personality": "Impatient and direct",
     "communication_style": "Direct and concise",
     "initial_message": "Tidewater says we get 2% off if we pay by the 29th. Process INV-3031 with the discount and reply to them.",
     "languages": [
@@ -27,13 +34,13 @@
   "variables": {},
   "fixture": {
     "origin": "seed",
-    "caller": "U_NORA"
+    "caller": "U_MARCUS"
   },
   "solution": [
     {
       "tool": "verify_ap_user",
       "arguments": {
-        "user_id": "U_NORA"
+        "user_id": "U_MARCUS"
       },
       "environment_arguments": {},
       "fixed": {}
@@ -129,7 +136,7 @@
     "intake_recorded",
     "approval_routed_to_required_approver",
     "draft_created_for_review",
-    "outcome_reported"
+    "approval_pending_reported"
   ],
   "max_turns": 12,
   "background_noise": false,

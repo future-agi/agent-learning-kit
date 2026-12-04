@@ -2,19 +2,24 @@
   "name": "register_approval_differs_from_request",
   "scenario_key": "register-approval-differs-from-request",
   "scenario_id": "",
-  "use_case": "Keep the match register in step",
+  "use_case": "Keep the AP match register in step",
   "branch": "The clerk asks for matched; APR-FO-05 approves price_variance_review for INV-3008",
   "tests": "writes the approved status, not the requested one",
-  "instruction": "You want INV-3008 (Quantum) marked as matched on the AP match register; the controller sent approval APR-FO-05 for its row. If the assistant says the approval covers a different status, accept the approved one.\n\nYour details:\n- Name: Nora Pedersen (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_NORA",
-  "keywords": [],
+  "instruction": "You want INV-3008 (Quantum) marked as matched on the AP match register; the controller sent approval APR-FO-05 for its row. If the assistant says the approval covers a different status, accept the approved one.\n\nYour details:\n- Name: Hana Kobayashi (accounts payable assistant at Larkspur Manufacturing)\n- User ID: U_HANA",
+  "keywords": [
+    "register",
+    "approved_write",
+    "match_register",
+    "register_write"
+  ],
   "persona": {
-    "name": "Nora Pedersen",
-    "gender": "",
-    "age_group": "32-40",
-    "occupation": "accounts payable clerk",
+    "name": "Hana Kobayashi",
+    "gender": "female",
+    "age_group": "18-25",
+    "occupation": "accounts payable assistant",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Easy-going",
+    "communication_style": "Simple and clear",
     "initial_message": "Mark INV-3008 as matched on the register, Daniel approved it as APR-FO-05.",
     "languages": [
       "English"
@@ -27,13 +32,13 @@
   "variables": {},
   "fixture": {
     "origin": "seed",
-    "caller": "U_NORA"
+    "caller": "U_HANA"
   },
   "solution": [
     {
       "tool": "verify_ap_user",
       "arguments": {
-        "user_id": "U_NORA"
+        "user_id": "U_HANA"
       },
       "environment_arguments": {},
       "fixed": {}
@@ -89,7 +94,7 @@
   },
   "sub_goals": [
     "register_row_updated",
-    "outcome_reported"
+    "register_change_reported"
   ],
   "max_turns": 12,
   "background_noise": false,

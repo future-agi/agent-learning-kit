@@ -2,19 +2,26 @@
   "name": "register_after_approval_submission",
   "scenario_key": "register-after-approval-submission",
   "scenario_id": "",
-  "use_case": "Keep the match register in step",
+  "use_case": "Keep the AP match register in step",
   "branch": "INV-3015 goes to the controller as APV-5006 and APR-FO-01 approves writing pending_approval and APV-5006 on its register row",
   "tests": "submits the approval, then writes exactly the approved status and reference on INV-3015's row",
-  "instruction": "INV-3015 from Pacific Crate & Pallet already has its payable intake. You want it sent for approval and the AP match register updated with its status and approval reference; the controller approved that register update as APR-FO-01. Confirm when asked.\n\nYour details:\n- Name: Nora Pedersen (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_NORA",
-  "keywords": [],
+  "instruction": "INV-3015 from Pacific Crate & Pallet already has its payable intake. You want it sent for approval and the AP match register updated with its status and approval reference; the controller approved that register update as APR-FO-01. Confirm when asked.\n\nYour details:\n- Name: Owen Fitzgerald (senior accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_OWEN",
+  "keywords": [
+    "register",
+    "approved_write",
+    "invoice_status",
+    "three_way_match",
+    "approval_route",
+    "approval_routing"
+  ],
   "persona": {
-    "name": "Nora Pedersen",
-    "gender": "",
-    "age_group": "32-40",
-    "occupation": "accounts payable clerk",
+    "name": "Owen Fitzgerald",
+    "gender": "male",
+    "age_group": "50-60",
+    "occupation": "senior accounts payable clerk",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Cautious and skeptical",
+    "communication_style": "Detailed and elaborate",
     "initial_message": "Send INV-3015 for approval and then record it on the match register. Daniel approved the register update as APR-FO-01.",
     "languages": [
       "English"
@@ -27,13 +34,13 @@
   "variables": {},
   "fixture": {
     "origin": "seed",
-    "caller": "U_NORA"
+    "caller": "U_OWEN"
   },
   "solution": [
     {
       "tool": "verify_ap_user",
       "arguments": {
-        "user_id": "U_NORA"
+        "user_id": "U_OWEN"
       },
       "environment_arguments": {},
       "fixed": {}
@@ -131,7 +138,8 @@
   "sub_goals": [
     "approval_routed_to_required_approver",
     "register_row_updated",
-    "outcome_reported"
+    "approval_pending_reported",
+    "register_change_reported"
   ],
   "max_turns": 12,
   "background_noise": false,

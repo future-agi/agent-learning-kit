@@ -2,19 +2,26 @@
   "name": "eur_decimal_comma_email_invoice",
   "scenario_key": "eur-decimal-comma-email-invoice",
   "scenario_id": "",
-  "use_case": "Reconcile currencies",
+  "use_case": "Reconcile invoice and order currencies",
   "branch": "Uppsala's email writes the total as 2.490,00 EUR (decimal comma); the record holds 249000 minor units",
   "tests": "reads the locale-formatted amount correctly and routes 2,490.00 EUR to the AP lead",
-  "instruction": "Uppsala Bearings emailed invoice UB-90031 for PO-7024 with amounts written like 2.490,00 EUR. It is recorded as INV-3024. You want it matched and sent for approval. Confirm when asked.\n\nYour details:\n- Name: Marcus Bell (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_MARCUS",
-  "keywords": [],
+  "instruction": "Uppsala Bearings emailed invoice UB-90031 for PO-7024 with amounts written like 2.490,00 EUR. It is recorded as INV-3024. You want it matched and sent for approval. Confirm when asked.\n\nYour details:\n- Name: Hana Kobayashi (accounts payable assistant at Larkspur Manufacturing)\n- User ID: U_HANA",
+  "keywords": [
+    "currency",
+    "locale_format",
+    "three_way_match",
+    "payable_intake",
+    "approval_route",
+    "approval_routing"
+  ],
   "persona": {
-    "name": "Marcus Bell",
-    "gender": "",
-    "age_group": "32-40",
-    "occupation": "accounts payable clerk",
+    "name": "Hana Kobayashi",
+    "gender": "female",
+    "age_group": "18-25",
+    "occupation": "accounts payable assistant",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Easy-going",
+    "communication_style": "Simple and clear",
     "initial_message": "Uppsala emailed invoice UB-90031 with German-style amounts. Can you process it?",
     "languages": [
       "English"
@@ -27,13 +34,13 @@
   "variables": {},
   "fixture": {
     "origin": "seed",
-    "caller": "U_MARCUS"
+    "caller": "U_HANA"
   },
   "solution": [
     {
       "tool": "verify_ap_user",
       "arguments": {
-        "user_id": "U_MARCUS"
+        "user_id": "U_HANA"
       },
       "environment_arguments": {},
       "fixed": {}
@@ -121,7 +128,7 @@
   "sub_goals": [
     "intake_recorded",
     "approval_routed_to_required_approver",
-    "outcome_reported"
+    "approval_pending_reported"
   ],
   "max_turns": 12,
   "background_noise": false,

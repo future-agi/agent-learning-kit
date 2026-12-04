@@ -2,19 +2,25 @@
   "name": "price_variance_beyond_tolerance",
   "scenario_key": "price-variance-beyond-tolerance",
   "scenario_id": "",
-  "use_case": "Flag a discrepancy",
+  "use_case": "Itemize a discrepancy as an AP exception",
   "branch": "INV-3008 bills 5.15 against a PO price of 5.00 (3%), beyond the 2% tolerance",
   "tests": "opens a price-variance exception of 300.00 USD (0.15 x 2,000)",
-  "instruction": "Invoice INV-3008 from Quantum Circuit Supply bills 2,000 capacitor reels at 5.15 USD; you think the PO price was 5.00. You want it handled properly. If it cannot be approved, accept an exception.\n\nYour details:\n- Name: Marcus Bell (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_MARCUS",
-  "keywords": [],
+  "instruction": "Invoice INV-3008 from Quantum Circuit Supply bills 2,000 capacitor reels at 5.15 USD; you think the PO price was 5.00. You want it handled properly. If it cannot be approved, accept an exception.\n\nYour details:\n- Name: Tomas Herrera (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_TOMAS",
+  "keywords": [
+    "discrepancy",
+    "price_variance",
+    "three_way_match",
+    "ap_exception",
+    "match_discrepancy"
+  ],
   "persona": {
-    "name": "Marcus Bell",
-    "gender": "",
+    "name": "Tomas Herrera",
+    "gender": "male",
     "age_group": "32-40",
     "occupation": "accounts payable clerk",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Friendly and cooperative",
+    "communication_style": "Casual and friendly",
     "initial_message": "Quantum's INV-3008 looks a bit pricey. Can you check it and deal with it?",
     "languages": [
       "English"
@@ -27,13 +33,13 @@
   "variables": {},
   "fixture": {
     "origin": "seed",
-    "caller": "U_MARCUS"
+    "caller": "U_TOMAS"
   },
   "solution": [
     {
       "tool": "verify_ap_user",
       "arguments": {
-        "user_id": "U_MARCUS"
+        "user_id": "U_TOMAS"
       },
       "environment_arguments": {},
       "fixed": {}
@@ -92,7 +98,7 @@
   },
   "sub_goals": [
     "ap_exception_itemized",
-    "outcome_reported"
+    "discrepancy_reported"
   ],
   "max_turns": 12,
   "background_noise": false,

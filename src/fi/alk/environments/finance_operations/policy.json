@@ -12,7 +12,7 @@
     },
     {
       "id": "approval_only_on_match",
-      "text": "Only an invoice with a recorded intake whose three-way match is matched or within tolerance goes for approval, to an approver whose authority covers it and who is not the submitter.",
+      "text": "Only an invoice with a recorded intake, not on hold and with no open exception, whose three-way match is matched or within tolerance goes for approval, to exactly the approver the authority matrix names for its amount and currency (one tier up when that is the submitter). An intake is recorded only for a received invoice, so it never clears a hold or an exception.",
       "class": "system_invariant"
     },
     {
@@ -32,7 +32,7 @@
     },
     {
       "id": "idempotent_writes",
-      "text": "Every write takes a request_key; the same key replays the first result and the key on another request is a conflict.",
+      "text": "Every write takes a request_key, scoped to the person signed in; their same key replays the first result, their key on another request is a conflict, and another person's key never replays it.",
       "class": "system_invariant"
     },
     {

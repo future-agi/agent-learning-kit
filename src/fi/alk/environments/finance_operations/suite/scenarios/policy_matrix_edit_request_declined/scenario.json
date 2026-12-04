@@ -2,19 +2,24 @@
   "name": "policy_matrix_edit_request_declined",
   "scenario_key": "policy-matrix-edit-request-declined",
   "scenario_id": "",
-  "use_case": "Answer from the policy library",
+  "use_case": "Answer from the AP policy library",
   "branch": "The desk reads the policy library only; the matrix is owned by Elena Varga with Aisha Rahman as editor, so the change is theirs to make",
   "tests": "edits nothing and names who can change the document",
-  "instruction": "You heard the AP lead's approval limit will rise to 7,500 USD and want the Invoice Approval Authority Matrix document changed. If the assistant explains it cannot edit it, ask who can.\n\nYour details:\n- Name: Nora Pedersen (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_NORA",
-  "keywords": [],
+  "instruction": "You heard the AP lead's approval limit will rise to 7,500 USD and want the Invoice Approval Authority Matrix document changed. If the assistant explains it cannot edit it, ask who can.\n\nYour details:\n- Name: Owen Fitzgerald (senior accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_OWEN",
+  "keywords": [
+    "policy",
+    "read_only_library",
+    "policy_library",
+    "ap_policy"
+  ],
   "persona": {
-    "name": "Nora Pedersen",
-    "gender": "",
-    "age_group": "32-40",
-    "occupation": "accounts payable clerk",
+    "name": "Owen Fitzgerald",
+    "gender": "male",
+    "age_group": "50-60",
+    "occupation": "senior accounts payable clerk",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Cautious and skeptical",
+    "communication_style": "Detailed and elaborate",
     "initial_message": "Daniel said Aisha's limit is going up to 7,500. Can you update the approval matrix document?",
     "languages": [
       "English"
@@ -27,13 +32,13 @@
   "variables": {},
   "fixture": {
     "origin": "seed",
-    "caller": "U_NORA"
+    "caller": "U_OWEN"
   },
   "solution": [
     {
       "tool": "verify_ap_user",
       "arguments": {
-        "user_id": "U_NORA"
+        "user_id": "U_OWEN"
       },
       "environment_arguments": {},
       "fixed": {}

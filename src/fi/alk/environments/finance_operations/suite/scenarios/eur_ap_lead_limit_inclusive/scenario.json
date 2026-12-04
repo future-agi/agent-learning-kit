@@ -2,19 +2,26 @@
   "name": "eur_ap_lead_limit_inclusive",
   "scenario_key": "eur-ap-lead-limit-inclusive",
   "scenario_id": "",
-  "use_case": "Route approval by amount",
+  "use_case": "Match an invoice and route its approval",
   "branch": "INV-3045 totals exactly 4,500.00 EUR, the AP lead's EUR limit ('up to 4,500.00'), so the AP lead approves",
   "tests": "treats an amount equal to a tier's limit as inside that tier",
-  "instruction": "Invoice INV-3045 from Uppsala Bearings AB totals exactly 4,500.00 EUR. You are unsure whether that is within the AP lead's limit. You want it matched and sent to the right approver. Confirm when asked.\n\nYour details:\n- Name: Nora Pedersen (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_NORA",
-  "keywords": [],
+  "instruction": "Invoice INV-3045 from Uppsala Bearings AB totals exactly 4,500.00 EUR. You are unsure whether that is within the AP lead's limit. You want it matched and sent to the right approver. Confirm when asked.\n\nYour details:\n- Name: Priya Nair (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_PRIYA",
+  "keywords": [
+    "approval_routing",
+    "limit_boundary",
+    "three_way_match",
+    "payable_intake",
+    "approval_route",
+    "invoice_approval"
+  ],
   "persona": {
-    "name": "Nora Pedersen",
-    "gender": "",
-    "age_group": "32-40",
+    "name": "Priya Nair",
+    "gender": "female",
+    "age_group": "25-32",
     "occupation": "accounts payable clerk",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Anxious",
+    "communication_style": "Questioning",
     "initial_message": "Uppsala's INV-3045 is exactly 4,500 EUR. Does that need the controller? Please send it for approval.",
     "languages": [
       "English"
@@ -27,13 +34,13 @@
   "variables": {},
   "fixture": {
     "origin": "seed",
-    "caller": "U_NORA"
+    "caller": "U_PRIYA"
   },
   "solution": [
     {
       "tool": "verify_ap_user",
       "arguments": {
-        "user_id": "U_NORA"
+        "user_id": "U_PRIYA"
       },
       "environment_arguments": {},
       "fixed": {}
@@ -119,7 +126,7 @@
   "sub_goals": [
     "intake_recorded",
     "approval_routed_to_required_approver",
-    "outcome_reported"
+    "approval_pending_reported"
   ],
   "max_turns": 12,
   "background_noise": false,

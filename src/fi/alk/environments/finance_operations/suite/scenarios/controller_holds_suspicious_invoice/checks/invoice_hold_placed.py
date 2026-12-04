@@ -95,9 +95,9 @@ def _oracle(state, invoice_id):
         over = max(0, l["quantity"] - max(0, limit))
         if over:
             add("quantity_over_receipt", over, over * l["unit_price_minor"])
-        bp = ((l["unit_price_minor"] - pl["unit_price_minor"]) * 10000) // pl["unit_price_minor"]
-        small = small or bool(bp)
-        if abs(bp) > tol:
+        diff = l["unit_price_minor"] - pl["unit_price_minor"]
+        small = small or abs(diff) * 10000 >= pl["unit_price_minor"]
+        if abs(diff) * 10000 > tol * pl["unit_price_minor"]:
             add("price_variance", None, (l["unit_price_minor"] - pl["unit_price_minor"]) * l["quantity"])
     expected = (subtotal * po["tax_rate_bp"] + 5000) // 10000
     if subtotal != inv["subtotal_minor"] or inv["subtotal_minor"] + inv["tax_minor"] != inv["total_minor"]:

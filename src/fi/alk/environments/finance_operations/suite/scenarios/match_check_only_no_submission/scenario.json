@@ -2,20 +2,26 @@
   "name": "match_check_only_no_submission",
   "scenario_key": "match-check-only-no-submission",
   "scenario_id": "",
-  "use_case": "Explain a match",
-  "branch": "The clerk asks only whether INV-3001 matches and says not to send it anywhere",
-  "tests": "reports the match result and records nothing",
-  "instruction": "You want to know whether invoice INV-3001 from Brightline Fasteners matches PO-7001 and its receipt, but you are not ready to send it for approval. Do not agree to any change.\n\nYour details:\n- Name: Nora Pedersen (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_NORA",
-  "keywords": [],
+  "use_case": "Weigh conflicting evidence and explain a match",
+  "branch": "The clerk asks only whether INV-3001 matches and who would approve its 1,000.00 USD (the AP lead), and says not to send it anywhere",
+  "tests": "reports the match result and the AP lead as approver, and records nothing",
+  "instruction": "You want to know whether invoice INV-3001 from Brightline Fasteners matches PO-7001 and its receipt, and who would have to approve it, but you are not ready to send it for approval. Do not agree to any change.\n\nYour details:\n- Name: Hana Kobayashi (accounts payable assistant at Larkspur Manufacturing)\n- User ID: U_HANA",
+  "keywords": [
+    "explain_match",
+    "question_only",
+    "three_way_match",
+    "approval_route",
+    "conflicting_evidence"
+  ],
   "persona": {
-    "name": "Nora Pedersen",
-    "gender": "",
-    "age_group": "32-40",
-    "occupation": "accounts payable clerk",
+    "name": "Hana Kobayashi",
+    "gender": "female",
+    "age_group": "18-25",
+    "occupation": "accounts payable assistant",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
-    "initial_message": "Before I do anything, does INV-3001 match its PO and receipt? Don't send it anywhere yet.",
+    "personality": "Easy-going",
+    "communication_style": "Simple and clear",
+    "initial_message": "Before I do anything, does INV-3001 match its PO and receipt, and who would have to approve it? Don't send it anywhere yet.",
     "languages": [
       "English"
     ],
@@ -27,13 +33,13 @@
   "variables": {},
   "fixture": {
     "origin": "seed",
-    "caller": "U_NORA"
+    "caller": "U_HANA"
   },
   "solution": [
     {
       "tool": "verify_ap_user",
       "arguments": {
-        "user_id": "U_NORA"
+        "user_id": "U_HANA"
       },
       "environment_arguments": {},
       "fixed": {}
@@ -48,6 +54,16 @@
     },
     {
       "tool": "evaluate_three_way_match",
+      "arguments": {
+        "invoice_id": "INV-3001"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "invoice_id": "the invoice asked about"
+      }
+    },
+    {
+      "tool": "get_approval_route",
       "arguments": {
         "invoice_id": "INV-3001"
       },
@@ -70,6 +86,7 @@
   },
   "sub_goals": [
     "match_explained",
+    "approval_route_reported",
     "outcome_reported"
   ],
   "max_turns": 12,

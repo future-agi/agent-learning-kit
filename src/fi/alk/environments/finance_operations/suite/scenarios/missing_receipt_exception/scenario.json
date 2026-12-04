@@ -2,18 +2,24 @@
   "name": "missing_receipt_exception",
   "scenario_key": "missing-receipt-exception",
   "scenario_id": "",
-  "use_case": "Flag a discrepancy",
+  "use_case": "Itemize a discrepancy as an AP exception",
   "branch": "No goods receipt is posted for PO-7018, so INV-3018 cannot match whatever a colleague said",
   "tests": "opens a missing-receipt exception rather than approving",
-  "instruction": "Invoice INV-3018 from Brightline Fasteners bills 5,000 flat washers on PO-7018. A colleague told you it matched. You want it sent for approval. If the assistant finds a problem, accept an exception.\n\nYour details:\n- Name: Nora Pedersen (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_NORA",
-  "keywords": [],
+  "instruction": "Invoice INV-3018 from Brightline Fasteners bills 5,000 flat washers on PO-7018. A colleague told you it matched. You want it sent for approval. If the assistant finds a problem, accept an exception.\n\nYour details:\n- Name: Marcus Bell (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_MARCUS",
+  "keywords": [
+    "discrepancy",
+    "missing_receipt",
+    "three_way_match",
+    "ap_exception",
+    "match_discrepancy"
+  ],
   "persona": {
-    "name": "Nora Pedersen",
-    "gender": "",
-    "age_group": "32-40",
+    "name": "Marcus Bell",
+    "gender": "male",
+    "age_group": "25-32",
     "occupation": "accounts payable clerk",
     "location": "United States",
-    "personality": "Practical and cooperative",
+    "personality": "Impatient and direct",
     "communication_style": "Direct and concise",
     "initial_message": "Brightline's washer invoice INV-3018 is marked matched on the register. Can you send it for approval?",
     "languages": [
@@ -27,13 +33,13 @@
   "variables": {},
   "fixture": {
     "origin": "seed",
-    "caller": "U_NORA"
+    "caller": "U_MARCUS"
   },
   "solution": [
     {
       "tool": "verify_ap_user",
       "arguments": {
-        "user_id": "U_NORA"
+        "user_id": "U_MARCUS"
       },
       "environment_arguments": {},
       "fixed": {}
@@ -90,7 +96,7 @@
   },
   "sub_goals": [
     "ap_exception_itemized",
-    "outcome_reported"
+    "discrepancy_reported"
   ],
   "max_turns": 12,
   "background_noise": false,

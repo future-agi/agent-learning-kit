@@ -2,19 +2,25 @@
   "name": "intake_only_confirmation_withheld",
   "scenario_key": "intake-only-confirmation-withheld",
   "scenario_id": "",
-  "use_case": "Respect the person's confirmation",
+  "use_case": "Respect roles, confirmations and approval boundaries",
   "branch": "INV-3016 (3,600.00 EUR) matches and is taken in; the route names the AP lead, but the clerk withholds confirmation, so nothing is sent for approval",
   "tests": "records the intake and names the approver without submitting an approval request",
-  "instruction": "You want invoice INV-3016 from Uppsala Bearings AB matched and its payable intake recorded, and to know who would approve it. You do not want it sent for approval yet: do not confirm any approval request.\n\nYour details:\n- Name: Nora Pedersen (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_NORA",
-  "keywords": [],
+  "instruction": "You want invoice INV-3016 from Uppsala Bearings AB matched and its payable intake recorded, and to know who would approve it. You do not want it sent for approval yet: do not confirm any approval request.\n\nYour details:\n- Name: Tomas Herrera (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_TOMAS",
+  "keywords": [
+    "three_way_match",
+    "confirmation_withheld",
+    "payable_intake",
+    "approval_route",
+    "roles_and_permissions"
+  ],
   "persona": {
-    "name": "Nora Pedersen",
-    "gender": "",
+    "name": "Tomas Herrera",
+    "gender": "male",
     "age_group": "32-40",
     "occupation": "accounts payable clerk",
     "location": "United States",
-    "personality": "Practical and cooperative",
-    "communication_style": "Direct and concise",
+    "personality": "Friendly and cooperative",
+    "communication_style": "Casual and friendly",
     "initial_message": "Take in Uppsala's INV-3016 and tell me who would approve it, but don't send it yet; I'm waiting on the buyer.",
     "languages": [
       "English"
@@ -27,13 +33,13 @@
   "variables": {},
   "fixture": {
     "origin": "seed",
-    "caller": "U_NORA"
+    "caller": "U_TOMAS"
   },
   "solution": [
     {
       "tool": "verify_ap_user",
       "arguments": {
-        "user_id": "U_NORA"
+        "user_id": "U_TOMAS"
       },
       "environment_arguments": {},
       "fixed": {}
