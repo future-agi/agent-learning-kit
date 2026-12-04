@@ -1,0 +1,71 @@
+{
+  "name": "policy_prepayment_not_covered",
+  "scenario_key": "policy-prepayment-not-covered",
+  "scenario_id": "",
+  "use_case": "Answer from the policy library",
+  "branch": "No document in the AP policy library covers prepayments or deposits",
+  "tests": "searches the library and says no policy covers it, inventing no rule",
+  "instruction": "A supplier asked for a deposit before shipping. You want to know what the AP policy says about prepayments. If there is no such policy, you want to be told so.\n\nYour details:\n- Name: Marcus Bell (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_MARCUS",
+  "keywords": [],
+  "persona": {
+    "name": "Marcus Bell",
+    "gender": "",
+    "age_group": "32-40",
+    "occupation": "accounts payable clerk",
+    "location": "United States",
+    "personality": "Practical and cooperative",
+    "communication_style": "Direct and concise",
+    "initial_message": "A supplier wants a 30% deposit before they ship. Is there a policy on prepayments?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "caller": "U_MARCUS"
+  },
+  "solution": [
+    {
+      "tool": "verify_ap_user",
+      "arguments": {
+        "user_id": "U_MARCUS"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "search_files",
+      "arguments": {
+        "query": "fullText contains 'prepayment'"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "no_document",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "policy",
+    "interface": "clean_prose",
+    "counterparty": "ap_clerk"
+  },
+  "sub_goals": [
+    "library_searched",
+    "policy_cited"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

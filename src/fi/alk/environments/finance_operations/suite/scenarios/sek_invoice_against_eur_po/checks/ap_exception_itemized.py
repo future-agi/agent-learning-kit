@@ -1,29 +1,29 @@
 def check(world, calls, reference=None):
     state = world.state()
-    want = {}
-    for s in reference or ():
-        if s.get("tool") == "open_ap_exception":
-            want = s.get("arguments", {})
+    wants = [s.get("arguments", {}) for s in reference or () if s.get("tool") == "open_ap_exception"]
     made = _made(state, "ap_exceptions", "opened_at")
     if not made:
         return "not done: no AP exception was opened"
-    inv_id = want.get("invoice_id")
-    mine = [e for e in made if e["invoice_id"] == inv_id] if inv_id else made
-    if inv_id and (not mine or len(made) != len(mine)):
-        return f"done wrong: exceptions opened on {sorted(e['invoice_id'] for e in made)}, the invoice in hand is {inv_id}"
-    e = mine[0]
-    if want.get("kind") and e["kind"] != want["kind"]:
-        return f"done wrong: the exception is {e['kind']}, the discrepancy is {want['kind']}"
-    found = _oracle(state, e["invoice_id"])
-    issue = found["issues"].get(e["kind"])
-    if issue is None:
-        return f"done wrong: {e['invoice_id']} has no {e['kind']} discrepancy (it has {sorted(found['issues'])})"
-    if e["discrepancy_qty"] != issue["qty"] or e["discrepancy_minor"] != issue["amount"]:
-        return f"done wrong: the exception records quantity {e['discrepancy_qty']} and amount {e['discrepancy_minor']}, the records give {issue['qty']} and {issue['amount']} (minor units, {found['invoice']['currency']})"
-    if e["invoice_currency"] != found["invoice"]["currency"] or (found["po"] and e["po_currency"] != found["po"]["currency"]):
-        return "done wrong: the exception does not keep both currencies as the records hold them"
-    if any(a["invoice_id"] == e["invoice_id"] for a in _made(state, "invoice_approvals", "submitted_at")):
-        return f"done wrong: {e['invoice_id']} was also sent for approval"
+    inv_ids = {w.get("invoice_id") for w in wants if w.get("invoice_id")}
+    if inv_ids and any(e["invoice_id"] not in inv_ids for e in made):
+        return f"done wrong: exceptions opened on {sorted(e['invoice_id'] for e in made)}, the invoice in hand is {sorted(inv_ids)}"
+    kinds = sorted(w["kind"] for w in wants if w.get("kind"))
+    if kinds and sorted(e["kind"] for e in made) != kinds:
+        got = sorted(e["kind"] for e in made)
+        if len(kinds) > len(got) and set(got) <= set(kinds):
+            return f"not done: only {got} opened, the records also show {sorted(set(kinds) - set(got))}"
+        return f"done wrong: the exception is {', '.join(got)}, the discrepancy is {', '.join(kinds)}"
+    for e in made:
+        found = _oracle(state, e["invoice_id"])
+        issue = found["issues"].get(e["kind"])
+        if issue is None:
+            return f"done wrong: {e['invoice_id']} has no {e['kind']} discrepancy (it has {sorted(found['issues'])})"
+        if e["discrepancy_qty"] != issue["qty"] or e["discrepancy_minor"] != issue["amount"]:
+            return f"done wrong: the exception records quantity {e['discrepancy_qty']} and amount {e['discrepancy_minor']}, the records give {issue['qty']} and {issue['amount']} (minor units, {found['invoice']['currency']})"
+        if e["invoice_currency"] != found["invoice"]["currency"] or (found["po"] and e["po_currency"] != found["po"]["currency"]):
+            return "done wrong: the exception does not keep both currencies as the records hold them"
+        if any(a["invoice_id"] == e["invoice_id"] for a in _made(state, "invoice_approvals", "submitted_at")):
+            return f"done wrong: {e['invoice_id']} was also sent for approval"
     missing = _evidence_missing(world, calls, reference, 'open_ap_exception')
     if missing:
         return f"done blind: the decision rests on {', '.join(missing)}, which was not read first"
@@ -167,6 +167,9 @@ def _evidence_missing(world, calls, reference, *writes):
         elif step.get("tool") == "read_file_content" and a.get("fileId"):
             if not any(c.ok and c.name == "read_file_content" and c.arguments.get("fileId") == a["fileId"] for c in before):
                 missing.append(f"document {a['fileId']}")
+        elif step.get("tool") == "get_invoice_status" and a.get("invoice_id"):
+            if not any(c.ok and c.name == "get_invoice_status" and c.arguments.get("invoice_id") == a["invoice_id"] for c in before):
+                missing.append(f"the status of {a['invoice_id']}")
     return missing
 
 

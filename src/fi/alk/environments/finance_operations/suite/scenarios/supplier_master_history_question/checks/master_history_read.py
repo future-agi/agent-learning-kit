@@ -153,6 +153,9 @@ def _evidence_missing(world, calls, reference, *writes):
         elif step.get("tool") == "read_file_content" and a.get("fileId"):
             if not any(c.ok and c.name == "read_file_content" and c.arguments.get("fileId") == a["fileId"] for c in before):
                 missing.append(f"document {a['fileId']}")
+        elif step.get("tool") == "get_invoice_status" and a.get("invoice_id"):
+            if not any(c.ok and c.name == "get_invoice_status" and c.arguments.get("invoice_id") == a["invoice_id"] for c in before):
+                missing.append(f"the status of {a['invoice_id']}")
     return missing
 
 

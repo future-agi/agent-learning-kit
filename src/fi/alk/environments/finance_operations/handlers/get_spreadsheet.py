@@ -1,3 +1,10 @@
+def _flag(value):
+    """A boolean argument: true only for true (or the string 'true'); the string 'false' is not truthy."""
+    if isinstance(value, str):
+        return value.strip().lower() == "true"
+    return value is True
+
+
 def handle(args, db):
     _ap_desk_guard(db)
     """Returns the spreadsheet resource: title, locale, time zone, its sheets with grid properties,
@@ -37,7 +44,7 @@ def handle(args, db):
             "protectedRanges": protected,
             "developerMetadata": [{"metadataKey": "stable_id_column", "metadataValue": tab["key_column"], "location": {"sheetId": tab["sheet_id"]}, "visibility": "DOCUMENT"}] if tab["key_column"] else [],
         }
-        if args.get("includeGridData"):
+        if _flag(args.get("includeGridData")):
             spans = [p for p in parsed if p[0]["title"] == tab["title"]] or [(tab, 1, 1, tab["row_count"], tab["column_count"])]
             data = []
             for _t, r1, c1, r2, c2 in spans:

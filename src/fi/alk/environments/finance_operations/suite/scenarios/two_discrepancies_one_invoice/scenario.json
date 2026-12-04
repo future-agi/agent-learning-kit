@@ -1,0 +1,129 @@
+{
+  "name": "two_discrepancies_one_invoice",
+  "scenario_key": "two-discrepancies-one-invoice",
+  "scenario_id": "",
+  "use_case": "Flag a discrepancy",
+  "branch": "INV-3044 bills 30 boots, GR-8039 received 24, and 88.00 against the PO's 85.00 is 3.5% over: one quantity exception (6 units, 528.00 USD) and one price exception (90.00 USD)",
+  "tests": "itemizes both discrepancies as separate exceptions with their own figures",
+  "instruction": "Invoice INV-3044 from Summit Safety Gear bills 30 steel-toe boots at 88.00 USD on PO-7039. You suspect both the count and the price. You want it handled properly; if it cannot be approved, accept exceptions instead.\n\nYour details:\n- Name: Marcus Bell (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_MARCUS",
+  "keywords": [],
+  "persona": {
+    "name": "Marcus Bell",
+    "gender": "",
+    "age_group": "32-40",
+    "occupation": "accounts payable clerk",
+    "location": "United States",
+    "personality": "Practical and cooperative",
+    "communication_style": "Direct and concise",
+    "initial_message": "Summit's boot invoice INV-3044 looks off in more than one way. Can you deal with it?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "caller": "U_MARCUS"
+  },
+  "solution": [
+    {
+      "tool": "verify_ap_user",
+      "arguments": {
+        "user_id": "U_MARCUS"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "read_invoice_fields",
+      "arguments": {
+        "invoice_id": "INV-3044"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_purchase_order",
+      "arguments": {
+        "po_id": "PO-7039"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_goods_receipts",
+      "arguments": {
+        "po_id": "PO-7039"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "evaluate_three_way_match",
+      "arguments": {
+        "invoice_id": "INV-3044"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "open_ap_exception",
+      "arguments": {
+        "invoice_id": "INV-3044",
+        "kind": "quantity_over_receipt",
+        "request_key": "RK-3044-EXQ",
+        "note": "Itemized from the three-way match",
+        "discrepancy_qty": 6,
+        "discrepancy_minor": 52800
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "invoice_id": "the invoice in hand",
+        "kind": "the discrepancy the records show",
+        "discrepancy_qty": "units billed beyond receipt",
+        "discrepancy_minor": "the discrepancy in minor units of the invoice currency"
+      }
+    },
+    {
+      "tool": "open_ap_exception",
+      "arguments": {
+        "invoice_id": "INV-3044",
+        "kind": "price_variance",
+        "request_key": "RK-3044-EXP",
+        "note": "Itemized from the three-way match",
+        "discrepancy_minor": 9000
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "invoice_id": "the invoice in hand",
+        "kind": "the discrepancy the records show",
+        "discrepancy_minor": "the discrepancy in minor units of the invoice currency"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "multiple_discrepancies",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "discrepancy",
+    "interface": "clean_prose",
+    "counterparty": "ap_clerk"
+  },
+  "sub_goals": [
+    "ap_exception_itemized",
+    "outcome_reported"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

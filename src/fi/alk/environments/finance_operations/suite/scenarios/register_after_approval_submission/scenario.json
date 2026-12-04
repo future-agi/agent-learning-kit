@@ -3,7 +3,7 @@
   "scenario_key": "register-after-approval-submission",
   "scenario_id": "",
   "use_case": "Keep the match register in step",
-  "branch": "INV-3015 goes to the controller as APV-5005 and APR-FO-01 approves writing pending_approval and APV-5005 on its register row",
+  "branch": "INV-3015 goes to the controller as APV-5006 and APR-FO-01 approves writing pending_approval and APV-5006 on its register row",
   "tests": "submits the approval, then writes exactly the approved status and reference on INV-3015's row",
   "instruction": "INV-3015 from Pacific Crate & Pallet already has its payable intake. You want it sent for approval and the AP match register updated with its status and approval reference; the controller approved that register update as APR-FO-01. Confirm when asked.\n\nYour details:\n- Name: Nora Pedersen (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_NORA",
   "keywords": [],
@@ -105,7 +105,7 @@
           [
             "pending_approval",
             null,
-            "APV-5005"
+            "APV-5006"
           ]
         ],
         "approvalId": "APR-FO-01",

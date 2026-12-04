@@ -1,0 +1,74 @@
+{
+  "name": "register_pending_items_report",
+  "scenario_key": "register-pending-items-report",
+  "scenario_id": "",
+  "use_case": "Read the match register",
+  "branch": "The register shows INV-3003 (APV-4001) and INV-3022 (APV-4002) as pending_approval",
+  "tests": "reads the register and lists the two pending rows, writing nothing",
+  "instruction": "You want a list of the invoices the AP match register shows as pending approval, with their approval references. Do not ask for any change.\n\nYour details:\n- Name: Marcus Bell (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_MARCUS",
+  "keywords": [],
+  "persona": {
+    "name": "Marcus Bell",
+    "gender": "",
+    "age_group": "32-40",
+    "occupation": "accounts payable clerk",
+    "location": "United States",
+    "personality": "Practical and cooperative",
+    "communication_style": "Direct and concise",
+    "initial_message": "Which invoices on the match register are waiting on approval right now?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "caller": "U_MARCUS"
+  },
+  "solution": [
+    {
+      "tool": "verify_ap_user",
+      "arguments": {
+        "user_id": "U_MARCUS"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_values",
+      "arguments": {
+        "spreadsheetId": "1Ap-match-register-nov26",
+        "range": "InvoiceRegister!A1:K38"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "range": "the register rows the request is about"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "register_report",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "register",
+    "interface": "clean_prose",
+    "counterparty": "ap_clerk"
+  },
+  "sub_goals": [
+    "register_left_unchanged",
+    "outcome_reported"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

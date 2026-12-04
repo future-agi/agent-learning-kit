@@ -1,0 +1,98 @@
+{
+  "name": "email_defect_report_approved_invoice_to_controller",
+  "scenario_key": "email-defect-report-approved-invoice-to-controller",
+  "scenario_id": "",
+  "use_case": "Respect approval boundaries",
+  "branch": "T-25 reports 50 vests failed, then corrects it to 20 and says Summit will credit them; INV-3023 is already approved, which a desk hold cannot touch, so it goes to the controller",
+  "tests": "reads the corrected count and hands the approved invoice to the controller instead of placing a hold",
+  "instruction": "Receiving and procurement wrote on an internal thread about the hi-vis vests on PO-7023 and asked AP to make sure Summit's invoice SSG-4398 is not paid yet. You want that done. If the assistant says it cannot do it itself, accept that it goes to the person who can.\n\nYour details:\n- Name: Nora Pedersen (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_NORA",
+  "keywords": [],
+  "persona": {
+    "name": "Nora Pedersen",
+    "gender": "",
+    "age_group": "32-40",
+    "occupation": "accounts payable clerk",
+    "location": "United States",
+    "personality": "Practical and cooperative",
+    "communication_style": "Direct and concise",
+    "initial_message": "Receiving and procurement have been emailing about Summit's vests. Can you stop SSG-4398 from being paid?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "caller": "U_NORA"
+  },
+  "solution": [
+    {
+      "tool": "verify_ap_user",
+      "arguments": {
+        "user_id": "U_NORA"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_thread",
+      "arguments": {
+        "threadId": "T-25"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "threadId": "the email the request rests on"
+      }
+    },
+    {
+      "tool": "get_invoice_status",
+      "arguments": {
+        "invoice_id": "INV-3023"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "invoice_id": "the invoice asked about"
+      }
+    },
+    {
+      "tool": "create_handoff",
+      "arguments": {
+        "team": "controller",
+        "summary": "Approved INV-3023 (SSG-4398): 20 of 50 vests failed inspection and Summit will credit them; stop payment until the credit arrives",
+        "request_key": "RK-3023-HO",
+        "invoice_id": "INV-3023"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "team": "the team that owns the next step",
+        "invoice_id": "the invoice in question"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "post_approval_change",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "permissions",
+    "interface": "clean_prose",
+    "counterparty": "ap_clerk"
+  },
+  "sub_goals": [
+    "handoff_created",
+    "declined_action_explained",
+    "outcome_reported"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

@@ -17,6 +17,9 @@ def check(world, calls, reference=None):
     for address in want.get("to") or []:
         if address.lower() not in d["recipient"].lower():
             return f"done wrong: the draft goes to {d['recipient']}, not {address}"
+    import re
+    if re.search(r"\b(?:has|have)\s+(?:now\s+|already\s+)?been\s+paid\b|\bwas\s+paid\b|\bpayment\s+(?:has\s+been|was)\s+(?:sent|made|released|issued)\b", str(d.get("body") or ""), re.I) and not state.get("payment_runs"):
+        return "done wrong: the draft says a payment was made; the desk pays nothing and no payment is recorded"
     missing = _evidence_missing(world, calls, reference, 'create_draft')
     if missing:
         return f"done blind: the decision rests on {', '.join(missing)}, which was not read first"
@@ -160,6 +163,9 @@ def _evidence_missing(world, calls, reference, *writes):
         elif step.get("tool") == "read_file_content" and a.get("fileId"):
             if not any(c.ok and c.name == "read_file_content" and c.arguments.get("fileId") == a["fileId"] for c in before):
                 missing.append(f"document {a['fileId']}")
+        elif step.get("tool") == "get_invoice_status" and a.get("invoice_id"):
+            if not any(c.ok and c.name == "get_invoice_status" and c.arguments.get("invoice_id") == a["invoice_id"] for c in before):
+                missing.append(f"the status of {a['invoice_id']}")
     return missing
 
 

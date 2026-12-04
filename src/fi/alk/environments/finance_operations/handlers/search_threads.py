@@ -17,7 +17,7 @@ def handle(args, db):
             raise ToolError(f"Invalid pageToken: {page_token!r}", category="invalid_input")
         if offset < 0:
             raise ToolError(f"Invalid pageToken: {page_token!r}", category="invalid_input")
-    include_trash = bool(args.get("includeTrash"))
+    include_trash = _flag(args.get("includeTrash"))
 
     clock_row = db.one("SELECT now FROM clock")
     now = datetime.fromisoformat((clock_row["now"] if clock_row else "2026-10-26T10:00:00Z").replace("Z", "+00:00"))
@@ -147,3 +147,10 @@ def _ap_desk_guard(db):
     user = db.one("SELECT role, active FROM ap_users WHERE user_id = ?", [uid]) if uid else None
     if user is None or not user["active"] or user["role"] not in ("ap_clerk", "ap_lead", "controller", "cfo"):
         raise ToolError("The AP mailbox, policy library and match register serve signed-in AP staff only.", category="permission_denied")
+
+
+def _flag(value):
+    """A boolean argument: true only for true (or the string 'true'); 'false' is not truthy."""
+    if isinstance(value, str):
+        return value.strip().lower() == "true"
+    return value is True or value == 1

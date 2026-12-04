@@ -36,7 +36,7 @@ def handle(args, db):
         "owner": owner["email"] if owner else "",
         "canAddChildren": False,
     }
-    if not args.get("excludeContentSnippets"):
+    if not _flag(args.get("excludeContentSnippets")):
         item["contentSnippet"] = content[:200]
     return item
 
@@ -48,3 +48,10 @@ def _ap_desk_guard(db):
     user = db.one("SELECT role, active FROM ap_users WHERE user_id = ?", [uid]) if uid else None
     if user is None or not user["active"] or user["role"] not in ("ap_clerk", "ap_lead", "controller", "cfo"):
         raise ToolError("The AP mailbox, policy library and match register serve signed-in AP staff only.", category="permission_denied")
+
+
+def _flag(value):
+    """A boolean argument: true only for true (or the string 'true'); 'false' is not truthy."""
+    if isinstance(value, str):
+        return value.strip().lower() == "true"
+    return value is True or value == 1
