@@ -1,0 +1,17 @@
+{
+  "host": "app.taskly.test",
+  "name": "Taskly",
+  "kind": "Todo app",
+  "version": "1.0",
+  "pages": [
+    "/",
+    "/today",
+    "/lists",
+    "/lists/new",
+    "/settings",
+    "/login"
+  ],
+  "seed_label": "Seed A · 120 todos",
+  "reset_method": "Snapshot of the seed",
+  "changes": "First release"
+}
