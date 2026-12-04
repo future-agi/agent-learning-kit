@@ -194,10 +194,27 @@ class EgressProxy:
     def allows(self, host: str) -> bool:
         return host_allowed(host, self.allowed)
 
+    def allows_connect(self, host: str) -> bool:
+        """Whether `CONNECT` tunnelling is permitted for `host` (default: same as `allows`)."""
+        return self.allows(host)
+
+    def stripped_request_headers(self) -> Iterable[str]:
+        """Header names always stripped from client requests before forwarding upstream."""
+        return ()
+
+    def request_headers(self, host: str) -> Mapping[str, str]:
+        """Extra request headers injected by this proxy for a plain-HTTP request to `host`."""
+        del host
+        return {}
+
     def open(self, host: str, port: int) -> socket.socket:
         """A connection to an allowed host. Raises OSError when it can't be reached, `RefusedAddress` when it must
         not be."""
         return socket.create_connection((host, port), timeout=30)
+
+    def open_http(self, host: str, port: int) -> tuple[socket.socket, Mapping[str, str]]:
+        """Open a plain-HTTP upstream connection together with any proxy-injected headers for `host`."""
+        return self.open(host, port), self.request_headers(host)
 
     def refuse(self, host: str, method: str) -> None:
         if self.door is None:
@@ -235,6 +252,9 @@ def _handler(proxy: EgressProxy) -> type[BaseHTTPRequestHandler]:
                 proxy.refuse(host, "CONNECT")
                 self._refuse(host)
                 return
+            if not proxy.allows_connect(host):
+                self._refuse(host, f"{host} is reached over http only")
+                return
             upstream = self._upstream(host, port or 443, "CONNECT")
             if upstream is None:
                 return
@@ -256,6 +276,14 @@ def _handler(proxy: EgressProxy) -> type[BaseHTTPRequestHandler]:
                 return
             self._pipe(upstream)
 
+        def _finalize_upstream(self, upstream: socket.socket) -> socket.socket | None:
+            if upstream.getpeername()[:2] == proxy.server.server_address[:2]:
+                upstream.close()
+                self.send_error(400, "The proxy cannot be its own destination")
+                return None
+            upstream.settimeout(self.tunnel)
+            return upstream
+
         def _upstream(
             self, host: str, port: int | str, method: str
         ) -> socket.socket | None:
@@ -271,12 +299,32 @@ def _handler(proxy: EgressProxy) -> type[BaseHTTPRequestHandler]:
             except (OSError, ValueError):
                 self.send_error(502)
                 return None
-            if upstream.getpeername()[:2] == proxy.server.server_address[:2]:
-                upstream.close()
-                self.send_error(400, "The proxy cannot be its own destination")
+            return self._finalize_upstream(upstream)
+
+        def _upstream_http(
+            self, host: str, port: int | str, method: str
+        ) -> tuple[socket.socket, Mapping[str, str]] | None:
+            """Open a plain-HTTP upstream socket together with any proxy-injected headers for `host`."""
+            try:
+                upstream, extra_headers = proxy.open_http(host, int(port))
+            except RefusedAddress as refused:
+                proxy.refuse(host, method)
+                self._refuse(host, str(refused))
                 return None
-            upstream.settimeout(self.tunnel)
-            return upstream
+            except (OSError, ValueError):
+                self.send_error(502)
+                return None
+            finalized = self._finalize_upstream(upstream)
+            if finalized is None:
+                return None
+            if any(
+                "\r" in key or "\n" in key or "\r" in value or "\n" in value
+                for key, value in extra_headers.items()
+            ):
+                finalized.close()
+                self.send_error(500)
+                return None
+            return finalized, extra_headers
 
         def _pipe(self, upstream: socket.socket) -> None:
             sockets = [self.connection, upstream]
@@ -318,18 +366,26 @@ def _handler(proxy: EgressProxy) -> type[BaseHTTPRequestHandler]:
             if target.query:
                 path += "?" + target.query
             authority = (f"[{host}]" if ":" in host else host) + (f":{target.port}" if target.port else "")
+            opened = self._upstream_http(host, port, self.command)
+            if opened is None:
+                return
+            upstream, extra_headers = opened
             # Connection names more hop-by-hop headers of its own.
             named = {
                 one.strip().lower() for value in self.headers.get_all("connection") or [] for one in value.split(",")
             }
-            dropped = _HOP_BY_HOP | (named - _FRAMING)
+            dropped = (
+                _HOP_BY_HOP
+                | (named - _FRAMING)
+                | {name.lower() for name in proxy.stripped_request_headers()}
+                | {name.lower() for name in extra_headers}
+            )
             # Relayed as bytes, as a CONNECT tunnel is: the answer goes back exactly as the host sent it.
-            head = [f"{self.command} {path} {self.request_version}", f"host: {authority}"] + [
-                f"{key}: {value}" for key, value in self.headers.items() if key.lower() not in dropped
-            ]
-            upstream = self._upstream(host, port, self.command)
-            if upstream is None:
-                return
+            head = (
+                [f"{self.command} {path} {self.request_version}", f"host: {authority}"]
+                + [f"{key}: {value}" for key, value in self.headers.items() if key.lower() not in dropped]
+                + [f"{key}: {value}" for key, value in extra_headers.items()]
+            )
             self.close_connection = True
             try:
                 upstream.sendall(("\r\n".join([*head, "connection: close"]) + "\r\n\r\n").encode("latin-1"))
