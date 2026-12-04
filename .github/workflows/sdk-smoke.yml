@@ -355,6 +355,8 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
+      # uv makes the agent's own venv on another Python for the handler child's interpreter test.
+      - uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4 # v10.1.0
       - name: Install test dependencies on the newest versions
         if: matrix.dependencies == 'newest'
         run: |
@@ -417,6 +419,8 @@ jobs:
           tests/harness/test_call_runner.py
           tests/harness/test_tool_evidence.py
           tests/harness/test_chat_call_runner.py
+          tests/harness/test_handler_child.py
+          tests/harness/test_handler_host.py
           tests/harness/test_http_completed_events.py
           tests/harness/test_http_native_response.py
           tests/harness/test_http_sse_stream.py
