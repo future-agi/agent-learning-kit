@@ -642,7 +642,7 @@ def test_a_code_agent_with_a_tool_the_door_cant_route_is_not_composed(tmp_path):
     source = tmp_path / "source"
     source.mkdir()
     (source / "requirements.txt").write_text("fastapi\n", encoding="utf-8")
-    (source / "app.py").write_text("", encoding="utf-8")
+    (source / "app.py").write_text("from tools import lookup_order\n", encoding="utf-8")
     (source / "tools.py").write_text("async def lookup_order(args):\n    pass\n", encoding="utf-8")
     job = HarnessJob(
         job_id="j",

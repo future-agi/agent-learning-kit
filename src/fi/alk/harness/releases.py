@@ -55,6 +55,7 @@ from .mcp_stdio_plan import (
     config_folders,
     plan_stdio_servers,
     server_only_environment,
+    unreached_door_modules,
 )
 
 ENVIRONMENT_RELEASE_SCHEMA = "futureagi.environment-release.v1"
@@ -2356,6 +2357,28 @@ def _code_agent_process(
                 f"{refusal}, so they would run their own code against your systems: "
                 f"{names}. Start the agent with {ROUTE_START_FORMS}",
             )
+        if (start := _code_agent_start(source, control)) is not None:
+            # A module no file of the agent imports never loads in its process, so the door can't stand in front of
+            # it: an agent that starts it as a child process (an MCP server it starts over stdio from its own code,
+            # say) would run it for real.
+            from .bundle_author_v2 import _unwrapped_start
+
+            unreached = unreached_door_modules(
+                {item["module"] for item in bound},
+                root=source.resolve(),
+                start=start,
+                command=_unwrapped_start(list(control.run_command))[0],
+            )
+            if unreached:
+                names = ", ".join(sorted(item["name"] for item in bound if item["module"] in unreached))
+                raise ReleaseError(
+                    "compose_agent_tools_unbound",
+                    "these tools of the agent can't be routed to the world, because no file of the agent imports "
+                    f"{', '.join(sorted(unreached))}, so they would run their own code against your systems "
+                    f"(an MCP server the agent starts from its own code, for example): {names}. List the server "
+                    f"in a {MCP_CONFIG_FILE} in the folder the agent starts from, or run the tools in the agent's "
+                    "own process",
+                )
         environment.update(
             {
                 "ALK_WORLD_DOOR_URL": f"{{{{{WORLD_MCP_CAPABILITY.upper()}_URL}}}}",
