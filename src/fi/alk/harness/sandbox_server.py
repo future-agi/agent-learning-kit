@@ -45,6 +45,7 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, m
 from fi.simulate.runtime.spec import SecretRef
 
 from ..providers.agent import _redact
+from ._links import agent_overview_path, legacy_run_path
 from .credentials import (
     CredentialManifest,
     CredentialRequirement,
@@ -2399,17 +2400,22 @@ def _stage_outputs(run_root: Path) -> list[dict[str, Any]]:
         run_test_id = str(platform.get("run_test_id") or "").strip()
         execution_id = str(platform.get("test_execution_id") or "").strip()
         if run_test_id:
-            url = (
-                f"/dashboard/simulate/test/{run_test_id}/{execution_id}"
-                if execution_id
-                else f"/dashboard/simulate/test/{run_test_id}/runs"
+            # platform.json is not trusted: only a UUID-shaped agent id becomes part of a link,
+            # and its stored "url" is never echoed.
+            agent_link = agent_overview_path(
+                str(platform.get("agent_definition_id") or "")
             )
+            url = agent_link or legacy_run_path(run_test_id, execution_id)
             outputs.append(
                 {
                     "id": "simulation",
                     "kind": "simulation",
                     "title": "Simulation results",
-                    "summary": "Open this run in the simulation view",
+                    "summary": (
+                        "Open the connected agent on the platform"
+                        if agent_link
+                        else "Open this run in the simulation view"
+                    ),
                     "data": {
                         "url": url,
                         "run_test_id": run_test_id,

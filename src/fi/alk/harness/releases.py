@@ -2163,9 +2163,11 @@ def _code_agent_process(
     binding's `agent_tools` must be one the door stands in front of: a tool it cannot route would
     run its own body against the customer's systems, so the agent is refused instead."""
     from .bundle_author_v2 import (
+        ROUTE_START_FORMS,
         BundleAuthorError,
         in_process_door_bindings,
         resolve_environment_plan,
+        route_start_refusal,
         run_bound_script_as_module,
     )
 
@@ -2216,11 +2218,38 @@ def _code_agent_process(
             "these tools of the agent can't be routed to the world, so they would run their own "
             f"code against your systems: {', '.join(unrouted)}",
         )
+    run_command = run_bound_script_as_module(
+        control.run_command, bound, control.environment
+    )
+    # Only a start compose reads to the end is run: a module started by its file
+    # path runs as `__main__`, out of the door's reach, and a start it can't read may
+    # do that or keep the door's hook from loading. The files it loads are compared
+    # with the bound modules' files in the source, so a bound module's file imported
+    # under another name is refused too.
+    refusal = route_start_refusal(
+        run_command,
+        bound,
+        control.environment,
+        source=source,
+        working_directory=control.working_directory,
+        subfolder=getattr(getattr(job, "source", None), "subfolder", None),
+    )
+    if refusal:
+        names = ", ".join(sorted(item["name"] for item in bound))
+        raise ReleaseError(
+            "compose_agent_tools_unbound",
+            "these tools of the agent can't be routed to the world, because "
+            f"{refusal}, so they would run their own code against your systems: "
+            f"{names}. Start the agent with {ROUTE_START_FORMS}",
+        )
     environment = {
         **control.environment,
         "ALK_WORLD_DOOR_URL": f"{{{{{WORLD_MCP_CAPABILITY.upper()}_URL}}}}",
         "ALK_WORLD_DOOR_ROUTE": "mcp",
         "ALK_WORLD_DOOR_BINDINGS": json.dumps(bound, sort_keys=True),
+        # The door writes this once it is in place; the runner waits for it before
+        # the first turn.
+        "ALK_WORLD_DOOR_MARK": "{{WORLD_DIR}}/world-door.installed",
     }
     framework = str(code_agent.get("framework") or "").strip()
     if framework:
@@ -2228,9 +2257,7 @@ def _code_agent_process(
     control = control.model_copy(
         update={
             "environment": environment,
-            "run_command": run_bound_script_as_module(
-                control.run_command, bound, control.environment
-            ),
+            "run_command": run_command,
             "depends_on": [WORLD_MCP],
         }
     )

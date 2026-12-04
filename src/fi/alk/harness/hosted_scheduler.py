@@ -255,6 +255,8 @@ class CallOutcome:
     # The agent under test's own provider-reported usage, cost and latency; `None` when its
     # provider reports none (a black-box LiveKit or phone target).
     target_metrics: dict[str, Any] | None = None
+    # "text_rehearsal" when the agent was driven with text; `None` for a spoken call.
+    mode: str | None = None
     # A local path the judge can play; the artifacts above are ids the sandbox cannot read back.
     recording: str | None = None
     # The calls came from a trace this harness wrote (the world's `_alk_tool_trace`) and reading
@@ -439,6 +441,7 @@ class CallSummary:
     target_metrics: dict[str, Any] | None = None
     # Writes the world applied twice after the agent's answer was lost: the agent's failure, whatever the checks say.
     duplicate_commits: int = 0
+    mode: str | None = None
 
 
 @dataclass(frozen=True)
@@ -589,6 +592,11 @@ _CODE_DOMAIN: dict[str, FailureDomain] = {
     "worker_limits_not_enforced": FailureDomain.ENVIRONMENT,
     "world_usage": FailureDomain.SIMULATOR,
     "world_unavailable": FailureDomain.ENVIRONMENT,
+    # Text rehearsal's own endings: the agent's setup or the scenario cannot be driven with text,
+    # so another attempt would end the same way (never retried: _NOT_RUN_AGAIN).
+    "text_rehearsal_no_reply": FailureDomain.ENVIRONMENT,
+    "text_rehearsal_unsupported_transport": FailureDomain.ENVIRONMENT,
+    "text_rehearsal_call_actors_unsupported": FailureDomain.ENVIRONMENT,
     "state_too_large": FailureDomain.SIMULATOR,
     "call_failed": FailureDomain.INFRASTRUCTURE,
     # C3 §4.5 step 4: the engine's dispatch-ack ladder exhausting at +60s. Domain infrastructure,
@@ -607,6 +615,13 @@ _CODE_DOMAIN: dict[str, FailureDomain] = {
     "usage_check_failed": FailureDomain.PLATFORM_SYNC,
     "world_pool_exhausted": FailureDomain.INFRASTRUCTURE,
 }
+_NOT_RUN_AGAIN = frozenset(
+    {
+        "text_rehearsal_no_reply",
+        "text_rehearsal_unsupported_transport",
+        "text_rehearsal_call_actors_unsupported",
+    }
+)
 _RETRYABLE_CODES = frozenset(
     {"evidence_missing", "target_agent_stalled", "simulator_stalled"}
 )
@@ -1190,6 +1205,9 @@ class WorldPool:
         self._teardown_task: asyncio.Task[None] | None = None  # the shared, retry-safe
         # teardown -- see close()'s own comment for why idempotency lives here now, not on
         # `_closed`.
+        # The shared provider-target cleanup `destroy_provider_targets()` starts; shared and
+        # shielded for the same reason as `_teardown_task`.
+        self._provider_cleanup_task: asyncio.Task[list[str]] | None = None
 
     def call_file(self, world_index: int) -> Path:
         return simulation_call_file(self._work_directory, world_index)
@@ -1682,9 +1700,47 @@ class WorldPool:
         # (possibly by-then-finished) task instead of no-op'ing.
         await asyncio.shield(teardown_task)
 
+    async def destroy_provider_targets(self) -> list[str]:
+        """Delete the provider targets (clones in the customer's provider account) made for
+        this pool's worlds now, ahead of `close()`, when the provisioner can.
+
+        A stopped run's sandbox can be deleted as soon as its terminal event arrives, so the
+        entrypoint calls this before it sends that event. The pool is closed for new leases and
+        reconciles first, and a provision already running is waited out, so no world gets a new
+        clone afterwards. Shielded like `close()`: a caller's timeout never frees the provider
+        lock under a cleanup still running. Returns what could not be deleted.
+        """
+        if getattr(self._provisioner, "destroy_provider_targets", None) is None:
+            return []
+        async with self._state_lock:
+            if not self._closed:
+                self._closed = True
+                self._closing = True
+                self._state_lock.notify_all()
+            if self._provider_cleanup_task is None:
+                self._provider_cleanup_task = asyncio.create_task(
+                    self._destroy_provider_targets()
+                )
+            cleanup_task = self._provider_cleanup_task
+        return await asyncio.shield(cleanup_task)
+
+    async def _destroy_provider_targets(self) -> list[str]:
+        # Optional on the provisioner, like `stop_process`: not part of `WorldProvisioner`.
+        destroy = getattr(self._provisioner, "destroy_provider_targets")
+        async with self._state_lock:
+            task = self._reconcile_task
+        if task is not None:
+            await asyncio.gather(task, return_exceptions=True)
+        async with self._provider_lock:
+            return list(await destroy())
+
     async def _teardown(self) -> None:
         async with self._state_lock:
             task = self._reconcile_task
+            cleanup_task = self._provider_cleanup_task
+        if cleanup_task is not None:
+            # A provider-target cleanup still running holds the provider until it ends.
+            await asyncio.gather(cleanup_task, return_exceptions=True)
         if task is not None:
             # §4.5b: do NOT cancel-then-close.
             # `ProcessRuntimeProvider.provision`/`reset`/`healthy` are `asyncio.to_thread` —
@@ -2750,6 +2806,7 @@ class HostedScheduler:
             )
         except CallAborted as exc:
             call = self._call_summary(exc.partial)
+            code = _call_aborted_code(exc)
             # C3 §4.5 step 3: select the receipt code from the CallAborted's structured marker.
             # Ack-exhaustion -> `voice_dispatch_unacknowledged` (infrastructure, retried once on a
             # fresh world like `call_failed`); everything else stays the byte-unchanged
@@ -2758,9 +2815,10 @@ class HostedScheduler:
                 scenario,
                 world_index,
                 attempt,
-                _failure(_call_aborted_code(exc), str(exc)),
+                _failure(code, str(exc)),
                 sub_goals=_unjudged(scenario.sub_goals),
                 call=call,
+                retry=False if code in _NOT_RUN_AGAIN else None,
             )
         except Exception as exc:  # noqa: BLE001
             # B3: the call runner crashing outright (not a `CallAborted` it chose to raise) is the
@@ -3232,6 +3290,7 @@ class HostedScheduler:
             stop_reason=outcome.stop_reason,
             target_metrics=outcome.target_metrics,
             duplicate_commits=len(outcome.duplicates),
+            mode=outcome.mode,
         )
 
     def _fault(
