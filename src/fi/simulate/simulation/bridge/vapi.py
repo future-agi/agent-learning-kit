@@ -27,8 +27,13 @@ def _valid_listen_url(raw: object) -> str | None:
         or any(char.isspace() for char in candidate)
     ):
         return None
-    parsed = urlparse(candidate)
-    if parsed.scheme not in ("ws", "wss") or not parsed.netloc:
+    try:
+        parsed = urlparse(candidate)
+        hostname = parsed.hostname
+        _ = parsed.port
+    except ValueError:
+        return None
+    if parsed.scheme not in ("ws", "wss") or not parsed.netloc or not hostname:
         return None
     return candidate
 

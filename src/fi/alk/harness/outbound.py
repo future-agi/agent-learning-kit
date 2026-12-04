@@ -727,8 +727,13 @@ class CallMonitorPayload(BaseModel):
     @field_validator("listen_url")
     @classmethod
     def _validate_listen_url(cls, value: str) -> str:
-        parsed = urlparse(value)
-        if parsed.scheme not in ("ws", "wss") or not parsed.netloc:
+        try:
+            parsed = urlparse(value)
+            hostname = parsed.hostname
+            _ = parsed.port
+        except ValueError:
+            raise ValueError("call_monitor_listen_url_invalid") from None
+        if parsed.scheme not in ("ws", "wss") or not parsed.netloc or not hostname:
             raise ValueError("call_monitor_listen_url_invalid")
         return value
 
@@ -1191,6 +1196,7 @@ class OutboundSpool:
                 self._lock = RLock()
                 self._dir_synced = False
                 self._offset_by_sequence: dict[int, int] = {}
+                self._ephemeral_records: dict[int, SpooledRecord] = {}
                 self._next_sequence = 1 if sequenced else None
                 self._poisoned = False  # N12
                 self._corrupt_since_offset: int | None = None  # N8
@@ -1256,6 +1262,9 @@ class OutboundSpool:
                 except OSError:
                     pass
                 self._lock_fd = None
+            ephemeral = getattr(self, "_ephemeral_records", None)
+            if isinstance(ephemeral, dict):
+                ephemeral.clear()
             self._closed = True
 
     def _require_writable(self) -> None:
@@ -1411,7 +1420,39 @@ class OutboundSpool:
                 exc,
             )
 
+    def clear_ephemeral(self) -> None:
+        """Drop all in-memory-only ephemeral records (e.g. on fencing)."""
+        with self._lock:
+            self._ephemeral_records.clear()
+
+    def append_ephemeral(self, record: dict[str, Any]) -> SpooledRecord:
+        """Assign the next monotonic sequence and queue the record strictly in memory.
+
+        Used for capability-bearing events (such as `call_monitor`) whose raw URL must
+        never touch the durable on-disk spool, while preserving contiguous wire ordering
+        relative to durable events.
+        """
+        if not self._sequenced:
+            raise OutboundSpoolError("outbound_spool_unsequenced", self._name)
+        with self._lock:
+            self._require_writable()
+            assert self._next_sequence is not None
+            assigned = self._next_sequence
+            sequenced_record = {**record, "sequence": assigned}
+            body = canonical_bytes(sequenced_record)
+            if b"\n" in body:
+                raise OutboundSpoolError(
+                    "outbound_spool_record_unframable",
+                    f"{self._name}: record contains a raw newline",
+                )
+            spooled = SpooledRecord(sequence=assigned, body=body)
+            self._ephemeral_records[assigned] = spooled
+            self._next_sequence = assigned + 1
+            return spooled
+
     def append(self, record: dict[str, Any]) -> SpooledRecord:
+        if self._sequenced and record.get("type") == OutboundEventType.CALL_MONITOR.value:
+            return self.append_ephemeral(record)
         with self._lock:
             self._require_writable()
             if self._sequenced:
@@ -1563,6 +1604,8 @@ class OutboundSpool:
                 os.fsync(stream.fileno())
             os.replace(temporary, self._watermark_path)
             self._fsync_dir()
+            for seq in [key for key in self._ephemeral_records if key <= sequence]:
+                del self._ephemeral_records[seq]
 
     def pending_since_watermark(self) -> list[SpooledRecord]:
         """Convenience for "the guest advances its spool cursor through the watermark": every
@@ -1581,30 +1624,47 @@ class OutboundSpool:
         with self._lock:
             if watermark + 1 == self._next_sequence:
                 return []
+            ephemeral = [
+                record
+                for seq, record in sorted(self._ephemeral_records.items())
+                if seq > watermark
+            ]
             offset = self._offset_by_sequence.get(watermark + 1)
         if offset is None:
-            return self.records_after(watermark)
-        with self._lock:
-            if not self._path.exists():
-                return []
-            size = self._path.stat().st_size
-        if offset >= size:
-            return []
-        with self._path.open("rb") as stream:
-            stream.seek(offset)
-            data = stream.read(size - offset)
-        parsed, _valid_length, corruption_offset = _iter_complete_records(data)
-        if (
-            corruption_offset is not None
-        ):  # N8: absolute offset -- `data` starts at `offset`
-            self._report_corruption(offset + corruption_offset)
-        return [
-            SpooledRecord(
-                sequence=decoded.get("sequence") if isinstance(decoded, dict) else None,
-                body=line,
-            )
-            for _offset, line, decoded in parsed
-        ]
+            disk_records = self.records_after(watermark)
+        else:
+            with self._lock:
+                if not self._path.exists():
+                    disk_records = []
+                else:
+                    size = self._path.stat().st_size
+                    if offset >= size:
+                        disk_records = []
+                    else:
+                        with self._path.open("rb") as stream:
+                            stream.seek(offset)
+                            data = stream.read(size - offset)
+                        parsed, _valid_length, corruption_offset = _iter_complete_records(data)
+                        if (
+                            corruption_offset is not None
+                        ):  # N8: absolute offset -- `data` starts at `offset`
+                            self._report_corruption(offset + corruption_offset)
+                        disk_records = [
+                            SpooledRecord(
+                                sequence=(
+                                    decoded.get("sequence")
+                                    if isinstance(decoded, dict)
+                                    else None
+                                ),
+                                body=line,
+                            )
+                            for _offset, line, decoded in parsed
+                        ]
+        if not ephemeral:
+            return disk_records
+        merged = [*disk_records, *ephemeral]
+        merged.sort(key=lambda record: record.sequence or 0)
+        return merged
 
     def _rewrite_retaining(self, keep: Callable[[Any], bool]) -> None:
         """Shared by `compact_through` and `drop_many`: rewrites the log keeping only records
@@ -1685,6 +1745,9 @@ class OutboundSpool:
         if not self._sequenced:
             raise OutboundSpoolError("outbound_spool_unsequenced", self._name)
         effective = min(sequence, self.watermark())
+        with self._lock:
+            for seq in [key for key in self._ephemeral_records if key <= effective]:
+                del self._ephemeral_records[seq]
         self._rewrite_retaining(
             lambda decoded: (
                 not (
@@ -1722,11 +1785,21 @@ class OutboundSpool:
         sequence_set = set(sequences)
         if not sequence_set:
             return
+        with self._lock:
+            self._require_writable()
+            removed_ephemeral = {
+                seq
+                for seq in sequence_set
+                if self._ephemeral_records.pop(seq, None) is not None
+            }
+            disk_sequences = sequence_set - removed_ephemeral
+            if not disk_sequences:
+                return
         self._rewrite_retaining(
             lambda decoded: (
                 not (
                     isinstance(decoded, dict)
-                    and decoded.get("sequence") in sequence_set
+                    and decoded.get("sequence") in disk_sequences
                 )
             )
         )
@@ -2405,6 +2478,8 @@ class EventsClient:
                     deadline=deadline,
                 )
             except (HostedFencedError, HostedChannelFailedError) as exc:
+                if isinstance(exc, HostedFencedError):
+                    self._spool.clear_ephemeral()
                 self._channel_state.latch(exc)
                 raise
             # N7: a 413 on the events channel -- reactively halve the batch and try again rather

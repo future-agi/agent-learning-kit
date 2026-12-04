@@ -40,6 +40,30 @@ class VapiOriginatorConfigError(ValueError):
     pass
 
 
+_MAX_LISTEN_URL_LENGTH = 2048
+
+
+def _valid_listen_url(raw: object) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    candidate = raw.strip()
+    if (
+        not candidate
+        or len(candidate) > _MAX_LISTEN_URL_LENGTH
+        or any(char.isspace() for char in candidate)
+    ):
+        return None
+    try:
+        parsed = urlsplit(candidate)
+        hostname = parsed.hostname
+        _ = parsed.port
+    except ValueError:
+        return None
+    if parsed.scheme not in ("ws", "wss") or not parsed.netloc or not hostname:
+        return None
+    return candidate
+
+
 @dataclass(frozen=True)
 class VapiCall:
     call_id: str
@@ -142,6 +166,7 @@ class VapiCallOriginator:
                 "name": self._call_marker,
                 "assistantOverrides": {
                     "monitorPlan": {
+                        "listenEnabled": True,
                         "controlEnabled": True,
                         "controlAuthenticationEnabled": bool(self._public_api_key),
                     }
@@ -159,22 +184,10 @@ class VapiCallOriginator:
         raw_listen_url = (
             monitor.get("listenUrl") if isinstance(monitor, dict) else None
         )
-        listen_url: str | None = None
-        if isinstance(raw_listen_url, str):
-            candidate = raw_listen_url.strip()
-            parsed = urlsplit(candidate)
-            if (
-                candidate
-                and len(candidate) <= 2048
-                and not any(char.isspace() for char in candidate)
-                and parsed.scheme in ("ws", "wss")
-                and parsed.netloc
-            ):
-                listen_url = candidate
         return VapiCall(
             call_id=call_id,
             status=str(status) if status is not None else None,
-            listen_url=listen_url,
+            listen_url=_valid_listen_url(raw_listen_url),
         )
 
     async def stop(self, call_id: str) -> None:

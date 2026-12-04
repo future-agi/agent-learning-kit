@@ -1478,6 +1478,8 @@ class OutboundAdapter:
         try:
             return fn()
         except (ob.HostedFencedError, ob.HostedChannelFailedError) as exc:
+            if isinstance(exc, ob.HostedFencedError):
+                self._spool.clear_ephemeral()
             self._channel_state.latch(exc)
             self._record_channel_error(exc)
             return None
@@ -1515,7 +1517,10 @@ class OutboundAdapter:
             type=type_,
             payload=payload,
         )
-        spooled = self._spool.append(record)
+        if type_ is ob.OutboundEventType.CALL_MONITOR:
+            spooled = self._spool.append_ephemeral(record)
+        else:
+            spooled = self._spool.append(record)
         if type_ is ob.OutboundEventType.TERMINAL:
             self._terminal_sequence = spooled.sequence
         self._current_stage = stage

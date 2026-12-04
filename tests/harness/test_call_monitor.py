@@ -1049,3 +1049,662 @@ def test_http_422_mixed_batch_drops_call_monitor_and_delivers_remaining_events(
     spool_text = (tmp_path / "spool" / "events.spool.jsonl").read_text(encoding="utf-8")
     assert SECRET_LISTEN_URL not in spool_text
     spool.close()
+
+
+# --------------------------------------------------------------------------- #
+# 6. Round 2 hardening: strictly in-memory monitor URL, malformed URLs, originator
+# --------------------------------------------------------------------------- #
+
+
+def _assert_secret_absent_from_disk(root_dir: Path, *secrets: str) -> None:
+    for file_path in root_dir.rglob("*"):
+        if not file_path.is_file():
+            continue
+        raw = file_path.read_bytes()
+        for secret in secrets:
+            assert secret.encode("utf-8") not in raw, f"secret leaked in {file_path}"
+
+
+def test_call_monitor_never_touches_disk_before_during_or_after_ack(
+    tmp_path: Path, caplog
+) -> None:
+    inspected_during_request: list[bool] = []
+
+    class _InspectingTransport(_RecordingTransport):
+        def request(self, method: str, url: str, *, headers: dict, data: bytes | None = None, **_kwargs):
+            if method == "POST" and url.endswith("/events/"):
+                # Inspect disk BEFORE the platform acknowledges the batch.
+                _assert_secret_absent_from_disk(tmp_path, SECRET_LISTEN_URL, "cap_topsecret_xyz")
+                inspected_during_request.append(True)
+            return super().request(method, url, headers=headers, data=data, **_kwargs)
+
+    transport = _InspectingTransport()
+    adapter, spool = _make_adapter(tmp_path, transport)
+
+    async def run() -> None:
+        # Emit call_connected (durable) and call_monitor (strictly in-memory) BEFORE flushing.
+        await adapter._aemit_event(
+            stage=HarnessStage.RUNNING,
+            type_=OutboundEventType.CALL_CONNECTED,
+            payload={"scenario_key": "s1", "provider_call_id": "vapi-call-inmem"},
+        )
+        await adapter._aemit_event(
+            stage=HarnessStage.RUNNING,
+            type_=OutboundEventType.CALL_MONITOR,
+            payload={
+                "scenario_key": "s1",
+                "provider": "vapi",
+                "listen_url": SECRET_LISTEN_URL,
+                "expires_at": None,
+            },
+        )
+        # Durable event is on disk; capability URL is NOT on disk before flush/ack.
+        spool_file = tmp_path / "spool" / "events.spool.jsonl"
+        assert "vapi-call-inmem" in spool_file.read_text(encoding="utf-8")
+        _assert_secret_absent_from_disk(tmp_path, SECRET_LISTEN_URL, "cap_topsecret_xyz")
+
+        await adapter.aflush_events()
+
+    with caplog.at_level(logging.DEBUG):
+        asyncio.run(run())
+
+    assert inspected_during_request == [True]
+    emitted = [
+        (event["sequence"], event["type"])
+        for batch in transport.event_batches
+        for event in batch
+    ]
+    assert emitted == [(1, "call_connected"), (2, "call_monitor")]
+    assert spool.pending_since_watermark() == []
+    _assert_secret_absent_from_disk(tmp_path, SECRET_LISTEN_URL, "cap_topsecret_xyz")
+    assert SECRET_LISTEN_URL not in caplog.text
+    assert "cap_topsecret_xyz" not in caplog.text
+    spool.close()
+
+
+def test_call_monitor_never_touches_disk_after_exhausted_network_failure(
+    tmp_path: Path, caplog
+) -> None:
+    from fi.alk.harness.outbound import (
+        ArtifactsClient,
+        ChannelState,
+        ResultsClient,
+        RetryPolicy,
+        TransportError,
+    )
+
+    class _FlakyTransport:
+        def __init__(self) -> None:
+            self.fail_events = True
+            self.delivered_batches: list[list[dict]] = []
+
+        def request(self, method: str, url: str, *, headers: dict, data: bytes | None = None, **_kwargs):
+            if method == "POST" and url.endswith("/events/"):
+                if self.fail_events:
+                    raise TransportError("connection reset")
+                events = json.loads((data or b"{}").decode("utf-8")).get("events", [])
+                self.delivered_batches.append(events)
+                max_seq = max(event["sequence"] for event in events)
+                return TransportResponse(
+                    status_code=200,
+                    headers={},
+                    body={"acked_through_sequence": max_seq, "rejected": []},
+                )
+            return TransportResponse(status_code=200, headers={}, body={})
+
+    transport = _FlakyTransport()
+    capabilities = _capabilities()
+    channel_state = ChannelState()
+    spool = OutboundSpool(tmp_path / "spool", "events", sequenced=True)
+    retry = RetryPolicy(initial_backoff_seconds=0.0, max_backoff_seconds=0.0, max_attempts=2)
+    events_client = EventsClient(
+        capabilities,
+        spool,
+        transport=transport,
+        retry_policy=retry,
+        sleep=lambda _s: None,
+        channel_state=channel_state,
+    )
+    adapter = he.OutboundAdapter(
+        capabilities=capabilities,
+        events_spool=spool,
+        events_client=events_client,
+        results_client=ResultsClient(capabilities, transport=transport, channel_state=channel_state),
+        artifacts_client=ArtifactsClient(capabilities, transport=transport, channel_state=channel_state),
+        channel_state=channel_state,
+    )
+
+    async def run() -> None:
+        transport.fail_events = False
+        await adapter.call_connected(scenario_key="s1", provider_call_id="vapi-net-1")
+        # Network fails during call_monitor delivery and retries exhaust.
+        transport.fail_events = True
+        await adapter.call_monitor(
+            scenario_key="s1",
+            provider="vapi",
+            listen_url=SECRET_LISTEN_URL,
+            expires_at=None,
+        )
+        _assert_secret_absent_from_disk(tmp_path, SECRET_LISTEN_URL, "cap_topsecret_xyz")
+        # Network recovers before terminal: contiguous sequence delivery succeeds.
+        transport.fail_events = False
+        await adapter.emit_terminal(stage=HarnessStage.COMPLETED)
+        await adapter.aflush_events()
+
+    with caplog.at_level(logging.DEBUG):
+        asyncio.run(run())
+
+    assert not adapter.terminal_undelivered
+    assert spool.pending_since_watermark() == []
+    delivered = [
+        (event["sequence"], event["type"])
+        for batch in transport.delivered_batches
+        for event in batch
+    ]
+    assert delivered == [(1, "call_connected"), (2, "call_monitor"), (3, "terminal")]
+    _assert_secret_absent_from_disk(tmp_path, SECRET_LISTEN_URL, "cap_topsecret_xyz")
+    assert SECRET_LISTEN_URL not in caplog.text
+    assert "cap_topsecret_xyz" not in caplog.text
+    spool.close()
+
+
+def test_call_monitor_never_touches_disk_and_clears_memory_on_fence(
+    tmp_path: Path, caplog
+) -> None:
+    class _FencingTransport:
+        def __init__(self) -> None:
+            self.fence_now = False
+
+        def request(self, method: str, url: str, *, headers: dict, data: bytes | None = None, **_kwargs):
+            if method == "POST" and url.endswith("/events/"):
+                if self.fence_now:
+                    return TransportResponse(
+                        status_code=403,
+                        headers={},
+                        body={"error": "attempt_fenced", "message": "superseded", "retryable": False},
+                    )
+                events = json.loads((data or b"{}").decode("utf-8")).get("events", [])
+                max_seq = max(event["sequence"] for event in events)
+                return TransportResponse(
+                    status_code=200,
+                    headers={},
+                    body={"acked_through_sequence": max_seq, "rejected": []},
+                )
+            return TransportResponse(status_code=200, headers={}, body={})
+
+    transport = _FencingTransport()
+    adapter, spool = _make_adapter(tmp_path, transport)
+
+    async def run() -> None:
+        await adapter.call_connected(scenario_key="s1", provider_call_id="vapi-fence-1")
+        transport.fence_now = True
+        await adapter.call_monitor(
+            scenario_key="s1",
+            provider="vapi",
+            listen_url=SECRET_LISTEN_URL,
+            expires_at=None,
+        )
+
+    with caplog.at_level(logging.DEBUG):
+        asyncio.run(run())
+
+    assert adapter.is_fenced is True
+    assert spool.pending_since_watermark() == []
+    _assert_secret_absent_from_disk(tmp_path, SECRET_LISTEN_URL, "cap_topsecret_xyz")
+    assert SECRET_LISTEN_URL not in caplog.text
+    assert "cap_topsecret_xyz" not in caplog.text
+    spool.close()
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "wss://[broken_secret/listen",
+        "wss://vapi.example:badport_secret/listen",
+    ],
+)
+def test_call_monitor_payload_rejects_malformed_url_parser_errors_without_leaking(
+    bad_url: str,
+) -> None:
+    with pytest.raises(ValidationError) as exc_info:
+        _build_monitor_event(
+            {
+                "scenario_key": "s1",
+                "provider": "vapi",
+                "listen_url": bad_url,
+                "expires_at": None,
+            }
+        )
+    error_text = str(exc_info.value)
+    assert bad_url not in error_text
+    assert "broken_secret" not in error_text
+    assert "badport_secret" not in error_text
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "wss://[broken_bridge_secret/listen",
+        "wss://vapi.example:badport_bridge_secret/listen",
+    ],
+)
+def test_vapi_bridge_malformed_monitor_url_still_connects_and_emits_call_connected(
+    monkeypatch, caplog, bad_url: str
+) -> None:
+    session = _VapiSession(
+        {
+            "id": "vapi_bad_mon_1",
+            "transport": {"websocketCallUrl": "wss://vapi.example/ws/bad-mon"},
+            "monitor": {"listenUrl": bad_url},
+        }
+    )
+    monkeypatch.setattr(vapi.aiohttp, "ClientSession", lambda: session)
+    connector = VapiWebSocketConnector(
+        ConnectorConfig(
+            api_key="vapi-key",
+            assistant_id="asst_1",
+            api_url="https://api.vapi.ai/call",
+        )
+    )
+
+    with caplog.at_level(logging.DEBUG):
+        asyncio.run(connector.connect())
+        assert connector.call_id == "vapi_bad_mon_1"
+        assert connector.listen_url is None
+        asyncio.run(connector.disconnect())
+
+    engine, scenario = _install_bridge_engine(
+        monkeypatch,
+        bridge_call_id="vapi_bad_mon_1",
+        bridge_listen_url=connector.listen_url,
+    )
+    events: list[tuple] = []
+
+    async def on_connected(provider_call_id: str) -> None:
+        events.append(("call_connected", provider_call_id))
+
+    async def on_monitor(provider: str, listen_url: str, expires_at: str | None) -> None:
+        events.append(("call_monitor", provider, listen_url, expires_at))
+
+    agent = AgentDefinition(
+        name="vapi-target",
+        url="wss://livekit.example.com",
+        room_name="vapi-room-{test_case_id}",
+        room_mode="managed",
+        system_prompt="Help caller.",
+        target={"provider": "vapi", "assistant_id": "asst_1"},
+        transport={"kind": "vapi_websocket"},
+    )
+
+    async def run_engine() -> None:
+        t1 = CALL_CONNECTED.set(on_connected)
+        t2 = CALL_MONITOR.set(on_monitor)
+        try:
+            await engine.run(
+                agent_definition=agent,
+                scenario=scenario,
+                run_id="run_vapi_bad_mon",
+                min_turn_messages=2,
+            )
+        finally:
+            CALL_CONNECTED.reset(t1)
+            CALL_MONITOR.reset(t2)
+
+    with caplog.at_level(logging.DEBUG):
+        asyncio.run(run_engine())
+
+    assert events == [("call_connected", "vapi_bad_mon_1")]
+    assert bad_url not in caplog.text
+    assert "broken_bridge_secret" not in caplog.text
+    assert "badport_bridge_secret" not in caplog.text
+
+
+def _install_originator_engine(monkeypatch, *, originator):
+    monkeypatch.setenv("LIVEKIT_API_KEY", "key")
+    monkeypatch.setenv("LIVEKIT_API_SECRET", "secret")
+    monkeypatch.setenv("HARNESS_CALLER_BARGE_IN_RATE", "0")
+
+    audio_kind = livekit.rtc.TrackKind.KIND_AUDIO
+
+    class _FakeRoom:
+        def __init__(self) -> None:
+            self.remote_participants = {
+                "sip-in": SimpleNamespace(
+                    identity="sip-in-caller",
+                    sid="participant-sip-in",
+                    attributes={"sip.callStatus": "active"},
+                    track_publications={
+                        "track-sip-in": SimpleNamespace(sid="track-sip-in", kind=audio_kind)
+                    },
+                )
+            }
+
+        async def connect(self, _url, _token):
+            pass
+
+        async def disconnect(self):
+            pass
+
+        def on(self, _event, callback=None):
+            return callback
+
+        def off(self, _event, _callback):
+            pass
+
+        def register_text_stream_handler(self, _topic, handler=None):
+            return handler
+
+        def unregister_text_stream_handler(self, _topic):
+            pass
+
+    class _FakeSession:
+        def __init__(self) -> None:
+            self.history = SimpleNamespace(
+                items=[
+                    SimpleNamespace(type="message", role="user", text_content="hi"),
+                    SimpleNamespace(type="message", role="assistant", text_content="ok"),
+                ]
+            )
+
+        def on(self, event, callback):
+            if event == "close":
+                asyncio.get_running_loop().call_soon(callback, None)
+
+        def shutdown(self, *, drain=True):
+            pass
+
+        async def wait_for_inactive(self):
+            pass
+
+    class _FakeCustomerAgent:
+        def __init__(self) -> None:
+            self.end_requested = asyncio.Event()
+            self.end_requested.set()
+
+        def end_of_call(self):
+            pass
+
+        async def start_session(self, _room, **_kwargs):
+            return _FakeSession()
+
+        def open_conversation(self):
+            pass
+
+    room_names: list[str] = []
+
+    class _FakeRoomApi:
+        async def create_room(self, request):
+            room_names.append(request.name)
+
+        async def delete_room(self, _request):
+            pass
+
+    class _FakeSipApi:
+        async def list_sip_dispatch_rule(self, _request):
+            expected_room = room_names[-1] if room_names else ""
+            item = SimpleNamespace(
+                name="inbound-rule",
+                sip_dispatch_rule_id="SD_in",
+                trunk_ids=["ST_in"],
+                rule=SimpleNamespace(
+                    dispatch_rule_direct=SimpleNamespace(room_name=expected_room)
+                ),
+            )
+            return SimpleNamespace(items=[item])
+
+        async def delete_sip_dispatch_rule(self, _request):
+            pass
+
+    class _FakeApi:
+        def __init__(self) -> None:
+            self.room = _FakeRoomApi()
+            self.agent_dispatch = SimpleNamespace(create_dispatch=lambda _r: asyncio.sleep(0))
+            self.sip = _FakeSipApi()
+
+        async def aclose(self):
+            pass
+
+    class _FakeToken:
+        def __init__(self, *_args):
+            pass
+
+        def with_identity(self, _identity):
+            return self
+
+        def with_grants(self, _grants):
+            return self
+
+        def to_jwt(self):
+            return "jwt-token"
+
+    monkeypatch.setattr(livekit.rtc, "Room", lambda: _FakeRoom())
+    monkeypatch.setattr(livekit.api, "LiveKitAPI", lambda *_args: _FakeApi())
+    monkeypatch.setattr(livekit, "AccessToken", _FakeToken)
+    async def _fake_evidence(**_kwargs):
+        return None, []
+
+    async def _fake_dispatch(*_args, **_kwargs):
+        return "SD_reused", False
+
+    monkeypatch.setattr(livekit, "_ensure_sip_inbound_dispatch", _fake_dispatch)
+    monkeypatch.setattr(livekit, "build_call_originator", lambda _transport: originator)
+    monkeypatch.setattr(livekit, "_collect_provider_evidence", _fake_evidence)
+
+    engine = livekit.LiveKitEngine()
+
+    async def _fake_create(_persona, _scenario, **_kwargs):
+        return _FakeCustomerAgent(), None
+
+    monkeypatch.setattr(engine, "_create_customer_agent", _fake_create)
+    scenario = Scenario(
+        name="voice",
+        dataset=[
+            Persona(
+                persona={"name": "Caller"},
+                situation="Need help.",
+                outcome="Resolved.",
+            )
+        ],
+    )
+    return engine, scenario
+
+
+def test_vapi_originator_requests_listen_enabled_and_engine_emits_call_monitor(
+    monkeypatch, caplog
+) -> None:
+    import httpx
+    from fi.simulate.endpoints.vapi import VapiCallOriginator
+
+    captured_post: dict[str, object] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/assistant/asst_1":
+            return httpx.Response(200, json={"monitorPlan": {"controlAuthenticationEnabled": False}})
+        if request.url.path == "/phone-number/phone_1":
+            return httpx.Response(200, json={})
+        if request.method == "POST" and request.url.path == "/call":
+            captured_post["body"] = json.loads(request.content)
+            return httpx.Response(
+                201,
+                json={
+                    "id": "vapi_orig_77",
+                    "status": "queued",
+                    "monitor": {"listenUrl": SECRET_LISTEN_URL},
+                },
+            )
+        if request.method == "GET" and request.url.path == "/call/vapi_orig_77":
+            return httpx.Response(
+                200,
+                json={
+                    "id": "vapi_orig_77",
+                    "status": "ended",
+                    "name": originator._call_marker,
+                    "assistantId": "asst_1",
+                    "phoneNumberId": "phone_1",
+                    "customer": {"number": "+12065550100"},
+                },
+            )
+        return httpx.Response(200, json={})
+
+    client = httpx.AsyncClient(base_url="https://api.vapi.ai", transport=httpx.MockTransport(handler))
+    originator = VapiCallOriginator(
+        api_key="vapi-key",
+        assistant_id="asst_1",
+        phone_number_id="phone_1",
+        destination="+12065550100",
+        client=client,
+    )
+    originator._POLL_INTERVAL_SECONDS = 0
+
+    engine, scenario = _install_originator_engine(monkeypatch, originator=originator)
+    events: list[tuple] = []
+
+    async def on_connected(provider_call_id: str) -> None:
+        events.append(("call_connected", provider_call_id))
+
+    async def on_monitor(provider: str, listen_url: str, expires_at: str | None) -> None:
+        events.append(("call_monitor", provider, listen_url, expires_at))
+
+    agent = AgentDefinition(
+        name="vapi-originated-target",
+        url="wss://livekit.example.com",
+        room_name="vapi-orig-room-{test_case_id}",
+        room_mode="managed",
+        system_prompt="Help caller.",
+        transport={
+            "kind": "sip_inbound",
+            "sip_trunk_id": "ST_in",
+            "dispatch_rule_name": "inbound-rule",
+            "inbound_call_originator": "vapi",
+        },
+        provider_evidence={
+            "provider": "vapi",
+            "call_id_source": "originator_response",
+        },
+    )
+
+    async def run() -> object:
+        t1 = CALL_CONNECTED.set(on_connected)
+        t2 = CALL_MONITOR.set(on_monitor)
+        try:
+            return await engine.run(
+                agent_definition=agent,
+                scenario=scenario,
+                run_id="run_vapi_orig",
+                min_turn_messages=2,
+            )
+        finally:
+            CALL_CONNECTED.reset(t1)
+            CALL_MONITOR.reset(t2)
+            await client.aclose()
+
+    with caplog.at_level(logging.DEBUG):
+        report = asyncio.run(run())
+
+    assert captured_post["body"]["assistantOverrides"]["monitorPlan"] == {
+        "listenEnabled": True,
+        "controlEnabled": True,
+        "controlAuthenticationEnabled": False,
+    }
+    assert events == [
+        ("call_connected", "vapi_orig_77"),
+        ("call_monitor", "vapi", SECRET_LISTEN_URL, None),
+    ]
+    assert SECRET_LISTEN_URL not in caplog.text
+    assert SECRET_LISTEN_URL not in report.model_dump_json()
+
+
+def test_vapi_originator_malformed_bracketed_monitor_url_still_connects_and_emits_call_connected(
+    monkeypatch, caplog
+) -> None:
+    import httpx
+    from fi.simulate.endpoints.vapi import VapiCallOriginator
+
+    bad_url = "wss://[broken_originator_secret/listen"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/assistant/asst_1":
+            return httpx.Response(200, json={"monitorPlan": {"controlAuthenticationEnabled": False}})
+        if request.url.path == "/phone-number/phone_1":
+            return httpx.Response(200, json={})
+        if request.method == "POST" and request.url.path == "/call":
+            return httpx.Response(
+                201,
+                json={
+                    "id": "vapi_orig_bad_1",
+                    "status": "queued",
+                    "monitor": {"listenUrl": bad_url},
+                },
+            )
+        if request.method == "GET" and request.url.path == "/call/vapi_orig_bad_1":
+            return httpx.Response(
+                200,
+                json={
+                    "id": "vapi_orig_bad_1",
+                    "status": "ended",
+                    "name": originator._call_marker,
+                    "assistantId": "asst_1",
+                    "phoneNumberId": "phone_1",
+                    "customer": {"number": "+12065550100"},
+                },
+            )
+        return httpx.Response(200, json={})
+
+    client = httpx.AsyncClient(base_url="https://api.vapi.ai", transport=httpx.MockTransport(handler))
+    originator = VapiCallOriginator(
+        api_key="vapi-key",
+        assistant_id="asst_1",
+        phone_number_id="phone_1",
+        destination="+12065550100",
+        client=client,
+    )
+    originator._POLL_INTERVAL_SECONDS = 0
+
+    engine, scenario = _install_originator_engine(monkeypatch, originator=originator)
+    events: list[tuple] = []
+
+    async def on_connected(provider_call_id: str) -> None:
+        events.append(("call_connected", provider_call_id))
+
+    async def on_monitor(provider: str, listen_url: str, expires_at: str | None) -> None:
+        events.append(("call_monitor", provider, listen_url, expires_at))
+
+    agent = AgentDefinition(
+        name="vapi-originated-target",
+        url="wss://livekit.example.com",
+        room_name="vapi-orig-bad-room-{test_case_id}",
+        room_mode="managed",
+        system_prompt="Help caller.",
+        transport={
+            "kind": "sip_inbound",
+            "sip_trunk_id": "ST_in",
+            "dispatch_rule_name": "inbound-rule",
+            "inbound_call_originator": "vapi",
+        },
+        provider_evidence={
+            "provider": "vapi",
+            "call_id_source": "originator_response",
+        },
+    )
+
+    async def run() -> None:
+        t1 = CALL_CONNECTED.set(on_connected)
+        t2 = CALL_MONITOR.set(on_monitor)
+        try:
+            await engine.run(
+                agent_definition=agent,
+                scenario=scenario,
+                run_id="run_vapi_orig_bad",
+                min_turn_messages=2,
+            )
+        finally:
+            CALL_CONNECTED.reset(t1)
+            CALL_MONITOR.reset(t2)
+            await client.aclose()
+
+    with caplog.at_level(logging.DEBUG):
+        asyncio.run(run())
+
+    assert events == [("call_connected", "vapi_orig_bad_1")]
+    assert bad_url not in caplog.text
+    assert "broken_originator_secret" not in caplog.text
