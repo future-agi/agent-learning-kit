@@ -80,3 +80,38 @@ Notion (M05) is outside Wave A and was removed.
   scenario's reference: the arguments its solution marks `fixed`. A value no step fixes is not
   graded by the check. In the verticals, a check that governs a write counts the mail, Slack and
   document evidence the reference fixes only when it was read before that write.
+
+## Publishing ready environments with fixed Train/Test assignments
+
+A ready environment includes a reviewed `suite/splits.json`. The file names the
+current scenarios and retains every historical assignment, including removed tasks.
+It is covered by the suite manifest digest. A build never silently reshuffles it.
+
+When adding a world, add its package and its name to `READY_ENVIRONMENTS` in
+`ready.py`, then generate the source declaration:
+
+```sh
+python -m fi.alk.environments.splits --write --world YOUR_WORLD
+```
+
+Commit the declaration together with the environment. Run the same command after
+adding or removing scenarios: existing assignments, including returning tasks, are
+preserved. New tasks use the deterministic stratified planner. A published suite
+needs at least four Test tasks and one Train task. Normal checks do not write files:
+
+```sh
+python -m fi.alk.environments.splits
+python -m fi.alk.environments.splits --base-ref origin/main
+```
+
+The PR workflow checks against the base revision and rejects deleted or changed
+assignments. The release build proves each ready suite on PostgreSQL and seals the
+split file with it. Each ready manifest entry declares
+`split_schema: futureagi.ready-splits.v1`.
+
+The existing release workflow opens the FutureAGI pin PR. FutureAGI's matching
+locking change must be deployed before that pin: installation then runs
+`seed_ready_environments --lock`, verifies the package and its declared assignments,
+and publishes the lock. It does not generate a different split for each customer.
+Unchanged workspace adoptions inherit this baseline; customized copies use the
+workspace locking flow and cannot claim the official benchmark unchanged.

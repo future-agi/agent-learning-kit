@@ -10,8 +10,8 @@ nothing, custom scenarios included.
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Mapping, Sequence
 
 from fi.alk.splits import RULE, TEST, TRAIN, Task, category, plan
 
@@ -42,6 +42,14 @@ def read_splits(root: Path) -> tuple[str, dict[str, str]] | None:
         raw = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         raise ReleaseError("suite_splits_invalid", f"{SPLITS}: {exc}") from exc
+    if isinstance(raw, dict) and "schema_version" in raw:
+        from fi.alk.environments.splits import assignments
+
+        try:
+            assignments(raw, raw.get("suite"))
+        except (ValueError, TypeError) as exc:
+            raise ReleaseError("suite_splits_invalid", f"{SPLITS}: {exc}") from exc
+        return raw["rule"], raw["splits"]
     if (
         not isinstance(raw, dict)
         or set(raw) != {"rule", "splits"}
@@ -49,10 +57,13 @@ def read_splits(root: Path) -> tuple[str, dict[str, str]] | None:
         or not isinstance(raw["splits"], dict)
     ):
         raise ReleaseError(
-            "suite_splits_invalid", f'{SPLITS} must be {{"rule": ..., "splits": {{...}}}}'
+            "suite_splits_invalid",
+            f'{SPLITS} must be {{"rule": ..., "splits": {{...}}}}',
         )
     splits = raw["splits"]
-    if bad := sorted(key for key, value in splits.items() if value not in (TRAIN, TEST)):
+    if bad := sorted(
+        key for key, value in splits.items() if value not in (TRAIN, TEST)
+    ):
         raise ReleaseError(
             "suite_splits_invalid", f"{SPLITS}: not train or test: {', '.join(bad)}"
         )
@@ -70,7 +81,9 @@ def _tasks(root: Path, loaded: Sequence[tuple[SuiteScenario, Scenario]]) -> list
         if not catalogue or catalogue.intersection(scenario.sub_goals)
     ]
     if empty := [t for t in tasks if not t.key.strip()]:
-        raise ReleaseError("suite_scenario_key_empty", f"{len(empty)} blank scenario key(s)")
+        raise ReleaseError(
+            "suite_scenario_key_empty", f"{len(empty)} blank scenario key(s)"
+        )
     return tasks
 
 
@@ -93,7 +106,9 @@ def sealed_splits(
     """
     if parent_root is not None:
         carried = (
-            (parent_root / SPLITS).read_bytes() if (parent_root / SPLITS).is_file() else None
+            (parent_root / SPLITS).read_bytes()
+            if (parent_root / SPLITS).is_file()
+            else None
         )
         if (root / SPLITS).is_file() and (root / SPLITS).read_bytes() != carried:
             raise ReleaseError(
@@ -102,13 +117,29 @@ def sealed_splits(
             )
         return carried
     rule, assigned = read_splits(root) or (RULE, {})
+    if (root / SPLITS).is_file():
+        raw = json.loads((root / SPLITS).read_text())
+        if "schema_version" in raw:
+            if raw["suite"] == name:
+                from fi.alk.environments.splits import prepare
+
+                try:
+                    document = prepare(root, name, raw)
+                except (ValueError, TypeError) as exc:
+                    raise ReleaseError("suite_splits_invalid", str(exc)) from exc
+                return (json.dumps(document, indent=2, sort_keys=True) + "\n").encode()
+            # A renamed private root keeps the source assignments, but has no
+            # authority to publish a canonical ledger for the original ready suite.
+            assigned = raw["assignments"]
     if rule != RULE:
         raise ReleaseError(
             "suite_splits_rule",
             f"{SPLITS} was decided by rule {rule!r}; this kit applies {RULE!r} and "
             "will not re-decide a split",
         )
-    return dump_splits({**assigned, **plan(_tasks(root, loaded), assigned, seed=name).splits})
+    return dump_splits(
+        {**assigned, **plan(_tasks(root, loaded), assigned, seed=name).splits}
+    )
 
 
 def split_suite(suite_root: str | Path) -> dict[str, str]:
@@ -129,7 +160,9 @@ def split_suite(suite_root: str | Path) -> dict[str, str]:
             "suite_splits_unknown",
             f"a suite sealed before {SPLITS} declares no split; it is decided only at seal time",
         )
-    loaded = [(entry, read_folder(root, Path(entry.path).name)) for entry in release.scenarios]
+    loaded = [
+        (entry, read_folder(root, Path(entry.path).name)) for entry in release.scenarios
+    ]
     tasks = _tasks(root, loaded)
     scored = {task.key for task in tasks}
     return {key: value for key, value in declared[1].items() if key in scored}
