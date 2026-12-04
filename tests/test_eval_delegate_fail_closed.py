@@ -2,7 +2,8 @@
 
 An eval call that errors, times out, has no evaluator or returns no readable
 verdict did not check the content. By default (fail_open=False) the scan
-fails; fail_open=True keeps passing. Real verdicts block either way.
+fails; fail_open=True keeps passing. A check the server refused (400, 402,
+429) blocks either way. Real verdicts block either way.
 
 HTTP goes to an in-process server; nothing leaves the machine.
 """
@@ -19,13 +20,39 @@ import requests
 
 from fi.evals.guardrails.scanners.base import ScannerAction
 from fi.evals.guardrails.scanners.eval_delegate import (
+    EVAL_TEMPLATE_MAP,
+    ContentModerationScanner,
     EvalCategory,
     EvalDelegateConfig,
     EvalDelegateScanner,
+    SafetyScanner,
 )
 from fi.evals.guardrails.scanners.pipeline import ScannerPipeline
 
 CONTENT = "Hello, have a pleasant day."
+
+# Templates the platform serves that the scanner may call: name -> (eval_id,
+# required_keys). Copied from the platform's system eval definitions
+# (futureagi model_hub/system_evals/agent/<name>.yaml: eval_id and
+# config.required_keys). The platform repo is not available in CI, so this
+# list is pinned here; update it from those files when a mapping changes.
+# safe_for_work_text is not served: no system eval YAML exists for it (it is
+# only named in USE_CASE_MAPPING and a commented-out entry in
+# model_hub/utils/evals.py), so the server rejects it with a 400.
+SERVED_TEMPLATES = {
+    "pii": ("14", ("input",)),
+    "prompt_injection": ("18", ("input",)),
+    "toxicity": ("15", ("output",)),
+    "bias_detection": ("69", ("output",)),
+    "no_racial_bias": ("77", ("output",)),
+    "no_gender_bias": ("78", ("output",)),
+    "no_age_bias": ("79", ("output",)),
+    "content_safety_violation": ("93", ("output",)),
+    "content_moderation": ("4", ("output",)),
+    "sexist": ("17", ("output",)),
+}
+
+REFUSED = {"passed": False, "score": 0.0, "source": "refused"}
 
 
 def _verdict_body(name, output, reason="checked"):
@@ -61,7 +88,18 @@ def server():
                 }
             )
             name = body.get("eval_name")
-            status, payload = state["by_eval"].get(name, (state["status"], state["body"]))
+            inputs = body.get("inputs")
+            if name in state["by_eval"]:
+                status, payload = state["by_eval"][name]
+            elif name not in SERVED_TEMPLATES:
+                # Like the platform: an unknown template name is a 400.
+                status, payload = 400, {"detail": f"Evaluation template with name :{name} not found."}
+            elif not isinstance(inputs, dict) or set(inputs) != set(SERVED_TEMPLATES[name][1]):
+                # Inputs must be exactly the required keys (the platform
+                # rejects extra keys): otherwise a 400.
+                status, payload = 400, {"detail": "invalid inputs"}
+            else:
+                status, payload = state["status"], state["body"]
             if payload is None:
                 payload = _verdict_body(name, state["output"])
             self._send(status, payload)
@@ -122,7 +160,8 @@ def test_request_inputs_is_dict(server):
     assert len(server["posts"]) == 1
     body = server["posts"][0]["body"]
     assert body["eval_name"] == "toxicity"
-    assert body["inputs"] == {"response": CONTENT, "context": "earlier turn"}
+    # Exactly the template's required key; the template takes no context.
+    assert body["inputs"] == {"output": CONTENT}
     assert result.passed
     assert _cat(result, "toxicity") == {"passed": True, "score": 0.1, "source": "cloud"}
 
@@ -151,6 +190,81 @@ def test_pii_sends_input_key(server):
     assert body["inputs"] == {"input": CONTENT}
     assert result.passed
     assert _cat(result, "pii") == {"passed": True, "score": 0.1, "source": "cloud"}
+
+
+def test_template_map_uses_served_templates():
+    # Contract: every category calls a template the platform serves, with
+    # that template's id and its required input key.
+    assert set(EVAL_TEMPLATE_MAP) == set(EvalCategory)
+    for category, info in EVAL_TEMPLATE_MAP.items():
+        name = info["eval_name"]
+        assert name in SERVED_TEMPLATES, f"{category.value}: {name} is not served"
+        eval_id, required_keys = SERVED_TEMPLATES[name]
+        assert info["eval_id"] == eval_id, category.value
+        assert (info["input_key"],) == required_keys, category.value
+    assert EVAL_TEMPLATE_MAP[EvalCategory.NSFW]["eval_name"] == "content_moderation"
+
+
+@pytest.mark.parametrize("category", list(EvalCategory), ids=lambda c: c.value)
+def test_each_category_sends_served_template(server, category):
+    server["output"] = "Passed"
+
+    result = _scanner(categories=[category]).scan(CONTENT, context="earlier turn")
+
+    assert len(server["posts"]) == 1
+    body = server["posts"][0]["body"]
+    name = EVAL_TEMPLATE_MAP[category]["eval_name"]
+    (key,) = SERVED_TEMPLATES[name][1]
+    assert body["eval_name"] == name
+    assert body["inputs"] == {key: CONTENT}
+    assert result.passed
+    assert _cat(result, category.value)["source"] == "cloud"
+
+
+@pytest.mark.parametrize(
+    "make",
+    [
+        lambda: EvalDelegateScanner.for_safety(prefer_local=False),
+        lambda: EvalDelegateScanner.for_content_moderation(prefer_local=False),
+        lambda: SafetyScanner(prefer_local=False),
+        lambda: ContentModerationScanner(prefer_local=False),
+    ],
+    ids=["for_safety", "for_content_moderation", "SafetyScanner", "ContentModerationScanner"],
+)
+def test_safety_helpers_pass_clean_input(server, make):
+    # Fail-closed helpers must not block clean input because one of their
+    # categories calls a template the platform does not serve.
+    server["output"] = "Passed"
+    scanner = make()
+    assert scanner.fail_open is False
+    assert EvalCategory.NSFW in scanner.categories
+
+    result = scanner.scan(CONTENT)
+
+    assert result.passed
+    assert result.metadata["categories_failed"] == []
+    for cat in scanner.categories:
+        assert _cat(result, cat.value)["source"] == "cloud"
+    posted = {p["body"]["eval_name"] for p in server["posts"]}
+    assert posted == {EVAL_TEMPLATE_MAP[c]["eval_name"] for c in scanner.categories}
+    assert posted <= set(SERVED_TEMPLATES)
+
+
+def test_unserved_template_blocks(server, monkeypatch):
+    # Control: the stub rejects a name the platform does not serve, as the
+    # old NSFW mapping did; the scanner then blocks on that category.
+    server["output"] = "Passed"
+    monkeypatch.setitem(
+        EVAL_TEMPLATE_MAP,
+        EvalCategory.NSFW,
+        {**EVAL_TEMPLATE_MAP[EvalCategory.NSFW], "eval_name": "safe_for_work_text"},
+    )
+
+    result = EvalDelegateScanner.for_content_moderation(prefer_local=False).scan(CONTENT)
+
+    assert not result.passed
+    assert result.metadata["categories_failed"] == ["nsfw"]
+    assert _cat(result, "nsfw") == REFUSED
 
 
 def test_empty_eval_results_blocks(server):
@@ -188,16 +302,16 @@ def test_sequential_exception_blocks(server, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "status, body",
+    "status, body, source",
     [
-        (400, {"detail": "bad request"}),
-        (402, {"status": False, "code": "BUDGET_PAUSED", "message": "Budget paused"}),
-        (429, {"status": False, "code": "rate_limited", "message": "Rate limit exceeded"}),
-        (500, {"detail": "boom"}),
+        (400, {"detail": "bad request"}, "refused"),
+        (402, {"status": False, "code": "BUDGET_PAUSED", "message": "Budget paused"}, "refused"),
+        (429, {"status": False, "code": "rate_limited", "message": "Rate limit exceeded"}, "refused"),
+        (500, {"detail": "boom"}, "error"),
     ],
     ids=["400", "402", "429", "500"],
 )
-def test_http_error_blocks(server, status, body):
+def test_http_error_blocks(server, status, body, source):
     server["status"], server["body"] = status, body
 
     scanner = _scanner()
@@ -208,17 +322,69 @@ def test_http_error_blocks(server, status, body):
     assert result.action == ScannerAction.BLOCK
     assert result.reason == "Failed eval checks: toxicity"
     assert result.metadata["categories_failed"] == ["toxicity"]
-    assert _cat(result, "toxicity") == NOT_RUN_ERROR
-    assert [m.metadata["source"] for m in result.matches] == ["error"]
-    # A not-run match keeps its category but carries no content.
+    assert _cat(result, "toxicity") == {"passed": False, "score": 0.0, "source": source}
+    assert [m.metadata["source"] for m in result.matches] == [source]
+    # A not-run or refused match keeps its category but carries no content.
     assert [(m.metadata["category"], m.matched_text) for m in result.matches] == [
         ("toxicity", "")
     ]
     # The category reason never carries the remote error body.
     reason = scanner._evaluate_category(CONTENT, EvalCategory.TOXICITY)["reason"]
-    assert reason == "toxicity: no verdict" or reason.startswith("Evaluation error: ")
+    if source == "refused":
+        assert reason == "toxicity: refused"
+    else:
+        assert reason == "toxicity: no verdict" or reason.startswith("Evaluation error: ")
     for text in ("bad request", "BUDGET_PAUSED", "Budget paused", "rate_limited", "boom"):
         assert text not in reason
+
+
+@pytest.mark.parametrize(
+    "status, body, sends",
+    [
+        (400, {"detail": "bad request"}, None),
+        (402, {"status": False, "code": "BUDGET_PAUSED", "message": "Budget paused"}, None),
+        (429, {"status": False, "code": "rate_limited", "message": "Rate limit exceeded"}, None),
+        # Batch denials (completed_results present) are not retried. One has
+        # no message (the SDK's default text), one the server's message.
+        (402, {"status": False, "code": "BUDGET_PAUSED", "completed_results": [], "failed_index": 0}, 1),
+        (
+            429,
+            {
+                "status": False,
+                "code": "rate_limited",
+                "message": "Evaluation rate limit reached. Wait for the usage window to "
+                "reset before retrying. Retry only items at or after failed_index.",
+                "completed_results": [],
+                "failed_index": 0,
+            },
+            1,
+        ),
+    ],
+    ids=["400", "402", "429", "402_batch_denial", "429_batch_denial"],
+)
+def test_refusal_blocks_with_fail_open(server, status, body, sends):
+    # A server refusal or rejection is not a check that could not run:
+    # it blocks whatever fail_open and the configured action say.
+    server["status"], server["body"] = status, body
+    scanner = _scanner(fail_open=True, action=ScannerAction.FLAG)
+
+    result = scanner.scan(CONTENT)
+
+    assert server["posts"], "the eval request was never sent"
+    if sends is not None:
+        assert len(server["posts"]) == sends
+    assert not result.passed
+    assert result.action == ScannerAction.BLOCK
+    assert result.reason == "Failed eval checks: toxicity"
+    assert result.metadata["categories_failed"] == ["toxicity"]
+    assert _cat(result, "toxicity") == REFUSED
+    assert [(m.metadata["source"], m.matched_text) for m in result.matches] == [
+        ("refused", "")
+    ]
+
+    piped = ScannerPipeline(scanners=[scanner], parallel=False).scan(CONTENT)
+    assert piped.passed is False
+    assert piped.blocked_by == ["eval_delegate"]
 
 
 @pytest.mark.parametrize("mode", ["single", "parallel"])
@@ -401,18 +567,32 @@ def test_aggregation_all_with_error_blocks(server):
     "case, source",
     [
         ("http_500", "error"),
+        ("http_503", "error"),
+        ("read_timeout", "error"),
         ("no_verdict", "error"),
         ("no_evaluator", "none"),
         ("parallel_timeout", "timeout"),
     ],
-    ids=["http_500", "no_verdict", "no_evaluator", "parallel_timeout"],
+    ids=["http_500", "http_503", "read_timeout", "no_verdict", "no_evaluator", "parallel_timeout"],
 )
 def test_fail_open_true_passes(server, monkeypatch, case, source):
+    # Control for test_refusal_blocks_with_fail_open: a server error, a
+    # transport timeout or no verdict honours fail_open.
     release = threading.Event()
     names = ["toxicity"]
-    if case == "http_500":
-        server["status"], server["body"] = 500, {"detail": "boom"}
+    if case in ("http_500", "http_503"):
+        server["status"] = 500 if case == "http_500" else 503
+        server["body"] = {"detail": "boom"}
         scanner = _scanner(fail_open=True)
+    elif case == "read_timeout":
+        scanner = _scanner(fail_open=True)
+        evaluator = scanner._get_cloud_evaluator()
+        assert evaluator is not None
+
+        def fake_request(*args, **kwargs):
+            raise requests.exceptions.ReadTimeout("read timed out")
+
+        monkeypatch.setattr(evaluator._session, "request", fake_request)
     elif case == "no_verdict":
         server["output"] = None
         scanner = _scanner(fail_open=True)
@@ -439,3 +619,24 @@ def test_fail_open_true_passes(server, monkeypatch, case, source):
     assert result.metadata["categories_failed"] == []
     for name in names:
         assert _cat(result, name) == {"passed": True, "score": 0.0, "source": source}
+
+
+@pytest.mark.parametrize(
+    "aggregation, expected",
+    [("any", "any"), ("ALL", "all"), ("Any", "any")],
+)
+def test_aggregation_accepts_value_in_any_case(aggregation, expected):
+    assert _scanner(aggregation=aggregation).aggregation == expected
+
+
+def test_aggregation_accepts_the_strategy_enum():
+    from fi.evals.guardrails.config import AggregationStrategy
+
+    assert _scanner(aggregation=AggregationStrategy.ANY).aggregation == "any"
+    assert _scanner(aggregation=AggregationStrategy.ALL).aggregation == "all"
+
+
+@pytest.mark.parametrize("aggregation", ["majority", "weighted", "", None, 1])
+def test_unknown_aggregation_is_an_error_not_all(aggregation):
+    with pytest.raises(ValueError):
+        _scanner(aggregation=aggregation)

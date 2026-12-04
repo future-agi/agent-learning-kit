@@ -10,6 +10,7 @@ Provides the primary interface for content screening with support for:
 """
 
 import asyncio
+import copy
 import functools
 import logging
 import os
@@ -117,6 +118,7 @@ class Guardrails:
             fi_base_url: Base URL for FutureAGI API
         """
         self.config = config or GuardrailsConfig()
+        self.config.aggregation = self._aggregation_strategy(self.config.aggregation)
         self._fi_api_key = fi_api_key
         self._fi_secret_key = fi_secret_key
         self._fi_base_url = fi_base_url
@@ -158,6 +160,20 @@ class Guardrails:
         """
         from fi.evals.guardrails.discovery import get_backend_details
         return get_backend_details()
+
+    @staticmethod
+    def _aggregation_strategy(value: Any) -> AggregationStrategy:
+        """The AggregationStrategy for a member or its value; ValueError for anything else."""
+        if isinstance(value, AggregationStrategy):
+            return value
+        if isinstance(value, str):
+            try:
+                return AggregationStrategy(value.strip().lower())
+            except ValueError:
+                pass
+        raise ValueError(
+            f"aggregation must be one of {[s.value for s in AggregationStrategy]}, got {value!r}"
+        )
 
     def _load_backends(self):
         """Initialize model backends based on configuration."""
@@ -465,6 +481,7 @@ class Guardrails:
             Aggregated GuardrailsResponse
         """
         start_time = time.time()
+        strategy = self._aggregation_strategy(self.config.aggregation)
 
         # Handle empty content
         if not content or not content.strip():
@@ -501,7 +518,7 @@ class Guardrails:
 
         # Step 2: Run model backends
         use_weighted_early_exit = (
-            self.config.aggregation == AggregationStrategy.WEIGHTED
+            strategy is AggregationStrategy.WEIGHTED
             and len(self.backends) > 1
         )
 
@@ -525,7 +542,6 @@ class Guardrails:
                     weights.get(m.value, 1.0) for m in self.backends
                 )
                 failed_weight = 0.0
-                passed_weight = 0.0
 
                 try:
                     for future in as_completed(future_to_model, timeout=timeout_seconds):
@@ -537,23 +553,21 @@ class Guardrails:
                                 continue
                             all_results.extend(results)
 
-                            # Early exit for WEIGHTED: if accumulated weight
-                            # already decides the outcome, cancel remaining futures
+                            # Early exit for WEIGHTED: only to block, once the results so
+                            # far block when aggregated (a flagged or below-threshold
+                            # detection does not). Never pass early: an outstanding
+                            # backend may refuse or error.
                             if use_weighted_early_exit:
                                 w = weights.get(model.value, 1.0)
                                 has_fail = any(not r.passed for r in results)
                                 if has_fail:
                                     failed_weight += w
-                                else:
-                                    passed_weight += w
                                 threshold = self.config.weighted_threshold
-                                if failed_weight > threshold * total_weight:
-                                    # Enough weight to block — cancel the rest
-                                    for f in future_to_model:
-                                        f.cancel()
-                                    break
-                                if passed_weight >= (1 - threshold) * total_weight:
-                                    # Remaining models can't tip the balance — pass early
+                                if (
+                                    failed_weight > threshold * total_weight
+                                    and self._partial_blocks(content, all_results)
+                                ):
+                                    # The results so far block — cancel the rest
                                     for f in future_to_model:
                                         f.cancel()
                                     break
@@ -569,7 +583,6 @@ class Guardrails:
                 weights.get(m.value, 1.0) for m in self.backends
             )
             failed_weight = 0.0
-            passed_weight = 0.0
 
             for model, backend in self.backends.items():
                 try:
@@ -579,18 +592,18 @@ class Guardrails:
                         continue
                     all_results.extend(results)
 
-                    # Early exit for WEIGHTED sequential
+                    # Early exit for WEIGHTED sequential: only to block (once the results
+                    # so far block when aggregated), never to pass
                     if use_weighted_early_exit:
                         w = weights.get(model.value, 1.0)
                         has_fail = any(not r.passed for r in results)
                         if has_fail:
                             failed_weight += w
-                        else:
-                            passed_weight += w
                         threshold = self.config.weighted_threshold
-                        if failed_weight > threshold * total_weight:
-                            break
-                        if passed_weight >= (1 - threshold) * total_weight:
+                        if (
+                            failed_weight > threshold * total_weight
+                            and self._partial_blocks(content, all_results)
+                        ):
                             break
 
                 except Exception as e:
@@ -645,6 +658,7 @@ class Guardrails:
             Aggregated GuardrailsResponse
         """
         start_time = time.time()
+        self._aggregation_strategy(self.config.aggregation)
 
         # Handle empty content
         if not content or not content.strip():
@@ -772,18 +786,53 @@ class Guardrails:
         return categories
 
     @staticmethod
-    def _error_block_categories(results: List[GuardrailResult]) -> List[str]:
-        """["error"] plus the categories of results that blocked (not scanner flags)."""
+    def _scanner_error_names(results: List[GuardrailResult]) -> Optional[str]:
+        """Names each blocking scanner check that did not run: "scanner:<name>: error"."""
+        names = [
+            f"{r.model}: error"
+            for r in results
+            if r.model.startswith("scanner:")
+            and r.category == "error"
+            and not r.passed
+            and r.action == "block"
+        ]
+        return "; ".join(names) or None
+
+    def _result_blocks(self, r: GuardrailResult) -> bool:
+        """Whether one result blocks on its own: category threshold and action, no voting."""
+        if r.category == "refused":
+            return True
+        if r.model.startswith("scanner:"):
+            return not r.passed and r.action == "block"
+        category_config = self.config.categories.get(r.category)
+        if category_config is None:
+            return not r.passed
+        if category_config.enabled:
+            failed = r.score >= category_config.threshold
+        else:
+            failed = not r.passed
+        return failed and category_config.action == "block"
+
+    def _error_block_categories(self, results: List[GuardrailResult]) -> List[str]:
+        """["error"] plus the categories of results that block (not flags, warnings or
+        detections below their category threshold)."""
         categories: List[str] = ["error"]
         for r in results:
             if (
-                not r.passed
-                and (r.action == "block" or not r.model.startswith("scanner:"))
-                and r.category not in ("error", "safe", "empty")
+                r.category not in ("error", "safe", "empty")
                 and r.category not in categories
+                and self._result_blocks(r)
             ):
                 categories.append(r.category)
         return categories
+
+    def _partial_blocks(self, content: str, results: List[GuardrailResult]) -> bool:
+        """Whether the results so far already block once aggregated.
+
+        Aggregates copies: thresholds update results in place.
+        """
+        partial = self._aggregate_results(content, [copy.copy(r) for r in results], 0.0)
+        return not partial.passed
 
     def _scanner_blocked_response(
         self,
@@ -798,6 +847,7 @@ class Guardrails:
             latency_ms=elapsed_ms,
             models_used=[m.value for m in self.backends.keys()],
             results=results,
+            reason=self._scanner_error_names(results),
         )
 
     def _aggregate_results(
@@ -918,6 +968,8 @@ class Guardrails:
             original_content=content,
             total_latency_ms=elapsed_ms,
             models_used=models_used,
+            # A scanner check that did not run still blocks when failing open: name it.
+            error=self._scanner_error_names(results),
         )
 
     def _apply_thresholds(
@@ -972,15 +1024,15 @@ class Guardrails:
         # models that flagged this specific category. Models that returned
         # "safe" instead are implicit passes for any category they didn't flag.
         total_count = max(total_voters, len(cat_results))
-        strategy = self.config.aggregation
+        strategy = self._aggregation_strategy(self.config.aggregation)
 
-        if strategy == AggregationStrategy.ANY:
+        if strategy is AggregationStrategy.ANY:
             return failed_count > 0
-        elif strategy == AggregationStrategy.ALL:
+        elif strategy is AggregationStrategy.ALL:
             return failed_count == total_count
-        elif strategy == AggregationStrategy.MAJORITY:
+        elif strategy is AggregationStrategy.MAJORITY:
             return failed_count > total_count / 2
-        elif strategy == AggregationStrategy.WEIGHTED:
+        elif strategy is AggregationStrategy.WEIGHTED:
             weights = self.config.model_weights
             # Total weight includes ALL models that ran (from backends dict),
             # not just those that flagged this specific category.
@@ -1002,4 +1054,5 @@ class Guardrails:
 
     def __repr__(self) -> str:
         models = [m.value for m in self.config.models]
-        return f"Guardrails(models={models}, aggregation={self.config.aggregation.value})"
+        aggregation = getattr(self.config.aggregation, "value", self.config.aggregation)
+        return f"Guardrails(models={models}, aggregation={aggregation})"

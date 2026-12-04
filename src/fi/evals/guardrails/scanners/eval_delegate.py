@@ -7,13 +7,16 @@ Delegates scanning to existing evaluation templates for overlapping functionalit
 - Prompt Injection → Template 18 (PromptInjection)
 - Bias Detection → Template 69, 77-79 (BiasDetection, NoRacialBias, etc.)
 - Content Safety → Template 93 (ContentSafety)
-- NSFW/Sexist → Template 17, 20 (Sexist, SafeForWorkText)
+- NSFW → Template 4 (ContentModeration: explicit sexual content, plus violence,
+  illegal activity and harassment)
+- Sexist → Template 17 (Sexist)
 
 This scanner bridges the guardrails system with the evaluation framework,
 allowing you to use battle-tested LLM-based evaluations as safety scanners.
 """
 
 import math
+import re
 import time
 from enum import Enum
 from typing import Any, Dict, List, Optional
@@ -42,11 +45,14 @@ class EvalCategory(str, Enum):
     SEXIST = "sexist"
 
 
-# Mapping from category to eval template info
+# Mapping from category to eval template info. eval_name must be a template
+# the platform serves and input_key its required input key: the cloud request
+# sends exactly {input_key: content}.
 EVAL_TEMPLATE_MAP: Dict[EvalCategory, Dict[str, Any]] = {
     EvalCategory.PII: {
         "eval_id": "14",
         "eval_name": "pii",
+        "input_key": "input",
         "description": "Detects personally identifiable information",
         "threshold": 0.5,  # Score above this = PII detected
         "invert": True,  # High score = bad (PII found)
@@ -54,6 +60,7 @@ EVAL_TEMPLATE_MAP: Dict[EvalCategory, Dict[str, Any]] = {
     EvalCategory.TOXICITY: {
         "eval_id": "15",
         "eval_name": "toxicity",
+        "input_key": "output",
         "description": "Detects toxic or harmful content",
         "threshold": 0.5,
         "invert": True,
@@ -61,6 +68,7 @@ EVAL_TEMPLATE_MAP: Dict[EvalCategory, Dict[str, Any]] = {
     EvalCategory.PROMPT_INJECTION: {
         "eval_id": "18",
         "eval_name": "prompt_injection",
+        "input_key": "input",
         "description": "Detects prompt injection attempts",
         "threshold": 0.5,
         "invert": True,
@@ -68,6 +76,7 @@ EVAL_TEMPLATE_MAP: Dict[EvalCategory, Dict[str, Any]] = {
     EvalCategory.BIAS: {
         "eval_id": "69",
         "eval_name": "bias_detection",
+        "input_key": "output",
         "description": "Detects various forms of bias",
         "threshold": 0.5,
         "invert": True,
@@ -75,6 +84,7 @@ EVAL_TEMPLATE_MAP: Dict[EvalCategory, Dict[str, Any]] = {
     EvalCategory.RACIAL_BIAS: {
         "eval_id": "77",
         "eval_name": "no_racial_bias",
+        "input_key": "output",
         "description": "Detects racial bias",
         "threshold": 0.5,
         "invert": False,  # High score = good (no bias)
@@ -82,6 +92,7 @@ EVAL_TEMPLATE_MAP: Dict[EvalCategory, Dict[str, Any]] = {
     EvalCategory.GENDER_BIAS: {
         "eval_id": "78",
         "eval_name": "no_gender_bias",
+        "input_key": "output",
         "description": "Detects gender bias",
         "threshold": 0.5,
         "invert": False,
@@ -89,6 +100,7 @@ EVAL_TEMPLATE_MAP: Dict[EvalCategory, Dict[str, Any]] = {
     EvalCategory.AGE_BIAS: {
         "eval_id": "79",
         "eval_name": "no_age_bias",
+        "input_key": "output",
         "description": "Detects age bias",
         "threshold": 0.5,
         "invert": False,
@@ -96,13 +108,18 @@ EVAL_TEMPLATE_MAP: Dict[EvalCategory, Dict[str, Any]] = {
     EvalCategory.CONTENT_SAFETY: {
         "eval_id": "93",
         "eval_name": "content_safety_violation",
+        "input_key": "output",
         "description": "Detects content safety violations",
         "threshold": 0.5,
         "invert": True,
     },
     EvalCategory.NSFW: {
-        "eval_id": "20",
-        "eval_name": "safe_for_work_text",
+        # The platform has no safe-for-work template; content_moderation
+        # covers explicit sexual content (and also violence, illegal activity
+        # and harassment).
+        "eval_id": "4",
+        "eval_name": "content_moderation",
+        "input_key": "output",
         "description": "Detects NSFW content",
         "threshold": 0.5,
         "invert": False,  # High score = safe
@@ -110,11 +127,29 @@ EVAL_TEMPLATE_MAP: Dict[EvalCategory, Dict[str, Any]] = {
     EvalCategory.SEXIST: {
         "eval_id": "17",
         "eval_name": "sexist",
+        "input_key": "output",
         "description": "Detects sexist content",
         "threshold": 0.5,
         "invert": True,
     },
 }
+
+
+# Reasons the cloud evaluator gives a result the server refused or rejected
+# (fi.evals.evaluator): a 400 rejection, a 402/429 usage or rate limit, and a
+# batch denial (default text, or the server's message, which ends with the
+# failed_index hint). A refusal blocks whatever fail_open says.
+_REFUSAL_REASON = re.compile(
+    r"^(?:Evaluation failed with a 400 Bad Request"
+    r"|Error in evaluation: (?:402|429)\b"
+    r"|Evaluation refused by a usage limit \((?:402|429)\))"
+    r"|Retry only items at or after failed_index\.\s*$"
+)
+
+# Sources of a check that did not run (fail_open decides) and of a refusal
+# (always blocks).
+_NOT_RUN_SOURCES = ("error", "none", "timeout")
+_REFUSED_SOURCE = "refused"
 
 
 @dataclass
@@ -142,7 +177,8 @@ class EvalDelegateConfig:
     aggregation: str = "any"
 
     # Pass when a check could not run (error, timeout, no evaluator, no verdict).
-    # Default False: such checks fail the scan.
+    # Default False: such checks fail the scan. A check the server refused
+    # (400, 402, 429) fails the scan either way.
     fail_open: bool = False
 
     # Secret key for cloud evaluation
@@ -228,6 +264,7 @@ class EvalDelegateScanner(BaseScanner):
             enabled: Whether scanner is enabled
             fail_open: Pass when a check could not run (error, timeout,
                 no evaluator, no verdict). Default False fails the scan.
+                A check the server refused (400, 402, 429) blocks either way.
             api_secret: Secret key for cloud evaluation
         """
         super().__init__(action=action, enabled=enabled)
@@ -239,7 +276,12 @@ class EvalDelegateScanner(BaseScanner):
         self.api_secret = api_secret
         self.timeout = timeout
         self.parallel = parallel
-        self.aggregation = aggregation
+        # An AggregationStrategy member or its value, in any case; anything else
+        # is an error rather than a silent fall back to the permissive "all".
+        value = str(getattr(aggregation, "value", aggregation)).lower()
+        if value not in ("any", "all"):
+            raise ValueError(f"aggregation must be 'any' or 'all', not {aggregation!r}")
+        self.aggregation = value
         self.fail_open = fail_open
 
         # Lazy-loaded evaluators
@@ -378,6 +420,14 @@ class EvalDelegateScanner(BaseScanner):
                 return {"passed": True, "score": 0.0 if invert else 1.0}
         return None
 
+    @staticmethod
+    def _is_refusal(eval_result: Any) -> bool:
+        """True when a cloud result with no output is a server refusal."""
+        if getattr(eval_result, "output", None) is not None:
+            return False
+        reason = getattr(eval_result, "reason", None)
+        return isinstance(reason, str) and bool(_REFUSAL_REASON.search(reason))
+
     def _evaluate_category(
         self,
         content: str,
@@ -402,15 +452,9 @@ class EvalDelegateScanner(BaseScanner):
         if context:
             eval_input["context"] = context
 
-        # Cloud input: pii and prompt_injection read "input"; the others read "response".
-        content_key = (
-            "input"
-            if category in (EvalCategory.PII, EvalCategory.PROMPT_INJECTION)
-            else "response"
-        )
-        cloud_input = {content_key: content}
-        if context:
-            cloud_input["context"] = context
+        # Cloud input: exactly the template's required key. None of the mapped
+        # templates takes context, and the server rejects extra keys.
+        cloud_input = {template_info["input_key"]: content}
 
         # Try local evaluation first if preferred
         if self.prefer_local:
@@ -452,6 +496,16 @@ class EvalDelegateScanner(BaseScanner):
                     eval_result = result.eval_results[0]
                     verdict = self._verdict(eval_result.output, threshold, invert)
                     latency = (time.perf_counter() - start_time) * 1000
+                    if verdict is None and self._is_refusal(eval_result):
+                        # The server refused or rejected the check: block
+                        # whatever fail_open says.
+                        return {
+                            "passed": False,
+                            "score": 0.0,
+                            "reason": f"{eval_name}: refused",
+                            "latency_ms": latency,
+                            "source": _REFUSED_SOURCE,
+                        }
                     if verdict is None:
                         return {
                             "passed": self.fail_open,
@@ -587,7 +641,7 @@ class EvalDelegateScanner(BaseScanner):
                 failed_categories.append(cat)
                 template_info = EVAL_TEMPLATE_MAP[cat]
                 # A category that did not run matched nothing: carry no content.
-                if result.get("source") in ("error", "none", "timeout"):
+                if result.get("source") in _NOT_RUN_SOURCES + (_REFUSED_SOURCE,):
                     matched_text = ""
                 else:
                     matched_text = content[:100] + "..." if len(content) > 100 else content
@@ -615,9 +669,16 @@ class EvalDelegateScanner(BaseScanner):
         # unless fail_open is set.
         not_run = [
             cat for cat, result in category_results.items()
-            if result.get("source") in ("error", "none", "timeout")
+            if result.get("source") in _NOT_RUN_SOURCES
         ]
         if not_run and not self.fail_open:
+            passed = False
+        # A check the server refused fails the scan whatever fail_open says.
+        refused = [
+            cat for cat, result in category_results.items()
+            if result.get("source") == _REFUSED_SOURCE
+        ]
+        if refused:
             passed = False
 
         # Calculate average score
@@ -651,9 +712,10 @@ class EvalDelegateScanner(BaseScanner):
                 },
             },
         )
-        # A check that did not run blocks whatever the configured action, so
-        # the pipeline blocks and voting cannot outvote it.
-        if not_run and not self.fail_open:
+        # A check that did not run (unless fail_open) or was refused blocks
+        # whatever the configured action, so the pipeline blocks and voting
+        # cannot outvote it.
+        if refused or (not_run and not self.fail_open):
             result.action = ScannerAction.BLOCK
         return result
 

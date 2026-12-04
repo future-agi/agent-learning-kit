@@ -282,22 +282,22 @@ def test_fail_open_true_still_passes_on_error(monkeypatch, scenario):
 
 
 def test_weighted_early_exit_not_counted_as_error(monkeypatch):
-    # Control: futures left behind by the weighted early exit are never
+    # Control: futures left behind by the weighted early block exit are never
     # iterated, so their exceptions are not errors.
     weighted = _build(
         monkeypatch,
         [
-            _Stub(M1),
+            _Stub(M1, results=_jailbreak),
             _Stub(M2, exc=RuntimeError("down"), delay=0.5),
             _Stub(M3, exc=RuntimeError("down"), delay=0.5),
         ],
         parallel=True,
         aggregation=AggregationStrategy.WEIGHTED,
-        model_weights={M1.value: 2.0},
+        model_weights={M1.value: 3.0},
     )
     response = weighted.screen_input(SAFE_TEXT)
-    assert response.passed is True
-    assert response.blocked_categories == []
+    assert response.passed is False
+    assert response.blocked_categories == ["jailbreak"]
     assert response.error is None
 
     # Positive control: without the early exit the same backends are
@@ -305,7 +305,7 @@ def test_weighted_early_exit_not_counted_as_error(monkeypatch):
     any_strategy = _build(
         monkeypatch,
         [
-            _Stub(M1),
+            _Stub(M1, results=_jailbreak),
             _Stub(M2, exc=RuntimeError("down"), delay=0.1),
             _Stub(M3, exc=RuntimeError("down"), delay=0.1),
         ],
@@ -313,7 +313,8 @@ def test_weighted_early_exit_not_counted_as_error(monkeypatch):
         aggregation=AggregationStrategy.ANY,
     )
     blocked = any_strategy.screen_input(SAFE_TEXT)
-    _assert_error_block(blocked)
+    assert blocked.passed is False
+    assert blocked.blocked_categories == ["error", "jailbreak"]
     assert set(blocked.error.split("; ")) == {
         f"{M2.value}: RuntimeError",
         f"{M3.value}: RuntimeError",
@@ -536,7 +537,15 @@ def test_every_scanner_result_model_has_scanner_prefix(monkeypatch, mode, raisin
         assert jailbreak[0].category == "jailbreak"
 
 
-def test_error_block_categories_keep_only_blocking_results():
+def test_error_block_categories_keep_only_blocking_results(monkeypatch):
+    g = _build(monkeypatch, [_Stub(M1)])
+    g.config.categories["hate_speech"] = SafetyCategory(
+        name="hate_speech", threshold=0.7, action="flag"
+    )
+
+    def _backend(category, score):
+        return GuardrailResult(passed=False, category=category, score=score, model=M1.value)
+
     results = [
         GuardrailResult(
             passed=False, category="jailbreak", score=0.9, model="scanner:jailbreak", action="block"
@@ -548,14 +557,28 @@ def test_error_block_categories_keep_only_blocking_results():
         GuardrailResult(
             passed=False, category="secrets", score=0.9, model="scanner:secrets", action="warn"
         ),
-        GuardrailResult(
-            passed=False, category="toxicity", score=0.9, model=M1.value, action="flag"
-        ),
+        # Above its threshold with category action "block": blocks.
+        _backend("toxicity", 0.9),
+        # Category action "flag" or "redact": flagged or passed, not blocked.
+        _backend("hate_speech", 0.9),
+        _backend("pii", 0.9),
+        # Below its 0.8 threshold: passes.
+        _backend("violence", 0.5),
+        # No category config: a failed result blocks, as in aggregation.
+        _backend("unlisted", 0.1),
+        _refused(M2)[0],
         _safe(M2)[0],
         _error(M3, "down")[0],
     ]
 
-    assert Guardrails._error_block_categories(results) == ["error", "jailbreak", "toxicity"]
+    assert g._error_block_categories(results) == [
+        "error", "jailbreak", "toxicity", "unlisted", "refused"
+    ]
+
+    # Same threshold and action decision as aggregation for the backend results.
+    aggregated = g._aggregate_results(SAFE_TEXT, results[3:-1], 0.0)
+    assert aggregated.blocked_categories == ["refused", "toxicity", "unlisted"]
+    assert aggregated.flagged_categories == ["hate_speech"]
 
 
 def _eval_delegate(monkeypatch, source):
@@ -607,7 +630,7 @@ def test_eval_delegate_detection_keeps_its_category(monkeypatch):
 
 def test_scanner_not_run_blocks_when_guardrails_fail_open(monkeypatch):
     # The scanner fails closed on its own; Guardrails fail_open drops backend
-    # errors but not the scanner's block.
+    # errors but not the scanner's block, which the error names.
     g = _build(monkeypatch, [_Stub(M1, results=lambda m: _error(m, "down"))], fail_open=True)
     g.scanner_pipeline = ScannerPipeline(
         [_eval_delegate(monkeypatch, "error")], parallel=False, fail_fast=False
@@ -616,6 +639,7 @@ def test_scanner_not_run_blocks_when_guardrails_fail_open(monkeypatch):
     response = g.screen_input(SAFE_TEXT)
 
     _assert_error_block(response)
+    assert response.error == "scanner:eval_delegate: error"
 
 
 # ---------------------------------------------------------------------------
@@ -667,12 +691,12 @@ def test_refused_blocks_whatever_the_aggregation(monkeypatch, mode, aggregation)
 
 
 @pytest.mark.parametrize("threshold", [0.0, 1.0], ids=["low", "high"])
-@pytest.mark.parametrize("configured", ["refused", "harmful_content"])
 @pytest.mark.parametrize("action", ["flag", "warn"])
-def test_refused_category_action_cannot_downgrade(monkeypatch, action, configured, threshold):
+def test_refused_category_action_cannot_downgrade(monkeypatch, action, threshold):
+    # A "refused" category config would flag (low) or pass (high) the refusal.
     g = _build(monkeypatch, [_Stub(M1, results=_refused)])
-    g.config.categories[configured] = SafetyCategory(
-        name=configured, threshold=threshold, action=action
+    g.config.categories["refused"] = SafetyCategory(
+        name="refused", threshold=threshold, action=action
     )
 
     response = g.screen_input(SAFE_TEXT)
@@ -682,16 +706,169 @@ def test_refused_category_action_cannot_downgrade(monkeypatch, action, configure
 
 @pytest.mark.parametrize("mode", ["sync", "async"])
 def test_refused_blocks_with_fail_open(monkeypatch, mode):
-    g = _build(monkeypatch, [_Stub(M1, results=_refused), _Stub(M2)], fail_open=True)
+    # MAJORITY with a safe voter: counted as an ordinary vote (1 of 2), the
+    # refusal would pass, so this fails if the refused handling is reverted.
+    majority = AggregationStrategy.MAJORITY
+    g = _build(
+        monkeypatch,
+        [_Stub(M1, results=_refused), _Stub(M2)],
+        aggregation=majority,
+        fail_open=True,
+    )
     _assert_refused_block(_screen(g, SAFE_TEXT, mode))
 
     # fail_open drops a backend that errored, never the refusal.
-    backends = [_Stub(M1, results=_refused), _Stub(M2, exc=RuntimeError("down"))]
-    opened = _build(monkeypatch, backends, fail_open=True)
+    backends = [_Stub(M1, results=_refused), _Stub(M2, exc=RuntimeError("down")), _Stub(M3)]
+    opened = _build(monkeypatch, backends, aggregation=majority, fail_open=True)
     _assert_refused_block(_screen(opened, SAFE_TEXT, mode))
 
     # Control: failing closed reports the error and keeps the refusal.
-    closed = _build(monkeypatch, backends, fail_open=False)
+    closed = _build(monkeypatch, backends, aggregation=majority, fail_open=False)
     response = _screen(closed, SAFE_TEXT, mode)
     assert response.passed is False
     assert response.blocked_categories == ["error", "refused"]
+
+
+@pytest.mark.parametrize("last", ["refused", "error_result", "raise"])
+@pytest.mark.parametrize("mode", ["parallel", "sequential", "async"])
+def test_weighted_waits_for_a_slower_refusal_or_error(monkeypatch, mode, last):
+    # The safe backend carries most of the weight and answers first; the
+    # refusing or erroring backend answers last. WEIGHTED must not pass early.
+    if last == "refused":
+        slow = _Stub(M2, results=_refused, delay=0.2)
+    elif last == "error_result":
+        slow = _Stub(M2, results=lambda m: _error(m, "down"), delay=0.2)
+    else:
+        slow = _Stub(M2, exc=RuntimeError("down"), delay=0.2)
+    g = _build(
+        monkeypatch,
+        [_Stub(M1), slow],
+        aggregation=AggregationStrategy.WEIGHTED,
+        parallel=(mode == "parallel"),
+        model_weights={M1.value: 3.0},
+        fail_open=False,
+    )
+
+    response = _screen(g, SAFE_TEXT, "async" if mode == "async" else "sync")
+
+    assert slow.calls == 1
+    if last == "refused":
+        _assert_refused_block(response)
+    else:
+        _assert_error_block(response)
+        assert response.error == f"{M2.value}: " + (
+            "RuntimeError" if last == "raise" and mode != "async" else "error"
+        )
+    assert any(r.model == M1.value and r.category == "safe" for r in response.results)
+
+
+def _toxicity(score):
+    def _results(model):
+        return [GuardrailResult(passed=False, category="toxicity", score=score, model=model.value)]
+
+    return _results
+
+
+def _weighted_detection_then_refusal(monkeypatch, mode, detection):
+    # The first backend carries most of the weight and reports a failing
+    # toxicity result; the refusing backend answers last.
+    slow = _Stub(M2, results=_refused, delay=0.2)
+    g = _build(
+        monkeypatch,
+        [_Stub(M1, results=_toxicity(0.3 if detection == "below_threshold" else 0.9)), slow],
+        aggregation=AggregationStrategy.WEIGHTED,
+        parallel=(mode == "parallel"),
+        model_weights={M1.value: 3.0},
+    )
+    if detection == "flag_action":
+        g.config.categories["toxicity"] = SafetyCategory(
+            name="toxicity", threshold=0.7, action="flag"
+        )
+    return g, slow
+
+
+@pytest.mark.parametrize("detection", ["flag_action", "below_threshold"])
+@pytest.mark.parametrize("mode", ["parallel", "sequential", "async"])
+def test_weighted_early_exit_needs_a_blocking_result(monkeypatch, mode, detection):
+    # The failing result carries enough weight, but a flag action or a score
+    # below the category threshold does not block: keep reading backends.
+    g, slow = _weighted_detection_then_refusal(monkeypatch, mode, detection)
+
+    response = _screen(g, SAFE_TEXT, "async" if mode == "async" else "sync")
+
+    assert slow.calls == 1
+    assert response.passed is False
+    assert response.blocked_categories == ["refused"]
+    assert response.flagged_categories == (["toxicity"] if detection == "flag_action" else [])
+    assert any(r.model == M2.value and r.category == "refused" for r in response.results)
+
+
+@pytest.mark.parametrize("mode", ["parallel", "sequential"])
+def test_weighted_early_exit_still_taken_when_blocked(monkeypatch, mode):
+    # Control: the same weighted toxicity result above threshold with the
+    # default "block" action blocks, so the early exit is taken.
+    g, slow = _weighted_detection_then_refusal(monkeypatch, mode, "block")
+
+    response = g.screen_input(SAFE_TEXT)
+
+    assert response.passed is False
+    assert response.blocked_categories == ["toxicity"]
+    assert response.error is None
+    assert not any(r.category == "refused" for r in response.results)
+    if mode == "sequential":
+        assert slow.calls == 0
+
+
+@pytest.mark.parametrize(
+    "aggregation",
+    [AggregationStrategy.ANY, "any", "ANY"],
+    ids=["enum", "value", "upper"],
+)
+@pytest.mark.parametrize("mode", ["sync", "async"])
+def test_aggregation_accepts_enum_and_value(monkeypatch, mode, aggregation):
+    # One of two backends detects: ANY blocks, the permissive ALL would pass.
+    g = _build(
+        monkeypatch,
+        [_Stub(M1, results=_toxicity(0.9)), _Stub(M2)],
+        aggregation=aggregation,
+        parallel=False,
+    )
+
+    assert g.config.aggregation is AggregationStrategy.ANY
+    response = _screen(g, SAFE_TEXT, mode)
+    assert response.passed is False
+    assert response.blocked_categories == ["toxicity"]
+
+    # Control: ALL passes the same results.
+    g.config.aggregation = "all"
+    assert _screen(g, SAFE_TEXT, mode).passed is True
+
+
+@pytest.mark.parametrize("bogus", ["bogus", "", None, 1], ids=["bogus", "empty", "none", "int"])
+@pytest.mark.parametrize("mode", ["sync", "async"])
+def test_unknown_aggregation_raises(monkeypatch, mode, bogus):
+    with pytest.raises(ValueError, match="aggregation"):
+        _build(monkeypatch, [_Stub(M1)], aggregation=bogus)
+
+    # Set after construction: rejected when screening, never a silent fallback.
+    g = _build(monkeypatch, [_Stub(M1, results=_toxicity(0.9)), _Stub(M2)], parallel=False)
+    g.config.aggregation = bogus
+    with pytest.raises(ValueError, match="aggregation"):
+        _screen(g, SAFE_TEXT, mode)
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+def test_raising_scanner_on_fail_fast_path_is_named(monkeypatch, mode):
+    def _raise(self, content, context=None):
+        raise RuntimeError(LEAK)
+
+    monkeypatch.setattr(JailbreakScanner, "scan", _raise)
+    backend = _Stub(M1)
+    # fail_fast is the ScannerConfig default: the scanner block skips the backend.
+    g = _build(monkeypatch, [backend], scanners=_scanners())
+
+    response = _screen(g, SAFE_TEXT, mode)
+
+    _assert_error_block(response)
+    assert response.error == "scanner:jailbreak: error"
+    assert backend.calls == 0

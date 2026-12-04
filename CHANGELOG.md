@@ -10,15 +10,26 @@ All notable release changes for Agent Learning Kit are tracked here.
   argument), and a scanner block can no longer be undone by category thresholds, category actions or voting.
   A scanner that raises is reported as category `"error"`, not as the scanner's category; so is, in a
   `Guardrails` response, an `EvalDelegateScanner` whose only failed checks are ones that did not run. A result
-  with category `"refused"`, once received, always blocks, whatever the aggregation strategy, category threshold or
-  category action, even with `fail_open=True`. A blocked response keeps the categories that blocked in the same run
-  alongside `"error"` (for example `["error", "jailbreak"]`; a scanner flag or warning is not one), and
-  `GuardrailsResponse.create_error(fail_open=False)` now reports
+  with category `"refused"` always blocks once received, whatever the aggregation strategy, category threshold or
+  category action, even with `fail_open=True`. With `WEIGHTED` aggregation the sync API no longer passes early
+  while a backend is still running, and stops early only once the results so far block (a detection whose
+  category action is not `"block"`, or that is below its category threshold, does not), so, as in the async API,
+  a refusal or error that arrives last within `timeout_ms` still blocks. `Guardrails` validates the `aggregation`
+  value: an `AggregationStrategy` member or its string value is accepted, anything else raises `ValueError`
+  (before, a string value was applied as `ANY`, whatever it named). A blocked response keeps, alongside
+  `"error"`, the categories of results that block on their own in the same run (for example
+  `["error", "jailbreak"]`; a scanner flag or warning, a category action other than `"block"` or a detection below
+  its category threshold is not one), and `GuardrailsResponse.create_error(fail_open=False)` now reports
   `blocked_categories` `["error"]`. `EvalDelegateScanner` (and the PII, toxicity and prompt-injection scanners
   built on it) now sends the request shape the evaluation endpoint accepts, and blocks on missing keys, errors,
   timeouts or an unreadable verdict, whatever its configured action (`FLAG` or `WARN` included); it takes new
   `fail_open` and `api_secret` arguments. Scanner reasons and the response `error` name the check, never the
-  error's message text or the checked content. Set `fail_open=True` to keep passing checks that did not run.
+  error's message text or the checked content; a blocking scanner check that did not run is named as
+  `scanner:<name>: error`, also when its block skips the backends. `EvalDelegateScanner` also blocks a server
+  refusal or rejection (400, 402, 429) even with `fail_open=True`; its NSFW category now uses the platform's
+  `content_moderation` evaluation (the template it named is not served), which also covers violence and
+  harassment; and it accepts `"any"` or `"all"` (or an `AggregationStrategy` member) for `aggregation` and raises
+  `ValueError` for anything else. Set `fail_open=True` to keep passing checks that did not run.
 - A run reported to the platform now links to its connected agent, `/dashboard/agents/connected/{id}/overview`
   (a page added in platform v1.53.0, so a self-hosted platform before v1.53.0 shows a missing page there),
   instead of the old simulation view (`/dashboard/simulate/test/...`), which is being retired. A platform `ui_url`
