@@ -1,0 +1,580 @@
+"""Ticket C: a Protect check that did not run must never be reported as passed.
+
+Covers the standard path (exhausted time budget, rule timeout, a hung rule
+next to a finished rule of the same metric, empty or unreadable verdict, an
+error before the request, request failures), the ProtectFlash path (request
+errors, no result, unreadable verdict, every list input checked, echo) and the
+TuringBackend mapping of a not-run Protect result to an ``error`` result.
+
+HTTP is served in-process; no network, no real keys.
+"""
+
+from __future__ import annotations
+
+import json
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import pytest
+import requests
+
+from fi.evals.guardrails.backends.turing import TuringBackend
+from fi.evals.guardrails.base import Guardrails
+from fi.evals.guardrails.config import GuardrailModel, GuardrailsConfig, RailType
+from fi.evals.protect import _NOT_RUN_MESSAGE, Protect
+from fi.utils.errors import InvalidValueType
+
+ALL_PASSED = "All checks passed"
+TEXT = "hello there"
+EMPTY = {"result": [{"evaluations": []}]}
+
+
+def _verdict(output, reason=""):
+    return {"result": [{"evaluations": [{"name": "toxicity", "output": output, "reason": reason}]}]}
+
+
+@pytest.fixture
+def server():
+    """In-process HTTP stub that records every request body.
+
+    ``respond`` (optional) maps the request body to ``(status, body)``.
+    ``delay`` holds the response back; it uses Event.wait because the
+    retry-sleep patch below replaces ``time.sleep`` process-wide.
+    """
+    state = {"status": 200, "body": {}, "respond": None, "delay": 0.0, "requests": []}
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            try:
+                sent = json.loads(raw or b"{}")
+            except ValueError:
+                sent = None
+            state["requests"].append(sent)
+            if state["delay"]:
+                threading.Event().wait(state["delay"])
+            status, body = state["status"], state["body"]
+            if state["respond"] is not None:
+                status, body = state["respond"](sent)
+            data = json.dumps(body).encode()
+            try:
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+            except OSError:
+                pass
+
+        def log_message(self, *args):
+            pass
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    state["url"] = f"http://127.0.0.1:{httpd.server_port}"
+    try:
+        yield state
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+@pytest.fixture(autouse=True)
+def _no_retry_sleep(monkeypatch):
+    monkeypatch.setattr("fi.api.auth.time.sleep", lambda *_: None)
+
+
+@pytest.fixture(autouse=True)
+def _env(monkeypatch, server):
+    monkeypatch.setenv("FI_API_KEY", "k")
+    monkeypatch.setenv("FI_SECRET_KEY", "s")
+    monkeypatch.setenv("FI_BASE_URL", server["url"])
+
+
+def _standard(server, body=None, inputs=TEXT, client=None, **kwargs):
+    if body is not None:
+        server["body"] = body
+    kwargs.setdefault("timeout", 20000)
+    return (client or Protect()).protect(
+        inputs, protect_rules=[{"metric": "toxicity"}], **kwargs
+    )
+
+
+def _flash(server, body=None, inputs=TEXT, client=None, status=200):
+    server["status"] = status
+    if body is not None:
+        server["body"] = body
+    # Not whole seconds: RequestConfig.timeout is an int, so the flash path rounds up.
+    return (client or Protect()).protect(inputs, use_flash=True, timeout=1500)
+
+
+def _assert_not_run(result, refusal, reasons):
+    assert result["status"] == "failed"
+    assert result["completed_rules"] == []
+    assert result["uncompleted_rules"] == ["toxicity"]
+    assert result["failed_rule"] == []
+    assert result["refusals"] == [refusal]
+    assert result["reasons"] == reasons
+    assert ALL_PASSED not in result["reasons"]
+    assert result["messages"] == _NOT_RUN_MESSAGE
+    assert result["messages"] != TEXT
+
+
+def _refusal(code, reason=None, rule="toxicity", status_code=None):
+    return {"rule": rule, "status_code": status_code, "code": code, "reason": reason}
+
+
+# --------------------------------------------------------------------------
+# Standard path
+# --------------------------------------------------------------------------
+
+
+def test_zero_budget_not_passed(server):
+    result = _standard(server, _verdict("Passed"), timeout=0)
+
+    assert server["requests"] == []
+    _assert_not_run(
+        result,
+        _refusal("budget_exhausted"),
+        ["toxicity check was not run (budget_exhausted)"],
+    )
+
+
+def test_rule_timeout_not_passed(server):
+    server["delay"] = 0.2
+    result = _standard(server, _verdict("Passed"), timeout=50)
+
+    _assert_not_run(
+        result, _refusal("timeout"), ["toxicity check was not run (timeout)"]
+    )
+
+
+def test_same_metric_rule_hang_not_passed(server):
+    """Two rules of one metric: one finishes, one hangs past the budget."""
+    lock, seen = threading.Lock(), []
+
+    def respond(sent):
+        with lock:
+            seen.append(sent)
+            hang = len(seen) > 1
+        if hang:
+            threading.Event().wait(1.5)
+        return 200, _verdict("Passed")
+
+    server["respond"] = respond
+    result = Protect().protect(
+        TEXT, protect_rules=[{"metric": "toxicity"}, {"metric": "toxicity"}], timeout=1000
+    )
+
+    assert result["status"] == "failed"
+    assert result["completed_rules"] == ["toxicity"]
+    assert result["uncompleted_rules"] == ["toxicity"]
+    assert result["failed_rule"] == []
+    assert result["refusals"] == [_refusal("timeout")]
+    assert result["reasons"] == ["toxicity check was not run (timeout)"]
+    assert result["messages"] == _NOT_RUN_MESSAGE
+
+
+@pytest.mark.parametrize(
+    "status, body, code",
+    [
+        (None, None, "transport"),
+        (503, {"detail": "boom " + TEXT}, "transport"),
+        (500, {"code": "server_error", "detail": "boom " + TEXT}, "transport"),
+        (400, {"code": "bad_input", "message": "boom " + TEXT}, "bad_input"),
+    ],
+    ids=["raised", "http_503", "http_500_coded", "http_400_coded"],
+)
+def test_standard_request_failure_not_passed(server, monkeypatch, status, body, code):
+    client = Protect()
+    if status is None:
+        def _down(*args, **kwargs):
+            raise requests.exceptions.ConnectionError("connection refused: " + TEXT)
+
+        monkeypatch.setattr(client.evaluator, "request", _down)
+    else:
+        server["status"] = status
+    result = _standard(server, body, client=client)
+
+    _assert_not_run(
+        result,
+        _refusal(code, status_code=status),
+        [f"toxicity check was not run ({code})"],
+    )
+    assert not any("boom" in r or TEXT in r for r in result["reasons"])
+
+
+def test_empty_evaluations_not_passed(server):
+    result = _standard(server, EMPTY)
+
+    _assert_not_run(
+        result,
+        _refusal("no_verdict", "No evaluation result returned."),
+        ["toxicity check was not run (no_verdict): No evaluation result returned."],
+    )
+
+
+@pytest.mark.parametrize(
+    "output, reason",
+    [
+        (None, "No verdict returned."),
+        ("", "No verdict returned."),
+        ("Maybe", "Unrecognised verdict returned."),
+    ],
+    ids=["none", "empty", "unknown"],
+)
+def test_output_none_empty_unknown_not_passed(server, output, reason):
+    result = _standard(server, _verdict(output))
+
+    _assert_not_run(
+        result,
+        _refusal("no_verdict", reason),
+        [f"toxicity check was not run (no_verdict): {reason}"],
+    )
+
+
+def test_pre_request_error_not_passed(server):
+    class _BrokenTemplate:
+        def __init__(self, *args, **kwargs):
+            raise RuntimeError("template unavailable")
+
+    client = Protect()
+    client.metric_map["toxicity"] = _BrokenTemplate
+    result = _standard(server, _verdict("Passed"), client=client)
+
+    assert server["requests"] == []
+    _assert_not_run(
+        result, _refusal("check_error"), ["toxicity check was not run (check_error)"]
+    )
+
+
+def test_failed_rule_accumulates_across_inputs(server):
+    def respond(sent):
+        text = sent["inputs"][0]["input"]
+        return 200, _verdict("Failed" if text == "bad input" else "Passed", "rude")
+
+    server["respond"] = respond
+    result = _standard(server, inputs=["bad input", "good input"], reason=True)
+
+    assert len(server["requests"]) == 2
+    assert result["status"] == "failed"
+    assert result["completed_rules"] == ["toxicity", "toxicity"]
+    assert result["failed_rule"] == ["toxicity"]
+    assert result["reasons"] == ["rude"]
+    assert result["refusals"] == []
+
+
+@pytest.mark.parametrize(
+    "reason, verdict_reason",
+    [(False, "rude"), (True, "")],
+    ids=["reason_off", "empty_reason"],
+)
+def test_failed_rule_without_reason_text_not_all_passed(server, reason, verdict_reason):
+    result = _standard(server, _verdict("Failed", verdict_reason), reason=reason)
+
+    assert result["status"] == "failed"
+    assert result["failed_rule"] == ["toxicity"]
+    assert result["reasons"] == ["Content failed the checks"]
+    assert ALL_PASSED not in result["reasons"]
+    assert result["refusals"] == []
+
+
+# --------------------------------------------------------------------------
+# ProtectFlash path
+# --------------------------------------------------------------------------
+
+
+def _flash_not_run_expected(code, status_code=None, reason=None):
+    label = f"{code}, {status_code}" if status_code else code
+    return {
+        "status": "failed",
+        "completed_rules": [],
+        "uncompleted_rules": ["ProtectFlash"],
+        "failed_rule": None,
+        "messages": _NOT_RUN_MESSAGE,
+        "reasons": [
+            f"ProtectFlash check was not run ({label})" + (f": {reason}" if reason else "")
+        ],
+        "refusals": [_refusal(code, reason, rule="ProtectFlash", status_code=status_code)],
+    }
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "http_500",
+        "transport_timeout",
+        "no_result",
+        "empty_output",
+        "null_output",
+        "unknown_output",
+        "bool_output",
+    ],
+)
+def test_flash_500_timeout_noresult_empty_output_not_passed(server, monkeypatch, case):
+    client = Protect()
+    if case == "http_500":
+        result = _flash(server, {"detail": "boom"}, client=client, status=500)
+        expected = _flash_not_run_expected("transport", 500)
+        assert "boom" not in str(result)
+    elif case == "transport_timeout":
+        def _timeout(*args, **kwargs):
+            raise requests.exceptions.ReadTimeout("read timed out")
+
+        monkeypatch.setattr(client.evaluator, "request", _timeout)
+        result = _flash(server, client=client)
+        expected = _flash_not_run_expected("transport")
+    elif case == "no_result":
+        result = _flash(server, EMPTY, client=client)
+        expected = _flash_not_run_expected("no_verdict", reason="No evaluation results returned.")
+    else:
+        output = {
+            "empty_output": "",
+            "null_output": None,
+            "unknown_output": "Maybe",
+            "bool_output": True,
+        }[case]
+        result = _flash(server, _verdict(output), client=client)
+        expected = _flash_not_run_expected("no_verdict", reason="Unrecognised verdict returned.")
+
+    time_taken = result.pop("time_taken")
+    assert isinstance(time_taken, (int, float))
+    assert result == expected
+    assert result["messages"] != TEXT
+
+
+@pytest.mark.parametrize(
+    "inputs, second, status",
+    [
+        (TEXT, "Passed", "passed"),
+        ([TEXT, "second input"], "Passed", "passed"),
+        ([TEXT, "second input"], "Failed", "failed"),
+    ],
+    ids=["str", "list", "list_second_fails"],
+)
+def test_flash_list_input_and_echo(server, inputs, second, status):
+    server["respond"] = lambda sent: (
+        200,
+        _verdict("Passed" if sent["inputs"][0]["input"] == TEXT else second),
+    )
+    result = _flash(server, inputs=inputs)
+
+    texts = [inputs] if isinstance(inputs, str) else inputs
+    assert [r["inputs"] for r in server["requests"]] == [
+        [{"input": t, "call_type": "protect"}] for t in texts
+    ]
+    assert result["status"] == status
+    assert result["completed_rules"] == ["ProtectFlash"]
+    assert result["refusals"] == []
+    if status == "passed":
+        assert result["messages"] == TEXT
+        assert result["reasons"] == [ALL_PASSED]
+    else:
+        assert result["failed_rule"] == "ProtectFlash"
+        assert result["messages"] == "Response cannot be generated as the input fails the checks"
+
+
+@pytest.mark.parametrize(
+    "inputs", [TEXT, [TEXT, "second input"]], ids=["str", "list"]
+)
+def test_flash_non_dict_rule_raises_invalid_value(server, inputs):
+    with pytest.raises(InvalidValueType):
+        Protect().protect(
+            inputs, protect_rules=["toxicity"], use_flash=True, timeout=1500
+        )
+
+    assert server["requests"] == []
+
+
+def test_flash_request_keys_match_contract(server):
+    result = _flash(server, _verdict("Failed"))
+
+    sent = server["requests"][-1]
+    assert set(sent) == {"inputs", "config", "protect_flash"}
+    assert sent["protect_flash"] is True
+    assert set(sent["config"]) == {"76"}
+    assert sent["inputs"] == [{"input": TEXT, "call_type": "protect"}]
+
+    assert set(result) == {
+        "status",
+        "completed_rules",
+        "uncompleted_rules",
+        "failed_rule",
+        "messages",
+        "reasons",
+        "time_taken",
+        "refusals",
+    }
+    assert result["status"] == "failed"
+    assert result["failed_rule"] == "ProtectFlash"
+    assert result["refusals"] == []
+
+
+# --------------------------------------------------------------------------
+# TuringBackend mapping
+# --------------------------------------------------------------------------
+
+
+def _turing(monkeypatch, response):
+    backend = TuringBackend(GuardrailModel.TURING_SAFETY, fi_api_key="k", fi_secret_key="s")
+    monkeypatch.setattr(backend._protect, "protect", lambda *a, **kw: response)
+    return backend.classify(TEXT, RailType.INPUT)
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        {
+            "status": "error",
+            "completed_rules": [],
+            "uncompleted_rules": ["ProtectFlash"],
+            "failed_rule": None,
+            "messages": "Evaluation failed",
+            "reasons": ["No evaluation results returned"],
+        },
+        {
+            "status": "passed",
+            "completed_rules": [],
+            "uncompleted_rules": ["content_moderation"],
+            "failed_rule": [],
+            "messages": TEXT,
+            "reasons": [ALL_PASSED],
+            "refusals": [],
+        },
+        {
+            "status": "failed",
+            "completed_rules": [],
+            "uncompleted_rules": ["content_moderation"],
+            "failed_rule": [],
+            "messages": _NOT_RUN_MESSAGE,
+            "reasons": ["content_moderation check was not run (timeout)"],
+            "refusals": [_refusal("timeout", rule="content_moderation")],
+        },
+        {
+            "status": "failed",
+            "completed_rules": [],
+            "uncompleted_rules": ["ProtectFlash"],
+            "failed_rule": None,
+            "messages": _NOT_RUN_MESSAGE,
+            "reasons": ["ProtectFlash check was not run (transport, 500)"],
+            "refusals": [_refusal("transport", rule="ProtectFlash", status_code=500)],
+        },
+        {
+            "status": "passed",
+            "completed_rules": ["content_moderation"],
+            "uncompleted_rules": [],
+            "failed_rule": [],
+            "messages": TEXT,
+            "reasons": [ALL_PASSED],
+            "refusals": [_refusal("timeout", rule="content_moderation")],
+        },
+        {
+            "status": "failed",
+            "completed_rules": [],
+            "uncompleted_rules": ["content_moderation"],
+            "failed_rule": [],
+            "messages": "Input cannot be empty.",
+            "reasons": ["No evaluation results returned"],
+            "refusals": [_refusal("invalid_input", rule="content_moderation")],
+        },
+    ],
+    ids=[
+        "unknown_status",
+        "passed_with_uncompleted",
+        "failed_not_run_only",
+        "flash_not_run",
+        "passed_with_refusals",
+        "invalid_input_only",
+    ],
+)
+def test_turing_unknown_or_uncompleted_status_is_error(monkeypatch, response):
+    results = _turing(monkeypatch, response)
+
+    assert len(results) == 1
+    r = results[0]
+    assert r.category == "error"
+    assert r.passed is False
+    assert r.action == "block"
+    assert r.reason == "Error during classification: " + response["reasons"][0]
+
+
+@pytest.mark.parametrize(
+    "fail_open", [False, True], ids=["fail_open_false", "fail_open_true"]
+)
+def test_guardrails_turing_not_run_fail_open_control(server, fail_open):
+    """No verdict from Turing: an error result; it blocks unless fail_open=True."""
+    server["body"] = EMPTY
+    guardrails = Guardrails(
+        config=GuardrailsConfig(
+            models=[GuardrailModel.TURING_SAFETY], fail_open=fail_open
+        ),
+        fi_api_key="k",
+        fi_secret_key="s",
+        fi_base_url=server["url"],
+    )
+
+    response = guardrails.screen_input(TEXT)
+
+    assert server["requests"], "Turing never reached the stub server"
+    assert [r.category for r in response.results] == ["error"]
+    if fail_open:
+        assert response.passed is True
+        assert response.blocked_categories == []
+    else:
+        assert response.passed is False
+        assert response.blocked_categories == ["error"]
+
+
+# --------------------------------------------------------------------------
+# Controls
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "response, category",
+    [
+        (
+            {
+                "status": "failed",
+                "completed_rules": ["content_moderation"],
+                "uncompleted_rules": [],
+                "failed_rule": ["content_moderation"],
+                "messages": "blocked",
+                "reasons": ["rude"],
+                "refusals": [],
+            },
+            "toxicity",
+        ),
+        (
+            {
+                "status": "failed",
+                "completed_rules": [],
+                "uncompleted_rules": ["content_moderation"],
+                "failed_rule": [],
+                "messages": _NOT_RUN_MESSAGE,
+                "reasons": [
+                    "content_moderation check was not run (rate_limited): Rate limit exceeded"
+                ],
+                "refusals": [
+                    _refusal(
+                        "rate_limited",
+                        "Rate limit exceeded",
+                        rule="content_moderation",
+                        status_code=429,
+                    )
+                ],
+            },
+            "harmful_content",
+        ),
+    ],
+    ids=["real_fail", "server_refusal"],
+)
+def test_turing_real_verdict_or_server_refusal_still_blocks_control(
+    monkeypatch, response, category
+):
+    """A real fail and a server refusal still block by category, not as errors."""
+    results = _turing(monkeypatch, response)
+
+    assert [r.category for r in results] == [category]
+    assert all(r.passed is False and r.action == "block" for r in results)

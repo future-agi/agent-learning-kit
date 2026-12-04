@@ -4,6 +4,12 @@ All notable release changes for Agent Learning Kit are tracked here.
 
 ## Unreleased
 
+- `Protect.protect` reports a check that did not run as `"failed"` with a `refusals` entry instead of `"passed"`:
+  a rule check that times out, runs out of the time budget (`timeout=0` included), raises, or gets no readable
+  verdict. New refusal codes: `timeout`, `budget_exhausted`, `no_verdict`, `check_error`, `transport` and
+  `invalid_input`. The input is echoed in `messages` only on a real pass. With `use_flash=True`, every input in a
+  list is checked, a flash request error returns a `"failed"` result instead of raising, and a missing verdict is
+  `"failed"` instead of `"error"`. `TuringBackend` maps a check that did not run to an `error` result.
 - Guardrails now block where they used to pass. With `fail_open=False` (the default), `Guardrails` blocks on any
   backend or scanner error, timeout or empty result, even when other checks pass; before, an error only blocked
   when every check had failed. A scanner that raises now blocks (`ScannerPipeline` takes a new `fail_open`

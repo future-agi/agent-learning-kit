@@ -439,6 +439,8 @@ jobs:
           tests/test_eval_delegate_fail_closed.py
           tests/test_guardrails_fail_closed.py
           tests/test_scanner_pipeline_fail_closed.py
+          tests/test_protect_fail_closed.py
+          tests/test_protect_refusals.py
           tests/test_cloud_engine_history_roles.py
           tests/test_live_mcp_worker_errors.py
           tests/harness/test_grade.py

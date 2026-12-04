@@ -15,6 +15,12 @@ from fi.evals.guardrails.types import GuardrailResult
 from fi.evals.protect import Protect
 from fi.utils.utils import get_keys_from_env
 
+# Refusal codes Protect sets itself when a check did not run (as opposed to a
+# server refusal such as a rate or plan limit).
+_NOT_RUN_CODES = frozenset(
+    {"timeout", "budget_exhausted", "no_verdict", "check_error", "transport", "invalid_input"}
+)
+
 
 class TuringBackend(BaseBackend):
     """
@@ -115,11 +121,44 @@ class TuringBackend(BaseBackend):
             elapsed_ms = (time.time() - start_time) * 1000
 
             # Parse response
-            is_harmful = response.get("status") == "failed"
+            status = response.get("status")
+            is_harmful = status == "failed"
             failed_rule = response.get("failed_rule", [])
             reasons = response.get("reasons", [])
+            uncompleted_rules = response.get("uncompleted_rules") or []
+            refusals = response.get("refusals") or []
 
-            if is_harmful:
+            # A check that did not run is an error, not a verdict: an unknown
+            # status, a "passed" with unfinished rules or refusals, or a "failed" that only
+            # carries SDK-side not-run refusals (timeout, no verdict, ...).
+            not_run = status not in ("passed", "failed") or (
+                status == "passed" and bool(uncompleted_rules or refusals)
+            )
+            if (
+                is_harmful
+                and not failed_rule
+                and refusals
+                and all(
+                    isinstance(r, dict) and r.get("code") in _NOT_RUN_CODES
+                    for r in refusals
+                )
+            ):
+                not_run = True
+
+            if not_run:
+                results.append(
+                    GuardrailResult(
+                        passed=False,  # Fail closed by default
+                        category="error",
+                        score=0.0,
+                        model=self.model_name,
+                        reason="Error during classification: "
+                        + (str(reasons[0]) if reasons else f"check did not run (status: {status})"),
+                        action="block",
+                        latency_ms=elapsed_ms,
+                    )
+                )
+            elif is_harmful:
                 # Determine categories from failed rules
                 categories = self._extract_categories(failed_rule, reasons)
                 for category in categories:
@@ -170,7 +209,8 @@ class TuringBackend(BaseBackend):
                     category="error",
                     score=0.0,
                     model=self.model_name,
-                    reason=f"Error during classification: {str(e)}",
+                    # The exception text can carry the input or a remote URL.
+                    reason=f"Error during classification: {type(e).__name__}",
                     action="block",
                     latency_ms=elapsed_ms,
                 )

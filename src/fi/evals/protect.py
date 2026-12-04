@@ -1,6 +1,7 @@
 import os
 import re
 import copy
+import math
 import time
 import warnings
 from concurrent.futures import ThreadPoolExecutor, TimeoutError, as_completed
@@ -28,6 +29,10 @@ _NOT_RUN_MESSAGE = (
     "We couldn't process this request. Check your input or your credit balance."
     "If it keeps failing, contact support."
 )
+
+# Verdict labels the server returns for non-Tone rules. A tuple, so that an
+# unhashable output compares as "not a verdict" instead of raising.
+_VERDICT_LABELS = ("Passed", "Failed")
 
 
 class ProtectCheckRefused(SDKException):
@@ -58,6 +63,9 @@ class _ProtectResponseHandler(EvalResponseHandler):
         if not isinstance(body, dict):
             body = {}
         code = body.get("code") or body.get("error_code")
+        if response.status_code >= 500 or not isinstance(code, str) or not code:
+            # A failed request, not a server refusal; drop the remote body.
+            raise ProtectCheckRefused(status_code=response.status_code, code="transport")
         reason = next(
             (
                 body[key]
@@ -68,8 +76,9 @@ class _ProtectResponseHandler(EvalResponseHandler):
         )
         raise ProtectCheckRefused(
             status_code=response.status_code,
-            code=code if isinstance(code, str) else None,
-            reason=reason,
+            code=code,
+            # Other 4xx messages can echo the input; keep only refusal text.
+            reason=reason if response.status_code in (402, 429) else None,
         )
 
 
@@ -128,6 +137,36 @@ class Protect:
         text = re.sub(r'\b\d{1,3}(?:\.\d{1,3}){3}\b', '[redacted]', text)
         return text.strip()
 
+    def _flash_not_run(
+        self,
+        code: str,
+        reason: Optional[str] = None,
+        time_taken: float = 0,
+        status_code: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Result for a ProtectFlash check that did not run. Never a pass."""
+        label = f"{code}, {status_code}" if status_code else code
+        return {
+            "status": "failed",
+            "completed_rules": [],
+            "uncompleted_rules": ["ProtectFlash"],
+            "failed_rule": None,
+            "messages": _NOT_RUN_MESSAGE,
+            "reasons": [
+                f"ProtectFlash check was not run ({label})"
+                + (f": {reason}" if reason else "")
+            ],
+            "time_taken": time_taken,
+            "refusals": [
+                {
+                    "rule": "ProtectFlash",
+                    "status_code": status_code,
+                    "code": code,
+                    "reason": reason,
+                }
+            ],
+        }
+
     def _check_rule_sync(
         self, rule: Dict, test_case: ProtectInputAdapter
     ) -> Tuple[str, bool, Optional[str], Optional[str]]:
@@ -174,35 +213,45 @@ class Protect:
             # The rule never ran; never report it as a completed/triggered check.
             raise
         except Exception as exc:
-            raise ProtectCheckRefused() from exc
+            raise ProtectCheckRefused(code="transport") from exc
 
         # end_time = time.time()
         # print(f"Completed rule check for {rule['metric']} in thread {thread_name} at {end_time} (took {end_time - start_time:.2f}s)")
 
         reason_text: Optional[str] = None
 
-        if eval_result.eval_results:
-            result = eval_result.eval_results[0]
-            detected_values = [result.output]
+        # A response without a readable verdict is a check that did not run.
+        if not eval_result.eval_results:
+            raise ProtectCheckRefused(code="no_verdict", reason="No evaluation result returned.")
+        result = eval_result.eval_results[0]
+        output = result.output
+        if output is None or output == "" or (
+            isinstance(output, (list, tuple, dict, set)) and not output
+        ):
+            raise ProtectCheckRefused(code="no_verdict", reason="No verdict returned.")
+        if rule["metric"] != "Tone" and output not in _VERDICT_LABELS:
+            raise ProtectCheckRefused(code="no_verdict", reason="Unrecognised verdict returned.")
 
-            should_trigger = False
-            if rule["type"] == "any":
-                should_trigger = any(
-                    value in rule["contains"] for value in detected_values
-                )
-            elif rule["type"] == "all":
-                should_trigger = all(
-                    value in rule["contains"] for value in detected_values
-                )
+        detected_values = [output]
 
-            if should_trigger:
-                if rule["_internal_reason_flag"]:
-                    # message = rule['action'] + f' Reason: {result.reason}'
-                    message = rule["action"]
-                    reason_text = self._sanitize_reason(result.reason) if rule["_internal_reason_flag"] else None
-                else:
-                    message = rule["action"]
-                return rule["metric"], True, message, reason_text
+        should_trigger = False
+        if rule["type"] == "any":
+            should_trigger = any(
+                value in rule["contains"] for value in detected_values
+            )
+        elif rule["type"] == "all":
+            should_trigger = all(
+                value in rule["contains"] for value in detected_values
+            )
+
+        if should_trigger:
+            if rule["_internal_reason_flag"]:
+                # message = rule['action'] + f' Reason: {result.reason}'
+                message = rule["action"]
+                reason_text = self._sanitize_reason(result.reason) if rule["_internal_reason_flag"] else None
+            else:
+                message = rule["action"]
+            return rule["metric"], True, message, reason_text
 
         return rule["metric"], False, None, None
 
@@ -231,6 +280,7 @@ class Protect:
         failure_reasons = []
         failed_rule = []
         refusals = []
+        handled = set()  # futures whose result() returned or raised
 
         with ThreadPoolExecutor(max_workers=5) as executor:
             # Submit all rules to the thread pool
@@ -243,6 +293,11 @@ class Protect:
                 # Wait for futures to complete with timeout
                 for future in as_completed(future_to_rule, timeout=remaining_time):
                     rule_name = future_to_rule[future]
+                    if future.cancelled():
+                        # Cancelled after another rule failed or was refused;
+                        # it stays uncompleted and the batch already fails.
+                        continue
+                    handled.add(future)
                     try:
                         metric, triggered, message, reason_text = future.result()
                         # Update tracking lists
@@ -283,17 +338,47 @@ class Protect:
                                 f_key.cancel()
 
                     except Exception:
-                        if rule_name in uncompleted_rules:
-                            # uncompleted_rules.remove(rule_name) # Errored rule should remain uncompleted
-                            pass 
+                        # Errored rule stays uncompleted and is reported as not run.
+                        refusals.append(
+                            {
+                                "rule": rule_name,
+                                "status_code": None,
+                                "code": "check_error",
+                                "reason": None,
+                            }
+                        )
+                        failure_messages.append(_NOT_RUN_MESSAGE)
+                        failure_reasons.append(f"{rule_name} check was not run (check_error)")
+                        for f_key in future_to_rule:
+                            if not f_key.done():
+                                f_key.cancel()
 
             except TimeoutError:
                 # print(
                 #     f"Timeout reached. {len(completed_rules)} rules completed, "
                 #     f"{len(uncompleted_rules)} rules incomplete"
                 # )
-                all_submitted_rules = [r["metric"] for r in rules]
-                uncompleted_rules = [r for r in all_submitted_rules if r not in completed_rules]
+                # Per future, not per metric: two rules can share a metric.
+                timed_out = [
+                    name
+                    for f_key, name in future_to_rule.items()
+                    if f_key not in handled and not f_key.cancelled()
+                ]
+                for rule_name in timed_out:
+                    refusals.append(
+                        {
+                            "rule": rule_name,
+                            "status_code": None,
+                            "code": "timeout",
+                            "reason": None,
+                        }
+                    )
+                    failure_reasons.append(f"{rule_name} check was not run (timeout)")
+                if timed_out:
+                    failure_messages.append(_NOT_RUN_MESSAGE)
+                for f_key in future_to_rule:
+                    if not f_key.done():
+                        f_key.cancel()
 
         # batch_end = time.time()
         # print(f"Batch processing completed in {batch_end - batch_start:.2f}s\n")
@@ -426,11 +511,15 @@ class Protect:
                 status: "passed" or "failed"
                 completed_rules: List of rules that were checked
                 uncompleted_rules: List of rules that couldn't be checked
-                refusals: Checks that never ran (rate/budget/plan limit or request
-                    error), each with rule, status_code, code and reason. Any
-                    refusal makes status "failed"; it is never reported as passed.
+                refusals: Checks that never ran (rate/budget/plan limit, request
+                    error, timeout, exhausted time budget or no readable verdict),
+                    each with rule, status_code, code and reason. Codes set by the
+                    SDK are "timeout", "budget_exhausted", "no_verdict",
+                    "check_error", "transport" and "invalid_input". Any refusal makes status
+                    "failed"; it is never reported as passed.
                 failed_rule: The rule that triggered the failure (if any)
-                messages: The action message for the failed rule or the input if passed
+                messages: The action message for the failed rule, or the input
+                    only when every check ran and passed
                 reasons: The reason for failure or "All checks passed"
                 time_taken: Elapsed time for the evaluation
 
@@ -496,10 +585,38 @@ class Protect:
                     correct_type="non-empty string or string with non-whitespace characters"
                 )
 
+        # The flash paths read the first rule; reject a non-dict rule as the standard path does.
+        if (
+            use_flash
+            and SUPPORT_PROTECT_FLASH
+            and not isinstance(protect_rules_copy[0], dict)
+        ):
+            raise InvalidValueType(
+                value_name="Rule at index 0",
+                value=protect_rules_copy[0],
+                correct_type="dictionary",
+            )
+
+        # ProtectFlash checks one input per request: check each in turn on a shared budget.
+        if use_flash and SUPPORT_PROTECT_FLASH and len(inputs_list) > 1:
+            flash_start = time.time()
+            for input_text in inputs_list:
+                left = timeout - (time.time() - flash_start) * 1000 if timeout else 0
+                if timeout and left <= 0:
+                    return self._flash_not_run(
+                        code="budget_exhausted", time_taken=time.time() - flash_start
+                    )
+                rule_action = protect_rules_copy[0].get("action", action)
+                result = self.protect(input_text, None, rule_action, reason, left, True)
+                if result["status"] != "passed":
+                    return result
+            result.update(messages=inputs_list[0], time_taken=time.time() - flash_start)
+            return result
+
         # If using ProtectFlash, we can use a simpler approach by directly calling the API with protect_flash=True
         if use_flash and SUPPORT_PROTECT_FLASH:
             # Create a test case with appropriate payload
-            test_case = ProtectInputAdapter(input=inputs, call_type="protect")
+            test_case = ProtectInputAdapter(input=inputs_list[0], call_type="protect")
             
             # Prepare the protect API call with protect_flash flag
             template_class = self.metric_map[protect_rules_copy[0]["metric"]]
@@ -521,48 +638,70 @@ class Protect:
             }
             
             # Make a direct request using the evaluator's request method
-            response = self.evaluator.request(
-                config=RequestConfig(
-                    method=HttpMethod.POST,
-                    url=f"{self.evaluator._base_url}/{Routes.evaluate.value}",
-                    json=payload,
-                    timeout=timeout / 1000 or self.evaluator._default_timeout,
-                ),
-                response_handler=EvalResponseHandler,
-            )
+            flash_start = time.time()
+            try:
+                response = self.evaluator.request(
+                    config=RequestConfig(
+                        method=HttpMethod.POST,
+                        url=f"{self.evaluator._base_url}/{Routes.evaluate.value}",
+                        json=payload,
+                        timeout=(
+                            max(1, math.ceil(timeout / 1000))
+                            if timeout
+                            else self.evaluator._default_timeout
+                        ),
+                    ),
+                    response_handler=_ProtectResponseHandler,
+                )
+            except Exception as exc:
+                # The request failed: the check did not run.
+                return self._flash_not_run(
+                    code="transport",
+                    status_code=getattr(exc, "status_code", None),
+                    reason=self._sanitize_reason(
+                        exc.reason if isinstance(exc, ProtectCheckRefused) else None
+                    ),
+                    time_taken=time.time() - flash_start,
+                )
             # Process the response
             if hasattr(response, "eval_results") and response.eval_results:
                 result = response.eval_results[0]
+                output = result.output
                 # result.output can be:
                 # - A float score (0.0 = harmful, 1.0 = safe) from ProtectFlash metrics
                 # - A string "Failed" or "Passed" from other evaluators
-                if isinstance(result.output, (int, float)):
-                    is_harmful = result.output == 0.0
+                # Anything else is not a verdict.
+                is_number = isinstance(output, (int, float)) and not isinstance(output, bool)
+                if output == "Failed" or (is_number and output == 0.0):
+                    is_harmful = True
+                elif output == "Passed" or (is_number and output == 1.0):
+                    is_harmful = False
                 else:
-                    is_harmful = result.output == "Failed"
+                    return self._flash_not_run(
+                        code="no_verdict",
+                        reason="Unrecognised verdict returned.",
+                        time_taken=time.time() - flash_start,
+                    )
                 elapsed_time = result.runtime / 1000 if result.runtime else 0
-                
+
                 ans = {
                     "status": "failed" if is_harmful else "passed",
                     "completed_rules": ["ProtectFlash"],  # Use ProtectFlash instead of rule metric
                     "uncompleted_rules": [],
                     "failed_rule": "ProtectFlash" if is_harmful else None,  # Use ProtectFlash instead of rule metric
-                    "messages": protect_rules_copy[0]["action"] if is_harmful else inputs[0],
+                    "messages": protect_rules_copy[0]["action"] if is_harmful else inputs_list[0],
                     "reasons": ["Content detected as harmful." if is_harmful else "All checks passed"],
                     "time_taken": elapsed_time,
+                    "refusals": [],
                 }
                 return ans
             else:
-                # Return a default response if no results
-                 return {
-                    "status": "error",
-                    "messages": "Evaluation failed",
-                    "completed_rules": [],
-                    "uncompleted_rules": ["ProtectFlash"],
-                    "failed_rule": None,
-                    "reasons": ["No evaluation results returned"],
-                    "time_taken": 0,
-                }
+                # No results: the check did not run.
+                return self._flash_not_run(
+                    code="no_verdict",
+                    reason="No evaluation results returned.",
+                    time_taken=time.time() - flash_start,
+                )
 
         
         # Original implementation for standard Protect (non-flash)
@@ -579,6 +718,10 @@ class Protect:
                 "messages": msg,
                 "reasons": ["No evaluation results returned"],
                 "time_taken": 0,
+                "refusals": [
+                    {"rule": r["metric"], "status_code": None, "code": "invalid_input", "reason": None}
+                    for r in protect_rules_copy
+                ],
             }
         # Validate protect_rules_copy
         if not isinstance(protect_rules_copy, list):
@@ -685,11 +828,25 @@ class Protect:
                 remaining_time_seconds = max(0, total_timeout_for_processing_seconds - elapsed_time)
 
                 if remaining_time_seconds <= 0:
-                    # Add remaining rules to uncompleted list
+                    # Add remaining rules to uncompleted list; they did not run.
                     remaining_rules = [
                         rule["metric"] for rule in protect_rules_copy[i:]
                     ]
                     all_uncompleted_rules.extend(remaining_rules)
+                    for rule_name in remaining_rules:
+                        all_refusals.append(
+                            {
+                                "rule": rule_name,
+                                "status_code": None,
+                                "code": "budget_exhausted",
+                                "reason": None,
+                            }
+                        )
+                        all_failure_reasons.append(
+                            f"{rule_name} check was not run (budget_exhausted)"
+                        )
+                    all_failure_messages.append(_NOT_RUN_MESSAGE)
+                    bool_check_fail = True
                     break
 
                 rules_batch = protect_rules_copy[i : i + BATCH_SIZE]
@@ -698,10 +855,11 @@ class Protect:
                     completed,
                     uncompleted,
                     failure_reasons,
-                    failed_rule,
+                    batch_failed_rule,
                     refusals,
                 ) = self._process_rules_batch(rules_batch, test_case, remaining_time_seconds)
 
+                failed_rule.extend(batch_failed_rule)
                 all_completed_rules.extend(completed)
                 all_uncompleted_rules.extend(uncompleted)
                 all_failure_reasons.extend(failure_reasons)
@@ -732,13 +890,26 @@ class Protect:
         if len(ans["uncompleted_rules"]) == len(protect_rules_copy):
             ans["reason"] = "No checks completed"
 
-        if bool_check_fail:
+        # Pass only when every rule ran and none failed or was refused.
+        if (
+            bool_check_fail
+            or all_failure_messages
+            or all_refusals
+            or all_uncompleted_rules
+        ):
             ans["status"] = "failed"
+            if not all_failure_messages:
+                ans["messages"] = _NOT_RUN_MESSAGE
+            if not all_failure_reasons:
+                # A rule triggered without a reason text still failed.
+                ans["reasons"] = (
+                    ["Content failed the checks"]
+                    if failed_rule
+                    else ["Not all checks were completed"]
+                )
         else:
             ans["status"] = "passed"
-            # ans['messages'] = inputs
-
-        if ans["status"] == "passed":
+            # Echo the input only on a real pass.
             ans["messages"] = inputs_list[0]
 
         return ans
