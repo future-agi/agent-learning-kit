@@ -24,6 +24,7 @@ import hashlib
 import functools
 import json
 import logging
+import math
 import os
 import random
 import re
@@ -31,7 +32,7 @@ import signal
 import sys
 import time
 import uuid
-from collections.abc import Awaitable, Iterable
+from collections.abc import Awaitable, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -1218,6 +1219,29 @@ _MANIFEST_REQUIRED_KINDS = frozenset(
 _MANIFEST_RESERVE_FRACTION = 0.25
 
 
+def _coerce_non_negative_int(value: Any, default: int = 0) -> int:
+    if isinstance(value, bool):
+        return default
+    if isinstance(value, (int, float)) and math.isfinite(value):
+        return max(0, int(value))
+    return default
+
+
+def _stringify_preview(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    return json.dumps(
+        value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str
+    )
+
+
+_SCENARIO_TURN_REQUIRED_KEYS = frozenset(
+    {"scenario_key", "turn", "role", "start_ms", "text"}
+)
+
+
 class OutboundAdapter:
     """Implements `hosted_scheduler.OutboundPort` plus the extra surface the entrypoint itself
     needs (`stage_changed`, `baseline_frozen`, `parallelism_degraded`, `upload_artifact`,
@@ -2072,6 +2096,15 @@ class OutboundAdapter:
         if sequence is not None:
             await self._flush_through_sequence(sequence)
 
+    async def scenario_grading(self, *, scenario_key: str) -> None:
+        sequence = await self._aemit_event(
+            stage=HarnessStage.RUNNING,
+            type_=ob.OutboundEventType.SCENARIO_GRADING,
+            payload={"scenario_key": scenario_key},
+        )
+        if sequence is not None:
+            await self._flush_through_sequence(sequence)
+
     async def call_connected(self, *, scenario_key: str, provider_call_id: str) -> None:
         sequence = await self._aemit_event(
             stage=HarnessStage.RUNNING,
@@ -2103,6 +2136,207 @@ class OutboundAdapter:
         # Sent immediately after call_connected so the live view can offer Listen live.
         if sequence is not None:
             await self._flush_through_sequence(sequence)
+
+    def _prepare_scenario_turn_payload(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """Normalize, mask declared secrets on uncut fields, and bound sizes before regex redaction.
+
+        Exact-match redaction runs first on the full uncut strings so declared secrets of arbitrary
+        length straddling contract cut boundaries can never leak a prefix; bounding afterwards
+        keeps built-in regex redaction fast while preserving headroom past the final contract caps.
+        """
+        if not isinstance(payload, Mapping):
+            raise TypeError("scenario_turn payload must be a mapping")
+        missing = _SCENARIO_TURN_REQUIRED_KEYS.difference(payload.keys())
+        if missing:
+            raise ValueError(
+                f"scenario_turn missing required keys: {', '.join(sorted(missing))}"
+            )
+        clean_scenario_key = str(payload.get("scenario_key") or "").strip()
+        if not clean_scenario_key:
+            raise ValueError("scenario_turn requires a non-empty scenario_key")
+
+        secrets = tuple(
+            secret
+            for secret in self._extra_secret_values
+            if len(secret) >= ob._SHORTEST_REDACTABLE_SECRET
+        )
+        was_truncated = bool(payload.get("truncated", False))
+
+        def scrub_and_bound(value: str, bound: int, *, track_truncation: bool) -> str:
+            nonlocal was_truncated
+            cleaned = value
+            for secret in secrets:
+                cleaned = cleaned.replace(secret, "***")
+            if len(cleaned) > bound:
+                cleaned = cleaned[:bound]
+                if track_truncation:
+                    was_truncated = True
+            return cleaned
+
+        raw_role = payload.get("role")
+        role_text = (
+            raw_role.value
+            if isinstance(raw_role, ob.ScenarioTurnRole)
+            else str(raw_role or "").strip().lower()
+        )
+        try:
+            resolved_role = ob.ScenarioTurnRole(role_text).value
+        except ValueError:
+            resolved_role = ob.ScenarioTurnRole.AGENT.value
+
+        resolved_turn = _coerce_non_negative_int(payload.get("turn", 0))
+        resolved_start_ms = _coerce_non_negative_int(payload.get("start_ms", 0))
+        raw_end_ms = payload.get("end_ms")
+        resolved_end_ms = (
+            None
+            if raw_end_ms is None
+            else max(
+                resolved_start_ms,
+                _coerce_non_negative_int(raw_end_ms, default=resolved_start_ms),
+            )
+        )
+
+        text_bound = ob.SCENARIO_TURN_TEXT_MAX_CHARS + 512
+        participant_bound = ob.SCENARIO_TURN_PARTICIPANT_MAX_CHARS + 256
+        preview_bound = ob.SCENARIO_TURN_TOOL_PREVIEW_MAX_CHARS + 256
+
+        raw_text = payload.get("text")
+        text = scrub_and_bound(
+            "" if raw_text is None else str(raw_text),
+            text_bound,
+            track_truncation=True,
+        )
+        raw_participant = payload.get("participant")
+        participant = scrub_and_bound(
+            "" if raw_participant is None else str(raw_participant),
+            participant_bound,
+            track_truncation=False,
+        )
+
+        raw_tool_calls = payload.get("tool_calls")
+        tool_calls_seq = (
+            raw_tool_calls
+            if isinstance(raw_tool_calls, Sequence)
+            and not isinstance(raw_tool_calls, (str, bytes))
+            else ()
+        )
+        if len(tool_calls_seq) > ob.SCENARIO_TURN_MAX_TOOL_CALLS:
+            was_truncated = True
+        normalized_tool_calls: list[dict[str, Any]] = []
+        for index, raw_call in enumerate(
+            tool_calls_seq[: ob.SCENARIO_TURN_MAX_TOOL_CALLS], start=1
+        ):
+            if not isinstance(raw_call, Mapping):
+                continue
+            cleaned_id = scrub_and_bound(
+                str(raw_call.get("id") or ""), 128 + 256, track_truncation=False
+            )
+            tool_id = (
+                ob.redact_outbound_text(cleaned_id, self._extra_secret_values).strip()[
+                    :128
+                ]
+                or f"tool-{index}"
+            )
+            cleaned_name = scrub_and_bound(
+                str(raw_call.get("name") or ""), 255 + 256, track_truncation=False
+            )
+            tool_name = (
+                ob.redact_outbound_text(cleaned_name, self._extra_secret_values).strip()[
+                    :255
+                ]
+                or "unknown_tool"
+            )
+            raw_status = raw_call.get("status")
+            status_text = (
+                raw_status.value
+                if isinstance(raw_status, ob.ScenarioTurnToolCallStatus)
+                else str(raw_status or "").strip().lower()
+            )
+            try:
+                resolved_status = ob.ScenarioTurnToolCallStatus(status_text).value
+            except ValueError:
+                resolved_status = ob.ScenarioTurnToolCallStatus.OK.value
+            raw_latency = raw_call.get("latency_ms")
+            latency_ms = (
+                None if raw_latency is None else _coerce_non_negative_int(raw_latency)
+            )
+            normalized_tool_calls.append(
+                {
+                    "id": tool_id,
+                    "name": tool_name,
+                    "status": resolved_status,
+                    "latency_ms": latency_ms,
+                    "args_preview": scrub_and_bound(
+                        _stringify_preview(raw_call.get("args_preview")),
+                        preview_bound,
+                        track_truncation=True,
+                    ),
+                    "result_preview": scrub_and_bound(
+                        _stringify_preview(raw_call.get("result_preview")),
+                        preview_bound,
+                        track_truncation=True,
+                    ),
+                }
+            )
+
+        normalized_handoff: dict[str, str] | None = None
+        raw_handoff = payload.get("handoff")
+        if isinstance(raw_handoff, Mapping):
+            cleaned_from = scrub_and_bound(
+                str(raw_handoff.get("from") or ""),
+                participant_bound,
+                track_truncation=False,
+            )
+            from_participant = ob.redact_outbound_text(
+                cleaned_from, self._extra_secret_values
+            ).strip()[: ob.SCENARIO_TURN_PARTICIPANT_MAX_CHARS]
+            cleaned_to = scrub_and_bound(
+                str(raw_handoff.get("to") or ""),
+                participant_bound,
+                track_truncation=False,
+            )
+            to_participant = ob.redact_outbound_text(
+                cleaned_to, self._extra_secret_values
+            ).strip()[: ob.SCENARIO_TURN_PARTICIPANT_MAX_CHARS]
+            if from_participant and to_participant:
+                normalized_handoff = {
+                    "from": from_participant,
+                    "to": to_participant,
+                }
+
+        return {
+            "scenario_key": clean_scenario_key[:255],
+            "turn": resolved_turn,
+            "role": resolved_role,
+            "participant": participant,
+            "start_ms": resolved_start_ms,
+            "end_ms": resolved_end_ms,
+            "text": text,
+            "truncated": was_truncated,
+            "interrupted": bool(payload.get("interrupted", False)),
+            "tool_calls": normalized_tool_calls,
+            "handoff": normalized_handoff,
+        }
+
+    async def scenario_turn(self, payload: Mapping[str, Any]) -> None:
+        """Spool a per-turn `scenario_turn` event for periodic (<= 2 s) batched flush.
+
+        Strictly best-effort: telemetry failures are logged and never abort a running trial.
+        """
+        try:
+            prepared = self._prepare_scenario_turn_payload(payload)
+            await self.emit_event(
+                type_=ob.OutboundEventType.SCENARIO_TURN,
+                stage=HarnessStage.RUNNING,
+                payload=prepared,
+                flush=False,
+            )
+        except Exception as exc:  # noqa: BLE001 - best-effort telemetry, never fails a trial
+            logger.warning(
+                "scenario_turn_not_spooled scenario=%s: %s",
+                payload.get("scenario_key") if isinstance(payload, Mapping) else "",
+                type(exc).__name__,
+            )
 
     async def scenario_retried(
         self, *, scenario_key: str, from_world: int, to_world: int, cause: str = ""
@@ -3666,6 +3900,8 @@ async def run_job(
                 listen_url=listen_url,
                 expires_at=expires_at,
             ),
+            scenario_turn=adapter.scenario_turn,
+            monotonic_clock=deps.monotonic_clock,
         )
         call_runner = deps.build_call_runner(adapter, call_runner_context)
         scheduler = HostedScheduler(

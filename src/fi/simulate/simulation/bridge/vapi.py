@@ -3,7 +3,8 @@ from __future__ import annotations
 import json
 import logging
 import os
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
+from typing import Any
 from urllib.parse import urlparse
 
 import aiohttp
@@ -47,6 +48,7 @@ class VapiWebSocketConnector(ProviderConnector):
         self._listen_url: str | None = None
         self._connected = False
         self._resamplers: dict[int, PCMResampler] = {}
+        self._on_tool_call: Callable[[dict[str, Any]], None] | None = None
 
     @classmethod
     def from_target(
@@ -168,6 +170,8 @@ class VapiWebSocketConnector(ProviderConnector):
             if message.type == aiohttp.WSMsgType.BINARY:
                 yield message.data, VAPI_SAMPLE_RATE
             elif message.type == aiohttp.WSMsgType.TEXT:
+                if self._on_tool_call is not None:
+                    self._dispatch_tool_events(message.data)
                 if self._is_call_end_event(message.data):
                     logger.info(
                         "vapi_websocket_call_ended",
@@ -217,3 +221,91 @@ class VapiWebSocketConnector(ProviderConnector):
     @property
     def listen_url(self) -> str | None:
         return self._listen_url
+
+    def set_tool_call_listener(
+        self, listener: Callable[[dict[str, Any]], None] | None
+    ) -> None:
+        self._on_tool_call = listener
+
+    def _dispatch_tool_events(self, payload: str) -> None:
+        listener = self._on_tool_call
+        if listener is None:
+            return
+        for event in self._extract_tool_events(payload):
+            try:
+                listener(event)
+            except Exception as exc:  # noqa: BLE001 - best-effort telemetry
+                logger.warning(
+                    "vapi_tool_call_listener_failed: %s", type(exc).__name__
+                )
+
+    @staticmethod
+    def _extract_tool_events(payload: str) -> list[dict[str, Any]]:
+        try:
+            data = json.loads(payload)
+        except ValueError:
+            return []
+        if not isinstance(data, dict):
+            return []
+        body = data.get("message") if isinstance(data.get("message"), dict) else data
+        event_type = str(body.get("type") or "").lower()
+        events: list[dict[str, Any]] = []
+        if event_type == "tool-calls":
+            raw_list = body.get("toolCallList") or body.get("toolWithToolCallList") or []
+            if isinstance(raw_list, list):
+                for entry in raw_list:
+                    if not isinstance(entry, dict):
+                        continue
+                    call = (
+                        entry.get("toolCall")
+                        if isinstance(entry.get("toolCall"), dict)
+                        else entry
+                    )
+                    fn = call.get("function") if isinstance(call.get("function"), dict) else {}
+                    name = call.get("name") or entry.get("name") or fn.get("name")
+                    if not isinstance(name, str) or not name.strip():
+                        continue
+                    args = (
+                        call.get("arguments")
+                        if "arguments" in call
+                        else call.get("parameters", fn.get("arguments", fn.get("parameters")))
+                    )
+                    events.append(
+                        {
+                            "id": call.get("id") or call.get("toolCallId") or "",
+                            "name": name.strip(),
+                            "status": "pending",
+                            "args": args,
+                            "result": None,
+                        }
+                    )
+        elif event_type == "function-call":
+            fn = body.get("functionCall") if isinstance(body.get("functionCall"), dict) else {}
+            name = fn.get("name") or body.get("name")
+            if isinstance(name, str) and name.strip():
+                events.append(
+                    {
+                        "id": body.get("toolCallId") or body.get("id") or fn.get("id") or "",
+                        "name": name.strip(),
+                        "status": "pending",
+                        "args": fn.get("parameters", fn.get("arguments")),
+                        "result": None,
+                    }
+                )
+        elif event_type in {"tool-call-result", "tool-calls-result"}:
+            raw_results = body.get("results") if isinstance(body.get("results"), list) else [body]
+            for entry in raw_results:
+                if not isinstance(entry, dict):
+                    continue
+                error_value = entry.get("error")
+                is_error = bool(error_value) or bool(entry.get("isError"))
+                events.append(
+                    {
+                        "id": entry.get("toolCallId") or entry.get("id") or "",
+                        "name": str(entry.get("name") or "").strip(),
+                        "status": "error" if is_error else "ok",
+                        "args": None,
+                        "result": error_value if is_error else entry.get("result"),
+                    }
+                )
+        return events

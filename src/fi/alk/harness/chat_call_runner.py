@@ -35,9 +35,10 @@ from .call_runner import (
 from .contract import AgentContract
 from .privilege import IsolationMode, isolation_mode
 from .hosted_scheduler import WORKER_LIMITS_NOT_ENFORCED, CallAborted, CallCancelled, CallOutcome, Scenario, World
+from .chat_turns import ChatTurnEmitter, create_chat_turn_emitter
 from .outbound import ArtifactKind, format_rfc3339_millis
 from .process_runtime import EnvironmentRuntime
-from .run.conversation import ChatActors, TargetConversationEnded, Transcript, converse
+from .run.conversation import ChatActors, Exchange, TargetConversationEnded, Transcript, converse
 from .scenario import Scenario as ConversationScenario
 from .source_folder import contract_folder
 from .usage import (
@@ -1033,6 +1034,7 @@ async def _drive_conversation(
     contract: AgentContract,
     bundle_dir: Path,
     actors: ChatActors | None = None,
+    on_exchange: Callable[[Exchange], Any] | None = None,
 ) -> Transcript:
     return await converse(
         target,
@@ -1040,6 +1042,7 @@ async def _drive_conversation(
         contract,
         world_root=bundle_dir,
         actors=actors,
+        on_exchange=on_exchange,
     )
 
 
@@ -1262,6 +1265,7 @@ class HostedChatCallRunner:
             door=door,
         )
         self.received = target.received
+        turn_emitter: ChatTurnEmitter | None = None
         try:
             # The trial's starting records, after its reset: whether it started from the seed.
             await asyncio.to_thread(self._records.begin, id(runtime), records_dsn)
@@ -1271,12 +1275,26 @@ class HostedChatCallRunner:
                 if dispatcher.pre_run:
                     await asyncio.to_thread(self._records.rebase, id(runtime), records_dsn)
                 acting = asyncio.create_task(dispatcher.run())
+            turn_emitter = create_chat_turn_emitter(
+                self._context,
+                scenario_key=scenario.scenario_key,
+                agent_name=(self._contract.agent or "").strip() or "agent",
+                world_calls=getattr(target_world, "calls", None),
+                extra_secret_values=tuple(
+                    getattr(runtime, "_local_auth_values", {}).values()
+                ),
+            )
             transcript = await _drive_conversation(
                 target,
                 conversation_scenario,
                 self._contract,
                 self._context.bundle_dir,
                 **({"actors": cast} if cast is not None else {}),
+                **(
+                    {"on_exchange": turn_emitter.on_exchange}
+                    if turn_emitter is not None
+                    else {}
+                ),
             )
         except CallAborted as exc:
             failure = exc
@@ -1322,26 +1340,30 @@ class HostedChatCallRunner:
                 )
         finally:
             sealing.set()
-            if proxied:
-                from .call_runner import _write_trial_state
+            try:
+                if proxied:
+                    from .call_runner import _write_trial_state
 
-                with contextlib.suppress(Exception):
-                    await asyncio.to_thread(_write_trial_state, runtime, [])
-            if acting is not None:
-                acting.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await acting
-                # An actor the agent's last calls woke still takes its turn, within the settle's bound.
-                with contextlib.suppress(Exception):
-                    await _within_stop_bound(self._context.stop_requested, dispatcher.settle())
-            await _record_text_usage(
-                self._context.usage_reporter,
-                scenario_key=scenario.scenario_key,
-                started=started,
-                funding=funding,
-                transcript=transcript,
-                failure=failure,
-            )
+                    with contextlib.suppress(Exception):
+                        await asyncio.to_thread(_write_trial_state, runtime, [])
+                if acting is not None:
+                    acting.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await acting
+                    # An actor the agent's last calls woke still takes its turn, within the settle's bound.
+                    with contextlib.suppress(Exception):
+                        await _within_stop_bound(self._context.stop_requested, dispatcher.settle())
+                if turn_emitter is not None:
+                    await turn_emitter.drain()
+            finally:
+                await _record_text_usage(
+                    self._context.usage_reporter,
+                    scenario_key=scenario.scenario_key,
+                    started=started,
+                    funding=funding,
+                    transcript=transcript,
+                    failure=failure,
+                )
 
         # Calls the agent made in its own process or against the world's services belong to this attempt: never
         # replayed through the generated world, never inferred from text.

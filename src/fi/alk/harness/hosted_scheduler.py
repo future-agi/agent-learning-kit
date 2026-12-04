@@ -466,11 +466,15 @@ class OutboundPort(Protocol):
         self, *, scenario_key: str, world_index: int, scenario_attempt: int
     ) -> None: ...
 
+    async def scenario_grading(self, *, scenario_key: str) -> None: ...
+
     async def scenario_retried(
         self, *, scenario_key: str, from_world: int, to_world: int, cause: str
     ) -> None: ...
 
     async def world_unhealthy(self, *, world_index: int, cause: str) -> None: ...
+
+    async def scenario_turn(self, payload: Mapping[str, Any]) -> None: ...
 
     async def log(self, *, level: str, message: str) -> None: ...
 
@@ -2681,6 +2685,11 @@ class HostedScheduler:
                 call=self._call_summary(call_outcome),
                            reason=note,
  )
+
+        await self._emit(
+            self._outbound.scenario_grading(scenario_key=scenario.scenario_key),
+            what="scenario_grading",
+        )
 
         from .call_runner import (
             WORKER_CHANNEL_BYPASSED,

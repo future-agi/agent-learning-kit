@@ -889,6 +889,31 @@ def test_call_connected_takes_ids_up_to_the_platform_s_limit() -> None:
     )
 
 
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {},
+        {"scenario_key": ""},
+        {"scenario_key": "   "},
+        {"scenario_key": "\t\n"},
+        {"scenario_key": "k" * 256},
+        {"scenario_key": 123},
+        {"scenario_key": "k", "extra": "nope"},
+    ],
+)
+def test_scenario_grading_requires_a_nonblank_scenario_key_within_limit(payload) -> None:
+    with pytest.raises(ValidationError):
+        _event(OutboundEventType.SCENARIO_GRADING, HarnessStage.RUNNING, payload)
+
+
+def test_scenario_grading_accepts_key_up_to_platform_limit() -> None:
+    _event(
+        OutboundEventType.SCENARIO_GRADING,
+        HarnessStage.RUNNING,
+        {"scenario_key": "k" * 255},
+    )
+
+
 def test_parallelism_degraded_effective_must_be_strictly_below_requested() -> None:
     with pytest.raises(ValidationError):
         _event(

@@ -2949,7 +2949,7 @@ class EventsClient:
                         v14_records.append(record)
                         dropped_v14_rejected.append(
                             {
-                                "event_id": decoded_event_id,
+                                "event_id": decoded_event_id if isinstance(decoded_event_id, str) else "",
                                 "sequence": record.sequence,
                                 "code": error.code,
                                 "message": error.message,
@@ -2966,6 +2966,14 @@ class EventsClient:
                     if v14_sequences and not self._spool.is_corrupt:
                         self._spool.drop_many(v14_sequences)
                     dropped_v14_records.extend(v14_records)
+                    logger.warning(
+                        "events flush: HTTP %s (%s) on batch with unsupported best-effort "
+                        "event(s) %s -- dropping those records and retrying %d remaining",
+                        error.status_code,
+                        error.code,
+                        [record.sequence for record in v14_records],
+                        len(remaining_records),
+                    )
                     if remaining_records:
                         batch = remaining_records
                         continue
