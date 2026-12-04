@@ -334,6 +334,8 @@ def set_modality(
             "this agent drives a browser and runs as a chat agent does, so the type stays "
             f"{contract.modality}."
         )
+    if named == contract.modality:
+        return False, f"the contract already says {named}"
     if (destination / SEED_INSTALLED).is_file():
         return False, (
             "this build started from the agent's reading, which settled the type as "
@@ -341,8 +343,6 @@ def set_modality(
         )
     if not why.strip():
         return False, "say why: modality decides how every scenario is run"
-    if named == contract.modality:
-        return False, f"the contract already says {named}"
 
     was = contract.modality
     contract.modality = named
