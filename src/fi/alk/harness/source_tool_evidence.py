@@ -11,7 +11,7 @@ import re
 import tokenize
 from pathlib import Path
 
-from .contract import AgentContract
+from .contract import AgentContract, ToolEntry
 from .python_source import (
     EscapeBudget,
     ParseBudget,
@@ -79,6 +79,16 @@ def tool_evidence_problems(
         if read[path] is None:
             continue  # The actual source interpreter/package validator owns these failures.
         tree, text = read[path]
+        if entry.mode == "construct" and (needed := _unbuilt_arguments(tree, entry)):
+            owner = entry.callable.split(".")[0]
+            problems.append(
+                f"tool[{entry.tool}]:construct-needs-factory:{owner} — {owner}(...) needs {', '.join(needed)}, which "
+                "nothing gives it here: the agent builds them before its session starts. Write `factory` as those "
+                "steps, ending in `return {owner}(...)`: what the entrypoint does to build them, without the room, "
+                "the media or the session (open the session with its tools service, build its state and client). "
+                "`await` is allowed. It runs once per episode; return the agent and the session's userdata as a pair "
+                "when the tools read `ctx.userdata`."
+            )
         name = entry.callable.rsplit(".", 1)[-1]
         if not name.isidentifier():
             continue
@@ -112,6 +122,48 @@ def tool_evidence_problems(
                 "custom tools must use tools=[]; do not invent a tool or backing data."
             )
     return problems
+
+
+def _unbuilt_arguments(tree: ast.Module, entry: ToolEntry) -> list[str]:
+    """The required parameters of a construct entry's class's own `__init__` that nothing fills when its factory is
+    empty or calls it bare: past `self` and the session's userdata (named so, or typed as a `RunContext[...]` of the
+    class's tools declares it), which the kit fills as LiveKit's session holds it."""
+    owner = entry.callable.split(".")[0]
+    if entry.factory.strip() not in ("", f"{owner}()"):
+        return []
+    found = next((node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == owner), None)
+    init = next(
+        (
+            node
+            for node in (found.body if found is not None else ())
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "__init__"
+        ),
+        None,
+    )
+    if init is None:
+        return []
+    userdata = {
+        _named(node.slice)
+        for node in ast.walk(found)
+        if isinstance(node, ast.Subscript) and _named(node.value).endswith("RunContext")
+    }
+    arguments = init.args
+    positional = [*arguments.posonlyargs, *arguments.args]
+    required = positional[1 : len(positional) - len(arguments.defaults)] + [
+        one for one, default in zip(arguments.kwonlyargs, arguments.kw_defaults) if default is None
+    ]
+    return [one.arg for one in required if one.arg != "userdata" and _named(one.annotation) not in userdata]
+
+
+def _named(node: ast.expr | None) -> str:
+    """A name as an annotation writes it: `Userdata`, `"Userdata"`, `mod.Userdata`."""
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        return node.attr
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value.rsplit(".", 1)[-1]
+    return ""
 
 
 def _comments(text: str, tokens: TokenBudget) -> list[str] | None:
