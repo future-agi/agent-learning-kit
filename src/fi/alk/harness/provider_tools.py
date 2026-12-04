@@ -6,7 +6,7 @@ from typing import Any
 _TRANSFER_TYPES = frozenset({"transfercall", "transfer_call"})
 _ENDING_TYPES = frozenset({"endcall", "end_call", "end_chat"})
 _DESTINATION_LABELS = ("number", "sipUri", "sip_uri", "assistantName", "agent_id")
-# Vapi provider actions the world replaces, by the name admission gives the replacement.
+# Vapi provider actions per-tool admission replaces, by the name it gives the replacement.
 VAPI_BUILTIN_NAMES = {"transferCall": "transfer_call", "sms": "send_sms"}
 
 
@@ -100,15 +100,16 @@ def provider_tools(profile: Mapping[str, Any]) -> list[dict[str, Any]]:
             continue
         function = _mapping(raw.get("function"))
         kind = _text(raw.get("type"))
-        if vapi and kind in VAPI_BUILTIN_NAMES:
-            # The agent calls the world's replacement, named as admission names it.
-            name = VAPI_BUILTIN_NAMES[kind]
-        else:
-            name = _text(function.get("name")) or _text(raw.get("name")) or kind
+        # Listed under the name the provider reports, which the agent calls unless
+        # per-tool admission replaces the action; that replacement's name is kept too.
+        name = _text(function.get("name")) or _text(raw.get("name")) or kind
         if not name or name in seen:
             continue
         seen.add(name)
-        tools.append(_entry(name, raw, modality))
+        entry = _entry(name, raw, modality)
+        if vapi and kind in VAPI_BUILTIN_NAMES:
+            entry["admitted_as"] = VAPI_BUILTIN_NAMES[kind]
+        tools.append(entry)
     return tools
 
 
