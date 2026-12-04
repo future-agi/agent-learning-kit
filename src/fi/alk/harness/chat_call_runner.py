@@ -279,8 +279,22 @@ def _scenario_document(bundle_dir: Path, key: str) -> dict[str, Any]:
             body = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
-        if isinstance(body, dict) and body.get("scenario_key") == key:
-            return body
+        if not isinstance(body, dict):
+            continue
+        if body.get("scenario_key") == key or body.get("task_id") == key:
+            doc = dict(body)
+            doc.setdefault("scenario_key", key)
+            if not str(doc.get("instruction") or "").strip():
+                slug = str(doc.get("slug") or path.parent.name)
+                sim_path = bundle_dir / "user_simulator" / "scenarios" / f"{slug}.json"
+                if sim_path.is_file():
+                    try:
+                        sim_doc = json.loads(sim_path.read_text(encoding="utf-8"))
+                    except (OSError, ValueError):
+                        sim_doc = None
+                    if isinstance(sim_doc, dict) and sim_doc.get("instruction"):
+                        doc["instruction"] = str(sim_doc["instruction"])
+            return doc
     raise CallAborted(f"chat_scenario_document_unavailable: scenario_key={key!r}")
 
 

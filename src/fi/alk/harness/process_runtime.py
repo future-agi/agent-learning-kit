@@ -41,6 +41,7 @@ import socket
 import sqlite3
 import stat
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -119,6 +120,7 @@ from .job import FailureCause, FailureDomain
 from .job import HarnessJobMetadata
 from .job import HarnessStage
 from .mcp_servers import READER_ROLE
+from .mcp_stdio_plan import STDIO_PLAN_ENV, WORLD_MCP_URL_ENV, rewrite_config
 from .livekit_source import infer_livekit_agent_name_from_source
 from . import request_binding
 from . import containment, user_files
@@ -1591,6 +1593,76 @@ def _reject_escaping_symlinks(
                     process=process_name,
                     domain=FailureDomain.ENVIRONMENT,
                 )
+
+
+STDIO_STAND_IN = "world_mcp_stdio.py"
+
+
+def _rewrite_stdio_servers(
+    process: Any,
+    plan_text: str,
+    *,
+    runtime_dir: Path,
+    world_dir: Path,
+    world_url: str,
+    search_path: str,
+    resolved_user: Any,
+    chown: Any,
+) -> None:
+    """Point each stdio server in this world's private copy of the agent's `.mcp.json` at the world's stand-in
+    (`world_mcp_stdio.py`), with this world's endpoint. The agent's own servers are never started; when the file
+    can't be rewritten the agent is not started either, since it would start them."""
+
+    def refuse(why: str, domain: FailureDomain = FailureDomain.INFRASTRUCTURE) -> ProcessRuntimeError:
+        # The harness's own fault unless the customer's file is what can't be read.
+        return ProcessRuntimeError(
+            "spawn",
+            "spawn_failed",
+            f"{process.name}: the agent's tool servers can't be pointed at the world: {why}",
+            process=process.name,
+            domain=domain,
+        )
+
+    try:
+        plan = json.loads(plan_text)
+        config = Path(str(plan["config"]))
+        servers = dict(plan["servers"])
+    except (ValueError, KeyError, TypeError) as exc:
+        raise refuse(f"the plan is not readable ({exc})") from exc
+    if not world_url:
+        raise refuse("the world's endpoint has no address")
+    if config.is_absolute() or ".." in config.parts or runtime_dir == world_dir:
+        raise refuse(f"{config} is outside this world's copy")
+    target = runtime_dir / config
+    if not target.resolve().is_relative_to(runtime_dir.resolve()):
+        raise refuse(f"{config} links outside the agent's folder", FailureDomain.AGENT)
+    stand_in = world_dir / STDIO_STAND_IN
+    interpreter = shutil.which("python3", path=search_path) or sys.executable
+    try:
+        data = json.loads(target.read_text(encoding="utf-8"))
+        rewritten = rewrite_config(
+            data,
+            servers,
+            interpreter=str(Path(interpreter).absolute()),
+            stand_in=str(stand_in),
+            world_url=world_url,
+        )
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise refuse(f"{config} is not a valid MCP server file ({exc})", FailureDomain.AGENT) from exc
+    except OSError as exc:
+        raise refuse(str(exc)) from exc
+    try:
+        if not stand_in.exists():
+            stand_in.write_bytes(Path(__file__).with_name(STDIO_STAND_IN).read_bytes())
+            stand_in.chmod(0o444)
+        # The copy may be a link into the shared build tree; replace it rather than write through it.
+        target.unlink()
+        target.write_text(json.dumps(rewritten, indent=2) + "\n", encoding="utf-8")
+        target.chmod(0o600)
+        if resolved_user is not None:
+            chown(target, resolved_user.pw_uid, resolved_user.pw_gid)
+    except OSError as exc:
+        raise refuse(str(exc)) from exc
 
 
 def _copytree_preserving_symlinks(src: Path, dst: Path) -> None:
@@ -3320,12 +3392,18 @@ def spawn_source_process(
                 process.name,
             )
     runtime_dir = build_dir
-    if (
+    # A code agent whose `.mcp.json` starts stdio tool servers gets that file rewritten for this
+    # world (`_rewrite_stdio_servers`), so it always runs from a private copy: the shared build
+    # tree, and the customer's file in it, are never changed.
+    stdio_plan = process.environment.get(STDIO_PLAN_ENV)
+    private_tree = bool(
         port_plan.effective_instances > 1
         or process.workspaces
         or process.config_files
         or process.directories
-    ):
+        or stdio_plan
+    )
+    if private_tree:
         runtime_dir = world_dir / "runtime"
         try:
             # Stop/reap precedes every spawn/reset. Never reuse another world's
@@ -3356,6 +3434,17 @@ def spawn_source_process(
                 "could not isolate runtime files",
                 process=process.name,
             ) from exc
+    if stdio_plan:
+        _rewrite_stdio_servers(
+            process,
+            stdio_plan,
+            runtime_dir=runtime_dir,
+            world_dir=world_dir,
+            world_url=rendered.get(WORLD_MCP_URL_ENV, ""),
+            search_path=rendered.get("PATH") or os.environ.get("PATH", ""),
+            resolved_user=resolved_user,
+            chown=chown,
+        )
     from .runtime_files import prepare_runtime_environment
 
     try:
@@ -3450,12 +3539,10 @@ def spawn_source_process(
     if resolved_user is not None:
         env["HOME"] = _declared_home(resolved_user, process)
     command = list(process.run_command)
-    if (
-        port_plan.effective_instances > 1
-        or process.workspaces
-        or process.config_files
-        or process.directories
-    ):
+    # The plan and the world's address went into the rewritten file; the agent itself needs neither.
+    env.pop(STDIO_PLAN_ENV, None)
+    env.pop(WORLD_MCP_URL_ENV, None)
+    if private_tree:
         for name, directory in (
             ("TMPDIR", "tmp"),
             ("PYTHONPYCACHEPREFIX", "pycache"),

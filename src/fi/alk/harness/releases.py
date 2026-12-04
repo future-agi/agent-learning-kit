@@ -49,6 +49,15 @@ from pydantic import (
 from .bindings import AgentTool, ToolBinding, binding_problems
 from .bundle import _safe_relative
 from .bundle_v2 import BundleFileV2, _canonical_json
+from .mcp_stdio_plan import (
+    MCP_CONFIG_FILE,
+    STDIO_PLAN_ENV,
+    WORLD_MCP_URL_ENV,
+    StdioPlan,
+    config_folders,
+    plan_stdio_servers,
+    server_only_environment,
+)
 
 ENVIRONMENT_RELEASE_SCHEMA = "futureagi.environment-release.v1"
 SUITE_RELEASE_SCHEMA = "futureagi.suite-release.v1"
@@ -2437,6 +2446,62 @@ def _copy_site_assets(world_root: Path, server: Path) -> None:
 CODE_AGENT = "code_agent"  # the job metadata key of a declared agent the run starts from its source
 
 
+def _code_agent_stdio_plan(
+    source: Path,
+    control: Any,
+    agent_tools: Sequence[str],
+    bound: list[dict[str, str]],
+    language: str,
+) -> StdioPlan | None:
+    """The stdio tool servers of a Python code agent's `.mcp.json`, in the folder its start runs in, and which of
+    its tools each serves; None when it has none."""
+    if not _is_python(language):
+        return None
+    root = (source / control.working_directory).resolve()
+    start = _code_agent_start(source, control)
+    if start is None:
+        return None
+    relative = start.relative_to(root) / MCP_CONFIG_FILE
+    return plan_stdio_servers(
+        start, agent_tools, bound, config_path=relative.as_posix()
+    )
+
+
+def _is_python(language: str) -> bool:
+    return str(language or "python").strip().lower() in {"", "python", "py"}
+
+
+def _code_agent_start(source: Path, control: Any) -> Path | None:
+    """The folder a code agent's start runs in, inside its build tree."""
+    from .bundle_author_v2 import _unwrapped_start
+
+    _, folder = _unwrapped_start(list(control.run_command))
+    root = (source / control.working_directory).resolve()
+    start = (root / folder).resolve()
+    return start if start.is_relative_to(root) else None
+
+
+def _stdio_server_settings(source: Path, runtime: Mapping[str, Any], language: str) -> set[str]:
+    """The required settings that only some stdio server in the source reads (`server_only_environment`). The
+    plan is made without them; once the agent's start is known, `_code_agent_process` checks that the server
+    reading each one is in the `.mcp.json` the world swaps."""
+    if not _is_python(language):
+        return set()
+    required = runtime.get("required_environment") or {}
+    names = {
+        str(name)
+        for values in (required.values() if isinstance(required, Mapping) else ())
+        for name in (values or ())
+    }
+    if not names:
+        return set()
+    root = source.resolve()
+    found: set[str] = set()
+    for folder in config_folders(root):
+        found |= server_only_environment(folder, names, root=root)
+    return found
+
+
 def _code_agent_process(
     source: Path,
     job: Any,
@@ -2471,33 +2536,58 @@ def _code_agent_process(
         )
     entrypoints = list(code_agent.get("tool_entrypoints") or [])
     language = str(runtime.get("language") or "python")
-    try:
-        plan = resolve_environment_plan(
-            source,
-            job,
-            contract_modality="chat",
-            contract_interface_kind=str(
-                (runtime.get("interface") or {}).get("kind") or ""
-            ),
-            contract_runtime=dict(runtime),
-            runtime_dependencies=code_agent.get("runtime_dependencies"),
-            tool_entrypoints=entrypoints,
-            dependencies=code_agent.get("dependencies"),
+    required = dict(runtime.get("required_environment") or {})
+
+    def planned(excluded: set[str]) -> Any:
+        contract_runtime = dict(runtime)
+        if excluded:
+            contract_runtime["required_environment"] = {
+                process: [name for name in names if name not in excluded]
+                for process, names in required.items()
+            }
+        try:
+            plan = resolve_environment_plan(
+                source,
+                job,
+                contract_modality="chat",
+                contract_interface_kind=str(
+                    (runtime.get("interface") or {}).get("kind") or ""
+                ),
+                contract_runtime=contract_runtime,
+                runtime_dependencies=code_agent.get("runtime_dependencies"),
+                tool_entrypoints=entrypoints,
+                dependencies=code_agent.get("dependencies"),
+            )
+        except BundleAuthorError as exc:
+            raise ReleaseError("compose_agent_unplanned", str(exc)) from exc
+        control = next(
+            (process for process in plan.processes if process.name == plan.control_service),
+            None,
         )
-    except BundleAuthorError as exc:
-        raise ReleaseError("compose_agent_unplanned", str(exc)) from exc
-    control = next(
-        (
-            process
-            for process in plan.processes
-            if process.name == plan.control_service
-        ),
-        None,
+        if control is None:
+            raise ReleaseError(
+                "compose_agent_unplanned", "the agent's code has no process that answers it"
+            )
+        return plan, control
+
+    # A setting only a stdio server reads (its API address, say) is never read in a world: the
+    # server is swapped for the stand-in, so it is not asked of the agent. Which `.mcp.json` the
+    # agent starts with is known only once its process is planned; a setting read by a server in
+    # another one is asked for again, and the plan's own check decides it. A browser-only agent
+    # gets no stand-in, so any server it starts is real and keeps its settings.
+    server_settings = (
+        set() if browser_only else _stdio_server_settings(source, runtime, language)
     )
-    if control is None:
-        raise ReleaseError(
-            "compose_agent_unplanned", "the agent's code has no process that answers it"
+    plan, control = planned(server_settings)
+    if server_settings:
+        start = _code_agent_start(source, control)
+        swapped = (
+            server_only_environment(start, server_settings, root=source.resolve())
+            if start is not None
+            else set()
         )
+        if swapped != server_settings:
+            plan, control = planned(swapped)
     if extra := sorted(set(control.depends_on) - {"world-db"}):
         raise ReleaseError(
             "compose_agent_unplanned",
@@ -2514,53 +2604,79 @@ def _code_agent_process(
         )
     else:
         bound = in_process_door_bindings(entrypoints, language)
-        if not bound:
+        # Tools served by a stdio server the agent's `.mcp.json` starts: the server is swapped for
+        # the world's stand-in at spawn (`mcp_stdio_plan`), so the door is not put in front of them.
+        stdio = _code_agent_stdio_plan(source, control, agent_tools, bound, language)
+        if stdio is not None and stdio.unreadable:
+            # Its servers can't be read, so they can't be swapped for the stand-in, and the agent
+            # would start them for real.
+            raise ReleaseError(
+                "compose_agent_tools_unbound",
+                f"the agent's MCP server file can't be read, so the servers it starts can't be "
+                f"routed to the world: {stdio.unreadable}",
+            )
+        if stdio is not None:
+            bound = [item for item in bound if item["name"] not in stdio.moved]
+        stdio_tools = stdio.tools if stdio is not None else set()
+        if not bound and not stdio_tools:
             raise ReleaseError(
                 "compose_agent_tools_unbound",
                 "none of the agent's tools runs in its own process, so none can be routed to the world",
             )
-        if unrouted := sorted(set(agent_tools) - {item["name"] for item in bound}):
+        if unrouted := sorted(
+            set(agent_tools) - {item["name"] for item in bound} - stdio_tools
+        ):
             raise ReleaseError(
                 "compose_agent_tools_unbound",
                 "these tools of the agent can't be routed to the world, so they would run their own "
                 f"code against your systems: {', '.join(unrouted)}",
             )
-        run_command = run_bound_script_as_module(
-            control.run_command, bound, control.environment
-        )
-        # Only a start compose reads to the end is run: a module started by its file
-        # path runs as `__main__`, out of the door's reach, and a start it can't read may
-        # do that or keep the door's hook from loading. The files it loads are compared
-        # with the bound modules' files in the source, so a bound module's file imported
-        # under another name is refused too.
-        refusal = route_start_refusal(
-            run_command,
-            bound,
-            control.environment,
-            source=source,
-            working_directory=control.working_directory,
-            subfolder=getattr(getattr(job, "source", None), "subfolder", None),
-        )
-        if refusal:
-            names = ", ".join(sorted(item["name"] for item in bound))
-            raise ReleaseError(
-                "compose_agent_tools_unbound",
-                "these tools of the agent can't be routed to the world, because "
-                f"{refusal}, so they would run their own code against your systems: "
-                f"{names}. Start the agent with {ROUTE_START_FORMS}",
+        environment = dict(control.environment)
+        run_command = list(control.run_command)
+        if bound:
+            run_command = run_bound_script_as_module(
+                control.run_command, bound, control.environment
             )
-        environment = {
-            **control.environment,
-            "ALK_WORLD_DOOR_URL": f"{{{{{WORLD_MCP_CAPABILITY.upper()}_URL}}}}",
-            "ALK_WORLD_DOOR_ROUTE": "mcp",
-            "ALK_WORLD_DOOR_BINDINGS": json.dumps(bound, sort_keys=True),
-            # The door writes this once it is in place; the runner waits for it before
-            # the first turn.
-            "ALK_WORLD_DOOR_MARK": "{{WORLD_DIR}}/world-door.installed",
-        }
-        framework = str(code_agent.get("framework") or "").strip()
-        if framework:
-            environment["ALK_WORLD_DOOR_FRAMEWORK"] = framework
+            # Only a start compose reads to the end is run: a module started by its file
+            # path runs as `__main__`, out of the door's reach, and a start it can't read may
+            # do that or keep the door's hook from loading. The files it loads are compared
+            # with the bound modules' files in the source, so a bound module's file imported
+            # under another name is refused too.
+            refusal = route_start_refusal(
+                run_command,
+                bound,
+                control.environment,
+                source=source,
+                working_directory=control.working_directory,
+                subfolder=getattr(getattr(job, "source", None), "subfolder", None),
+            )
+            if refusal:
+                names = ", ".join(sorted(item["name"] for item in bound))
+                raise ReleaseError(
+                    "compose_agent_tools_unbound",
+                    "these tools of the agent can't be routed to the world, because "
+                    f"{refusal}, so they would run their own code against your systems: "
+                    f"{names}. Start the agent with {ROUTE_START_FORMS}",
+                )
+            environment.update(
+                {
+                    "ALK_WORLD_DOOR_URL": f"{{{{{WORLD_MCP_CAPABILITY.upper()}_URL}}}}",
+                    "ALK_WORLD_DOOR_ROUTE": "mcp",
+                    "ALK_WORLD_DOOR_BINDINGS": json.dumps(bound, sort_keys=True),
+                    # The door writes this once it is in place; the runner waits for it before
+                    # the first turn.
+                    "ALK_WORLD_DOOR_MARK": "{{WORLD_DIR}}/world-door.installed",
+                }
+            )
+            framework = str(code_agent.get("framework") or "").strip()
+            if framework:
+                environment["ALK_WORLD_DOOR_FRAMEWORK"] = framework
+        # Every stdio server in the file is swapped, including one none of the declared tools is
+        # on (a third-party server, say): it lists nothing and answers every call as not served,
+        # so the agent never starts a real server in the world.
+        if stdio is not None:
+            environment[STDIO_PLAN_ENV] = stdio.as_environment()
+            environment[WORLD_MCP_URL_ENV] = f"{{{{{WORLD_MCP_CAPABILITY.upper()}_URL}}}}"
         control = control.model_copy(
             update={
                 "environment": environment,
@@ -2573,10 +2689,472 @@ def _code_agent_process(
         for slug, capability in plan.capabilities.items()
         if capability.service == control.name
     }
-    readiness = [
-        probe for probe in plan.readiness if probe.capability in capabilities
-    ]
+    readiness = [probe for probe in plan.readiness if probe.capability in capabilities]
     return control, capabilities, readiness
+
+
+_BENCHMARK_PROOF_ENGINES = frozenset({"benchmark_grader", "benchmark_grader_parity"})
+
+
+@dataclass(frozen=True)
+class _BenchmarkTool:
+    name: str
+    description: str
+    parameters: dict[str, Any]
+
+
+def _is_benchmark_release_dir(root: Path) -> bool:
+    """Return True if ``root`` is an unpacked public benchmark environment release."""
+    manifest_path = root / ENVIRONMENT_MANIFEST
+    if manifest_path.is_file():
+        try:
+            raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            raw = None
+        if isinstance(raw, Mapping) and raw.get("source") == "public_benchmark":
+            return True
+    return (root / WORLD / "world_config.json").is_file()
+
+
+def _benchmark_release_digest(manifest: Mapping[str, Any]) -> str:
+    """Canonical release digest matching ``object_digest`` and Platform ``_release_digest``."""
+    core = {
+        key: value for key, value in manifest.items() if key not in {"digest", "files"}
+    }
+    digest = hashlib.sha256(_canonical_json(core))
+    for record in manifest.get("files") or []:
+        encoded = _canonical_json(record)
+        digest.update(len(encoded).to_bytes(8, "big"))
+        digest.update(encoded)
+    return "sha256:" + digest.hexdigest()
+
+
+def _load_benchmark_tools(env_root: Path) -> list[_BenchmarkTool]:
+    """Load normalized tool descriptors from ``env_root / tools.json`` (flat or OpenAI shape)."""
+    tools_path = env_root / TOOLS
+    if not tools_path.is_file():
+        return []
+    raw = _read_json(tools_path, "environment_tools_invalid")
+    if isinstance(raw, Mapping):
+        items = raw.get("tools") or []
+    elif isinstance(raw, list):
+        items = raw
+    else:
+        raise ReleaseError(
+            "environment_tools_invalid", "tools.json must be a list or object"
+        )
+
+    parsed: list[_BenchmarkTool] = []
+    for item in items:
+        if not isinstance(item, Mapping):
+            continue
+        fn = item.get("function") if isinstance(item.get("function"), Mapping) else {}
+        name = str(item.get("name") or fn.get("name") or "").strip()
+        if not name:
+            continue
+        description = str(item.get("description") or fn.get("description") or "")
+        raw_params = item.get("parameters")
+        if not isinstance(raw_params, Mapping):
+            raw_params = fn.get("parameters")
+        if not isinstance(raw_params, Mapping):
+            raw_params = item.get("input_schema")
+        params = (
+            dict(raw_params)
+            if isinstance(raw_params, Mapping)
+            else {"type": "object", "properties": {}}
+        )
+        parsed.append(
+            _BenchmarkTool(name=name, description=description, parameters=params)
+        )
+    return parsed
+
+
+def _restrict_tree_permissions(root: Path) -> None:
+    """Restrict controller-only benchmark trees (verifier/, user_simulator/) to owner-only."""
+    if not root.exists():
+        return
+    root.chmod(0o700)
+    for entry in root.rglob("*"):
+        if entry.is_symlink():
+            continue
+        if entry.is_dir():
+            entry.chmod(0o700)
+        elif entry.is_file():
+            entry.chmod(0o600)
+
+
+def _compose_benchmark_bundle(
+    env_root: Path,
+    suite_root: Path,
+    *,
+    manifest: RunManifestV1,
+    binding: AgentBindingV1,
+    job_path: str | Path,
+    output: Path,
+    source: str | Path | None = None,
+) -> Any:
+    """Verify a sealed public benchmark release pair and compose the v2 bundle for hosted execution."""
+    from ..bench._errors import BenchError
+    from ..bench.tau_world_sealing import _verify_sealed_release_integrity
+    from .bundle_v2 import (
+        BUNDLE_V2_MANIFEST,
+        BUNDLE_V2_SCHEMA_VERSION,
+        BundleProvenanceV2,
+        BundleRuntimeV2,
+        EnvironmentBundleV2,
+        EvidenceSeam,
+        RuntimeKindV2,
+        seal_bundle_v2,
+    )
+    from .job import HarnessJob
+    from .provider_import import ProviderImportSpec
+    from .provider_lifecycle import ProviderType
+
+    # 1. Verify environment release (schema, files, digest, executable world checksums)
+    env_raw = _read_json(env_root / ENVIRONMENT_MANIFEST, "environment_release_invalid")
+    if (
+        not isinstance(env_raw, dict)
+        or env_raw.get("schema_version") != ENVIRONMENT_RELEASE_SCHEMA
+    ):
+        raise ReleaseError(
+            "environment_release_invalid",
+            f"schema_version must be {ENVIRONMENT_RELEASE_SCHEMA}",
+        )
+    raw_env_files = env_raw.get("files")
+    if not isinstance(raw_env_files, list):
+        raise ReleaseError(
+            "environment_release_invalid", "release.json files must be a list"
+        )
+    env_files = [
+        _validated(BundleFileV2, rec, "environment_release_invalid")
+        for rec in raw_env_files
+    ]
+    _verify_files(env_root, ENVIRONMENT_MANIFEST, env_files)
+    env_digest = str(env_raw.get("digest") or "")
+    computed_env_digest = _benchmark_release_digest(env_raw)
+    if env_digest != computed_env_digest:
+        raise ReleaseError(
+            "environment_digest_mismatch",
+            f"declared {env_digest}, computed {computed_env_digest}",
+        )
+    if env_digest != manifest.environment[0].digest:
+        raise ReleaseError(
+            "run_inputs_mismatch",
+            f"environment release digest {env_digest} differs from manifest "
+            f"{manifest.environment[0].digest}",
+        )
+    if (env_root / WORLD / "manifest_checksums.json").is_file():
+        try:
+            _verify_sealed_release_integrity(env_root)
+        except BenchError as exc:
+            raise ReleaseError("environment_release_invalid", str(exc)) from exc
+
+    # 2. Verify suite release (schema, files, digest, environment link)
+    suite_raw = _read_json(suite_root / SUITE_MANIFEST, "suite_release_invalid")
+    if (
+        not isinstance(suite_raw, dict)
+        or suite_raw.get("schema_version") != SUITE_RELEASE_SCHEMA
+    ):
+        raise ReleaseError(
+            "suite_release_invalid",
+            f"schema_version must be {SUITE_RELEASE_SCHEMA}",
+        )
+    raw_suite_files = suite_raw.get("files")
+    if not isinstance(raw_suite_files, list):
+        raise ReleaseError("suite_release_invalid", "suite.json files must be a list")
+    suite_files = [
+        _validated(BundleFileV2, rec, "suite_release_invalid")
+        for rec in raw_suite_files
+    ]
+    _verify_files(suite_root, SUITE_MANIFEST, suite_files)
+    suite_digest = str(suite_raw.get("digest") or "")
+    computed_suite_digest = _benchmark_release_digest(suite_raw)
+    if suite_digest != computed_suite_digest:
+        raise ReleaseError(
+            "suite_digest_mismatch",
+            f"declared {suite_digest}, computed {computed_suite_digest}",
+        )
+    if suite_digest != manifest.suite.digest:
+        raise ReleaseError(
+            "run_inputs_mismatch",
+            f"suite release digest {suite_digest} differs from manifest {manifest.suite.digest}",
+        )
+    suite_env_ref = suite_raw.get("environment")
+    if (
+        not isinstance(suite_env_ref, Mapping)
+        or suite_env_ref.get("digest") != env_digest
+    ):
+        raise ReleaseError(
+            "run_inputs_mismatch",
+            "public benchmark suite was proved against another environment",
+        )
+
+    # 3. Verify benchmark grader parity proof in proofs.json (fail-closed)
+    proofs_raw = _read_json(suite_root / PROOFS, "suite_runtime_unproved")
+    parity_proof = (
+        proofs_raw.get("parity_proof") if isinstance(proofs_raw, Mapping) else None
+    )
+    if not (
+        isinstance(parity_proof, Mapping)
+        and parity_proof.get("engine") in _BENCHMARK_PROOF_ENGINES
+        and parity_proof.get("parity_matched") is True
+        and parity_proof.get("known_failure_matched") is True
+    ):
+        raise ReleaseError(
+            "suite_runtime_unproved",
+            "public benchmark suite lacks verified benchmark_grader_parity proof",
+        )
+
+    # 4. Verify binding, manifest selection, and job connector/identity
+    if binding.digest != manifest.binding.digest:
+        raise ReleaseError("run_inputs_mismatch", "binding differs from the manifest")
+    if binding.environment.digest != env_digest:
+        raise ReleaseError("run_inputs_mismatch", "binding targets another environment")
+    if binding.agent != manifest.agent:
+        raise ReleaseError(
+            "run_inputs_mismatch", "binding agent differs from the manifest"
+        )
+
+    raw_suite_scenarios = suite_raw.get("scenarios")
+    if not isinstance(raw_suite_scenarios, list):
+        raise ReleaseError(
+            "suite_release_invalid", "suite.json scenarios must be a list"
+        )
+    suite_scenario_keys = {
+        str(entry["key"])
+        for entry in raw_suite_scenarios
+        if isinstance(entry, Mapping) and isinstance(entry.get("key"), str)
+    }
+    if unknown := sorted(set(manifest.selection.scenario_keys) - suite_scenario_keys):
+        raise ReleaseError(
+            "run_inputs_mismatch",
+            f"selected scenarios not in the suite: {unknown}",
+        )
+
+    try:
+        job = HarnessJob.model_validate_json(Path(job_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ReleaseError("compose_job_invalid", str(exc)) from exc
+    connector = job.agent.connector.strip().lower()
+    if connector != binding.agent.connector:
+        raise ReleaseError(
+            "run_inputs_mismatch",
+            f"job connector {connector} differs from the binding's {binding.agent.connector}",
+        )
+    hosted = connector == HOSTED_AGENT
+    declared = connector == MCP_CLIENT
+    over_mcp = hosted or declared
+    code_agent = (job.metadata or {}).get(CODE_AGENT) if declared else None
+    if code_agent is not None and not isinstance(code_agent, Mapping):
+        raise ReleaseError(
+            "compose_job_invalid", f"metadata.{CODE_AGENT} must be an object"
+        )
+    if code_agent is not None and source is None:
+        raise ReleaseError(
+            "compose_job_invalid", "a code agent is run from its source; pass --source"
+        )
+    if (
+        code_agent is not None
+        and os.environ.get("ALK_PROCESS_ISOLATION", "").strip().lower() != "required"
+    ):
+        raise ReleaseError(
+            "compose_unsupported",
+            "code-agent bindings are refused for public benchmarks until per-user sandbox "
+            "isolation (ALK_PROCESS_ISOLATION=required) is enabled",
+        )
+    if (
+        binding.mode not in _COMPOSABLE_MODES
+        or connector not in _COMPOSABLE_CONNECTORS
+        or (hosted and binding.mode is not BindingMode.CANONICAL)
+    ):
+        raise ReleaseError(
+            "compose_unsupported",
+            f"{binding.mode.value} bindings on {connector} are not composed; canonical on "
+            f"{', '.join(sorted(_COMPOSABLE_CONNECTORS))}, tool_routed on provider agents and "
+            f"on {MCP_CLIENT} are",
+        )
+
+    target_id = ""
+    if hosted:
+        from .hosted_agent import AgentSpec
+
+        try:
+            spec = AgentSpec.from_config(job.agent.config)
+        except ValueError as exc:
+            raise ReleaseError("compose_job_invalid", str(exc)) from exc
+        if spec.digest() != binding.agent.provider_digest:
+            raise ReleaseError(
+                "run_inputs_mismatch", "the run's agent spec is not the one bound"
+            )
+    elif declared:
+        from .adaptation.declared import declared_digest
+
+        try:
+            digest = declared_digest(job.agent.config)
+        except ValueError as exc:
+            raise ReleaseError("compose_job_invalid", str(exc)) from exc
+        if digest != binding.agent.provider_digest:
+            raise ReleaseError(
+                "run_inputs_mismatch", "the run's declared agent is not the one bound"
+            )
+    else:
+        target_key = "assistant_id" if connector == "vapi" else "agent_id"
+        target_id = str(job.agent.config.get(target_key) or "").strip()
+        if not target_id:
+            raise ReleaseError(
+                "compose_job_invalid", f"agent.config.{target_key} is required"
+            )
+        if target_id != binding.agent.provider_target_id:
+            raise ReleaseError(
+                "run_inputs_mismatch",
+                f"the run calls provider agent {target_id}, the binding was adapted for "
+                f"{binding.agent.provider_target_id}",
+            )
+
+    if output.exists():
+        raise ReleaseError("compose_output_exists", str(output))
+
+    tools = _load_benchmark_tools(env_root)
+    agent_tools: Sequence[Any] = (
+        list(binding.agent_tools) if binding.mode is BindingMode.TOOL_ROUTED else tools
+    )
+    agent_tool_names = sorted(tool.name for tool in agent_tools)
+    modality = "chat" if connector in CHAT_CONNECTORS else "voice"
+
+    agent_processes: list[Any] = []
+    agent_capabilities: dict[str, Any] = {}
+    agent_readiness: list[Any] = []
+    agent_runtime: Mapping[str, Any] | None = None
+    if code_agent is not None:
+        agent_process, agent_capabilities, agent_readiness = _code_agent_process(
+            Path(source),  # type: ignore[arg-type]
+            job,
+            code_agent,
+            [tool.name for tool in agent_tools],
+        )
+        agent_processes = [agent_process]
+        agent_runtime = code_agent["runtime"]
+
+    suite_name = str(suite_raw.get("name") or env_raw.get("name") or "public_benchmark")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix=f".{output.name}.", dir=output.parent))
+    try:
+        # Stage environment release manifest & executable world/ tree verbatim
+        shutil.copyfile(env_root / ENVIRONMENT_MANIFEST, staging / ENVIRONMENT_MANIFEST)
+        if (env_root / WORLD).is_dir():
+            shutil.copytree(env_root / WORLD, staging / WORLD)
+
+        # Stage suite scenarios/ + merge non-secret tau2 world_init.json from env_root/scenarios/
+        if (suite_root / SCENARIOS).is_dir():
+            shutil.copytree(suite_root / SCENARIOS, staging / SCENARIOS)
+        if (env_root / SCENARIOS).is_dir():
+            for init_file in sorted((env_root / SCENARIOS).glob("*/world_init.json")):
+                rel_init = init_file.relative_to(env_root)
+                dest_init = staging / rel_init
+                dest_init.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(init_file, dest_init)
+
+        # Stage controller-only user_simulator/ and verifier/ with owner-only permissions
+        for restricted_name in ("user_simulator", "verifier"):
+            src_dir = suite_root / restricted_name
+            if src_dir.is_dir():
+                dest_dir = staging / restricted_name
+                shutil.copytree(src_dir, dest_dir)
+                _restrict_tree_permissions(dest_dir)
+
+        # Stage auxiliary metadata docs
+        for env_doc in (TOOLS, POLICY, "grader.json", "benchmark.json"):
+            if (env_root / env_doc).is_file():
+                shutil.copyfile(env_root / env_doc, staging / env_doc)
+        for suite_doc in (PROVISION, PROOFS):
+            if (suite_root / suite_doc).is_file():
+                shutil.copyfile(suite_root / suite_doc, staging / suite_doc)
+
+        (staging / "contract.json").write_text(
+            json.dumps(
+                _contract(suite_name, modality, agent_tools, agent_runtime),
+                indent=2,
+                sort_keys=True,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        if agent_processes:
+            bundle_runtime = BundleRuntimeV2(
+                kind=RuntimeKindV2.PROCESS,
+                evidence_seam=EvidenceSeam.TOOL_TRACE,
+                control_service=agent_processes[0].name,
+            )
+        else:
+            bundle_runtime = BundleRuntimeV2(kind=RuntimeKindV2.EXTERNAL)
+
+        adopted = ["scenarios/"]
+        if (staging / WORLD).is_dir():
+            adopted.append("world/")
+
+        bundle = EnvironmentBundleV2(
+            schema_version=BUNDLE_V2_SCHEMA_VERSION,
+            digest=_UNSEALED,
+            name=suite_name,
+            runtime=bundle_runtime,
+            processes=agent_processes,
+            seed=None,
+            capabilities=agent_capabilities,
+            readiness=agent_readiness,
+            files=list_files(staging, BUNDLE_V2_MANIFEST),
+            provenance=BundleProvenanceV2(
+                source_kind="release",
+                source_digest=manifest.digest.removeprefix("sha256:"),
+                generator="fi.alk.harness.releases",
+                generator_version="1",
+                adopted_files=adopted,
+                generated_files=[BUNDLE_V2_MANIFEST, "contract.json"],
+            ),
+            metadata={
+                **(
+                    {}
+                    if over_mcp
+                    else {
+                        "provider_import": ProviderImportSpec(
+                            type=ProviderType.VAPI
+                            if connector == "vapi"
+                            else ProviderType.RETELL,
+                            source_target_id=target_id,
+                            public_capability=TOOLS_CAPABILITY,
+                            environment_tools=agent_tool_names,
+                            event_path=PROVIDER_EVENT_PATH,
+                            tool_path=PROVIDER_TOOL_PATH,
+                            target_modality=modality,
+                            admission="per_tool",
+                            request_binding=True,
+                            profile_digest=binding.agent.provider_digest,
+                        ).model_dump(mode="json")
+                    }
+                ),
+                "public_benchmark": True,
+                "benchmark_id": env_raw.get("benchmark_id"),
+                "world_runtime": env_raw.get("world_runtime"),
+                "release": {
+                    "run_manifest": manifest.digest,
+                    "environment": [ref.digest for ref in manifest.environment],
+                    "suite": suite_digest,
+                    "binding": binding.digest,
+                    "binding_mode": binding.mode.value,
+                    "scenarios": sorted(suite_scenario_keys),
+                },
+            },
+        )
+        bundle = bundle.model_copy(update={"digest": seal_bundle_v2(bundle)})
+        (staging / BUNDLE_V2_MANIFEST).write_text(
+            json.dumps(bundle.model_dump(mode="json"), indent=2) + "\n",
+            encoding="utf-8",
+        )
+        staging.rename(output)
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+    return bundle
 
 
 def compose_bundle(
@@ -2642,12 +3220,22 @@ def compose_bundle(
     directories = [
         environment_directory(releases_root, ref.digest) for ref in manifest.environment
     ]
+    suite_root = releases_root / RELEASES_SUITE
+    if len(directories) == 1 and _is_benchmark_release_dir(directories[0]):
+        return _compose_benchmark_bundle(
+            directories[0],
+            suite_root,
+            manifest=manifest,
+            binding=binding,
+            job_path=job_path,
+            output=output,
+            source=source,
+        )
     environments = [load_environment_release(directories[0])]
     if len(directories) == 2:
         environments.append(
             load_environment_release(directories[1], parent_root=directories[0])
         )
-    suite_root = releases_root / RELEASES_SUITE
     suite = load_suite_release(suite_root)
     check_run_inputs(manifest, environments=environments, suite=suite, binding=binding)
     _require_runtime_proof(suite_root, suite)
@@ -2684,7 +3272,9 @@ def compose_bundle(
     over_mcp = hosted or declared
     code_agent = (job.metadata or {}).get(CODE_AGENT) if declared else None
     if code_agent is not None and not isinstance(code_agent, Mapping):
-        raise ReleaseError("compose_job_invalid", f"metadata.{CODE_AGENT} must be an object")
+        raise ReleaseError(
+            "compose_job_invalid", f"metadata.{CODE_AGENT} must be an object"
+        )
     if code_agent is not None and source is None:
         raise ReleaseError(
             "compose_job_invalid", "a code agent is run from its source; pass --source"
@@ -2959,9 +3549,7 @@ def compose_bundle(
                                 version="16",
                             ),
                         ),
-                        sentinel=Sentinel(
-                            query=SEED_SENTINEL_QUERY, expected="ready"
-                        ),
+                        sentinel=Sentinel(query=SEED_SENTINEL_QUERY, expected="ready"),
                     )
                 ]
             ),
