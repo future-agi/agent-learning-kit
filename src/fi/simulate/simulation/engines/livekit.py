@@ -56,7 +56,7 @@ except ImportError as exc:
         "LiveKit mode requires the 'livekit' optional dependency"
     ) from exc
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from fi.simulate._logging import redacted_exc_info
 from .caller_barge_in import (
@@ -1705,6 +1705,53 @@ async def _announce_provider_throttled(
         )
 
 
+_LIVEKIT_MONITOR_SCHEME_MAP = {
+    "wss": "wss",
+    "ws": "ws",
+    "https": "wss",
+    "http": "ws",
+}
+
+
+def _sanitize_livekit_monitor_url(raw_url: str | None) -> str | None:
+    """Return a pure ws:// or wss:// origin without credentials, path, query, or fragment."""
+    if not isinstance(raw_url, str):
+        return None
+    candidate = raw_url.strip()
+    if (
+        not candidate
+        or len(candidate) > 2048
+        or any(char.isspace() or ord(char) < 32 for char in candidate)
+        or "\\" in candidate
+    ):
+        return None
+    try:
+        parsed = urlsplit(candidate)
+        hostname = parsed.hostname
+        port = parsed.port
+    except ValueError:
+        return None
+    scheme = _LIVEKIT_MONITOR_SCHEME_MAP.get(parsed.scheme.lower())
+    if scheme is None or not hostname:
+        return None
+    if port is not None and not (1 <= port <= 65535):
+        return None
+    host = f"[{hostname}]" if ":" in hostname else hostname
+    origin = f"{scheme}://{host}:{port}" if port is not None else f"{scheme}://{host}"
+    if len(origin) > 2048:
+        return None
+    return origin
+
+
+def _format_monitor_expires_at(max_seconds: float) -> str | None:
+    if not isinstance(max_seconds, (int, float)) or isinstance(max_seconds, bool):
+        return None
+    if not math.isfinite(max_seconds) or max_seconds <= 0:
+        return None
+    expires = datetime.now(timezone.utc) + timedelta(seconds=float(max_seconds))
+    return expires.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
 async def _announce_call_monitor(
     provider: str | None,
     listen_url: str | None,
@@ -1720,6 +1767,32 @@ async def _announce_call_monitor(
         # Capability URL: log only the exception type, never the message or traceback.
         logger.error(
             "voice call monitor callback failed: %s",
+            type(exc).__name__,
+        )
+
+
+async def _announce_livekit_call_monitor(
+    room_name: str | None,
+    livekit_url: str | None,
+    expires_at: str | None = None,
+) -> None:
+    """Tell the hosting harness the connected LiveKit room for live listen-in. Never fails the call or logs secrets."""
+    on_livekit_monitor = CALL_MONITOR_LIVEKIT.get()
+    sanitized_url = _sanitize_livekit_monitor_url(livekit_url)
+    clean_room = room_name.strip() if isinstance(room_name, str) else ""
+    if (
+        on_livekit_monitor is None
+        or not clean_room
+        or len(clean_room) > 255
+        or any(char.isspace() for char in clean_room)
+        or sanitized_url is None
+    ):
+        return
+    try:
+        await on_livekit_monitor(clean_room, sanitized_url, expires_at)
+    except Exception as exc:  # noqa: BLE001
+        logger.error(
+            "voice livekit call monitor callback failed: %s",
             type(exc).__name__,
         )
 
@@ -2659,6 +2732,7 @@ class LiveKitEngine(BaseEngine):
         audio_bridge: LiveKitAudioBridge | None = None
         bridge_task: asyncio.Task[None] | None = None
         announce_task: asyncio.Task[None] | None = None
+        livekit_monitor_task: asyncio.Task[None] | None = None
         case_started_at = datetime.now(timezone.utc)
         call_started_mono = time.monotonic()
         on_scenario_turn = SCENARIO_TURN.get()
@@ -2891,6 +2965,19 @@ class LiveKitEngine(BaseEngine):
                 timeout=connect_timeout,
             )
             room_connected = True
+            connected_room_name = getattr(room, "name", None)
+            resolved_monitor_room = (
+                connected_room_name.strip()
+                if isinstance(connected_room_name, str) and connected_room_name.strip()
+                else room_name
+            )
+            livekit_monitor_task = asyncio.create_task(
+                _announce_livekit_call_monitor(
+                    resolved_monitor_room,
+                    str(runtime.url),
+                    _format_monitor_expires_at(max_seconds),
+                )
+            )
             if profile.uses_external_room:
                 # Buffer any target greeting that arrives before readiness; the
                 # LiveKit client drops a text-stream header with no handler.
@@ -3998,6 +4085,8 @@ class LiveKitEngine(BaseEngine):
                         run_id,
                         test_case_id,
                     )
+            if livekit_monitor_task is not None:
+                await _settle_announcement(livekit_monitor_task, _cleanup_budget())
             if announce_task is not None:
                 await _settle_announcement(announce_task, _cleanup_budget())
             if turn_emitter is not None:
@@ -4873,6 +4962,10 @@ PROVIDER_THROTTLED = PROVIDER_THROTTLE_NOTIFIER
 CALL_MONITOR: contextvars.ContextVar[
     Callable[[str, str, str | None], Awaitable[None]] | None
 ] = contextvars.ContextVar("livekit_call_monitor", default=None)
+
+CALL_MONITOR_LIVEKIT: contextvars.ContextVar[
+    Callable[[str, str, str | None], Awaitable[None]] | None
+] = contextvars.ContextVar("livekit_call_monitor_livekit", default=None)
 
 SCENARIO_TURN: contextvars.ContextVar[
     Callable[[dict[str, Any]], Awaitable[None]] | None

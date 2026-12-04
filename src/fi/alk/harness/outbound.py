@@ -848,26 +848,28 @@ class ProviderResumedPayload(BaseModel):
 
 class CallMonitorProvider(str, Enum):
     VAPI = "vapi"
+    LIVEKIT = "livekit"
 
 
 class CallMonitorPayload(BaseModel):
-    """Ephemeral capability WebSocket URL for live audio monitoring."""
+    """Ephemeral live audio monitoring descriptor (Vapi listen URL or LiveKit room origin)."""
 
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
     scenario_key: str = Field(min_length=1, max_length=255, pattern=r"\S")
     provider: CallMonitorProvider
-    listen_url: str = Field(
-        min_length=1,
-        max_length=2048,
-        pattern=r"^wss?://\S+$",
-        repr=False,
-    )
+    listen_url: str | None = Field(default=None, repr=False)
+    room_name: str | None = None
+    livekit_url: str | None = None
     expires_at: str | None
 
     @field_validator("listen_url")
     @classmethod
-    def _validate_listen_url(cls, value: str) -> str:
+    def _validate_listen_url(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if not value or len(value) > 2048 or any(char.isspace() for char in value):
+            raise ValueError("call_monitor_listen_url_invalid")
         try:
             parsed = urlparse(value)
             hostname = parsed.hostname
@@ -877,6 +879,70 @@ class CallMonitorPayload(BaseModel):
         if parsed.scheme not in ("ws", "wss") or not parsed.netloc or not hostname:
             raise ValueError("call_monitor_listen_url_invalid")
         return value
+
+    @field_validator("room_name")
+    @classmethod
+    def _validate_room_name(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if (
+            not value
+            or len(value) > 255
+            or value.strip() != value
+            or any(char.isspace() for char in value)
+        ):
+            raise ValueError("call_monitor_room_name_invalid")
+        return value
+
+    @field_validator("livekit_url")
+    @classmethod
+    def _validate_livekit_url(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if (
+            not value
+            or len(value) > 2048
+            or any(char.isspace() or ord(char) < 32 for char in value)
+            or any(marker in value for marker in ("?", "#", ";", "\\"))
+        ):
+            raise ValueError("call_monitor_livekit_url_invalid")
+        try:
+            parsed = urlparse(value)
+            hostname = parsed.hostname
+            port = parsed.port
+        except ValueError:
+            raise ValueError("call_monitor_livekit_url_invalid") from None
+        if (
+            parsed.scheme not in ("ws", "wss")
+            or not parsed.netloc
+            or not hostname
+            or "@" in parsed.netloc
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.path not in ("", "/")
+            or parsed.params != ""
+            or parsed.query != ""
+            or parsed.fragment != ""
+            or (port is not None and not (1 <= port <= 65535))
+        ):
+            raise ValueError("call_monitor_livekit_url_invalid")
+        return value
+
+    @model_validator(mode="after")
+    def _validate_provider_fields(self) -> CallMonitorPayload:
+        if self.provider is CallMonitorProvider.VAPI:
+            if self.listen_url is None:
+                raise ValueError("call_monitor_listen_url_required")
+            if self.room_name is not None or self.livekit_url is not None:
+                raise ValueError("call_monitor_vapi_unexpected_livekit_fields")
+        elif self.provider is CallMonitorProvider.LIVEKIT:
+            if self.room_name is None:
+                raise ValueError("call_monitor_room_name_required")
+            if self.livekit_url is None:
+                raise ValueError("call_monitor_livekit_url_required")
+            if self.listen_url is not None:
+                raise ValueError("call_monitor_livekit_unexpected_listen_url")
+        return self
 
     @field_validator("expires_at")
     @classmethod
@@ -1864,6 +1930,27 @@ class OutboundSpool:
         """Drop all in-memory-only ephemeral records (e.g. on fencing)."""
         with self._lock:
             self._ephemeral_records.clear()
+
+    def clear_ephemeral_for_scenario(self, scenario_key: str) -> int:
+        """Drop any still-buffered ephemeral records belonging to one completed trial."""
+        if not scenario_key:
+            return 0
+        with self._lock:
+            matching_sequences: list[int] = []
+            for sequence, record in self._ephemeral_records.items():
+                try:
+                    decoded = record.decode()
+                except ValueError:
+                    continue
+                payload = decoded.get("payload") if isinstance(decoded, dict) else None
+                if (
+                    isinstance(payload, dict)
+                    and payload.get("scenario_key") == scenario_key
+                ):
+                    matching_sequences.append(sequence)
+            for sequence in matching_sequences:
+                del self._ephemeral_records[sequence]
+            return len(matching_sequences)
 
     def append_ephemeral(self, record: dict[str, Any]) -> SpooledRecord:
         """Assign the next monotonic sequence and queue the record strictly in memory.
