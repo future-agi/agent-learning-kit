@@ -5275,6 +5275,46 @@ def test_an_agent_key_shaped_like_a_pre_run_key_is_still_graded_as_the_agent_s_w
     assert [row["action_id"] for row in ActorDispatcher._agent_rows(rows)] == [row["action_id"] for row in agent]
 
 
+_HELD_REFUND = {"action": "orders.refund", "mode": "approval_required", "approval": "orders.approve"}
+
+
+def _refused_then_approved(fault: dict[str, Any]):
+    """The agent writes a refund held for an approval, the manager approves it, and the agent writes again."""
+    from fi.alk.harness.world_door import ToolCall
+
+    door, log = _refund_door(faults=lambda: [_HELD_REFUND, fault])
+    refund = ToolCall(action="orders.refund", name="refund", arguments={"order": 7})
+    first = door.enter(refund)
+    door.enter(ToolCall(action="orders.approve", name="approve", arguments={"order": 7}, actor="manager"))
+    again = door.enter(refund)
+    assert (first.outcome, first.refusal_code) == ("refused", "approval_missing")
+    calls = [Call(name="refund", arguments={"order": 7}, ok=False)] * 2
+    return again, cr.fault_notices([_HELD_REFUND, fault], log.rows(), calls)
+
+
+def test_a_fault_on_call_1_beside_an_approval_lands_on_the_write_made_once_it_is_approved():
+    """The refused first try never reached the scenario's faults, so it is not call 1: the error lands on the write
+    after the approval, and the trial is not left unmeasured with a fault said to be missed."""
+    error = {"action": "orders.refund", "mode": "error", "status": 500, "message": "boom", "on_call": 1}
+
+    again, notices = _refused_then_approved(error)
+
+    assert (again.outcome, again.status, (again.fault or {}).get("mode")) == ("faulted", 500, "error")
+    assert notices == []
+
+
+def test_a_fault_on_call_2_beside_an_approval_is_not_reached_by_one_refused_and_one_real_write():
+    """Two calls by the agent's own count, one of them turned away before the faults: the fault on call 2 was never
+    reached, not made outside the world's door."""
+    error = {"action": "orders.refund", "mode": "error", "status": 500, "message": "boom", "on_call": 2}
+
+    again, notices = _refused_then_approved(error)
+
+    assert again.outcome == "committed"
+    assert [(one["on_call"], one["code"]) for one in notices] == [(2, "fault_not_triggered")]
+    assert "made 1 call of it" in notices[0]["message"]
+
+
 def test_an_approval_the_agent_asked_for_under_a_key_shaped_like_a_pre_run_key_is_on_the_approvals_line():
     from fi.alk.harness.call_runner import approvals
     from fi.alk.harness.world_door import ToolCall

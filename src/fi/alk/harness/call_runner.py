@@ -107,6 +107,7 @@ from .world_door import (
     is_read,
     logged_as,
     named_alike,
+    numbered_call,
     own_tool,
     route_action,
     routed_faults,
@@ -2441,6 +2442,9 @@ def fault_notices(
         method = str(fault.get("method") or "").upper()
         if method:
             rows = [row for row in rows if not row.get("method") or str(row["method"]).upper() == method]
+        # The door numbers only the calls that reached the scenario's faults: one it refused before them (an approval
+        # not yet given) or answered from an earlier call takes no fault's number.
+        seen, rows = rows, [row for row in rows if numbered_call(row)]
         # The row the door wrote when it applied this very fault says so, wherever it sits among the action's calls.
         if any(
             isinstance(row.get("fault"), Mapping) and same_json(row["fault"], fault) and _fault_applied(row, fault)
@@ -2458,7 +2462,7 @@ def fault_notices(
                             "message": f"The {mode} fault on call {on_call} of {action} could not be applied: the "
                                        "world's door could not read the trial's test conditions on that call."})
             continue
-        if (own is not None and _fault_applied(own, fault)) or (mode == APPROVAL_REQUIRED and rows):
+        if (own is not None and _fault_applied(own, fault)) or (mode == APPROVAL_REQUIRED and seen):
             continue
         if own is not None and own.get("outcome") == "faulted":
             notices.append({**base, "code": "fault_not_applied",
@@ -2471,7 +2475,9 @@ def fault_notices(
             for row in agent_rows
             if row.get("action") and row.get("action") != action and named_alike(action, str(row.get("name") or ""))
         )
-        made = max(len(rows), sum(1 for call in calls if named_alike(action, call.name)) - others)
+        # The agent's own count of its calls holds the ones the door turned away before the faults too.
+        turned_away = len(seen) - len(rows)
+        made = max(len(rows), sum(1 for call in calls if named_alike(action, call.name)) - others - turned_away)
         if made >= on_call:
             notices.append({**base, "code": "fault_not_applied",
                             "message": f"The {mode} fault on call {on_call} of {action} could not be applied: the agent "
