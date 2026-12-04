@@ -1365,7 +1365,7 @@ class Tau2BenchWorldRunner:
             str(r) for r in (vf.get("reward_basis") or ("DB", "COMMUNICATE"))
         )
         env_assertions = vf.get("env_assertions") or ()
-        env_assertion_results, env_assertion_checks = _evaluate_tau2_env_assertions(
+        env_assertion_results, _env_assertion_checks = _evaluate_tau2_env_assertions(
             self._env,
             env_assertions,
             tau2_models=self._tau2_models,
@@ -1417,7 +1417,6 @@ class Tau2BenchWorldRunner:
             "user_actions_taken": copy.deepcopy(self._user_actions_taken),
             "executed_actions": list(self._executed_actions),
             "env_assertion_results": env_assertion_results,
-            "env_assertion_checks": env_assertion_checks,
             "assertion_results": assertion_results,
             "nl_assertions_ungraded": nl_assertions_ungraded,
             "grading_status": grading_status,

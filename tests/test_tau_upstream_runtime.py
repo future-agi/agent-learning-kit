@@ -824,7 +824,7 @@ def test_two_door_tool_server_agent_isolation_and_controller_auth() -> None:
         )
         assert "final_db_hash" in finalized
         assert isinstance(finalized["env_assertion_results"], dict)
-        assert isinstance(finalized["env_assertion_checks"], list)
+        assert "env_assertion_checks" not in finalized
         # P0-1: finalize() MUST ONLY emit keys accepted by Platform HarnessBenchmarkTrialArtifactsSerializer!
         assert set(finalized.keys()) <= _PLATFORM_ALLOWED_ARTIFACT_KEYS
         assert "reward_basis" not in finalized
@@ -984,7 +984,7 @@ def test_two_archive_boot_env_only_tau2_and_revision_pinning(
         art = two_arch_runner.finalize()
         assert set(art.keys()) <= _PLATFORM_ALLOWED_ARTIFACT_KEYS
         assert isinstance(art["env_assertion_results"], dict)
-        assert isinstance(art["env_assertion_checks"], list)
+        assert "env_assertion_checks" not in art
         grade = grade_tau2_bench_task(
             turns_used=art["turns_used"],
             max_turns=30,
