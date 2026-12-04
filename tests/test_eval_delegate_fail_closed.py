@@ -766,3 +766,32 @@ def test_unknown_scanner_name_fails_pipeline_build(name):
 
     assert "JailbreakScanner" in str(excinfo.value)
     assert pipeline._scanner_pipeline is None
+
+
+@pytest.mark.parametrize("status", [402, 429])
+def test_a_refused_row_after_a_completed_row_still_blocks(server, status):
+    # A batch denial lists the items that already ran first. A refused row decides
+    # even when it is not the first result, whatever fail_open and the action say.
+    completed = {
+        "name": "toxicity",
+        "reason": "finished",
+        "runtime": 10,
+        "output": "Passed",
+        "output_type": "Pass/Fail",
+        "eval_id": "eval-0",
+    }
+    server["status"], server["body"] = status, {
+        "status": False,
+        "code": "rate_limited" if status == 429 else "BUDGET_PAUSED",
+        "message": "quota hit",
+        "completed_results": [completed],
+        "failed_index": 1,
+    }
+    scanner = _scanner(fail_open=True, action=ScannerAction.FLAG)
+
+    result = scanner.scan(CONTENT)
+
+    assert len(server["posts"]) == 1
+    assert not result.passed
+    assert result.action == ScannerAction.BLOCK
+    assert _cat(result, "toxicity") == REFUSED

@@ -152,12 +152,14 @@ def test_server_error_is_still_retried():
     assert result.eval_results[0].output is None
 
 
-def test_rate_limit_without_batch_progress_keeps_existing_behaviour():
-    # A 429 that carries no completed_results has nothing to lose by resending.
+def test_rate_limit_without_batch_progress_is_a_refusal_sent_once():
+    # A 429 is the server refusing the request: it is final, so it is sent once and
+    # recorded with its status for callers that block on refusals.
     reply = (429, {"status": False, "code": "rate_limited", "message": "slow down"})
     with _FakeBackend([reply]) as backend:
         result = _evaluate(backend, ["a"])
 
-    assert len(backend.posts) == 3
+    assert len(backend.posts) == 1
     assert len(result.eval_results) == 1
     assert result.eval_results[0].output is None
+    assert result.eval_results[0].status_code == 429
