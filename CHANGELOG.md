@@ -8,6 +8,16 @@ All notable release changes for Agent Learning Kit are tracked here.
   prebuilt environment. Each world's private copy of `.mcp.json` points those servers at a stand-in that sends
   every call to the world, so the world's rules answer it and its tool trace records it; the agent's own servers
   are never started. A tool no server or in-process binding routes is still refused at compose by name.
+- Text fetched from Vapi and Retell (prompts, state prompts, messages, tool descriptions and parameter
+  schemas) now cleans every string containing `://`, stripping URL userinfo, query strings and
+  fragments wherever a link appears in the text. Before, an inline link with a short plain query or
+  fragment (such as `?x=1` or `#top`) was kept as written. A fetched prompt whose link lost part of
+  its address now records `prompt_check` as `"changed"`, so `whole_prompt` returns `None` and the
+  task-completion eval reads not measured; a plain link with nothing to strip leaves the prompt
+  `"unchanged"` and copied whole. Existing sealed provider bindings whose text held such an inline
+  link keep running without re-adapting because the pre-run drift check also accepts fingerprints
+  from the previous cleaning rule (rolling back to an older kit still refuses bindings newly adapted
+  after this change).
 - A run reported to the platform now links to its connected agent, `/dashboard/agents/connected/{id}/overview`
   (a page added in platform v1.53.0, so a self-hosted platform before v1.53.0 shows a missing page there),
   instead of the old simulation view (`/dashboard/simulate/test/...`), which is being retired. A platform `ui_url`
@@ -29,6 +39,29 @@ All notable release changes for Agent Learning Kit are tracked here.
   and the process exits with the error.
   `ConversationLeaseEnded` (in `fi.alk.harness.hosted_conversation`) is raised for it and is a
   `ConversationTransportError` with `status` 401, so existing handlers still catch it.
+- A world process left running by an earlier start (another validation, chat-readiness or live-proof pass,
+  or a reset of the same world) no longer keeps the next start of that world off its port when it runs as
+  its declared user and the harness cannot see it. Each start records, per port, the harness process and
+  the containment leaf it used, in a 0700 directory inside the harness's private runtime directory; a start
+  that finds its port held stops a leftover through that leaf. It refuses, without stopping anything, a
+  running world of any pass, a foreign holder, a port with no record, and any recorded path that is not
+  exactly a leaf the harness made for that pass under its own cgroup. Registry files are never followed
+  through a link. A record also holds its pass's start time; when the pass has exited and its pid now names
+  another process, the recorded leaf is never used, since that path may hold the new process's own leaves.
+- Tool certification lets a tool with no callable seam through as runtime-only when its entry names a
+  module-level function the submitted source defines (looked up the way the run imports it, including a
+  `src/` layout): the bundle watches that function while the agent runs. A method, a nested function or a
+  name that appears only in a string or comment is not something the watcher binds by its bare name, so such
+  a tool is still rejected.
+- The certificate's judge check (`judge_reachable`) asks again after a timeout, a dropped connection, a 429
+  or a 5xx, up to three attempts, pausing between them (the server's `Retry-After` when it sent one, else
+  jittered backoff, at most 8 seconds). Before, one slow answer recorded the judge as unreachable for the
+  whole certificate. A refusal that will not change, or an answer with no choices, still fails at once.
+- A runtime that runs one world at a time (parallel worlds 1, a fixed port, or a fallback after a second
+  world would not start) certifies concurrent world isolation as not applicable, with a limitation saying
+  so, instead of `not_run`, which the certificate gate refuses. The certificate also records it as
+  `runtime.one_world_at_a_time: true`, so readers need not match the limitation's wording; the field is
+  written only when true, so earlier certificates keep their fingerprint.
 - Hosted Vapi and Retell runs keep their clones' tool and webhook URLs working for the whole attempt. The
   guest asked the platform for a public URL lasting a fixed 2 hours, and a clone keeps that URL for the run,
   so tool calls and webhooks failed in attempts that ran longer. It now asks for the rest of the attempt
