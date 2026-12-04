@@ -142,7 +142,7 @@ from .hosted_scheduler import (
 from .hosted_scheduler import Scenario as HostedScenario
 from .job import ExecutionMode, FailureDomain, HarnessJob, ProviderExecutionMode, job_actors_switch
 from .isolated_process import run_json_worker
-from .outbound import ArtifactKind, format_rfc3339_millis
+from .outbound import ArtifactKind, CallMonitorProvider, format_rfc3339_millis
 from .process_runtime import EnvironmentRuntime, _allowlisted_ambient_env
 from .usage import (
     UsageDenied,
@@ -532,6 +532,7 @@ def _call_connected_server(
     loop: asyncio.AbstractEventLoop,
     *,
     call_monitor: Callable[[str, str, str, str | None], Awaitable[None]] | None = None,
+    call_monitor_livekit: Callable[[str, str, str, str | None], Awaitable[None]] | None = None,
     scenario_turn: Callable[[Mapping[str, Any]], Awaitable[None]] | None = None,
     on_provider_throttled: ProviderThrottleCallback | None = None,
 ) -> Callable[[dict[str, Any]], dict[str, Any]] | None:
@@ -539,6 +540,7 @@ def _call_connected_server(
     if (
         call_connected is None
         and call_monitor is None
+        and call_monitor_livekit is None
         and scenario_turn is None
         and on_provider_throttled is None
     ):
@@ -596,20 +598,39 @@ def _call_connected_server(
             return {}
         if op == "call_monitor":
             provider = request.get("provider")
-            listen_url = request.get("listen_url")
             expires_at = request.get("expires_at")
             if (
-                call_monitor is None
-                or not isinstance(provider, str)
+                not isinstance(provider, str)
                 or not provider
-                or not isinstance(listen_url, str)
-                or not listen_url
                 or (expires_at is not None and not isinstance(expires_at, str))
             ):
                 return {}
-            sent = asyncio.run_coroutine_threadsafe(
-                call_monitor(scenario_key, provider, listen_url, expires_at), loop
-            )
+            if provider == CallMonitorProvider.LIVEKIT.value:
+                room_name = request.get("room_name")
+                livekit_url = request.get("livekit_url")
+                if (
+                    call_monitor_livekit is None
+                    or not isinstance(room_name, str)
+                    or not room_name
+                    or not isinstance(livekit_url, str)
+                    or not livekit_url
+                ):
+                    return {}
+                monitor_coro = call_monitor_livekit(
+                    scenario_key, room_name, livekit_url, expires_at
+                )
+            else:
+                listen_url = request.get("listen_url")
+                if (
+                    call_monitor is None
+                    or not isinstance(listen_url, str)
+                    or not listen_url
+                ):
+                    return {}
+                monitor_coro = call_monitor(
+                    scenario_key, provider, listen_url, expires_at
+                )
+            sent = asyncio.run_coroutine_threadsafe(monitor_coro, loop)
             try:
                 sent.result(timeout=_CALL_CONNECTED_SEND_SECONDS)
             except Exception as exc:  # noqa: BLE001 - best-effort telemetry, never fails the call
@@ -678,6 +699,7 @@ class CallRunnerContext:
     # stop can check that call by id. None sends nothing.
     call_connected: Callable[[str, str], Awaitable[None]] | None = None
     call_monitor: Callable[[str, str, str, str | None], Awaitable[None]] | None = None
+    call_monitor_livekit: Callable[[str, str, str, str | None], Awaitable[None]] | None = None
     # Under per-user isolation, where the conversation's tool calls run: a handler child's
     # socket. None runs them in this process, as with one fixed user.
     handler_channel: "HandlerChannel | None" = None
@@ -5220,6 +5242,7 @@ class CallRunnerImpl:
                     scenario.scenario_key,
                     asyncio.get_running_loop(),
                     call_monitor=self._context.call_monitor,
+                    call_monitor_livekit=self._context.call_monitor_livekit,
                     scenario_turn=(
                         voice_trace_coordinator.on_voice_turn
                         if voice_trace_coordinator is not None

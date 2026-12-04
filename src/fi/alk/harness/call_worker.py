@@ -16,6 +16,7 @@ from .isolated_process import (
     run_worker,
     stop_requested,
 )
+from .outbound import CallMonitorProvider
 
 
 class _WorkerChannel:
@@ -46,8 +47,25 @@ class _WorkerChannel:
             }
         )
 
+    async def call_monitor_livekit(
+        self,
+        room_name: str,
+        livekit_url: str,
+        expires_at: str | None = None,
+    ) -> None:
+        await self._client.send(
+            {
+                "op": "call_monitor",
+                "provider": CallMonitorProvider.LIVEKIT.value,
+                "room_name": room_name,
+                "livekit_url": livekit_url,
+                "expires_at": expires_at,
+            }
+        )
+
     announce_call_connected = call_connected
     announce_call_monitor = call_monitor
+    announce_call_monitor_livekit = call_monitor_livekit
 
     async def scenario_turn(self, turn: Mapping[str, Any]) -> None:
         await self._client.send({"op": "scenario_turn", "turn": dict(turn)})
@@ -82,6 +100,13 @@ def _call_monitor_announcer(
     return _WorkerChannel(fd).call_monitor
 
 
+def _livekit_call_monitor_announcer(
+    fd: int | WorkerChannelClient,
+) -> Callable[[str, str, str | None], Awaitable[None]]:
+    """Sends a call's LiveKit room monitor details to the harness, which tells the platform."""
+    return _WorkerChannel(fd).call_monitor_livekit
+
+
 def _scenario_turn_announcer(
     fd: int | WorkerChannelClient,
 ) -> Callable[[Mapping[str, Any]], Awaitable[None]]:
@@ -113,6 +138,7 @@ async def main() -> None:
     worker_channel: _WorkerChannel | None = None
     call_connected_token = None
     call_monitor_token = None
+    call_monitor_livekit_token = None
     scenario_turn_token = None
     provider_throttled_token = None
     livekit_module = None
@@ -125,6 +151,9 @@ async def main() -> None:
         )
         call_monitor_token = livekit_module.CALL_MONITOR.set(
             worker_channel.call_monitor
+        )
+        call_monitor_livekit_token = livekit_module.CALL_MONITOR_LIVEKIT.set(
+            worker_channel.call_monitor_livekit
         )
         scenario_turn_token = livekit_module.SCENARIO_TURN.set(
             worker_channel.scenario_turn
@@ -143,6 +172,8 @@ async def main() -> None:
                 livekit_module.CALL_CONNECTED.reset(call_connected_token)
             if call_monitor_token is not None:
                 livekit_module.CALL_MONITOR.reset(call_monitor_token)
+            if call_monitor_livekit_token is not None:
+                livekit_module.CALL_MONITOR_LIVEKIT.reset(call_monitor_livekit_token)
             if scenario_turn_token is not None:
                 livekit_module.SCENARIO_TURN.reset(scenario_turn_token)
             if provider_throttled_token is not None:

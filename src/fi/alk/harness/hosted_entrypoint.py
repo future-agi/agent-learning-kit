@@ -2097,6 +2097,7 @@ class OutboundAdapter:
             await self._flush_through_sequence(sequence)
 
     async def scenario_grading(self, *, scenario_key: str) -> None:
+        self._spool.clear_ephemeral_for_scenario(scenario_key)
         sequence = await self._aemit_event(
             stage=HarnessStage.RUNNING,
             type_=ob.OutboundEventType.SCENARIO_GRADING,
@@ -2119,21 +2120,35 @@ class OutboundAdapter:
         self,
         *,
         scenario_key: str,
-        provider: str,
-        listen_url: str,
+        provider: str | ob.CallMonitorProvider,
+        listen_url: str | None = None,
+        room_name: str | None = None,
+        livekit_url: str | None = None,
         expires_at: str | None = None,
     ) -> None:
+        provider_value = (
+            provider.value if isinstance(provider, ob.CallMonitorProvider) else provider
+        )
+        if provider_value == ob.CallMonitorProvider.LIVEKIT.value:
+            payload: dict[str, Any] = {
+                "scenario_key": scenario_key,
+                "provider": provider_value,
+                "room_name": room_name,
+                "livekit_url": livekit_url,
+                "expires_at": expires_at,
+            }
+        else:
+            payload = {
+                "scenario_key": scenario_key,
+                "provider": provider_value,
+                "listen_url": listen_url,
+                "expires_at": expires_at,
+            }
         sequence = await self._aemit_event(
             stage=HarnessStage.RUNNING,
             type_=ob.OutboundEventType.CALL_MONITOR,
-            payload={
-                "scenario_key": scenario_key,
-                "provider": provider,
-                "listen_url": listen_url,
-                "expires_at": expires_at,
-            },
+            payload=payload,
         )
-        # Sent immediately after call_connected so the live view can offer Listen live.
         if sequence is not None:
             await self._flush_through_sequence(sequence)
 
@@ -2419,6 +2434,7 @@ class OutboundAdapter:
     async def receipt(self, receipt: ResultReceipt) -> None:
         if self.is_fenced:
             return
+        self._spool.clear_ephemeral_for_scenario(receipt.scenario_key)
         self._active_scenarios.discard(receipt.scenario_key)
         self._completed_scenarios.add(receipt.scenario_key)
         if self._queued_scenarios is not None:
@@ -3938,6 +3954,13 @@ async def run_job(
                 scenario_key=scenario_key,
                 provider=provider,
                 listen_url=listen_url,
+                expires_at=expires_at,
+            ),
+            call_monitor_livekit=lambda scenario_key, room_name, livekit_url, expires_at: adapter.call_monitor(
+                scenario_key=scenario_key,
+                provider=ob.CallMonitorProvider.LIVEKIT,
+                room_name=room_name,
+                livekit_url=livekit_url,
                 expires_at=expires_at,
             ),
             scenario_turn=adapter.scenario_turn,
