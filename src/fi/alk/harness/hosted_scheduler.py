@@ -52,12 +52,8 @@ from .job import FailureDomain, HarnessStage
 from .checks import check_reads, reference_of, takes_reference
 from .joint_judge import OFF_SCRIPT
 from .judge import INCONCLUSIVE, NOT_APPLICABLE, UNMEASURED, verdict_named
-from .world_door import (
-    LIMITS_UNREADABLE,
-    EvidenceUnavailable,
-    claim_worker_stop,
-    worker_due,
-)
+from .terminal_verdict import decide as decide_terminal
+from .world_door import LIMITS_UNREADABLE, EvidenceUnavailable, claim_worker_stop, worker_due
 from .judge import judge_sub_goal as _judge
 from .outbound import (
     HostedAttemptSupersededError,
@@ -455,6 +451,8 @@ class CallSummary:
     target_metrics: dict[str, Any] | None = None
     # Writes the world applied twice after the agent's answer was lost: the agent's failure, whatever the checks say.
     duplicate_commits: int = 0
+    # RL path B: the agent's model calls the trainer's relay forwarded in this episode; None on every other run.
+    policy_calls: int | None = None
     mode: str | None = None
 
 
@@ -1245,6 +1243,11 @@ class WorldPool:
 
     def call_file(self, world_index: int) -> Path:
         return simulation_call_file(self._work_directory, world_index)
+
+    def policy_calls(self, episode: str) -> int | None:
+        """RL path B: the model calls the trainer's relay forwarded for `episode`; None when the run has none."""
+        counter = getattr(self._provisioner, "policy_calls", None)
+        return counter(episode) if counter is not None else None
 
     def last_reset_ms(self, world_index: int) -> int | None:
         """Duration in milliseconds of the most recent reset+readiness check for `world_index`."""
@@ -2667,10 +2670,10 @@ class HostedScheduler:
 
             rng = random.Random(self._job_seed + scenario_index)
             outcome: ResultReceipt | _Retry
-            call_file = _write_call_file(
-                self._pool.call_file(world_index),
-                getattr(scenario, "call_execution_id", None),
-            )
+            episode = getattr(scenario, "call_execution_id", None)
+            # A retry reuses the call execution, so the relay's count still holds the attempts before this one.
+            policy_calls_before = self._pool.policy_calls(episode) if episode else None
+            call_file = _write_call_file(self._pool.call_file(world_index), episode)
             try:
                 try:
                     world = await self._world_factory.create(runtime, rng=rng)
@@ -2698,6 +2701,7 @@ class HostedScheduler:
                     )
             finally:
                 _remove_call_file(call_file)
+            outcome = self._with_policy_calls(outcome, episode, policy_calls_before or 0)
 
             if isinstance(outcome, _Retry):
                 # R6: `mark_unhealthy()` itself emits `world_unhealthy` now (every demotion path
@@ -3457,91 +3461,36 @@ class HostedScheduler:
             replace(result, evidence=_evidence_of(goal, call_outcome))
             for goal, result in zip(scenario.sub_goals, sub_goal_results)
         ]
-        if call_outcome.unmeasured:
-            # The scenario's condition never applied, or the trial's evidence is missing: whatever its sub-goals say,
-            # it was not the trial the scenario describes.
-            return self._fault(
-                scenario,
-                world_index,
-                attempt,
-                _failure(
-                    "evidence_unmeasured",
-                    "unmeasured: " + "; ".join(call_outcome.unmeasured),
-                ),
-                sub_goals=tuple(sub_goal_results),
-                call=self._call_summary(call_outcome),
-                retry=False,
-                reason=note,
-            )
-        failed = any(
-            result.held is False and result.subject == "task"
-            for result in sub_goal_results
+        # One decision, shared with the external trainer driver, so a reward cannot come to mean
+        # something other than this verdict (T32). The rules live in `terminal_verdict.decide`;
+        # assembling the receipt and choosing retries stay here, because they are not the decision.
+        decision = decide_terminal(
+            sub_goal_results,
+            unmeasured=call_outcome.unmeasured,
+            world_failures=call_outcome.world_failures,
+            duplicates=call_outcome.duplicates,
+            off_script=None,  # already returned above, before per-actor evidence was attached
+            lacking_evidence=frozenset(
+                goal.name for goal in scenario.sub_goals if _missing_evidence(goal, call_outcome)
+            ),
         )
-        if call_outcome.world_failures and not call_outcome.duplicates:
-            # Our door failed on one of the agent's calls: a check may fail for it, so only a write the world committed
-            # twice still fails the agent; otherwise the trial is not graded.
+        if not decision.graded:
             return self._fault(
                 scenario,
                 world_index,
                 attempt,
-                _failure(
-                    "evidence_unmeasured",
-                    "unmeasured: " + "; ".join(call_outcome.world_failures),
-                ),
+                _failure(decision.failure_code or "judge_undecided", decision.failure_detail or ""),
                 sub_goals=tuple(sub_goal_results),
                 call=self._call_summary(call_outcome),
                 retry=False,
                 reason=note,
             )
-        # A task sub-goal's `False` fails the scenario, an unsettled one leaves it undecided. Worker sub-goals sit beside
-        # the verdict, never in it: the product plan's hand-off journey asks for both, aggregate and per worker.
-        if failed:
-            status = "failed"
-        elif any(
-            result.held is None and result.subject == "task"
-            for result in sub_goal_results
-        ):
-            undecided = [
-                result
-                for result in sub_goal_results
-                if result.held is None and result.subject == "task"
-            ]
-            lacking = {
-                goal.name
-                for goal in scenario.sub_goals
-                if _missing_evidence(goal, call_outcome)
-            }
-            unmeasured = all(
-                (not result.judged or result.name in lacking)
-                and (result.reason or "").startswith(UNMEASURED)
-                for result in undecided
-            )
-            return self._fault(
-                scenario,
-                world_index,
-                attempt,
-                _failure(
-                    "evidence_unmeasured",
-                    "a sub-goal's evidence could not be read: "
-                    + ", ".join(result.name for result in undecided),
-                )
-                if unmeasured
-                else _failure("judge_undecided", "a judged sub-goal was not decided"),
-                sub_goals=tuple(sub_goal_results),
-                call=self._call_summary(call_outcome),
-                retry=False,
-                reason=note,
-            )
-        else:
-            status = "passed"
+        status = decision.status.value
         if call_outcome.duplicates:
-            # The world applied a write twice after the agent's answer was lost: a failure of the agent's, whatever
-            # the sub-goals say. A graded receipt carries no `failure` (that is an errored run's), so why is its reason,
+            # `decide_terminal` already failed the trial for this; the note is what a reader needs.
+            # A graded receipt carries no `failure` (that is an errored run's), so why is its reason,
             # beside any note on the trial.
-            status = "failed"
-            note = "; ".join(
-                one for one in (note, duplicate_reason(call_outcome.duplicates)) if one
-            )
+            note = "; ".join(one for one in (note, duplicate_reason(call_outcome.duplicates)) if one)
         return ResultReceipt(
             scenario_key=scenario.scenario_key,
             scenario_id=scenario.scenario_id,
@@ -3556,6 +3505,17 @@ class HostedScheduler:
             benchmark_artifacts=call_outcome.benchmark_artifacts,
             benchmark_verdict=call_outcome.benchmark_verdict,
         )
+
+    def _with_policy_calls(
+        self, outcome: ResultReceipt | _Retry, episode: str | None, before: int
+    ) -> ResultReceipt | _Retry:
+        """The receipt with this attempt's model calls through the trainer's relay, on a path-B run."""
+        if not isinstance(outcome, ResultReceipt) or outcome.call is None or not episode:
+            return outcome
+        calls = self._pool.policy_calls(episode)
+        if calls is None:
+            return outcome
+        return replace(outcome, call=replace(outcome.call, policy_calls=calls - before))
 
     @staticmethod
     def _call_summary(outcome: CallOutcome | None) -> CallSummary | None:
