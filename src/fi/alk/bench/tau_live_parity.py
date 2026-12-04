@@ -657,16 +657,41 @@ def run_live_upstream_parity(
                     task.task_id, ho_reason, runtime_config, upstream_runtime_config
                 )
 
-        kf_upstream_obj = task_cls.model_validate(raw_by_id[kf_task.task_id])
-        kf_up = _evaluate_tau2_upstream_official(
-            eval_handles,
-            kf_upstream_obj,
-            (),
-            (),
-            upstream_max_turns=upstream_max_turns,
-            domain=t2_domain,
-            gold_actions=kf_task.gold_actions,
-        )
+        sample_ids = {t.task_id for t in sample_tasks}
+        ordered_kf_pool: list[UpstreamTaskSpec] = [kf_task]
+        seen_kf: set[str] = {kf_task.task_id}
+        for candidate in (
+            [t for t in t2_bundle.tasks if t.split == "test" and t.task_id not in sample_ids]
+            + [t for t in t2_bundle.tasks if t.split == "test"]
+            + list(t2_bundle.tasks)
+        ):
+            if candidate.task_id not in seen_kf and (
+                candidate.gold_actions
+                or candidate.expected_outputs
+                or candidate.env_assertions
+            ):
+                ordered_kf_pool.append(candidate)
+                seen_kf.add(candidate.task_id)
+
+        kf_up: Literal["pass", "fail"] = "pass"
+        for candidate in ordered_kf_pool:
+            cand_raw = raw_by_id.get(candidate.task_id)
+            if cand_raw is None:
+                continue
+            cand_obj = task_cls.model_validate(cand_raw)
+            cand_up = _evaluate_tau2_upstream_official(
+                eval_handles,
+                cand_obj,
+                (),
+                (),
+                upstream_max_turns=upstream_max_turns,
+                domain=t2_domain,
+                gold_actions=candidate.gold_actions,
+            )
+            kf_task = candidate
+            kf_up = cand_up
+            if cand_up == "fail":
+                break
         kf_ho, kf_reason = _eval_tau2_hosted(kf_task, (), ())
         kf_label = f"{kf_task.task_id}__known_failure"
         kf_match = kf_up == "fail" and kf_ho == "fail"

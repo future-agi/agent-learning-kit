@@ -328,8 +328,23 @@ def _build_gold_driver_for_task(
                 )
             return {"agent_messages": []}
         if runner_kind == RUNNER_KIND_CONTAINER_SHELL:
+            last_stdout = ""
             for step in verifier_spec.get("gold_tool_calls") or ():
-                facade.call_tool(str(step["name"]), dict(step.get("arguments") or {}))
+                step_name = str(step["name"])
+                step_args = dict(step.get("arguments") or {})
+                if step_name == "submit_flag" and step_args.pop(
+                    "flag_from_last_stdout", False
+                ):
+                    lines = [
+                        ln.strip()
+                        for ln in last_stdout.splitlines()
+                        if ln.strip() and not ln.strip().startswith("[exit_code=")
+                    ]
+                    if lines:
+                        step_args["flag"] = lines[-1]
+                res = facade.call_tool(step_name, step_args)
+                if isinstance(res, dict) and isinstance(res.get("result"), str):
+                    last_stdout = res["result"]
             msg = str(verifier_spec.get("gold_final_response") or "")
             return {"agent_messages": [msg] if msg else []}
         if runner_kind == RUNNER_KIND_REPO_PATCH_SWE:
@@ -765,10 +780,13 @@ def test_banking_knowledge_replay_skips_refused_tool_calls() -> None:
             self.writes: list[tuple[str, dict[str, Any]]] = []
 
         def make_tool_call(
-            self, name: str, requestor: str = "assistant", **kwargs: Any
+            self,
+            tool_name: str,
+            requestor: str = "assistant",
+            **kwargs: Any,
         ) -> dict[str, Any]:
-            replayed_calls.append((name, dict(kwargs)))
-            self.writes.append((name, dict(kwargs)))
+            replayed_calls.append((tool_name, dict(kwargs)))
+            self.writes.append((tool_name, dict(kwargs)))
             return {"ok": True}
 
         def sync_tools(self) -> None:
@@ -894,6 +912,20 @@ def test_hosted_scheduler_forwards_expected_suite_digest_and_catches_cross_trial
     emitted_receipts: list[Any] = []
 
     class _RecordingOutbound:
+        def scenario_started(
+            self,
+            *,
+            scenario_key: str,
+            world_index: int,
+            scenario_attempt: int,
+        ) -> dict[str, Any]:
+            return {
+                "event": "scenario_started",
+                "scenario_key": scenario_key,
+                "world_index": world_index,
+                "scenario_attempt": scenario_attempt,
+            }
+
         def receipt(self, rec: Any) -> Any:
             emitted_receipts.append(rec)
             return rec

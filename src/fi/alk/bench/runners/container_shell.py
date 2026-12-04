@@ -701,7 +701,12 @@ def _alk_shell_harness():
             mode_arg = args[1] if len(args) > 1 else None
             flags_arg = args[2] if len(args) > 2 else 0
             if isinstance(path_arg, int):
-                raise PermissionError("blocked raw fd open")
+                if path_arg == _report_fd or (
+                    isinstance(mode_arg, str)
+                    and any(ch in mode_arg for ch in ("w", "a", "x", "+"))
+                ):
+                    raise PermissionError("blocked raw fd open")
+                return
             is_write = False
             if isinstance(mode_arg, str) and any(ch in mode_arg for ch in ("w", "a", "x", "+")):
                 is_write = True

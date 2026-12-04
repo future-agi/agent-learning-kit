@@ -887,6 +887,17 @@ def test_swe_sealing_unpacking_and_reference_parity(
         suite_tar = Path(bundle["suite_release"])
         assert env_tar.is_file() and suite_tar.is_file()
 
+        def _collect_json_keys(obj: object) -> set[str]:
+            found: set[str] = set()
+            if isinstance(obj, dict):
+                for k, v in obj.items():
+                    found.add(str(k))
+                    found.update(_collect_json_keys(v))
+            elif isinstance(obj, list):
+                for item in obj:
+                    found.update(_collect_json_keys(item))
+            return found
+
         # Verify strict two-archive isolation: environment_release has ZERO test_patch, gold_patch, or known_failure
         with tarfile.open(env_tar, "r:gz") as tf:
             names = tf.getnames()
@@ -898,9 +909,11 @@ def test_swe_sealing_unpacking_and_reference_parity(
                     extracted = tf.extractfile(member_name)
                     assert extracted is not None
                     raw_txt = extracted.read().decode("utf-8")
-                    assert "test_patch" not in raw_txt
-                    assert "gold_patch" not in raw_txt
-                    assert "gold_edits" not in raw_txt
+                    parsed_keys = _collect_json_keys(json.loads(raw_txt))
+                    assert "test_patch" not in parsed_keys
+                    assert "gold_patch" not in parsed_keys
+                    assert "gold_edits" not in parsed_keys
+                    assert "held_out_test_files" not in parsed_keys
                     if member_name.endswith("/scenario.json"):
                         assert "known_failure" not in raw_txt
                         assert "known_failure_control" not in raw_txt

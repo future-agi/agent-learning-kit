@@ -1041,16 +1041,20 @@ def test_cli_public_benchmarks_end_to_end(
     assert cli_main(["public-benchmarks", "list", "--json"]) == 0
     listed = json.loads(capsys.readouterr().out)
     ids = {b["id"] for b in listed["benchmarks"]}
-    assert ids == {
+    assert {
         "tau-bench-retail",
         "tau-bench-airline",
         "tau2-bench",
         "terminal-bench",
-    }
+        "swe-bench-verified",
+        "bfcl-v3-parallel",
+        "terminal-bench-2",
+    }.issubset(ids)
+    assert len(ids) == 22
 
     assert cli_main(["bench", "public", "list", "--json"]) == 0
     alias_listed = json.loads(capsys.readouterr().out)
-    assert len(alias_listed["benchmarks"]) == 4
+    assert len(alias_listed["benchmarks"]) == 22
 
     rc = cli_main(["public-benchmarks", "check-parity", "terminal-bench", "--json"])
     assert rc == 1
