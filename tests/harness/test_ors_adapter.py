@@ -411,13 +411,16 @@ def test_provider_formats_give_names_the_provider_accepts_and_a_call_back_resolv
     assert [call.action for call in door.calls] == ["orders.refund"]
 
 
+_ORDER_ID_SCHEMA = {"type": "object", "properties": {"order_id": {"type": "string"}}}
+
+
 class _ClashingCatalogue(_Catalogue):
     """Two tools whose names meet once a provider's rules rewrite the dot."""
 
     def published(self):
         return [
-            PublicTool("crm.update", "Update the CRM record", ("order_id",)),
-            PublicTool("crm_update", "Update the CRM cache", ("order_id",)),
+            PublicTool("crm.update", "Update the CRM record", _ORDER_ID_SCHEMA),
+            PublicTool("crm_update", "Update the CRM cache", _ORDER_ID_SCHEMA),
         ]
 
     def world_action(self, tool: str) -> str:
