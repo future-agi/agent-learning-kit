@@ -124,6 +124,23 @@ def test_authoring_command_upgrades_legacy_without_moving_tasks(tmp_path, monkey
     splits.preserve(legacy, upgraded, "retail_base")
 
 
+def test_sealer_keeps_canonical_metadata_but_renamed_copies_are_private(
+    tmp_path, monkeypatch
+):
+    from fi.alk.harness import suite_splits
+
+    monkeypatch.setattr(splits, "task_list", lambda _: tasks())
+    monkeypatch.setattr(suite_splits, "_tasks", lambda *_: tasks())
+    document = splits.prepare(tmp_path, "retail_base")
+    (tmp_path / "splits.json").write_text(json.dumps(document))
+    assert suite_splits.read_splits(tmp_path)[1] == document["splits"]
+    official = json.loads(suite_splits.sealed_splits(tmp_path, "retail_base", [], None))
+    assert official == document
+    private = json.loads(suite_splits.sealed_splits(tmp_path, "retail_copy", [], None))
+    assert "schema_version" not in private
+    assert private["splits"] == document["assignments"]
+
+
 @pytest.mark.parametrize("document", [None, [], "invalid"])
 def test_non_object_document_is_refused(document):
     with pytest.raises(TypeError, match="JSON object"):
