@@ -22,7 +22,27 @@ import { hallucinationExtractSentences, isFactualClaim, hallucinationTokenize } 
 import { snapshotBoundary } from '../autoeval/types.js';
 
 /**
+ * Fail threshold for the preset helpers (scanSecurity, scanQuality, scanPrivacy,
+ * scanRAG, quickScan, securityScan, privacyScan). It is the lowest severity the
+ * presets' built-in rules emit that their own metric blocks:
+ * - security: sqlInjection, xssDetection and secretsDetection default to
+ *   threshold 1.0, so any finding fails them; the lowest they emit is medium
+ *   (JWT, raw `.query("SELECT…")`, dangerouslySetInnerHTML).
+ * - privacy: the PII rule is declared medium (email, phone); IP address
+ *   findings are low and do not block.
+ * - RAG (scanRAG): the hallucination rule is declared medium.
+ * - quality (scanQuality): runs the TODO and console rules only (its category
+ *   filter excludes the hallucination rule); their info/low findings do not block.
+ */
+const PRESET_FAIL_ON_SEVERITY: Severity = 'medium';
+
+/**
  * Scanner Pipeline - comprehensive content scanning.
+ *
+ * A bare `new Scanner()` fails a scan only on findings of severity `high` or
+ * above (`failOnSeverity` default `'high'`); a medium-only finding passes. Set
+ * `failOnSeverity` to block lower severities. The preset helpers block medium
+ * findings (see PRESET_FAIL_ON_SEVERITY).
  *
  * @example
  * ```typescript
@@ -56,6 +76,8 @@ export class Scanner {
             minSeverity: 'low',
             maxFindings: 1000,
             includeSuggestions: true,
+            // Scanner-wide default: only high/critical findings fail a scan.
+            // The preset helpers use PRESET_FAIL_ON_SEVERITY instead.
             failOnSeverity: 'high',
             ...config
         };
@@ -231,7 +253,8 @@ export class Scanner {
         const findingsByCategory = this.countByCategory(filteredFindings);
 
         // Determine pass/fail
-        const failThreshold = mergedConfig.failOnSeverity || 'high';
+        // An override left undefined does not replace the instance's threshold.
+        const failThreshold = overrides.failOnSeverity ?? this.defaultConfig.failOnSeverity ?? 'high';
         const complete = rulesToRun.length > 0 && ruleErrors.length === 0 &&
             Object.prototype.hasOwnProperty.call(SEVERITY_VALUES, failThreshold);
         // Presentation filters and maxFindings must not hide a blocking finding.
@@ -423,17 +446,27 @@ export class Scanner {
     }
 
     /**
-     * Quick scan with only security rules
+     * Preset fail threshold: the stricter of this scanner's failOnSeverity and
+     * PRESET_FAIL_ON_SEVERITY, so a preset never blocks less than its metrics.
+     */
+    private presetFailOnSeverity(): Severity {
+        const configured = this.defaultConfig.failOnSeverity ?? 'high';
+        return compareSeverity(configured, PRESET_FAIL_ON_SEVERITY) < 0 ? configured : PRESET_FAIL_ON_SEVERITY;
+    }
+
+    /**
+     * Quick scan with only security rules (fails on medium and above)
      */
     scanSecurity(content: string, context?: ScanContext): ScanResult {
         return this.scan(content, {
             includeCategories: ['security'],
+            failOnSeverity: this.presetFailOnSeverity(),
             context
         });
     }
 
     /**
-     * Quick scan with only quality rules
+     * Quick scan with only quality rules (fails on medium and above)
      */
     scanQuality(content: string, context?: ScanContext): ScanResult {
         return this.scan(content, {
@@ -443,25 +476,28 @@ export class Scanner {
                 'quality/console-log',
                 'quality/hallucination'
             ],
+            failOnSeverity: this.presetFailOnSeverity(),
             context
         });
     }
 
     /**
-     * Quick scan for privacy/PII issues
+     * Quick scan for privacy/PII issues (fails on medium and above)
      */
     scanPrivacy(content: string): ScanResult {
         return this.scan(content, {
-            includeCategories: ['privacy']
+            includeCategories: ['privacy'],
+            failOnSeverity: this.presetFailOnSeverity()
         });
     }
 
     /**
-     * Scan with RAG context for hallucination detection
+     * Scan with RAG context for hallucination detection (fails on medium and above)
      */
     scanRAG(response: string, ragContext: string | string[], query?: string): ScanResult {
         return this.scan(response, {
             enableRules: ['quality/hallucination'],
+            failOnSeverity: this.presetFailOnSeverity(),
             context: {
                 contentType: 'text',
                 ragContext,
@@ -479,15 +515,16 @@ export function createScanner(config?: ScanConfig): Scanner {
 }
 
 /**
- * Quick scan function without creating a scanner instance
+ * Quick scan function without creating a scanner instance. Fails on medium and
+ * above unless `config.failOnSeverity` says otherwise.
  */
 export function quickScan(content: string, config?: ScanConfig): ScanResult {
-    const scanner = new Scanner();
+    const scanner = new Scanner({ failOnSeverity: PRESET_FAIL_ON_SEVERITY });
     return scanner.scan(content, config);
 }
 
 /**
- * Quick security scan
+ * Quick security scan (fails on medium and above)
  */
 export function securityScan(content: string, context?: ScanContext): ScanResult {
     const scanner = new Scanner();
@@ -495,7 +532,7 @@ export function securityScan(content: string, context?: ScanContext): ScanResult
 }
 
 /**
- * Quick privacy scan
+ * Quick privacy scan (fails on medium and above)
  */
 export function privacyScan(content: string): ScanResult {
     const scanner = new Scanner();

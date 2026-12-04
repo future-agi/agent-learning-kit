@@ -4,6 +4,13 @@ All notable release changes for Agent Learning Kit are tracked here.
 
 ## Unreleased
 
+- TypeScript scanner presets now fail on medium findings. `securityScan`, `privacyScan`, `quickScan` and the
+  `Scanner` methods `scanSecurity`, `scanPrivacy`, `scanQuality` and `scanRAG` used the Scanner-wide `'high'`
+  threshold and passed content that the standalone metrics fail: a JWT, a raw `.query("SELECT ...")`,
+  `dangerouslySetInnerHTML`, or an email address or phone number. They now fail it. An IP address (low) alone
+  still passes. A `Scanner` configured with a lower `failOnSeverity` keeps that lower value in its preset
+  methods, and `quickScan` still takes `failOnSeverity` from its config. A bare `new Scanner()` keeps the
+  `'high'` default.
 - The environment builder (Build from scratch) now decides the agent type, chat or voice, from how people reach
   the agent: the person's words or attached recordings (.wav, .mp3, .m4a). A design started with a type keeps it.
   When the type is not settled, the approval card asks how people reach the agent instead of offering "Build this",
