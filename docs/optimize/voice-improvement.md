@@ -47,6 +47,10 @@ whole agent: `voice.id`, `voice.tts.rate`, `agent.first_message`,
 
 ## 2. Run it
 
+**Needs:** Python >=3.10 and `agent-learning-kit` for the offline deterministic
+rung-2 loopback below; running the opt-in live voice lane additionally needs
+provider credentials and network access.
+
 ```bash
 python examples/sdk_voice_improvement.py artifacts/voice-improvement.json
 ```

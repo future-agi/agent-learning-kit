@@ -60,6 +60,10 @@ the tell.
 
 ## 2. Run it
 
+**Needs:** Python >=3.10 and `agent-learning-kit` for the offline deterministic
+fixture below; the opt-in live VLM lane and `generation` profile additionally
+need model credentials and network access.
+
 ```bash
 python examples/sdk_image_improvement.py artifacts/image-improvement.json
 ```

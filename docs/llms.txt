@@ -137,5 +137,8 @@
 - [Cookbook Index](docs/cookbooks/index.md): twin=none kind=none
 - [Agent Learning Kit Documentation](docs/index.md): twin=none kind=none
 - [Artifact Reference](docs/reference/artifacts.md): twin=none kind=none
+- [Environment Bundle Formats](docs/reference/bundle-formats.md): twin=none kind=none
 - [CLI Reference](docs/reference/cli.md): twin=none kind=none
 - [Configuration Reference](docs/reference/configure.md): twin=none kind=none
+- [Network Boundaries](docs/reference/network-boundaries.md): twin=none kind=none
+- [Runtimes and Local Isolation](docs/reference/runtimes.md): twin=none kind=none

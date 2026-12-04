@@ -105,6 +105,12 @@ jobs:
           uv pip install --python .smoke/bin/python dist/*.whl
           .smoke/bin/python -c "import fi.simulate.hosted.child_entrypoint, fi.alk.harness"
           .smoke/bin/alk --help > /dev/null
+          smoke_dir="$(mktemp -d)"
+          trap 'rm -rf "$smoke_dir"' EXIT
+          .smoke/bin/agent-learn doctor --quiet
+          .smoke/bin/agent-learn init "$smoke_dir" --preset run --quiet
+          .smoke/bin/agent-learn run "$smoke_dir/manifests/run.json" --output "$smoke_dir/artifacts/run.json" --quiet
+          .smoke/bin/python -c "import json, pathlib; p=json.loads(pathlib.Path('$smoke_dir/artifacts/run.json').read_text()); assert p['kind']=='agent-learning.run.v1' and p['status']=='passed', p"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: dist

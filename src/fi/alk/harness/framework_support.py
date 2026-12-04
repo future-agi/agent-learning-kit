@@ -152,6 +152,8 @@ def markdown_page(path: Path = DATA) -> str:
         "Generated from `src/fi/alk/harness/data/framework_support.json`; a test keeps this "
         "page equal to it.",
         "",
+        "Only a row marked proven at Run is supported for local runs.",
+        "",
         "- **Found:** the kit names the framework from the code.",
         "- **Read:** a real reading described the reference agent correctly.",
         "- **Run:** the agent ran from that reading, with five checks: start, a two-turn "

@@ -14,7 +14,7 @@ postcondition: python -c "import json; p=json.load(open('artifacts/bench-sandbox
 claims: []
 doctor_checks:
   - missing_public_modules
-opt_in_lane: false
+opt_in_lane: true
 ---
 
 # Bench sandboxes: where candidate code actually runs
@@ -55,6 +55,10 @@ and never downgrades the label. The subprocess lane on trusted shipped code is a
 it never ran, so it is neither a pass nor a fail.
 
 ## 2. Run it
+
+**Needs:** Python >=3.10 and `agent-learning-kit` for the offline `subprocess`
+commands below; the opt-in `--sandbox docker` command additionally needs a
+running Docker daemon and network access if the base image is not cached.
 
 Score the shipped `coding_starter` suite in the `subprocess` lane (deterministic,
 credential-free), report whether Docker is reachable, and capture the exact
