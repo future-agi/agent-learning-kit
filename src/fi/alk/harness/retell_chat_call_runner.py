@@ -61,6 +61,7 @@ from .hosted_scheduler import (
     ProviderRateLimitedError,
     Scenario,
     World,
+    notify_provider_throttled,
 )
 from .run.conversation import Transcript
 from .outbound import ArtifactKind, format_rfc3339_millis
@@ -461,6 +462,12 @@ class RetellChatCallRunner:
                 target, conversation_scenario, self._contract, self._context.bundle_dir
             )
         except CallAborted as exc:
+            if isinstance(exc, ProviderRateLimitedError):
+                await notify_provider_throttled(
+                    provider=exc.provider,
+                    status_code=exc.status_code,
+                    retry_after_s=exc.retry_after_s,
+                )
             failure = exc
             raise
         except asyncio.CancelledError as exc:
@@ -476,6 +483,11 @@ class RetellChatCallRunner:
                     retry_after_s=rate_limit_exc.retry_after_s,
                 )
                 assert retry_after_s is not None
+                await notify_provider_throttled(
+                    provider="retell",
+                    status_code=rate_limit_exc.status,  # type: ignore[arg-type]
+                    retry_after_s=retry_after_s,
+                )
                 wrapped: CallAborted = ProviderRateLimitedError(
                     f"{PROVIDER_RATE_LIMITED}: retell returned HTTP {rate_limit_exc.status} "
                     f"(retry_after_s={retry_after_s}): {rate_limit_exc}",

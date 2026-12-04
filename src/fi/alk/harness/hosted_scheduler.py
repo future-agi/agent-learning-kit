@@ -345,6 +345,36 @@ def call_sealed() -> None:
         sealed.set()
 
 
+ProviderThrottleCallback = Callable[[str, ThrottleStatusCode, int], Awaitable[None]]
+_ON_PROVIDER_THROTTLED: contextvars.ContextVar[ProviderThrottleCallback | None] = (
+    contextvars.ContextVar("alk_on_provider_throttled", default=None)
+)
+
+
+def current_provider_throttle_callback() -> ProviderThrottleCallback | None:
+    """Inside a call runner: the scheduler's active early-throttle callback, if any."""
+    return _ON_PROVIDER_THROTTLED.get()
+
+
+def bind_provider_throttle_callback(
+    callback: ProviderThrottleCallback | None,
+) -> contextvars.Token[ProviderThrottleCallback | None]:
+    """Install an early-throttle callback for the current async context."""
+    return _ON_PROVIDER_THROTTLED.set(callback)
+
+
+async def notify_provider_throttled(
+    *,
+    provider: str,
+    status_code: ThrottleStatusCode,
+    retry_after_s: int,
+) -> None:
+    """Signal provider throttling immediately upon detection, before cleanup or uploads."""
+    callback = _ON_PROVIDER_THROTTLED.get()
+    if callback is not None:
+        await callback(provider, status_code, retry_after_s)
+
+
 class CallCancelled(CallAborted):
     """The person stopped the run during this call. `partial` carries what the runner sealed and uploaded before it
     raised (transcript and tool-trace artifacts, calls, `stop_reason`); None when nothing was kept."""
@@ -397,6 +427,7 @@ async def _run_call(
     runtime: EnvironmentRuntime,
     world: World,
     sealed: asyncio.Event | None = None,
+    on_provider_throttled: ProviderThrottleCallback | None = None,
 ) -> CallOutcome:
     """Pass the world to text runners while preserving older two-argument integrations.
 
@@ -406,6 +437,7 @@ async def _run_call(
     allowing that missing context to cross the boundary.
     """
     _CALL_SEALED.set(sealed)
+    _ON_PROVIDER_THROTTLED.set(on_provider_throttled)
     run = runner.run
     parameters = inspect.signature(run).parameters.values()
     accepts_world = any(
@@ -2489,8 +2521,8 @@ class HostedScheduler:
                     self._pending_scenarios.discard(scenario_index)
                 if (
                     outcome.rate_limit is not None
+                    and not outcome.rate_limit.already_paused
                     and self._pause_gate is not None
-                    and self._pending_scenarios
                     and not self._should_stop_run(abort_holder)
                 ):
                     await self._pause_gate.trigger_pause(
@@ -2601,6 +2633,7 @@ class HostedScheduler:
             else:
                 await self._pool.release(world_index)
             world_resolved = True
+            self._pending_scenarios.discard(scenario_index)
             await self._emit(self._outbound.receipt(outcome), what="receipt")
             return outcome
         finally:
@@ -2745,9 +2778,42 @@ class HostedScheduler:
                 retry=False,
             )
         self._pending_scenarios.discard(scenario_index)
+        throttle_signaled = False
+
+        async def on_provider_throttled(
+            provider: str,
+            status_code: ThrottleStatusCode,
+            retry_after_s: int,
+        ) -> None:
+            nonlocal throttle_signaled
+            throttle_signaled = True
+            if attempt < 2:
+                self._pending_scenarios.add(scenario_index)
+            if self._pause_gate is None or self._should_stop_run(abort_holder):
+                return
+            try:
+                await self._pause_gate.trigger_pause(
+                    provider=provider,
+                    status_code=status_code,
+                    retry_after_s=retry_after_s,
+                    queued=len(self._pending_scenarios),
+                )
+            except _FATAL_OUTBOUND as exc:
+                self._pool.mark_fenced(exc)
+                self.notify_cancel()
+
         # Its own task, so a stop cuts the call and not the scenario's sealing below.
         sealed = asyncio.Event()
-        call_task = asyncio.create_task(_run_call(self._call_runner, scenario, runtime, world, sealed))
+        call_task = asyncio.create_task(
+            _run_call(
+                self._call_runner,
+                scenario,
+                runtime,
+                world,
+                sealed,
+                on_provider_throttled,
+            )
+        )
         self._in_flight[id(call_task)] = call_task
         self._sealed[id(call_task)] = sealed
         stopping = (
@@ -2787,6 +2853,7 @@ class HostedScheduler:
                     provider=exc.provider,
                     status_code=exc.status_code,
                     retry_after_s=exc.retry_after_s,
+                    already_paused=throttle_signaled,
                 ),
             )
         except CallAborted as exc:
@@ -3313,6 +3380,7 @@ class _ProviderRateLimit:
     provider: str
     status_code: ThrottleStatusCode
     retry_after_s: int
+    already_paused: bool = False
 
 
 @dataclass(frozen=True)
@@ -3341,6 +3409,10 @@ __all__ = [
     "NoWorldsAvailable",
     "OutboundPort",
     "ProviderRateLimitedError",
+    "ProviderThrottleCallback",
+    "bind_provider_throttle_callback",
+    "current_provider_throttle_callback",
+    "notify_provider_throttled",
     "ReadOnlyWorld",
     "ReceiptFailure",
     "ResultReceipt",

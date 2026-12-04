@@ -74,6 +74,7 @@ from fi.simulate.simulation.engines.livekit import (
     _web_bridge_start_failure,
 )
 from fi.simulate.simulation.models import Persona as SimPersona
+from fi.simulate.simulation.models import TestCaseResult as SimTestCaseResult
 
 
 @pytest.fixture(autouse=True)
@@ -130,10 +131,12 @@ class _FakeScenario:
         scenario_id: str,
         *,
         sub_goals: list[_FakeSubGoal] | None = None,
+        requires_tool_evidence: bool = True,
     ) -> None:
         self.scenario_key = scenario_key
         self.scenario_id = scenario_id
         self.sub_goals = tuple(sub_goals or [_FakeSubGoal("goal", lambda _w, _c: None)])
+        self.requires_tool_evidence = requires_tool_evidence
 
     def setup(self, _world: Any) -> None:
         return None
@@ -1353,10 +1356,11 @@ def test_retry_exhaustion_maps_to_unbilled_platform_owned_connectivity_domain(
     asyncio.run(run_scenario())
 
 
-def test_last_scenario_exhausted_does_not_sleep_when_zero_queued(tmp_path: Path) -> None:
+def test_last_scenario_exhausted_cancels_unused_cooldown_on_run_completion(
+    tmp_path: Path,
+) -> None:
     async def run_scenario() -> None:
         clock = ManualPauseClock()
-        clock.enable_auto_advance()
         outbound = _RecordingOutbound()
         pool = _make_pool(tmp_path, 1, outbound)
         await pool.start()
@@ -1384,9 +1388,13 @@ def test_last_scenario_exhausted_does_not_sleep_when_zero_queued(tmp_path: Path)
             monotonic_clock=clock.clock,
             pause_sleep=clock.sleep,
         )
-        result = await asyncio.wait_for(
-            scheduler.run([_FakeScenario("s1", "id-1")]), timeout=5.0
-        )
+        run_task = asyncio.create_task(scheduler.run([_FakeScenario("s1", "id-1")]))
+        # Release only attempt 1's 15s pause; attempt 2 registers a cooldown timer
+        # that run completion cancels cleanly without blocking or advancing the clock.
+        await clock.wait_until_sleeping()
+        clock.release_next_sleep()
+
+        result = await asyncio.wait_for(run_task, timeout=5.0)
         await pool.close()
 
         assert result.receipts[0].status == "errored"
@@ -1394,10 +1402,129 @@ def test_last_scenario_exhausted_does_not_sleep_when_zero_queued(tmp_path: Path)
         assert result.receipts[0].failure is not None
         assert result.receipts[0].failure.code == "provider_rate_limited"
         assert result.receipts[0].failure.domain == FailureDomain.CONNECTIVITY.value
-        # Only attempt 1 paused (queued=1 for attempt 2); attempt 2 had 0 remaining calls.
-        assert clock.recorded_sleeps == [15.0]
-        assert len([e for e in outbound.events if e[0] == "provider_paused"]) == 1
-        assert len([e for e in outbound.events if e[0] == "provider_resumed"]) == 1
+        assert clock.clock() == 15.0
+        assert [p for kind, p in outbound.events if kind == "provider_paused"] == [
+            {"provider": "vapi", "status_code": 429, "retry_after_s": 15, "queued": 1},
+            {"provider": "vapi", "status_code": 429, "retry_after_s": 15, "queued": 0},
+        ]
+        assert [p for kind, p in outbound.events if kind == "provider_resumed"] == [
+            {"provider": "vapi"}
+        ]
+
+    asyncio.run(run_scenario())
+
+
+def test_exhaustion_cooldown_retained_when_all_remaining_calls_in_flight(
+    tmp_path: Path,
+) -> None:
+    async def run_scenario() -> None:
+        clock = ManualPauseClock()
+        outbound = _RecordingOutbound()
+        pool = _make_pool(tmp_path, 3, outbound)
+        await pool.start()
+
+        s2_in_flight = asyncio.Event()
+        s1_exhausted = asyncio.Event()
+        release_s2_attempt_1 = asyncio.Event()
+        dispatched: list[tuple[str, int, float]] = []
+        attempts: dict[str, int] = {}
+
+        class TwoCallRunner:
+            provider = "vapi"
+
+            async def run(
+                self, scenario: _FakeScenario, runtime: EnvironmentRuntime
+            ) -> hs.CallOutcome:
+                del runtime
+                attempt_num = attempts.get(scenario.scenario_key, 0) + 1
+                attempts[scenario.scenario_key] = attempt_num
+                dispatched.append((scenario.scenario_key, attempt_num, clock.clock()))
+
+                if scenario.scenario_key == "s1":
+                    await s2_in_flight.wait()
+                    if attempt_num == 1:
+                        raise hs.ProviderRateLimitedError(
+                            "vapi 429 attempt 1",
+                            provider="vapi",
+                            status_code=429,
+                            retry_after_s=5,
+                        )
+                    raise hs.ProviderRateLimitedError(
+                        "vapi 429 attempt 2 exhausted",
+                        provider="vapi",
+                        status_code=429,
+                        retry_after_s=300,
+                    )
+
+                if attempt_num == 1:
+                    s2_in_flight.set()
+                    await release_s2_attempt_1.wait()
+                    raise hs.ProviderRateLimitedError(
+                        "vapi 429 shorter retry-after",
+                        provider="vapi",
+                        status_code=429,
+                        retry_after_s=5,
+                    )
+                return _success_outcome()
+
+        orig_receipt = outbound.receipt
+
+        async def track_receipt(receipt: hs.ResultReceipt) -> None:
+            await orig_receipt(receipt)
+            if receipt.scenario_key == "s1":
+                s1_exhausted.set()
+
+        outbound.receipt = track_receipt  # type: ignore[method-assign]
+
+        scheduler = hs.HostedScheduler(
+            pool=pool,
+            world_factory=_FakeWorldFactory(),
+            call_runner=TwoCallRunner(),
+            outbound=outbound,
+            job_seed=1,
+            monotonic_clock=clock.clock,
+            pause_sleep=clock.sleep,
+        )
+        run_task = asyncio.create_task(
+            scheduler.run([_FakeScenario("s1", "id-1"), _FakeScenario("s2", "id-2")])
+        )
+
+        # s1 attempt 1 fails with Retry-After=5 while s2 is in flight; advance 5s to start s1 attempt 2.
+        await clock.wait_until_sleeping()
+        assert clock.recorded_sleeps == [5.0]
+        clock.release_next_sleep()
+
+        # s1 attempt 2 exhausts with Retry-After=300 while s2 is STILL in flight (0 queued!).
+        await asyncio.wait_for(s1_exhausted.wait(), timeout=5.0)
+        await clock.wait_until_sleeping()
+        assert clock.recorded_sleeps == [5.0, 300.0]
+
+        # Advance 2s while s2 finishes attempt 1 and gets a shorter 5s Retry-After (until=12 < 305).
+        clock.now = 7.0
+        release_s2_attempt_1.set()
+        for _ in range(10):
+            await asyncio.sleep(0)
+
+        # s2 must NOT dispatch early — it must stay held behind s1's 300s cooldown!
+        assert [entry for entry in dispatched if entry[0] == "s2"] == [("s2", 1, 0.0)]
+        assert clock.recorded_sleeps == [5.0, 300.0]
+
+        # Releasing the 300s pause timer advances virtual time past 305.0 and unblocks s2 attempt 2.
+        clock.release_next_sleep()
+        result = await asyncio.wait_for(run_task, timeout=5.0)
+        await pool.close()
+
+        s1_receipt, s2_receipt = result.receipts
+        assert s1_receipt.status == "errored"
+        assert s1_receipt.scenario_attempt == 2
+        assert s1_receipt.failure is not None
+        assert s1_receipt.failure.code == "provider_rate_limited"
+        assert s1_receipt.failure.domain == FailureDomain.CONNECTIVITY.value
+        assert s2_receipt.status == "passed"
+        assert s2_receipt.scenario_attempt == 2
+        s2_dispatches = [entry for entry in dispatched if entry[0] == "s2"]
+        assert len(s2_dispatches) == 2
+        assert s2_dispatches[1][2] >= 305.0
 
     asyncio.run(run_scenario())
 
@@ -1586,3 +1713,701 @@ def test_outbound_adapter_flushes_provider_paused_and_resumed_immediately(
         assert transport.batches[1][0]["payload"] == {"provider": "vapi"}
 
     asyncio.run(emit_both())
+
+
+# ---------------------------------------------------------------------------
+# 6. Early throttle signaling before cleanup, metering, or artifact delivery
+# ---------------------------------------------------------------------------
+
+
+def _retell_chat_job(job_id: str, scenario_count: int) -> HarnessJob:
+    return HarnessJob(
+        job_id=job_id,
+        run_id=f"run-{job_id}",
+        execution=ExecutionMode.HOSTED,
+        source=RepositorySource(
+            kind=SourceKind.GITHUB,
+            repository="org/repo",
+            visibility=SourceVisibility.PUBLIC,
+            commit_sha="a" * 40,
+        ),
+        agent=AgentConnection(connector="retell_chat", config={"agent_id": "agent_1"}),
+        scenario_count=scenario_count,
+        runtime=RuntimeRequirements(
+            isolation=RuntimeIsolation.DEDICATED_VM, cpu_units=1
+        ),
+    )
+
+
+class _NativeRetellProvisioner(_FakeProvisioner):
+    async def provision(
+        self,
+        bundle: Any,
+        *,
+        source: Path,
+        bundle_dir: Path,
+        work_directory: Path,
+        contract: Any | None = None,
+        instances: int = 1,
+    ) -> list[EnvironmentRuntime]:
+        runtimes = await super().provision(
+            bundle,
+            source=source,
+            bundle_dir=bundle_dir,
+            work_directory=work_directory,
+            contract=contract,
+            instances=instances,
+        )
+        return [
+            runtime.model_copy(update={"metadata": {"observation_mode": "native"}})
+            for runtime in runtimes
+        ]
+
+
+def _write_retell_bundle(bundle_dir: Path, keys: tuple[str, ...]) -> None:
+    bundle_dir.mkdir(parents=True, exist_ok=True)
+    (bundle_dir / "contract.json").write_text(
+        json.dumps(
+            {
+                "name": "agent",
+                "summary": "help",
+                "modality": "text",
+                "tools": [],
+                "policies": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    for key in keys:
+        scenario_dir = bundle_dir / "scenarios" / key
+        scenario_dir.mkdir(parents=True, exist_ok=True)
+        (scenario_dir / "scenario.json").write_text(
+            json.dumps(
+                {
+                    "scenario_key": key,
+                    "persona": {"name": "Caller", "background": "Needs help"},
+                    "goal": "Get help",
+                }
+            ),
+            encoding="utf-8",
+        )
+
+
+def test_retell_chat_signals_pause_before_cleanup_barrier(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bundle_dir = tmp_path / "bundle"
+    _write_retell_bundle(bundle_dir, ("s1", "s2", "s3"))
+    usage_reporter = _RecordingUsageReporter()
+    context = cr.CallRunnerContext(
+        job=_retell_chat_job("job-retell-barrier", 3),
+        bundle_dir=bundle_dir,
+        work_directory=tmp_path / "work",
+        evidence_seam=None,
+        target_provider_secret_values={"RETELL_API_KEY": "retell-secret"},
+        attempt_number=1,
+        usage_reporter=usage_reporter,  # type: ignore[arg-type]
+    )
+
+    async def run_scenario() -> None:
+        from fi.alk.harness.run.conversation import Exchange, Transcript
+
+        clock = ManualPauseClock()
+        outbound = _RecordingOutbound()
+        pool = hs.WorldPool(
+            _NativeRetellProvisioner(2),
+            bundle=object(),
+            source=tmp_path / "source",
+            bundle_dir=bundle_dir,
+            work_directory=tmp_path,
+            instances=2,
+            outbound=outbound,
+        )
+        await pool.start()
+
+        s1_in_cleanup = asyncio.Event()
+        release_s1_cleanup = asyncio.Event()
+        s2_in_flight = asyncio.Event()
+        release_s2 = asyncio.Event()
+        s2_finished = asyncio.Event()
+        dispatched: list[str] = []
+        s1_failed_once = False
+
+        async def fake_drive(target: Any, *_args: Any, **_kwargs: Any) -> Transcript:
+            nonlocal s1_failed_once
+            key = target._scenario_key
+            dispatched.append(key)
+            if key == "s1" and not s1_failed_once:
+                await s2_in_flight.wait()
+                s1_failed_once = True
+                target._wrapper._chat_id = "chat-s1"
+                raise RetellChatError(
+                    "retell_chat_api_error: POST returned HTTP 429",
+                    status=429,
+                    retry_after_s=30,
+                )
+            if key == "s2":
+                s2_in_flight.set()
+                await release_s2.wait()
+            return Transcript(exchanges=[Exchange(speaker="caller", text="hi"), Exchange(speaker="agent", text="done")])
+
+        async def fake_aclose(self: RetellChatWrapper) -> None:
+            if self._chat_id == "chat-s1":
+                self._chat_id = None
+                s1_in_cleanup.set()
+                await release_s1_cleanup.wait()
+
+        orig_receipt = outbound.receipt
+
+        async def track_receipt(receipt: hs.ResultReceipt) -> None:
+            await orig_receipt(receipt)
+            if receipt.scenario_key == "s2":
+                s2_finished.set()
+
+        outbound.receipt = track_receipt  # type: ignore[method-assign]
+        monkeypatch.setattr(
+            "fi.alk.harness.retell_chat_call_runner._drive_conversation", fake_drive
+        )
+        monkeypatch.setattr(RetellChatWrapper, "aclose", fake_aclose)
+
+        runner = RetellChatCallRunner(_DummyUploader(), context)
+        scheduler = hs.HostedScheduler(
+            pool=pool,
+            world_factory=_FakeWorldFactory(),
+            call_runner=runner,
+            outbound=outbound,
+            job_seed=1,
+            monotonic_clock=clock.clock,
+            pause_sleep=clock.sleep,
+        )
+        run_task = asyncio.create_task(
+            scheduler.run(
+                [
+                    _FakeScenario("s1", "id-1", requires_tool_evidence=False),
+                    _FakeScenario("s2", "id-2", requires_tool_evidence=False),
+                    _FakeScenario("s3", "id-3", requires_tool_evidence=False),
+                ]
+            )
+        )
+
+        # s1 hits 429 and enters wrapper.aclose() (end-chat cleanup barrier).
+        await asyncio.wait_for(s1_in_cleanup.wait(), timeout=5.0)
+        await clock.wait_until_sleeping()
+
+        # BEFORE cleanup unblocks: provider_paused is ALREADY emitted!
+        paused_events = [p for kind, p in outbound.events if kind == "provider_paused"]
+        assert paused_events == [
+            {"provider": "retell", "status_code": 429, "retry_after_s": 30, "queued": 2}
+        ]
+
+        # s2 finishes and releases its world WHILE s1 is STILL blocked in end-chat cleanup.
+        release_s2.set()
+        await asyncio.wait_for(s2_finished.wait(), timeout=5.0)
+        for _ in range(10):
+            await asyncio.sleep(0)
+
+        # Queued s3 MUST remain held while s1 is blocked in cleanup!
+        assert "s3" not in dispatched
+
+        # Unblock s1 cleanup; final outcome + CONNECTIVITY usage complete with no duplicate pause.
+        release_s1_cleanup.set()
+        for _ in range(10):
+            await asyncio.sleep(0)
+        assert len([p for kind, p in outbound.events if kind == "provider_paused"]) == 1
+        assert "s3" not in dispatched
+
+        # Resume after Retry-After=30 -> s1 attempt 2 and s3 both dispatch and pass.
+        clock.release_next_sleep()
+        result = await asyncio.wait_for(run_task, timeout=5.0)
+        await pool.close()
+
+        assert [r.status for r in result.receipts] == ["passed", "passed", "passed"]
+        assert [p for kind, p in outbound.events if kind == "provider_resumed"] == [
+            {"provider": "retell"}
+        ]
+        failed_usage = [
+            record for record in usage_reporter.records if record["outcome"] == "failed"
+        ]
+        assert len(failed_usage) == 1
+        assert failed_usage[0]["failure_domain"] is FailureDomain.CONNECTIVITY
+
+    asyncio.run(run_scenario())
+
+
+def test_isolated_chat_worker_signals_pause_before_cleanup_barrier(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+    import socket as stdlib_socket
+
+    from fi.alk.harness import chat_worker, isolated_process
+
+    bundle_dir = tmp_path / "bundle"
+    _write_retell_bundle(bundle_dir, ("s1", "s2", "s3"))
+
+    s1_failed_marker = tmp_path / "s1_failed_once"
+    s2_in_flight_marker = tmp_path / "s2_in_flight"
+    s3_dispatched_marker = tmp_path / "s3_dispatched"
+
+    # Parent-owned TCP barrier sockets for the child workers.
+    s1_barrier_srv = stdlib_socket.socket(stdlib_socket.AF_INET, stdlib_socket.SOCK_STREAM)
+    s1_barrier_srv.bind(("127.0.0.1", 0))
+    s1_barrier_srv.settimeout(45.0)
+    s1_barrier_srv.listen(4)
+    s1_barrier_port = s1_barrier_srv.getsockname()[1]
+
+    s2_barrier_srv = stdlib_socket.socket(stdlib_socket.AF_INET, stdlib_socket.SOCK_STREAM)
+    s2_barrier_srv.settimeout(45.0)
+    s2_barrier_srv.bind(("127.0.0.1", 0))
+    s2_barrier_srv.listen(4)
+    s2_barrier_port = s2_barrier_srv.getsockname()[1]
+
+    worker_script = tmp_path / "throttled_chat_worker.py"
+    worker_lines = [
+        "import asyncio",
+        "import socket",
+        "from pathlib import Path",
+        "from fi.alk.harness import chat_worker, isolated_process, retell_chat_call_runner",
+        "from fi.alk.harness.retell_chat_call_runner import RetellChatError, RetellChatWrapper",
+        "from fi.alk.harness.run.conversation import Exchange, Transcript",
+        f"S1_FAILED = Path({str(s1_failed_marker)!r})",
+        f"S2_IN_FLIGHT = Path({str(s2_in_flight_marker)!r})",
+        f"S3_DISPATCHED = Path({str(s3_dispatched_marker)!r})",
+        f"S1_PORT = {s1_barrier_port}",
+        f"S2_PORT = {s2_barrier_port}",
+        "def _wait_barrier(port: int) -> None:",
+        "    with socket.create_connection(('127.0.0.1', port), timeout=45) as sock:",
+        "        sock.recv(1)",
+        "async def fake_drive(target, *_args, **_kwargs):",
+        "    key = target._scenario_key",
+        "    if key == 's3':",
+        "        S3_DISPATCHED.touch()",
+        "        return Transcript(exchanges=[Exchange(speaker='caller', text='hi'), Exchange(speaker='agent', text='done')])",
+        "    if key == 's2':",
+        "        S2_IN_FLIGHT.touch()",
+        "        await asyncio.to_thread(_wait_barrier, S2_PORT)",
+        "        return Transcript(exchanges=[Exchange(speaker='caller', text='hi'), Exchange(speaker='agent', text='done')])",
+        "    if key == 's1' and not S1_FAILED.exists():",
+        "        while not S2_IN_FLIGHT.exists():",
+        "            await asyncio.sleep(0.01)",
+        "        S1_FAILED.touch()",
+        "        target._wrapper._chat_id = 'chat-s1'",
+        "        raise RetellChatError('retell 429', status=429, retry_after_s=25)",
+        "    return Transcript(exchanges=[Exchange(speaker='caller', text='hi'), Exchange(speaker='agent', text='done')])",
+        "async def fake_aclose(self):",
+        "    if self._chat_id == 'chat-s1':",
+        "        self._chat_id = None",
+        "        await asyncio.to_thread(_wait_barrier, S1_PORT)",
+        "retell_chat_call_runner._drive_conversation = fake_drive",
+        "RetellChatWrapper.aclose = fake_aclose",
+        "isolated_process.run_worker(chat_worker.main, cancel_on_stop=True)",
+    ]
+    worker_script.write_text("\n".join(worker_lines) + "\n", encoding="utf-8")
+
+    src_dir = str(Path(isolated_process.__file__).resolve().parents[3])
+    real_run_json_worker = isolated_process.run_json_worker
+
+    async def patched_worker(_module: str, payload: Any, *, environ: Any, **kwargs: Any) -> Any:
+        worker_env = {**environ, "PYTHONPATH": os.pathsep.join([str(tmp_path), src_dir])}
+        return await real_run_json_worker(
+            "throttled_chat_worker", payload, environ=worker_env, **kwargs
+        )
+
+    monkeypatch.setattr(chat_worker, "run_json_worker", patched_worker)
+
+    usage_reporter = _RecordingUsageReporter()
+    context = cr.CallRunnerContext(
+        job=_retell_chat_job("job-isolated-barrier", 3),
+        bundle_dir=bundle_dir,
+        work_directory=tmp_path / "work",
+        evidence_seam=None,
+        target_provider_secret_values={"RETELL_API_KEY": "retell-secret"},
+        attempt_number=1,
+        usage_reporter=usage_reporter,  # type: ignore[arg-type]
+    )
+
+    async def run_scenario() -> None:
+        clock = ManualPauseClock()
+        outbound = _RecordingOutbound()
+        pool = hs.WorldPool(
+            _NativeRetellProvisioner(2),
+            bundle=object(),
+            source=tmp_path / "source",
+            bundle_dir=bundle_dir,
+            work_directory=tmp_path,
+            instances=2,
+            outbound=outbound,
+        )
+        await pool.start()
+
+        s2_finished = asyncio.Event()
+        orig_receipt = outbound.receipt
+
+        async def track_receipt(receipt: hs.ResultReceipt) -> None:
+            await orig_receipt(receipt)
+            if receipt.scenario_key == "s2":
+                s2_finished.set()
+
+        outbound.receipt = track_receipt  # type: ignore[method-assign]
+
+        runner = chat_worker.IsolatedChatCallRunner(_DummyUploader(), context)
+        scheduler = hs.HostedScheduler(
+            pool=pool,
+            world_factory=_FakeWorldFactory(),
+            call_runner=runner,
+            outbound=outbound,
+            job_seed=1,
+            monotonic_clock=clock.clock,
+            pause_sleep=clock.sleep,
+        )
+        run_task = asyncio.create_task(
+            scheduler.run(
+                [
+                    _FakeScenario("s1", "id-1", requires_tool_evidence=False),
+                    _FakeScenario("s2", "id-2", requires_tool_evidence=False),
+                    _FakeScenario("s3", "id-3", requires_tool_evidence=False),
+                ]
+            )
+        )
+
+        s1_conn = None
+        s2_conn = None
+        try:
+            # Wait for s2 worker to be in flight and s1 worker to enter end-chat cleanup barrier.
+            s2_conn, _ = await asyncio.wait_for(
+                asyncio.to_thread(s2_barrier_srv.accept), timeout=45.0
+            )
+            s1_conn, _ = await asyncio.wait_for(
+                asyncio.to_thread(s1_barrier_srv.accept), timeout=45.0
+            )
+            await asyncio.wait_for(clock.wait_until_sleeping(), timeout=5.0)
+
+            # WHILE s1 subprocess is STILL blocked inside end-chat cleanup:
+            # provider_paused already arrived across the worker channel socket!
+            paused_events = [p for kind, p in outbound.events if kind == "provider_paused"]
+            assert paused_events == [
+                {"provider": "retell", "status_code": 429, "retry_after_s": 25, "queued": 2}
+            ]
+
+            # Let s2 finish and free its world while s1 is STILL blocked in end-chat cleanup.
+            s2_conn.sendall(b"g")
+            s2_conn.close()
+            s2_conn = None
+            await asyncio.wait_for(s2_finished.wait(), timeout=45.0)
+            for _ in range(10):
+                await asyncio.sleep(0)
+
+            # Queued s3 MUST stay held while s1 subprocess is blocked in end-chat cleanup!
+            assert not s3_dispatched_marker.exists()
+
+            # Release s1's end-chat cleanup barrier; subprocess exits and delivers outcome cleanly.
+            s1_conn.sendall(b"g")
+            s1_conn.close()
+            s1_conn = None
+            for _ in range(10):
+                await asyncio.sleep(0)
+            assert len([p for kind, p in outbound.events if kind == "provider_paused"]) == 1
+            assert not s3_dispatched_marker.exists()
+
+            # Release the 25s pause -> s1 attempt 2 and s3 both dispatch and pass.
+            clock.release_next_sleep()
+            result = await asyncio.wait_for(run_task, timeout=45.0)
+        finally:
+            for conn in (s1_conn, s2_conn):
+                if conn is not None:
+                    conn.close()
+            s1_barrier_srv.close()
+            s2_barrier_srv.close()
+            await pool.close()
+
+        assert [r.status for r in result.receipts] == ["passed", "passed", "passed"]
+        assert s3_dispatched_marker.exists()
+        assert [p for kind, p in outbound.events if kind == "provider_resumed"] == [
+            {"provider": "retell"}
+        ]
+
+    asyncio.run(run_scenario())
+
+
+def test_voice_call_runner_signals_pause_before_artifact_upload_barrier(
+    tmp_path: Path,
+) -> None:
+    bundle_dir = tmp_path / "bundle"
+    for key in ("s1", "s2", "s3"):
+        scenario_dir = bundle_dir / "scenarios" / key
+        scenario_dir.mkdir(parents=True)
+        (scenario_dir / "scenario.json").write_text(
+            json.dumps(
+                {
+                    "scenario_key": key,
+                    "instruction": "Book an appointment",
+                    "persona": {"name": "Caller", "background": "Needs help"},
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    usage_reporter = _RecordingUsageReporter()
+    secrets = {
+        "LIVEKIT_API_KEY": "lk-key",
+        "LIVEKIT_API_SECRET": "lk-secret",
+        "DEEPGRAM_API_KEY": "dg-key",
+        "GEMINI_API_KEY": "gm-key",
+        "VAPI_API_KEY": "vapi-key",
+    }
+    context = cr.CallRunnerContext(
+        job=_voice_job("vapi"),
+        bundle_dir=bundle_dir,
+        work_directory=tmp_path / "work",
+        evidence_seam=None,
+        target_provider_secret_values=secrets,
+        simulator_provider_secret_values=secrets,
+        attempt_number=1,
+        usage_reporter=usage_reporter,  # type: ignore[arg-type]
+    )
+
+    async def run_scenario() -> None:
+        clock = ManualPauseClock()
+        outbound = _RecordingOutbound()
+        pool = _make_pool(tmp_path, 2, outbound)
+        await pool.start()
+
+        s1_upload_started = asyncio.Event()
+        release_s1_upload = asyncio.Event()
+        s2_in_flight = asyncio.Event()
+        release_s2 = asyncio.Event()
+        s2_finished = asyncio.Event()
+        dispatched: list[str] = []
+        uploaded_for: list[str] = []
+        s1_failed_once = False
+
+        class _BarrierUploader:
+            async def upload_artifact(
+                self, data: bytes, *, kind: ob.ArtifactKind, scenario_key: str
+            ) -> str:
+                del data
+                uploaded_for.append(f"{scenario_key}:{kind.value}")
+                if scenario_key == "s1" and not release_s1_upload.is_set():
+                    s1_upload_started.set()
+                    await release_s1_upload.wait()
+                return f"art-{len(uploaded_for)}"
+
+        async def fake_place_call(spec: Any, **_kwargs: Any) -> SimulationReport:
+            nonlocal s1_failed_once
+            scenario_key = spec.scenario.name
+            dispatched.append(scenario_key)
+            now = datetime(2026, 12, 4, 12, 0, 0, tzinfo=timezone.utc)
+            persona = SimPersona(
+                persona={"name": "Caller"}, situation="Book", outcome="Booked"
+            )
+            if scenario_key == "s1" and not s1_failed_once:
+                await s2_in_flight.wait()
+                s1_failed_once = True
+                failure = SimulationFailure(
+                    stage=FailureStage.PREPARING,
+                    code="web_bridge_start_failed",
+                    message="Failed to start the provider web bridge",
+                    provider="vapi",
+                    retryable=True,
+                    details={
+                        "provider": "vapi",
+                        "http_status": 429,
+                        "retry_after_s": 18,
+                    },
+                )
+                return SimulationReport(
+                    run_id=spec.run_id,
+                    plan_id="plan-1",
+                    spec_hash="hash-1",
+                    status=RunStatus.FAILED,
+                    started_at=now,
+                    ended_at=now,
+                    artifacts=ArtifactManifest(run_id=spec.run_id),
+                    failure=failure,
+                    test_cases=[
+                        SimulationTestCaseResult(
+                            test_case_id="case-s1",
+                            status=CaseStatus.FAILED,
+                            persona=persona,
+                            started_at=now,
+                            ended_at=now,
+                            result=SimTestCaseResult(
+                                persona=persona,
+                                transcript="caller: hello",
+                                messages=[{"role": "user", "content": "hello"}],
+                                metadata={},
+                            ),
+                            failure=failure,
+                        )
+                    ],
+                )
+            if scenario_key == "s2":
+                s2_in_flight.set()
+                await release_s2.wait()
+            return SimulationReport(
+                run_id=spec.run_id,
+                plan_id="plan-1",
+                spec_hash="hash-1",
+                status=RunStatus.COMPLETED,
+                started_at=now,
+                ended_at=now,
+                artifacts=ArtifactManifest(run_id=spec.run_id),
+                test_cases=[
+                    SimulationTestCaseResult(
+                        test_case_id=f"case-{scenario_key}",
+                        status=CaseStatus.COMPLETED,
+                        persona=persona,
+                        started_at=now,
+                        ended_at=now,
+                        result=SimTestCaseResult(
+                            persona=persona,
+                            transcript="caller: hi\nagent: done",
+                            messages=[
+                                {"role": "user", "content": "hi"},
+                                {"role": "assistant", "content": "done"},
+                            ],
+                            metadata={},
+                        ),
+                    )
+                ],
+            )
+
+        orig_receipt = outbound.receipt
+
+        async def track_receipt(receipt: hs.ResultReceipt) -> None:
+            await orig_receipt(receipt)
+            if receipt.scenario_key == "s2":
+                s2_finished.set()
+
+        outbound.receipt = track_receipt  # type: ignore[method-assign]
+
+        runner = cr.CallRunnerImpl(
+            _BarrierUploader(),
+            context,
+            place_call=fake_place_call,
+            environ={"LIVEKIT_URL": "wss://example.livekit.cloud"},
+        )
+        scheduler = hs.HostedScheduler(
+            pool=pool,
+            world_factory=_FakeWorldFactory(),
+            call_runner=runner,
+            outbound=outbound,
+            job_seed=1,
+            monotonic_clock=clock.clock,
+            pause_sleep=clock.sleep,
+        )
+        run_task = asyncio.create_task(
+            scheduler.run(
+                [
+                    _FakeScenario("s1", "id-1", requires_tool_evidence=False),
+                    _FakeScenario("s2", "id-2", requires_tool_evidence=False),
+                    _FakeScenario("s3", "id-3", requires_tool_evidence=False),
+                ]
+            )
+        )
+
+        # s1 hits 429 and enters transcript artifact upload barrier.
+        await asyncio.wait_for(s1_upload_started.wait(), timeout=5.0)
+        await clock.wait_until_sleeping()
+
+        # BEFORE artifact upload finishes: provider_paused is ALREADY emitted!
+        assert [p for kind, p in outbound.events if kind == "provider_paused"] == [
+            {"provider": "vapi", "status_code": 429, "retry_after_s": 18, "queued": 2}
+        ]
+
+        # s2 completes and releases its world while s1 is STILL blocked uploading its transcript.
+        release_s2.set()
+        await asyncio.wait_for(s2_finished.wait(), timeout=5.0)
+        for _ in range(10):
+            await asyncio.sleep(0)
+
+        # Queued s3 MUST stay held while s1 is blocked uploading artifacts!
+        assert "s3" not in dispatched
+
+        # Unblock s1 upload -> no duplicate pause, partial artifact preserved, CONNECTIVITY usage recorded.
+        release_s1_upload.set()
+        for _ in range(10):
+            await asyncio.sleep(0)
+        assert len([p for kind, p in outbound.events if kind == "provider_paused"]) == 1
+        assert "s1:transcript" in uploaded_for
+        assert "s3" not in dispatched
+
+        # Release the 18s pause -> s1 attempt 2 and s3 both run and pass.
+        clock.release_next_sleep()
+        result = await asyncio.wait_for(run_task, timeout=5.0)
+        await pool.close()
+
+        assert [r.status for r in result.receipts] == ["passed", "passed", "passed"]
+        assert [p for kind, p in outbound.events if kind == "provider_resumed"] == [
+            {"provider": "vapi"}
+        ]
+        failed_usage = [
+            record for record in usage_reporter.records if record["outcome"] == "failed"
+        ]
+        assert len(failed_usage) == 1
+        assert failed_usage[0]["failure_domain"] is FailureDomain.CONNECTIVITY
+
+    asyncio.run(run_scenario())
+
+
+def test_voice_worker_channel_delivers_provider_throttled_immediately() -> None:
+    import socket as stdlib_socket
+
+    from fi.alk.harness.isolated_process import WorkerChannelClient, _serve
+    from fi.simulate.simulation.engines.livekit import (
+        PROVIDER_THROTTLED,
+        _announce_provider_throttled,
+    )
+
+    async def check_channel() -> None:
+        received: list[tuple[str, int, int]] = []
+
+        async def on_throttled(
+            provider: str, status_code: int, retry_after_s: int
+        ) -> None:
+            received.append((provider, status_code, retry_after_s))
+
+        serve = cr._call_connected_server(
+            None,
+            "s1",
+            asyncio.get_running_loop(),
+            on_provider_throttled=on_throttled,
+        )
+        assert serve is not None
+
+        parent_sock, child_sock = stdlib_socket.socketpair()
+        server_task = asyncio.create_task(_serve(parent_sock, serve))
+        client = WorkerChannelClient(child_sock.detach())
+        token = None
+        try:
+            async def send_throttle(
+                provider: str, status_code: int, retry_after_s: int
+            ) -> None:
+                await client.send(
+                    {
+                        "op": "provider_throttled",
+                        "provider": provider,
+                        "status_code": status_code,
+                        "retry_after_s": retry_after_s,
+                    }
+                )
+
+            token = PROVIDER_THROTTLED.set(send_throttle)
+            outcome = _web_bridge_start_failure(
+                VapiWebSocketError(
+                    "vapi_create_failed",
+                    429,
+                    retry_after_s=22,
+                ),
+                provider="vapi",
+            )
+            await _announce_provider_throttled(outcome)
+            assert received == [("vapi", 429, 22)]
+        finally:
+            if token is not None:
+                token.var.reset(token)
+            client.close()
+            await asyncio.wait_for(server_task, timeout=5.0)
+            parent_sock.close()
+
+    asyncio.run(check_channel())

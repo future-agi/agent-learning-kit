@@ -1653,6 +1653,34 @@ async def _announce_call(provider_call_id: str | None) -> None:
         )
 
 
+async def _announce_provider_throttled(outcome: "_CaseOutcome") -> None:
+    """Tell the hosting harness immediately when a provider returned retryable 429/503."""
+    on_throttled = PROVIDER_THROTTLED.get()
+    if on_throttled is None or outcome.failure is None or not outcome.failure.retryable:
+        return
+    details = outcome.failure.details if isinstance(outcome.failure.details, dict) else {}
+    raw_status = details.get("http_status")
+    if isinstance(raw_status, bool) or not isinstance(raw_status, int):
+        return
+    if raw_status not in PROVIDER_THROTTLE_STATUS_CODES:
+        return
+    provider = details.get("provider")
+    if not isinstance(provider, str) or not provider.strip():
+        return
+    retry_after_s = resolve_provider_retry_after_seconds(
+        status=raw_status,
+        retry_after_s=details.get("retry_after_s"),
+    )
+    if retry_after_s is None:
+        return
+    try:
+        await on_throttled(provider.strip().lower(), raw_status, retry_after_s)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "provider throttled callback failed", exc_info=redacted_exc_info(exc)
+        )
+
+
 def _announce_in_background(provider_call_id: str | None) -> asyncio.Task[None]:
     return asyncio.create_task(_announce_call(provider_call_id))
 
@@ -2569,6 +2597,7 @@ class LiveKitEngine(BaseEngine):
                     outcome = _web_bridge_start_failure(
                         exc, provider=profile.bridge_provider
                     )
+                    await _announce_provider_throttled(outcome)
                     raise _PreparationFailed
             if profile.places_outbound_call and api_client is not None:
                 try:
@@ -2710,6 +2739,7 @@ class LiveKitEngine(BaseEngine):
                         retryable=originator_retryable,
                         details=originator_details,
                     )
+                    await _announce_provider_throttled(outcome)
                     raise _PreparationFailed
             if (
                 _dispatch_ack_enabled()
@@ -4097,6 +4127,10 @@ _STOP_POLL_SECONDS = 0.25
 CALL_CONNECTED: contextvars.ContextVar[Callable[[str], Awaitable[None]] | None] = (
     contextvars.ContextVar("livekit_call_connected", default=None)
 )
+
+PROVIDER_THROTTLED: contextvars.ContextVar[
+    Callable[[str, int, int], Awaitable[None]] | None
+] = contextvars.ContextVar("livekit_provider_throttled", default=None)
 
 
 # After a person's Stop the call is sealed with what it has: teardown gets this much in all, so the transcript and the

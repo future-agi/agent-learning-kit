@@ -134,7 +134,10 @@ from .hosted_scheduler import (
     CallCancelled,
     CallOutcome,
     ProviderRateLimitedError,
+    ProviderThrottleCallback,
     call_sealed,
+    current_provider_throttle_callback,
+    notify_provider_throttled,
 )
 from .hosted_scheduler import Scenario as HostedScenario
 from .job import ExecutionMode, FailureDomain, HarnessJob, ProviderExecutionMode, job_actors_switch
@@ -524,14 +527,49 @@ def _call_connected_server(
     call_connected: Callable[[str, str], Awaitable[None]] | None,
     scenario_key: str,
     loop: asyncio.AbstractEventLoop,
+    *,
+    on_provider_throttled: ProviderThrottleCallback | None = None,
 ) -> Callable[[dict[str, Any]], dict[str, Any]] | None:
-    """Answers the call worker's word that a call was placed by telling the platform, before the call goes on."""
-    if call_connected is None:
+    """Answers the call worker's channel messages (placed call id and early provider throttle)."""
+    if call_connected is None and on_provider_throttled is None:
         return None
 
     def serve(request: dict[str, Any]) -> dict[str, Any]:
+        op = request.get("op")
+        if op == "provider_throttled" and on_provider_throttled is not None:
+            provider = request.get("provider")
+            status_code = request.get("status_code")
+            retry_after_s = request.get("retry_after_s")
+            if (
+                not isinstance(provider, str)
+                or not provider.strip()
+                or isinstance(status_code, bool)
+                or status_code not in PROVIDER_THROTTLE_STATUS_CODES
+                or isinstance(retry_after_s, bool)
+                or not isinstance(retry_after_s, int)
+            ):
+                return {}
+            sent = asyncio.run_coroutine_threadsafe(
+                on_provider_throttled(provider.strip().lower(), status_code, retry_after_s),
+                loop,
+            )
+            try:
+                sent.result(timeout=_CALL_CONNECTED_SEND_SECONDS)
+            except Exception as exc:  # noqa: BLE001 - pause stays armed on parent loop
+                logger.warning(
+                    "provider_throttled_not_sent scenario=%s provider=%s: %s",
+                    scenario_key,
+                    provider,
+                    type(exc).__name__,
+                )
+            return {}
         provider_call_id = request.get("provider_call_id")
-        if request.get("op") != "call_connected" or not isinstance(provider_call_id, str) or not provider_call_id:
+        if (
+            call_connected is None
+            or op != "call_connected"
+            or not isinstance(provider_call_id, str)
+            or not provider_call_id
+        ):
             return {}
         sent = asyncio.run_coroutine_threadsafe(call_connected(scenario_key, provider_call_id), loop)
         try:
@@ -5025,13 +5063,34 @@ class CallRunnerImpl:
         # What the person is told about how this trial's worker deadlines were held, set when the trial starts.
         deadline_notices: list[dict[str, Any]] = []
 
+        early_throttle_signaled = False
+        on_throttled = current_provider_throttle_callback()
+
+        async def forward_early_throttle(
+            provider: str, status_code: int, retry_after_s: int
+        ) -> None:
+            nonlocal early_throttle_signaled
+            early_throttle_signaled = True
+            assert on_throttled is not None
+            await on_throttled(provider, status_code, retry_after_s)  # type: ignore[arg-type]
+
         async def place() -> SimulationReport:
             if self._place_call is not None:
-                if self.stops_at_turn_boundary:
-                    return await self._place_call(
-                        spec, stop_when=lambda _messages, _persona: self._context.stop_requested()
-                    )
-                return await self._place_call(spec)
+                livekit_token = None
+                if on_throttled is not None:
+                    with contextlib.suppress(ImportError):
+                        from fi.simulate.simulation.engines.livekit import PROVIDER_THROTTLED
+
+                        livekit_token = PROVIDER_THROTTLED.set(forward_early_throttle)
+                try:
+                    if self.stops_at_turn_boundary:
+                        return await self._place_call(
+                            spec, stop_when=lambda _messages, _persona: self._context.stop_requested()
+                        )
+                    return await self._place_call(spec)
+                finally:
+                    if livekit_token is not None:
+                        livekit_token.var.reset(livekit_token)
             logger.info(
                 "voice worker dispatch scenario=%s voice_run=%s",
                 scenario.scenario_key,
@@ -5047,6 +5106,9 @@ class CallRunnerImpl:
                     self._context.call_connected,
                     scenario.scenario_key,
                     asyncio.get_running_loop(),
+                    on_provider_throttled=forward_early_throttle
+                    if on_throttled is not None
+                    else None,
                 ),
             )
             return SimulationReport.model_validate(result)
@@ -5143,6 +5205,7 @@ class CallRunnerImpl:
                 notices=deadline_notices,
                 solution=list(doc.get("solution") or []),
                 document=doc,
+                already_throttled=early_throttle_signaled,
             )
         except (CallAborted, WorldUnavailable):
             # `_translate_report`'s own typed control-flow (non-completed status, no test case,
@@ -5222,8 +5285,20 @@ class CallRunnerImpl:
         notices: Sequence[dict[str, Any]] = (),
         solution: Sequence[Any] = (),
         document: Mapping[str, Any] | None = None,
+        already_throttled: bool = False,
     ) -> CallOutcome:
         case = report.test_cases[0] if report.test_cases else None
+        if not already_throttled and case is not None:
+            early_rate_limit = _provider_rate_limit_from_failure(
+                case.failure, default_provider=self._provider
+            )
+            if early_rate_limit is not None:
+                provider_name, status_code, retry_after_s = early_rate_limit
+                await notify_provider_throttled(
+                    provider=provider_name,
+                    status_code=status_code,  # type: ignore[arg-type]
+                    retry_after_s=retry_after_s,
+                )
         took_part = (
             case.result.metadata if case is not None and case.result is not None else {}
         )

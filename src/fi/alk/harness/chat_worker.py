@@ -9,6 +9,7 @@ import logging
 import os
 import socket
 import sys
+from collections.abc import Callable
 from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
@@ -28,11 +29,22 @@ from .hosted_scheduler import (
     CallCancelled,
     CallOutcome,
     ProviderRateLimitedError,
+    ProviderThrottleCallback,
     Scenario,
     World,
+    bind_provider_throttle_callback,
     call_sealed,
+    current_provider_throttle_callback,
+    notify_provider_throttled,
 )
-from .isolated_process import IsolatedWorkerError, run_json_worker, run_worker, stop_requested
+from .isolated_process import (
+    CHANNEL_FD_ENV,
+    IsolatedWorkerError,
+    WorkerChannelClient,
+    run_json_worker,
+    run_worker,
+    stop_requested,
+)
 from .outbound import ArtifactKind
 from .privilege import IsolationMode, isolation_mode
 from .process_runtime import EnvironmentRuntime, _allowlisted_ambient_env
@@ -72,6 +84,67 @@ _CHAT_ENV = frozenset(
         "ALK_SIMULATOR_FUNDING",
     }
 )
+
+
+logger = logging.getLogger(__name__)
+_PROVIDER_THROTTLED_SEND_SECONDS = 10.0
+
+
+def _provider_throttle_server(
+    on_throttled: ProviderThrottleCallback | None,
+    loop: asyncio.AbstractEventLoop,
+) -> Callable[[dict[str, Any]], dict[str, Any]] | None:
+    if on_throttled is None:
+        return None
+
+    def serve(request: dict[str, Any]) -> dict[str, Any]:
+        if request.get("op") != "provider_throttled":
+            return {}
+        provider = request.get("provider")
+        status_code = request.get("status_code")
+        retry_after_s = request.get("retry_after_s")
+        if (
+            not isinstance(provider, str)
+            or not provider.strip()
+            or isinstance(status_code, bool)
+            or status_code not in PROVIDER_THROTTLE_STATUS_CODES
+            or isinstance(retry_after_s, bool)
+            or not isinstance(retry_after_s, int)
+        ):
+            return {}
+        sent = asyncio.run_coroutine_threadsafe(
+            on_throttled(provider.strip().lower(), status_code, retry_after_s),
+            loop,
+        )
+        try:
+            sent.result(timeout=_PROVIDER_THROTTLED_SEND_SECONDS)
+        except Exception as exc:  # noqa: BLE001 - pause stays armed on parent loop
+            logger.warning(
+                "provider_throttled_not_sent provider=%s: %s",
+                provider,
+                type(exc).__name__,
+            )
+        return {}
+
+    return serve
+
+
+def _valid_rate_limit_payload(raw: Any) -> tuple[str, int, int] | None:
+    if not isinstance(raw, dict):
+        return None
+    provider = raw.get("provider")
+    status_code = raw.get("status_code")
+    retry_after_s = raw.get("retry_after_s")
+    if (
+        isinstance(provider, str)
+        and provider.strip()
+        and not isinstance(status_code, bool)
+        and status_code in PROVIDER_THROTTLE_STATUS_CODES
+        and isinstance(retry_after_s, int)
+        and not isinstance(retry_after_s, bool)
+    ):
+        return provider.strip().lower(), status_code, retry_after_s
+    return None
 
 
 class IsolatedChatCallRunner:
@@ -139,8 +212,31 @@ class IsolatedChatCallRunner:
                 if handlers is not None:
                     handlers.close()
             raise
+        early_throttle_signaled = False
+        parent_on_throttled = current_provider_throttle_callback()
+
+        async def forward_worker_throttle(
+            provider: str, status_code: int, retry_after_s: int
+        ) -> None:
+            nonlocal early_throttle_signaled
+            early_throttle_signaled = True
+            assert parent_on_throttled is not None
+            await parent_on_throttled(provider, status_code, retry_after_s)  # type: ignore[arg-type]
+
+        throttle_server = _provider_throttle_server(
+            forward_worker_throttle if parent_on_throttled is not None else None,
+            asyncio.get_running_loop(),
+        )
         try:
             handler_fd = handlers.sock.fileno() if handlers is not None else None
+            worker_kwargs: dict[str, Any] = {
+                "environ": environ,
+                "work_directory": context.work_directory / "chat-workers",
+                "stop_requested": context.stop_requested,
+                "pass_fds": (handler_fd,) if handler_fd is not None else (),
+            }
+            if throttle_server is not None:
+                worker_kwargs["serve"] = throttle_server
             result = await run_json_worker(
                 "fi.alk.harness.chat_worker",
                 {
@@ -164,10 +260,7 @@ class IsolatedChatCallRunner:
                     "scenario_id": scenario.scenario_id,
                     "start": self._records.start_of(id(runtime)),
                 },
-                environ=environ,
-                work_directory=context.work_directory / "chat-workers",
-                stop_requested=context.stop_requested,
-                pass_fds=(handler_fd,) if handler_fd is not None else (),
+                **worker_kwargs,
             )
         except IsolatedWorkerError:
             if not context.stop_requested():
@@ -180,6 +273,15 @@ class IsolatedChatCallRunner:
                 handlers.close()
         # The worker sealed the call: what follows delivers it, and a stop no longer cuts that.
         call_sealed()
+        if "error" in result and not early_throttle_signaled:
+            fallback_rate_limit = _valid_rate_limit_payload(result.get("rate_limit"))
+            if fallback_rate_limit is not None:
+                provider_name, status_code, retry_after_s = fallback_rate_limit
+                await notify_provider_throttled(
+                    provider=provider_name,
+                    status_code=status_code,  # type: ignore[arg-type]
+                    retry_after_s=retry_after_s,
+                )
         await _record_worker_usage(context.usage_reporter, result.get("usage") or [], funding)
         artifact_ids = {}
         artifacts = list(result.get("artifacts", []))
@@ -210,19 +312,14 @@ class IsolatedChatCallRunner:
             # The worker sealed the call the person stopped: what it kept goes with the stop.
             raise CallCancelled(partial=outcome)
         if "error" in result:
-            rate_limit = result.get("rate_limit")
-            if (
-                isinstance(rate_limit, dict)
-                and isinstance(rate_limit.get("provider"), str)
-                and rate_limit.get("status_code") in PROVIDER_THROTTLE_STATUS_CODES
-                and isinstance(rate_limit.get("retry_after_s"), int)
-                and not isinstance(rate_limit.get("retry_after_s"), bool)
-            ):
+            rate_limit = _valid_rate_limit_payload(result.get("rate_limit"))
+            if rate_limit is not None:
+                provider_name, status_code, retry_after_s = rate_limit
                 raise ProviderRateLimitedError(
                     f"chat_worker_failed: {result['error']}",
-                    provider=rate_limit["provider"],
-                    status_code=rate_limit["status_code"],
-                    retry_after_s=rate_limit["retry_after_s"],
+                    provider=provider_name,
+                    status_code=status_code,  # type: ignore[arg-type]
+                    retry_after_s=retry_after_s,
                     partial=outcome,
                 )
             raise CallAborted(
@@ -321,6 +418,27 @@ async def main() -> None:
     payload = json.load(sys.stdin)
     collector = _ArtifactCollector()
     usage = _UsageCollector()
+    channel_client: WorkerChannelClient | None = None
+    throttle_token = None
+    if channel_fd := os.environ.get(CHANNEL_FD_ENV):
+        channel_client = WorkerChannelClient(int(channel_fd))
+
+        async def announce_throttled(
+            provider: str, status_code: int, retry_after_s: int
+        ) -> None:
+            try:
+                await channel_client.send(
+                    {
+                        "op": "provider_throttled",
+                        "provider": provider,
+                        "status_code": status_code,
+                        "retry_after_s": retry_after_s,
+                    }
+                )
+            except Exception as exc:  # noqa: BLE001 - best-effort early signal
+                logger.warning("chat_worker_throttle_channel_failed: %s", type(exc).__name__)
+
+        throttle_token = bind_provider_throttle_callback(announce_throttled)
     try:
         isolated = payload.get("process_isolation") == IsolationMode.PER_USER.value
         native = (
@@ -400,6 +518,11 @@ async def main() -> None:
         result = {"error": USER_CANCELED, "error_code": USER_CANCELED}
     except Exception as exc:  # noqa: BLE001 - return a secret-safe worker failure
         result = {"error": type(exc).__name__}
+    finally:
+        if throttle_token is not None:
+            throttle_token.var.reset(throttle_token)
+        if channel_client is not None:
+            channel_client.close()
     result["usage"] = usage.records
     fd = os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "w") as stream:
