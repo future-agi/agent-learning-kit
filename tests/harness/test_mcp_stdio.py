@@ -428,6 +428,18 @@ def test_a_setting_only_the_stdio_server_reads_is_not_asked_of_the_agent(tmp_pat
     assert json.loads(process.environment[STDIO_PLAN_ENV])["servers"] == {"bank": {"lock_card": "lock_card"}}
 
 
+def test_a_browser_only_agent_still_needs_its_stdio_servers_setting(tmp_path):
+    # A browser-only agent gets no stand-in, so the server its .mcp.json starts is real and needs its settings.
+    from fi.alk.harness.releases import SITE_SERVER, _code_agent_process
+
+    source, code_agent = _reads_setting(tmp_path)
+    with pytest.raises(ReleaseError) as refused:
+        _code_agent_process(source, _job(), code_agent, [], browser_only=True, depends_on=[SITE_SERVER])
+    assert refused.value.code == "compose_agent_unplanned"
+    assert "target_runtime_configuration_missing" in refused.value.detail
+    assert "BANK_API_URL" in refused.value.detail
+
+
 def test_a_setting_the_agents_own_code_also_reads_is_still_asked_for(tmp_path):
     from fi.alk.harness.releases import _code_agent_process
 

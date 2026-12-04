@@ -43,7 +43,7 @@ import tempfile
 import threading
 import time
 import uuid
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -56,6 +56,7 @@ from .egress_proxy import (
     _tunnel_seconds,
     entry_admits,
 )
+from .releases import SITE_KEY_HEADER, ReleaseError, validate_site_host
 from .world_door import ActionLog
 
 logger = logging.getLogger(__name__)
@@ -81,6 +82,7 @@ _QUIET_FEATURES = (
     "CaptivePortalDetection",
     "CertificateTransparencyComponentUpdater",
     "DialMediaRouteProvider",
+    "HttpsUpgrades",
     "InterestFeedContentSuggestions",
     "LensOverlay",
     "MediaRouter",
@@ -204,9 +206,51 @@ def _resolve(host: str) -> list[str]:
     return addresses
 
 
+def _normalize_host(host: str) -> str:
+    return host.strip().strip("[]").lower().rstrip(".")
+
+
 def _housekeeping(host: str) -> bool:
-    name = host.strip().strip("[]").lower().rstrip(".")
+    name = _normalize_host(host)
     return name == HOUSEKEEPING_HOST or name.endswith("." + HOUSEKEEPING_HOST)
+
+
+def _validate_routes(
+    routes: Mapping[str, tuple[int, str]] | None,
+) -> dict[str, tuple[int, str]]:
+    """Validate simulated-site proxy routes: reserved-TLD host -> (loopback port, ASCII site key)."""
+    if not routes:
+        return {}
+    validated: dict[str, tuple[int, str]] = {}
+    for raw_host, target in routes.items():
+        try:
+            host = validate_site_host(raw_host)
+        except ReleaseError as exc:
+            raise ValueError(str(exc)) from exc
+        if not isinstance(target, tuple) or len(target) != 2:
+            raise ValueError(
+                f"simulated site route for {host!r} must be a (port, site_key) tuple"
+            )
+        port, site_key = target
+        if (
+            not isinstance(port, int)
+            or isinstance(port, bool)
+            or not 1 <= port <= 65535
+        ):
+            raise ValueError(
+                f"simulated site route for {host!r} has invalid port {port!r}"
+            )
+        if (
+            not isinstance(site_key, str)
+            or not site_key
+            or any(ord(ch) < 0x21 or ord(ch) > 0x7E for ch in site_key)
+        ):
+            raise ValueError(f"simulated site route for {host!r} has invalid site key")
+        existing = validated.get(host)
+        if existing is not None and existing != (port, site_key):
+            raise ValueError(f"conflicting simulated site routes for {host!r}")
+        validated[host] = (port, site_key)
+    return validated
 
 
 def _leads_back(address: str) -> bool:
@@ -234,23 +278,62 @@ class BrowserProxy(EgressProxy):
         sites: Iterable[str],
         log: ActionLog | None,
         *,
+        routes: Mapping[str, tuple[int, str]] | None = None,
         running: Callable[[], bool] = lambda: True,
         used: Callable[[], None] = lambda: None,
         connect: Callable[[str, int], socket.socket] | None = None,
         resolve: Callable[[str], list[str]] = _resolve,
     ) -> None:
+        self._routes: dict[str, tuple[int, str]] = _validate_routes(routes)
         self._running = running
         self._used = used
         self._connect = connect
         self._resolve = resolve
         super().__init__(sites, log)
 
+    def set_routes(self, routes: Mapping[str, tuple[int, str]] | None) -> None:
+        """Atomically validate and replace simulated-site routes (e.g. after per-lease SITE_KEY rotation)."""
+        self._routes = _validate_routes(routes)
+
+    def _route_for(self, host: str) -> tuple[int, str] | None:
+        return self._routes.get(_normalize_host(host))
+
     def allows(self, host: str) -> bool:
         # Read as the sandbox firewall reads each entry, never wider: a host this let through and the firewall
-        # dropped would be in no blocked list. Loopback is never a site.
-        return any(entry_admits(site, host) for site in self.allowed)
+        # dropped would be in no blocked list. Loopback is never a site; validated simulated sites route locally.
+        return self._route_for(host) is not None or any(
+            entry_admits(site, host) for site in self.allowed
+        )
 
-    def open(self, host: str, port: int) -> socket.socket:
+    def allows_connect(self, host: str) -> bool:
+        # Simulated sites are http-only in v1; refuse CONNECT tunnels so traffic never leaks to DNS or TLS.
+        if self._route_for(host) is not None:
+            if self._running() and not _housekeeping(host):
+                self._used()
+            return False
+        return self.allows(host)
+
+    def stripped_request_headers(self) -> tuple[str, ...]:
+        # Strip any client-supplied site key on every host so it can never spoof or leak externally.
+        return (SITE_KEY_HEADER,)
+
+    def request_headers(self, host: str) -> dict[str, str]:
+        route = self._route_for(host)
+        if route is None or not self._running():
+            return {}
+        return {SITE_KEY_HEADER: route[1]}
+
+    def _open_route(self, host: str, route: tuple[int, str]) -> socket.socket:
+        if not self._running():
+            raise RefusedAddress(f"{host} is unavailable while the browser is stopped")
+        if not _housekeeping(host):
+            self._used()
+        route_port, _ = route
+        return socket.create_connection(
+            ("127.0.0.1", route_port), timeout=_CONNECT_SECONDS
+        )
+
+    def _open_non_routed(self, host: str, port: int) -> socket.socket:
         if self._running() and not _housekeeping(host):
             self._used()
         if self._connect is not None:
@@ -277,6 +360,19 @@ class BrowserProxy(EgressProxy):
         raise failed or OSError(
             f"{host} could not be reached in {_CONNECT_SECONDS} seconds"
         )
+
+    def open(self, host: str, port: int) -> socket.socket:
+        route = self._route_for(host)
+        if route is not None:
+            return self._open_route(host, route)
+        return self._open_non_routed(host, port)
+
+    def open_http(self, host: str, port: int) -> tuple[socket.socket, dict[str, str]]:
+        # Snapshot the route once so the injected key always pairs with the exact loopback socket it opens.
+        route = self._route_for(host)
+        if route is not None:
+            return self._open_route(host, route), {SITE_KEY_HEADER: route[1]}
+        return self._open_non_routed(host, port), {}
 
     def refuse(self, host: str, method: str) -> None:
         if _housekeeping(host) or not self._running():
@@ -474,6 +570,7 @@ class KitBrowser:
         state_path: Path,
         launch: Callable[[list[str], Path, dict[str, str], Path], Any],
         stop: Callable[[Any], None],
+        routes: Mapping[str, tuple[int, str]] | None = None,
         prepare: Callable[[Path], None] = lambda path: None,
         connect: Callable[[str, int], socket.socket] | None = None,
         retain_log: Callable[[Path], None] | None = None,
@@ -485,6 +582,7 @@ class KitBrowser:
             self.proxy = BrowserProxy(
                 sites,
                 log,
+                routes=routes,
                 running=self.relay.running,
                 used=self.relay.used,
                 connect=connect,
@@ -501,6 +599,10 @@ class KitBrowser:
 
     def environment(self) -> dict[str, str]:
         return {BROWSER_CDP_URL_ENV: self.relay.url}
+
+    def set_routes(self, routes: Mapping[str, tuple[int, str]] | None) -> None:
+        """Update simulated-site routes on this browser's proxy (never exposing SITE_KEY in env)."""
+        self.proxy.set_routes(routes)
 
     def metadata(self) -> dict[str, str]:
         return {"state": "started", "state_path": str(self.relay.state_path)}
