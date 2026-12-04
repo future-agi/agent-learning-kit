@@ -49,6 +49,15 @@ from pydantic import (
 from .bindings import AgentTool, ToolBinding, binding_problems
 from .bundle import _safe_relative
 from .bundle_v2 import BundleFileV2, _canonical_json
+from .mcp_stdio_plan import (
+    MCP_CONFIG_FILE,
+    STDIO_PLAN_ENV,
+    WORLD_MCP_URL_ENV,
+    StdioPlan,
+    config_folders,
+    plan_stdio_servers,
+    server_only_environment,
+)
 
 ENVIRONMENT_RELEASE_SCHEMA = "futureagi.environment-release.v1"
 SUITE_RELEASE_SCHEMA = "futureagi.suite-release.v1"
@@ -2437,6 +2446,62 @@ def _copy_site_assets(world_root: Path, server: Path) -> None:
 CODE_AGENT = "code_agent"  # the job metadata key of a declared agent the run starts from its source
 
 
+def _code_agent_stdio_plan(
+    source: Path,
+    control: Any,
+    agent_tools: Sequence[str],
+    bound: list[dict[str, str]],
+    language: str,
+) -> StdioPlan | None:
+    """The stdio tool servers of a Python code agent's `.mcp.json`, in the folder its start runs in, and which of
+    its tools each serves; None when it has none."""
+    if not _is_python(language):
+        return None
+    root = (source / control.working_directory).resolve()
+    start = _code_agent_start(source, control)
+    if start is None:
+        return None
+    relative = start.relative_to(root) / MCP_CONFIG_FILE
+    return plan_stdio_servers(
+        start, agent_tools, bound, config_path=relative.as_posix()
+    )
+
+
+def _is_python(language: str) -> bool:
+    return str(language or "python").strip().lower() in {"", "python", "py"}
+
+
+def _code_agent_start(source: Path, control: Any) -> Path | None:
+    """The folder a code agent's start runs in, inside its build tree."""
+    from .bundle_author_v2 import _unwrapped_start
+
+    _, folder = _unwrapped_start(list(control.run_command))
+    root = (source / control.working_directory).resolve()
+    start = (root / folder).resolve()
+    return start if start.is_relative_to(root) else None
+
+
+def _stdio_server_settings(source: Path, runtime: Mapping[str, Any], language: str) -> set[str]:
+    """The required settings that only some stdio server in the source reads (`server_only_environment`). The
+    plan is made without them; once the agent's start is known, `_code_agent_process` checks that the server
+    reading each one is in the `.mcp.json` the world swaps."""
+    if not _is_python(language):
+        return set()
+    required = runtime.get("required_environment") or {}
+    names = {
+        str(name)
+        for values in (required.values() if isinstance(required, Mapping) else ())
+        for name in (values or ())
+    }
+    if not names:
+        return set()
+    root = source.resolve()
+    found: set[str] = set()
+    for folder in config_folders(root):
+        found |= server_only_environment(folder, names, root=root)
+    return found
+
+
 def _code_agent_process(
     source: Path,
     job: Any,
@@ -2471,29 +2536,58 @@ def _code_agent_process(
         )
     entrypoints = list(code_agent.get("tool_entrypoints") or [])
     language = str(runtime.get("language") or "python")
-    try:
-        plan = resolve_environment_plan(
-            source,
-            job,
-            contract_modality="chat",
-            contract_interface_kind=str(
-                (runtime.get("interface") or {}).get("kind") or ""
-            ),
-            contract_runtime=dict(runtime),
-            runtime_dependencies=code_agent.get("runtime_dependencies"),
-            tool_entrypoints=entrypoints,
-            dependencies=code_agent.get("dependencies"),
+    required = dict(runtime.get("required_environment") or {})
+
+    def planned(excluded: set[str]) -> Any:
+        contract_runtime = dict(runtime)
+        if excluded:
+            contract_runtime["required_environment"] = {
+                process: [name for name in names if name not in excluded]
+                for process, names in required.items()
+            }
+        try:
+            plan = resolve_environment_plan(
+                source,
+                job,
+                contract_modality="chat",
+                contract_interface_kind=str(
+                    (runtime.get("interface") or {}).get("kind") or ""
+                ),
+                contract_runtime=contract_runtime,
+                runtime_dependencies=code_agent.get("runtime_dependencies"),
+                tool_entrypoints=entrypoints,
+                dependencies=code_agent.get("dependencies"),
+            )
+        except BundleAuthorError as exc:
+            raise ReleaseError("compose_agent_unplanned", str(exc)) from exc
+        control = next(
+            (process for process in plan.processes if process.name == plan.control_service),
+            None,
         )
-    except BundleAuthorError as exc:
-        raise ReleaseError("compose_agent_unplanned", str(exc)) from exc
-    control = next(
-        (process for process in plan.processes if process.name == plan.control_service),
-        None,
+        if control is None:
+            raise ReleaseError(
+                "compose_agent_unplanned", "the agent's code has no process that answers it"
+            )
+        return plan, control
+
+    # A setting only a stdio server reads (its API address, say) is never read in a world: the
+    # server is swapped for the stand-in, so it is not asked of the agent. Which `.mcp.json` the
+    # agent starts with is known only once its process is planned; a setting read by a server in
+    # another one is asked for again, and the plan's own check decides it. A browser-only agent
+    # gets no stand-in, so any server it starts is real and keeps its settings.
+    server_settings = (
+        set() if browser_only else _stdio_server_settings(source, runtime, language)
     )
-    if control is None:
-        raise ReleaseError(
-            "compose_agent_unplanned", "the agent's code has no process that answers it"
+    plan, control = planned(server_settings)
+    if server_settings:
+        start = _code_agent_start(source, control)
+        swapped = (
+            server_only_environment(start, server_settings, root=source.resolve())
+            if start is not None
+            else set()
         )
+        if swapped != server_settings:
+            plan, control = planned(swapped)
     if extra := sorted(set(control.depends_on) - {"world-db"}):
         raise ReleaseError(
             "compose_agent_unplanned",
@@ -2510,53 +2604,79 @@ def _code_agent_process(
         )
     else:
         bound = in_process_door_bindings(entrypoints, language)
-        if not bound:
+        # Tools served by a stdio server the agent's `.mcp.json` starts: the server is swapped for
+        # the world's stand-in at spawn (`mcp_stdio_plan`), so the door is not put in front of them.
+        stdio = _code_agent_stdio_plan(source, control, agent_tools, bound, language)
+        if stdio is not None and stdio.unreadable:
+            # Its servers can't be read, so they can't be swapped for the stand-in, and the agent
+            # would start them for real.
+            raise ReleaseError(
+                "compose_agent_tools_unbound",
+                f"the agent's MCP server file can't be read, so the servers it starts can't be "
+                f"routed to the world: {stdio.unreadable}",
+            )
+        if stdio is not None:
+            bound = [item for item in bound if item["name"] not in stdio.moved]
+        stdio_tools = stdio.tools if stdio is not None else set()
+        if not bound and not stdio_tools:
             raise ReleaseError(
                 "compose_agent_tools_unbound",
                 "none of the agent's tools runs in its own process, so none can be routed to the world",
             )
-        if unrouted := sorted(set(agent_tools) - {item["name"] for item in bound}):
+        if unrouted := sorted(
+            set(agent_tools) - {item["name"] for item in bound} - stdio_tools
+        ):
             raise ReleaseError(
                 "compose_agent_tools_unbound",
                 "these tools of the agent can't be routed to the world, so they would run their own "
                 f"code against your systems: {', '.join(unrouted)}",
             )
-        run_command = run_bound_script_as_module(
-            control.run_command, bound, control.environment
-        )
-        # Only a start compose reads to the end is run: a module started by its file
-        # path runs as `__main__`, out of the door's reach, and a start it can't read may
-        # do that or keep the door's hook from loading. The files it loads are compared
-        # with the bound modules' files in the source, so a bound module's file imported
-        # under another name is refused too.
-        refusal = route_start_refusal(
-            run_command,
-            bound,
-            control.environment,
-            source=source,
-            working_directory=control.working_directory,
-            subfolder=getattr(getattr(job, "source", None), "subfolder", None),
-        )
-        if refusal:
-            names = ", ".join(sorted(item["name"] for item in bound))
-            raise ReleaseError(
-                "compose_agent_tools_unbound",
-                "these tools of the agent can't be routed to the world, because "
-                f"{refusal}, so they would run their own code against your systems: "
-                f"{names}. Start the agent with {ROUTE_START_FORMS}",
+        environment = dict(control.environment)
+        run_command = list(control.run_command)
+        if bound:
+            run_command = run_bound_script_as_module(
+                control.run_command, bound, control.environment
             )
-        environment = {
-            **control.environment,
-            "ALK_WORLD_DOOR_URL": f"{{{{{WORLD_MCP_CAPABILITY.upper()}_URL}}}}",
-            "ALK_WORLD_DOOR_ROUTE": "mcp",
-            "ALK_WORLD_DOOR_BINDINGS": json.dumps(bound, sort_keys=True),
-            # The door writes this once it is in place; the runner waits for it before
-            # the first turn.
-            "ALK_WORLD_DOOR_MARK": "{{WORLD_DIR}}/world-door.installed",
-        }
-        framework = str(code_agent.get("framework") or "").strip()
-        if framework:
-            environment["ALK_WORLD_DOOR_FRAMEWORK"] = framework
+            # Only a start compose reads to the end is run: a module started by its file
+            # path runs as `__main__`, out of the door's reach, and a start it can't read may
+            # do that or keep the door's hook from loading. The files it loads are compared
+            # with the bound modules' files in the source, so a bound module's file imported
+            # under another name is refused too.
+            refusal = route_start_refusal(
+                run_command,
+                bound,
+                control.environment,
+                source=source,
+                working_directory=control.working_directory,
+                subfolder=getattr(getattr(job, "source", None), "subfolder", None),
+            )
+            if refusal:
+                names = ", ".join(sorted(item["name"] for item in bound))
+                raise ReleaseError(
+                    "compose_agent_tools_unbound",
+                    "these tools of the agent can't be routed to the world, because "
+                    f"{refusal}, so they would run their own code against your systems: "
+                    f"{names}. Start the agent with {ROUTE_START_FORMS}",
+                )
+            environment.update(
+                {
+                    "ALK_WORLD_DOOR_URL": f"{{{{{WORLD_MCP_CAPABILITY.upper()}_URL}}}}",
+                    "ALK_WORLD_DOOR_ROUTE": "mcp",
+                    "ALK_WORLD_DOOR_BINDINGS": json.dumps(bound, sort_keys=True),
+                    # The door writes this once it is in place; the runner waits for it before
+                    # the first turn.
+                    "ALK_WORLD_DOOR_MARK": "{{WORLD_DIR}}/world-door.installed",
+                }
+            )
+            framework = str(code_agent.get("framework") or "").strip()
+            if framework:
+                environment["ALK_WORLD_DOOR_FRAMEWORK"] = framework
+        # Every stdio server in the file is swapped, including one none of the declared tools is
+        # on (a third-party server, say): it lists nothing and answers every call as not served,
+        # so the agent never starts a real server in the world.
+        if stdio is not None:
+            environment[STDIO_PLAN_ENV] = stdio.as_environment()
+            environment[WORLD_MCP_URL_ENV] = f"{{{{{WORLD_MCP_CAPABILITY.upper()}_URL}}}}"
         control = control.model_copy(
             update={
                 "environment": environment,
