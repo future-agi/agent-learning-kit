@@ -463,6 +463,7 @@ def test_a_setting_named_in_a_server_entrys_own_env_counts_as_the_servers(tmp_pa
         ("config.yaml", "bank:\n  url: ${BANK_API_URL}\n"),
         (".env.example", "BANK_API_URL=https://bank.example\n"),
         ("start.sh", 'exec python app.py --bank "$BANK_API_URL"\n'),
+        (".agent/config.yaml", "bank_url: ${BANK_API_URL}\n"),
     ],
 )
 def test_a_setting_any_other_file_names_is_still_asked_for(tmp_path, path, text):
@@ -481,6 +482,16 @@ def test_a_readme_listing_a_servers_setting_does_not_make_the_agent_need_it(tmp_
 
     source, code_agent = _reads_setting(tmp_path)
     (source / "README.md").write_text("Settings: `BANK_API_URL`.\n", encoding="utf-8")
+    _code_agent_process(source, _job(), code_agent, ["lock_card"])
+
+
+def test_a_setting_named_only_in_version_control_or_a_dependency_folder_is_not_asked_of_the_agent(tmp_path):
+    from fi.alk.harness.releases import _code_agent_process
+
+    source, code_agent = _reads_setting(tmp_path)
+    for path in (".git/COMMIT_EDITMSG", ".venv/lib/settings.py", "node_modules/pkg/index.js"):
+        (source / path).parent.mkdir(parents=True, exist_ok=True)
+        (source / path).write_text('x = "BANK_API_URL"\n', encoding="utf-8")
     _code_agent_process(source, _job(), code_agent, ["lock_card"])
 
 

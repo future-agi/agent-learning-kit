@@ -121,17 +121,23 @@ def imported_by_agent(folder: Path, module: str) -> bool:
     return False
 
 
+# Folders no process of the agent reads its settings from: version control, installed dependencies, caches.
+_NOT_SOURCE_FOLDERS = _SKIPPED_FOLDERS | {
+    ".git", ".hg", ".svn", ".venv", ".tox", ".nox", ".mypy_cache", ".pytest_cache", ".ruff_cache", ".cache",
+    "dist-packages",
+}
 # Prose: a README listing a server's settings doesn't read them.
 _DOCUMENT_SUFFIXES = {".md", ".markdown", ".rst", ".adoc", ".txt"}
 
 
 def _source_files(root: Path) -> Iterable[Path]:
-    """Every file under `root` a process could read a setting from: all but documents and `.mcp.json` files, hidden
-    and dependency folders aside."""
+    """Every file under `root` a process could read a setting from: all but documents and `.mcp.json` files, version
+    control, dependency and cache folders aside. Other hidden folders (`.agent/`, `.config/`) count: an agent's
+    settings file may live there."""
     for path in root.rglob("*"):
         if not path.is_file() or path.name == MCP_CONFIG_FILE or path.suffix.lower() in _DOCUMENT_SUFFIXES:
             continue
-        if any(part.startswith(".") or part in _SKIPPED_FOLDERS for part in path.relative_to(root).parts[:-1]):
+        if any(part in _NOT_SOURCE_FOLDERS for part in path.relative_to(root).parts[:-1]):
             continue
         yield path
 
