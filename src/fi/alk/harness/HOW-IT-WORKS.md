@@ -207,20 +207,27 @@ address. The refusal itself is in the blocked list. The record holds against the
 not against a client holding the DevTools address: such a client can do whatever DevTools can,
 so the record says what the browser did, never that nothing else touched it.
 
-The record is the world's, never the agent's tool calls: it lives in the trial's `world_state`
-file, apart from the action log, and the sealed world record carries its counts only. There the
-agent's `blocked` list has the browser's refusals split by the record into navigations and page
-requests, counted for each host (`what: navigation` or `page_request`); their addresses are in the
-file. Where the browser's refusals could not be read, the agent's entry holds none of them and says
-`browser_blocked_unreadable`; where their file reached its cap, it says `browser_blocked_truncated`. For a host the record saw, its count stands in for the proxy's, which counts each of the
-browser's retries; a host only the proxy refused (a worker's request, a tab watched late) stays as
-the proxy counted it. A world
-with a door adds it to the end state it stores; a world with no door still stores the file, under
-`futureagi.browser-world-state.v1`, saying the world's records were not recorded (`not_held`)
-rather than carrying empty tables. Where a door stood but the world's end could not be read, the
-same file holds the door's action log and says only the tables are missing. The sealed record names the
-world's end state under `end_state_artifact` only when the file holds the world's tables; a file
-holding the browser's record without them is named under `browser_state_artifact`. With no client
+The record is the world's, never the agent's tool calls: every trial of a world with a browser stores
+it in a `world_state` file of its own, under `futureagi.browser-world-state.v1`, named in the sealed
+record as `browser_state_artifact`; the sealed record, and the end state of a world with a door, carry
+its counts only. The file holds no tables and no action log, and its `why` says where they are:
+`no_world_door` (the world was not recorded: `recorded: false`, `not_held`), `world_end_unreadable`
+(a door stood but the world's end could not be read: `not_held`), or `world_end_in_end_state` (they
+are in the end state, named `end_state_artifact`). The log of a world whose end could not be read is
+not kept. In the file the agent's `blocked` list has the browser's refusals split by the record into
+a row for each page tried and the requests pages made, counted for each host (`what: navigation` or
+`page_request`); the addresses are in the record's own lists, never copied. In the sealed record each
+host is counted. Where the browser's refusals could not be read, the agent's entry holds none of them
+and says `browser_blocked_unreadable`; where their file reached its cap, it says
+`browser_blocked_truncated`. For a host the record saw, its count stands in for the proxy's, which
+counts each of the browser's retries; a host only the proxy refused (a worker's request, a tab watched
+late) stays as the proxy counted it. The file is bounded at 4 MiB written (`BROWSER_FILE_BYTES`, the
+platform's cap for it): each list has a share of it and keeps rows from its start while they fit,
+which the fullest record the caps allow in plain ASCII always does. Rows past a list's share are not
+stored; they are counted under `left_out` (`blocked_left_out` for the blocked list, which then ends
+with a `truncated` entry) and the record says `truncated`. The sealed record's counts stay counts of
+what happened. A refused page request's host and a blocked row's host are kept to 253 characters,
+its other names to 80; two hosts cut alike are counted together. With no client
 attached the record says `not_used`, never an empty list, and a refusal list that could not be read says so. The
 record reaches disk when a client attaches or leaves, at the seal and when the recorder stops
 reading, not row by row: a seal not answered within 5 seconds is read as last written, says

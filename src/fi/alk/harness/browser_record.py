@@ -54,6 +54,9 @@ SHOTS = 20
 SHOT_BYTES = 8 * 1024 * 1024
 _SHOT = {"format": "jpeg", "quality": 60}
 _TEXT = 200
+# A host is kept to the length a host name can have; a blocked row's other names to a target field's.
+_HOST = 253
+_FIELD = 80
 _SAME_ATTEMPT_SECONDS = 2.0
 _ACTIONS = frozenset({"click", "typing"})
 _TARGET_FIELDS = ("tag", "role", "label", "text")
@@ -385,8 +388,10 @@ class BrowserRecord:
                 # Its refusal page is shown in the tab, whoever asked for it.
                 self._refused_hosts.setdefault(tab, set()).add(host)
             if not (document and main_frame) or by_page:
-                if host in self._page_requests or len(self._page_requests) < self.cap:
-                    self._page_requests[host] = self._page_requests.get(host, 0) + 1
+                # Kept as a host is: two hosts that share their first 253 characters are counted together.
+                key = host[:_HOST]
+                if key in self._page_requests or len(self._page_requests) < self.cap:
+                    self._page_requests[key] = self._page_requests.get(key, 0) + 1
                 else:
                     self._truncated = True
                 return
@@ -1011,8 +1016,8 @@ def sealed_record(record_path: Path, *, timeout: float = 5.0) -> dict[str, Any] 
 def split_blocked(
     blocked: list[dict[str, Any]], record: dict[str, Any] | None
 ) -> list[dict[str, Any]]:
-    """The trial's blocked list with the browser's refusals split in two: each page the agent tried to open, whole,
-    and the requests pages made, counted for each host. For a host the record saw, its count stands in for the
+    """The trial's blocked list with the browser's refusals split in two: a row for each page the agent tried to open,
+    its address left in the record, and the requests pages made, counted for each host. For a host the record saw, its count stands in for the
     proxy's, which counts each of the browser's own retries. The proxy is the record of what was refused, so a host it
     refused that the record never saw stays as the proxy counted it; with no record its counts stand."""
     if not isinstance(record, dict):
@@ -1048,7 +1053,6 @@ def split_blocked(
                     "host": host,
                     "via": "browser",
                     "what": "navigation",
-                    "url": one["url"],
                     "at": one.get("at"),
                 }
             )
@@ -1285,8 +1289,48 @@ def browser_shots_dir(runtime: Any) -> Path:
 BROWSER_STATE_SCHEMA = "futureagi.browser-world-state.v1"
 # Where the sealed record names a world_state file holding the browser's record but not the world's tables.
 BROWSER_STATE_KEY = "browser_state_artifact"
+# Why a trial's browser file holds no tables, one of a fixed list: no door stood; a door stood and the world's end
+# could not be read; the world's end was read and its tables and log are in its end state.
 NO_WORLD_DOOR = "no_world_door"
 WORLD_END_UNREADABLE = "world_end_unreadable"
+WORLD_END_IN_END_STATE = "world_end_in_end_state"
+BROWSER_STATE_WHYS = (NO_WORLD_DOOR, WORLD_END_UNREADABLE, WORLD_END_IN_END_STATE)
+_HELD: dict[str, dict[str, Any]] = {
+    NO_WORLD_DOOR: {"recorded": False, "not_held": ["tables", "action_log"]},
+    WORLD_END_UNREADABLE: {"not_held": ["tables", "action_log"]},
+    WORLD_END_IN_END_STATE: {"in_end_state": ["tables", "action_log"]},
+}
+
+# The browser file's bound in written bytes, and the platform's cap for it. Each list in the file has a share: it keeps
+# rows from its start while their written size fits, and counts the rest. One list filling up takes no room from
+# another. The shares hold the fullest record the caps above allow, written in plain ASCII.
+BROWSER_FILE_BYTES = 4 * 1024 * 1024
+BROWSER_FILE_SHARES: dict[str, int] = {
+    "rows": 1408 * 1024,
+    "blocked_navigations": 1088 * 1024,
+    "blocked_page_requests": 192 * 1024,
+    "screenshots": 64 * 1024,
+    "blocked": 640 * 1024,
+}
+# The rest of the file: its schema and why, the record's flags (`why_incomplete` cut to 200 characters), the counts
+# of what was left out, and the lists' names.
+BROWSER_FILE_FIXED_BYTES = 64 * 1024
+_RECORD_LISTS = (
+    "rows",
+    "blocked_navigations",
+    "blocked_page_requests",
+    "screenshots",
+)
+_RECORD_FLAGS = (
+    "state",
+    "complete",
+    "truncated",
+    "screenshots_capped",
+    "why_incomplete",
+    "typed_text",
+)
+# The mark a blocked list ends with when rows were left out of it, the one the platform reads.
+_CUT_MARK = {"truncated": True}
 
 
 def browser_counts(evidence: dict[str, Any]) -> dict[str, Any]:
@@ -1335,16 +1379,77 @@ def _level_typing(evidence: dict[str, Any], adapter: Any) -> dict[str, Any]:
     return {**evidence, "rows": kept, "typed_text": TYPED_TEXT_NOT_KEPT_AT_LEVEL}
 
 
+def _written(value: Any) -> int:
+    """Bytes ``value`` takes in the file, written as the file is."""
+    return len(json.dumps(value, sort_keys=True, default=str))
+
+
+def _within(rows: list[Any], share: int) -> tuple[list[Any], int]:
+    """The rows from a list's start whose written size, with its brackets and separators, fits ``share`` bytes, and
+    how many after them are left out."""
+    used = 2
+    for kept, row in enumerate(rows):
+        used += _written(row) + 2
+        if used > share:
+            return rows[:kept], len(rows) - kept
+    return list(rows), 0
+
+
+def _limited(value: Any, limit: int = _FIELD) -> Any:
+    """A value with a limit on its length: a string is cut, a number or flag kept, anything else written and cut."""
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    return (value if isinstance(value, str) else str(value))[:limit]
+
+
+def _file_blocked_row(row: Any) -> Any:
+    if not isinstance(row, dict):
+        return _limited(row)
+    return {
+        key: _limited(value, _HOST if key == "host" else _FIELD)
+        for key, value in row.items()
+    }
+
+
 def browser_file_body(
     evidence: dict[str, Any], blocked: list[dict[str, Any]] | None, *, adapter: Any
 ) -> dict[str, Any]:
     """The browser's part of the trial's world_state file: its record as the run's level keeps it, and the trial's
-    blocked list split by it, or that the list could not be read."""
-    body: dict[str, Any] = {"browser": _level_typing(evidence, adapter)}
+    blocked list split by it, or that the list could not be read. Each list keeps rows from its start while their
+    written size fits its share of ``BROWSER_FILE_BYTES``; how many it left out is counted (``left_out``, and
+    ``blocked_left_out`` beside the blocked list's mark), and the record says ``truncated``."""
+    record = _level_typing(evidence, adapter)
+    browser: dict[str, Any] = {
+        key: _limited(record[key], _TEXT) for key in _RECORD_FLAGS if key in record
+    }
+    left_out: dict[str, int] = {}
+    for key in _RECORD_LISTS:
+        if key not in record:
+            continue
+        rows = record[key] if isinstance(record[key], list) else []
+        browser[key], left = _within(rows, BROWSER_FILE_SHARES[key])
+        if left:
+            left_out[key] = left
+    if left_out:
+        browser["left_out"] = left_out
+        browser["truncated"] = True
+    body: dict[str, Any] = {"browser": browser}
     if blocked is None:
         body["blocked_unreadable"] = True
-    else:
-        body["blocked"] = split_blocked(blocked, evidence)
+        return body
+    split = split_blocked(blocked, evidence)
+    capped = any(
+        isinstance(one, dict) and one.get("truncated") is True for one in split
+    )
+    rows = [
+        _file_blocked_row(one)
+        for one in split
+        if not (isinstance(one, dict) and one.get("truncated") is True)
+    ]
+    kept, left = _within(rows, BROWSER_FILE_SHARES["blocked"] - _written(_CUT_MARK) - 2)
+    if left:
+        body["blocked_left_out"] = left
+    body["blocked"] = kept + ([dict(_CUT_MARK)] if left or capped else [])
     return body
 
 
@@ -1355,23 +1460,18 @@ async def upload_browser_state(
     blocked: list[dict[str, Any]] | None,
     *,
     why: str = NO_WORLD_DOOR,
-    action_log: list[dict[str, Any]] | None = None,
 ) -> str | None:
-    """The world_state file for a world with a browser whose records were not kept. With no door it says the world's
-    records were not recorded, and holds no tables or action log in their place. Where a door stood but the world's
-    end could not be read, it holds the door's ``action_log`` and says only the tables are missing. A lost upload
-    never fails the trial."""
+    """The browser's own world_state file, for every trial of a world with a browser. It holds the browser's record and
+    refusals, never the world's tables or action log, and ``why`` says where those are: not recorded (no door), not
+    read (a door stood, its end unreadable), or in the end state. A lost upload never fails the trial."""
     from .outbound import ArtifactKind
 
-    held = (
-        {"recorded": False, "not_held": ["tables", "action_log"]}
-        if action_log is None
-        else {"not_held": ["tables"], "action_log": [dict(row) for row in action_log]}
-    )
+    if why not in BROWSER_STATE_WHYS:
+        raise ValueError(f"not a browser file's why: {why!r}")
     body = {
         "schema": BROWSER_STATE_SCHEMA,
         "why": why,
-        **held,
+        **_HELD[why],
         **browser_file_body(evidence, blocked, adapter=adapter),
     }
     try:

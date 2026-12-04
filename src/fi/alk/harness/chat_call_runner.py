@@ -44,12 +44,13 @@ from .hosted_scheduler import (
 )
 from .browser_record import (
     BROWSER_STATE_KEY,
+    NO_WORLD_DOOR,
+    WORLD_END_IN_END_STATE,
     WORLD_END_UNREADABLE,
     browser_blocked,
     browser_blocked_from_runtime,
     browser_counts,
     browser_evidence,
-    browser_file_body,
     browser_shots_dir,
     sealed_browser_blocked,
     upload_browser_state,
@@ -1470,21 +1471,20 @@ class HostedChatCallRunner:
                 scenario.scenario_key,
                 sealed,
                 door_log,
-                browser=browser_file_body(browser, refused, adapter=self._adapter)
-                if browser is not None
-                else None,
+                browser_counts=browser_counts(browser) if browser is not None else None,
             )
             browser_kept = None
-            if browser is not None and not end_readable:
-                # The world's end could not be read: the browser's record is still kept, in a file saying so, under a
-                # name of its own, so no reader of the world's end state takes a file without tables for it.
+            if browser is not None:
+                # The browser's record has one file, under a name of its own, whether or not the world's end was read:
+                # no reader of the world's end state takes a file without tables for it. It says where the tables are.
                 browser_kept = await upload_browser_state(
                     self._adapter,
                     scenario.scenario_key,
                     browser,
                     refused,
-                    why=WORLD_END_UNREADABLE,
-                    action_log=door_log,
+                    why=WORLD_END_IN_END_STATE
+                    if end_readable
+                    else WORLD_END_UNREADABLE,
                 )
             # `door` says a door stood for these counts, so a reader never takes a record from before it for one.
             world_record = {
@@ -1518,7 +1518,11 @@ class HostedChatCallRunner:
                 # saying the world itself was not recorded. The sealed record names it and keeps its counts only.
                 blocked = await asyncio.to_thread(browser_blocked_from_runtime, runtime)
                 kept = await upload_browser_state(
-                    self._adapter, scenario.scenario_key, browser, blocked
+                    self._adapter,
+                    scenario.scenario_key,
+                    browser,
+                    blocked,
+                    why=NO_WORLD_DOOR,
                 )
                 world_record.update(
                     {
