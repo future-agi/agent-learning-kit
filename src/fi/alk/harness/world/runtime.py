@@ -627,7 +627,7 @@ class GeneratedWorld(EnvironmentAdapter):
         return EnvironmentSnapshot(tools=list(self.tools), state=self.state())
 
     def handle_tool_call(
-        self, tool_call: Mapping[str, Any], **_context: Any
+        self, tool_call: Mapping[str, Any], *, raise_on_crash: bool = False, **_context: Any
     ) -> ToolExecutionResult | None:
         name = str(
             tool_call.get("name") or (tool_call.get("function") or {}).get("name") or ""
@@ -638,6 +638,8 @@ class GeneratedWorld(EnvironmentAdapter):
             arguments = {}
 
         call = self.call(name, arguments)
+        if raise_on_crash and call.ok is False and call.refused is False:
+            raise RuntimeError(call.error)
         content = (
             json.dumps(call.result, default=str)
             if not isinstance(call.result, str)

@@ -76,6 +76,7 @@ class HandlerChannel:
                 name=name,
                 arguments=args,
                 ok=False,
+                refused=True,
                 error="tool arguments exceed the handler message limit",
             )
         try:
