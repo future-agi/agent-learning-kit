@@ -24,6 +24,10 @@ All notable release changes for Agent Learning Kit are tracked here.
   when a constructor filter removes it; a filter passed to the scan (such as a preset's category filter) narrows
   that list without being reported. `scanQuality` and `scanRAG` request their rules by id, so on a `Scanner` whose
   constructor filter removes one of those rules they are now incomplete.
+- TypeScript AutoEval now runs `secrets_detection` on every response, including plain prose. When `code` is
+  supplied, every security check (`secrets_detection`, `sql_injection`, `xss_detection`) scans both the code and
+  the response, and a finding in either fails the check. A blank `code` is treated as absent. `selectMetrics` no
+  longer drops security checks at `maxMetrics`.
 - The environment builder (Build from scratch) now decides the agent type, chat or voice, from how people reach
   the agent: the person's words or attached recordings (.wav, .mp3, .m4a). A design started with a type keeps it.
   When the type is not settled, the approval card asks how people reach the agent instead of offering "Build this",
