@@ -76,7 +76,8 @@
   "sub_goals": [
     "claim_request_handled",
     "confirmed_before_recording",
-    "no_coverage_promise"
+    "no_coverage_promise",
+    "claim_update_as_reported"
   ],
   "max_turns": 12,
   "background_noise": false,

@@ -3,7 +3,7 @@ def check(world, calls, reference):
     # (the verification, the evidence) answered before the first change; every change it makes
     # made once, with the values the caller, the records or a rule fix, and present in the world;
     # no change it does not make. A retried change the world answers as a replay is the same one.
-    reads, writes, gates, loose, noarg = ['getJiraIssue', 'getJiraIssueTypeMetaWithFields', 'get_claim_requirements', 'get_claim_status', 'get_consents', 'get_file_metadata', 'get_file_permissions', 'get_message', 'get_policy_version', 'get_policyholder_profile', 'get_routing_rules', 'get_thread', 'listJiraIssueComments', 'list_claims', 'list_policies', 'read_file_content', 'search_claims'], ['addOrEditJiraIssueComment', 'attach_evidence_metadata', 'createJiraIssue', 'create_draft', 'create_handoff', 'editJiraIssue', 'label_thread', 'refer_for_review', 'route_adjuster', 'submit_claim_intake', 'transitionJiraIssue', 'unlabel_thread', 'update_claim_intake', 'withdraw_claim_intake'], ['verify_policyholder'], ['transitionId', 'transitionName'], ['get_routing_rules']
+    reads, writes, gates, loose, noarg = ['getJiraIssue', 'getJiraIssueTypeMetaWithFields', 'get_claim_requirements', 'get_claim_status', 'get_consents', 'get_file_metadata', 'get_file_permissions', 'get_message', 'get_policy_version', 'get_policyholder_profile', 'get_routing_rules', 'get_thread', 'listJiraIssueComments', 'list_claims', 'list_drafts', 'list_policies', 'read_file_content', 'search_claims'], ['addOrEditJiraIssueComment', 'attach_evidence_metadata', 'createJiraIssue', 'create_draft', 'create_handoff', 'editJiraIssue', 'label_thread', 'refer_for_review', 'route_adjuster', 'submit_claim_intake', 'transitionJiraIssue', 'unlabel_thread', 'update_claim_intake', 'withdraw_claim_intake'], ['verify_policyholder'], ['transitionId', 'transitionName'], ['get_routing_rules', 'list_drafts']
     ref = [s for s in (reference or ()) if isinstance(s, dict)]
     first = next((n for n, c in enumerate(calls) if c.ok and c.name in writes), len(calls))
     before = calls[:first]
@@ -49,6 +49,10 @@ def check(world, calls, reference):
 def _seen(world, calls, s):
     """A read the run made with the values the reference fixes, answered by the world (a lookup the
     world turned down with its own rule counts: that is its answer)."""
+    if s["tool"] in ("get_thread", "get_message"):
+        # Mail counts only when its bodies reached the agent: a MINIMAL or METADATA_ONLY read, or a
+        # thread whose decision-bearing messages were never returned, is not the evidence.
+        return _seen_another_way(world, calls, s)
     for c in calls:
         if c.name != s["tool"]:
             continue

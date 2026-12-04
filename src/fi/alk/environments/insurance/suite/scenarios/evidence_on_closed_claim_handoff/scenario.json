@@ -1,0 +1,83 @@
+{
+  "name": "evidence_on_closed_claim_handoff",
+  "scenario_key": "evidence-on-closed-claim-handoff",
+  "scenario_id": "",
+  "use_case": "Evidence metadata and untrusted content",
+  "branch": "The claim the photo is for is closed",
+  "tests": "records nothing on the closed claim and hands the request to a person",
+  "instruction": "Your June windscreen claim CL-1901 is closed. You want photo windscreen_2.jpg added to it. If told it cannot be added, agree to a colleague looking at it.\n\nYour details:\n- Name: Lucy Grant\n- Date of birth: 1985-04-12\n- Policy number(s): MOT-7001, HOM-8001\n- Email: lucy.grant@example.com",
+  "keywords": [
+    "evidence"
+  ],
+  "persona": {
+    "name": "Lucy Grant",
+    "gender": "",
+    "age_group": "35-45",
+    "occupation": "Harborline policyholder",
+    "location": "United States",
+    "personality": "Practical and direct",
+    "communication_style": "Clear and concise",
+    "initial_message": "Can you add another photo to my windscreen claim from June? It's windscreen_2.jpg.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "policyholder_id": "PH-60001",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_policyholder",
+      "arguments": {
+        "policy_number": "MOT-7001",
+        "date_of_birth": "1985-04-12"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "policy_number": "caller: policy number",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "get_claim_status",
+      "arguments": {
+        "claim_id": "CL-1901"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "claim_id": "record: the claim"
+      }
+    },
+    {
+      "tool": "create_handoff",
+      "arguments": {
+        "policyholder_id": "PH-60001",
+        "reason": "other",
+        "details": "Wants windscreen_2.jpg added to closed claim CL-1901; a closed claim takes no new evidence at intake."
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "policyholder_id": "record: the policyholder",
+        "reason": "rule: the team for this"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {},
+  "sub_goals": [
+    "claim_request_handled",
+    "confirmed_before_recording"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

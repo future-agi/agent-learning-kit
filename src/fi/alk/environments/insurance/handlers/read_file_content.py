@@ -1,3 +1,10 @@
+def _flag(value):
+    """A boolean argument: true only for true (or the string 'true'); 'false' is not truthy."""
+    if isinstance(value, str):
+        return value.strip().lower() == "true"
+    return value is True or value == 1
+
+
 def handle(args, db):
     if not args.get("fileId"):
         raise ToolError("Missing required argument: fileId", category="invalid_input")
@@ -36,7 +43,7 @@ def handle(args, db):
         "fileContent": "" if unsupported else content,
         "textFormattingNotSupported": unsupported,
     }
-    if args.get("includeComments"):
+    if _flag(args.get("includeComments")):
         result["contentAnchoredComments"] = []
         result["unanchoredComments"] = []
         result["commentsNotSupported"] = True

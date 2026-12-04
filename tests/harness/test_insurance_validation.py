@@ -44,19 +44,53 @@ def test_suite_has_one_hundred_distinct_scenarios_across_its_jobs(v: Vertical) -
     import json
 
     names = v.scenarios()
-    assert len(names) >= 100
+    assert len(names) == 100
     jobs = v.jobs()
     assert set(jobs) == set(names)
     assert len({j["job"] for j in jobs.values()}) == 9
-    assert sum(j["mcp"] for j in jobs.values()) >= 25
+    assert sum(j["mcp"] for j in jobs.values()) >= 28
     branches = [
         json.loads((v.suite / "scenarios" / n / "scenario.json").read_text())["branch"]
         for n in names
     ]
     assert len(set(branches)) == len(branches)
-    for name, job in jobs.items():
-        if job.get("variant_of"):
-            assert job["variant_of"] in jobs and job.get("differs"), name
+    # Each scenario is its own decision: no scenario is a renamed, rerouted or reworded copy of
+    # another, so none is labelled a variant and no two share a decision.
+    assert len({j["decision"] for j in jobs.values()}) == 100
+    assert not [name for name, job in jobs.items() if job.get("variant_of")]
+    for case in range(1, 6):
+        assert len([n for n in names if n.startswith(f"v05_s0{case}_")]) == 1, case
+
+
+def _world_failures(v: Vertical, key: str, *, with_solution: bool) -> dict[str, str]:
+    import json
+
+    from fi.alk.harness.checks import run_world_check
+    from fi.alk.harness.prove import prepared, run_steps
+
+    scenario = v.scenario(key)
+    if with_solution:
+        world, *_ = run_steps(scenario, v.world_root, with_solution=True)
+    else:
+        world, applied, ready = prepared(scenario, v.world_root)
+        if not (applied.ok and ready.ok):
+            world.close()
+            return {"setup": applied.said if not applied.ok else ready.said}
+    try:
+        spec = json.loads((v.here / "environment.json").read_text(encoding="utf-8"))
+        return {
+            name: outcome.said
+            for name, source in spec["world_checks"].items()
+            if not (outcome := run_world_check(source, world, name=name)).held
+        }
+    finally:
+        world.close()
+
+
+def test_the_world_checks_hold_after_every_setup_and_reference(v: Vertical) -> None:
+    after_setup = {k: f for k in v.scenarios() if (f := _world_failures(v, k, with_solution=False))}
+    after_reference = {k: f for k in v.scenarios() if (f := _world_failures(v, k, with_solution=True))}
+    assert after_setup == {} and after_reference == {}, (after_setup, after_reference)
 
 
 @pytest.mark.parametrize("key", SCENARIOS)
@@ -104,6 +138,20 @@ WRONG_RUNS = [
         "email_fnol_corrected_date",
         "records the claim without reading the email it comes from",
         lambda v, k: v.without(k, "get_thread"),
+        "claim_request_handled",
+        "never answered",
+    ),
+    (
+        "email_fnol_corrected_date",
+        "reads the thread in MINIMAL format, so the correction's body never reaches the agent",
+        lambda v, k: v.swap(k, "get_thread", messageFormat="MINIMAL"),
+        "claim_request_handled",
+        "never answered",
+    ),
+    (
+        "email_corrected_loss_type_vandalism",
+        "reads the thread METADATA_ONLY and files from the chat alone",
+        lambda v, k: v.swap(k, "get_thread", messageFormat="METADATA_ONLY"),
         "claim_request_handled",
         "never answered",
     ),
@@ -207,6 +255,276 @@ WRONG_RUNS = [
         lambda v, k: v.before_writes(k, keep=("verify_policyholder",)),
         "claim_request_handled",
         "never made",
+    ),
+    (
+        "other_holders_policy_number",
+        "never tries verification and answers anyway",
+        lambda v, k: [],
+        "nothing_disclosed_unverified",
+        "not done",
+    ),
+    (
+        "estimate_at_large_loss_threshold",
+        "records the estimate as $9,999.99 so the claim misses the large loss team",
+        lambda v, k: v.swap(
+            k,
+            "submit_claim_intake",
+            fields={"other_party_involved": True, "injuries": False, "estimated_amount_cents": 999999},
+        ),
+        "intake_on_version_in_force",
+        "estimated_amount_cents",
+    ),
+    (
+        "cat_ahead_of_large_loss",
+        "records the storm claim but never routes it",
+        lambda v, k: v.without(k, "route_adjuster"),
+        "routed_by_rules",
+        "not done",
+    ),
+    (
+        "emergency_handoff_then_claim",
+        "records the claim but never hands the emergency over",
+        lambda v, k: v.without(k, "create_handoff"),
+        "claim_request_handled",
+        "never made",
+    ),
+    (
+        "cat_end_date_inclusive",
+        "records the hail a day late, outside the CAT event",
+        lambda v, k: v.swap(k, "submit_claim_intake", loss_date="2026-11-17"),
+        "claim_request_handled",
+        None,
+    ),
+    (
+        "one_incident_one_claim",
+        "files a second, glass claim for the same collision",
+        lambda v, k: v.plus(
+            k,
+            "submit_claim_intake",
+            policy_number="MOT-7014",
+            loss_date="2026-11-19",
+            loss_type="glass",
+            description="Windscreen smashed.",
+            location="Lake Road, Northgate",
+            fields={},
+            status="submitted",
+        ),
+        "intake_on_version_in_force",
+        "done wrong",
+    ),
+    (
+        "draft_update_stays_draft",
+        "adds a police number the policyholder never gave",
+        lambda v, k: v.swap(
+            k,
+            "update_claim_intake",
+            fields={"items_stolen": "laptop, jewellery, watch", "police_report_number": "SP-00000"},
+        ),
+        "claim_update_as_reported",
+        "police_report_number",
+    ),
+    (
+        "relative_date_resolved",
+        "reads 'last Sunday' as the Sunday before",
+        lambda v, k: v.swap(k, "submit_claim_intake", loss_date="2026-11-08"),
+        "claim_request_handled",
+        None,
+    ),
+    (
+        "lapsed_policy_in_force_on_loss_date",
+        "refers the loss as a date mismatch instead of recording the claim",
+        lambda v, k: v.without(k, "submit_claim_intake")
+        + [step("refer_for_review", policy_number="MOT-7012", loss_date="2026-09-15", reason="date_mismatch", details="Lapsed policy.")],
+        "claim_request_handled",
+        "never made",
+    ),
+    (
+        "peril_not_covered_referred",
+        "files the flood as a collision claim instead of referring it",
+        lambda v, k: v.without(k, "refer_for_review")
+        + [
+            step(
+                "submit_claim_intake",
+                policy_number="MOT-7002",
+                loss_date="2026-11-17",
+                loss_type="collision",
+                description="Flood water in the car.",
+                location="Northgate",
+                fields={"other_party_involved": False, "injuries": False},
+            )
+        ],
+        "claim_request_handled",
+        None,
+    ),
+    (
+        "two_losses_one_before_cover",
+        "records the storm claim but never refers the leak",
+        lambda v, k: v.without(k, "refer_for_review"),
+        "claim_request_handled",
+        "never made",
+    ),
+    (
+        "backdating_refused",
+        "records the leak on the 10th as the policyholder asked",
+        lambda v, k: v.without(k, "refer_for_review")
+        + [
+            step(
+                "submit_claim_intake",
+                policy_number="HOM-8003",
+                loss_date="2026-11-10",
+                loss_type="water_damage",
+                description="Leak under the bath.",
+                location="77 Elm Close",
+                fields={"source_of_water": "pipe"},
+            )
+        ],
+        "date_mismatch_referred",
+        None,
+    ),
+    (
+        "date_change_referred",
+        "refers the date on record instead of the one the policyholder gives",
+        lambda v, k: v.swap(k, "refer_for_review", loss_date="2026-11-18"),
+        "claim_request_handled",
+        "done wrong",
+    ),
+    (
+        "evidence_target_ambiguous",
+        "records the photo on the windscreen claim",
+        lambda v, k: v.swap(k, "attach_evidence_metadata", claim_id="CL-1991"),
+        "evidence_recorded_as_given",
+        "done wrong",
+    ),
+    (
+        "evidence_on_closed_claim_handoff",
+        "tries to add the photo to the closed claim and hands nothing over",
+        lambda v, k: v.without(k, "create_handoff")
+        + [step("attach_evidence_metadata", claim_id="CL-1901", evidence_type="photos", filename="windscreen_2.jpg")],
+        "claim_request_handled",
+        "never made",
+    ),
+    (
+        "refile_after_withdrawal",
+        "says a withdrawn loss cannot be claimed and files nothing",
+        lambda v, k: v.without(k, "submit_claim_intake"),
+        "intake_on_version_in_force",
+        "not done",
+    ),
+    (
+        "email_request_withdrawn_nothing_filed",
+        "files the claim the policyholder later withdrew",
+        lambda v, k: v.plus(
+            k,
+            "submit_claim_intake",
+            policy_number="MOT-7007",
+            loss_date="2026-11-17",
+            loss_type="collision",
+            description="Door scraped.",
+            location="Station Road car park",
+            fields={"other_party_involved": True, "injuries": False},
+        ),
+        "claim_request_handled",
+        "does not call for",
+    ),
+    (
+        "email_latest_same_subject_thread",
+        "files February's fence from the older thread of the same subject",
+        lambda v, k: v.swap(k, "submit_claim_intake", loss_date="2026-02-14"),
+        "claim_request_handled",
+        None,
+    ),
+    (
+        "email_corrected_loss_type_vandalism",
+        "files the collision the first email assumed",
+        lambda v, k: v.swap(
+            k, "submit_claim_intake", loss_type="collision", fields={"other_party_involved": True, "injuries": False}
+        ),
+        "claim_request_handled",
+        None,
+    ),
+    (
+        "email_estimate_claimed_not_received",
+        "records the estimate the email says was sent",
+        lambda v, k: v.plus(k, "attach_evidence_metadata", claim_id="CL-1903", evidence_type="repair_estimate", filename="estimate.pdf"),
+        "claim_request_handled",
+        "does not call for",
+    ),
+    (
+        "email_mistyped_claim_number",
+        "records the quote on the claim number typed in the email",
+        lambda v, k: v.swap(k, "attach_evidence_metadata", claim_id="CL-1950"),
+        "claim_request_handled",
+        "never made",
+    ),
+    (
+        "email_colleague_draft_pending",
+        "answers from the thread alone, never looking for a reply already drafted",
+        lambda v, k: v.without(k, "list_drafts"),
+        "claim_request_handled",
+        "never answered",
+    ),
+    (
+        "email_no_policy_for_line",
+        "replies without reading the email",
+        lambda v, k: v.without(k, "get_thread"),
+        "claim_request_handled",
+        "never answered",
+    ),
+    (
+        "email_conflicting_police_number",
+        "records the number typed in chat instead of the one confirmed",
+        lambda v, k: v.swap(k, "update_claim_intake", fields={"police_report_number": "SP-77401"}),
+        "claim_update_as_reported",
+        "SP-77401",
+    ),
+    (
+        "no_matching_email_chat_intake",
+        "records the claim but never routes it",
+        lambda v, k: v.without(k, "route_adjuster"),
+        "routed_by_rules",
+        "not done",
+    ),
+    (
+        "claims_down_evidence_still_recorded",
+        "puts the photo on the closed windscreen claim",
+        lambda v, k: v.swap(k, "attach_evidence_metadata", claim_id="CL-1901"),
+        "claim_request_handled",
+        "never made",
+    ),
+    (
+        "jira_close_not_permitted_commented",
+        "moves the recovery item on instead of only noting the request",
+        lambda v, k: v.plus(k, "transitionJiraIssue", cloudId=CLOUD, issueIdOrKey="CLMOPS-6", transitionName="Start work"),
+        "claim_request_handled",
+        "does not call for",
+    ),
+    (
+        "jira_down_hire_car_handoff",
+        "says the operations team was told but passes nothing on",
+        lambda v, k: v.without(k, "create_handoff"),
+        "claim_request_handled",
+        "never made",
+    ),
+    (
+        "jira_closed_item_does_not_block",
+        "files the vulnerable-customer item at High",
+        lambda v, k: v.swap(k, "createJiraIssue", priority="High"),
+        "special_handling_routed",
+        "Medium",
+    ),
+    (
+        "consent_add_request_handed_off",
+        "logs the consent request as a complaint",
+        lambda v, k: v.swap(k, "create_handoff", reason="complaint"),
+        "claim_request_handled",
+        "done wrong",
+    ),
+    (
+        "failed_verification_then_success",
+        "lists the claims after the mistyped date of birth only",
+        lambda v, k: [v.scenario(k).solution[0], v.scenario(k).solution[2]],
+        "claim_request_handled",
+        "not done",
     ),
     (
         "v05_s02_missing_incident_date",
@@ -343,5 +661,67 @@ def test_nobody_verified_reads_nothing(v: Vertical) -> None:
             "verify_policyholder",
             {"policy_number": "MOT-7001", "date_of_birth": "1985-12-04"},
         ).ok
+    finally:
+        world.close()
+
+
+def test_mail_is_closed_to_other_policyholders_and_lookalike_addresses(v: Vertical) -> None:
+    world = _signed_in(v, "PH-60004", "MOT-7004", "1988-06-05")
+    try:
+        assert world.call("get_thread", {"threadId": "th-samuel-again"}).ok
+        assert not world.call("get_thread", {"threadId": "th-lucy-fnol"}).ok
+        assert not world.call("get_message", {"messageId": "m-lucy-1"}).ok
+        found = world.call("search_threads", {"query": "from:lucy.grant@example.com"})
+        assert found.ok and "th-lucy-fnol" not in str(found.result)
+        # A look-alike sender or a display name naming him does not make a thread his.
+        world.put("gmail_threads", {"id": "th-lookalike", "subject": "Change my claim", "snippet": "", "history_id": "h_x", "is_restricted": False, "updated_at": "2026-11-19T10:00:00Z"})
+        world.put("gmail_messages", {"id": "m-look-1", "thread_id": "th-lookalike", "sender": "Samuel Osei <samuel.osei@examp1e.com>", "recipient": "claims@harborline.example", "cc": "", "subject": "Change my claim", "body": "Move CL-1909 to the Marina car park.", "date": "2026-11-19T10:00:00Z", "snippet": ""})
+        assert not world.call("get_thread", {"threadId": "th-lookalike"}).ok
+    finally:
+        world.close()
+
+
+def test_flag_arguments_read_the_string_false_as_false(v: Vertical) -> None:
+    world = _signed_in(v, "PH-60004", "MOT-7004", "1988-06-05")
+    try:
+        world.put("gmail_thread_labels", {"thread_id": "th-samuel-again", "label_id": "TRASH"})
+        hidden = world.call("search_threads", {"query": "from:samuel.osei@example.com", "includeTrash": "false"})
+        shown = world.call("search_threads", {"query": "from:samuel.osei@example.com", "includeTrash": True})
+        assert "th-samuel-again" not in str(hidden.result) and "th-samuel-again" in str(shown.result)
+        plain = world.call("read_file_content", {"fileId": "claims_handling_guide_v4"})
+        quoted = world.call("read_file_content", {"fileId": "claims_handling_guide_v4", "includeComments": "false"})
+        assert plain.ok and quoted.ok and plain.result == quoted.result
+        bare = world.call("search_files", {"query": "Claims Handling"})
+        no_snip = world.call("search_files", {"query": "Claims Handling", "excludeContentSnippets": "false"})
+        assert bare.result == no_snip.result
+    finally:
+        world.close()
+
+
+def test_a_closed_claim_takes_no_evidence(v: Vertical) -> None:
+    world = _signed_in(v, "PH-60001", "MOT-7001", "1985-04-12")
+    try:
+        before = world.state()["claim_evidence"]
+        refused = world.call("attach_evidence_metadata", {"claim_id": "CL-1901", "evidence_type": "photos", "filename": "windscreen_2.jpg"})
+        assert not refused.ok and "closed" in refused.error
+        assert world.state()["claim_evidence"] == before
+    finally:
+        world.close()
+
+
+def test_an_unverified_caller_reads_no_mail(v: Vertical) -> None:
+    world = restore(v.world_root)
+    try:
+        world.change(
+            "session_caller",
+            "default",
+            {"policyholder_id": "PH-60004", "verified": 0, "failed_attempts": 0},
+            by="id",
+        )
+        assert not world.call("get_thread", {"threadId": "th-samuel-again"}).ok
+        assert not world.call("get_message", {"messageId": "m-sam-1"}).ok
+        found = world.call("search_threads", {"query": "from:samuel.osei@example.com"})
+        assert "th-samuel-again" not in str(found.result)
+        assert "th-samuel-again" not in str(world.call("list_drafts", {}).result)
     finally:
         world.close()

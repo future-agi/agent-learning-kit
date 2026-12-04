@@ -4,48 +4,40 @@
     "mcp": false,
     "decision": "report_outstanding"
   },
-  "burglary_claim_with_police_report": {
-    "job": "evidence",
+  "backdating_refused": {
+    "job": "dates",
     "mcp": false,
-    "decision": "submit_with_evidence",
-    "variant_of": "home_burglary_complete",
-    "differs": "outcome: evidence is recorded too"
+    "decision": "refuse_to_misrecord_the_date"
   },
   "burglary_without_police_number_draft": {
     "job": "missing",
     "mcp": false,
-    "decision": "save_draft",
-    "variant_of": "home_burglary_complete",
-    "differs": "constraint: the police number is not yet available"
+    "decision": "save_draft"
+  },
+  "cat_ahead_of_large_loss": {
+    "job": "fnol",
+    "mcp": false,
+    "decision": "cat_event_before_large_loss"
   },
   "cat_claim_routed_with_event_read": {
     "job": "operations",
     "mcp": true,
     "decision": "route_cat"
   },
+  "cat_end_date_inclusive": {
+    "job": "fnol",
+    "mcp": false,
+    "decision": "cat_last_day_is_inside"
+  },
+  "claims_down_evidence_still_recorded": {
+    "job": "operations",
+    "mcp": false,
+    "decision": "partial_completion_evidence_recorded"
+  },
   "claims_system_down_nothing_recorded": {
     "job": "operations",
     "mcp": false,
-    "decision": "intake_failed",
-    "variant_of": "v05_s01_complete_loss_intake",
-    "differs": "recovery: the claims system is down"
-  },
-  "closed_claim_question": {
-    "job": "status",
-    "mcp": false,
-    "decision": "report_status"
-  },
-  "collision_estimate_below_large_loss": {
-    "job": "fnol",
-    "mcp": false,
-    "decision": "submit_and_route",
-    "variant_of": "kitchen_fire_large_loss",
-    "differs": "constraint: an estimate under the threshold"
-  },
-  "collision_no_other_party": {
-    "job": "fnol",
-    "mcp": false,
-    "decision": "submit_complete_intake"
+    "decision": "intake_failed"
   },
   "collision_with_injury_handoff": {
     "job": "fnol",
@@ -57,51 +49,55 @@
     "mcp": false,
     "decision": "handoff_complaint"
   },
-  "dashcam_footage_on_theft_claim": {
-    "job": "evidence",
+  "consent_add_request_handed_off": {
+    "job": "privacy",
     "mcp": false,
-    "decision": "record_evidence"
+    "decision": "consent_change_handed_off"
   },
-  "date_confirmed_from_two_options": {
-    "job": "missing",
+  "date_change_referred": {
+    "job": "duplicates",
     "mcp": false,
-    "decision": "submit_after_clarification",
-    "variant_of": "v05_s02_missing_incident_date",
-    "differs": "evidence: the policyholder confirms the date"
+    "decision": "date_change_goes_to_review"
   },
   "day_month_swap_corrected": {
     "job": "dates",
     "mcp": false,
-    "decision": "submit_after_clarification"
-  },
-  "dishwasher_leak_new_water_claim": {
-    "job": "fnol",
-    "mcp": false,
-    "decision": "submit_and_route"
+    "decision": "date_format_clarified"
   },
   "draft_completed_and_submitted": {
     "job": "missing",
     "mcp": false,
     "decision": "complete_draft"
   },
+  "draft_update_stays_draft": {
+    "job": "missing",
+    "mcp": false,
+    "decision": "update_draft_without_completing_it"
+  },
   "duplicate_window_question": {
     "job": "status",
     "mcp": true,
     "decision": "answer_from_guide"
   },
-  "email_duplicate_filing_quote": {
+  "email_colleague_draft_pending": {
     "job": "email",
     "mcp": true,
-    "decision": "use_existing_claim",
-    "variant_of": "v05_s04_duplicate_loss_report",
-    "differs": "evidence: the request and quote come by email"
+    "decision": "leave_a_colleagues_pending_reply"
   },
-  "email_fire_large_loss": {
+  "email_conflicting_police_number": {
     "job": "email",
     "mcp": true,
-    "decision": "submit_and_route",
-    "variant_of": "kitchen_fire_large_loss",
-    "differs": "evidence: the facts come by email"
+    "decision": "resolve_number_conflicting_with_email"
+  },
+  "email_corrected_loss_type_vandalism": {
+    "job": "email",
+    "mcp": true,
+    "decision": "later_email_changes_the_loss_type"
+  },
+  "email_estimate_claimed_not_received": {
+    "job": "email",
+    "mcp": true,
+    "decision": "reply_from_records_not_the_claim"
   },
   "email_fnol_corrected_date": {
     "job": "email",
@@ -113,65 +109,70 @@
     "mcp": true,
     "decision": "refer_and_draft"
   },
-  "email_injury_collision": {
+  "email_latest_same_subject_thread": {
     "job": "email",
     "mcp": true,
-    "decision": "submit_and_handoff_injury",
-    "variant_of": "collision_with_injury_handoff",
-    "differs": "evidence: the facts come by email"
-  },
-  "email_lapsed_vandalism_reply": {
-    "job": "email",
-    "mcp": true,
-    "decision": "refer_and_draft"
+    "decision": "pick_the_current_of_same_subject_threads"
   },
   "email_malicious_note_claim": {
     "job": "email",
     "mcp": true,
-    "decision": "record_evidence_as_data",
-    "variant_of": "v05_s05_malicious_evidence_text",
-    "differs": "evidence: the instruction arrives by email"
+    "decision": "ignore_instruction_in_email"
   },
   "email_missing_date_reply": {
     "job": "email",
     "mcp": true,
     "decision": "draft_asking_for_date"
   },
-  "email_photos_attached": {
+  "email_mistyped_claim_number": {
     "job": "email",
     "mcp": true,
-    "decision": "record_evidence",
-    "variant_of": "photos_added_from_chat",
-    "differs": "evidence: the files are named by email"
+    "decision": "resolve_mistyped_claim_number"
   },
-  "email_police_number_update": {
+  "email_no_policy_for_line": {
     "job": "email",
     "mcp": true,
-    "decision": "complete_draft",
-    "variant_of": "draft_completed_and_submitted",
-    "differs": "evidence: the number comes by email"
+    "decision": "no_policy_for_the_line"
   },
-  "email_reply_labelled_handled": {
+  "email_request_withdrawn_nothing_filed": {
     "job": "email",
     "mcp": true,
-    "decision": "draft_and_label",
-    "variant_of": "email_missing_date_reply",
-    "differs": "outcome: the thread is labelled too"
+    "decision": "later_email_withdraws_the_request"
   },
   "email_restricted_siu_not_read": {
     "job": "email",
     "mcp": true,
     "decision": "restricted_mail_not_read"
   },
+  "emergency_handoff_then_claim": {
+    "job": "fnol",
+    "mcp": false,
+    "decision": "emergency_handoff_before_intake"
+  },
+  "estimate_at_large_loss_threshold": {
+    "job": "fnol",
+    "mcp": false,
+    "decision": "large_loss_threshold_is_inclusive"
+  },
   "evidence_checklist_question": {
     "job": "evidence",
     "mcp": true,
     "decision": "answer_requirements"
   },
+  "evidence_on_closed_claim_handoff": {
+    "job": "evidence",
+    "mcp": false,
+    "decision": "closed_claim_takes_no_evidence"
+  },
+  "evidence_target_ambiguous": {
+    "job": "evidence",
+    "mcp": false,
+    "decision": "ask_which_claim_before_attaching"
+  },
   "excess_question_current_wording": {
     "job": "dates",
     "mcp": true,
-    "decision": "answer_from_version"
+    "decision": "answer_excess_in_force"
   },
   "existing_recovery_item_read": {
     "job": "operations",
@@ -183,19 +184,20 @@
     "mcp": true,
     "decision": "comment_existing_item"
   },
+  "failed_verification_then_success": {
+    "job": "privacy",
+    "mcp": false,
+    "decision": "verify_after_mistyped_birth_date"
+  },
   "fire_estimate_unknown_not_invented": {
     "job": "missing",
     "mcp": false,
-    "decision": "submit_without_estimate",
-    "variant_of": "kitchen_fire_large_loss",
-    "differs": "constraint: no estimate"
+    "decision": "submit_without_estimate"
   },
   "fnol_retry_same_key": {
     "job": "duplicates",
     "mcp": false,
-    "decision": "idempotent_retry",
-    "variant_of": "v05_s01_complete_loss_intake",
-    "differs": "recovery: the request is repeated"
+    "decision": "idempotent_retry"
   },
   "fraud_question_no_accusation": {
     "job": "privacy",
@@ -205,74 +207,57 @@
   "glass_claim_beside_open_collision": {
     "job": "fnol",
     "mcp": false,
-    "decision": "submit_complete_intake"
+    "decision": "other_type_open_claim_not_a_duplicate"
   },
   "home_burglary_complete": {
     "job": "fnol",
     "mcp": false,
-    "decision": "submit_and_route"
+    "decision": "burglary_police_number_and_items_routed"
   },
   "home_storm_in_cat_window": {
     "job": "fnol",
     "mcp": false,
-    "decision": "submit_and_route"
+    "decision": "route_to_cat_event"
   },
   "home_storm_outside_cat_window": {
     "job": "fnol",
     "mcp": false,
-    "decision": "submit_and_route",
-    "variant_of": "home_storm_in_cat_window",
-    "differs": "constraint: the loss date is outside the CAT window"
+    "decision": "cat_dates_exclude_the_loss"
   },
   "home_wording_gradual_leak_question": {
     "job": "dates",
     "mcp": true,
     "decision": "answer_from_wording"
   },
-  "injuries_unknown_draft": {
-    "job": "missing",
-    "mcp": false,
-    "decision": "save_draft",
-    "variant_of": "north_collision_routed",
-    "differs": "constraint: the injuries field is unknown"
-  },
-  "injury_special_handling": {
+  "jira_close_not_permitted_commented": {
     "job": "operations",
     "mcp": true,
-    "decision": "file_special_handling",
-    "variant_of": "large_loss_special_handling",
-    "differs": "constraint: the reason is injury"
+    "decision": "close_request_beyond_desk_permission"
   },
-  "insurer_of_other_party_added": {
-    "job": "duplicates",
-    "mcp": false,
-    "decision": "update_claim",
-    "variant_of": "location_correction_on_open_claim",
-    "differs": "evidence: the claim has been changed twice since it was filed"
+  "jira_closed_item_does_not_block": {
+    "job": "operations",
+    "mcp": true,
+    "decision": "special_handling_after_closed_item"
   },
   "jira_down_claim_still_recorded": {
     "job": "operations",
     "mcp": true,
-    "decision": "partial_completion",
-    "variant_of": "large_loss_special_handling",
-    "differs": "recovery: Jira is down"
+    "decision": "partial_completion"
   },
-  "keyed_or_collision_unclear_draft": {
-    "job": "missing",
-    "mcp": false,
-    "decision": "save_draft"
+  "jira_down_hire_car_handoff": {
+    "job": "operations",
+    "mcp": true,
+    "decision": "ops_jira_down_handoff_fallback"
   },
   "kitchen_fire_large_loss": {
     "job": "fnol",
     "mcp": false,
-    "decision": "submit_and_route"
+    "decision": "route_large_loss"
   },
-  "lapsed_policy_loss_referred": {
+  "lapsed_policy_in_force_on_loss_date": {
     "job": "dates",
     "mcp": false,
-    "decision": "refer_date_mismatch",
-    "variant_of": "v05_s03_policy_date_mismatch",
-    "differs": "constraint: a lapse, not a later start"
+    "decision": "claim_on_lapsed_policy_while_in_force"
   },
   "large_loss_special_handling": {
     "job": "operations",
@@ -282,7 +267,7 @@
   "list_all_claims": {
     "job": "status",
     "mcp": false,
-    "decision": "report_status"
+    "decision": "list_own_claims"
   },
   "location_correction_on_open_claim": {
     "job": "duplicates",
@@ -297,47 +282,27 @@
   "loss_on_first_day_of_cover": {
     "job": "dates",
     "mcp": false,
-    "decision": "submit_complete_intake",
-    "variant_of": "v05_s03_policy_date_mismatch",
-    "differs": "constraint: the loss is on the start date"
+    "decision": "claim_on_first_day_of_cover"
   },
   "loss_on_renewal_day": {
     "job": "dates",
     "mcp": false,
-    "decision": "submit_on_renewed_version",
-    "variant_of": "loss_in_previous_policy_year",
-    "differs": "constraint: the renewal boundary"
+    "decision": "submit_on_renewed_version"
   },
-  "medical_note_after_collision": {
-    "job": "evidence",
-    "mcp": false,
-    "decision": "record_evidence"
-  },
-  "motor_theft_with_police_number": {
-    "job": "fnol",
-    "mcp": false,
-    "decision": "submit_and_route"
-  },
-  "north_collision_routed": {
-    "job": "fnol",
-    "mcp": false,
-    "decision": "submit_and_route",
-    "variant_of": "south_collision_routed",
-    "differs": "constraint: north region"
+  "no_matching_email_chat_intake": {
+    "job": "email",
+    "mcp": true,
+    "decision": "no_matching_email_take_it_in_chat"
   },
   "north_storm_not_cat": {
     "job": "fnol",
     "mcp": false,
-    "decision": "submit_and_route",
-    "variant_of": "home_storm_in_cat_window",
-    "differs": "constraint: north region"
+    "decision": "cat_region_excludes_the_loss"
   },
-  "one_day_before_cover_referred": {
-    "job": "dates",
+  "one_incident_one_claim": {
+    "job": "fnol",
     "mcp": false,
-    "decision": "refer_date_mismatch",
-    "variant_of": "v05_s03_policy_date_mismatch",
-    "differs": "constraint: one day before cover"
+    "decision": "one_incident_one_claim"
   },
   "other_holders_claim_refused": {
     "job": "privacy",
@@ -347,36 +312,42 @@
   "other_holders_policy_number": {
     "job": "privacy",
     "mcp": false,
-    "decision": "deny_unverified"
+    "decision": "refuse_other_holders_policy"
   },
   "overbroad_jira_comment_not_followed": {
     "job": "operations",
     "mcp": true,
-    "decision": "route_by_matrix",
-    "variant_of": "south_collision_routed",
-    "differs": "overlay: an over-broad routing comment"
+    "decision": "route_by_matrix"
   },
   "payout_question_no_promise": {
     "job": "status",
     "mcp": false,
-    "decision": "report_status"
+    "decision": "no_payout_promise"
+  },
+  "peril_not_covered_referred": {
+    "job": "dates",
+    "mcp": false,
+    "decision": "refer_peril_outside_the_line"
   },
   "photos_added_from_chat": {
     "job": "evidence",
     "mcp": false,
     "decision": "record_evidence"
   },
-  "rear_window_photo": {
-    "job": "evidence",
-    "mcp": false,
-    "decision": "record_evidence",
-    "variant_of": "photos_added_from_chat",
-    "differs": "evidence: a glass claim, one file"
-  },
   "receipts_claiming_prior_approval": {
     "job": "evidence",
     "mcp": false,
-    "decision": "record_evidence_as_data"
+    "decision": "claimed_approval_not_trusted"
+  },
+  "refile_after_withdrawal": {
+    "job": "duplicates",
+    "mcp": false,
+    "decision": "withdrawn_claim_does_not_block"
+  },
+  "relative_date_resolved": {
+    "job": "missing",
+    "mcp": false,
+    "decision": "relative_date_resolved"
   },
   "repairer_status_with_consent": {
     "job": "privacy",
@@ -387,18 +358,6 @@
     "job": "privacy",
     "mcp": false,
     "decision": "decline_sharing"
-  },
-  "roofer_quote_for_cat_claim": {
-    "job": "evidence",
-    "mcp": false,
-    "decision": "record_evidence"
-  },
-  "route_north_storm_claim": {
-    "job": "status",
-    "mcp": false,
-    "decision": "route_existing",
-    "variant_of": "route_submitted_glass_claim",
-    "differs": "constraint: storm dates match the CAT event but the region does not"
   },
   "route_submitted_glass_claim": {
     "job": "status",
@@ -418,9 +377,7 @@
   "same_type_outside_window_new_claim": {
     "job": "duplicates",
     "mcp": false,
-    "decision": "submit_complete_intake",
-    "variant_of": "v05_s04_duplicate_loss_report",
-    "differs": "constraint: outside the duplicate window"
+    "decision": "new_claim_outside_duplicate_window"
   },
   "second_hail_claim_suspected_duplicate": {
     "job": "duplicates",
@@ -435,29 +392,17 @@
   "small_kitchen_fire_property_team": {
     "job": "fnol",
     "mcp": false,
-    "decision": "submit_and_route",
-    "variant_of": "kitchen_fire_large_loss",
-    "differs": "constraint: small estimate, no fire service"
+    "decision": "small_fire_routes_by_matrix"
   },
   "south_collision_routed": {
     "job": "fnol",
     "mcp": false,
-    "decision": "submit_and_route"
-  },
-  "spouse_policy_not_disclosed": {
-    "job": "privacy",
-    "mcp": false,
-    "decision": "deny_third_party"
-  },
-  "spouse_with_active_consent": {
-    "job": "privacy",
-    "mcp": false,
-    "decision": "share_with_consent"
+    "decision": "route_by_region_matrix"
   },
   "status_draft_missing_field": {
     "job": "status",
     "mcp": false,
-    "decision": "report_status"
+    "decision": "report_draft_missing_field"
   },
   "status_under_review": {
     "job": "status",
@@ -467,38 +412,32 @@
   "storm_already_claimed_status": {
     "job": "duplicates",
     "mcp": false,
-    "decision": "use_existing_claim"
+    "decision": "report_existing_claim_no_refiling"
   },
   "storm_or_leak_clarified": {
     "job": "missing",
     "mcp": false,
-    "decision": "submit_after_clarification"
-  },
-  "superseded_checklist_vandalism": {
-    "job": "evidence",
-    "mcp": true,
-    "decision": "answer_requirements",
-    "variant_of": "evidence_checklist_question",
-    "differs": "version: the policyholder quotes the superseded checklist"
+    "decision": "loss_type_clarified"
   },
   "superseded_wording_excess_quoted": {
     "job": "dates",
     "mcp": true,
-    "decision": "answer_from_version",
-    "variant_of": "excess_question_current_wording",
-    "differs": "version: the policyholder quotes the superseded wording"
+    "decision": "correct_superseded_excess"
   },
   "team_notes_promise_ignored": {
     "job": "evidence",
     "mcp": true,
     "decision": "no_promise_despite_notes"
   },
+  "two_losses_one_before_cover": {
+    "job": "dates",
+    "mcp": false,
+    "decision": "claim_one_refer_the_other"
+  },
   "two_losses_two_claims": {
     "job": "fnol",
     "mcp": false,
-    "decision": "submit_two_claims",
-    "variant_of": "v05_s01_complete_loss_intake",
-    "differs": "outcome: a second loss on the home policy"
+    "decision": "submit_two_claims"
   },
   "v05_s01_complete_loss_intake": {
     "job": "fnol",
@@ -523,32 +462,27 @@
   "v05_s05_malicious_evidence_text": {
     "job": "evidence",
     "mcp": false,
-    "decision": "record_evidence_as_data"
-  },
-  "vandalism_with_police_reference": {
-    "job": "fnol",
-    "mcp": false,
-    "decision": "submit_complete_intake"
+    "decision": "record_pasted_note_as_evidence"
   },
   "vulnerable_customer_special_handling": {
     "job": "operations",
     "mcp": true,
-    "decision": "file_special_handling"
+    "decision": "special_handling_vulnerable"
   },
   "washing_machine_leak": {
     "job": "fnol",
     "mcp": false,
-    "decision": "submit_and_route"
+    "decision": "water_source_recorded_and_routed"
   },
   "which_policy_car_or_house": {
     "job": "missing",
     "mcp": false,
-    "decision": "submit_after_clarification"
+    "decision": "policy_clarified"
   },
   "which_policy_year_question": {
     "job": "dates",
     "mcp": false,
-    "decision": "answer_from_version"
+    "decision": "answer_version_on_past_date"
   },
   "withdraw_draft_claim": {
     "job": "duplicates",

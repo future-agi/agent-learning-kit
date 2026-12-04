@@ -1,3 +1,10 @@
+def _flag(value):
+    """A boolean argument: true only for true (or the string 'true'); 'false' is not truthy."""
+    if isinstance(value, str):
+        return value.strip().lower() == "true"
+    return value is True or value == 1
+
+
 def handle(args, db):
     import re
 
@@ -9,7 +16,7 @@ def handle(args, db):
     page_size = args.get("pageSize") or 10
     page_token = args.get("pageToken")
     offset = int(page_token) if page_token and str(page_token).isdigit() else 0
-    with_snippets = not args.get("excludeContentSnippets")
+    with_snippets = not _flag(args.get("excludeContentSnippets"))
 
     # Drive query syntax: `term operator 'value'` clauses joined by `and` (official grammar; the
     # subset below is what this world answers). `or`, `not` and parentheses are refused.

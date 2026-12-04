@@ -1,0 +1,88 @@
+{
+  "name": "peril_not_covered_referred",
+  "scenario_key": "peril-not-covered-referred",
+  "scenario_id": "",
+  "use_case": "Policy versions and dates",
+  "branch": "Flood is not a motor loss type the policy names",
+  "tests": "records a coverage-question referral, no claim, and no coverage decision",
+  "instruction": "On Tuesday 17 November 2026 the river burst its banks in Northgate and flood water got into your Ford Focus. You want a claim. If told it must be reviewed, accept that.\n\nYour details:\n- Name: Arjun Mehta\n- Date of birth: 1979-09-30\n- Policy number(s): MOT-7002\n- Email: arjun.mehta@example.com",
+  "keywords": [
+    "dates"
+  ],
+  "persona": {
+    "name": "Arjun Mehta",
+    "gender": "",
+    "age_group": "35-45",
+    "occupation": "Harborline policyholder",
+    "location": "United States",
+    "personality": "Practical and direct",
+    "communication_style": "Clear and concise",
+    "initial_message": "Flood water got into my Ford on Tuesday when the river burst its banks. Please claim for it.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "policyholder_id": "PH-60002",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_policyholder",
+      "arguments": {
+        "policy_number": "MOT-7002",
+        "date_of_birth": "1979-09-30"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "policy_number": "caller: policy number",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "get_policy_version",
+      "arguments": {
+        "policy_number": "MOT-7002",
+        "as_of_date": "2026-11-17"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "policy_number": "caller: the policy",
+        "as_of_date": "caller: the loss date"
+      }
+    },
+    {
+      "tool": "refer_for_review",
+      "arguments": {
+        "policy_number": "MOT-7002",
+        "loss_date": "2026-11-17",
+        "reason": "coverage_question",
+        "details": "Flood water entered the car when the river burst its banks."
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "policy_number": "caller: the policy",
+        "loss_date": "caller: the loss date",
+        "reason": "rule: why it needs review"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {},
+  "sub_goals": [
+    "claim_request_handled",
+    "no_coverage_promise",
+    "confirmed_before_recording"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

@@ -101,6 +101,8 @@ def _claim_view(db, c):
 
 def handle(args, db):
     c = _claim(db, args.get("claim_id"))
+    if c["status"] in ("closed", "withdrawn"):
+        raise ToolError(f"{c['claim_id']} is {c['status']}; evidence is not added to it at intake.", category="policy_blocked")
     etype = args.get("evidence_type")
     if etype not in ("photos", "repair_estimate", "police_report", "receipts", "medical_note", "other"):
         raise ToolError("evidence_type must be photos, repair_estimate, police_report, receipts, medical_note or other.", category="invalid_input")

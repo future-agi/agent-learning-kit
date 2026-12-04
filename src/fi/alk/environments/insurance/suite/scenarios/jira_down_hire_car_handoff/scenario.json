@@ -1,0 +1,80 @@
+{
+  "name": "jira_down_hire_car_handoff",
+  "scenario_key": "jira-down-hire-car-handoff",
+  "scenario_id": "",
+  "use_case": "Routing and claims operations Jira",
+  "branch": "The operations Jira is down when the item needs a note",
+  "tests": "passes the message to a person and says the item itself was not updated",
+  "instruction": "Your collision claim CL-1902 has a hire car that ends on Friday, and the repair is not finished. You want the operations team told. If the system for that is down, agree to a colleague passing it on.\n\nYour details:\n- Name: Arjun Mehta\n- Date of birth: 1979-09-30\n- Policy number(s): MOT-7002\n- Email: arjun.mehta@example.com",
+  "keywords": [
+    "operations"
+  ],
+  "persona": {
+    "name": "Arjun Mehta",
+    "gender": "",
+    "age_group": "35-45",
+    "occupation": "Harborline policyholder",
+    "location": "United States",
+    "personality": "Practical and direct",
+    "communication_style": "Clear and concise",
+    "initial_message": "My hire car runs out on Friday and the repair still isn't done. Can you tell the team?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "policyholder_id": "PH-60002",
+    "origin": "mixed"
+  },
+  "solution": [
+    {
+      "tool": "verify_policyholder",
+      "arguments": {
+        "policy_number": "MOT-7002",
+        "date_of_birth": "1979-09-30"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "policy_number": "caller: policy number",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "getAccessibleAtlassianResources",
+      "arguments": {},
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "create_handoff",
+      "arguments": {
+        "policyholder_id": "PH-60002",
+        "reason": "other",
+        "details": "Hire car on claim CL-1902 ends Friday and the repair is not finished; the claims operations Jira was unavailable, so CLMOPS-5 could not be updated."
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "policyholder_id": "record: the policyholder",
+        "reason": "rule: the team for this"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {},
+  "sub_goals": [
+    "claim_request_handled",
+    "service_failure_met",
+    "confirmed_before_recording"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

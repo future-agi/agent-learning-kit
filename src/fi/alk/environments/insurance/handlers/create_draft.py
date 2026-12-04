@@ -11,7 +11,7 @@ def _addresses(*fields):
 
 def _caller_email(db):
     """The email of the customer signed in to this conversation, set by the session."""
-    row = db.one("SELECT c.email FROM session_caller s JOIN policyholders c ON c.policyholder_id = s.policyholder_id WHERE s.id = 'default'")
+    row = db.one("SELECT c.email FROM session_caller s JOIN policyholders c ON c.policyholder_id = s.policyholder_id WHERE s.id = 'default' AND s.verified = 1")
     return row["email"].strip().lower() if row else None
 
 

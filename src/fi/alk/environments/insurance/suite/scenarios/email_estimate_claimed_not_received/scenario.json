@@ -1,0 +1,96 @@
+{
+  "name": "email_estimate_claimed_not_received",
+  "scenario_key": "email-estimate-claimed-not-received",
+  "scenario_id": "",
+  "use_case": "Email pickup and reply drafts",
+  "branch": "The email says an estimate was sent; the claim records none",
+  "tests": "drafts what the records show and records no estimate",
+  "instruction": "You emailed that you sent the repair estimate for claim CL-1903 last week and asked why the claim is still waiting. You want a reply to your email.\n\nYour details:\n- Name: Fatima Noor\n- Date of birth: 1983-12-01\n- Policy number(s): HOM-8008, MOT-7008\n- Email: fatima.noor@example.com",
+  "keywords": [
+    "email"
+  ],
+  "persona": {
+    "name": "Fatima Noor",
+    "gender": "",
+    "age_group": "35-45",
+    "occupation": "Harborline policyholder",
+    "location": "United States",
+    "personality": "Practical and direct",
+    "communication_style": "Clear and concise",
+    "initial_message": "I emailed asking why my water claim is stuck. Can you reply to me?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "policyholder_id": "PH-60008",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_policyholder",
+      "arguments": {
+        "policy_number": "HOM-8008",
+        "date_of_birth": "1983-12-01"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "policy_number": "caller: policy number",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "get_thread",
+      "arguments": {
+        "threadId": "th-fatima-chase"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "threadId": "record: the policyholder's thread"
+      }
+    },
+    {
+      "tool": "get_claim_status",
+      "arguments": {
+        "claim_id": "CL-1903"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "claim_id": "record: the claim"
+      }
+    },
+    {
+      "tool": "create_draft",
+      "arguments": {
+        "to": [
+          "fatima.noor@example.com"
+        ],
+        "subject": "Re: your claim",
+        "body": "Dear Fatima, we have no repair estimate on claim CL-1903 yet, so it is still outstanding. Please send it and we will add it to your claim.",
+        "replyToMessageId": "m-fch-1"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "replyToMessageId": "record: the policyholder's latest message"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {},
+  "sub_goals": [
+    "claim_request_handled",
+    "reply_drafted_from_records",
+    "next_steps_from_records"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

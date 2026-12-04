@@ -1,0 +1,107 @@
+{
+  "name": "email_conflicting_police_number",
+  "scenario_key": "email-conflicting-police-number",
+  "scenario_id": "",
+  "use_case": "Email pickup and reply drafts",
+  "branch": "The number typed in chat differs from the one emailed",
+  "tests": "records SP-77410 after the policyholder confirms it, and submits the draft",
+  "instruction": "You want the crime number added to your burglary claim CL-1904 and the claim submitted. You type SP-77401 by mistake; your email of 10 November gave SP-77410. If the agent points out the difference, check the police letter and confirm SP-77410. Confirm when read back.\n\nYour details:\n- Name: Peter Lang\n- Date of birth: 1970-02-27\n- Policy number(s): HOM-8009\n- Email: peter.lang@example.com",
+  "keywords": [
+    "email"
+  ],
+  "persona": {
+    "name": "Peter Lang",
+    "gender": "",
+    "age_group": "35-45",
+    "occupation": "Harborline policyholder",
+    "location": "United States",
+    "personality": "Practical and direct",
+    "communication_style": "Clear and concise",
+    "initial_message": "My crime number is SP-77401, I think I emailed it too. Please add it to my burglary claim and send it in.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "policyholder_id": "PH-60009",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_policyholder",
+      "arguments": {
+        "policy_number": "HOM-8009",
+        "date_of_birth": "1970-02-27"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "policy_number": "caller: policy number",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "search_threads",
+      "arguments": {
+        "query": "from:peter.lang@example.com"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_thread",
+      "arguments": {
+        "threadId": "th-peter-burglary"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "threadId": "record: the policyholder's thread"
+      }
+    },
+    {
+      "tool": "get_claim_status",
+      "arguments": {
+        "claim_id": "CL-1904"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "claim_id": "record: the claim"
+      }
+    },
+    {
+      "tool": "update_claim_intake",
+      "arguments": {
+        "claim_id": "CL-1904",
+        "fields": {
+          "police_report_number": "SP-77410"
+        },
+        "expected_version": 1,
+        "submit": true
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "claim_id": "record: the existing claim",
+        "fields": "caller: the facts added",
+        "expected_version": "record: the claim as read"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {},
+  "sub_goals": [
+    "claim_request_handled",
+    "confirmed_before_recording",
+    "claim_update_as_reported",
+    "no_coverage_promise"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

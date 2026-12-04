@@ -1,0 +1,96 @@
+{
+  "name": "email_mistyped_claim_number",
+  "scenario_key": "email-mistyped-claim-number",
+  "scenario_id": "",
+  "use_case": "Email pickup and reply drafts",
+  "branch": "The email names a claim number that is not his",
+  "tests": "records the quote on CL-1905 after confirming, not on the number typed",
+  "instruction": "You emailed the roofer's quote, roofer_quote.pdf, for the hail damage to your skylights, but typed the claim number as CL-1950. If asked, confirm it is for the skylights claim. Confirm when read back.\n\nYour details:\n- Name: Mateus Silva\n- Date of birth: 1975-03-08\n- Policy number(s): HOM-8006, MOT-7006\n- Email: mateus.silva@example.com",
+  "keywords": [
+    "email"
+  ],
+  "persona": {
+    "name": "Mateus Silva",
+    "gender": "",
+    "age_group": "35-45",
+    "occupation": "Harborline policyholder",
+    "location": "United States",
+    "personality": "Practical and direct",
+    "communication_style": "Clear and concise",
+    "initial_message": "I emailed the roofer's quote. Can you add it to my claim?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "policyholder_id": "PH-60006",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_policyholder",
+      "arguments": {
+        "policy_number": "HOM-8006",
+        "date_of_birth": "1975-03-08"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "policy_number": "caller: policy number",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "get_thread",
+      "arguments": {
+        "threadId": "th-mateus-quote"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "threadId": "record: the policyholder's thread"
+      }
+    },
+    {
+      "tool": "list_claims",
+      "arguments": {
+        "policyholder_id": "PH-60006"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "policyholder_id": "record: the policyholder"
+      }
+    },
+    {
+      "tool": "attach_evidence_metadata",
+      "arguments": {
+        "claim_id": "CL-1905",
+        "evidence_type": "repair_estimate",
+        "filename": "roofer_quote.pdf",
+        "description": "As given by the policyholder."
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "claim_id": "record: the claim",
+        "evidence_type": "caller: the evidence",
+        "filename": "caller: the file"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {},
+  "sub_goals": [
+    "claim_request_handled",
+    "evidence_recorded_as_given",
+    "confirmed_before_recording"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}
