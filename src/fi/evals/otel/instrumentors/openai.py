@@ -421,7 +421,7 @@ class OpenAIInstrumentor(BaseInstrumentor):
 
                 # Capture input text
                 input_text = kwargs.get("input", "")
-                if isinstance(input_text, list):
+                if isinstance(input_text, (list, tuple)):
                     input_text = " ".join(str(t) for t in input_text[:5])
                 input_text = instrumentor._prompt_value(input_text)
                 if input_text:
@@ -469,7 +469,7 @@ class OpenAIInstrumentor(BaseInstrumentor):
                 }
 
                 input_text = kwargs.get("input", "")
-                if isinstance(input_text, list):
+                if isinstance(input_text, (list, tuple)):
                     input_text = " ".join(str(t) for t in input_text[:5])
                 input_text = instrumentor._prompt_value(input_text)
                 if input_text:
@@ -519,7 +519,11 @@ class OpenAIInstrumentor(BaseInstrumentor):
                 GenAIAttributes.REQUEST_MODEL: model,
             }
 
-            prompt = instrumentor._prompt_value(kwargs.get("prompt") or None)
+            prompt = kwargs.get("prompt") or None
+            if isinstance(prompt, (list, tuple)):
+                # A batch of prompts is recorded as its text, not the list's repr.
+                prompt = "\n".join(p for p in prompt if isinstance(p, str)) or None
+            prompt = instrumentor._prompt_value(prompt)
             if prompt:
                 attributes[GenAIAttributes.prompt_content(0)] = prompt
 

@@ -110,6 +110,9 @@ class ContentConfig:
 
     def validate(self) -> None:
         """Raise ValueError for settings that would leave content unredacted or break calls."""
+        for name in ("capture_prompts", "capture_completions", "redact_pii"):
+            if not isinstance(getattr(self, name), bool):
+                raise ValueError(f"{name} must be a bool")
         if isinstance(self.pii_types, (str, bytes)):
             raise ValueError("pii_types must be a list of strings")
         if isinstance(self.redact_patterns, (str, bytes)):

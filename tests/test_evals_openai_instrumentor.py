@@ -472,24 +472,29 @@ def test_guardrail_spans_follow_the_policy(publish_policy, monkeypatch, content,
 
 
 @pytest.mark.parametrize(
-    "settings",
+    "settings,match",
     [
-        {"pii_types": ["credit_card"]},
-        {"redact_patterns": ["("]},
-        {"redact_patterns": [123]},
-        {"redact_patterns": [rb"acct-\d{6}"]},
-        {"redact_patterns": ACCOUNT_PATTERN},
-        {"pii_types": "email"},
-        {"pii_types": b"email"},
-        {"max_content_length": 0},
-        {"max_content_length": -1},
-        {"max_content_length": True},
+        ({"pii_types": ["credit_card"]}, None),
+        ({"redact_patterns": ["("]}, None),
+        ({"redact_patterns": [123]}, None),
+        ({"redact_patterns": [rb"acct-\d{6}"]}, None),
+        ({"redact_patterns": ACCOUNT_PATTERN}, None),
+        ({"pii_types": "email"}, "pii_types must be a list of strings"),
+        ({"pii_types": b"email"}, "pii_types must be a list of strings"),
+        ({"max_content_length": 0}, None),
+        ({"max_content_length": -1}, None),
+        ({"max_content_length": True}, None),
+        ({"capture_prompts": "false"}, "capture_prompts must be a bool"),
+        ({"capture_completions": 0}, "capture_completions must be a bool"),
+        ({"redact_pii": "yes"}, "redact_pii must be a bool"),
+        ({"redact_pii": None}, "redact_pii must be a bool"),
     ],
     ids=["pii-type", "bad-regex", "int-pattern", "bytes-pattern", "bare-string",
-         "bare-string-pii", "bytes-pii", "length-0", "length-negative", "length-bool"],
+         "bare-string-pii", "bytes-pii", "length-0", "length-negative", "length-bool",
+         "str-capture-prompts", "int-capture-completions", "str-redact-pii", "none-redact-pii"],
 )
-def test_content_config_refuses_unsafe_settings(settings):
-    with pytest.raises(ValueError):
+def test_content_config_refuses_unsafe_settings(settings, match):
+    with pytest.raises(ValueError, match=match):
         ContentConfig(**settings)
 
 
@@ -681,17 +686,22 @@ def test_setup_tracing_keeps_a_snapshot_of_the_content_settings(publish_policy, 
 
 
 @pytest.mark.parametrize("limit", [0, -1, True, "10"], ids=["zero", "negative", "bool", "str"])
-def test_content_is_omitted_when_the_limit_is_not_a_positive_int(publish_policy, limit):
+def test_content_is_omitted_when_the_limit_is_not_a_positive_int(publish_policy, caplog, limit):
+    import logging
+
     content = ContentConfig()
     content.max_content_length = limit  # changed after validation
     publish_policy(content)
     instrumentor = OpenAIInstrumentor()
     exporter = _export_to_memory(instrumentor)
-    _run_chat(instrumentor, [{"role": "user", "content": "hi"}], "hello")
+    with caplog.at_level(logging.WARNING, logger="fi.evals.otel.content_policy"):
+        _run_chat(instrumentor, [{"role": "user", "content": "hi"}], "hello")
 
     attrs = _only_span(exporter)
     assert PROMPT not in attrs and COMPLETION_ATTR not in attrs
     assert attrs["gen_ai.request.model"] == "stub-model"
+    assert "max_content_length is not a positive integer, prompt omitted" in caplog.text
+    assert "max_content_length is not a positive integer, completion omitted" in caplog.text
 
 
 def test_llm_processor_omits_content_when_redaction_fails_or_leaves_nothing(caplog):
@@ -754,3 +764,106 @@ def test_evaluation_attributes_follow_the_completion_policy(publish_policy):
     assert redacted.attributes["gen_ai.evaluation.explanation"] == "quotes [REDACTED]"
     assert "gen_ai.evaluation.explanation" not in omitted.attributes
     assert omitted.attributes["gen_ai.evaluation.score.value"] == 0.5
+
+
+@pytest.mark.parametrize("container", [list, tuple], ids=["list", "tuple"])
+@pytest.mark.parametrize("endpoint", ["completions", "embeddings", "embeddings-async"])
+def test_prompt_batches_are_redacted_as_their_text(publish_policy, endpoint, container):
+    # In a repr the newline is a backslash and an "n", which the pattern does not match.
+    publish_policy(ContentConfig(redact_patterns=[r"secret:\s+\w+"]))
+    instrumentor = OpenAIInstrumentor()
+    exporter = _export_to_memory(instrumentor)
+    batch = container(["secret:\nabc"])
+
+    def create(_self, **kwargs):
+        return SimpleNamespace(usage=None, choices=[])
+
+    async def create_async(_self, **kwargs):
+        return SimpleNamespace(usage=None)
+
+    if endpoint == "completions":
+        instrumentor._wrap_completions_create(create, is_async=False)(None, model="m", prompt=batch)
+    elif endpoint == "embeddings":
+        instrumentor._wrap_embeddings_create(create, is_async=False)(None, model="m", input=batch)
+    else:
+        asyncio.run(
+            instrumentor._wrap_embeddings_create(create_async, is_async=True)(
+                None, model="m", input=batch
+            )
+        )
+
+    assert _only_span(exporter)[PROMPT] == "[REDACTED]"
+
+
+@pytest.mark.parametrize("limit", [-5, 0, True], ids=["negative", "zero", "bool"])
+def test_llm_processor_omits_content_when_the_limit_is_not_a_positive_int(caplog, limit):
+    import logging
+
+    from fi.evals.otel.processors.llm import LLMSpanProcessor
+
+    processor = LLMSpanProcessor(max_content_length=limit)
+    with caplog.at_level(logging.WARNING, logger="fi.evals.otel.processors.llm"):
+        attrs = processor._extract_llm_attributes(
+            {"llm.prompt": "hello there", "llm.completion": "general reply"}
+        )
+    assert "gen_ai.input.messages" not in attrs and "gen_ai.output.messages" not in attrs
+    assert "max_content_length is not a positive integer, content omitted" in caplog.text
+
+
+def test_llm_processor_reads_list_message_content_as_text():
+    from fi.evals.otel.processors.llm import LLMSpanProcessor
+
+    # In a repr the newline is a backslash and an "n", which the pattern does not match.
+    processor = LLMSpanProcessor(redact_patterns=[r"secret:\s+\w+"])
+    messages = [
+        {"role": "system", "content": "be brief"},
+        {"role": "user", "content": [{"type": "text", "text": "secret:\nabc"}]},
+    ]
+    attrs = processor._extract_llm_attributes({"llm.messages": json.dumps(messages)})
+    assert attrs["gen_ai.input.messages"] == "be brief\n[REDACTED]"
+
+    choices = [{"message": {"role": "assistant", "content": [{"type": "text", "text": "secret:\nabc"}]}}]
+    attrs = processor._extract_llm_attributes({"llm.choices": json.dumps(choices)})
+    assert attrs["gen_ai.output.messages"] == "[REDACTED]"
+    attrs = processor._extract_llm_attributes({"llm.completion": ("secret:\nabc",)})
+    assert attrs["gen_ai.output.messages"] == "[REDACTED]"
+
+
+def test_evaluation_log_has_metric_and_score_but_not_the_reason(caplog):
+    import logging
+
+    from fi.evals.otel.processors.evaluation import EvaluationSpanProcessor
+    from fi.evals.otel.types import EvaluationResult
+
+    processor = EvaluationSpanProcessor()
+    result = EvaluationResult(metric="relevance", score=0.5, reason=f"quotes {EMAIL}")
+    with caplog.at_level(logging.INFO, logger="fi.evals.otel.processors.evaluation"):
+        processor._handle_results("span-1", [result])
+    assert "relevance: score=0.500" in caplog.text
+    assert EMAIL not in caplog.text and "quotes" not in caplog.text
+
+
+def test_span_attributes_dict_follows_the_content_policy(publish_policy):
+    from fi.evals.otel.types import SpanAttributes
+
+    attributes = SpanAttributes(
+        request_model="m",
+        prompt=f"mail {EMAIL}",
+        completion=f"ssn {SSN}",
+        eval_scores={"relevance": 0.5},
+        eval_reasons={"relevance": f"quotes {PHONE}"},
+    )
+    publish_policy(ContentConfig(redact_pii=True))
+    redacted = attributes.to_dict()
+    assert redacted["gen_ai.input.messages"] == "mail [REDACTED]"
+    assert redacted["gen_ai.output.messages"] == "ssn [REDACTED]"
+    assert redacted["gen_ai.evaluation.explanation"] == "quotes [REDACTED]"
+    empty = SpanAttributes(request_model="m").to_dict()
+    assert "gen_ai.input.messages" not in empty and "gen_ai.output.messages" not in empty
+
+    publish_policy(ContentConfig(capture_prompts=False, capture_completions=False))
+    omitted = attributes.to_dict()
+    for key in ("gen_ai.input.messages", "gen_ai.output.messages", "gen_ai.evaluation.explanation"):
+        assert key not in omitted
+    assert omitted["gen_ai.request.model"] == "m"
+    assert omitted["gen_ai.evaluation.score.value"] == 0.5

@@ -10,7 +10,7 @@ import logging
 import json
 
 from .base import BaseSpanProcessor, OTEL_AVAILABLE
-from ..content_policy import compile_patterns, redact_and_truncate
+from ..content_policy import compile_patterns, message_text, redact_and_truncate
 from ..conventions import (
     GenAIAttributes,
     normalize_system_name,
@@ -390,7 +390,7 @@ class LLMSpanProcessor(BaseSpanProcessor):
                 if isinstance(messages, list) and content is None:
                     # Concatenate message contents
                     content = "\n".join(
-                        str(m.get("content", ""))
+                        str(message_text(m.get("content", "")))
                         for m in messages
                         if isinstance(m, dict)
                     )
@@ -398,7 +398,7 @@ class LLMSpanProcessor(BaseSpanProcessor):
         if content is None:
             return None
 
-        content = str(content)
+        content = str(message_text(content))
         return self._process_content(content)
 
     def _extract_completion(self, attrs: Dict[str, Any]) -> Optional[str]:
@@ -438,16 +438,21 @@ class LLMSpanProcessor(BaseSpanProcessor):
         if content is None:
             return None
 
-        content = str(content)
+        content = str(message_text(content))
         return self._process_content(content)
 
     def _process_content(self, content: str) -> Optional[str]:
-        """Process content: redact, then truncate; None if redaction fails or leaves nothing."""
+        """Process content: redact, then truncate; None if redaction fails or leaves nothing.
+
+        Content is omitted unless max_content_length is a positive integer.
+        """
+        limit = self._max_content_length
+        if not isinstance(limit, int) or isinstance(limit, bool) or limit <= 0:
+            logger.warning("max_content_length is not a positive integer, content omitted")
+            return None
         suffix = "... [truncated]"
         try:
-            text = redact_and_truncate(
-                content, self._compiled_patterns, self._max_content_length, suffix
-            )
+            text = redact_and_truncate(content, self._compiled_patterns, limit, suffix)
         except Exception as e:
             logger.warning(f"Content redaction failed, content omitted: {type(e).__name__}")
             return None

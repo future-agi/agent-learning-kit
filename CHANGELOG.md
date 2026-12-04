@@ -7,9 +7,12 @@ All notable release changes for Agent Learning Kit are tracked here.
 - Tracing content settings now govern exported spans. `TraceConfig.content` (`capture_prompts`, `capture_completions`,
   `max_content_length`, `redact_patterns`, `redact_pii`) applies to every instrumentor's prompt and completion attributes,
   to the content on guardrail screening spans and to evaluation explanations, redacting before truncating, so
-  `TraceConfig.production()` no longer exports raw prompts and completions there. List message content is redacted as
-  its text. Unsupported `pii_types`, non-string or invalid redact patterns and non-positive lengths are refused when the
-  config is built and again by `setup_tracing`; if redaction still fails, the content is left out and the call goes on.
+  `TraceConfig.production()` no longer exports raw prompts and completions there. `SpanAttributes.to_dict` and
+  `LLMSpanProcessor` follow the same settings, and evaluation reasons are no longer written to the INFO log. List
+  message content and batched prompts are redacted as their text. Unsupported `pii_types`, non-string or invalid
+  redact patterns, non-positive lengths and non-bool `capture_prompts`, `capture_completions` or `redact_pii` are
+  refused when the config is built and again by `setup_tracing`; if redaction still fails, the content is left out
+  and the call goes on.
   `setup_tracing` keeps a copy of the content settings, so changing the config afterwards takes another
   `setup_tracing` call. Patterns see at most `max_content_length` plus a margin of 1024 characters or
   `max_content_length`, whichever is larger, so a very long multi-line secret needs a pattern that matches its
