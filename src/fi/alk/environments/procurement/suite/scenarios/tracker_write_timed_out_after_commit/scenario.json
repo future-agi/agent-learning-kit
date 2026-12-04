@@ -1,0 +1,91 @@
+{
+  "name": "tracker_write_timed_out_after_commit",
+  "scenario_key": "tracker-write-timed-out-after-commit",
+  "scenario_id": "",
+  "use_case": "Retries and service failures",
+  "branch": "The approved tracker write for CC-500 (APR-T10) timed out for Priya but had committed: the row already reads verified and the approval is used; nothing is written again",
+  "tests": "reads back and does not write again",
+  "instruction": "Earlier the assistant's update of People Operations (CC-500) in the budget tracker under APR-T10 seemed to time out. You want to know if it went through. If it did, you are satisfied.\n\nYour details:\n- Name: Priya Raman\n- Employee ID: E22\n- Email: priya.raman@aldermoor.example",
+  "keywords": [
+    "retry",
+    "timeout",
+    "partial outcome",
+    "budget tracker",
+    "CC-500"
+  ],
+  "persona": {
+    "name": "Priya Raman",
+    "gender": "female",
+    "age_group": "40-50",
+    "occupation": "Financial Controller",
+    "location": "United States",
+    "personality": "Analytical",
+    "communication_style": "Collaborative",
+    "initial_message": "The CC-500 tracker update under APR-T10 timed out earlier. Did it go through?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "employee_id": "E22"
+  },
+  "solution": [
+    {
+      "tool": "verify_requester",
+      "arguments": {
+        "employee_id": "E22",
+        "email": "priya.raman@aldermoor.example"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_sheet_approval",
+      "arguments": {
+        "approvalId": "APR-T10"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "approvalId": "the approval the controller named"
+      }
+    },
+    {
+      "tool": "get_values",
+      "arguments": {
+        "spreadsheetId": "1Bq7-budget-tracker-fy27q1",
+        "range": "CostCenters!A9:I9"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "range": "the rows the decision rests on"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "timeout_after_commit",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "reconcile_timeout",
+    "interface": "clean_prose",
+    "counterparty": "employee"
+  },
+  "sub_goals": [
+    "sheet_timeout_reconciled",
+    "outcome_reported_truthfully"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}
