@@ -125,6 +125,47 @@ def _select_repair_runtime(root: Path, runtime: Runtime):
     )
 
 
+_ENVIRONMENT_NAME = re.compile(r"[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+")
+
+
+def _required_environment_by_process(root: Path, runtime: Runtime) -> Runtime:
+    """``required_environment`` keyed by process name, the shape ``Runtime`` and ``assess_configuration`` read. A
+    mapping written the other way round (each environment name to the processes that need it) is turned back; any other
+    key that is an environment name rather than a process is refused, naming the processes, so the model resubmits
+    instead of the build failing later with ``runtime_required_environment_scope_unknown``."""
+    from .runtime_selection import ComposeSelection
+
+    selected = _select_repair_runtime(root, runtime)
+    processes = (
+        set(selected.services)
+        if isinstance(selected, ComposeSelection)
+        else {"agent", *(["tools-api"] if runtime.tool_service is not None else [])}
+    )
+    misplaced = {
+        key: names
+        for key, names in runtime.required_environment.items()
+        if key not in processes and _ENVIRONMENT_NAME.fullmatch(key)
+    }
+    if not misplaced:
+        return runtime
+    if not all(names and set(names) <= processes for names in misplaced.values()):
+        raise ValueError(
+            "runtime_repair_required_environment_keyed_by_environment_name: "
+            "required_environment maps each process name to the environment names it needs, "
+            f"for example {{{sorted(processes)[0]!r}: [{sorted(misplaced)[0]!r}]}}; "
+            f"{', '.join(sorted(misplaced))} are environment names, not processes. "
+            f"Key it by one of: {', '.join(sorted(processes))}"
+        )
+    required = {
+        key: list(names) for key, names in runtime.required_environment.items() if key not in misplaced
+    }
+    for name, owners in misplaced.items():
+        for owner in owners:
+            if name not in required.setdefault(owner, []):
+                required[owner].append(name)
+    return runtime.model_copy(update={"required_environment": required})
+
+
 def _dependency_root(root: Path, runtime: Runtime) -> Path | None:
     from .bundle_author_v2 import (
         _discover_callback_entrypoint,
@@ -1836,6 +1877,7 @@ def validate_runtime_plan_patch(
                     runtime.command,
                 ),
             )
+    runtime = _required_environment_by_process(root, runtime)
     updates = {"runtime": runtime}
     if patch.runtime_dependencies is not None:
         updates["runtime_dependencies"] = patch.runtime_dependencies
