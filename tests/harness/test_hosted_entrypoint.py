@@ -6187,3 +6187,297 @@ def test_a_receipt_s_duplicate_commits_reach_the_platform_as_a_field() -> None:
 
     assert asyncio.run(sent(2))["call"]["duplicate_commits"] == 2
     assert "duplicate_commits" not in asyncio.run(sent(0))["call"]
+
+
+def test_run_job_emits_heartbeats_during_provisioning_and_execution_and_flushes_turns_mid_call() -> None:
+    scenarios = [
+        FakeScenario("s1", "platform-s1", [FakeSubGoal("holds", True)]),
+        FakeScenario("s2", "platform-s2", [FakeSubGoal("holds", True)]),
+        FakeScenario("s3", "platform-s3", [FakeSubGoal("holds", True)]),
+    ]
+    job = _job(parallelism=2).model_copy(
+        update={
+            "scenario_count": 3,
+            "metadata": {
+                "execution_manifest": [
+                    {
+                        "execution_key": scenario.scenario_key,
+                        "scenario_key": scenario.scenario_key,
+                        "scenario_id": scenario.scenario_id,
+                        "trial_index": 1,
+                        "call_execution_id": f"call-exec-{index}",
+                    }
+                    for index, scenario in enumerate(scenarios, start=1)
+                ]
+            },
+        }
+    )
+
+    def write_parallel_bundle(root: Path) -> EnvironmentBundleV2:
+        _write_bundle(root)
+        manifest_path = root / "manifest.json"
+        body = json.loads(manifest_path.read_text(encoding="utf-8"))
+        for process in body["processes"]:
+            if process["name"] == "agent":
+                process["environment"]["LIVEKIT_AGENT_NAME"] = (
+                    "agent-{{JOB_ID}}-w{{WORLD_INDEX}}"
+                )
+        body["digest"] = "sha256:" + "0" * 64
+        body["digest"] = seal_bundle_v2(EnvironmentBundleV2.model_validate(body))
+        manifest_path.write_text(json.dumps(body, indent=2), encoding="utf-8")
+        return EnvironmentBundleV2.model_validate(body)
+
+    harness = _build_harness(
+        scenarios=scenarios,
+        job=job,
+        instances=2,
+        parallelism=2,
+        bundle_writer=write_parallel_bundle,
+    )
+    harness.deps.heartbeat_interval_seconds = 0.015
+    harness.deps.flush_interval_seconds = 0.01
+
+    class SlowProvisioner(FakeProvisioner):
+        async def provision(
+            self,
+            bundle: Any,
+            *,
+            source: Path,
+            bundle_dir: Path,
+            work_directory: Path,
+            contract: Any | None = None,
+            instances: int = 1,
+        ) -> list[EnvironmentRuntime]:
+            for _ in range(100):
+                if any(
+                    record["type"] == "heartbeat"
+                    for record in harness.transport.event_records
+                ):
+                    break
+                await asyncio.sleep(0.005)
+            return await super().provision(
+                bundle,
+                source=source,
+                bundle_dir=bundle_dir,
+                work_directory=work_directory,
+                contract=contract,
+                instances=instances,
+            )
+
+    provisioner = SlowProvisioner(instances=2)
+    harness.deps.build_provider = lambda _capabilities, _transport: provisioner
+
+    started_calls: list[str] = []
+    two_active_observed = asyncio.Event()
+    turn_flushed_mid_call = False
+
+    class GatedCallRunner(FakeCallRunner):
+        def __init__(
+            self, adapter: he.OutboundAdapter, context: he.CallRunnerContext
+        ) -> None:
+            del context
+            super().__init__(adapter)
+
+        async def run(
+            self, scenario: FakeScenario, runtime: EnvironmentRuntime
+        ) -> CallOutcome:
+            nonlocal turn_flushed_mid_call
+            started_calls.append(scenario.scenario_key)
+            if len(started_calls) == 1:
+                await self._adapter.emit_event(
+                    type_=ob.OutboundEventType.SCENARIO_TURN,
+                    stage=HarnessStage.RUNNING,
+                    payload={
+                        "scenario_key": scenario.scenario_key,
+                        "turn": 0,
+                        "role": "agent",
+                        "participant": "agent",
+                        "start_ms": 0,
+                        "end_ms": 200,
+                        "text": "live utterance",
+                        "truncated": False,
+                        "interrupted": False,
+                        "tool_calls": [],
+                        "handoff": None,
+                    },
+                )
+            if len(started_calls) == 2 and not two_active_observed.is_set():
+                expected_active = sorted(started_calls[:2])
+                for _ in range(150):
+                    has_two_active_heartbeat = any(
+                        record["type"] == "heartbeat"
+                        and record["stage"] == HarnessStage.RUNNING.value
+                        and record["payload"]["active"] == expected_active
+                        and record["payload"]["queued"] == 1
+                        for record in harness.transport.event_records
+                    )
+                    has_mid_call_turn = any(
+                        record["type"] == "scenario_turn"
+                        for record in harness.transport.event_records
+                    )
+                    if has_two_active_heartbeat and has_mid_call_turn:
+                        turn_flushed_mid_call = True
+                        two_active_observed.set()
+                        break
+                    await asyncio.sleep(0.005)
+            elif len(started_calls) == 1:
+                await asyncio.wait_for(two_active_observed.wait(), timeout=2.0)
+            return await super().run(scenario, runtime)
+
+    harness.deps.build_call_runner = GatedCallRunner
+
+    async def execute_and_check() -> tuple[int, list[asyncio.Task[Any]]]:
+        exit_code = await he.run_job(
+            harness.job_path, harness.source, harness.output, deps=harness.deps
+        )
+        leaked = [
+            task
+            for task in asyncio.all_tasks()
+            if task.get_name().startswith("alk-outbound-") and not task.done()
+        ]
+        return exit_code, leaked
+
+    exit_code, leaked_tasks = asyncio.run(execute_and_check())
+    assert exit_code == he.EXIT_OK
+    assert leaked_tasks == []
+    assert turn_flushed_mid_call is True
+
+    provisioning_heartbeats = [
+        record
+        for record in harness.transport.event_records
+        if record["type"] == "heartbeat"
+        and record["stage"] == HarnessStage.VALIDATING_ENVIRONMENT.value
+    ]
+    assert provisioning_heartbeats
+    assert all(
+        record["payload"] == {"active": [], "queued": 3}
+        for record in provisioning_heartbeats
+    )
+
+    running_heartbeats = [
+        record
+        for record in harness.transport.event_records
+        if record["type"] == "heartbeat"
+        and record["stage"] == HarnessStage.RUNNING.value
+    ]
+    assert any(
+        len(record["payload"]["active"]) == 2
+        and record["payload"]["active"] == sorted(record["payload"]["active"])
+        and record["payload"]["queued"] == 1
+        for record in running_heartbeats
+    )
+    assert harness.transport.event_records[-1]["type"] == "terminal"
+
+
+def test_run_job_continues_best_effort_when_platform_rejects_heartbeat_as_unknown() -> None:
+    scenarios = [FakeScenario("s1", "platform-s1", [FakeSubGoal("holds", True)])]
+    harness = _build_harness(scenarios=scenarios)
+    harness.deps.heartbeat_interval_seconds = 0.015
+    harness.deps.flush_interval_seconds = 0.01
+    rejected_heartbeats: list[dict[str, Any]] = []
+    original_request = harness.transport.request
+
+    def rejecting_request(
+        method: str,
+        url: str,
+        *,
+        headers: dict[str, str],
+        json_body: dict[str, Any] | None = None,
+        data: bytes | Any | None = None,
+        timeout: float = 30.0,
+    ) -> ob.TransportResponse:
+        if "/events/" in url and method == "POST" and data is not None:
+            parsed = json.loads(bytes(data).decode("utf-8"))
+            events = parsed["events"]
+            rejected: list[dict[str, Any]] = []
+            for record in events:
+                if record["type"] == "heartbeat":
+                    rejected_heartbeats.append(record)
+                    rejected.append(
+                        {
+                            "event_id": record["event_id"],
+                            "sequence": record["sequence"],
+                            "code": "event_type_unknown",
+                            "message": "unknown event type: heartbeat",
+                        }
+                    )
+                else:
+                    harness.transport.event_records.append(record)
+            acked = max(record["sequence"] for record in events)
+            return ob.TransportResponse(
+                200,
+                {"acked_through_sequence": acked, "rejected": rejected},
+                {},
+            )
+        return original_request(
+            method,
+            url,
+            headers=headers,
+            json_body=json_body,
+            data=data,
+            timeout=timeout,
+        )
+
+    harness.transport.request = rejecting_request  # type: ignore[method-assign]
+
+    class WaitingCallRunner(FakeCallRunner):
+        def __init__(
+            self, adapter: he.OutboundAdapter, context: he.CallRunnerContext
+        ) -> None:
+            del context
+            super().__init__(adapter)
+
+        async def run(
+            self, scenario: FakeScenario, runtime: EnvironmentRuntime
+        ) -> CallOutcome:
+            for _ in range(100):
+                if len(rejected_heartbeats) >= 2:
+                    break
+                await asyncio.sleep(0.005)
+            return await super().run(scenario, runtime)
+
+    harness.deps.build_call_runner = WaitingCallRunner
+
+    async def execute_and_check() -> tuple[int, list[asyncio.Task[Any]]]:
+        exit_code = await he.run_job(
+            harness.job_path, harness.source, harness.output, deps=harness.deps
+        )
+        leaked = [
+            task
+            for task in asyncio.all_tasks()
+            if task.get_name().startswith("alk-outbound-") and not task.done()
+        ]
+        return exit_code, leaked
+
+    exit_code, leaked_tasks = asyncio.run(execute_and_check())
+    assert exit_code == he.EXIT_OK
+    assert leaked_tasks == []
+    assert len(rejected_heartbeats) >= 2
+    assert harness.transport.terminal_events()
+    assert harness.transport.receipts[("job-1", "s1")]["status"] == "passed"
+
+
+def test_run_job_stops_background_loops_on_unhandled_exception() -> None:
+    harness = _build_harness(scenarios=[])
+    harness.deps.heartbeat_interval_seconds = 0.015
+    harness.deps.flush_interval_seconds = 0.01
+
+    class ExplodingScenarioSource:
+        async def build(self, *_args: Any, **_kwargs: Any) -> list[Any]:
+            await asyncio.sleep(0.03)
+            raise RuntimeError("boom")
+
+    harness.deps.scenario_source = ExplodingScenarioSource()
+
+    async def execute_and_check() -> list[asyncio.Task[Any]]:
+        with pytest.raises(RuntimeError, match="boom"):
+            await he.run_job(
+                harness.job_path, harness.source, harness.output, deps=harness.deps
+            )
+        return [
+            task
+            for task in asyncio.all_tasks()
+            if task.get_name().startswith("alk-outbound-") and not task.done()
+        ]
+
+    assert asyncio.run(execute_and_check()) == []

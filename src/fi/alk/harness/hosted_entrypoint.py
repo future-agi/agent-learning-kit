@@ -31,9 +31,11 @@ import signal
 import sys
 import time
 import uuid
+from collections.abc import Awaitable, Iterable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
+from threading import Lock, RLock
 from typing import Any, Callable, Protocol, Sequence
 
 from pydantic import ValidationError
@@ -1241,6 +1243,9 @@ class OutboundAdapter:
         extra_secret_values: tuple[str, ...] = (),
         clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
         flush_window_seconds: float = ob.FLUSH_WINDOW_SECONDS,
+        heartbeat_interval_seconds: float | None = ob.DEFAULT_HEARTBEAT_INTERVAL_SECONDS,
+        flush_interval_seconds: float | None = ob.DEFAULT_EVENT_FLUSH_INTERVAL_SECONDS,
+        wait_for_tick: Callable[[asyncio.Event, float], Awaitable[bool]] | None = None,
     ) -> None:
         self._capabilities = capabilities
         self._spool = events_spool
@@ -1305,6 +1310,19 @@ class OutboundAdapter:
         # concurrent scenarios at W>1 racing the same remaining budget could otherwise both pass
         # the check against a snapshot neither has updated yet.
         self._artifact_budget_lock = asyncio.Lock()
+        self._heartbeat_interval_seconds = heartbeat_interval_seconds
+        self._flush_interval_seconds = flush_interval_seconds
+        self._wait_for_tick_fn = wait_for_tick
+        self._emit_lock = RLock()
+        self._sync_flush_lock = Lock()
+        self._flush_lock = asyncio.Lock()
+        self._stop_event: asyncio.Event | None = None
+        self._background_tasks: list[asyncio.Task[None]] = []
+        self._active_scenarios: set[str] = set()
+        self._completed_scenarios: set[str] = set()
+        self._seen_started_scenarios: set[str] = set()
+        self._queued_scenarios: set[str] | None = None
+        self._planned_scenario_count = 0
 
     def _persist_offline_json(self, relative_path: Path, value: object) -> None:
         """Mirror outbound records for control-plane recovery when HTTPS is unavailable.
@@ -1456,46 +1474,185 @@ class OutboundAdapter:
 
     # -- events -------------------------------------------------------------------------------
 
+    def set_planned_scenario_count(self, count: int) -> None:
+        self._planned_scenario_count = max(0, int(count))
+
+    def set_queued_scenarios(self, scenario_keys: Iterable[str]) -> None:
+        self._queued_scenarios = {
+            key
+            for key in scenario_keys
+            if key
+            and key not in self._active_scenarios
+            and key not in self._completed_scenarios
+        }
+        self._planned_scenario_count = len(self._queued_scenarios)
+
+    def heartbeat_snapshot(self) -> tuple[list[str], int]:
+        if self._queued_scenarios is not None:
+            queued = len(self._queued_scenarios)
+        else:
+            queued = max(
+                0, self._planned_scenario_count - len(self._seen_started_scenarios)
+            )
+        return sorted(self._active_scenarios), queued
+
+    def _should_stop_loops(self) -> bool:
+        return (
+            self._terminal_emitted
+            or self.is_fenced
+            or self._channel_failed_error is not None
+            or (self._stop_event is not None and self._stop_event.is_set())
+        )
+
+    async def _wait_for_tick(self, interval: float) -> bool:
+        assert self._stop_event is not None
+        if self._wait_for_tick_fn is not None:
+            return await self._wait_for_tick_fn(self._stop_event, interval)
+        try:
+            await asyncio.wait_for(self._stop_event.wait(), timeout=interval)
+            return True
+        except asyncio.TimeoutError:
+            return False
+
+    def start_background_loops(self) -> None:
+        if self._background_tasks:
+            return
+        self._stop_event = asyncio.Event()
+        if (
+            self._heartbeat_interval_seconds is not None
+            and self._heartbeat_interval_seconds > 0
+        ):
+            self._background_tasks.append(
+                asyncio.create_task(
+                    self._heartbeat_loop(),
+                    name="alk-outbound-heartbeat",
+                )
+            )
+        if (
+            self._flush_interval_seconds is not None
+            and self._flush_interval_seconds > 0
+        ):
+            self._background_tasks.append(
+                asyncio.create_task(
+                    self._periodic_flush_loop(),
+                    name="alk-outbound-periodic-flush",
+                )
+            )
+
+    async def stop_background_loops(self, *, grace_seconds: float = 2.0) -> None:
+        tasks = list(self._background_tasks)
+        self._background_tasks.clear()
+        if self._stop_event is not None:
+            self._stop_event.set()
+        if not tasks:
+            return
+        done, pending = await asyncio.wait(tasks, timeout=grace_seconds)
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        for task in done:
+            if not task.cancelled():
+                exc = task.exception()
+                if exc is not None:
+                    logger.warning(
+                        "outbound background task %s ended with error: %r",
+                        task.get_name(),
+                        exc,
+                    )
+
+    def _tick_deadline(self, interval: float) -> float:
+        tick_deadline = time.monotonic() + max(interval, 1.0)
+        flush_window_deadline = self.deadline()
+        if flush_window_deadline is not None:
+            return min(tick_deadline, flush_window_deadline)
+        return tick_deadline
+
+    async def _heartbeat_loop(self) -> None:
+        assert self._heartbeat_interval_seconds is not None
+        interval = self._heartbeat_interval_seconds
+        while not self._should_stop_loops():
+            stopped = await self._wait_for_tick(interval)
+            if stopped or self._should_stop_loops():
+                break
+            try:
+                await self.heartbeat(deadline=self._tick_deadline(interval))
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.warning("outbound heartbeat tick failed", exc_info=True)
+
+    async def _periodic_flush_loop(self) -> None:
+        assert self._flush_interval_seconds is not None
+        interval = self._flush_interval_seconds
+        while not self._should_stop_loops():
+            stopped = await self._wait_for_tick(interval)
+            if stopped or self._should_stop_loops():
+                break
+            try:
+                await self._flush_pending_once(deadline=self._tick_deadline(interval))
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.warning("outbound periodic flush tick failed", exc_info=True)
+
+    async def _flush_pending_once(self, *, deadline: float | None = None) -> None:
+        target_sequence = self._spool.next_sequence - 1
+        effective_deadline = self.deadline() if deadline is None else deadline
+        while not self._should_stop_loops():
+            before = self._spool.watermark()
+            if before >= target_sequence or not self._spool.pending_since_watermark():
+                break
+            await self.aflush_events(deadline=effective_deadline)
+            if self._should_stop_loops() or self._spool.watermark() == before:
+                break
+            if effective_deadline is not None and time.monotonic() >= effective_deadline:
+                break
+
     def _emit_event(
         self,
         *,
-        stage: HarnessStage,
+        stage: HarnessStage | None,
         type_: ob.OutboundEventType,
         payload: dict[str, Any],
     ) -> None:
-        if self.is_fenced:
-            return  # "stop emitting" -- no event of any type once fenced.
-        if self._terminal_emitted:
-            # `_bounded_close()` runs after the terminal is spooled -- an in-flight reconcile
-            # inside it can still call back into world_unhealthy/log. v1.3's "terminal ... exactly
-            # one, last emitted" is a hard invariant: anything after it is dropped locally, not
-            # spooled, rather than silently landing after the event the platform already finalized on.
-            # This also drops the rejected-event error log for anything the platform rejects on the
-            # SAME flush that carries the terminal -- diagnostic-quality only, since the rejected
-            # bytes are still recoverable as a `log`-kind artifact.
-            logger.warning(
-                "outbound event dropped after terminal: type=%s stage=%s",
-                type_.value,
-                stage.value,
+        with self._emit_lock:
+            if self.is_fenced:
+                return  # "stop emitting" -- no event of any type once fenced.
+            resolved_stage = self._current_stage if stage is None else stage
+            if self._terminal_emitted:
+                # `_bounded_close()` runs after the terminal is spooled -- an in-flight reconcile
+                # inside it can still call back into world_unhealthy/log. v1.3's "terminal ... exactly
+                # one, last emitted" is a hard invariant: anything after it is dropped locally, not
+                # spooled, rather than silently landing after the event the platform already finalized on.
+                # This also drops the rejected-event error log for anything the platform rejects on the
+                # SAME flush that carries the terminal -- diagnostic-quality only, since the rejected
+                # bytes are still recoverable as a `log`-kind artifact.
+                logger.warning(
+                    "outbound event dropped after terminal: type=%s stage=%s",
+                    type_.value,
+                    resolved_stage.value,
+                )
+                return
+            event_id = f"event_{uuid.uuid4().hex}"
+            record = self._event_builder(
+                event_id=event_id,
+                emitted_at=self._clock(),
+                stage=resolved_stage,
+                type=type_,
+                payload=payload,
             )
-            return
-        event_id = f"event_{uuid.uuid4().hex}"
-        record = self._event_builder(
-            event_id=event_id,
-            emitted_at=self._clock(),
-            stage=stage,
-            type=type_,
-            payload=payload,
-        )
-        spooled = self._spool.append(record)
-        if type_ is ob.OutboundEventType.TERMINAL:
-            self._terminal_sequence = spooled.sequence
-        self._current_stage = stage
+            spooled = self._spool.append(record)
+            if type_ is ob.OutboundEventType.TERMINAL:
+                self._terminal_sequence = spooled.sequence
+                self._terminal_emitted = True
+            if stage is not None:
+                self._current_stage = stage
 
     async def _aemit_event(
         self,
         *,
-        stage: HarnessStage,
+        stage: HarnessStage | None,
         type_: ob.OutboundEventType,
         payload: dict[str, Any],
     ) -> None:
@@ -1505,15 +1662,42 @@ class OutboundAdapter:
             self._emit_event, stage=stage, type_=type_, payload=payload
         )
 
-    def stage_changed(self, to: HarnessStage) -> None:
-        frm = self._current_stage.value if self._stage_started else None
-        self._stage_started = True
-        observability.stage(to.value)
-        self._emit_event(
-            stage=to,
-            type_=ob.OutboundEventType.STAGE_CHANGED,
-            payload={"from": frm, "to": to.value},
+    async def emit_event(
+        self,
+        *,
+        type_: ob.OutboundEventType,
+        payload: dict[str, Any],
+        stage: HarnessStage | None = None,
+        flush: bool | None = None,
+        deadline: float | None = None,
+    ) -> None:
+        await self._aemit_event(stage=stage, type_=type_, payload=payload)
+        should_flush = (
+            flush if flush is not None else type_ in ob.IMMEDIATE_FLUSH_EVENT_TYPES
         )
+        if should_flush:
+            await self.aflush_events(deadline=deadline)
+
+    async def heartbeat(self, *, deadline: float | None = None) -> None:
+        if self._should_stop_loops():
+            return
+        active, queued = self.heartbeat_snapshot()
+        await self.emit_event(
+            type_=ob.OutboundEventType.HEARTBEAT,
+            payload={"active": active, "queued": queued},
+            deadline=deadline,
+        )
+
+    def stage_changed(self, to: HarnessStage) -> None:
+        with self._emit_lock:
+            frm = self._current_stage.value if self._stage_started else None
+            self._stage_started = True
+            observability.stage(to.value)
+            self._emit_event(
+                stage=to,
+                type_=ob.OutboundEventType.STAGE_CHANGED,
+                payload={"from": frm, "to": to.value},
+            )
 
     def baseline_frozen(self, *, inputs_digest: str, baseline_ref: str) -> None:
         self._emit_event(
@@ -1534,14 +1718,26 @@ class OutboundAdapter:
     def flush_events(
         self, *, deadline: float | None = None
     ) -> ob.EventsFlushResult | None:
-        return self._guarded(lambda: self._events.flush(deadline=deadline))
+        with self._sync_flush_lock:
+            return self._guarded(lambda: self._events.flush(deadline=deadline))
 
     async def aflush_events(self, *, deadline: float | None = None) -> None:
-        result = await asyncio.to_thread(self.flush_events, deadline=deadline)
+        async with self._flush_lock:
+            result = await asyncio.to_thread(self.flush_events, deadline=deadline)
         # a rejected event's own payload never reaches the platform any other way -- surface
         # it via a `log` event (error) and keep the bytes recoverable as a `log`-kind artifact,
         # keyed off `dropped_records` (captured before the spool physically drops them).
-        if result is None or not result.rejected:
+        if result is None:
+            return
+        if result.error is not None:
+            logger.warning(
+                "outbound events flush failed: code=%s status=%s message=%s",
+                result.error.code,
+                result.error.status_code,
+                result.error.message,
+            )
+            return
+        if not result.rejected:
             return
         if self._terminal_sequence is not None and any(
             entry.get("sequence") == self._terminal_sequence
@@ -1571,6 +1767,10 @@ class OutboundAdapter:
     async def scenario_started(
         self, *, scenario_key: str, world_index: int, scenario_attempt: int
     ) -> None:
+        self._active_scenarios.add(scenario_key)
+        self._seen_started_scenarios.add(scenario_key)
+        if self._queued_scenarios is not None:
+            self._queued_scenarios.discard(scenario_key)
         await self._aemit_event(
             stage=HarnessStage.RUNNING,
             type_=ob.OutboundEventType.SCENARIO_STARTED,
@@ -1626,7 +1826,7 @@ class OutboundAdapter:
 
     async def log(self, *, level: str, message: str) -> None:
         await self._aemit_event(
-            stage=self._current_stage,
+            stage=None,
             type_=ob.OutboundEventType.LOG,
             payload={"level": level, "message": message},
         )
@@ -1634,6 +1834,10 @@ class OutboundAdapter:
     async def receipt(self, receipt: ResultReceipt) -> None:
         if self.is_fenced:
             return
+        self._active_scenarios.discard(receipt.scenario_key)
+        self._completed_scenarios.add(receipt.scenario_key)
+        if self._queued_scenarios is not None:
+            self._queued_scenarios.discard(receipt.scenario_key)
         # counted only once a push is actually attempted -- counting before this point would
         # include receipts that were never pushed (and the counts feed the terminal payload).
         self._scenario_counts[receipt.status] = (
@@ -2045,7 +2249,8 @@ class OutboundAdapter:
             type_=ob.OutboundEventType.TERMINAL,
             payload=payload,
         )
-        self._terminal_emitted = True
+        if not self._terminal_emitted:
+            return False
         # arm the flush window HERE, unconditionally -- "120s from the cancel signal / TTL /
         # terminal event," not only when a cancel was separately observed.
         self.arm_flush_window()
@@ -2291,6 +2496,9 @@ class HostedEntrypointDeps:
     secrets_path: Path = field(default_factory=lambda: SECRETS_PATH)
     simulator_secrets_path: Path = field(default_factory=lambda: SIMULATOR_SECRETS_PATH)
     flush_window_seconds: float = ob.FLUSH_WINDOW_SECONDS
+    heartbeat_interval_seconds: float | None = ob.DEFAULT_HEARTBEAT_INTERVAL_SECONDS
+    flush_interval_seconds: float | None = ob.DEFAULT_EVENT_FLUSH_INTERVAL_SECONDS
+    wait_for_tick: Callable[[asyncio.Event, float], Awaitable[bool]] | None = None
     install_sigterm_handler: Callable[[CancelState], Callable[[], None]] = field(
         default=default_install_sigterm_handler
     )
@@ -2481,6 +2689,9 @@ async def run_job(
         extra_secret_values=declared_secret_values,
         clock=deps.clock,
         flush_window_seconds=deps.flush_window_seconds,
+        heartbeat_interval_seconds=deps.heartbeat_interval_seconds,
+        flush_interval_seconds=deps.flush_interval_seconds,
+        wait_for_tick=deps.wait_for_tick,
     )
 
     cancel_state = CancelState(deps.cancel_path)
@@ -2535,6 +2746,7 @@ async def run_job(
         `scheduler_result` is only ever passed by the three call sites reached AFTER
         `scheduler.run()` -- pre-run terminals (`_fail`, the boundary `_canceled()` checks) have
         no `RunResult` and pass nothing, so this stays a no-op there."""
+        await adapter.stop_background_loops()
         if not await asyncio.to_thread(usage_reporter.report):
             logger.error(
                 "Hosted usage report could not be delivered before terminalization "
@@ -2698,6 +2910,17 @@ async def run_job(
                 retryable=unusable.retryable,
                 details=unusable.details,
             )
+
+        execution_manifest = (job.metadata or {}).get("execution_manifest")
+        if isinstance(execution_manifest, list) and execution_manifest:
+            adapter.set_queued_scenarios(
+                entry["execution_key"]
+                for entry in execution_manifest
+                if isinstance(entry, dict) and isinstance(entry.get("execution_key"), str)
+            )
+        else:
+            adapter.set_planned_scenario_count(job.scenario_count)
+        adapter.start_background_loops()
 
         try:
             broker_socket = await asyncio.to_thread(initialize_hosted_compose, job, source)
@@ -3075,6 +3298,8 @@ async def run_job(
                 message=scenario_defect,
             )
 
+        adapter.set_queued_scenarios(scenario.scenario_key for scenario in scenarios)
+
         # Authoring is a terminal preparation step. A later user-submitted Run
         # carries the immutable execution manifest that selects scenarios and
         # expands trials; only those jobs may enter the scheduler.
@@ -3154,6 +3379,7 @@ async def run_job(
             HarnessStage.COMPLETED, complete=True, scheduler_result=(scheduler, result)
         )
     finally:
+        await adapter.stop_background_loops()
         if pool is not None:
             try:
                 await (

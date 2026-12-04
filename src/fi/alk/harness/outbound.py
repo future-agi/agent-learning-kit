@@ -64,6 +64,8 @@ from pydantic import (
     ConfigDict,
     Field,
     JsonValue,
+    StrictBool,
+    StrictInt,
     ValidationError,
     field_serializer,
     model_validator,
@@ -87,6 +89,13 @@ MANIFEST_SCHEMA_VERSION = "futureagi.harness-manifest.v1"
 # size check -- no longer just declared and unused.
 EVENTS_MAX_BATCH = 100
 EVENT_PAYLOAD_MAX_BYTES = 32 * 1024
+DEFAULT_HEARTBEAT_INTERVAL_SECONDS = 5.0
+DEFAULT_EVENT_FLUSH_INTERVAL_SECONDS = 1.5
+HEARTBEAT_MAX_ACTIVE_ITEMS = 5000
+SCENARIO_TURN_TEXT_MAX_CHARS = 4000
+SCENARIO_TURN_PARTICIPANT_MAX_CHARS = 120
+SCENARIO_TURN_TOOL_PREVIEW_MAX_CHARS = 500
+SCENARIO_TURN_MAX_TOOL_CALLS = 100
 # N7: a cumulative-bytes cap on top of EVENTS_MAX_BATCH's event-count cap. 100 events * 32KB could
 # reach ~3.2MB; this keeps a proactively-built batch comfortably under a common ~1MB ingress cap
 # (nginx's default) so 413 is the exception, not the steady state -- EventsClient.flush() still
@@ -630,8 +639,27 @@ class OutboundEventType(str, Enum):
     SCENARIO_STARTED = "scenario_started"
     SCENARIO_RETRIED = "scenario_retried"
     CALL_CONNECTED = "call_connected"
+    HEARTBEAT = "heartbeat"
+    SCENARIO_TURN = "scenario_turn"
+    SCENARIO_GRADING = "scenario_grading"
+    PROVIDER_PAUSED = "provider_paused"
+    PROVIDER_RESUMED = "provider_resumed"
+    CALL_MONITOR = "call_monitor"
     LOG = "log"
     TERMINAL = "terminal"
+
+
+IMMEDIATE_FLUSH_EVENT_TYPES: frozenset[OutboundEventType] = frozenset(
+    {
+        OutboundEventType.SCENARIO_STARTED,
+        OutboundEventType.CALL_CONNECTED,
+        OutboundEventType.HEARTBEAT,
+        OutboundEventType.SCENARIO_GRADING,
+        OutboundEventType.PROVIDER_PAUSED,
+        OutboundEventType.PROVIDER_RESUMED,
+        OutboundEventType.CALL_MONITOR,
+    }
+)
 
 
 class StageChangedPayload(BaseModel):
@@ -703,6 +731,132 @@ class CallConnectedPayload(BaseModel):
     provider_call_id: str = Field(min_length=1, max_length=255, pattern=r"\S")
 
 
+class ScenarioTurnRole(str, Enum):
+    CALLER = "caller"
+    AGENT = "agent"
+    WORKER = "worker"
+    SYSTEM = "system"
+
+
+class ScenarioTurnToolCallStatus(str, Enum):
+    PENDING = "pending"
+    OK = "ok"
+    ERROR = "error"
+
+
+class HeartbeatPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    active: list[str] = Field(max_length=HEARTBEAT_MAX_ACTIVE_ITEMS)
+    queued: StrictInt = Field(ge=0)
+
+    @model_validator(mode="after")
+    def _validate_active(self) -> "HeartbeatPayload":
+        seen: set[str] = set()
+        for scenario_key in self.active:
+            if (
+                not scenario_key
+                or len(scenario_key) > 255
+                or not scenario_key.strip()
+            ):
+                raise ValueError(
+                    "heartbeat_active_scenario_key_invalid: each active scenario_key must be 1..255 non-blank chars"
+                )
+            if scenario_key in seen:
+                raise ValueError(
+                    f"heartbeat_active_duplicate_key: duplicate scenario_key {scenario_key!r}"
+                )
+            seen.add(scenario_key)
+        return self
+
+
+class ScenarioTurnToolCall(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: str = Field(min_length=1, max_length=128)
+    name: str = Field(min_length=1, max_length=255)
+    status: ScenarioTurnToolCallStatus
+    latency_ms: StrictInt | None = Field(ge=0)
+    args_preview: str = Field(max_length=SCENARIO_TURN_TOOL_PREVIEW_MAX_CHARS)
+    result_preview: str = Field(max_length=SCENARIO_TURN_TOOL_PREVIEW_MAX_CHARS)
+
+
+class ScenarioTurnHandoff(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    from_participant: str = Field(
+        alias="from", min_length=1, max_length=SCENARIO_TURN_PARTICIPANT_MAX_CHARS
+    )
+    to: str = Field(min_length=1, max_length=SCENARIO_TURN_PARTICIPANT_MAX_CHARS)
+
+
+class ScenarioTurnPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    scenario_key: str = Field(min_length=1, max_length=255)
+    turn: StrictInt = Field(ge=0)
+    role: ScenarioTurnRole
+    participant: str = Field(max_length=SCENARIO_TURN_PARTICIPANT_MAX_CHARS)
+    start_ms: StrictInt = Field(ge=0)
+    end_ms: StrictInt | None = Field(ge=0)
+    text: str = Field(max_length=SCENARIO_TURN_TEXT_MAX_CHARS)
+    truncated: StrictBool
+    interrupted: StrictBool
+    tool_calls: list[ScenarioTurnToolCall] = Field(
+        max_length=SCENARIO_TURN_MAX_TOOL_CALLS
+    )
+    handoff: ScenarioTurnHandoff | None
+
+
+class ScenarioGradingPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    scenario_key: str = Field(min_length=1, max_length=255, pattern=r"\S")
+
+
+class ProviderPausedPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    provider: str = Field(min_length=1, max_length=64, pattern=r"\S")
+    status_code: Literal[429, 503]
+    retry_after_s: StrictInt = Field(ge=0, le=3600)
+    queued: StrictInt = Field(ge=0)
+
+
+class ProviderResumedPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    provider: str = Field(min_length=1, max_length=64, pattern=r"\S")
+
+
+def _is_valid_rfc3339_datetime(value: str) -> bool:
+    if "T" not in value and "t" not in value:
+        return False
+    normalized = value[:-1] + "+00:00" if value.endswith(("Z", "z")) else value
+    try:
+        parsed = datetime.fromisoformat(normalized)
+    except ValueError:
+        return False
+    return parsed.tzinfo is not None
+
+
+class CallMonitorPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    scenario_key: str = Field(min_length=1, max_length=255, pattern=r"\S")
+    provider: Literal["vapi"]
+    listen_url: str = Field(min_length=1, max_length=2048, pattern=r"^wss?://")
+    expires_at: str | None
+
+    @model_validator(mode="after")
+    def _validate_expires_at(self) -> "CallMonitorPayload":
+        if self.expires_at is not None and not _is_valid_rfc3339_datetime(
+            self.expires_at
+        ):
+            raise ValueError("call_monitor_expires_at_invalid")
+        return self
+
+
 class ScenarioRetriedPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -758,6 +912,213 @@ def truncate_log_message(
         else:
             hi = mid - 1
     return best
+
+
+def truncate_text(
+    value: str, max_chars: int, *, marker: str = _LOG_TRUNCATION_MARKER
+) -> tuple[str, bool]:
+    if len(value) <= max_chars:
+        return value, False
+    if max_chars <= len(marker):
+        return marker[:max_chars], True
+    return value[: max_chars - len(marker)] + marker, True
+
+
+def truncate_heartbeat_payload(
+    payload: Mapping[str, Any],
+    *,
+    max_payload_bytes: int = EVENT_PAYLOAD_MAX_BYTES,
+) -> dict[str, Any]:
+    result = dict(payload)
+    active = result.get("active")
+    if not isinstance(active, list):
+        return result
+    capped_active = list(active[:HEARTBEAT_MAX_ACTIVE_ITEMS])
+    result["active"] = capped_active
+    if len(canonical_bytes(result)) <= max_payload_bytes:
+        return result
+    lo, hi, best = 0, len(capped_active), []
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        candidate = capped_active[:mid]
+        if (
+            len(canonical_bytes({**result, "active": candidate}))
+            <= max_payload_bytes
+        ):
+            best = candidate
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    result["active"] = best
+    return result
+
+
+def _with_preview_limit(
+    tool_calls: list[Any], max_preview_chars: int
+) -> list[Any]:
+    bounded: list[Any] = []
+    for item in tool_calls:
+        if not isinstance(item, dict):
+            bounded.append(item)
+            continue
+        updated = dict(item)
+        for key in ("args_preview", "result_preview"):
+            raw_preview = updated.get(key)
+            if isinstance(raw_preview, str):
+                updated[key], _ = truncate_text(raw_preview, max_preview_chars)
+        bounded.append(updated)
+    return bounded
+
+
+def truncate_scenario_turn_payload(
+    payload: Mapping[str, Any],
+    *,
+    max_payload_bytes: int = EVENT_PAYLOAD_MAX_BYTES,
+) -> dict[str, Any]:
+    """Enforce `scenario_turn` field limits and the 32 KB serialized payload budget,
+    setting `truncated=True` whenever any field or tool list is shortened."""
+    result = dict(payload)
+    has_bool_truncated = isinstance(result.get("truncated"), bool)
+    was_truncated = bool(result["truncated"]) if has_bool_truncated else False
+
+    participant = result.get("participant")
+    if isinstance(participant, str):
+        result["participant"], _ = truncate_text(
+            participant, SCENARIO_TURN_PARTICIPANT_MAX_CHARS
+        )
+
+    turn_text = result.get("text")
+    if isinstance(turn_text, str):
+        result["text"], text_cut = truncate_text(
+            turn_text, SCENARIO_TURN_TEXT_MAX_CHARS
+        )
+        was_truncated = was_truncated or text_cut
+
+    raw_tool_calls = result.get("tool_calls")
+    if isinstance(raw_tool_calls, list):
+        if len(raw_tool_calls) > SCENARIO_TURN_MAX_TOOL_CALLS:
+            was_truncated = True
+        capped_calls: list[Any] = []
+        for entry in raw_tool_calls[:SCENARIO_TURN_MAX_TOOL_CALLS]:
+            if not isinstance(entry, dict):
+                capped_calls.append(entry)
+                continue
+            updated = dict(entry)
+            for key in ("args_preview", "result_preview"):
+                raw_preview = updated.get(key)
+                if isinstance(raw_preview, str):
+                    updated[key], preview_cut = truncate_text(
+                        raw_preview, SCENARIO_TURN_TOOL_PREVIEW_MAX_CHARS
+                    )
+                    was_truncated = was_truncated or preview_cut
+            capped_calls.append(updated)
+        result["tool_calls"] = capped_calls
+
+    if has_bool_truncated and was_truncated:
+        result["truncated"] = True
+
+    if len(canonical_bytes(result)) <= max_payload_bytes:
+        return result
+
+    if has_bool_truncated:
+        result["truncated"] = True
+
+    tool_calls = result.get("tool_calls")
+    if isinstance(tool_calls, list) and tool_calls:
+        zero_preview_calls = _with_preview_limit(tool_calls, 0)
+        if (
+            len(canonical_bytes({**result, "tool_calls": zero_preview_calls}))
+            <= max_payload_bytes
+        ):
+            lo, hi = 0, SCENARIO_TURN_TOOL_PREVIEW_MAX_CHARS
+            best_calls = zero_preview_calls
+            while lo <= hi:
+                mid = (lo + hi) // 2
+                candidate_calls = _with_preview_limit(tool_calls, mid)
+                if (
+                    len(
+                        canonical_bytes(
+                            {**result, "tool_calls": candidate_calls}
+                        )
+                    )
+                    <= max_payload_bytes
+                ):
+                    best_calls = candidate_calls
+                    lo = mid + 1
+                else:
+                    hi = mid - 1
+            result["tool_calls"] = best_calls
+            return result
+        result["tool_calls"] = zero_preview_calls
+
+        lo, hi = 0, len(zero_preview_calls)
+        best_prefix: list[Any] = []
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            candidate_calls = zero_preview_calls[:mid]
+            if (
+                len(canonical_bytes({**result, "tool_calls": candidate_calls}))
+                <= max_payload_bytes
+            ):
+                best_prefix = candidate_calls
+                lo = mid + 1
+            else:
+                hi = mid - 1
+        result["tool_calls"] = best_prefix
+        if len(canonical_bytes(result)) <= max_payload_bytes:
+            return result
+
+    current_text = result.get("text")
+    if isinstance(current_text, str):
+        base_text = current_text.removesuffix(_LOG_TRUNCATION_MARKER)
+        marker_candidate = {**result, "text": _LOG_TRUNCATION_MARKER}
+        if len(canonical_bytes(marker_candidate)) <= max_payload_bytes:
+            lo, hi, best_text = 0, len(base_text), _LOG_TRUNCATION_MARKER
+            while lo <= hi:
+                mid = (lo + hi) // 2
+                candidate_text = base_text[:mid] + _LOG_TRUNCATION_MARKER
+                if (
+                    len(candidate_text) <= SCENARIO_TURN_TEXT_MAX_CHARS
+                    and len(canonical_bytes({**result, "text": candidate_text}))
+                    <= max_payload_bytes
+                ):
+                    best_text = candidate_text
+                    lo = mid + 1
+                else:
+                    hi = mid - 1
+            result["text"] = best_text
+        elif len(canonical_bytes({**result, "text": ""})) <= max_payload_bytes:
+            result["text"] = ""
+
+    return result
+
+
+def enforce_event_payload_cap(
+    event_type: OutboundEventType,
+    payload: Mapping[str, Any],
+    *,
+    max_payload_bytes: int = EVENT_PAYLOAD_MAX_BYTES,
+) -> dict[str, Any]:
+    """Apply event-specific truncation rules to keep serialized payloads within
+    `max_payload_bytes`. Non-truncatable event types are returned unchanged so
+    `HostedEventDraft` still hard-rejects oversized payloads."""
+    bounded = dict(payload)
+    if event_type is OutboundEventType.LOG:
+        level, message = bounded.get("level"), bounded.get("message")
+        if isinstance(level, str) and isinstance(message, str):
+            bounded["message"] = truncate_log_message(
+                level, message, max_payload_bytes=max_payload_bytes
+            )
+        return bounded
+    if event_type is OutboundEventType.SCENARIO_TURN:
+        return truncate_scenario_turn_payload(
+            bounded, max_payload_bytes=max_payload_bytes
+        )
+    if event_type is OutboundEventType.HEARTBEAT:
+        return truncate_heartbeat_payload(
+            bounded, max_payload_bytes=max_payload_bytes
+        )
+    return bounded
 
 
 class TerminalFailure(BaseModel):
@@ -821,6 +1182,12 @@ _PAYLOAD_MODELS: dict[OutboundEventType, type[BaseModel]] = {
     OutboundEventType.SCENARIO_STARTED: ScenarioStartedPayload,
     OutboundEventType.SCENARIO_RETRIED: ScenarioRetriedPayload,
     OutboundEventType.CALL_CONNECTED: CallConnectedPayload,
+    OutboundEventType.HEARTBEAT: HeartbeatPayload,
+    OutboundEventType.SCENARIO_TURN: ScenarioTurnPayload,
+    OutboundEventType.SCENARIO_GRADING: ScenarioGradingPayload,
+    OutboundEventType.PROVIDER_PAUSED: ProviderPausedPayload,
+    OutboundEventType.PROVIDER_RESUMED: ProviderResumedPayload,
+    OutboundEventType.CALL_MONITOR: CallMonitorPayload,
     OutboundEventType.LOG: LogPayload,
     OutboundEventType.TERMINAL: TerminalPayload,
 }
@@ -929,12 +1296,34 @@ def build_event_record(
     """
     payload = dict(payload)
     if type is OutboundEventType.LOG:
-        level, message = payload.get("level"), payload.get("message")
+        message = payload.get("message")
         if isinstance(message, str):
-            message = redact_outbound_text(message, extra_secret_values)
-            if isinstance(level, str):
-                message = truncate_log_message(level, message)
-            payload["message"] = message
+            payload["message"] = redact_outbound_text(message, extra_secret_values)
+    elif type is OutboundEventType.SCENARIO_TURN:
+        turn_text = payload.get("text")
+        if isinstance(turn_text, str):
+            payload["text"] = redact_outbound_text(turn_text, extra_secret_values)
+        participant = payload.get("participant")
+        if isinstance(participant, str):
+            payload["participant"] = redact_outbound_text(
+                participant, extra_secret_values
+            )
+        tool_calls = payload.get("tool_calls")
+        if isinstance(tool_calls, list):
+            redacted_calls: list[Any] = []
+            for entry in tool_calls:
+                if not isinstance(entry, dict):
+                    redacted_calls.append(entry)
+                    continue
+                redacted_entry = dict(entry)
+                for key in ("args_preview", "result_preview"):
+                    raw_preview = redacted_entry.get(key)
+                    if isinstance(raw_preview, str):
+                        redacted_entry[key] = redact_outbound_text(
+                            raw_preview, extra_secret_values
+                        )
+                redacted_calls.append(redacted_entry)
+            payload["tool_calls"] = redacted_calls
     elif type is OutboundEventType.WORLD_UNHEALTHY:
         cause = payload.get("cause")
         if isinstance(cause, str):
@@ -958,6 +1347,8 @@ def build_event_record(
                     failure["message"], extra_secret_values
                 )
             payload["failure"] = redacted_failure
+    if isinstance(type, OutboundEventType):
+        payload = enforce_event_payload_cap(type, payload)
     digest = event_payload_digest(payload)
     draft = HostedEventDraft(
         event_id=event_id,
@@ -3294,13 +3685,21 @@ __all__ = [
     "ARTIFACT_CHUNKED_UPLOAD_THRESHOLD_BYTES",
     "CAPABILITIES_PATH",
     "CAPABILITIES_SCHEMA_VERSION",
+    "DEFAULT_EVENT_FLUSH_INTERVAL_SECONDS",
+    "DEFAULT_HEARTBEAT_INTERVAL_SECONDS",
     "EVENTS_MAX_BATCH",
     "EVENTS_MAX_BATCH_BYTES",
     "EVENT_PAYLOAD_MAX_BYTES",
     "EVENT_SCHEMA_VERSION",
     "FLUSH_WINDOW_SECONDS",
+    "HEARTBEAT_MAX_ACTIVE_ITEMS",
+    "IMMEDIATE_FLUSH_EVENT_TYPES",
     "MANIFEST_SCHEMA_VERSION",
     "RESULT_SCHEMA_VERSION",
+    "SCENARIO_TURN_MAX_TOOL_CALLS",
+    "SCENARIO_TURN_PARTICIPANT_MAX_CHARS",
+    "SCENARIO_TURN_TEXT_MAX_CHARS",
+    "SCENARIO_TURN_TOOL_PREVIEW_MAX_CHARS",
     "ArtifactBudgetTracker",
     "ArtifactKind",
     "ArtifactManifestDraft",
@@ -3344,7 +3743,17 @@ __all__ = [
     "ScenarioRetriedPayload",
     "ScenarioStartedPayload",
     "CallConnectedPayload",
+    "CallMonitorPayload",
+    "HeartbeatPayload",
+    "ProviderPausedPayload",
+    "ProviderResumedPayload",
+    "ScenarioGradingPayload",
     "ScenarioStatus",
+    "ScenarioTurnHandoff",
+    "ScenarioTurnPayload",
+    "ScenarioTurnRole",
+    "ScenarioTurnToolCall",
+    "ScenarioTurnToolCallStatus",
     "SpooledRecord",
     "StageChangedPayload",
     "SubGoalResult",
@@ -3371,7 +3780,11 @@ __all__ = [
     "load_capabilities",
     "priority_class",
     "redact_outbound_text",
+    "enforce_event_payload_cap",
     "sha256_digest",
+    "truncate_heartbeat_payload",
     "truncate_log_message",
+    "truncate_scenario_turn_payload",
+    "truncate_text",
     "whole_object_digest",
 ]
