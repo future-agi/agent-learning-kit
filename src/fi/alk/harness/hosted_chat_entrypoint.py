@@ -82,6 +82,17 @@ _PENDING_QUESTION = ".futureagi-pending-question.json"
 _BUILD_FINISHED = ".futureagi-build-finished.json"
 
 
+def _sealed_v2(manifest: Path) -> bool:
+    """Whether the workspace's bundle is the build's sealed v2 bundle. A session export over it would be sealed beside
+    its certificate, and runs and edits refuse a v1 bundle; a later world change reaches it by resealing instead."""
+    from .bundle_v2 import BUNDLE_V2_SCHEMA_VERSION
+
+    try:
+        return json.loads(manifest.read_text(encoding="utf-8")).get("schema_version") == BUNDLE_V2_SCHEMA_VERSION
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
 def _proof_summary(proofs: dict[str, dict[str, Any]], keys: list[str], counts: dict[str, int]) -> str:
     """The proof counts the closing summary must repeat, with the tools and reasons behind them."""
     tools = sorted(
@@ -2468,7 +2479,8 @@ class HostedChatRuntime:
             job = None
         if has_contract and not (self.workspace / "generic-harness" / "source-model.json").is_file():
             after_contract(self.workspace, self.source, job)
-        if has_world and (world_changed or not (self.workspace / "environment-bundle" / "manifest.json").is_file()):
+        manifest = self.workspace / "environment-bundle" / "manifest.json"
+        if has_world and (world_changed or not manifest.is_file()) and not _sealed_v2(manifest):
             after_world(self.source if self.source.is_dir() else None, self.workspace, load_contract(self.workspace))
 
     def _environment_refused(self) -> bool:
