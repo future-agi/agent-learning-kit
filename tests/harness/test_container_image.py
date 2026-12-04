@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import io
 import json
+import logging
 import os
 import sqlite3
 import stat
@@ -22,6 +24,7 @@ import fi.alk.harness.container_image as container_image_pkg
 from fi.alk.harness import (
     ContainerImageError,
     RegistryAuth,
+    author_container_image_workspace,
     cli as harness_cli,
     inspect_container_image,
     prepare_container_image_workspace,
@@ -37,7 +40,6 @@ from fi.alk.harness.container_image import (
     ContainerResourceLimits,
     ContainerRuntime,
     ProofCheck,
-    RowExpectation,
     derive_container_limits,
 )
 from fi.alk.harness.container_image.models import (
@@ -56,14 +58,11 @@ from fi.alk.harness.container_image.pii import detect_personal_data
 from fi.alk.harness.container_image.probe import (
     DockerImageProbeRunner,
     LocalFixtureProbeRunner,
+    _force_remove_container,
     _run_capped_subprocess,
     build_introspect_script,
     build_isolated_docker_args,
     extract_sqlite_schema,
-)
-from fi.alk.harness.container_image.proof import (
-    check_row_expectations,
-    diff_row_expectations,
 )
 from fi.alk.harness.container_image.world_builder import (
     IMAGE_INSPECTION_FILE,
@@ -1292,13 +1291,14 @@ def test_personal_data_drop_column_removes_column_and_refuses_pk_fk(
     assert "phone" in col_names
     assert '"ssn"' not in eff_sql
 
-    # Build authored world respecting dropped columns and verify proof + seal succeed.
-    authored_dir, steps = _build_authored_orders_world(
-        tmp_path / "authored_drop",
+    # Build authored world + suite respecting dropped columns and verify proof + seal succeed.
+    authored_dir, _ = _build_authored_orders_world(
+        tmp_path / "authored_drop" / "world",
         drop_inspection,
         drop_customer_cols={"ssn", "email"},
     )
-    proof = prove_container_world(drop_inspection, authored_dir, reference_steps=steps)
+    suite_dir = _write_authored_orders_suite(tmp_path / "authored_drop")
+    proof = prove_container_world(drop_inspection, authored_dir, suite_dir=suite_dir)
     assert proof.all_passed is True
 
     release_dir = tmp_path / "dropped_release"
@@ -1307,7 +1307,7 @@ def test_personal_data_drop_column_removes_column_and_refuses_pk_fk(
         authored_dir,
         release_dir,
         name="dropped_pii_world",
-        reference_steps=steps,
+        suite_dir=suite_dir,
     )
     restored = restore_world_snapshot(release_dir / "world")
     try:
@@ -1438,6 +1438,7 @@ def test_tickets_schema_authored_handlers_and_row_keyed_update_proof(
     )
 
     # Prepare the harness design workspace from canonical SourceModel.
+    # Must start in stage="interview" with proposal=None so the person approves before building.
     workspace = prepare_container_image_workspace(
         inspection, tmp_path / "tickets_ws", name="tickets_world"
     )
@@ -1447,7 +1448,8 @@ def test_tickets_schema_authored_handlers_and_row_keyed_update_proof(
     assert (workspace / POLICY).is_file()
     assert (workspace / DESIGN).is_file()
     design = load_design(workspace)
-    assert design.stage == "world"
+    assert design.stage == "interview"
+    assert design.proposal is None
     assert design.name == "tickets_world"
 
     # Author truthful handlers: close_ticket updates ticket 1 -> 'completed' even though
@@ -1465,6 +1467,9 @@ def test_tickets_schema_authored_handlers_and_row_keyed_update_proof(
         )
         world.store.execute(
             "INSERT INTO tickets (id, status, title) VALUES (2, 'completed', 'Done ticket')"
+        )
+        world.store.execute(
+            "INSERT INTO tickets (id, status, title) VALUES (3, 'open', 'Unrelated open ticket')"
         )
         world.tools = [
             t.model_dump(mode="json", exclude_none=True)
@@ -1511,23 +1516,232 @@ def test_tickets_schema_authored_handlers_and_row_keyed_update_proof(
     finally:
         world.close()
 
-    steps = [
-        Step(tool="get_ticket", arguments={"ticket_id": 1}),
-        Step(tool="close_ticket", arguments={"ticket_id": 1}),
-    ]
-    proof = prove_container_world(inspection, world_dir, reference_steps=steps)
+    # Author coded scenarios checking exact ticket 1 update (leaving ticket 3 open) + refusal.
+    catalogue = Catalogue(
+        sub_goals=[
+            SubGoal(
+                name="ticket_1_closed_only",
+                what="Ticket 1 is marked completed while unrelated ticket 3 stays open.",
+                check=(
+                    "def check(world, calls, reference=None):\n"
+                    "    rows = {r['id']: r for r in (world.state().get('tickets') or [])}\n"
+                    "    if rows.get(1, {}).get('status') != 'completed':\n"
+                    "        return 'not done: ticket 1 was not marked completed'\n"
+                    "    if rows.get(3, {}).get('status') != 'open':\n"
+                    "        return 'done wrong: unrelated ticket 3 was modified'\n"
+                    "    return None\n"
+                ),
+                verifier="code",
+            ),
+            SubGoal(
+                name="absent_ticket_refused",
+                what="Absent ticket 99999 is refused cleanly without changing any ticket.",
+                check=(
+                    "def check(world, calls, reference=None):\n"
+                    "    refused = [c for c in calls if c.name == 'get_ticket' and c.arguments.get('ticket_id') == 99999 and not c.ok and c.refused]\n"
+                    "    if not refused:\n"
+                    "        return 'not done: lookup of absent ticket 99999 was not refused'\n"
+                    "    rows = {r['id']: r for r in (world.state().get('tickets') or [])}\n"
+                    "    if rows.get(1, {}).get('status') != 'open':\n"
+                    "        return 'done wrong: ticket 1 changed on refusal scenario'\n"
+                    "    return None\n"
+                ),
+                verifier="code",
+            ),
+        ]
+    )
+    (workspace / CATALOGUE).write_text(
+        json.dumps(catalogue.model_dump(mode="json"), indent=2) + "\n",
+        encoding="utf-8",
+    )
+    (workspace / "simulator_prompt.md").write_text(
+        "You are contacting support.\n{{ persona }}\n{{ instruction }}\n",
+        encoding="utf-8",
+    )
+    for sc in (
+        Scenario(
+            name="close_billing_ticket_1",
+            scenario_key="close-billing-ticket-1",
+            use_case="Close an open billing ticket",
+            branch="Caller asks to close open ticket 1 without touching other tickets",
+            tests="closes ticket 1 and leaves ticket 3 open",
+            instruction="Ask support to close your open billing ticket #1.",
+            solution=[
+                Step(tool="get_ticket", arguments={"ticket_id": 1}),
+                Step(tool="close_ticket", arguments={"ticket_id": 1}),
+            ],
+            sub_goals=["ticket_1_closed_only"],
+        ),
+        Scenario(
+            name="refuse_missing_ticket_99999",
+            scenario_key="refuse-missing-ticket-99999",
+            use_case="Refuse missing ticket lookup",
+            branch="Caller asks about ticket 99999 which does not exist",
+            tests="refuses absent ticket 99999 cleanly",
+            instruction="Ask support to check ticket #99999.",
+            solution=[Step(tool="get_ticket", arguments={"ticket_id": 99999})],
+            sub_goals=["absent_ticket_refused"],
+        ),
+    ):
+        write_folder(sc, catalogue, workspace)
+
+    proof = prove_container_world(inspection, workspace)
     assert proof.all_passed is True
     by_name = {c.name: c for c in proof.checks}
+    assert by_name["reference_solution_passes"].passed is True
     assert by_name["wrong_answer_fails"].passed is True
-    assert "tickets{'id': 1}.status" in by_name["wrong_answer_fails"].detail
 
     release_dir = tmp_path / "tickets_release"
     sealed = seal_container_world(
-        inspection, world_dir, release_dir, name="tickets_world", reference_steps=steps
+        inspection, workspace, release_dir, name="tickets_world"
     )
     assert sealed["proof"]["all_passed"] is True
     release = load_environment_release(release_dir)
     assert release.schema_version == ENVIRONMENT_RELEASE_SCHEMA
+
+    # Karthik Probe B: buggy close_ticket that updates EVERY row to 'completed' MUST fail proof & refuse seal.
+    (world_dir / "handlers" / "close_ticket.py").write_text(
+        "def handle(args, db):\n"
+        "    db.execute(\"UPDATE tickets SET status = 'completed'\")\n"
+        "    return {'updated_all': True}\n",
+        encoding="utf-8",
+    )
+    bad_proof = prove_container_world(inspection, workspace)
+    assert bad_proof.all_passed is False
+    bad_by_name = {c.name: c for c in bad_proof.checks}
+    assert bad_by_name["reference_solution_passes"].passed is False
+    assert "ticket 3" in bad_by_name["reference_solution_passes"].detail
+
+    with pytest.raises(ContainerImageError) as bad_seal_exc:
+        seal_container_world(
+            inspection, workspace, tmp_path / "bad_tickets_release", name="bad_tickets"
+        )
+    assert bad_seal_exc.value.code == "container_world_unproved"
+
+
+def test_readonly_noop_handler_and_missing_refusal_scenario_are_rejected(
+    tmp_path: Path,
+) -> None:
+    """Round-2 Point #1 Probe A + refusal: no-op read-only handler and missing refusal scenario fail proof."""
+    db_path = tmp_path / "ro_tickets.sqlite"
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.executescript(
+            """
+            CREATE TABLE tickets (id INTEGER PRIMARY KEY, status TEXT NOT NULL, title TEXT NOT NULL);
+            INSERT INTO tickets (id, status, title) VALUES (1, 'open', 'Billing error');
+            """
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    mcp_tools = [
+        {
+            "name": "list_tickets",
+            "description": "List all tickets.",
+            "inputSchema": {"type": "object", "properties": {}},
+            "annotations": {"readOnlyHint": True},
+        },
+        {
+            "name": "get_ticket_by_code",
+            "description": "Look up a ticket by code.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"code": {"type": "string"}},
+                "required": ["code"],
+            },
+            "annotations": {"readOnlyHint": True},
+        },
+    ]
+    inspection = _make_docker_verified_inspection(
+        inspect_container_image(
+            VALID_IMAGE_REF,
+            "sqlite_mcp",
+            runner=LocalFixtureProbeRunner(sqlite_path=db_path, mcp_tools=mcp_tools),
+        )
+    )
+
+    ws = tmp_path / "ro_ws"
+    ws.mkdir()
+    world = GeneratedWorld(":memory:", kind="sqlite")
+    world.name = "ro_world"
+    try:
+        world.store.apply(
+            inspection.schema_sql
+            + f'\nCREATE TABLE IF NOT EXISTS "{POLICY_TABLE}" (name TEXT PRIMARY KEY, value TEXT NOT NULL);'
+        )
+        world.store.execute(
+            "INSERT INTO tickets (id, status, title) VALUES (1, 'open', 'Billing error')"
+        )
+        world.tools = [
+            t.model_dump(mode="json", exclude_none=True)
+            for t in inspection.tool_definitions
+        ]
+        # Probe A: list_tickets reads nothing and returns {}.
+        world.handlers = {
+            "list_tickets": "def handle(args, db):\n    return {}\n",
+            "get_ticket_by_code": (
+                "def handle(args, db):\n"
+                "    raise ToolError('Ticket code not found', category='not_found')\n"
+            ),
+        }
+        save_world_snapshot(
+            world, ws / "world", notes="Probe A", implementation=WORLD_IMPLEMENTATION
+        )
+    finally:
+        world.close()
+
+    catalogue = Catalogue(
+        sub_goals=[
+            SubGoal(
+                name="tickets_returned_with_billing_error",
+                what="list_tickets returns the seeded Billing error ticket.",
+                check=(
+                    "def check(world, calls, reference=None):\n"
+                    "    ok = [c for c in calls if c.ok and c.name == 'list_tickets' and isinstance(c.result, dict)]\n"
+                    "    if not ok:\n"
+                    "        return 'not done: list_tickets not called'\n"
+                    "    items = ok[-1].result.get('items') or []\n"
+                    "    if not any(item.get('title') == 'Billing error' for item in items):\n"
+                    "        return 'done wrong: list_tickets did not return seeded Billing error ticket'\n"
+                    "    return None\n"
+                ),
+                verifier="code",
+            ),
+        ]
+    )
+    (ws / CATALOGUE).write_text(
+        json.dumps(catalogue.model_dump(mode="json"), indent=2) + "\n",
+        encoding="utf-8",
+    )
+    write_folder(
+        Scenario(
+            name="list_all_tickets",
+            scenario_key="list-all-tickets",
+            use_case="List open tickets",
+            branch="User asks for all open tickets",
+            tests="returns seeded Billing error ticket",
+            instruction="Ask to list all tickets.",
+            solution=[Step(tool="list_tickets", arguments={})],
+            sub_goals=["tickets_returned_with_billing_error"],
+        ),
+        catalogue,
+        ws,
+    )
+
+    # Probe A fails reference_solution_passes AND fails wrong_answer_fails (no authored refusal scenario).
+    report = prove_container_world(inspection, ws)
+    assert report.all_passed is False
+    by_name = {c.name: c for c in report.checks}
+    assert by_name["reference_solution_passes"].passed is False
+    assert "Billing error" in by_name["reference_solution_passes"].detail
+    assert by_name["wrong_answer_fails"].passed is False
+    assert "no authored refusal scenario" in by_name["wrong_answer_fails"].detail
+
+    with pytest.raises(ContainerImageError) as seal_exc:
+        seal_container_world(inspection, ws, tmp_path / "ro_sealed", name="ro_world")
+    assert seal_exc.value.code == "container_world_unproved"
 
 
 # --- 7. Point #2 & Minor #1: Honest 4 checks, API fixture refusal, trust boundary ----------------
@@ -1543,14 +1757,13 @@ def test_fixture_probe_fails_pinned_check_and_api_refuses_seal(tmp_path: Path) -
         ),
     )
     assert fixture_inspection.probe_source == "fixture"
-    authored_dir, steps = _build_authored_orders_world(
-        tmp_path / "authored", fixture_inspection
+    authored_dir, _ = _build_authored_orders_world(
+        tmp_path / "authored" / "world", fixture_inspection
     )
+    suite_src = _write_authored_orders_suite(tmp_path / "authored")
 
     # Point #2: starts_from_pinned_image MUST fail in fixture mode.
-    proof = prove_container_world(
-        fixture_inspection, authored_dir, reference_steps=steps
-    )
+    proof = prove_container_world(fixture_inspection, authored_dir, suite_dir=suite_src)
     assert proof.all_passed is False
     by_name = {c.name: c for c in proof.checks}
     assert by_name["starts_from_pinned_image"].passed is False
@@ -1563,11 +1776,10 @@ def test_fixture_probe_fails_pinned_check_and_api_refuses_seal(tmp_path: Path) -
             authored_dir,
             tmp_path / "out_env",
             name="fixture_env",
-            reference_steps=steps,
+            suite_dir=suite_src,
         )
     assert seal_exc.value.code == "fixture_seal_refused"
 
-    suite_src = _write_authored_orders_suite(tmp_path / "suite_src")
     with pytest.raises(ContainerImageError) as suite_exc:
         seal_container_suite(
             fixture_inspection,
@@ -1597,9 +1809,10 @@ def test_deserialized_inspection_cannot_spoof_docker_verification(
     deserialized = ContainerImageInspection.model_validate(raw)
     assert deserialized.is_docker_verified_in_process is False
 
-    authored_dir, steps = _build_authored_orders_world(
-        tmp_path / "authored", deserialized
+    authored_dir, _ = _build_authored_orders_world(
+        tmp_path / "authored" / "world", deserialized
     )
+    suite_dir = _write_authored_orders_suite(tmp_path / "authored")
 
     # When live digest check fails, starts_from_pinned_image fails and sealing refuses.
     def _failing_verify(_ref: str) -> str:
@@ -1608,7 +1821,7 @@ def test_deserialized_inspection_cannot_spoof_docker_verification(
     proof_fail = prove_container_world(
         deserialized,
         authored_dir,
-        reference_steps=steps,
+        suite_dir=suite_dir,
         verify_digest=_failing_verify,
     )
     assert proof_fail.all_passed is False
@@ -1619,7 +1832,7 @@ def test_deserialized_inspection_cannot_spoof_docker_verification(
     proof_ok = prove_container_world(
         deserialized,
         authored_dir,
-        reference_steps=steps,
+        suite_dir=suite_dir,
         verify_digest=lambda _ref: VALID_IMAGE_REF,
     )
     assert proof_ok.all_passed is True
@@ -1639,32 +1852,28 @@ def test_reset_check_fails_without_mutating_steps_or_on_nondeterministic_handler
             ),
         )
     )
-    authored_dir, _ = _build_authored_orders_world(tmp_path / "authored", inspection)
-
-    # Missing mutating reference steps fails resets_to_same_state_twice (no policy scratch cheat).
-    read_only_steps = [Step(tool="get_orders_id", arguments={"id": 101})]
-    report = prove_container_world(
-        inspection, authored_dir, reference_steps=read_only_steps
+    authored_dir, _ = _build_authored_orders_world(
+        tmp_path / "authored" / "world", inspection
     )
+
+    # Missing authored suite fails resets_to_same_state_twice and reference_solution_passes (no policy cheat).
+    report = prove_container_world(inspection, authored_dir)
     by_name = {c.name: c for c in report.checks}
     assert by_name["resets_to_same_state_twice"].passed is False
     assert by_name["reference_solution_passes"].passed is False
+
+    suite_dir = _write_authored_orders_suite(tmp_path / "authored")
 
     # Nondeterministic mutating handler fails resets_to_same_state_twice across identical runs.
     (authored_dir / "handlers" / "patch_orders_id.py").write_text(
         "def handle(args, db):\n"
         "    oid = args.get('id')\n"
-        "    db.execute('UPDATE orders SET total_cents = abs(random()) WHERE id = ?', (oid,))\n"
+        "    status = args.get('status') or 'refunded'\n"
+        "    db.execute('UPDATE orders SET status = ?, total_cents = abs(random()) WHERE id = ?', (status, oid))\n"
         "    return dict(db.one('SELECT * FROM orders WHERE id = ?', (oid,)))\n",
         encoding="utf-8",
     )
-    nondet_report = prove_container_world(
-        inspection,
-        authored_dir,
-        reference_steps=[
-            Step(tool="patch_orders_id", arguments={"id": 101, "status": "refunded"})
-        ],
-    )
+    nondet_report = prove_container_world(inspection, authored_dir, suite_dir=suite_dir)
     nondet_by_name = {c.name: c for c in nondet_report.checks}
     assert nondet_by_name["resets_to_same_state_twice"].passed is False
     assert "diverged" in nondet_by_name["resets_to_same_state_twice"].detail
@@ -1707,16 +1916,17 @@ def test_seal_container_world_and_authored_suite_end_to_end(tmp_path: Path) -> N
             ),
         )
     )
-    authored_dir, steps = _build_authored_orders_world(
-        tmp_path / "authored", inspection
+    authored_dir, _ = _build_authored_orders_world(
+        tmp_path / "authored" / "world", inspection
     )
+    suite_src = _write_authored_orders_suite(tmp_path / "authored")
     env_dir = tmp_path / "env_release"
     sealed_env = seal_container_world(
         inspection,
         authored_dir,
         env_dir,
         name="support_world_v1",
-        reference_steps=steps,
+        suite_dir=suite_src,
     )
     assert sealed_env["proof"]["all_passed"] is True
     assert sealed_env["source_model_fingerprint"] == inspection.source_model.fingerprint
@@ -1728,7 +1938,6 @@ def test_seal_container_world_and_authored_suite_end_to_end(tmp_path: Path) -> N
             for sentinel in SENTINEL_PII:
                 assert sentinel not in data
 
-    suite_src = _write_authored_orders_suite(tmp_path / "authored_suite")
     suite_dir = tmp_path / "suite_release"
     sealed_suite = seal_container_suite(
         inspection, env_dir, suite_src, suite_dir, name="support_world_suite"
@@ -1769,14 +1978,14 @@ def test_seal_container_suite_forwards_postgres_dsn(
             ),
         )
     )
-    authored_dir, steps = _build_authored_orders_world(
-        tmp_path / "authored", inspection
+    authored_dir, _ = _build_authored_orders_world(
+        tmp_path / "authored" / "world", inspection
     )
+    suite_src = _write_authored_orders_suite(tmp_path / "authored")
     env_dir = tmp_path / "env_pg"
     seal_container_world(
-        inspection, authored_dir, env_dir, name="pg_world", reference_steps=steps
+        inspection, authored_dir, env_dir, name="pg_world", suite_dir=suite_src
     )
-    suite_src = _write_authored_orders_suite(tmp_path / "suite_src")
 
     captured: dict[str, Any] = {}
     real_seal_suite = harness_releases.seal_suite_release
@@ -1963,47 +2172,129 @@ def test_cli_inspect_image_prepare_workspace_and_fixture_seal_refusal(
     assert err["error"] == "fixture_seal_refused"
 
 
-def test_row_expectations_diff_and_check() -> None:
-    source_model = SourceModel.create(
-        source_digest=f"sha256:{VALID_DIGEST}",
-        engine="sqlite",
-        tables=(
-            SourceTable(
-                name="tickets",
-                columns=(
-                    SourceColumn(
-                        name="id",
-                        logical_type=LogicalType.INTEGER,
-                        native_type="INTEGER",
-                        nullable=False,
-                        has_default=False,
-                    ),
-                    SourceColumn(
-                        name="status",
-                        logical_type=LogicalType.STRING,
-                        native_type="TEXT",
-                        nullable=False,
-                        has_default=False,
-                    ),
-                ),
-                primary_key=("id",),
-            ),
+def test_author_container_image_workspace_forwards_explicit_approval_callback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Round-2 Point #2: authoring requires caller-supplied approve callback and starts at interview."""
+    db_path = _create_sample_sqlite_db(tmp_path / "author.sqlite")
+    inspection = inspect_container_image(
+        VALID_IMAGE_REF,
+        "sqlite_mcp",
+        runner=LocalFixtureProbeRunner(
+            sqlite_path=db_path, openapi_spec=SAMPLE_OPENAPI
         ),
     )
-    pre = {"tickets": [{"id": 1, "status": "open"}, {"id": 2, "status": "completed"}]}
-    post = {
-        "tickets": [{"id": 1, "status": "completed"}, {"id": 2, "status": "completed"}]
-    }
-    expectations = diff_row_expectations(pre, post, source_model)
-    assert expectations == [
-        RowExpectation(
-            kind="updated",
-            table="tickets",
-            key={"id": 1},
-            expected={"status": "completed"},
+
+    with pytest.raises(ContainerImageError) as bad_exc:
+        asyncio.run(
+            author_container_image_workspace(
+                inspection,
+                tmp_path / "ws_bad",
+                tmp_path / "out_bad",
+                name="bad_author",
+                approve=None,  # type: ignore[arg-type]
+                postgres_dsn=lambda: "postgresql://unused",
+            )
         )
-    ]
-    assert check_row_expectations(post, expectations) == []
-    pre_failures = check_row_expectations(pre, expectations)
-    assert len(pre_failures) == 1
-    assert "tickets{'id': 1}.status" in pre_failures[0]
+    assert bad_exc.value.code == "approval_callback_required"
+
+    seen_approves: list[Any] = []
+    seen_stages: list[str] = []
+
+    async def _human_approve(question: str, options: list[dict[str, str]]) -> str:
+        seen_approves.append((question, options))
+        return "approve"
+
+    class _FakeStage:
+        def __init__(self, tools: Any, ws: Path, call_idx: int) -> None:
+            self._tools = tools
+            self._ws = ws
+            self._call_idx = call_idx
+            self._opened = False
+
+        async def __aenter__(self) -> _FakeStage:
+            self._opened = True
+            return self
+
+        async def __aexit__(self, *_exc: Any) -> None:
+            self._opened = False
+
+        async def say(self, _prompt: str, **_kwargs: Any) -> None:
+            assert self._opened, "Stage must be entered with async with"
+            design = load_design(self._ws)
+            seen_stages.append(design.stage)
+            if self._call_idx == 0:
+                await self._tools.approve("Approve this design?", [{"id": "approve"}])
+                from fi.alk.harness.design.workspace import save_design
+
+                save_design(self._ws, design.model_copy(update={"stage": "world"}))
+                self._tools.reopen = True
+            else:
+                self._tools.done = True
+
+    class _FakeTools:
+        def __init__(self, approve_cb: Any) -> None:
+            self.approve = approve_cb
+            self.done = False
+            self.reopen = False
+
+    call_count = 0
+
+    def _fake_open_for_designing(
+        ws: Path, *, approve: Any, **_kwargs: Any
+    ) -> tuple[_FakeStage, _FakeTools]:
+        nonlocal call_count
+        assert approve is _human_approve
+        tools = _FakeTools(approve)
+        stage = _FakeStage(tools, ws, call_count)
+        call_count += 1
+        return stage, tools
+
+    monkeypatch.setattr(
+        "fi.alk.harness.container_image.world_builder.open_for_designing",
+        _fake_open_for_designing,
+    )
+
+    ws = tmp_path / "author_ws"
+    result = asyncio.run(
+        author_container_image_workspace(
+            inspection,
+            ws,
+            tmp_path / "author_out",
+            name="human_approved_world",
+            approve=_human_approve,
+            postgres_dsn=lambda: "postgresql://unused",
+        )
+    )
+    assert result == ws
+    assert seen_stages == ["interview", "world"]
+    assert len(seen_approves) == 1
+
+
+def test_force_remove_container_logs_warning_on_failure_and_timeout(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Round-2 Minor #1: container cleanup failures and timeouts log the container name."""
+
+    def _fail_run(*_args: Any, **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(
+            args=["docker", "rm", "-f"],
+            returncode=1,
+            stdout="",
+            stderr="permission denied while removing container",
+        )
+
+    monkeypatch.setattr(subprocess, "run", _fail_run)
+    with caplog.at_level(logging.WARNING):
+        _force_remove_container("alk-inspect-leak001")
+    assert any("alk-inspect-leak001" in r.getMessage() for r in caplog.records)
+
+    caplog.clear()
+
+    def _timeout_run(*_args: Any, **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        raise subprocess.TimeoutExpired(cmd="docker rm -f", timeout=10.0)
+
+    monkeypatch.setattr(subprocess, "run", _timeout_run)
+    with caplog.at_level(logging.WARNING):
+        _force_remove_container("alk-inspect-leak002")
+    assert any("alk-inspect-leak002" in r.getMessage() for r in caplog.records)

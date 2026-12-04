@@ -14,7 +14,7 @@ from .models import (
     RegistryAuth,
 )
 from .probe import derive_container_limits, inspect_container_image
-from .proof import RowExpectation, prove_container_world
+from .proof import prove_container_world
 from .sealer import seal_container_suite, seal_container_world
 from .world_builder import (
     author_container_image_workspace,
@@ -33,7 +33,6 @@ __all__ = [
     "ProbeErrorItem",
     "ProofCheck",
     "RegistryAuth",
-    "RowExpectation",
     "author_container_image_workspace",
     "derive_container_limits",
     "inspect_container_image",

@@ -19,9 +19,9 @@ from ..design.contract import write_contract
 from ..design.handlers import source_problems
 from ..design.proof import ViewProof
 from ..design.session import open_for_designing, unfinished
+from ..design.tools import Approve
 from ..design.workspace import (
     Design,
-    Proposal,
     load_design,
     save_design,
 )
@@ -427,35 +427,14 @@ def prepare_container_image_workspace(
     requirements = build_authoring_brief(
         inspection, effective_model, effective_schema_sql=effective_schema_sql
     )
-    use_cases = [
-        f"Exercise {tool.name}: {tool.description}"[:120]
-        for tool in inspection.tool_definitions[:6]
-    ]
-    proposal = Proposal(
-        one_liner=(
-            f"Test environment authored from container image {inspection.image_ref} "
-            f"({len(effective_model.tables)} tables, {len(inspection.tool_definitions)} tools)."
-        ),
-        summary=requirements,
-        records=[
-            f"{table.name} ({len(table.columns)} columns)"
-            for table in effective_model.tables
-        ],
-        tools=[
-            f"{tool.name}: {tool.description}" for tool in inspection.tool_definitions
-        ],
-        rules=[
-            f"Personal data {item.table}.{item.column} ({item.kind}): {item.action}"
-            for item in inspection.personal_data
-        ],
-        use_cases=use_cases,
-    )
+    # Start in stage="interview" with proposal=None so the person reviews and approves
+    # the design before the harness authors the world and starter suite.
     design = Design(
         name=validated_name,
         requirements=requirements,
         modality=modality,
-        proposal=proposal,
-        stage="world",
+        proposal=None,
+        stage="interview",
         scenario_count=max(1, scenario_count),
     )
     save_design(root, design)
@@ -469,12 +448,27 @@ async def author_container_image_workspace(
     output: Path,
     *,
     name: str,
+    approve: Approve,
     postgres_dsn: Callable[[], str],
+    ask: Callable[..., Any] | None = None,
+    on_event: Callable[[Any], None] | None = None,
     modality: Literal["chat", "voice"] = "chat",
     scenario_count: int = 4,
-    max_reopens: int = 4,
+    max_reopens: int = 6,
+    max_nudges: int = 8,
 ) -> Path:
-    """Author a container image world and starter suite using ALK's design harness sub-agents."""
+    """Author a container image world and starter suite using ALK's design harness sub-agents.
+
+    Requires an explicit caller-supplied ``approve`` callback (never auto-approves on the
+    person's behalf) so the person approves the design proposal before world and suite
+    authoring proceeds.
+    """
+    if not callable(approve):
+        raise ContainerImageError(
+            "approval_callback_required",
+            "author_container_image_workspace requires an explicit approve callback",
+        )
+
     root = prepare_container_image_workspace(
         inspection,
         workspace,
@@ -485,37 +479,42 @@ async def author_container_image_workspace(
     out = Path(output)
     out.mkdir(parents=True, exist_ok=True)
 
-    async def _auto_approve(_question: str, _options: list[dict[str, str]]) -> str:
-        return "approve"
-
     view_proof = ViewProof(root, postgres_dsn)
     try:
         prompt = (
-            "The container image schema and tool inventory are already inspected and approved in "
-            f"{SOURCE_MODEL_FILE} and {TOOLS}. Build the world now: create the schema, seed "
-            "varied realistic non-PII baseline data honoring every personal_data action, author "
-            "each tool handler with define_tool so it implements the tool's actual contract, "
-            "write the simulator prompt and sub-goals, run save_world, then author and prove the "
-            "starter scenarios and call finish_design."
+            "The container image schema and tool inventory have been inspected into "
+            f"{SOURCE_MODEL_FILE} and {TOOLS}. Review them and call propose_design so the "
+            "person can approve the environment design. Once approved, author the schema, "
+            "varied realistic non-PII baseline data honoring every personal_data action, "
+            "each tool handler with define_tool, the simulator prompt, coded sub-goals, "
+            "and grounded scenarios (including at least one refusal scenario), then run "
+            "save_world and finish_design."
         )
         for _ in range(max_reopens):
             stage, tools = open_for_designing(
                 root,
-                approve=_auto_approve,
+                approve=approve,
                 postgres_dsn=postgres_dsn,
                 output=out,
                 view_proof=view_proof,
+                ask=ask,
             )
-            try:
-                await stage.say(prompt)
-                if tools.finished:
-                    return root
-                if tools.reopen:
-                    prompt = unfinished(load_design(root).stage)
-                    continue
-                prompt = unfinished(load_design(root).stage)
-            finally:
-                await stage.close()
+            async with stage:
+                await stage.say(prompt, on_event=on_event)
+                for _ in range(max_nudges):
+                    if tools.done or tools.reopen:
+                        break
+                    await stage.say(
+                        unfinished(load_design(root).stage), on_event=on_event
+                    )
+            if tools.done:
+                return root
+            if not tools.reopen:
+                break
+            prompt = (
+                "[You were opened again with the tools for what you saved: "
+                "carry on where you were.]"
+            )
     finally:
         view_proof.close()
 

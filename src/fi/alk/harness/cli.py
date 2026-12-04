@@ -1648,6 +1648,7 @@ async def _inspect_image(args: argparse.Namespace) -> int:
             )
             payload["workspace"] = str(prepared)
 
+        suite_dir = Path(args.suite_dir) if args.suite_dir else None
         proof_passed: bool | None = None
         if args.seal:
             sealed = await asyncio.to_thread(
@@ -1656,6 +1657,7 @@ async def _inspect_image(args: argparse.Namespace) -> int:
                 Path(args.world_dir),
                 Path(args.seal),
                 name=args.name,
+                suite_dir=suite_dir,
             )
             payload["proof"] = sealed["proof"]
             payload["release"] = sealed
@@ -1665,6 +1667,7 @@ async def _inspect_image(args: argparse.Namespace) -> int:
                 prove_container_world,
                 inspection,
                 Path(args.world_dir),
+                suite_dir=suite_dir,
             )
             payload["proof"] = proof.model_dump(mode="json")
             proof_passed = proof.all_passed
@@ -1906,6 +1909,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--world-dir",
         default=None,
         help="harness-authored world snapshot or workspace directory (required with --prove or --seal)",
+    )
+    inspect_image.add_argument(
+        "--suite-dir",
+        default=None,
+        help="optional authored suite directory containing sub_goals.json and scenarios/ (defaults to --world-dir)",
     )
     inspect_image.add_argument(
         "--prove",

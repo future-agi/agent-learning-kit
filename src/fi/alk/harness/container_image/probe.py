@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import shutil
 import sqlite3
@@ -51,6 +52,8 @@ _DEFAULT_MAX_OUTPUT_BYTES = 10 * 1024 * 1024  # 10 MiB
 _MAX_STDERR_BYTES = 65_536
 _READ_CHUNK_BYTES = 16_384
 _CONTAINER_CLEANUP_TIMEOUT_SECONDS = 10.0
+
+logger = logging.getLogger(__name__)
 
 _AUTH_ERROR_PATTERNS = (
     "unauthorized",
@@ -301,17 +304,32 @@ def _classify_container_exec_failure(
 
 
 def _force_remove_container(container_name: str) -> None:
-    """Stop and remove a named container so timed-out or aborted inspections never leak."""
+    """Stop and remove a named container, logging failures so surviving containers stay visible."""
     try:
-        subprocess.run(  # nosec B603 - strict list-args only
+        result = subprocess.run(  # nosec B603 - strict list-args only
             ["docker", "rm", "-f", container_name],
             stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
             timeout=_CONTAINER_CLEANUP_TIMEOUT_SECONDS,
             check=False,
         )
-    except (OSError, subprocess.SubprocessError):
-        pass
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.warning(
+            "Failed to force-remove inspection container %s: %s",
+            container_name,
+            exc,
+        )
+        return
+    if result.returncode != 0:
+        err = (result.stderr or "").strip()
+        if "no such container" not in err.lower():
+            logger.warning(
+                "docker rm -f %s exited %d: %s",
+                container_name,
+                result.returncode,
+                err,
+            )
 
 
 def _run_capped_subprocess(

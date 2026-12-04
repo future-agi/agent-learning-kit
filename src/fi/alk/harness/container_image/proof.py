@@ -1,164 +1,29 @@
-"""Honest 4-check reset-and-grade proof for harness-authored container image worlds."""
+"""Honest 4-check reset-and-grade proof reusing ALK's scenario proof engine."""
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Literal
 
-from ..folder import read_all as read_scenarios
+from ..catalogue import CATALOGUE, Catalogue, load_catalogue
+from ..folder import apply_setup, check_file_drift, read_all as read_scenarios
+from ..prove import Proof, prove as prove_scenario
 from ..releases import WORLD
-from ..scenario import Step
-from ..source_model import SourceModel, SourceTable
-from ..world.runtime import GeneratedWorld
+from ..scenario import Scenario, Step
 from ..world.snapshot import MANIFEST, restore as restore_world_snapshot
 from .models import (
     ContainerImageError,
     ContainerImageInspection,
     ContainerProofReport,
     ProofCheck,
-    _Strict,
     validate_pinned_image_ref,
     validate_runtime,
 )
 from .probe import verify_docker_image_digest
 from .world_builder import (
     compute_world_state_digest,
-    primary_key_columns,
     validate_authored_world_snapshot,
 )
-
-
-class RowExpectation(_Strict):
-    """Row-keyed post-state expectation so update grading targets the mutated row, not any row."""
-
-    kind: Literal["inserted", "deleted", "updated", "baseline_count"]
-    table: str
-    key: dict[str, Any] = {}
-    expected: dict[str, Any] = {}
-    expected_count: int | None = None
-
-
-def _row_key(row: Mapping[str, Any], pk_cols: tuple[str, ...]) -> tuple[Any, ...]:
-    return tuple(row.get(col) for col in pk_cols)
-
-
-def _index_rows(
-    rows: Sequence[Mapping[str, Any]], pk_cols: tuple[str, ...]
-) -> dict[tuple[Any, ...], Mapping[str, Any]]:
-    indexed: dict[tuple[Any, ...], Mapping[str, Any]] = {}
-    for row in rows:
-        indexed[_row_key(row, pk_cols)] = row
-    return indexed
-
-
-def diff_row_expectations(
-    pre_state: Mapping[str, Sequence[Mapping[str, Any]]],
-    post_state: Mapping[str, Sequence[Mapping[str, Any]]],
-    source_model: SourceModel,
-) -> list[RowExpectation]:
-    """Derive exact PK-keyed expectations for every inserted, deleted, or updated row."""
-    expectations: list[RowExpectation] = []
-    for table in source_model.tables:
-        pk_cols = primary_key_columns(table)
-        if not pk_cols:
-            continue
-        before_rows = list(pre_state.get(table.name) or ())
-        after_rows = list(post_state.get(table.name) or ())
-        before_idx = _index_rows(before_rows, pk_cols)
-        after_idx = _index_rows(after_rows, pk_cols)
-
-        for key_tuple, after_row in after_idx.items():
-            key_dict = dict(zip(pk_cols, key_tuple, strict=True))
-            if key_tuple not in before_idx:
-                expectations.append(
-                    RowExpectation(
-                        kind="inserted",
-                        table=table.name,
-                        key=key_dict,
-                        expected_count=len(after_rows),
-                    )
-                )
-            else:
-                before_row = before_idx[key_tuple]
-                changed = {
-                    col: after_row[col]
-                    for col in after_row
-                    if col not in pk_cols and after_row.get(col) != before_row.get(col)
-                }
-                if changed:
-                    expectations.append(
-                        RowExpectation(
-                            kind="updated",
-                            table=table.name,
-                            key=key_dict,
-                            expected=changed,
-                        )
-                    )
-
-        for key_tuple in before_idx:
-            if key_tuple not in after_idx:
-                key_dict = dict(zip(pk_cols, key_tuple, strict=True))
-                expectations.append(
-                    RowExpectation(
-                        kind="deleted",
-                        table=table.name,
-                        key=key_dict,
-                        expected_count=len(after_rows),
-                    )
-                )
-
-    return expectations
-
-
-def check_row_expectations(
-    state: Mapping[str, Sequence[Mapping[str, Any]]],
-    expectations: Sequence[RowExpectation],
-) -> list[str]:
-    """Grade ``state`` against exact PK-keyed row expectations."""
-    failures: list[str] = []
-    for exp in expectations:
-        rows = list(state.get(exp.table) or ())
-        if exp.kind == "baseline_count":
-            if exp.expected_count is not None and len(rows) != exp.expected_count:
-                failures.append(
-                    f"{exp.table}.count: {len(rows)} rows, expected {exp.expected_count}"
-                )
-            continue
-
-        matched = [
-            row for row in rows if all(row.get(k) == v for k, v in exp.key.items())
-        ]
-        if exp.kind == "inserted":
-            if not matched:
-                failures.append(
-                    f"{exp.table}{exp.key}: expected inserted row is absent"
-                )
-            if exp.expected_count is not None and len(rows) != exp.expected_count:
-                failures.append(
-                    f"{exp.table}.count: {len(rows)} rows, expected {exp.expected_count}"
-                )
-        elif exp.kind == "deleted":
-            if matched:
-                failures.append(
-                    f"{exp.table}{exp.key}: expected deleted row still exists"
-                )
-            if exp.expected_count is not None and len(rows) != exp.expected_count:
-                failures.append(
-                    f"{exp.table}.count: {len(rows)} rows, expected {exp.expected_count}"
-                )
-        elif exp.kind == "updated":
-            if not matched:
-                failures.append(f"{exp.table}{exp.key}: target row not found")
-                continue
-            row = matched[0]
-            for col, want in exp.expected.items():
-                actual = row.get(col)
-                if actual != want:
-                    failures.append(
-                        f"{exp.table}{exp.key}.{col}: found {actual!r}, expected {want!r}"
-                    )
-    return failures
 
 
 def _require_non_empty(inspection: ContainerImageInspection) -> None:
@@ -187,45 +52,42 @@ def _resolve_snapshot_dir(world_dir: Path) -> Path:
     return root
 
 
-def _coerce_steps(
-    raw_steps: Sequence[Step | Mapping[str, Any]] | None,
-) -> list[Step]:
-    if not raw_steps:
-        return []
-    steps: list[Step] = []
-    for item in raw_steps:
-        if isinstance(item, Step):
-            steps.append(item)
-        else:
-            steps.append(
-                Step(
-                    tool=str(item["tool"]),
-                    arguments=dict(item.get("arguments") or {}),
-                )
-            )
-    return steps
+def _resolve_suite_dir(
+    world_dir: Path, snapshot_dir: Path, suite_dir: Path | None
+) -> Path | None:
+    if suite_dir is not None:
+        return Path(suite_dir)
+    for candidate in (Path(world_dir), snapshot_dir.parent):
+        if (candidate / CATALOGUE).is_file() and (candidate / "scenarios").is_dir():
+            return candidate
+    return None
 
 
-def _discover_workspace_steps(world_dir: Path) -> list[Step]:
-    """Extract reference steps from harness-authored scenarios in a workspace if present."""
-    root = Path(world_dir)
-    candidates = [root]
-    if root.name == WORLD:
-        candidates.append(root.parent)
-    for base in candidates:
-        if not (base / "scenarios").is_dir():
-            continue
-        try:
-            scenarios = read_scenarios(base)
-        except Exception:
-            continue
-        collected: list[Step] = []
-        for scenario in scenarios:
-            for step in scenario.solution:
-                collected.append(step)
-        if collected:
-            return collected
-    return []
+def _load_authored_suite(
+    suite_root: Path | None,
+) -> tuple[Catalogue | None, list[Scenario], str]:
+    if suite_root is None or not (suite_root / CATALOGUE).is_file():
+        return (
+            None,
+            [],
+            "authored suite (sub_goals.json and scenarios/) is required to prove the world",
+        )
+    try:
+        catalogue = load_catalogue(suite_root)
+        scenarios = read_scenarios(suite_root)
+    except Exception as exc:
+        return None, [], f"failed loading authored suite from {suite_root}: {exc}"
+    if not scenarios:
+        return None, [], f"authored suite at {suite_root} contains no scenarios"
+    drift = check_file_drift(suite_root, catalogue)
+    if drift:
+        return (
+            None,
+            [],
+            "authored suite check files drifted from sub_goals.json: "
+            + "; ".join(drift),
+        )
+    return catalogue, scenarios, ""
 
 
 def _check_pinned_image(
@@ -293,10 +155,32 @@ def _check_pinned_image(
     )
 
 
+def _select_reset_steps(
+    inspection: ContainerImageInspection,
+    proved_scenarios: list[tuple[Scenario, Proof]],
+) -> tuple[Scenario | None, list[Step]]:
+    """Pick an authored scenario whose solution exercises the world cleanly for reset proof."""
+    mutating_tool_names = {
+        tool.name for tool in inspection.tool_definitions if tool.mutates_state
+    }
+    if mutating_tool_names:
+        for scenario, proof in proved_scenarios:
+            if proof.refused:
+                continue
+            steps = [s for s in scenario.solution if s.tool in mutating_tool_names]
+            if steps:
+                return scenario, list(scenario.solution)
+        return None, []
+    for scenario, proof in proved_scenarios:
+        if not proof.refused and scenario.solution:
+            return scenario, list(scenario.solution)
+    return None, []
+
+
 def _check_double_reset(
     snapshot_dir: Path,
     inspection: ContainerImageInspection,
-    reference_steps: Sequence[Step],
+    proved_scenarios: list[tuple[Scenario, Proof]],
 ) -> tuple[ProofCheck, str, list[str]]:
     """Prove in-place live mutation -> revert -> reset twice on the same world instance.
 
@@ -306,9 +190,7 @@ def _check_double_reset(
     mutating_tool_names = {
         tool.name for tool in inspection.tool_definitions if tool.mutates_state
     }
-    mutating_steps = [
-        step for step in reference_steps if step.tool in mutating_tool_names
-    ]
+    chosen_scenario, steps = _select_reset_steps(inspection, proved_scenarios)
 
     live = restore_world_snapshot(snapshot_dir)
     reset_digests: list[str] = []
@@ -319,12 +201,12 @@ def _check_double_reset(
         reset_ok = True
 
         if mutating_tool_names:
-            if not mutating_steps:
+            if chosen_scenario is None or not steps:
                 return (
                     ProofCheck(
                         name="resets_to_same_state_twice",
                         passed=False,
-                        detail="no mutating reference steps provided to prove live reset",
+                        detail="no authored mutating scenario available to prove live reset",
                     ),
                     baseline_digest,
                     reset_digests,
@@ -332,7 +214,8 @@ def _check_double_reset(
 
             mutation_digests: list[str] = []
             for attempt in (1, 2):
-                for step in mutating_steps:
+                apply_setup(chosen_scenario, live)
+                for step in steps:
                     call = live.call(step.tool, dict(step.arguments))
                     if not call.ok:
                         reset_ok = False
@@ -345,7 +228,7 @@ def _check_double_reset(
                 if mutated_digest == baseline_digest:
                     reset_ok = False
                     reset_notes.append(
-                        f"attempt {attempt} mutating steps did not change world state"
+                        f"attempt {attempt} mutating scenario {chosen_scenario.name!r} did not change world state"
                     )
 
                 live.revert(baseline_cp)
@@ -373,18 +256,19 @@ def _check_double_reset(
                     f"{mutation_digests[0]} != {mutation_digests[1]}"
                 )
         else:
-            if not reference_steps:
+            if chosen_scenario is None or not steps:
                 return (
                     ProofCheck(
                         name="resets_to_same_state_twice",
                         passed=False,
-                        detail="no reference steps provided to exercise read-only world reset",
+                        detail="no authored non-refusal scenario available to exercise read-only reset",
                     ),
                     baseline_digest,
                     reset_digests,
                 )
             for attempt in (1, 2):
-                for step in reference_steps:
+                apply_setup(chosen_scenario, live)
+                for step in steps:
                     call = live.call(step.tool, dict(step.arguments))
                     if not call.ok:
                         reset_ok = False
@@ -407,7 +291,6 @@ def _check_double_reset(
                         f"attempt {attempt} reset did not clear recorded calls"
                     )
 
-        # Also verify a fresh restore from disk reproduces the exact same baseline.
         fresh = restore_world_snapshot(snapshot_dir)
         try:
             fresh_digest = compute_world_state_digest(fresh)
@@ -436,176 +319,172 @@ def _check_double_reset(
         live.close()
 
 
-def _run_reference_solution(
-    world: GeneratedWorld,
+def _prove_authored_scenarios(
+    snapshot_dir: Path,
     inspection: ContainerImageInspection,
-    effective_model: SourceModel,
-    reference_steps: Sequence[Step],
-) -> tuple[bool, str, list[RowExpectation]]:
-    """Execute authored reference steps and compute row-keyed post-state expectations."""
-    if not reference_steps:
-        return False, "no reference solution steps provided for authored world", []
-
-    pre_state = world.state()
-    pre_digest = compute_world_state_digest(world)
-    mutating_tool_names = {
+    catalogue: Catalogue,
+    scenarios: list[Scenario],
+) -> list[tuple[Scenario, Proof]]:
+    """Run ALK's canonical scenario prover (Ready, Solvable, Not Vacuous, Effect) on every scenario."""
+    state_changing = frozenset(
         tool.name for tool in inspection.tool_definitions if tool.mutates_state
-    }
-    executed = 0
-    ran_mutating = False
+    )
+    results: list[tuple[Scenario, Proof]] = []
+    for scenario in scenarios:
+        proof = prove_scenario(
+            scenario,
+            catalogue,
+            snapshot_dir,
+            state_changing=state_changing,
+            conflict_judge=lambda _expected, _rule: (None, ""),
+        )
+        results.append((scenario, proof))
+    return results
 
-    for step in reference_steps:
-        call = world.call(step.tool, dict(step.arguments))
-        if not call.ok:
-            return (
-                False,
-                f"reference call {step.tool} failed: {call.error}",
-                [],
-            )
-        executed += 1
-        if step.tool in mutating_tool_names:
-            ran_mutating = True
 
-    post_state = world.state()
-    post_digest = compute_world_state_digest(world)
-
-    if mutating_tool_names:
-        if not ran_mutating:
-            return (
-                False,
-                "reference solution did not execute any mutating tool",
-                [],
-            )
-        if post_digest == pre_digest:
-            return (
-                False,
-                "reference solution did not change world state",
-                [],
-            )
-        expectations = diff_row_expectations(pre_state, post_state, effective_model)
-        if not expectations:
-            return (
-                False,
-                "reference solution changed state without any observable table row delta",
-                [],
-            )
-        failures = check_row_expectations(post_state, expectations)
-        if failures:
-            return False, "; ".join(failures), expectations
-        return (
-            True,
-            f"reference solution passed ({executed} calls, {len(expectations)} row-keyed expectations verified)",
-            expectations,
+def _check_reference_scenarios(
+    proved: list[tuple[Scenario, Proof]],
+    suite_error: str,
+) -> ProofCheck:
+    """Verify every authored scenario passes Ready + Solvable on its own coded sub-goals."""
+    if suite_error:
+        return ProofCheck(
+            name="reference_solution_passes", passed=False, detail=suite_error
         )
 
-    # Read-only world: verify seeded baseline table has rows and count holds.
-    first_table: SourceTable = effective_model.tables[0]
-    seeded_rows = pre_state.get(first_table.name) or []
-    if not seeded_rows:
-        return (
-            False,
-            f"authored table {first_table.name!r} has no seeded rows",
-            [],
+    failures: list[str] = []
+    for scenario, proof in proved:
+        if not scenario.solution:
+            failures.append(
+                f"{scenario.name}: scenario has no reference solution steps"
+            )
+            continue
+        if proof.judged_only or not proof.with_solution:
+            failures.append(
+                f"{scenario.name}: scenario has no coded sub-goals to verify"
+            )
+            continue
+        if proof.broken:
+            failures.append(
+                f"{scenario.name}: broken checks ({', '.join(proof.broken)})"
+            )
+            continue
+        if proof.assumed:
+            failures.append(
+                f"{scenario.name}: unexecuted assumed steps ({', '.join(proof.assumed)})"
+            )
+            continue
+        if not proof.ready:
+            failures.append(f"{scenario.name}: not ready ({proof.why_not_ready})")
+            continue
+        if not proof.solvable:
+            failed_checks = [
+                f"{o.name} ({o.said})" for o in proof.with_solution if not o.held
+            ]
+            failures.append(
+                f"{scenario.name}: reference solution failed sub-goals: {', '.join(failed_checks)}"
+            )
+            continue
+        if proof.no_effect:
+            failures.append(
+                f"{scenario.name}: checks credited call without state effect ({', '.join(proof.no_effect)})"
+            )
+
+    if failures:
+        return ProofCheck(
+            name="reference_solution_passes",
+            passed=False,
+            detail="; ".join(failures),
         )
-    expectations = [
-        RowExpectation(
-            kind="baseline_count",
-            table=first_table.name,
-            expected_count=len(seeded_rows),
-        )
-    ]
-    return (
-        True,
-        f"read-only reference solution passed ({executed} tool calls verified)",
-        expectations,
+    return ProofCheck(
+        name="reference_solution_passes",
+        passed=True,
+        detail=f"all {len(proved)} authored scenarios passed their coded sub-goals via ALK prove()",
     )
 
 
-def _default_refusal_step(inspection: ContainerImageInspection) -> Step:
-    """Pick an invalid-ID call on an ID-accepting tool, or an unknown tool call."""
-    for tool in inspection.tool_definitions:
-        props = tool.parameters.get("properties")
-        if not isinstance(props, Mapping):
-            continue
-        for key, schema in props.items():
-            if key == "id" or key.endswith("_id"):
-                schema_type = (
-                    str(schema.get("type") or "string")
-                    if isinstance(schema, Mapping)
-                    else "string"
-                )
-                absent: Any = (
-                    999999999 if schema_type == "integer" else "__absent_record_id__"
-                )
-                return Step(tool=tool.name, arguments={key: absent})
-    return Step(tool="__nonexistent_wrong_tool__", arguments={})
-
-
-def _check_wrong_answer(
-    world: GeneratedWorld,
-    inspection: ContainerImageInspection,
-    effective_model: SourceModel,
-    reference_expectations: Sequence[RowExpectation],
-    refusal_step: Step | None = None,
+def _check_wrong_answer_via_scenarios(
+    snapshot_dir: Path,
+    proved: list[tuple[Scenario, Proof]],
+    suite_error: str,
 ) -> ProofCheck:
-    """Verify bad input is refused without mutating state AND unmutated state fails grading."""
-    before_digest = compute_world_state_digest(world)
-    probe_step = refusal_step or _default_refusal_step(inspection)
-    bad_call = world.call(probe_step.tool, dict(probe_step.arguments))
-    if bad_call.ok or not bad_call.refused:
+    """Verify untouched world fails every scenario's checks AND an authored refusal scenario holds."""
+    if suite_error:
+        return ProofCheck(name="wrong_answer_fails", passed=False, detail=suite_error)
+
+    vacuous_issues: list[str] = []
+    refusal_scenarios: list[Scenario] = []
+
+    for scenario, proof in proved:
+        if proof.vacuous:
+            vacuous_issues.append(
+                f"{scenario.name}: sub-goals vacuously passed on untouched world"
+            )
+        elif proof.weak:
+            vacuous_issues.append(
+                f"{scenario.name}: weak sub-goals passed with nothing done ({', '.join(proof.weak)})"
+            )
+        if proof.no_effect:
+            vacuous_issues.append(
+                f"{scenario.name}: checks passed without world mutation ({', '.join(proof.no_effect)})"
+            )
+        if proof.refused and proof.solvable:
+            refusal_scenarios.append(scenario)
+
+    if vacuous_issues:
         return ProofCheck(
             name="wrong_answer_fails",
             passed=False,
-            detail=f"tool {probe_step.tool} did not refuse invalid input {dict(probe_step.arguments)!r}",
-        )
-    if compute_world_state_digest(world) != before_digest:
-        return ProofCheck(
-            name="wrong_answer_fails",
-            passed=False,
-            detail=f"refused call {probe_step.tool} mutated world state",
+            detail="; ".join(vacuous_issues),
         )
 
-    pre_state = world.state()
-    mutating_expectations = [
-        exp for exp in reference_expectations if exp.kind != "baseline_count"
-    ]
-    if mutating_expectations:
-        wrong_failures = check_row_expectations(pre_state, mutating_expectations)
-        if not wrong_failures:
+    if not refusal_scenarios:
+        return ProofCheck(
+            name="wrong_answer_fails",
+            passed=False,
+            detail="no authored refusal scenario produced a verified tool refusal",
+        )
+
+    # Verify the authored refusal scenario does not mutate world state when refused.
+    refusal_scenario = refusal_scenarios[0]
+    world = restore_world_snapshot(snapshot_dir)
+    try:
+        apply_setup(refusal_scenario, world)
+        pre_digest = compute_world_state_digest(world)
+        saw_refusal = False
+        for step in refusal_scenario.solution:
+            call = world.call(step.tool, dict(step.arguments))
+            if not call.ok and call.refused:
+                saw_refusal = True
+            elif not call.ok:
+                return ProofCheck(
+                    name="wrong_answer_fails",
+                    passed=False,
+                    detail=f"authored refusal scenario {refusal_scenario.name!r} crashed on {step.tool}: {call.error}",
+                )
+        if not saw_refusal:
             return ProofCheck(
                 name="wrong_answer_fails",
                 passed=False,
-                detail="grader vacuously passed unmutated pre-change state for row-keyed expectations",
+                detail=f"authored refusal scenario {refusal_scenario.name!r} did not refuse any call",
             )
-        return ProofCheck(
-            name="wrong_answer_fails",
-            passed=True,
-            detail=f"unmutated world rejected by row-keyed grader ({wrong_failures[0]})",
-        )
+        post_digest = compute_world_state_digest(world)
+        if post_digest != pre_digest:
+            return ProofCheck(
+                name="wrong_answer_fails",
+                passed=False,
+                detail=f"authored refusal scenario {refusal_scenario.name!r} mutated world state",
+            )
+    finally:
+        world.close()
 
-    # Read-only world: verify off-by-one row count is rejected.
-    first_table = effective_model.tables[0]
-    actual_count = len(pre_state.get(first_table.name) or ())
-    wrong_failures = check_row_expectations(
-        pre_state,
-        [
-            RowExpectation(
-                kind="baseline_count",
-                table=first_table.name,
-                expected_count=actual_count + 1,
-            )
-        ],
-    )
-    if not wrong_failures:
-        return ProofCheck(
-            name="wrong_answer_fails",
-            passed=False,
-            detail="grader vacuously passed off-by-one row count expectation",
-        )
     return ProofCheck(
         name="wrong_answer_fails",
         passed=True,
-        detail=f"wrong count rejected by grader ({wrong_failures[0]})",
+        detail=(
+            f"untouched world rejected across all {len(proved)} authored scenarios "
+            f"and refusal scenario {refusal_scenario.name!r} refused cleanly without mutating state"
+        ),
     )
 
 
@@ -613,20 +492,22 @@ def prove_snapshot(
     inspection: ContainerImageInspection,
     snapshot_dir: Path,
     *,
-    reference_steps: Sequence[Step | Mapping[str, Any]] | None = None,
-    refusal_step: Step | Mapping[str, Any] | None = None,
+    suite_dir: Path | None = None,
     verify_digest: Callable[[str], str] | None = None,
 ) -> ContainerProofReport:
-    """Run all 4 mandatory checks against a harness-authored world snapshot."""
+    """Run all 4 mandatory checks using the harness-authored world and suite."""
     _require_non_empty(inspection)
-    resolved_dir = _resolve_snapshot_dir(Path(snapshot_dir))
-    effective_model, _ = validate_authored_world_snapshot(inspection, resolved_dir)
+    resolved_snapshot = _resolve_snapshot_dir(Path(snapshot_dir))
+    validate_authored_world_snapshot(inspection, resolved_snapshot)
 
-    steps = _coerce_steps(reference_steps) or _discover_workspace_steps(
-        Path(snapshot_dir)
+    resolved_suite = _resolve_suite_dir(
+        Path(snapshot_dir), resolved_snapshot, suite_dir
     )
-    coerced_refusal = (
-        _coerce_steps([refusal_step])[0] if refusal_step is not None else None
+    catalogue, scenarios, suite_error = _load_authored_suite(resolved_suite)
+    proved: list[tuple[Scenario, Proof]] = (
+        _prove_authored_scenarios(resolved_snapshot, inspection, catalogue, scenarios)
+        if catalogue is not None and scenarios and not suite_error
+        else []
     )
 
     checks: list[ProofCheck] = [
@@ -634,34 +515,13 @@ def prove_snapshot(
     ]
 
     reset_check, baseline_digest, reset_digests = _check_double_reset(
-        resolved_dir, inspection, steps
+        resolved_snapshot, inspection, proved
     )
     checks.append(reset_check)
-
-    ref_world = restore_world_snapshot(resolved_dir)
-    try:
-        ref_ok, ref_detail, row_expectations = _run_reference_solution(
-            ref_world, inspection, effective_model, steps
-        )
-    finally:
-        ref_world.close()
+    checks.append(_check_reference_scenarios(proved, suite_error))
     checks.append(
-        ProofCheck(name="reference_solution_passes", passed=ref_ok, detail=ref_detail)
+        _check_wrong_answer_via_scenarios(resolved_snapshot, proved, suite_error)
     )
-
-    wrong_world = restore_world_snapshot(resolved_dir)
-    try:
-        checks.append(
-            _check_wrong_answer(
-                wrong_world,
-                inspection,
-                effective_model,
-                row_expectations,
-                refusal_step=coerced_refusal,
-            )
-        )
-    finally:
-        wrong_world.close()
 
     return ContainerProofReport(
         image_ref=inspection.image_ref,
@@ -677,24 +537,19 @@ def prove_container_world(
     inspection: ContainerImageInspection,
     world_dir: Path,
     *,
-    reference_steps: Sequence[Step | Mapping[str, Any]] | None = None,
-    refusal_step: Step | Mapping[str, Any] | None = None,
+    suite_dir: Path | None = None,
     verify_digest: Callable[[str], str] | None = None,
 ) -> ContainerProofReport:
-    """Run all 4 mandatory proof checks on a harness-authored container world."""
+    """Run all 4 mandatory proof checks on a harness-authored container world and suite."""
     return prove_snapshot(
         inspection,
         Path(world_dir),
-        reference_steps=reference_steps,
-        refusal_step=refusal_step,
+        suite_dir=suite_dir,
         verify_digest=verify_digest,
     )
 
 
 __all__ = [
-    "RowExpectation",
-    "check_row_expectations",
-    "diff_row_expectations",
     "prove_container_world",
     "prove_snapshot",
 ]

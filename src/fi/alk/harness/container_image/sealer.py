@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import shutil
 import tempfile
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -21,7 +21,6 @@ from ..releases import (
     seal_suite_release,
     world_tool_specs,
 )
-from ..scenario import Step
 from ..world.snapshot import (
     MANIFEST,
     restore as restore_world_snapshot,
@@ -87,17 +86,17 @@ def seal_container_world(
     destination: Path,
     *,
     name: str,
-    reference_steps: Sequence[Step | Mapping[str, Any]] | None = None,
-    refusal_step: Step | Mapping[str, Any] | None = None,
+    suite_dir: Path | None = None,
     verify_digest: Callable[[str], str] | None = None,
 ) -> dict[str, Any]:
     """Prove and atomically seal a harness-authored container world release in one pass.
 
     Refuses fixture probes in the Python API (not only the CLI), validates the authored
-    world snapshot and handler safety, runs all 4 proof checks on the exact staged snapshot,
-    verifies the sealed snapshot matches the proved baseline state digest, delegates sealing
-    strictly to ``fi.alk.harness.releases.seal_environment_release``, and atomically moves
-    the staged directory into ``destination``.
+    world snapshot and handler safety, runs all 4 proof checks on the exact staged snapshot
+    using the authored suite's coded sub-goals via ALK's ``prove()``, verifies the sealed
+    snapshot matches the proved baseline state digest, delegates sealing strictly to
+    ``fi.alk.harness.releases.seal_environment_release``, and atomically moves the staged
+    directory into ``destination``.
     """
     _require_docker_probe(inspection, action="seal container world")
     validated_name = validate_release_name(name)
@@ -161,21 +160,24 @@ def seal_container_world(
         finally:
             world.close()
 
-        # If caller did not pass reference_steps explicitly, try discovering authored scenarios
-        # from the source workspace before proving the staged world.
-        resolved_steps = reference_steps
-        if resolved_steps is None:
-            from .proof import _discover_workspace_steps
-
-            discovered = _discover_workspace_steps(Path(world_dir))
-            if discovered:
-                resolved_steps = discovered
+        resolved_suite_dir: Path | None = (
+            Path(suite_dir)
+            if suite_dir is not None
+            else (
+                Path(world_dir)
+                if (Path(world_dir) / CATALOGUE).is_file()
+                else (
+                    source_world_dir.parent
+                    if (source_world_dir.parent / CATALOGUE).is_file()
+                    else None
+                )
+            )
+        )
 
         proof = prove_snapshot(
             inspection,
             staging / WORLD,
-            reference_steps=resolved_steps,
-            refusal_step=refusal_step,
+            suite_dir=resolved_suite_dir,
             verify_digest=verify_digest,
         )
         if not proof.all_passed:
