@@ -340,14 +340,14 @@ def test_each_trial_of_a_run_starts_from_the_seed_and_its_setup_s_key_never_bloc
             connection.execute(f'DROP DATABASE IF EXISTS "{template}"')
 
 
-def test_a_browser_world_s_end_state_holds_its_record_and_its_refusals_split_never_as_calls(
+def test_a_browser_world_s_end_state_says_a_browser_ran_by_its_counts_never_its_rows(
     monkeypatch,
 ):
     import asyncio
     import json
 
     import fi.alk.harness.world_snapshot as ws
-    from fi.alk.harness.browser_record import browser_file_body, trial_blocked
+    from fi.alk.harness.browser_record import browser_counts
     from fi.alk.harness.call_runner import trial_state_changes, upload_end_state
 
     taken = iter(
@@ -380,28 +380,24 @@ def test_a_browser_world_s_end_state_holds_its_record_and_its_refusals_split_nev
         "blocked_navigations": [{"url": "http://www.example.com/deals", "at": 1.0}],
         "blocked_page_requests": [],
     }
-    adapter = _Adapter()
     asyncio.run(
         upload_end_state(
-            adapter,
-            "k1",
-            sealed,
-            log,
-            browser=browser_file_body(browser, trial_blocked(log), adapter=adapter),
+            _Adapter(), "k1", sealed, log, browser_counts=browser_counts(browser)
         )
     )
     [body] = uploads
     # The browser's clicks and typing are the world's record, never the agent's calls or world actions.
     [agent] = trial_state_changes(body["action_log"], {})
     assert (agent["attempted"], agent["committed"]) == (0, 0)
-    assert body["browser"]["rows"] == browser["rows"]
-    assert body["blocked"] == [
-        {
-            "host": "www.example.com",
-            "via": "browser",
-            "what": "navigation",
-            "url": "http://www.example.com/deals",
-            "at": 1.0,
-        }
-    ]
+    # The rows and the refused addresses are in the browser's own file, once; the end state says a browser ran.
+    assert body["browser"] == {
+        "state": "used",
+        "rows": 2,
+        "blocked_navigations": 1,
+        "blocked_page_requests": 0,
+    }
+    assert "blocked" not in body and "/deals" not in json.dumps(body)
     assert body["tables"]["orders"] == [{"id": 1, "status": "paid"}]
+    # The rows themselves are never taken.
+    with pytest.raises(TypeError):
+        asyncio.run(upload_end_state(_Adapter(), "k1", {}, log, browser=browser))

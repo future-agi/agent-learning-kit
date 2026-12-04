@@ -1316,6 +1316,7 @@ def test_the_browser_s_refusals_are_split_into_pages_tried_and_requests_counted(
         ],
         "blocked_page_requests": [{"host": "tracker.example.net", "count": 1}],
     }
+    # One row for each page tried, without a copy of its address: the address is in the record.
     assert browser_record.split_blocked(proxy, record) == [
         # The agent's own calls are untouched.
         {"host": "api.example.org", "method": "POST", "tool": "pay", "count": 1},
@@ -1323,7 +1324,6 @@ def test_the_browser_s_refusals_are_split_into_pages_tried_and_requests_counted(
             "host": "www.example.com",
             "via": "browser",
             "what": "navigation",
-            "url": "http://www.example.com/deals",
             "at": 1.0,
         },
         {
@@ -2132,3 +2132,327 @@ def test_who_asked_for_a_page_off_the_list_is_read_from_the_browser_s_own_events
         "meta.example",
         "header.example",
     }
+
+
+# The browser's own file: one writer, what it says of the world's tables, and its bound
+
+
+@pytest.mark.parametrize(
+    ("why", "said"),
+    [
+        (
+            "no_world_door",
+            {"recorded": False, "not_held": ["tables", "action_log"]},
+        ),
+        # A door stood: the world was recorded, but its end could not be read, and its log is no part of this file.
+        ("world_end_unreadable", {"not_held": ["tables", "action_log"]}),
+        # The world's end was read: its tables and its log are in the end state, never said to be missing.
+        ("world_end_in_end_state", {"in_end_state": ["tables", "action_log"]}),
+    ],
+)
+def test_the_browser_s_file_says_where_the_world_s_records_are_for_each_why(
+    why, said
+) -> None:
+    import asyncio
+
+    adapter = _Uploads()
+    asyncio.run(
+        browser_record.upload_browser_state(
+            adapter, "one", {"state": "used", "rows": []}, [], why=why
+        )
+    )
+    body = json.loads(adapter.kinds[0][1])
+    assert body["schema"] == browser_record.BROWSER_STATE_SCHEMA
+    assert body["why"] == why
+    assert {
+        key: body[key]
+        for key in ("recorded", "not_held", "in_end_state")
+        if key in body
+    } == said
+    # No tables and no action log, in any case: the file holds the browser's record only.
+    assert "tables" not in body and "action_log" not in body
+
+
+def test_the_browser_s_file_takes_its_why_from_a_fixed_list_and_no_action_log() -> None:
+    import asyncio
+
+    assert browser_record.BROWSER_STATE_WHYS == (
+        "no_world_door",
+        "world_end_unreadable",
+        "world_end_in_end_state",
+    )
+    with pytest.raises(ValueError):
+        asyncio.run(
+            browser_record.upload_browser_state(
+                _Uploads(), "one", {"state": "used"}, [], why="something_else"
+            )
+        )
+    with pytest.raises(TypeError):
+        asyncio.run(
+            browser_record.upload_browser_state(
+                _Uploads(),
+                "one",
+                {"state": "used"},
+                [],
+                why="world_end_unreadable",
+                action_log=[],
+            )
+        )
+
+
+def test_the_browser_file_s_shares_and_its_fixed_part_add_up_to_no_more_than_its_bound() -> (
+    None
+):
+    shares = browser_record.BROWSER_FILE_SHARES
+    assert set(shares) == {
+        "rows",
+        "blocked_navigations",
+        "blocked_page_requests",
+        "screenshots",
+        "blocked",
+    }
+    assert browser_record.BROWSER_FILE_BYTES == 4 * 1024 * 1024
+    assert (
+        sum(shares.values()) + browser_record.BROWSER_FILE_FIXED_BYTES
+        <= browser_record.BROWSER_FILE_BYTES
+    )
+
+
+# Other calls the world refused in one trial, beside the browser's own, for the fullest file.
+_OTHER_REFUSALS = 200
+
+
+def _fullest(char: str) -> tuple[dict, list[dict]]:
+    """The fullest record and blocked list the kit can keep for one trial at its caps, every string at its limit and
+    made of ``char``."""
+    import itertools
+
+    ticks = itertools.count()
+    record = BrowserRecord(["shop.test"], clock=lambda: float(next(ticks)))
+
+    def host(i: int) -> str:
+        # A host of 253 characters, one per ``i``.
+        return f"h{i}." + char * (253 - len(f"h{i}.") - len(".test")) + ".test"
+
+    for i in range(browser_record.RECORD_ROWS):
+        record.acted(
+            f"tab-{i % 7}",
+            json.dumps(
+                {
+                    "kind": "typing",
+                    "url": f"http://shop.test/{i}/" + char * 2100,
+                    "target": {
+                        key: f"{i}{key}" + char * 100
+                        for key in browser_record._TARGET_FIELDS
+                    },
+                    "text": f"{i}" + char * 300,
+                }
+            ),
+        )
+    for i in range(browser_record.RECORD_ROWS):
+        record.requested(
+            f"tab-{i}",
+            f"http://{host(i)}/" + char * 2100,
+            document=True,
+            main_frame=True,
+        )
+    for i in range(browser_record.RECORD_ROWS):
+        record.requested(
+            "tab-x",
+            f"http://{host(10_000 + i)}" + char * 100 + "/x",
+            document=False,
+            main_frame=False,
+        )
+    for i in range(browser_record.SHOTS):
+        record.photographed(
+            "tab-1",
+            when="page",
+            url="http://shop.test/" + char * 2100,
+            file=f"shot-{i:03d}.jpg",
+            size=1,
+            artifact_id="sha256:" + "0" * 64,
+        )
+    record.broken(char * 300)
+    evidence = {"state": "used", **record.body()}
+    blocked = [
+        {
+            "host": host(20_000 + i) + char * 50,
+            "method": char * 100,
+            "tool": char * 100,
+            "via": char * 100,
+            "count": 1,
+        }
+        for i in range(_OTHER_REFUSALS)
+    ]
+    blocked += [
+        {"host": one["host"], "method": "GET", "via": "browser", "count": 1}
+        for one in evidence["blocked_page_requests"]
+    ]
+    return evidence, blocked
+
+
+def _stored(evidence: dict, blocked: list[dict] | None) -> bytes:
+    """The browser's file as the platform stores it: written by the kit, then masked as the upload masks it."""
+    import asyncio
+
+    from fi.alk.harness.artifact_masking import mask_artifact
+    from fi.alk.harness.outbound import ArtifactKind
+
+    adapter = _Uploads()
+    asyncio.run(
+        browser_record.upload_browser_state(
+            adapter, "one", evidence, blocked, why="world_end_unreadable"
+        )
+    )
+    [(kind, data)] = adapter.kinds
+    assert kind is ArtifactKind.WORLD_STATE
+    return mask_artifact(data, kind)
+
+
+def test_the_fullest_plain_record_the_kit_keeps_today_is_stored_whole() -> None:
+    evidence, blocked = _fullest("a")
+    assert (
+        len(evidence["rows"]),
+        len(evidence["blocked_navigations"]),
+        len(evidence["blocked_page_requests"]),
+        len(evidence["screenshots"]),
+    ) == (
+        browser_record.RECORD_ROWS,
+        browser_record.RECORD_ROWS,
+        browser_record.RECORD_ROWS,
+        browser_record.SHOTS,
+    )
+    data = _stored(evidence, blocked)
+    body = json.loads(data)
+    assert len(data) <= browser_record.BROWSER_FILE_BYTES
+    # Nothing left out: the bound never quietly lowers the record's own caps.
+    assert "left_out" not in body["browser"] and "blocked_left_out" not in body
+    assert body["browser"]["truncated"] is False
+    for key in ("rows", "blocked_navigations", "blocked_page_requests", "screenshots"):
+        assert body["browser"][key] == evidence[key]
+    assert len(body["blocked"]) == _OTHER_REFUSALS + 2 * browser_record.RECORD_ROWS
+    assert not any(one.get("truncated") for one in body["blocked"])
+
+
+@pytest.mark.parametrize(
+    "char",
+    [
+        '"',
+        "\u0001",
+        # Half of a character above U+FFFF, as a page's listener can send it.
+        "\ud83d",
+        "\U0001f600",
+    ],
+    ids=["quote", "control", "lone_surrogate", "above_bmp"],
+)
+def test_the_stored_browser_file_stays_within_its_bound_whatever_its_characters(
+    char,
+) -> None:
+    evidence, blocked = _fullest(char)
+    data = _stored(evidence, blocked)
+    assert len(data) <= browser_record.BROWSER_FILE_BYTES
+    body = json.loads(data)
+    left_out = body["browser"].get("left_out", {})
+    # Each list keeps rows from its start and counts the rest; the record says it was cut.
+    for key in ("rows", "blocked_navigations", "blocked_page_requests", "screenshots"):
+        kept = body["browser"][key]
+        assert kept == evidence[key][: len(kept)]
+        assert len(kept) + left_out.get(key, 0) == len(evidence[key])
+    assert left_out and body["browser"]["truncated"] is True
+    rows = [one for one in body["blocked"] if "truncated" not in one]
+    assert len(rows) + body.get("blocked_left_out", 0) == (
+        _OTHER_REFUSALS + 2 * browser_record.RECORD_ROWS
+    )
+
+
+def test_a_list_past_its_share_keeps_its_first_rows_counts_the_rest_and_takes_no_room_from_another(
+    monkeypatch,
+) -> None:
+    rows = [{"kind": "click", "url": f"http://shop.test/{i}"} for i in range(10)]
+    one = len(json.dumps(rows[0], sort_keys=True)) + 2
+    monkeypatch.setitem(browser_record.BROWSER_FILE_SHARES, "rows", 2 + 3 * one)
+    evidence = {
+        "state": "used",
+        "complete": True,
+        "truncated": False,
+        "rows": rows,
+        "blocked_navigations": [{"url": "http://www.example.com/", "at": 1.0}],
+    }
+    body = browser_record.browser_file_body(evidence, [], adapter=_Kept())
+    assert body["browser"]["rows"] == rows[:3]
+    assert body["browser"]["left_out"] == {"rows": 7}
+    assert body["browser"]["truncated"] is True
+    assert body["browser"]["blocked_navigations"] == evidence["blocked_navigations"]
+    # What happened stays counted from the record, not from what was stored.
+    assert browser_record.browser_counts(evidence)["rows"] == 10
+
+
+def test_a_blocked_list_past_its_share_ends_with_the_mark_the_platform_reads(
+    monkeypatch,
+) -> None:
+    blocked = [
+        {"host": f"h{i}.example.com", "method": "GET", "count": 1} for i in range(10)
+    ]
+    one = len(json.dumps(blocked[0], sort_keys=True)) + 2
+    mark = len(json.dumps({"truncated": True})) + 2
+    monkeypatch.setitem(
+        browser_record.BROWSER_FILE_SHARES, "blocked", 2 + 4 * one + mark
+    )
+    body = browser_record.browser_file_body({"state": "used"}, blocked, adapter=_Kept())
+    assert body["blocked"] == [*blocked[:4], {"truncated": True}]
+    assert body["blocked_left_out"] == 6
+    # A list its source already capped keeps the mark, and counts nothing it never had.
+    capped = browser_record.browser_file_body(
+        {"state": "used"}, [blocked[0], {"truncated": True}], adapter=_Kept()
+    )
+    assert capped["blocked"] == [blocked[0], {"truncated": True}]
+    assert "blocked_left_out" not in capped
+
+
+def test_a_refused_page_request_s_host_is_kept_to_a_host_s_length() -> None:
+    record, _ = _record()
+    long = "a" * 300 + ".example.com"
+    for url in (f"http://{long}/x", f"http://{long[:253]}zz.example.org/y"):
+        record.requested("T1", url, document=False, main_frame=False)
+    # Cut to 253, the two hosts share one place, and are counted together.
+    assert record.body()["blocked_page_requests"] == [{"host": long[:253], "count": 2}]
+
+
+def test_the_file_s_blocked_rows_keep_no_address_and_cut_their_strings() -> None:
+    proxy = [
+        {"host": "www.example.com", "method": "GET", "via": "browser", "count": 1},
+        {
+            "host": "b" * 300,
+            "method": "M" * 100,
+            "tool": "t" * 100,
+            "via": "v" * 100,
+            "count": 1,
+        },
+    ]
+    record = {
+        "blocked_navigations": [
+            {"url": "http://www.example.com/deals?id=1", "at": 1.0, "tab": 1}
+        ],
+    }
+    body = browser_record.browser_file_body(
+        {"state": "used", **record}, proxy, adapter=_Kept()
+    )
+    assert body["blocked"] == [
+        {
+            "host": "b" * 253,
+            "method": "M" * 80,
+            "tool": "t" * 80,
+            "via": "v" * 80,
+            "count": 1,
+        },
+        # One row for each refused navigation, as before, without a copy of its address: that is in the record.
+        {"host": "www.example.com", "via": "browser", "what": "navigation", "at": 1.0},
+    ]
+    assert body["browser"]["blocked_navigations"] == record["blocked_navigations"]
+
+
+class _Kept:
+    """A run whose level keeps the browser's typed text and screenshots."""
+
+    def keeps_artifact(self, _kind) -> bool:
+        return True

@@ -2897,14 +2897,14 @@ def test_a_browser_trial_with_no_door_keeps_a_world_state_file_saying_the_world_
         {"state": "not_used"},
     )
     if include_tools:
-        # A door stood but the world's end could not be read: the file holds the door's log and says only the tables
-        # are missing, never that the world was not recorded.
-        assert (body["why"], body["not_held"], body["action_log"]) == (
+        # A door stood but the world's end could not be read: the file says the world's records are not in it, never
+        # that the world was not recorded, and holds no action log.
+        assert (body["why"], body["not_held"]) == (
             "world_end_unreadable",
-            ["tables"],
-            [],
+            ["tables", "action_log"],
         )
         assert "recorded" not in body and "tables" not in body
+        assert "action_log" not in body
     else:
         assert (body["recorded"], body["why"], body["not_held"]) == (
             False,
@@ -3025,6 +3025,13 @@ class _Stored(_Adapter):
         [(_, transcript)] = [one for one in self.stored if one[0] == "transcript"]
         return json.loads(transcript)["world_actors"]
 
+    def world_states(self) -> list[dict[str, Any]]:
+        """The trial's world_state files as stored, in order."""
+        return [json.loads(data) for kind, data in self.stored if kind == "world_state"]
+
+    def stored_as(self, artifact_id: str) -> dict[str, Any]:
+        return json.loads(self.stored[int(artifact_id.split("-")[1]) - 1][1])
+
 
 def test_the_in_process_door_s_sealed_record_holds_the_browser_s_refusals(
     tmp_path: Path, monkeypatch: Any
@@ -3052,9 +3059,9 @@ def test_a_door_log_that_cannot_be_read_leaves_the_browser_s_refusals_unreadable
     )
     adapter = _Stored()
     _browser_trial(tmp_path, monkeypatch, adapter, kit_file=False, end_readable=True)
-    [(_, end)] = [one for one in adapter.stored if one[0] == "world_state"]
-    body = json.loads(end)
+    end, body = adapter.world_states()
     assert body.get("blocked_unreadable") is True and "blocked" not in body
+    assert "blocked_unreadable" not in end
     # The sealed record says so too: the run page reads a door trial's refusals from it.
     [agent] = [
         one for one in adapter.world()["state_changes"] if one.get("who") == "agent"
@@ -3062,28 +3069,43 @@ def test_a_door_log_that_cannot_be_read_leaves_the_browser_s_refusals_unreadable
     assert agent["browser_blocked_unreadable"] is True
 
 
-def test_a_readable_world_s_end_with_its_browser_is_named_as_the_end_state_alone(
+def test_a_readable_world_s_end_keeps_its_tables_in_the_end_state_and_its_browser_in_its_own_file(
     tmp_path: Path, monkeypatch: Any
 ) -> None:
-    # The world's end was read: its one file holds the tables and the browser's part, and is the end state.
+    # One writer for every trial with a browser: the end state keeps the world's tables and the browser's counts,
+    # and the browser's own file keeps its record, saying the tables are in the end state.
     adapter = _Stored()
     _browser_trial(tmp_path, monkeypatch, adapter, kit_file=True, end_readable=True)
-    [(_, end)] = [one for one in adapter.stored if one[0] == "world_state"]
-    assert "browser" in json.loads(end)
+    end, own = adapter.world_states()
+    assert end["browser"] == {"state": "not_used"}
+    assert "blocked" not in end and "tables" in end
+    assert (own["why"], own["in_end_state"]) == (
+        "world_end_in_end_state",
+        ["tables", "action_log"],
+    )
+    for key in ("recorded", "not_held", "tables", "action_log"):
+        assert key not in own
+    assert own["browser"] == {"state": "not_used"}
+    assert own["blocked"] == [
+        {"host": "www.example.com", "method": "GET", "via": "browser", "count": 1}
+    ]
     world = adapter.world()
-    assert world["end_state_artifact"].startswith("artifact-")
-    assert "browser_state_artifact" not in world
+    assert adapter.stored_as(world["end_state_artifact"]) == end
+    assert adapter.stored_as(world["browser_state_artifact"]) == own
 
 
 def test_an_end_state_upload_the_platform_refused_is_never_stored_as_a_world_that_failed(
     tmp_path: Path, monkeypatch: Any
 ) -> None:
-    # The world's end was read; only its upload failed. Nothing says the world failed, and no second upload follows
-    # the platform's refusal.
+    # The world's end was read; only its upload failed. Nothing says the world failed, and the end state is not
+    # sent again; the browser's own file is still kept.
     adapter = _Stored(refuse_first_world_state=True)
     _browser_trial(tmp_path, monkeypatch, adapter, kit_file=True, end_readable=True)
-    assert [one for one in adapter.stored if one[0] == "world_state"] == []
-    assert "end_state_artifact" not in adapter.world()
+    [own] = adapter.world_states()
+    assert own["why"] == "world_end_in_end_state"
+    world = adapter.world()
+    assert "end_state_artifact" not in world
+    assert adapter.stored_as(world["browser_state_artifact"]) == own
 
 
 def test_a_routed_agent_whose_door_never_marks_itself_is_sent_no_turn(
