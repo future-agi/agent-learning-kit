@@ -18,7 +18,7 @@ import tempfile
 import traceback
 from collections.abc import Awaitable, Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, get_args
 
 from pydantic import ValidationError
 
@@ -59,6 +59,7 @@ from .reviewed_sources import REVIEW_REQUIRED, load_evidence
 from .workspace import (
     RESULT,
     Design,
+    Modality,
     Proposal,
     load_design,
     marker_matches,
@@ -94,6 +95,13 @@ APPROVAL_OPTIONS = [
     },
 ]
 
+# Asked in place of APPROVAL_OPTIONS while the type is open: "Build this" must never be offered
+# for a design that cannot be built yet.
+MODALITY_OPTIONS = [
+    {"id": "chat", "label": "Chat", "description": "People type to the agent"},
+    {"id": "voice", "label": "Voice call", "description": "People speak to the agent on a call"},
+]
+
 Approve = Callable[[str, list[dict[str, str]]], Awaitable[str | Answer]]
 
 
@@ -112,11 +120,23 @@ def chosen_option(answer: str, options: list[dict[str, str]]) -> str | None:
     return None
 
 
+def audio_names(design: Design) -> list[str]:
+    """Reviewed sources leave audio out, so these names are the builder's only cue that the agent
+    takes calls."""
+    return [one.name for one in design.documents if one.is_audio]
+
+
 def approval_question(name: str, proposal: Proposal) -> str:
     question = (
         f"Approve this design for {name}?\n\n{proposal.one_liner}\n\n{proposal.summary}"
         "\n\nUse cases:\n- " + "\n- ".join(proposal.use_cases)
     )
+    if proposal.modality:
+        question += f"\n\nAgent type: {'Voice call' if proposal.modality == 'voice' else 'Chat'}"
+        if proposal.modality_reason:
+            question += f" - {proposal.modality_reason}"
+    else:
+        question += "\n\nHow do people reach this agent? Chat or Voice call"
     for section in ("records", "tools", "rules", "people", "dependencies"):
         items = getattr(proposal, section)
         if items:
@@ -157,6 +177,7 @@ def _approves(proposal: Proposal | None, answer: str) -> bool:
     return (
         proposal is not None
         and not proposal.dependencies
+        and proposal.modality is not None
         and chosen_option(answer, APPROVAL_OPTIONS) == APPROVE
     )
 
@@ -168,11 +189,20 @@ def _edited(
     return apply_edits(proposal, edits, evidence)
 
 
+def _pending(design: Design) -> Proposal | None:
+    """The pending proposal, typed with the design's preset type when it has none: a proposal
+    stored before proposals carried a type must still be approvable."""
+    proposal = design.pending_proposal
+    if proposal is not None and proposal.modality is None and design.modality:
+        return proposal.model_copy(update={"modality": design.modality})
+    return proposal
+
+
 def edits_refusal(
     workspace: Path, answer: str, edits: dict[str, Any]
 ) -> DesignEditError | None:
     design = load_design(workspace)
-    proposal = design.pending_proposal
+    proposal = _pending(design)
     if proposal is None or not _approves(proposal, answer):
         return None
     try:
@@ -187,7 +217,7 @@ def settle_proposal(workspace: Path, answer: str, edits: dict[str, Any] | None =
     sent with an approval are applied first; changes that do not apply raise DesignEditError
     and leave the proposal pending."""
     design = load_design(workspace)
-    proposal = design.pending_proposal
+    proposal = _pending(design)
     approved = _approves(proposal, answer)
     if approved and proposal is not None and edits is not None:
         proposal = _edited(workspace, design, proposal, edits)
@@ -195,6 +225,7 @@ def settle_proposal(workspace: Path, answer: str, edits: dict[str, Any] | None =
     if approved:
         update.update(
             proposal=proposal,
+            modality=proposal.modality,
             stage="world" if design.stage == "interview" else design.stage,
         )
     design = design.model_copy(update=update)
@@ -278,7 +309,7 @@ class DesignTools:
         if (self.workspace / PENDING_QUESTION).is_file():
             return PARKED
         design = self.design()
-        if design.documents and design.reviewed_source is None:
+        if design.reviewable_documents and design.reviewed_source is None:
             return REVIEW_REQUIRED
         if design.stage == "interview":
             return (
@@ -301,7 +332,10 @@ class DesignTools:
         """The contract the session's tools hold, rebuilt from the design view in place, and
         written to `contract.json`."""
         fresh = write_contract(self.workspace, self.design())
-        for field in ("one_liner", "tools", "hard_constraints", "real_use_cases"):
+        # The channels the world's tools offer come from the modality when the session opens.
+        if fresh.modality != self.contract.modality:
+            self.reopen = True
+        for field in ("modality", "one_liner", "tools", "hard_constraints", "real_use_cases"):
             setattr(self.contract, field, getattr(fresh, field))
 
     def snapshot(self) -> None:
@@ -342,7 +376,7 @@ class DesignTools:
     def brief(self) -> str:
         design = self.design()
         lines = [
-            f"Design: {design.name} ({design.modality}), stage {design.stage}.",
+            f"Design: {design.name} ({design.modality or 'agent type not set'}), stage {design.stage}.",
         ]
         if design.template is not None:
             lines.append(
@@ -352,6 +386,8 @@ class DesignTools:
             )
         else:
             lines.append("Built from scratch: there is no template.")
+        if audio := audio_names(design):
+            lines.append("Audio files attached: " + ", ".join(audio) + ".")
         if design.inherited_schema:
             lines.append(
                 "Inherited schema that PostgreSQL runs do not enforce (the handlers do): "
@@ -398,12 +434,18 @@ class DesignTools:
 
     async def propose_design(self, args: dict[str, Any]) -> dict[str, Any]:
         design = self.design()
-        if design.documents and design.reviewed_source is None:
+        if design.reviewable_documents and design.reviewed_source is None:
             return _err(REVIEW_REQUIRED)
         try:
             proposal = Proposal.model_validate(args)
         except ValidationError as exc:
             return _err(f"Not proposed: {exc}")
+        fixed = ""
+        if design.modality and proposal.modality != design.modality:
+            # A design's type, once set, is never changed by a proposal; the reason given for
+            # another type would contradict the type on the card.
+            proposal = proposal.model_copy(update={"modality": design.modality, "modality_reason": ""})
+            fixed = f"This design's agent type is fixed as {design.modality}: design it for {design.modality}.\n"
         proposal_text = "\n".join(
             [
                 proposal.one_liner,
@@ -430,7 +472,8 @@ class DesignTools:
             self.workspace, design.model_copy(update={"pending_proposal": proposal})
         )
         answer = await self.approve(
-            approval_question(design.name, proposal), APPROVAL_OPTIONS
+            approval_question(design.name, proposal),
+            APPROVAL_OPTIONS if proposal.modality else MODALITY_OPTIONS,
         )
         if (self.workspace / PENDING_QUESTION).is_file():
             return _err(PARKED)
@@ -438,16 +481,29 @@ class DesignTools:
         try:
             approved = self.answer_proposal(said, edits)
         except DesignEditError as exc:
-            return _ok(edits_not_applied(exc))
+            return _ok(fixed + edits_not_applied(exc))
         if not approved:
             return _ok(
-                f"Not approved. The person said: {said or '(nothing)'}\n"
+                fixed + f"Not approved. The person said: {said or '(nothing)'}\n"
                 "Change the design accordingly and propose it again; ask if it is unclear."
+                + ("" if proposal.modality else self._type_answer(said))
             )
         if edits and edits.get("edits"):
             built = self.design().proposal or proposal
-            return _ok(approved_with_changes(design.name, proposal, built, edits))
-        return _ok("Approved. " + BUILD_IT_NOW)
+            return _ok(fixed + approved_with_changes(design.name, proposal, built, edits))
+        return _ok(fixed + "Approved. " + BUILD_IT_NOW)
+
+    @staticmethod
+    def _type_answer(answer: str) -> str:
+        if chosen := chosen_option(answer, MODALITY_OPTIONS):
+            return (
+                f"\nThe person's answer is the agent type: {chosen}. Propose again with "
+                f"modality {chosen}."
+            )
+        return (
+            "\nThe agent type (chat or voice) is not set: ask how people reach this agent, "
+            "then propose again with modality."
+        )
 
     def answer_proposal(self, answer: str, edits: dict[str, Any] | None = None) -> bool:
         approved = settle_proposal(self.workspace, answer, edits)
@@ -721,7 +777,7 @@ class DesignTools:
         if (self.workspace / PENDING_QUESTION).is_file():
             return PARKED
         design = self.design()
-        if design.documents and design.reviewed_source is None:
+        if design.reviewable_documents and design.reviewed_source is None:
             return REVIEW_REQUIRED
         stage = design.stage
         if stage != "suite":
@@ -918,6 +974,7 @@ class DesignTools:
             self._finish(
                 {
                     "status": "completed",
+                    "modality": self.design().modality,
                     "environment": {
                         "digest": environment.digest,
                         "name": environment.name,
@@ -1057,11 +1114,13 @@ class DesignTools:
                     "tool and what it changes, the rules, the data, what failure looks like) and "
                     "the use cases every scenario belongs to. List the proposed records (tables, not real personal data), "
                     "tools, rules and people (roles, not names), one readable line per item. Use empty lists "
-                    "where none are needed. When directly proposing an approved public document rule, keep its wording so its source page can be linked. Never copy private content. List unsupported external integrations in dependencies so the person can choose to simulate or omit each. Waits for their answer.",
+                    "where none are needed. When directly proposing an approved public document rule, keep its wording so its source page can be linked. Never copy private content. List unsupported external integrations in dependencies so the person can choose to simulate or omit each. Set modality (chat or voice) with modality_reason when the cues settle it; leave it out when not. Waits for their answer.",
                     schema(
                         {
                             "one_liner": str,
                             "summary": str,
+                            "modality": {"type": "string", "enum": list(get_args(Modality))},
+                            "modality_reason": str,
                             **{
                                 key: {"type": "array", "items": {"type": "string"}}
                                 for key in (
