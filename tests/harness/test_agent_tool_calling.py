@@ -278,3 +278,34 @@ def test_a_langchain_schema_whose_own_validator_is_broken_is_a_crash_not_the_cal
     )
     crashed = world.call("get_quote", {"symbol": "ACME"})
     assert (crashed.ok, crashed.refused) == (False, False), crashed
+
+
+@pytest.mark.parametrize("multi_line", [False, True])
+def test_a_tool_a_factory_builds_is_called_through_the_method_its_entry_names(tmp_path, multi_line):
+    # The LangChain SQL lock's entries: `construct`, callable `invoke`, a factory that builds the toolkit and picks a
+    # tool. `invoke` is the built tool's method, not a name in the module: importing it failed every handler.
+    pytest.importorskip("langchain_core")
+    _module(
+        tmp_path,
+        "lc_toolkit",
+        "from langchain_core.tools import tool\n"
+        "class Toolkit:\n"
+        "    def get_tools(self):\n"
+        "        @tool\n"
+        "        def list_tables(tool_input: str = '') -> str:\n"
+        "            '''The tables.'''\n"
+        "            return 'customers, orders'\n"
+        "        return [list_tables]\n",
+    )
+    factory = (
+        "from lc_toolkit import Toolkit\nkit = Toolkit()\nreturn kit.get_tools()[0]"
+        if multi_line
+        else "__import__('lc_toolkit').Toolkit().get_tools()[0]"
+    )
+    world = GeneratedWorld()
+    world.handlers["list_tables"] = _binding(
+        module="lc_toolkit", called="invoke", style="method", first_arg="", factory=factory
+    )
+    call = world.call("list_tables", {"tool_input": ""})
+    assert call.ok, call.error
+    assert call.result == "customers, orders"

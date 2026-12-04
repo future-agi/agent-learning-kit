@@ -190,6 +190,10 @@ def call_agent_tool(fn: Any, args: Mapping[str, Any], db: Any, *, state: bool = 
     from types import SimpleNamespace
 
     arguments = dict(args)
+    # A handler naming the tool's own `invoke` (a factory-built toolkit tool) means the tool.
+    owner = getattr(fn, "__self__", None)
+    if getattr(fn, "__name__", "") in {"invoke", "ainvoke"} and hasattr(owner, "args_schema"):
+        fn = owner
     # A LangChain tool is an object run through its own invoke, which checks the arguments against its schema;
     # one written async-only has no sync path, so its coroutine is settled by the handler.
     if callable(getattr(fn, "invoke", None)) and hasattr(fn, "args_schema"):

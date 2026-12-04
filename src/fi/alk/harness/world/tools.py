@@ -402,13 +402,16 @@ def _binding(
     segment is imported.
     """
     root = called.split(".")[0]
-    reach = f"from {module} import {root}" if module else ""
+    # With a factory, an undotted name is the method of the object the factory builds (a LangChain toolkit's tool and
+    # its `invoke`), not a name the module holds: there is nothing to import.
+    on_built = style == "method" and bool(factory.strip()) and "." not in called
+    reach = f"from {module} import {root}" if module and not on_built else ""
     state = "True" if first_arg else "False"
     # Their code may be async, which is true of every framework-decorated tool. The result is
     # settled here rather than by the caller so that a handler stays synchronous, which is what
     # every other part of the world already assumes.
     if style == "method":
-        attr = called.split(".", 1)[1] if "." in called else "__call__"
+        attr = called if on_built else called.split(".", 1)[1] if "." in called else "__call__"
         if _setup_factory(factory):
             # Steps an agent's entrypoint takes before its session starts (start a session with its tools service,
             # build its state), run once per episode by `agent_instance`; the body may await. Its imports run when the
@@ -422,7 +425,7 @@ def _binding(
                 "async def _factory():\n"
                 f"{textwrap.indent(steps, '    ')}\n\n"
                 "def handle(args, db):\n"
-                f"    instance = agent_instance({root}, _factory)\n"
+                f"    instance = agent_instance({'None' if on_built else root}, _factory)\n"
                 f"    return settled(call_agent_tool(instance.{attr}, args, db, state={state}))\n"
             )
         built = factory or f"{root}()"
