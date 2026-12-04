@@ -423,6 +423,9 @@ jobs:
           tests/harness/test_kit_browser_runtime.py
           tests/test_harness_secrets.py
           tests/test_evals_openai_instrumentor.py
+          tests/test_eval_delegate_fail_closed.py
+          tests/test_guardrails_fail_closed.py
+          tests/test_scanner_pipeline_fail_closed.py
           tests/test_cloud_engine_history_roles.py
           tests/test_live_mcp_worker_errors.py
           tests/harness/test_grade.py

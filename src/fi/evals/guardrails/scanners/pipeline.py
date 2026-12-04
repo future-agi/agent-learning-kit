@@ -62,6 +62,7 @@ class ScannerPipeline:
         parallel: bool = True,
         max_workers: int = 10,
         fail_fast: bool = True,
+        fail_open: bool = False,
     ):
         """
         Initialize pipeline.
@@ -71,11 +72,27 @@ class ScannerPipeline:
             parallel: Run scanners in parallel (default: True)
             max_workers: Max parallel workers
             fail_fast: Stop on first failure in sequential mode
+            fail_open: If True, a scanner that raises is treated as passed.
+                If False (default), a scanner that raises blocks.
         """
         self.scanners = scanners or []
         self.parallel = parallel
         self.max_workers = max_workers
         self.fail_fast = fail_fast
+        self.fail_open = fail_open
+
+    def _error_result(self, scanner: BaseScanner, error: BaseException) -> ScanResult:
+        """Build the result for a scanner that raised."""
+        return ScanResult(
+            passed=self.fail_open,
+            scanner_name=scanner.name,
+            category=scanner.category,
+            # Score 0.0 when failing open keeps the previous pass-through result.
+            score=0.0 if self.fail_open else 1.0,
+            action=ScannerAction.BLOCK,
+            reason=f"{scanner.name}: {type(error).__name__}",
+            metadata={"status": "error"},
+        )
 
     def add_scanner(self, scanner: BaseScanner) -> "ScannerPipeline":
         """Add a scanner to the pipeline."""
@@ -159,12 +176,7 @@ class ScannerPipeline:
                     results.append(result)
                 except Exception as e:
                     scanner = future_to_scanner[future]
-                    results.append(ScanResult(
-                        passed=True,  # Fail open on scanner error
-                        scanner_name=scanner.name,
-                        category=scanner.category,
-                        reason=f"Scanner error: {str(e)}",
-                    ))
+                    results.append(self._error_result(scanner, e))
 
         return results
 
@@ -187,12 +199,11 @@ class ScannerPipeline:
                     break
 
             except Exception as e:
-                results.append(ScanResult(
-                    passed=True,  # Fail open on scanner error
-                    scanner_name=scanner.name,
-                    category=scanner.category,
-                    reason=f"Scanner error: {str(e)}",
-                ))
+                results.append(self._error_result(scanner, e))
+
+                # A scanner error blocks unless failing open
+                if self.fail_fast and not self.fail_open:
+                    break
 
         return results
 
@@ -227,12 +238,7 @@ class ScannerPipeline:
         for i, result in enumerate(results):
             if isinstance(result, Exception):
                 scanner = active_scanners[i]
-                processed_results.append(ScanResult(
-                    passed=True,
-                    scanner_name=scanner.name,
-                    category=scanner.category,
-                    reason=f"Scanner error: {str(result)}",
-                ))
+                processed_results.append(self._error_result(scanner, result))
             else:
                 processed_results.append(result)
 

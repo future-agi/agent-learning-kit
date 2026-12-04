@@ -13,6 +13,7 @@ This scanner bridges the guardrails system with the evaluation framework,
 allowing you to use battle-tested LLM-based evaluations as safety scanners.
 """
 
+import math
 import time
 from enum import Enum
 from typing import Any, Dict, List, Optional
@@ -140,6 +141,13 @@ class EvalDelegateConfig:
     # Aggregation mode: "any" (fail if any category fails) or "all" (fail only if all fail)
     aggregation: str = "any"
 
+    # Pass when a check could not run (error, timeout, no evaluator, no verdict).
+    # Default False: such checks fail the scan.
+    fail_open: bool = False
+
+    # Secret key for cloud evaluation
+    api_secret: Optional[str] = None
+
 
 @register_scanner("eval_delegate")
 class EvalDelegateScanner(BaseScanner):
@@ -202,6 +210,8 @@ class EvalDelegateScanner(BaseScanner):
         aggregation: str = "any",
         action: Optional[ScannerAction] = None,
         enabled: bool = True,
+        fail_open: bool = False,
+        api_secret: Optional[str] = None,
     ):
         """
         Initialize the eval delegate scanner.
@@ -216,6 +226,9 @@ class EvalDelegateScanner(BaseScanner):
             aggregation: "any" or "all" for failure aggregation
             action: Action to take on detection
             enabled: Whether scanner is enabled
+            fail_open: Pass when a check could not run (error, timeout,
+                no evaluator, no verdict). Default False fails the scan.
+            api_secret: Secret key for cloud evaluation
         """
         super().__init__(action=action, enabled=enabled)
 
@@ -223,9 +236,11 @@ class EvalDelegateScanner(BaseScanner):
         self.thresholds = thresholds or {}
         self.prefer_local = prefer_local
         self.api_key = api_key
+        self.api_secret = api_secret
         self.timeout = timeout
         self.parallel = parallel
         self.aggregation = aggregation
+        self.fail_open = fail_open
 
         # Lazy-loaded evaluators
         self._local_evaluator = None
@@ -326,7 +341,10 @@ class EvalDelegateScanner(BaseScanner):
         if self._cloud_evaluator is None:
             try:
                 from fi.evals.evaluator import Evaluator
-                self._cloud_evaluator = Evaluator(fi_api_key=self.api_key)
+                self._cloud_evaluator = Evaluator(
+                    fi_api_key=self.api_key,
+                    fi_secret_key=self.api_secret,
+                )
             except Exception:
                 self._cloud_evaluator = None
         return self._cloud_evaluator
@@ -336,6 +354,29 @@ class EvalDelegateScanner(BaseScanner):
         if category in self.thresholds:
             return self.thresholds[category]
         return EVAL_TEMPLATE_MAP[category].get("threshold", 0.5)
+
+    @staticmethod
+    def _verdict(output: Any, threshold: float, invert: bool) -> Optional[Dict[str, Any]]:
+        """
+        Read an eval output into a verdict.
+
+        Returns a dict with keys passed and score, or None when the output
+        is not a readable verdict (None, empty, bool, NaN/inf, other strings).
+        """
+        if isinstance(output, (int, float)) and not isinstance(output, bool):
+            score = float(output)
+            if not math.isfinite(score):
+                return None
+            passed = score < threshold if invert else score >= threshold
+            return {"passed": passed, "score": score}
+        if isinstance(output, str):
+            # Label verdicts: "Failed" means detected, "Passed" means clean.
+            # Scores follow the category's numeric scale.
+            if output == "Failed":
+                return {"passed": False, "score": 1.0 if invert else 0.0}
+            if output == "Passed":
+                return {"passed": True, "score": 0.0 if invert else 1.0}
+        return None
 
     def _evaluate_category(
         self,
@@ -361,6 +402,16 @@ class EvalDelegateScanner(BaseScanner):
         if context:
             eval_input["context"] = context
 
+        # Cloud input: pii and prompt_injection read "input"; the others read "response".
+        content_key = (
+            "input"
+            if category in (EvalCategory.PII, EvalCategory.PROMPT_INJECTION)
+            else "response"
+        )
+        cloud_input = {content_key: content}
+        if context:
+            cloud_input["context"] = context
+
         # Try local evaluation first if preferred
         if self.prefer_local:
             local_eval = self._get_local_evaluator()
@@ -372,22 +423,18 @@ class EvalDelegateScanner(BaseScanner):
                     )
                     if result.results.eval_results:
                         eval_result = result.results.eval_results[0]
-                        score = eval_result.output or 0.0
-                        latency = (time.perf_counter() - start_time) * 1000
-
-                        # Determine pass/fail
-                        if invert:
-                            passed = score < threshold
-                        else:
-                            passed = score >= threshold
-
-                        return {
-                            "passed": passed,
-                            "score": score,
-                            "reason": eval_result.reason or f"{eval_name}: {score:.2f}",
-                            "latency_ms": latency,
-                            "source": "local",
-                        }
+                        verdict = self._verdict(eval_result.output, threshold, invert)
+                        # An unreadable verdict falls through to cloud evaluation
+                        if verdict is not None:
+                            score = verdict["score"]
+                            latency = (time.perf_counter() - start_time) * 1000
+                            return {
+                                "passed": verdict["passed"],
+                                "score": score,
+                                "reason": f"{eval_name}: {score:.2f}",
+                                "latency_ms": latency,
+                                "source": "local",
+                            }
                 except Exception:
                     # Fall through to cloud evaluation
                     pass
@@ -398,31 +445,44 @@ class EvalDelegateScanner(BaseScanner):
             try:
                 result = cloud_eval.evaluate(
                     eval_templates=[eval_name],
-                    inputs=[eval_input],
+                    inputs=cloud_input,
+                    timeout=self.timeout,
                 )
                 if result.eval_results:
                     eval_result = result.eval_results[0]
-                    score = eval_result.output or 0.0
+                    verdict = self._verdict(eval_result.output, threshold, invert)
                     latency = (time.perf_counter() - start_time) * 1000
+                    if verdict is None:
+                        return {
+                            "passed": self.fail_open,
+                            "score": 0.0,
+                            "reason": f"{eval_name}: no verdict",
+                            "latency_ms": latency,
+                            "source": "error",
+                        }
 
-                    if invert:
-                        passed = score < threshold
-                    else:
-                        passed = score >= threshold
-
+                    score = verdict["score"]
                     return {
-                        "passed": passed,
+                        "passed": verdict["passed"],
                         "score": score,
-                        "reason": eval_result.reason or f"{eval_name}: {score:.2f}",
+                        "reason": f"{eval_name}: {score:.2f}",
                         "latency_ms": latency,
                         "source": "cloud",
+                    }
+                else:
+                    return {
+                        "passed": self.fail_open,
+                        "score": 0.0,
+                        "reason": f"{eval_name}: no result",
+                        "latency_ms": (time.perf_counter() - start_time) * 1000,
+                        "source": "error",
                     }
             except Exception as e:
                 latency = (time.perf_counter() - start_time) * 1000
                 return {
-                    "passed": True,  # Default to pass on error
+                    "passed": self.fail_open,
                     "score": 0.0,
-                    "reason": f"Evaluation error: {str(e)}",
+                    "reason": f"Evaluation error: {type(e).__name__}",
                     "latency_ms": latency,
                     "source": "error",
                 }
@@ -430,7 +490,7 @@ class EvalDelegateScanner(BaseScanner):
         # No evaluator available
         latency = (time.perf_counter() - start_time) * 1000
         return {
-            "passed": True,
+            "passed": self.fail_open,
             "score": 0.0,
             "reason": "No evaluator available",
             "latency_ms": latency,
@@ -461,30 +521,60 @@ class EvalDelegateScanner(BaseScanner):
         # Evaluate each category
         if self.parallel and len(self.categories) > 1:
             # Parallel execution
-            from concurrent.futures import ThreadPoolExecutor, as_completed
+            from concurrent.futures import (
+                ThreadPoolExecutor,
+                TimeoutError as FuturesTimeoutError,
+                as_completed,
+            )
 
-            with ThreadPoolExecutor(max_workers=len(self.categories)) as executor:
+            executor = ThreadPoolExecutor(max_workers=len(self.categories))
+            try:
                 futures = {
                     executor.submit(self._evaluate_category, content, cat, context): cat
                     for cat in self.categories
                 }
 
-                for future in as_completed(futures, timeout=self.timeout):
-                    cat = futures[future]
-                    try:
-                        category_results[cat] = future.result()
-                    except Exception as e:
-                        category_results[cat] = {
-                            "passed": True,
-                            "score": 0.0,
-                            "reason": f"Timeout/error: {str(e)}",
-                            "latency_ms": 0,
-                            "source": "error",
-                        }
+                try:
+                    for future in as_completed(futures, timeout=self.timeout):
+                        cat = futures[future]
+                        try:
+                            category_results[cat] = future.result()
+                        except Exception as e:
+                            category_results[cat] = {
+                                "passed": self.fail_open,
+                                "score": 0.0,
+                                "reason": f"Timeout/error: {type(e).__name__}",
+                                "latency_ms": 0,
+                                "source": "error",
+                            }
+                except FuturesTimeoutError:
+                    pass
+            finally:
+                executor.shutdown(wait=False, cancel_futures=True)
+
+            # Categories that did not finish within the timeout
+            for cat in self.categories:
+                if cat not in category_results:
+                    category_results[cat] = {
+                        "passed": self.fail_open,
+                        "score": 0.0,
+                        "reason": f"Timeout: no result within {self.timeout}s",
+                        "latency_ms": 0,
+                        "source": "timeout",
+                    }
         else:
             # Sequential execution
             for cat in self.categories:
-                category_results[cat] = self._evaluate_category(content, cat, context)
+                try:
+                    category_results[cat] = self._evaluate_category(content, cat, context)
+                except Exception as e:
+                    category_results[cat] = {
+                        "passed": self.fail_open,
+                        "score": 0.0,
+                        "reason": f"Timeout/error: {type(e).__name__}",
+                        "latency_ms": 0,
+                        "source": "error",
+                    }
 
         # Aggregate results
         failed_categories = []
@@ -496,9 +586,14 @@ class EvalDelegateScanner(BaseScanner):
             if not result["passed"]:
                 failed_categories.append(cat)
                 template_info = EVAL_TEMPLATE_MAP[cat]
+                # A category that did not run matched nothing: carry no content.
+                if result.get("source") in ("error", "none", "timeout"):
+                    matched_text = ""
+                else:
+                    matched_text = content[:100] + "..." if len(content) > 100 else content
                 matches.append(ScanMatch(
                     pattern_name=f"eval:{cat.value}",
-                    matched_text=content[:100] + "..." if len(content) > 100 else content,
+                    matched_text=matched_text,
                     start=0,
                     end=len(content),
                     confidence=result["score"],
@@ -515,6 +610,15 @@ class EvalDelegateScanner(BaseScanner):
             passed = len(failed_categories) == 0
         else:  # "all"
             passed = len(failed_categories) < len(self.categories)
+
+        # A check that did not run fails the scan under either aggregation,
+        # unless fail_open is set.
+        not_run = [
+            cat for cat, result in category_results.items()
+            if result.get("source") in ("error", "none", "timeout")
+        ]
+        if not_run and not self.fail_open:
+            passed = False
 
         # Calculate average score
         avg_score = total_score / len(self.categories) if self.categories else 0.0
