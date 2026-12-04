@@ -1940,3 +1940,54 @@ def test_ipc_turn_fitter_handles_oversized_metadata_and_tight_limits_without_sli
         chat_worker._fit_turn_payload_for_ipc(2, tight_calls_payload, max_bytes=16)
         is None
     )
+
+
+def test_chat_runners_tolerate_stub_job_without_agent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stub_job = SimpleNamespace(metadata={})
+    stub_root = tmp_path / "stub"
+    stub_root.mkdir()
+    retell_root = tmp_path / "retell"
+    retell_root.mkdir()
+    base_context = _chat_context(stub_root)
+    stub_context = replace(base_context, job=stub_job)
+
+    isolated = chat_worker.IsolatedChatCallRunner(_Adapter(), stub_context)
+    assert isolated.provider is None
+
+    retell_isolated = chat_worker.IsolatedChatCallRunner(
+        _Adapter(), _retell_context(retell_root)
+    )
+    assert retell_isolated.provider == "retell"
+
+    class FakeWrapper:
+        def __init__(self, **_kwargs: Any) -> None:
+            pass
+
+    async def fake_drive(
+        target: HostedChatTarget,
+        scenario: Any,
+        contract: Any,
+        bundle_dir: Path,
+        actors: Any = None,
+        on_exchange: Any = None,
+    ) -> Transcript:
+        del target, scenario, contract, bundle_dir, actors, on_exchange
+        return Transcript(
+            exchanges=[
+                Exchange("customer", "Hello"),
+                Exchange("agent", "Hi there"),
+            ],
+            calls=[],
+            ended=FINISHED,
+        )
+
+    monkeypatch.setattr(chat_call_runner, "HTTPAgentWrapper", FakeWrapper)
+    monkeypatch.setattr(chat_call_runner, "tool_world", lambda *_a, **_kw: _ToolWorld())
+    monkeypatch.setattr(chat_call_runner, "_drive_conversation", fake_drive)
+
+    runner = HostedChatCallRunner(_Adapter(), stub_context)
+    scenario = SimpleNamespace(scenario_key="one", scenario_id="scenario-one")
+    outcome = asyncio.run(runner.run(scenario, _http_runtime()))
+    assert outcome.turns == 2

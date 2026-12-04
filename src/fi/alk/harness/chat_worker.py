@@ -678,7 +678,8 @@ class IsolatedChatCallRunner:
 
     @property
     def provider(self) -> str | None:
-        connector = self._context.job.agent.connector.strip().lower()
+        job_agent = getattr(self._context.job, "agent", None)
+        connector = str(getattr(job_agent, "connector", None) or "").strip().lower()
         return "retell" if connector == "retell_chat" else None
 
     async def before_setup(

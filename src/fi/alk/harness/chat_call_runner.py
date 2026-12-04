@@ -1399,9 +1399,10 @@ class HostedChatCallRunner:
                 if dispatcher.pre_run:
                     await asyncio.to_thread(self._records.rebase, id(runtime), records_dsn)
                 acting = asyncio.create_task(dispatcher.run())
+            job_agent = getattr(self._context.job, "agent", None)
             enable_db_trace = (
-                self._context.job.agent.connector == MCP_CLIENT
-                or WORLD_MCP_CAPABILITY in runtime.endpoints
+                getattr(job_agent, "connector", None) == MCP_CLIENT
+                or WORLD_MCP_CAPABILITY in getattr(runtime, "endpoints", ())
                 or self._context.evidence_seam is EvidenceSeam.TOOL_TRACE
             )
             turn_emitter = create_chat_turn_emitter(
