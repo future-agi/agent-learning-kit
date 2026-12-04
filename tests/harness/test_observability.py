@@ -1990,7 +1990,7 @@ def test_a_price_or_a_count_with_the_pins_digits_is_kept(declared, text):
     assert out == text
 
 
-# --- the harness's exporter follows no redirect with its keys ---------------------
+# --- the harness's exporter follows no redirect ---------------------------------
 
 _COLLECTOR = "collector.test"
 _ELSEWHERE = "elsewhere.test"
@@ -2046,7 +2046,7 @@ def test_the_harness_exporter_follows_no_redirect_with_its_keys(
     hosts = [host for host, _ in seen]
     assert hosts and set(hosts) == {_COLLECTOR}
     assert _ELSEWHERE not in hosts
-    # The request did carry the keys, so the check above is not vacuous.
+    # The export was tried, so the check above is not vacuous.
     first = {name.lower() for name in seen[0][1]}
     assert {"x-api-key", "x-secret-key"} & first
     assert result != SpanExportResult.SUCCESS

@@ -248,9 +248,8 @@ def _provider():
                 "x-secret-key": os.environ[_INGEST_SECRET_KEY],
             },
         )
-        # A requests session drops only Authorization on a redirect to another host, so the
-        # ingest keys would follow one. This exporter's own session follows none; without a
-        # session to bound, nothing is measured and no key is sent.
+        # This exporter's session follows no redirects. Keep it that way; see the
+        # redirect tests. Without a session to configure, nothing is measured.
         session = getattr(exporter, "_session", None)
         if session is None or not hasattr(session, "max_redirects"):
             raise RuntimeError("span exporter has no session to bound")

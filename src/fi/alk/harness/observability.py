@@ -124,10 +124,9 @@ def _exporter() -> Any:
 def _refuse_redirects(exporter: Any) -> None:
     """Make this exporter's own session follow no redirect.
 
-    A requests session drops only Authorization on a redirect to another host, so the
-    x-api-key and x-secret-key headers would follow one. This instance only: the class
-    and every other session keep their defaults. Without the session it raises, and
-    begin() then turns tracing off, so no key is sent.
+    This exporter's session follows no redirects. Keep it that way; see the redirect
+    tests. This instance only: the class and every other session keep their defaults.
+    Without the session it raises, and begin() then turns tracing off.
     """
     session = getattr(exporter, "_session", None)
     if session is None or not hasattr(session, "max_redirects"):

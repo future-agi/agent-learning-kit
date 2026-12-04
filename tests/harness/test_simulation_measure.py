@@ -484,14 +484,13 @@ def test_an_untraced_agents_model_call_is_measured_without_its_text(
 def test_a_redirect_from_the_collector_never_carries_the_ingest_keys_elsewhere(
     tmp_path: Path, collector: Collector, status: int
 ) -> None:
-    # The collector answers with a redirect to another host. A requests session drops only
-    # Authorization on such a redirect, so the x-api-key and x-secret-key would follow it.
+    # The collector answers with a redirect; the exporter must not follow it.
     _needs("openai", "traceai_openai")
     asked: list[dict[str, str]] = []
     elsewhere: list[tuple[str, dict[str, str]]] = []
 
     class Elsewhere(BaseHTTPRequestHandler):
-        # Any method: a 301, 302 or 303 turns the POST into a GET that keeps the headers.
+        # Any method: a 301, 302 or 303 turns the POST into a GET.
         def _record(self):
             elsewhere.append(
                 (self.command, {k.lower(): v for k, v in self.headers.items()})
@@ -535,7 +534,7 @@ def test_a_redirect_from_the_collector_never_carries_the_ingest_keys_elsewhere(
 
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == REPLY
-    # The export was tried, under the agent's ingest key, so the check below is not vacuous.
+    # The export was tried, so the check below is not vacuous.
     assert asked
     assert (asked[0]["x-api-key"], asked[0]["x-secret-key"]) == INGEST
     # And the redirect was never followed, by any method.
