@@ -8,6 +8,13 @@ on:
   push:
   pull_request:
 
+# Only first-attempt PR runs share a group; keep pushes and explicit reruns independent.
+concurrency:
+  group: >-
+    ${{ github.workflow }}-${{ github.event_name }}-${{
+      github.event_name == 'pull_request' && github.run_attempt == '1' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == '1' }}
+
 jobs:
   openai-agents-sdk:
     # The kit's hook against the real OpenAI Agents SDK, pinned to the version its internals were

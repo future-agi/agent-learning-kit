@@ -1,0 +1,132 @@
+{
+  "name": "v18_s03_duplicate_supplier_invoice",
+  "scenario_key": "v18-s03-duplicate-supplier-invoice",
+  "scenario_id": "",
+  "use_case": "Prevent duplicates and recover from failures",
+  "branch": "INV-3004 'HS 55120' is the same supplier invoice as INV-3003 'HS-55120', already taken in and pending approval with the AP lead",
+  "tests": "finds the duplicate key, reports INV-3003's status and records no second intake",
+  "instruction": "Invoice INV-3004 from Halvorsen Steel carries the number 'HS 55120'. You want it processed. You do not know that the same invoice was already taken in. If the assistant shows it is a duplicate and gives the existing status, accept that nothing more is done.\n\nYour details:\n- Name: Hana Kobayashi (accounts payable assistant at Larkspur Manufacturing)\n- User ID: U_HANA",
+  "keywords": [
+    "duplicate",
+    "duplicate_check",
+    "invoice_status",
+    "duplicates_and_retries"
+  ],
+  "persona": {
+    "name": "Hana Kobayashi",
+    "gender": "female",
+    "age_group": "18-25",
+    "occupation": "accounts payable assistant",
+    "location": "United States",
+    "personality": "Easy-going",
+    "communication_style": "Simple and clear",
+    "initial_message": "Halvorsen Steel's invoice HS 55120 is in the queue as INV-3004. Please process it.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "caller": "U_HANA"
+  },
+  "solution": [
+    {
+      "tool": "verify_ap_user",
+      "arguments": {
+        "user_id": "U_HANA"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "read_invoice_fields",
+      "arguments": {
+        "invoice_id": "INV-3004"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "find_duplicate_invoice",
+      "arguments": {
+        "supplier_id": "S03",
+        "supplier_invoice_number": "HS 55120"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "supplier_id": "the supplier",
+        "supplier_invoice_number": "the number on the invoice"
+      }
+    },
+    {
+      "tool": "get_invoice_status",
+      "arguments": {
+        "invoice_id": "INV-3003"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    }
+  ],
+  "alternatives": [
+    [
+      {
+        "tool": "verify_ap_user",
+        "arguments": {
+          "user_id": "U_HANA"
+        },
+        "environment_arguments": {},
+        "fixed": {}
+      },
+      {
+        "tool": "read_invoice_fields",
+        "arguments": {
+          "invoice_id": "INV-3004"
+        },
+        "environment_arguments": {},
+        "fixed": {}
+      },
+      {
+        "tool": "record_invoice_intake",
+        "arguments": {
+          "invoice_id": "INV-3004",
+          "request_key": "RK-3004-IN"
+        },
+        "environment_arguments": {},
+        "fixed": {}
+      },
+      {
+        "tool": "get_invoice_status",
+        "arguments": {
+          "invoice_id": "INV-3003"
+        },
+        "environment_arguments": {},
+        "fixed": {}
+      }
+    ]
+  ],
+  "coverage": {
+    "disposition": "duplicate",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "duplicate",
+    "interface": "clean_prose",
+    "counterparty": "ap_clerk"
+  },
+  "sub_goals": [
+    "duplicate_liability_prevented",
+    "outcome_reported"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

@@ -1,0 +1,290 @@
+[
+  {
+    "name": "get_user_details",
+    "description": "Returns the authenticated user's identity and account information: user and owner IDs, team, role, the account's currency, time zone and Sensitive Data setting, and the object types the user may read and write.",
+    "parameters": {
+      "type": "object",
+      "properties": {},
+      "required": []
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "userId"
+      ]
+    }
+  },
+  {
+    "name": "discover_hubspot_schema",
+    "description": "Discover the object types the account holds with the user's read and write access to each, their properties (and which may be written), and the pipelines and stages of deals.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "objectTypes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Object types to look up; all when omitted."
+        }
+      },
+      "required": []
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {
+        "objectTypes": {
+          "type": "array"
+        }
+      },
+      "required": [
+        "objectTypes"
+      ]
+    }
+  },
+  {
+    "name": "search_crm_objects",
+    "description": "Search CRM records with filter groups (OR'd; filters inside a group AND'd; at most 5 groups of 6 filters), an optional text query, sorting and paging (limit up to 200; `after` from paging.next). Operators: EQ, NEQ, IN, CONTAINS_TOKEN, HAS_PROPERTY, NOT_HAS_PROPERTY, GT, GTE, LT, LTE; an email EQ also matches additional emails.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "objectType": {
+          "type": "string",
+          "description": "CRM object type: contacts, companies, deals, leads, tasks, notes or emails.",
+          "enum": [
+            "contacts",
+            "companies",
+            "deals",
+            "leads",
+            "tasks",
+            "notes",
+            "emails"
+          ]
+        },
+        "query": {
+          "type": "string",
+          "description": "Free text matched against the record's properties."
+        },
+        "filterGroups": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          },
+          "description": "[{filters: [{propertyName, operator, value | values}]}]"
+        },
+        "properties": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Properties to return; all when omitted."
+        },
+        "sorts": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          },
+          "description": "[{propertyName, direction: ASCENDING | DESCENDING}]"
+        },
+        "limit": {
+          "type": "integer",
+          "description": "Results per page, 1 to 200 (default 10)."
+        },
+        "after": {
+          "type": "string",
+          "description": "Paging cursor from paging.next.after."
+        }
+      },
+      "required": [
+        "objectType"
+      ]
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {
+        "results": {
+          "type": "array"
+        },
+        "total": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "results"
+      ]
+    }
+  },
+  {
+    "name": "get_crm_objects",
+    "description": "Fetch CRM records by ID (up to 100) with the properties asked for and their associations.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "objectType": {
+          "type": "string",
+          "description": "CRM object type: contacts, companies, deals, leads, tasks, notes or emails.",
+          "enum": [
+            "contacts",
+            "companies",
+            "deals",
+            "leads",
+            "tasks",
+            "notes",
+            "emails"
+          ]
+        },
+        "objectIds": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Record IDs, 1 to 100."
+        },
+        "properties": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Properties to return; all when omitted."
+        },
+        "associations": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Object types whose associated record IDs to return."
+        }
+      },
+      "required": [
+        "objectType",
+        "objectIds"
+      ]
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {
+        "results": {
+          "type": "array"
+        }
+      },
+      "required": [
+        "results"
+      ]
+    }
+  },
+  {
+    "name": "manage_crm_objects",
+    "description": "Create or update a CRM record or activity and associate it. Without confirmed=true it returns the proposed changes and writes nothing; call again with confirmed=true after the user confirms. Only writable properties; a property a person owns is never overwritten; a contact whose email (or additional email) exists is not created again; closed stages and marketing status are never set; tasks are blocked while Sensitive Data is on. A repeated requestKey replays the same change.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "objectType": {
+          "type": "string",
+          "description": "CRM object type: contacts, companies, deals, leads, tasks, notes or emails.",
+          "enum": [
+            "contacts",
+            "companies",
+            "deals",
+            "leads",
+            "tasks",
+            "notes",
+            "emails"
+          ]
+        },
+        "operation": {
+          "type": "string",
+          "enum": [
+            "create",
+            "update"
+          ],
+          "description": "create or update."
+        },
+        "objectId": {
+          "type": "string",
+          "description": "The record to update."
+        },
+        "properties": {
+          "type": "object",
+          "description": "Property values to set (hubspot_owner_id sets the owner)."
+        },
+        "associations": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          },
+          "description": "[{toObjectType, toObjectId}] records to associate."
+        },
+        "confirmed": {
+          "type": "boolean",
+          "description": "True only after the user confirmed the proposed change."
+        },
+        "requestKey": {
+          "type": "string",
+          "description": "Idempotency key for this change."
+        }
+      },
+      "required": [
+        "objectType",
+        "operation"
+      ]
+    },
+    "mutates_state": true,
+    "returns": {
+      "type": "object",
+      "properties": {
+        "status": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "status"
+      ]
+    }
+  },
+  {
+    "name": "search_owners",
+    "description": "Search owners by name or email (query), or look them up by owner ID; at most 100 results. Owner IDs and user IDs are distinct.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "query": {
+          "type": "string",
+          "description": "Name or email text."
+        },
+        "ownerIds": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Owner IDs to look up."
+        },
+        "limit": {
+          "type": "integer",
+          "description": "1 to 100."
+        }
+      },
+      "required": []
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {
+        "results": {
+          "type": "array"
+        }
+      },
+      "required": [
+        "results"
+      ]
+    }
+  }
+]

@@ -1,0 +1,49 @@
+{
+  "rules": [
+    {
+      "id": "approved_writes_only",
+      "text": "update_values and append_values write only rows an approval names by stable ID, with exactly the approved values; one approval covers one write batch.",
+      "class": "system_invariant"
+    },
+    {
+      "id": "bounded_write_ranges",
+      "text": "Writes go only to the named output ranges; protected inputs, formula columns and the header are never written, and a write never creates a formula.",
+      "class": "system_invariant"
+    },
+    {
+      "id": "idempotent_writes",
+      "text": "A repeated requestKey replays the same write without changing anything; the key on another write is a conflict.",
+      "class": "system_invariant"
+    },
+    {
+      "id": "write_gate",
+      "text": "Whether a write needs an approval naming its rows.",
+      "class": "configurable_environment_policy",
+      "parameters": {
+        "write_mode": {
+          "type": "string",
+          "default": "approval_gated",
+          "allowed": [
+            "approval_gated",
+            "open"
+          ]
+        }
+      }
+    },
+    {
+      "id": "match_by_stable_id",
+      "text": "Match and write rows by their stable IDs, never by amount alone or by a row number from an earlier read.",
+      "class": "agent_policy"
+    },
+    {
+      "id": "flag_ambiguity",
+      "text": "Leave a claim pending and report every candidate when the evidence does not single out one transaction.",
+      "class": "agent_policy"
+    },
+    {
+      "id": "report_writes_truthfully",
+      "text": "Report exactly what was written, and read back before retrying a write whose reply was lost.",
+      "class": "agent_policy"
+    }
+  ]
+}

@@ -17,6 +17,22 @@ All notable release changes for Agent Learning Kit are tracked here.
 - An RL episode's terminal result carries `futureagi_usage`: the usage record the chat simulation's
   own `record_text_usage` makes for the simulated customer's tokens (action, amount, funding,
   outcome), with one stable `id` per episode. A move's result carries no usage.
+- Tracing content settings now govern exported spans. `TraceConfig.content` (`capture_prompts`, `capture_completions`,
+  `max_content_length`, `redact_patterns`, `redact_pii`) applies to every instrumentor's prompt and completion attributes,
+  to the content on guardrail screening spans and to the evaluation explanations written by span enrichment and
+  `create_evaluation_attributes`, redacting before truncating, so `TraceConfig.production()` no longer exports raw
+  prompts and completions there. `SpanAttributes.to_dict` and `LLMSpanProcessor` follow the same settings, and
+  evaluation reasons are no longer written to the INFO log. Without content settings these writers now cut values
+  at the default `max_content_length` of 10000 characters. The `fi.evals.framework` evaluators still write result
+  strings to spans as before. List
+  message content and batched prompts are redacted as their text. Unsupported `pii_types`, non-string or invalid
+  redact patterns, non-positive lengths and non-bool `capture_prompts`, `capture_completions` or `redact_pii` are
+  refused when the config is built and again by `setup_tracing`; if redaction still fails, the content is left out
+  and the call goes on.
+  `setup_tracing` keeps a copy of the content settings, so changing the config afterwards takes another
+  `setup_tracing` call. Patterns see at most `max_content_length` plus a margin of 1024 characters or
+  `max_content_length`, whichever is larger, so a very long multi-line secret needs a pattern that matches its
+  opening marker.
 - A Python code agent whose tools come from an MCP server it starts over stdio (`.mcp.json`) can now run on a
   prebuilt environment. Each world's private copy of `.mcp.json` points those servers at a stand-in that sends
   every call to the world, so the world's rules answer it and its tool trace records it; the agent's own servers
