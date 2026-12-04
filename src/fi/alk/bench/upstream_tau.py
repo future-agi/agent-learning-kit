@@ -73,6 +73,13 @@ TaskSplit = Literal["train", "validation", "test", "full_extra"]
 
 _IMPORT_LOCK = threading.RLock()
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
+_ALLOWLISTED_COMMIT_REPOS: frozenset[str] = frozenset(
+    {
+        "sierra-research/tau-bench",
+        "sierra-research/tau2-bench",
+    }
+)
 
 _PINNED_COMMIT_ARCHIVE_RE = re.compile(
     r"^/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/archive/[0-9a-f]{40}\.(tar\.gz|tgz|zip)$",
@@ -697,6 +704,20 @@ def _validate_checkout_layout(root_dir: Path, repo_kind: RepoKind) -> Path:
     raise BenchError(f"path {root_dir} does not look like a valid {repo_kind} checkout")
 
 
+def _is_allowlisted_immutable_commit_url(url: str, pinned_ref: str) -> bool:
+    """Return True iff ``url`` is an immutable 40-hex commit archive of an official tau repo."""
+    if not _HEX40_RE.match(pinned_ref.strip().lower()):
+        return False
+    parsed = urllib.parse.urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme != "https" or host not in {"github.com", "codeload.github.com"}:
+        return False
+    segments = [seg.lower() for seg in parsed.path.split("/") if seg]
+    if len(segments) < 3:
+        return False
+    return f"{segments[0]}/{segments[1]}" in _ALLOWLISTED_COMMIT_REPOS
+
+
 def _normalize_expected_sha256(expected_sha256: str | None) -> str:
     if not expected_sha256 or not isinstance(expected_sha256, str):
         raise BenchError(
@@ -917,21 +938,39 @@ def resolve_upstream_tau_source(
         root = _validate_checkout_layout(raw_root, repo_kind)
         return _build_local_checkout_source(root)
 
-    # 2. Explicit pinned HTTPS archive URL + allowlisted host + exact SHA-256 + tree-integrity verification
+    # 2. Explicit pinned HTTPS archive URL + allowlisted host + SHA-256 + tree-integrity verification
     if pinned_archive_url is not None:
         url, pinned_ref = _validate_pinned_archive_url(pinned_archive_url)
-        expected_hex = _normalize_expected_sha256(expected_sha256)
+        if expected_sha256 is not None:
+            expected_hex: str | None = _normalize_expected_sha256(expected_sha256)
+        elif _is_allowlisted_immutable_commit_url(url, pinned_ref):
+            expected_hex = None
+        else:
+            expected_hex = _normalize_expected_sha256(expected_sha256)
         cache_base = _prepare_secure_cache_root(cache_dir)
-        extract_dir = cache_base / f"{repo_kind}-{expected_hex[:16]}"
         marker_name = ".alk_archive_integrity.json"
+        resolved_hex = expected_hex
+        extract_dir = (
+            cache_base / f"{repo_kind}-{expected_hex[:16]}"
+            if expected_hex is not None
+            else None
+        )
 
-        if _verify_cached_extract_dir(
-            extract_dir, marker_name=marker_name, expected_hex=expected_hex
+        if (
+            extract_dir is not None
+            and expected_hex is not None
+            and _verify_cached_extract_dir(
+                extract_dir, marker_name=marker_name, expected_hex=expected_hex
+            )
         ):
             root = _validate_checkout_layout(extract_dir, repo_kind)
         else:
             url_lower = url.lower()
-            suffix = ".zip" if (url_lower.endswith(".zip") or "/zip/" in url_lower) else ".tar.gz"
+            suffix = (
+                ".zip"
+                if (url_lower.endswith(".zip") or "/zip/" in url_lower)
+                else ".tar.gz"
+            )
             fd, tmp_name = tempfile.mkstemp(
                 prefix="alk_tau_", suffix=suffix, dir=str(cache_base)
             )
@@ -965,63 +1004,73 @@ def resolve_upstream_tau_source(
                     ) from exc
 
                 actual_hex = hasher.hexdigest()
-                if actual_hex != expected_hex:
+                if expected_hex is not None and actual_hex != expected_hex:
                     raise BenchError(
                         f"pinned archive SHA-256 mismatch for {url!r}: "
                         f"expected {expected_hex}, got {actual_hex}"
                     )
-
-                staging_dir = Path(
-                    tempfile.mkdtemp(
-                        prefix=f".staging-{repo_kind}-", dir=str(cache_base)
-                    )
-                )
-                try:
-                    os.chmod(staging_dir, 0o700)
-                    if suffix == ".zip":
-                        safe_extract_zip(tmp_archive, staging_dir)
-                    else:
-                        safe_extract_tar_gz(tmp_archive, staging_dir)
-                    root_in_staging = _validate_checkout_layout(staging_dir, repo_kind)
-                    tree_sha = _compute_tree_sha256(staging_dir)
-                    (staging_dir / marker_name).write_text(
-                        json.dumps(
-                            {
-                                "archive_sha256": expected_hex,
-                                "source_digest": f"sha256:{expected_hex}",
-                                "tree_sha256": tree_sha,
-                                "pinned_ref": pinned_ref,
-                            },
-                            indent=2,
-                            sort_keys=True,
+                resolved_hex = actual_hex
+                extract_dir = cache_base / f"{repo_kind}-{resolved_hex[:16]}"
+                if _verify_cached_extract_dir(
+                    extract_dir, marker_name=marker_name, expected_hex=resolved_hex
+                ):
+                    root = _validate_checkout_layout(extract_dir, repo_kind)
+                else:
+                    staging_dir = Path(
+                        tempfile.mkdtemp(
+                            prefix=f".staging-{repo_kind}-", dir=str(cache_base)
                         )
-                        + "\n",
-                        encoding="utf-8",
                     )
-                    # Verify staging tree integrity BEFORE atomic publish
-                    _verify_cached_extract_dir(
-                        staging_dir, marker_name=marker_name, expected_hex=expected_hex
-                    )
-                    rel = root_in_staging.relative_to(staging_dir)
                     try:
-                        # Atomic publish; never clobber an already-valid concurrent cache entry
-                        os.rename(str(staging_dir), str(extract_dir))
-                    except OSError:
-                        # Another process may have published concurrently — verify before reusing
-                        shutil.rmtree(staging_dir, ignore_errors=True)
-                        if not _verify_cached_extract_dir(
-                            extract_dir,
-                            marker_name=marker_name,
-                            expected_hex=expected_hex,
-                        ):
-                            raise BenchError(
-                                f"failed to atomically publish verified cache at {extract_dir}"
+                        os.chmod(staging_dir, 0o700)
+                        if suffix == ".zip":
+                            safe_extract_zip(tmp_archive, staging_dir)
+                        else:
+                            safe_extract_tar_gz(tmp_archive, staging_dir)
+                        root_in_staging = _validate_checkout_layout(
+                            staging_dir, repo_kind
+                        )
+                        tree_sha = _compute_tree_sha256(staging_dir)
+                        (staging_dir / marker_name).write_text(
+                            json.dumps(
+                                {
+                                    "archive_sha256": resolved_hex,
+                                    "source_digest": f"sha256:{resolved_hex}",
+                                    "tree_sha256": tree_sha,
+                                    "pinned_ref": pinned_ref,
+                                },
+                                indent=2,
+                                sort_keys=True,
                             )
-                    root = (extract_dir / rel).resolve()
-                except Exception:
-                    if staging_dir.exists():
-                        shutil.rmtree(staging_dir, ignore_errors=True)
-                    raise
+                            + "\n",
+                            encoding="utf-8",
+                        )
+                        # Verify staging tree integrity BEFORE atomic publish
+                        _verify_cached_extract_dir(
+                            staging_dir,
+                            marker_name=marker_name,
+                            expected_hex=resolved_hex,
+                        )
+                        rel = root_in_staging.relative_to(staging_dir)
+                        try:
+                            # Atomic publish; never clobber an already-valid concurrent cache entry
+                            os.rename(str(staging_dir), str(extract_dir))
+                        except OSError:
+                            # Another process may have published concurrently — verify before reusing
+                            shutil.rmtree(staging_dir, ignore_errors=True)
+                            if not _verify_cached_extract_dir(
+                                extract_dir,
+                                marker_name=marker_name,
+                                expected_hex=resolved_hex,
+                            ):
+                                raise BenchError(
+                                    f"failed to atomically publish verified cache at {extract_dir}"
+                                )
+                        root = (extract_dir / rel).resolve()
+                    except Exception:
+                        if staging_dir.exists():
+                            shutil.rmtree(staging_dir, ignore_errors=True)
+                        raise
             finally:
                 if tmp_archive.exists():
                     tmp_archive.unlink(missing_ok=True)
@@ -1033,7 +1082,7 @@ def resolve_upstream_tau_source(
             root_dir=root,
             source_mode=SOURCE_MODE_PINNED_ARCHIVE,
             upstream_revision=rev,
-            source_digest=f"sha256:{expected_hex}",
+            source_digest=f"sha256:{resolved_hex}",
             repo_kind=repo_kind,
         )
 

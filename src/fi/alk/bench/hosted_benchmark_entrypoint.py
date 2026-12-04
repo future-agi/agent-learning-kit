@@ -1091,18 +1091,24 @@ def execute_seal_action(job: Mapping[str, Any], output_dir: Path) -> dict[str, A
         )
 
     source = _resolve_benchmark_source(spec.id, job)
-
+    resolved_verification_mode = (
+        VERIFICATION_MODE_LIVE_WORLD_REPLAY
+        if source is not None
+        else VERIFICATION_MODE_PINNED_TRAJECTORY_REPLAY
+    )
+    parity_verification_mode = str(
+        raw_parity_summary.get("verification_mode") or ""
+    ).strip()
     if (
-        source is None
-        and raw_parity_summary is not None
-        and raw_parity_summary.get("verification_mode")
-        == VERIFICATION_MODE_LIVE_WORLD_REPLAY
+        parity_verification_mode
+        and parity_verification_mode != resolved_verification_mode
     ):
         raise BenchmarkEntrypointError(
-            "upstream_source_unavailable",
+            "verification_mode_mismatch",
             (
-                f"Parity for {spec.id} ran against a live upstream world, "
-                "but no upstream source could be resolved at seal time"
+                f"Parity for {spec.id} ran with verification_mode={parity_verification_mode!r}, "
+                f"but seal resolved verification_mode={resolved_verification_mode!r}; "
+                "refusing to seal mismatched verification modes."
             ),
         )
 

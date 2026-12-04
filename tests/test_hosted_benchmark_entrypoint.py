@@ -1182,13 +1182,17 @@ def test_tau2_nl_assertions_honestly_ungraded_without_judge_and_graded_with_judg
     )
     err_v = err_graded["receipt"].benchmark_verdict
     assert err_v is not None
-    assert err_v["errored"] is True
+    # P2-R1: grading-domain fault emits errored=False, grading_status="ungraded"
+    assert err_v["passed"] is False
+    assert err_v["errored"] is False
+    assert err_v["grading_status"] == "ungraded"
     assert err_v["max_turns"] is None or err_v["max_turns"] >= 1
     assert len(err_v["reason"]) <= 2000
     assert "secret-nl-judge-error" not in err_v["reason"]
     assert err_graded["receipt"].status == "errored"
     assert err_graded["receipt"].failure is not None
     assert err_graded["receipt"].failure.domain == "grading"
+    assert err_graded["receipt"].failure.code == "benchmark_grading_error"
 
 
 # --- Round 2 NEW-1: Seal -> compose_bundle -> Trusted Official Verdict End-to-End ----
@@ -1414,3 +1418,181 @@ def test_seal_to_compose_bundle_to_trusted_verdict_end_to_end(
             output=tmp_path / "should_not_exist",
         )
     assert exc_info.value.code == "suite_runtime_unproved"
+
+
+# --- Ship-Prep P2-R1 & P2-4 Tests ----------------------------------------------------
+
+
+def test_p2_r1_agent_failure_vs_environment_boot_failure_semantics(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fi.alk.bench.hosted_benchmark_entrypoint import (
+        execute_parity_action,
+        execute_seal_action,
+    )
+
+    checkout = _build_synthetic_tau_airline_checkout(tmp_path / "tau_checkout")
+    monkeypatch.setenv(ENV_TAU_BENCH_PATH, str(checkout))
+    clear_upstream_domain_cache()
+
+    parity_res = execute_parity_action(
+        {
+            "schema_version": BENCHMARK_JOB_SCHEMA,
+            "action": "parity",
+            "benchmark_id": "tau-bench-airline",
+            "upstream_revision": "59a200c",
+            "runtime_config": {"max_turns": 30, "timeout_seconds": 120},
+            "upstream_runtime_config": {"max_turns": 30, "timeout_seconds": 120},
+        }
+    )
+    seal_dir = tmp_path / "sealed"
+    execute_seal_action(
+        {
+            "schema_version": BENCHMARK_JOB_SCHEMA,
+            "action": "seal",
+            "benchmark_id": "tau-bench-airline",
+            "upstream_revision": "59a200c",
+            "release_id": "tau-59a200c-airline-v1",
+            "runtime_config": {"max_turns": 30, "timeout_seconds": 120},
+            "selected_task_ids": ["airline_test_0"],
+            "test_only": True,
+            "expected_source_digest": parity_res["source_digest"],
+            "parity_summary": parity_res["parity_report"],
+        },
+        seal_dir,
+    )
+
+    # (a) Agent-domain fault (driver raises exception) -> benchmark_verdict errored=True, passed=False
+    def _crashing_agent(facade: AgentWorldFacade, obs: dict[str, Any]) -> None:
+        raise RuntimeError("agent exploded with secret=xyz123")
+
+    agent_err = dispatch_benchmark_world_trial(
+        seal_dir / "environment_release.tar.gz",
+        "airline_test_0",
+        _crashing_agent,
+        suite_path=seal_dir / "suite_release.tar.gz",
+        scenario_id="00000000-0000-0000-0000-000000000401",
+    )
+    a_receipt = agent_err["receipt"]
+    a_verdict = a_receipt.benchmark_verdict
+    assert a_verdict is not None
+    assert a_verdict["passed"] is False
+    assert a_verdict["errored"] is True
+    assert a_verdict["grading_status"] == "graded"
+    assert a_verdict["grader_kind"] == "tau_bench_db_hash"
+    assert "xyz123" not in a_verdict["reason"]
+    assert a_receipt.benchmark_artifacts["errored"] is True
+    assert a_receipt.status == "errored"
+    assert a_receipt.failure is not None
+    assert a_receipt.failure.domain == "agent"
+    assert a_receipt.failure.code == "target_agent_failed"
+
+    # (b) Environment / world-boot fault -> accurate artifacts errored=True, NO verdict (Platform tracks as ungraded)
+    boot_err = dispatch_benchmark_world_trial(
+        tmp_path / "missing_env.tar.gz",
+        "airline_test_0",
+        lambda facade, obs: None,
+        scenario_id="00000000-0000-0000-0000-000000000402",
+    )
+    b_receipt = boot_err["receipt"]
+    assert b_receipt.benchmark_verdict is None
+    assert b_receipt.benchmark_artifacts["errored"] is True
+    assert b_receipt.status == "errored"
+    assert b_receipt.failure is not None
+    assert b_receipt.failure.domain == "environment"
+
+    # (c) User simulator crash (P2-A) -> environment-domain fault, NEVER an agent-failure verdict!
+    def _crashing_user_sim(**_kwargs: Any) -> None:
+        raise RuntimeError("simulator gateway 504 timeout")
+
+    sim_err = dispatch_benchmark_world_trial(
+        seal_dir / "environment_release.tar.gz",
+        "airline_test_0",
+        lambda facade, obs: {"agent_messages": ["Completed request."]},
+        suite_path=seal_dir / "suite_release.tar.gz",
+        user_simulator_driver=_crashing_user_sim,
+        scenario_id="00000000-0000-0000-0000-000000000403",
+    )
+    s_receipt = sim_err["receipt"]
+    assert s_receipt.benchmark_verdict is None
+    assert s_receipt.benchmark_artifacts["errored"] is True
+    assert s_receipt.status == "errored"
+    assert s_receipt.failure is not None
+    assert s_receipt.failure.domain == "environment"
+    assert s_receipt.failure.code == "user_simulator_failed"
+
+
+def test_p2_4_seal_refuses_verification_mode_mismatch_and_supports_commit_archive(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import io
+
+    import fi.alk.bench.upstream_tau as upstream_tau_mod
+
+    monkeypatch.delenv(ENV_TAU_BENCH_PATH, raising=False)
+    clear_upstream_domain_cache()
+
+    # (a) Parity claimed live_upstream_world_replay, but seal resolved bundled -> verification_mode_mismatch!
+    seal_job = tmp_path / "seal_mismatch.json"
+    seal_out = tmp_path / "seal_mismatch_out"
+    seal_job.write_text(
+        json.dumps(
+            {
+                "schema_version": BENCHMARK_JOB_SCHEMA,
+                "action": "seal",
+                "benchmark_id": "tau-bench-airline",
+                "upstream_revision": "59a200c",
+                "release_id": "tau-59a200c-airline-v1",
+                "parity_summary": {
+                    "is_matched": True,
+                    "known_failure_matched": True,
+                    "matched": 5,
+                    "total": 5,
+                    "known_failures": 1,
+                    "known_failure_task": "airline_test_0__known_failure",
+                    "verification_mode": VERIFICATION_MODE_LIVE_WORLD_REPLAY,
+                    "fixture_digest": "sha256:" + ("a" * 64),
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    rc = entrypoint_main(["--job", str(seal_job), "--output", str(seal_out)])
+    assert rc == 2
+    res = json.loads((seal_out / "result.json").read_text(encoding="utf-8"))
+    assert res["status"] == "failed"
+    assert res["failure"]["code"] == "verification_mode_mismatch"
+
+    # (b) Allowlisted official sierra-research/tau-bench 40-hex commit archive without expected_sha256
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        raw = b"# Airline Wiki\n"
+        info = tarfile.TarInfo(
+            "tau-bench-59a200c123456789012345678901234567890abc/tau_bench/envs/airline/wiki.md"
+        )
+        info.size = len(raw)
+        tf.addfile(info, io.BytesIO(raw))
+    archive_bytes = buf.getvalue()
+    actual_sha = hashlib.sha256(archive_bytes).hexdigest()
+
+    monkeypatch.setattr(
+        upstream_tau_mod,
+        "_open_pinned_https_url",
+        lambda url, timeout=30: io.BytesIO(archive_bytes),
+    )
+    codeload_url = (
+        "https://codeload.github.com/sierra-research/tau-bench/tar.gz/"
+        "59a200c123456789012345678901234567890abc"
+    )
+    resolved = upstream_tau_mod.resolve_upstream_tau_source(
+        "tau-bench-airline",
+        pinned_archive_url=codeload_url,
+        expected_sha256=None,
+        cache_dir=tmp_path / "commit_cache",
+    )
+    assert resolved is not None
+    assert resolved.source_mode == "pinned_archive"
+    assert resolved.source_digest == f"sha256:{actual_sha}"
+    assert resolved.upstream_revision == "59a200c123456789012345678901234567890abc"

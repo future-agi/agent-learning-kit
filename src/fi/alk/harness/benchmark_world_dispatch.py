@@ -1010,41 +1010,18 @@ def dispatch_benchmark_world_trial(
                 f"user tools are not available on {runner.world_runtime!r}"
             )
 
-        try:
-            if expose_http_tool_door:
-                with TauWorldToolServer(runner) as server:
-                    tool_server_url = server.agent_base_url
-                    if user_simulator_driver is not None:
-                        import concurrent.futures
-
-                        with concurrent.futures.ThreadPoolExecutor(
-                            max_workers=1
-                        ) as sim_pool:
-                            sim_future = sim_pool.submit(
-                                _invoke_user_simulator_driver,
-                                user_simulator_driver,
-                                controller_base_url=server.controller_base_url,
-                                controller_token=server.controller_token,
-                                user_brief=user_brief,
-                                user_tools=user_tools_list,
-                                call_user_tool=_call_user_tool_guarded,
-                                agent_messages=(),
-                            )
-                            driver_result = _invoke_agent_driver(
-                                agent_driver,
-                                facade=facade,
-                                observation=observation,
-                                tool_server_url=tool_server_url,
-                            )
-                            sim_future.result()
-                    else:
-                        driver_result = _invoke_agent_driver(
-                            agent_driver,
-                            facade=facade,
-                            observation=observation,
-                            tool_server_url=tool_server_url,
-                        )
-            else:
+        agent_exc: Exception | None = None
+        sim_exc: Exception | None = None
+        if expose_http_tool_door:
+            try:
+                server_cm = TauWorldToolServer(runner)
+                server = server_cm.__enter__()
+            except Exception:
+                failure_domain = "environment"
+                failure_code = "tool_server_failed"
+                raise
+            try:
+                tool_server_url = server.agent_base_url
                 if user_simulator_driver is not None:
                     import concurrent.futures
 
@@ -1054,28 +1031,84 @@ def dispatch_benchmark_world_trial(
                         sim_future = sim_pool.submit(
                             _invoke_user_simulator_driver,
                             user_simulator_driver,
-                            controller_base_url=None,
-                            controller_token=None,
+                            controller_base_url=server.controller_base_url,
+                            controller_token=server.controller_token,
                             user_brief=user_brief,
                             user_tools=user_tools_list,
                             call_user_tool=_call_user_tool_guarded,
                             agent_messages=(),
                         )
+                        try:
+                            driver_result = _invoke_agent_driver(
+                                agent_driver,
+                                facade=facade,
+                                observation=observation,
+                                tool_server_url=tool_server_url,
+                            )
+                        except Exception as exc:  # noqa: BLE001
+                            agent_exc = exc
+                        try:
+                            sim_future.result()
+                        except Exception as exc:  # noqa: BLE001
+                            sim_exc = exc
+                else:
+                    try:
+                        driver_result = _invoke_agent_driver(
+                            agent_driver,
+                            facade=facade,
+                            observation=observation,
+                            tool_server_url=tool_server_url,
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        agent_exc = exc
+            finally:
+                server_cm.__exit__(None, None, None)
+        else:
+            if user_simulator_driver is not None:
+                import concurrent.futures
+
+                with concurrent.futures.ThreadPoolExecutor(max_workers=1) as sim_pool:
+                    sim_future = sim_pool.submit(
+                        _invoke_user_simulator_driver,
+                        user_simulator_driver,
+                        controller_base_url=None,
+                        controller_token=None,
+                        user_brief=user_brief,
+                        user_tools=user_tools_list,
+                        call_user_tool=_call_user_tool_guarded,
+                        agent_messages=(),
+                    )
+                    try:
                         driver_result = _invoke_agent_driver(
                             agent_driver,
                             facade=facade,
                             observation=observation,
                             tool_server_url=None,
                         )
+                    except Exception as exc:  # noqa: BLE001
+                        agent_exc = exc
+                    try:
                         sim_future.result()
-                else:
+                    except Exception as exc:  # noqa: BLE001
+                        sim_exc = exc
+            else:
+                try:
                     driver_result = _invoke_agent_driver(
                         agent_driver,
                         facade=facade,
                         observation=observation,
                         tool_server_url=None,
                     )
-        except Exception as driver_exc:  # noqa: BLE001
+                except Exception as exc:  # noqa: BLE001
+                    agent_exc = exc
+
+        if sim_exc is not None:
+            failure_domain = "environment"
+            failure_code = "user_simulator_failed"
+            raise sim_exc
+
+        if agent_exc is not None:
+            driver_exc = agent_exc
             errored = True
             error_reason = str(driver_exc)
             failure_domain = "agent"
@@ -1091,6 +1124,43 @@ def dispatch_benchmark_world_trial(
                 "turns": runner._turns_used,
                 "outputs": list(runner._agent_messages),
                 "tool_calls": list(runner._tool_calls),
+            }
+            grader_kind_agent_fail = (
+                "tau2_dual_control"
+                if isinstance(runner, Tau2BenchWorldRunner)
+                else "tau_bench_db_hash"
+            )
+            benchmark_verdict = {
+                "grader_kind": grader_kind_agent_fail,
+                "benchmark_id": str(getattr(runner, "benchmark_id", "")),
+                "upstream_revision": str(getattr(runner, "upstream_revision", "")),
+                "task_id": str(getattr(runner, "_current_task_id", None) or task_id),
+                "passed": False,
+                "errored": True,
+                "grading_status": "graded",
+                "nl_assertions_ungraded": False,
+                "reason": _cap_verdict_reason(
+                    "target agent failed during benchmark trial"
+                ),
+                "db_hash_match": None,
+                "final_db_hash": None,
+                "expected_db_hash": None,
+                "user_db_hash": None,
+                "expected_user_db_hash": None,
+                "db_hash_algorithm": None,
+                "actions_matched": None,
+                "outputs_matched": None,
+                "env_assertions_matched": None,
+                "nl_assertions_matched": None,
+                "reward_basis": [],
+                "turns_used": int(getattr(runner, "_turns_used", 0) or 0),
+                "max_turns": _safe_positive_max_turns(
+                    getattr(runner, "_max_turns", None)
+                ),
+                "details": {
+                    "error_type": type(driver_exc).__name__,
+                    "failure_domain": "agent",
+                },
             }
         else:
             extra_messages = _extract_agent_messages(driver_result)
@@ -1149,7 +1219,7 @@ def dispatch_benchmark_world_trial(
                             ),
                             "task_id": resolved_task_id,
                             "passed": False,
-                            "errored": True,
+                            "errored": False,
                             "grading_status": "ungraded",
                             "nl_assertions_ungraded": False,
                             "reason": _cap_verdict_reason(
@@ -1173,6 +1243,7 @@ def dispatch_benchmark_world_trial(
     except Exception as exc:  # noqa: BLE001
         errored = True
         error_reason = str(exc)
+        recorded_turns = int(getattr(runner, "_turns_used", 0) or 0)
         raw_artifacts = {
             "task_id": task_id,
             "domain": getattr(runner, "domain", None),
@@ -1180,10 +1251,10 @@ def dispatch_benchmark_world_trial(
             "upstream_revision": getattr(runner, "upstream_revision", None),
             "errored": True,
             "error_reason": error_reason,
-            "turns_used": 0,
-            "turns": 0,
-            "outputs": [],
-            "tool_calls": [],
+            "turns_used": recorded_turns,
+            "turns": recorded_turns,
+            "outputs": list(getattr(runner, "_agent_messages", ()) or ()),
+            "tool_calls": list(getattr(runner, "_tool_calls", ()) or ()),
         }
     finally:
         if runner is not None:
@@ -1256,12 +1327,16 @@ def dispatch_benchmark_world_trial(
         if is_verdict_errored:
             receipt_status = "errored"
             if failure is None:
+                is_grading_exception = bool(
+                    isinstance(benchmark_verdict.get("details"), Mapping)
+                    and benchmark_verdict["details"].get("error_type")
+                )
                 failure = ReceiptFailure(
                     domain="grading",
                     stage="running",
                     code=(
                         "benchmark_ungraded"
-                        if is_ungraded
+                        if is_ungraded and not is_grading_exception
                         else "benchmark_grading_error"
                     ),
                     message=verdict_reason,
