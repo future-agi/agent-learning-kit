@@ -279,14 +279,15 @@ Find, in roughly this order:
    session with its tools service. Leaving `factory` empty gives the kit nothing to build it
    with, and the contract is turned back. Write `factory` as the entrypoint's own steps up to
    that constructor, without the room, the media or the session, ending in a `return`; `await`
-   is allowed and each name it uses is imported in it. Where the entrypoint reads the caller
+   is allowed and each name it uses is imported in it (its imports run when the tool is loaded). Where the entrypoint reads the caller
    from the job's metadata, use the fallback it uses on a console run. For example:
 
        import os
        from agent.agent import resolve_lead
        from agent.state import IntakeState
        from agent.tools_client import ToolsClient
-       client = ToolsClient(os.environ.get("TOOLS_API_URL", "http://localhost:18092"), session_id="episode")
+       client = ToolsClient(os.environ.get("TOOLS_API_URL", "http://localhost:18092"), session_id="episode",
+                            timeout=float(os.environ.get("TOOLS_TIMEOUT_SECONDS", "5")))
        lead = await resolve_lead(client, os.environ.get("DEMO_LEAD_PHONE", "+16145550118"))
        started = await client.call("start_call", lead_id=lead["lead_id"], room_name="")
        state = IntakeState(lead_id=lead["lead_id"], phone=lead["phone"], session_id=started["session_id"],
