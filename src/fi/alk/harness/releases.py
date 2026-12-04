@@ -2531,6 +2531,15 @@ def _compose_benchmark_bundle(
             "compose_job_invalid", "a code agent is run from its source; pass --source"
         )
     if (
+        code_agent is not None
+        and os.environ.get("ALK_PROCESS_ISOLATION", "").strip().lower() != "required"
+    ):
+        raise ReleaseError(
+            "compose_unsupported",
+            "code-agent bindings are refused for public benchmarks until per-user sandbox "
+            "isolation (ALK_PROCESS_ISOLATION=required) is enabled",
+        )
+    if (
         binding.mode not in _COMPOSABLE_MODES
         or connector not in _COMPOSABLE_CONNECTORS
         or (hosted and binding.mode is not BindingMode.CANONICAL)

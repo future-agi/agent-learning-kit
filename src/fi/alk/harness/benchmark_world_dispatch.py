@@ -525,13 +525,15 @@ def _compute_official_benchmark_verdict(
                 try:
                     handler(data=gold_db, **kwargs)
                 except Exception as exc:  # noqa: BLE001
-                    logger.warning(
+                    logger.error(
                         "gold action %r replay failed for task %r: %s",
                         name,
                         resolved_task_id,
-                        type(exc).__name__,
+                        exc,
                     )
-                    continue
+                    raise BenchError(
+                        f"gold action {name!r} replay failed for task {resolved_task_id!r}: {exc}"
+                    ) from exc
             expected_db_hash = compute_upstream_tau_bench_db_hash(gold_db)
 
         expected_outputs = tuple(
@@ -919,6 +921,43 @@ def _compute_official_benchmark_verdict(
     )
 
 
+def _classify_benchmark_driver_exception(
+    driver_exc: Exception,
+) -> tuple[str, str, bool, bool]:
+    """Classify a driver exception into ``(domain, code, is_agent_fault, retryable)``.
+
+    Non-agent infrastructure/harness faults (``CallAborted`` with non-agent codes
+    such as ``call_failed``, ``CallCancelled``, ``WorldUnavailable``, ``BenchError``,
+    and transport/OS errors) are NEVER graded as agent failures.
+    """
+    from .hosted_scheduler import (
+        _NOT_RUN_AGAIN,
+        USER_CANCELED,
+        CallAborted,
+        CallCancelled,
+        WorldUnavailable,
+        _call_aborted_code,
+        _domain_for,
+    )
+
+    if isinstance(driver_exc, CallCancelled):
+        code = USER_CANCELED
+        return _domain_for(code).value, code, False, False
+    if isinstance(driver_exc, WorldUnavailable):
+        code = "world_unavailable"
+        return _domain_for(code).value, code, False, True
+    if isinstance(driver_exc, CallAborted):
+        code = _call_aborted_code(driver_exc)
+        domain = _domain_for(code).value
+        is_agent = domain == "agent"
+        retryable = (not is_agent) and (code not in _NOT_RUN_AGAIN)
+        return domain, code, is_agent, retryable
+    if isinstance(driver_exc, (BenchError, OSError, TimeoutError, ConnectionError)):
+        code = "call_failed"
+        return _domain_for(code).value, code, False, True
+    return "agent", "target_agent_failed", True, False
+
+
 def dispatch_benchmark_world_trial(
     release_path: str | Path,
     task_id: str,
@@ -959,6 +998,7 @@ def dispatch_benchmark_world_trial(
     error_reason: str | None = None
     failure_domain = "environment"
     failure_code = "benchmark_world_error"
+    retryable_fault = False
     driver_result: Any = None
     runner: Any = None
     world_runtime_label: str | None = None
@@ -1111,8 +1151,12 @@ def dispatch_benchmark_world_trial(
             driver_exc = agent_exc
             errored = True
             error_reason = str(driver_exc)
-            failure_domain = "agent"
-            failure_code = "target_agent_failed"
+            (
+                failure_domain,
+                failure_code,
+                is_agent_fault,
+                retryable_fault,
+            ) = _classify_benchmark_driver_exception(driver_exc)
             raw_artifacts: dict[str, Any] = {
                 "task_id": task_id,
                 "domain": runner.domain,
@@ -1136,11 +1180,13 @@ def dispatch_benchmark_world_trial(
                 "upstream_revision": str(getattr(runner, "upstream_revision", "")),
                 "task_id": str(getattr(runner, "_current_task_id", None) or task_id),
                 "passed": False,
-                "errored": True,
-                "grading_status": "graded",
+                "errored": is_agent_fault,
+                "grading_status": "graded" if is_agent_fault else "ungraded",
                 "nl_assertions_ungraded": False,
                 "reason": _cap_verdict_reason(
                     "target agent failed during benchmark trial"
+                    if is_agent_fault
+                    else f"infrastructure fault ({failure_code}): {type(driver_exc).__name__}"
                 ),
                 "db_hash_match": None,
                 "final_db_hash": None,
@@ -1159,7 +1205,8 @@ def dispatch_benchmark_world_trial(
                 ),
                 "details": {
                     "error_type": type(driver_exc).__name__,
-                    "failure_domain": "agent",
+                    "failure_domain": failure_domain,
+                    "failure_code": failure_code,
                 },
             }
         else:
@@ -1408,6 +1455,7 @@ def dispatch_benchmark_world_trial(
         "duration_ms": duration_ms,
         "errored": errored,
         "error_reason": error_reason,
+        "retryable": retryable_fault,
         "benchmark_artifacts": receipt_artifacts,
         "benchmark_verdict": benchmark_verdict,
         "call_outcome": call_outcome,

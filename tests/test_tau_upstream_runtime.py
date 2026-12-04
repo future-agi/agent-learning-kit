@@ -406,15 +406,28 @@ def test_safe_extract_tar_rejects_traversal_symlinks_and_bomb_limits(
 def test_grade_tau2_exact_reward_basis_compare_args_and_no_empty_evidence_pass() -> (
     None
 ):
-    # 1. ENV_ASSERTION-only task fails on empty env_assertion_results (no empty-evidence pass!)
+    # 1. ENV_ASSERTION-only task with NO expected env assertions matches upstream
+    #    evaluator_env.py (c339866) and scores 1.0 (passed=True).
     empty_env = grade_tau2_bench_task(
         turns_used=2,
         max_turns=30,
         env_assertion_results={},
         reward_basis=("ENV_ASSERTION",),
     )
-    assert empty_env.passed is False
-    assert "env assertions" in empty_env.reason
+    assert empty_env.passed is True
+    assert empty_env.reward == 1.0
+
+    # 1b. With a matching DB hash and no env assertions, DB+ENV_ASSERTION passes
+    db_plus_empty_env = grade_tau2_bench_task(
+        expected_db_hash="abc123",
+        final_db_hash="abc123",
+        turns_used=2,
+        max_turns=30,
+        env_assertion_results={},
+        reward_basis=("DB", "ENV_ASSERTION"),
+    )
+    assert db_plus_empty_env.passed is True
+    assert db_plus_empty_env.reward == 1.0
 
     # 2. Expected env assertion keys AND expected count must ALL be present and True
     missing_key = grade_tau2_bench_task(

@@ -16,7 +16,6 @@ from fi.alk.bench.hosted_benchmark_entrypoint import (
     BENCHMARK_JOB_RESULT_SCHEMA,
     BENCHMARK_JOB_SCHEMA,
     ENVIRONMENT_RELEASE_SCHEMA,
-    SOURCE_MODE_BUNDLED_REFERENCE_FIXTURES,
     SUITE_RELEASE_SCHEMA,
     VERIFICATION_MODE_LIVE_WORLD_REPLAY,
     VERIFICATION_MODE_PINNED_TRAJECTORY_REPLAY,
@@ -423,14 +422,22 @@ def _build_synthetic_tau2_env_and_suite(
 # --- Task 1: Parity Action CLI Tests -------------------------------------------------
 
 
-def test_parity_action_bundled_wrapped_and_terminal_bench_mismatch(
+def test_parity_action_fails_closed_without_real_upstream_source(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    import fi.alk.bench.upstream_tau as upstream_tau_mod
+
     monkeypatch.delenv(ENV_TAU_BENCH_PATH, raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path / "empty_home"))
     clear_upstream_domain_cache()
 
-    # (a) Bundled tau-bench-airline wrapped in metadata.benchmark_job -> matched, exit 0
+    def _offline_download(*_args: Any, **_kwargs: Any) -> Any:
+        raise OSError("network unreachable in test")
+
+    monkeypatch.setattr(upstream_tau_mod, "_open_pinned_https_url", _offline_download)
+
+    # (a) When upstream download fails, parity MUST fail closed (never fall back to synthetic fixtures)
     job_path = tmp_path / "job_airline.json"
     out_dir = tmp_path / "out_airline"
     job_path.write_text(
@@ -456,23 +463,13 @@ def test_parity_action_bundled_wrapped_and_terminal_bench_mismatch(
         encoding="utf-8",
     )
     rc = entrypoint_main(["--job", str(job_path), "--output", str(out_dir)])
-    assert rc == 0
+    assert rc == 2
     result = json.loads((out_dir / "result.json").read_text(encoding="utf-8"))
     assert result["schema_version"] == BENCHMARK_JOB_RESULT_SCHEMA
-    assert result["status"] == "completed"
-    assert result["action"] == "parity"
-    assert result["source_mode"] == SOURCE_MODE_BUNDLED_REFERENCE_FIXTURES
-    assert result["verification_mode"] == VERIFICATION_MODE_PINNED_TRAJECTORY_REPLAY
-    assert result["world_runtime"] is None
-    assert result["failure"] is None
-    report = result["parity_report"]
-    assert report["is_matched"] is True
-    assert report["matched"] == report["total"] > 0
-    assert report["known_failure_matched"] is True
-    assert report["reference_agent"] == "reference-agent"
-    assert report["mismatch"] is None
+    assert result["status"] == "failed"
+    assert result["failure"]["code"] == "upstream_source_unavailable"
 
-    # (b) Terminal-Bench mismatch (timeout_seconds=180 < upstream 360) -> still exit 0!
+    # (b) Terminal-Bench has no live Phase A upstream source -> fails closed with exit 2
     tb_job = tmp_path / "job_tb.json"
     tb_out = tmp_path / "out_tb"
     tb_job.write_text(
@@ -481,7 +478,7 @@ def test_parity_action_bundled_wrapped_and_terminal_bench_mismatch(
                 "schema_version": BENCHMARK_JOB_SCHEMA,
                 "action": "parity",
                 "benchmark_id": "terminal-bench",
-                "upstream_revision": "v0.2.1",
+                "upstream_revision": "d28711d",
                 "runtime_config": {"timeout_seconds": 180, "sandbox": "subprocess"},
                 "upstream_runtime_config": {
                     "timeout_seconds": 360,
@@ -493,14 +490,28 @@ def test_parity_action_bundled_wrapped_and_terminal_bench_mismatch(
         encoding="utf-8",
     )
     rc_tb = entrypoint_main(["--job-spec", str(tb_job), "--output", str(tb_out)])
-    assert rc_tb == 0
+    assert rc_tb == 2
     tb_res = json.loads((tb_out / "result.json").read_text(encoding="utf-8"))
-    assert tb_res["status"] == "completed"
-    assert tb_res["verification_mode"] == VERIFICATION_MODE_PINNED_TRAJECTORY_REPLAY
-    assert tb_res["source_mode"] == SOURCE_MODE_BUNDLED_REFERENCE_FIXTURES
-    assert tb_res["world_runtime"] is None
-    assert tb_res["parity_report"]["is_matched"] is False
-    assert tb_res["parity_report"]["mismatch"] is not None
+    assert tb_res["status"] == "failed"
+    assert tb_res["failure"]["code"] == "upstream_source_unavailable"
+
+    # (c) action="catalog" exports ALK's canonical public benchmark catalog JSON
+    cat_job = tmp_path / "job_catalog.json"
+    cat_out = tmp_path / "out_catalog"
+    cat_job.write_text(
+        json.dumps({"schema_version": BENCHMARK_JOB_SCHEMA, "action": "catalog"}),
+        encoding="utf-8",
+    )
+    rc_cat = entrypoint_main(["--job", str(cat_job), "--output", str(cat_out)])
+    assert rc_cat == 0
+    cat_res = json.loads((cat_out / "result.json").read_text(encoding="utf-8"))
+    assert cat_res["status"] == "completed"
+    assert {b["id"] for b in cat_res["benchmarks"]} == {
+        "tau-bench-retail",
+        "tau-bench-airline",
+        "tau2-bench",
+        "terminal-bench",
+    }
 
 
 def test_parity_action_live_checkout_and_error_exit_code_2(
@@ -753,15 +764,24 @@ def test_seal_action_reproducible_isolation_tools_and_drift_refusal(
             assert entry["path"] == f"{entry['folder']}/scenario.json"
             assert entry["path"] in suite_names
             suite_sc = json.loads(tf.extractfile(entry["path"]).read().decode("utf-8"))
-            assert (
-                isinstance(suite_sc.get("instruction"), str) and suite_sc["instruction"]
-            )
+            # Agent-visible scenario.json NEVER contains user-simulator instruction or verifier ground truth
+            assert "instruction" not in suite_sc
             assert isinstance(suite_sc.get("tests"), str) and suite_sc["tests"]
             assert "gold_actions" not in suite_sc
             assert "expected_outputs" not in suite_sc
             assert "expected_db_hash" not in suite_sc
             assert "env_assertions" not in suite_sc
             assert "nl_assertions" not in suite_sc
+            # User-simulator brief holds the instruction exclusively under user_simulator/
+            user_sim_sc = json.loads(
+                tf.extractfile(f"user_simulator/scenarios/{suite_sc['slug']}.json")
+                .read()
+                .decode("utf-8")
+            )
+            assert (
+                isinstance(user_sim_sc.get("instruction"), str)
+                and user_sim_sc["instruction"]
+            )
 
         proofs = json.loads(tf.extractfile("proofs.json").read().decode("utf-8"))
         assert proofs["parity_proof"]["engine"] == BENCHMARK_GRADER_PROOF_ENGINE
@@ -1531,10 +1551,11 @@ def test_p2_4_seal_refuses_verification_mode_mismatch_and_supports_commit_archiv
 
     import fi.alk.bench.upstream_tau as upstream_tau_mod
 
-    monkeypatch.delenv(ENV_TAU_BENCH_PATH, raising=False)
+    checkout = _build_synthetic_tau_airline_checkout(tmp_path / "tau_checkout")
+    monkeypatch.setenv(ENV_TAU_BENCH_PATH, str(checkout))
     clear_upstream_domain_cache()
 
-    # (a) Parity claimed live_upstream_world_replay, but seal resolved bundled -> verification_mode_mismatch!
+    # (a) Parity claimed pinned_reference_trajectory_replay, but seal resolved live -> verification_mode_mismatch!
     seal_job = tmp_path / "seal_mismatch.json"
     seal_out = tmp_path / "seal_mismatch_out"
     seal_job.write_text(
@@ -1552,7 +1573,7 @@ def test_p2_4_seal_refuses_verification_mode_mismatch_and_supports_commit_archiv
                     "total": 5,
                     "known_failures": 1,
                     "known_failure_task": "airline_test_0__known_failure",
-                    "verification_mode": VERIFICATION_MODE_LIVE_WORLD_REPLAY,
+                    "verification_mode": VERIFICATION_MODE_PINNED_TRAJECTORY_REPLAY,
                     "fixture_digest": "sha256:" + ("a" * 64),
                 },
             }
@@ -1564,6 +1585,43 @@ def test_p2_4_seal_refuses_verification_mode_mismatch_and_supports_commit_archiv
     res = json.loads((seal_out / "result.json").read_text(encoding="utf-8"))
     assert res["status"] == "failed"
     assert res["failure"]["code"] == "verification_mode_mismatch"
+
+    # (a2) Empty verification_mode on seal MUST be refused (verification_mode_missing)
+    seal_empty_mode = tmp_path / "seal_empty_mode.json"
+    seal_empty_out = tmp_path / "seal_empty_out"
+    seal_empty_mode.write_text(
+        json.dumps(
+            {
+                "schema_version": BENCHMARK_JOB_SCHEMA,
+                "action": "seal",
+                "benchmark_id": "tau-bench-airline",
+                "upstream_revision": "59a200c",
+                "release_id": "tau-59a200c-airline-v1",
+                "parity_summary": {
+                    "is_matched": True,
+                    "known_failure_matched": True,
+                    "matched": 5,
+                    "total": 5,
+                    "known_failures": 1,
+                    "known_failure_task": "airline_test_0__known_failure",
+                    "verification_mode": "",
+                    "fixture_digest": "sha256:" + ("a" * 64),
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    rc_empty = entrypoint_main(
+        ["--job", str(seal_empty_mode), "--output", str(seal_empty_out)]
+    )
+    assert rc_empty == 2
+    res_empty = json.loads((seal_empty_out / "result.json").read_text(encoding="utf-8"))
+    assert res_empty["status"] == "failed"
+    assert res_empty["failure"]["code"] == "verification_mode_missing"
+
+    monkeypatch.delenv(ENV_TAU_BENCH_PATH, raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path / "empty_home"))
+    clear_upstream_domain_cache()
 
     # (b) Allowlisted official sierra-research/tau-bench 40-hex commit archive without expected_sha256
     buf = io.BytesIO()
@@ -1596,3 +1654,218 @@ def test_p2_4_seal_refuses_verification_mode_mismatch_and_supports_commit_archiv
     assert resolved.source_mode == "pinned_archive"
     assert resolved.source_digest == f"sha256:{actual_sha}"
     assert resolved.upstream_revision == "59a200c123456789012345678901234567890abc"
+
+
+def test_call_aborted_infrastructure_fault_is_ungraded_and_retryable(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Blocker #4 probe: CallAborted('usage_check_failed: ...') is ungraded infrastructure, not agent."""
+    from fi.alk.bench.hosted_benchmark_entrypoint import execute_seal_action
+    from fi.alk.harness.benchmark_world_dispatch import dispatch_benchmark_world_trial
+    from fi.alk.harness.hosted_scheduler import CallAborted
+
+    checkout = _build_synthetic_tau_airline_checkout(tmp_path / "tau_checkout")
+    monkeypatch.setenv(ENV_TAU_BENCH_PATH, str(checkout))
+    clear_upstream_domain_cache()
+
+    seal_out = tmp_path / "seal_out"
+    seal_res = execute_seal_action(
+        {
+            "schema_version": BENCHMARK_JOB_SCHEMA,
+            "action": "seal",
+            "benchmark_id": "tau-bench-airline",
+            "upstream_revision": "59a200c",
+            "release_id": "tau-59a200c-airline-v1",
+            "parity_summary": {
+                "is_matched": True,
+                "known_failure_matched": True,
+                "matched": 5,
+                "total": 5,
+                "known_failures": 1,
+                "known_failure_task": "airline_test_0__known_failure",
+                "verification_mode": VERIFICATION_MODE_LIVE_WORLD_REPLAY,
+                "fixture_digest": "sha256:" + ("a" * 64),
+            },
+        },
+        seal_out,
+    )
+    env_tar = seal_out / seal_res["environment_archive"]
+    suite_tar = seal_out / seal_res["suite_archive"]
+    task_id = seal_res["selected_task_ids"][0]
+
+    def _usage_abort_driver(*_args: Any, **_kwargs: Any) -> Any:
+        raise CallAborted("usage_check_failed: upstream billing gateway 503")
+
+    res = dispatch_benchmark_world_trial(
+        env_tar,
+        task_id,
+        _usage_abort_driver,
+        suite_archive=suite_tar,
+        expose_http_tool_door=False,
+    )
+    receipt = res["receipt"]
+    verdict = res["benchmark_verdict"]
+    assert res["retryable"] is True
+    assert receipt.status == "errored"
+    assert receipt.failure is not None
+    assert receipt.failure.domain != "agent"
+    assert receipt.failure.code == "call_failed"
+    assert verdict is not None
+    assert verdict["grading_status"] == "ungraded"
+    assert verdict["errored"] is False
+
+
+def test_compose_benchmark_bundle_refuses_code_agent_without_per_user_isolation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Blocker #2 probe: code_agent bindings are refused on public benchmarks without per-user isolation."""
+    from fi.alk.bench.hosted_benchmark_entrypoint import execute_seal_action
+    from fi.alk.harness.adaptation.declared import declared_digest
+    from fi.alk.harness.job import HarnessJob
+    from fi.alk.harness.releases import (
+        RELEASES_SUITE,
+        AgentBindingV1,
+        ReleaseError,
+        RunManifestV1,
+        compose_bundle,
+        environment_directory,
+        object_digest,
+    )
+
+    monkeypatch.delenv("ALK_PROCESS_ISOLATION", raising=False)
+    checkout = _build_synthetic_tau_airline_checkout(tmp_path / "tau_checkout")
+    monkeypatch.setenv(ENV_TAU_BENCH_PATH, str(checkout))
+    clear_upstream_domain_cache()
+
+    seal_out = tmp_path / "seal_out"
+    seal_res = execute_seal_action(
+        {
+            "schema_version": BENCHMARK_JOB_SCHEMA,
+            "action": "seal",
+            "benchmark_id": "tau-bench-airline",
+            "upstream_revision": "59a200c",
+            "release_id": "tau-59a200c-airline-v1",
+            "parity_summary": {
+                "is_matched": True,
+                "known_failure_matched": True,
+                "matched": 5,
+                "total": 5,
+                "known_failures": 1,
+                "known_failure_task": "airline_test_0__known_failure",
+                "verification_mode": VERIFICATION_MODE_LIVE_WORLD_REPLAY,
+                "fixture_digest": "sha256:" + ("a" * 64),
+            },
+        },
+        seal_out,
+    )
+    env_tar = seal_out / seal_res["environment_archive"]
+    suite_tar = seal_out / seal_res["suite_archive"]
+    task_id = seal_res["selected_task_ids"][0]
+
+    env_digest = seal_res["environment_manifest"]["digest"]
+    suite_digest = seal_res["suite_manifest"]["digest"]
+
+    releases_root = tmp_path / "releases"
+    env_dir = environment_directory(releases_root, env_digest)
+    suite_dir = releases_root / RELEASES_SUITE
+    env_dir.mkdir(parents=True)
+    suite_dir.mkdir(parents=True)
+    with tarfile.open(env_tar, mode="r:gz") as tf:
+        tf.extractall(env_dir, filter="data")
+    with tarfile.open(suite_tar, mode="r:gz") as tf:
+        tf.extractall(suite_dir, filter="data")
+
+    agent_cfg = {
+        "name": "code-airline-agent",
+        "tools": [
+            {
+                "name": "get_reservation_details",
+                "parameters": {"type": "object", "properties": {}},
+            }
+        ],
+    }
+    agent_ref = {
+        "agent_definition_id": "def-1",
+        "agent_version_id": "ver-1",
+        "configuration_digest": "sha256:" + ("a" * 64),
+        "connector": "mcp_client",
+        "agent_config_digest": "sha256:" + ("b" * 64),
+        "provider_target_id": "code-airline-agent",
+        "provider_digest": declared_digest(agent_cfg),
+    }
+    binding_model = AgentBindingV1.model_validate(
+        {
+            "schema_version": "futureagi.agent-binding.v1",
+            "digest": "sha256:" + ("0" * 64),
+            "agent": agent_ref,
+            "environment": {"digest": env_digest},
+            "mode": "canonical",
+        }
+    )
+    binding_model = binding_model.model_copy(
+        update={"digest": object_digest(binding_model)}
+    )
+    manifest_model = RunManifestV1.model_validate(
+        {
+            "schema_version": "futureagi.run-manifest.v1",
+            "digest": "sha256:" + ("0" * 64),
+            "environment": [{"digest": env_digest, "name": "tau_airline"}],
+            "suite": {"digest": suite_digest},
+            "binding": {"digest": binding_model.digest},
+            "binding_proof": None,
+            "agent": agent_ref,
+            "selection": {"scenario_keys": [task_id], "trials": 1},
+            "simulator": {"llm": {"provider": "openai", "model": "gpt-4.1-mini"}},
+            "scorer": {"alk_version": "test"},
+            "runtime": {
+                "provider": "e2b",
+                "image_name": "alk",
+                "image_digest": "sha256:" + ("1" * 64),
+            },
+        }
+    )
+    manifest_model = manifest_model.model_copy(
+        update={"digest": object_digest(manifest_model)}
+    )
+    binding_path = tmp_path / "binding.json"
+    binding_path.write_text(
+        json.dumps(binding_model.model_dump(mode="json")), encoding="utf-8"
+    )
+    manifest_path = tmp_path / "run_manifest.json"
+    manifest_path.write_text(
+        json.dumps(manifest_model.model_dump(mode="json")), encoding="utf-8"
+    )
+    job_model = HarnessJob.model_validate(
+        {
+            "job_id": "00000000-0000-0000-0000-000000000401",
+            "run_id": "00000000-0000-0000-0000-000000000402",
+            "execution": "hosted",
+            "source": {"kind": "provider"},
+            "runtime": {"isolation": "dedicated_vm"},
+            "agent": {"connector": "mcp_client", "config": agent_cfg},
+            "metadata": {
+                "code_agent": {
+                    "runtime": {
+                        "language": "python",
+                        "command": ["python", "agent.py"],
+                    }
+                }
+            },
+        }
+    )
+    job_path = tmp_path / "job.json"
+    job_path.write_text(json.dumps(job_model.model_dump(mode="json")), encoding="utf-8")
+    src_dir = tmp_path / "agent_src"
+    src_dir.mkdir()
+
+    with pytest.raises(ReleaseError, match="code-agent bindings are refused"):
+        compose_bundle(
+            releases_root,
+            binding_path=binding_path,
+            manifest_path=manifest_path,
+            job_path=job_path,
+            output=tmp_path / "composed_out",
+            source=src_dir,
+        )

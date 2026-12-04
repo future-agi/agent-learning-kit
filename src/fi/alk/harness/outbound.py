@@ -338,9 +338,13 @@ def _redact_benchmark_artifacts(
             for k, v in value.items()
         }
     if isinstance(value, list):
-        return [_redact_benchmark_artifacts(item, extra_secret_values) for item in value]
+        return [
+            _redact_benchmark_artifacts(item, extra_secret_values) for item in value
+        ]
     if isinstance(value, tuple):
-        return [_redact_benchmark_artifacts(item, extra_secret_values) for item in value]
+        return [
+            _redact_benchmark_artifacts(item, extra_secret_values) for item in value
+        ]
     return value
 
 
@@ -2618,7 +2622,9 @@ class SubGoalResult(BaseModel):
     held: bool | None
     reason: str | None
     judged: bool
-    verdict: Literal["pass", "fail", "not_applicable", "inconclusive", "unmeasured"] | None = None
+    verdict: (
+        Literal["pass", "fail", "not_applicable", "inconclusive", "unmeasured"] | None
+    ) = None
     # What the sub-goal was decided from: `world_state`, `transcript`, `recording`, `tool_calls`.
     evidence: list[str] | None = None
     # Whose result: `worker:<id>`, or absent for the task.
