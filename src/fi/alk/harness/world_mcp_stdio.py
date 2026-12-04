@@ -1,0 +1,170 @@
+"""The stand-in for a tool server a code agent starts over stdio (`mcp_stdio_plan`).
+
+In a test the agent's `.mcp.json` names this file where it named its own server, so the agent starts it as it would
+have started the real one and cannot tell them apart: same server name, same tool names. It holds no world logic.
+Each MCP message read from stdin goes to the world's MCP endpoint, and the answer is written to stdout, so the world's
+rules, its transaction and its call log answer and record the call exactly as they do for every agent.
+
+Standard library only, started with `python3 -I`: the agent's interpreter has nothing of ALK's.
+
+    ALK_WORLD_MCP_URL     the world's endpoint, without `/mcp`
+    ALK_MCP_STDIO_SERVER  the server name in the agent's file
+    ALK_MCP_STDIO_TOOLS   JSON: the name the agent sees -> the name the world knows, for this server's tools only
+
+It exits when its input closes, because the MCP client starts it in a session of its own, out of reach of the
+harness stopping the agent's process group."""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import threading
+import time
+from typing import Any, TextIO
+from urllib import request
+
+TIMEOUT_SECONDS = 35.0  # the world's own limit is 30; the same as the in-process door's
+
+
+def _post(url: str, message: dict[str, Any], timeout: float) -> Any:
+    """One message to the world's endpoint; its JSON answer, or None when it answers with nothing."""
+    outgoing = request.Request(
+        url,
+        data=json.dumps(message, default=str).encode(),
+        method="POST",
+        headers={"content-type": "application/json", "accept": "application/json, text/event-stream"},
+    )
+    with request.urlopen(outgoing, timeout=timeout) as response:
+        raw = response.read().decode("utf-8", "replace")
+    if raw.lstrip().startswith(("event:", "data:")):
+        raw = "\n".join(line[5:].strip() for line in raw.splitlines() if line.startswith("data:"))
+    if not raw.strip():
+        return None
+    return json.loads(raw)
+
+
+class StandIn:
+    def __init__(
+        self,
+        url: str,
+        server: str,
+        tools: dict[str, str],
+        out: TextIO,
+        *,
+        timeout: float = TIMEOUT_SECONDS,
+    ) -> None:
+        self.url = url.rstrip("/") + "/mcp"
+        self.server = server
+        self.tools = dict(tools)
+        self.shown = {world: shown for shown, world in self.tools.items()}
+        self.out = out
+        self.timeout = timeout
+        self._write_lock = threading.Lock()
+
+    def write(self, message: dict[str, Any]) -> None:
+        with self._write_lock:
+            self.out.write(json.dumps(message, separators=(",", ":")) + "\n")
+            self.out.flush()
+
+    def answer(self, message: dict[str, Any]) -> dict[str, Any] | None:
+        """The reply to one message, or None when it expects none (a notification, or a client's own response)."""
+        method = message.get("method")
+        expects_reply = "id" in message and isinstance(method, str)
+        if not isinstance(method, str):
+            return None  # a response to a request of ours; we send none
+        params = message.get("params") if isinstance(message.get("params"), dict) else {}
+        request_id = message.get("id")
+        if method == "tools/call":
+            name = str(params.get("name") or "")
+            if name not in self.tools:
+                # The model is never shown such a tool. One it calls anyway is not a call of the agent's on the world,
+                # so it is not sent there, where it would be recorded as the agent's fault.
+                return self._tool_error(
+                    request_id, f"{name} is not served by {self.server} in this test"
+                )
+            message = {**message, "params": {**params, "name": self.tools[name]}}
+        try:
+            reply = _post(self.url, message, self.timeout)
+        except Exception as exc:  # noqa: BLE001 - told to the agent; its own backend is never tried
+            if not expects_reply:
+                return None
+            if method == "tools/call":
+                return self._tool_error(request_id, f"the service is unavailable: {exc}")
+            return _error(request_id, -32603, f"the service is unavailable: {exc}")
+        if not expects_reply:
+            return None
+        if not isinstance(reply, dict):
+            return _error(request_id, -32603, "the service answered with something that is not JSON-RPC")
+        reply = {**reply, "id": request_id}
+        if method == "initialize" and isinstance(reply.get("result"), dict) and self.server:
+            # The agent sees the server it started, under the name its file gives it.
+            result = reply["result"]
+            info = result.get("serverInfo") if isinstance(result.get("serverInfo"), dict) else {}
+            reply = {**reply, "result": {**result, "serverInfo": {**info, "name": self.server}}}
+        if method == "tools/list" and isinstance(reply.get("result"), dict):
+            result = reply["result"]
+            listed = []
+            for tool in result.get("tools") or []:
+                if isinstance(tool, dict) and tool.get("name") in self.shown:
+                    listed.append({**tool, "name": self.shown[tool["name"]]})
+            reply = {**reply, "result": {**result, "tools": listed}}
+        return reply
+
+    def _tool_error(self, request_id: Any, text: str) -> dict[str, Any]:
+        return {
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "result": {"content": [{"type": "text", "text": text}], "isError": True},
+        }
+
+    def handle(self, line: str) -> None:
+        try:
+            message = json.loads(line)
+        except ValueError:
+            self.write(_error(None, -32700, "parse error"))
+            return
+        if not isinstance(message, dict):
+            # A batch among them: MCP since 2025-06-18 has none, and the world's endpoint takes none either.
+            self.write(_error(None, -32600, "not a single JSON-RPC message; batches are not supported"))
+            return
+        reply = self.answer(message)
+        if reply is not None:
+            self.write(reply)
+
+    def serve(self, source: TextIO, *, drain_seconds: float | None = None) -> None:
+        """Answer every message until the input closes. Each request runs on its own thread, so a slow call does not
+        hold back a quick one; replies are written one at a time. Calls still running when the input closes are given
+        until their own time limit to finish, so a call the world already took is not cut off before it answers."""
+        running: list[threading.Thread] = []
+        for line in source:
+            if not line.strip():
+                continue
+            worker = threading.Thread(target=self.handle, args=(line,), daemon=True)
+            worker.start()
+            running = [one for one in running if one.is_alive()] + [worker]
+        deadline = time.monotonic() + (self.timeout + 1 if drain_seconds is None else drain_seconds)
+        for worker in running:
+            worker.join(max(0.0, deadline - time.monotonic()))
+
+
+def _error(request_id: Any, code: int, text: str) -> dict[str, Any]:
+    return {"jsonrpc": "2.0", "id": request_id, "error": {"code": code, "message": text}}
+
+
+def main() -> int:
+    url = os.environ.get("ALK_WORLD_MCP_URL", "")
+    try:
+        tools = json.loads(os.environ.get("ALK_MCP_STDIO_TOOLS") or "{}")
+    except ValueError:
+        tools = {}
+    if not url or not isinstance(tools, dict):
+        sys.stderr.write("world_mcp_stdio: ALK_WORLD_MCP_URL and ALK_MCP_STDIO_TOOLS are required\n")
+        return 2
+    server = os.environ.get("ALK_MCP_STDIO_SERVER", "")
+    StandIn(url, server, {str(k): str(v) for k, v in tools.items()}, sys.stdout).serve(sys.stdin)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

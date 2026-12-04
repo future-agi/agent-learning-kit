@@ -47,6 +47,13 @@ from pydantic import (
 from .bindings import AgentTool, ToolBinding, binding_problems
 from .bundle import _safe_relative
 from .bundle_v2 import BundleFileV2, _canonical_json
+from .mcp_stdio_plan import (
+    MCP_CONFIG_FILE,
+    STDIO_PLAN_ENV,
+    WORLD_MCP_URL_ENV,
+    StdioPlan,
+    plan_stdio_servers,
+)
 
 ENVIRONMENT_RELEASE_SCHEMA = "futureagi.environment-release.v1"
 SUITE_RELEASE_SCHEMA = "futureagi.suite-release.v1"
@@ -2147,6 +2154,30 @@ def _contract(
 CODE_AGENT = "code_agent"  # the job metadata key of a declared agent the run starts from its source
 
 
+def _code_agent_stdio_plan(
+    source: Path,
+    control: Any,
+    agent_tools: Sequence[str],
+    bound: list[dict[str, str]],
+    language: str,
+) -> StdioPlan | None:
+    """The stdio tool servers of a Python code agent's `.mcp.json`, in the folder its start runs in, and which of
+    its tools each serves; None when it has none."""
+    from .bundle_author_v2 import _unwrapped_start
+
+    if str(language or "python").strip().lower() not in {"", "python", "py"}:
+        return None
+    _, folder = _unwrapped_start(list(control.run_command))
+    root = (source / control.working_directory).resolve()
+    start = (root / folder).resolve()
+    if not start.is_relative_to(root):
+        return None
+    relative = start.relative_to(root) / MCP_CONFIG_FILE
+    return plan_stdio_servers(
+        start, agent_tools, bound, config_path=relative.as_posix()
+    )
+
+
 def _code_agent_process(
     source: Path,
     job: Any,
@@ -2211,53 +2242,79 @@ def _code_agent_process(
             f"the agent needs services a prebuilt world does not run: {', '.join(extra)}",
         )
     bound = in_process_door_bindings(entrypoints, language)
-    if not bound:
+    # Tools served by a stdio server the agent's `.mcp.json` starts: the server is swapped for the
+    # world's stand-in at spawn (`mcp_stdio_plan`), so the door is not put in front of them.
+    stdio = _code_agent_stdio_plan(source, control, agent_tools, bound, language)
+    if stdio is not None and stdio.unreadable:
+        # Its servers can't be read, so they can't be swapped for the stand-in, and the agent
+        # would start them for real.
+        raise ReleaseError(
+            "compose_agent_tools_unbound",
+            f"the agent's MCP server file can't be read, so the servers it starts can't be "
+            f"routed to the world: {stdio.unreadable}",
+        )
+    if stdio is not None:
+        bound = [item for item in bound if item["name"] not in stdio.moved]
+    stdio_tools = stdio.tools if stdio is not None else set()
+    if not bound and not stdio_tools:
         raise ReleaseError(
             "compose_agent_tools_unbound",
             "none of the agent's tools runs in its own process, so none can be routed to the world",
         )
-    if unrouted := sorted(set(agent_tools) - {item["name"] for item in bound}):
+    if unrouted := sorted(
+        set(agent_tools) - {item["name"] for item in bound} - stdio_tools
+    ):
         raise ReleaseError(
             "compose_agent_tools_unbound",
             "these tools of the agent can't be routed to the world, so they would run their own "
             f"code against your systems: {', '.join(unrouted)}",
         )
-    run_command = run_bound_script_as_module(
-        control.run_command, bound, control.environment
-    )
-    # Only a start compose reads to the end is run: a module started by its file
-    # path runs as `__main__`, out of the door's reach, and a start it can't read may
-    # do that or keep the door's hook from loading. The files it loads are compared
-    # with the bound modules' files in the source, so a bound module's file imported
-    # under another name is refused too.
-    refusal = route_start_refusal(
-        run_command,
-        bound,
-        control.environment,
-        source=source,
-        working_directory=control.working_directory,
-        subfolder=getattr(getattr(job, "source", None), "subfolder", None),
-    )
-    if refusal:
-        names = ", ".join(sorted(item["name"] for item in bound))
-        raise ReleaseError(
-            "compose_agent_tools_unbound",
-            "these tools of the agent can't be routed to the world, because "
-            f"{refusal}, so they would run their own code against your systems: "
-            f"{names}. Start the agent with {ROUTE_START_FORMS}",
+    environment = dict(control.environment)
+    run_command = list(control.run_command)
+    if bound:
+        run_command = run_bound_script_as_module(
+            control.run_command, bound, control.environment
         )
-    environment = {
-        **control.environment,
-        "ALK_WORLD_DOOR_URL": f"{{{{{WORLD_MCP_CAPABILITY.upper()}_URL}}}}",
-        "ALK_WORLD_DOOR_ROUTE": "mcp",
-        "ALK_WORLD_DOOR_BINDINGS": json.dumps(bound, sort_keys=True),
-        # The door writes this once it is in place; the runner waits for it before
-        # the first turn.
-        "ALK_WORLD_DOOR_MARK": "{{WORLD_DIR}}/world-door.installed",
-    }
-    framework = str(code_agent.get("framework") or "").strip()
-    if framework:
-        environment["ALK_WORLD_DOOR_FRAMEWORK"] = framework
+        # Only a start compose reads to the end is run: a module started by its file
+        # path runs as `__main__`, out of the door's reach, and a start it can't read may
+        # do that or keep the door's hook from loading. The files it loads are compared
+        # with the bound modules' files in the source, so a bound module's file imported
+        # under another name is refused too.
+        refusal = route_start_refusal(
+            run_command,
+            bound,
+            control.environment,
+            source=source,
+            working_directory=control.working_directory,
+            subfolder=getattr(getattr(job, "source", None), "subfolder", None),
+        )
+        if refusal:
+            names = ", ".join(sorted(item["name"] for item in bound))
+            raise ReleaseError(
+                "compose_agent_tools_unbound",
+                "these tools of the agent can't be routed to the world, because "
+                f"{refusal}, so they would run their own code against your systems: "
+                f"{names}. Start the agent with {ROUTE_START_FORMS}",
+            )
+        environment.update(
+            {
+                "ALK_WORLD_DOOR_URL": f"{{{{{WORLD_MCP_CAPABILITY.upper()}_URL}}}}",
+                "ALK_WORLD_DOOR_ROUTE": "mcp",
+                "ALK_WORLD_DOOR_BINDINGS": json.dumps(bound, sort_keys=True),
+                # The door writes this once it is in place; the runner waits for it before
+                # the first turn.
+                "ALK_WORLD_DOOR_MARK": "{{WORLD_DIR}}/world-door.installed",
+            }
+        )
+        framework = str(code_agent.get("framework") or "").strip()
+        if framework:
+            environment["ALK_WORLD_DOOR_FRAMEWORK"] = framework
+    # Every stdio server in the file is swapped, including one none of the declared tools is on
+    # (a third-party server, say): it lists nothing and answers every call as not served, so the
+    # agent never starts a real server in the world.
+    if stdio is not None:
+        environment[STDIO_PLAN_ENV] = stdio.as_environment()
+        environment[WORLD_MCP_URL_ENV] = f"{{{{{WORLD_MCP_CAPABILITY.upper()}_URL}}}}"
     control = control.model_copy(
         update={
             "environment": environment,

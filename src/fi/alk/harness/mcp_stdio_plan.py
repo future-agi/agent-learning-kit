@@ -1,0 +1,204 @@
+"""Which of a code agent's tools live in the stdio tool servers its `.mcp.json` starts, worked out at compose.
+
+A code agent on a prebuilt world either runs a tool in its own process (the world's door stands in front of it,
+`in_process_door_bootstrap`) or gets it from a tool server it starts itself over stdio. For the second kind the
+harness never starts the agent's server: at spawn the world's private copy of `.mcp.json` names our stand-in
+(`world_mcp_stdio.py`) in its place, and the stand-in sends every call to the world's MCP endpoint. This module
+decides, from the agent's source, which declared tool belongs to which stdio server.
+
+A tool is assigned, in this order, when:
+
+1. its name is `mcp__<server>__<tool>` for a stdio server in the file (the form Claude-family agents show MCP tools
+   to the model in); the stand-in lists it as `<tool>`;
+2. the agent's reading recorded it as a function of the module the server's command runs (`python server.py`,
+   `python -m tools.server`); that module never loads in the agent's process, so the door could not reach it;
+3. it is not a function of the agent's own process and the file lists exactly one tool server, a stdio one.
+
+Anything else is left to the caller, which refuses a tool nobody routes."""
+
+from __future__ import annotations
+
+import ast
+import json
+import re
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path, PurePosixPath
+from typing import Any
+
+MCP_CONFIG_FILE = ".mcp.json"
+# The process environment that carries the plan from compose to spawn (`process_runtime`), and the world endpoint's
+# address the stand-in calls. Neither reaches the agent: spawn takes both off before the agent starts.
+STDIO_PLAN_ENV = "ALK_MCP_STDIO_PLAN"
+WORLD_MCP_URL_ENV = "ALK_WORLD_MCP_URL"
+_PREFIXED = re.compile(r"^mcp__(?P<rest>.+)$")
+
+
+@dataclass(frozen=True)
+class StdioPlan:
+    """The rewrite spawn makes: the config file, relative to the agent's build tree, and for each stdio server the
+    tools its stand-in lists (the name the agent sees -> the name the world's binding knows)."""
+
+    config: str
+    servers: dict[str, dict[str, str]]
+    # Tools the reading recorded as functions in a server's module: the door is not put in front of them.
+    moved: frozenset[str] = field(default_factory=frozenset)
+    # Why the file could not be read, when it could not; nothing is assigned then.
+    unreadable: str = ""
+
+    @property
+    def tools(self) -> set[str]:
+        return {world for tools in self.servers.values() for world in tools.values()}
+
+    def as_environment(self) -> str:
+        return json.dumps({"config": self.config, "servers": self.servers}, sort_keys=True)
+
+
+def read_config(path: Path) -> dict[str, Any]:
+    """The `mcpServers` section of an agent's `.mcp.json`. Raises ValueError when it is not one."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ValueError(f"{path.name} can't be read: {exc}") from exc
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"{path.name} is not JSON: {exc.msg} (line {exc.lineno})") from exc
+    servers = data.get("mcpServers") if isinstance(data, dict) else None
+    if not isinstance(servers, dict):
+        raise ValueError(f"{path.name} has no mcpServers object")
+    return servers
+
+
+def is_stdio(entry: Any) -> bool:
+    """A server the agent starts as a program: a command, and no web address or web transport."""
+    if not isinstance(entry, Mapping):
+        return False
+    kind = str(entry.get("type") or entry.get("transport") or "stdio").strip().lower()
+    return kind == "stdio" and isinstance(entry.get("command"), str) and bool(entry["command"].strip())
+
+
+def server_modules(entry: Mapping[str, Any]) -> set[str]:
+    """The Python modules a stdio server's command runs, named as the agent's folder imports them: `server` for
+    `python server.py`, `tools.bank` for `python tools/bank.py` or `python -m tools.bank`. Paths outside the
+    folder, absolute ones among them, name nothing."""
+    tokens = [str(entry.get("command") or ""), *[str(arg) for arg in entry.get("args") or [] if isinstance(arg, str)]]
+    modules: set[str] = set()
+    for index, token in enumerate(tokens):
+        if token == "-m" and index + 1 < len(tokens):
+            modules.add(tokens[index + 1])
+        elif token.endswith(".py"):
+            # `/` and `..` are not identifiers, so a path outside the folder names nothing.
+            parts = [part for part in PurePosixPath(token).with_suffix("").parts if part not in {"", "."}]
+            if parts and all(part.isidentifier() for part in parts):
+                modules.add(".".join(parts))
+    return modules
+
+
+_SKIPPED_FOLDERS = {"__pycache__", "node_modules", "site-packages", "venv"}
+
+
+def imported_by_agent(folder: Path, module: str) -> bool:
+    """Whether a Python file in `folder`, other than `module`'s own, imports `module`."""
+    own = (folder / Path(*module.split("."))).with_suffix(".py").resolve()
+    parent, _, leaf = module.rpartition(".")
+    for path in folder.rglob("*.py"):
+        if any(part.startswith(".") or part in _SKIPPED_FOLDERS for part in path.relative_to(folder).parts[:-1]):
+            continue
+        if path.resolve() == own:
+            continue
+        try:
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+        except (OSError, SyntaxError, UnicodeDecodeError, ValueError):
+            continue
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                if any(alias.name == module or alias.name.startswith(f"{module}.") for alias in node.names):
+                    return True
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                if node.module == module or node.module.startswith(f"{module}."):
+                    return True
+                if parent and node.module == parent and any(alias.name == leaf for alias in node.names):
+                    return True
+    return False
+
+
+def plan_stdio_servers(
+    folder: Path,
+    agent_tools: Sequence[str],
+    in_process: Iterable[Mapping[str, str]],
+    *,
+    config_path: str = MCP_CONFIG_FILE,
+) -> StdioPlan | None:
+    """The stdio plan for an agent that starts in `folder` (`config_path` is the file's path below the build tree),
+    or None when the folder has no `.mcp.json` or the file names no stdio server.
+
+    `in_process` are the tools the door can stand in front of (`in_process_door_bindings`)."""
+    path = folder / MCP_CONFIG_FILE
+    if not path.is_file():
+        return None
+    try:
+        entries = read_config(path)
+    except ValueError as exc:
+        return StdioPlan(config=config_path, servers={}, unreadable=str(exc))
+    stdio = {name: entry for name, entry in entries.items() if is_stdio(entry)}
+    if not stdio:
+        return None
+    modules = {name: server_modules(entry) for name, entry in stdio.items()}
+    door = {str(item["name"]): str(item.get("module") or "") for item in in_process}
+    servers: dict[str, dict[str, str]] = {name: {} for name in stdio}
+    moved: set[str] = set()
+    # Longest server name first, so `mcp__a__b__c` goes to server `a__b` when both `a` and `a__b` exist.
+    by_length = sorted(stdio, key=len, reverse=True)
+    for tool in agent_tools:
+        prefixed = _PREFIXED.match(tool)
+        if prefixed:
+            server = next((name for name in by_length if prefixed["rest"].startswith(f"{name}__")), None)
+            if server is not None:
+                shown = prefixed["rest"][len(server) + 2 :]
+                if shown:
+                    servers[server][shown] = tool
+                    moved.add(tool)
+                continue
+        module = door.get(tool)
+        if module:
+            owner = next((name for name in sorted(stdio) if module in modules[name]), None)
+            if owner is not None:
+                servers[owner][tool] = tool
+                # The agent may also import the server's module and call the tool in its own
+                # process; then the door stays in front of it there too.
+                if not imported_by_agent(folder, module):
+                    moved.add(tool)
+            continue
+        if len(entries) == 1 and len(stdio) == 1:
+            [only] = stdio
+            servers[only][tool] = tool
+    return StdioPlan(config=config_path, servers=servers, moved=frozenset(moved & set(door)))
+
+
+def rewrite_config(
+    data: Mapping[str, Any],
+    plan_servers: Mapping[str, Mapping[str, str]],
+    *,
+    interpreter: str,
+    stand_in: str,
+    world_url: str,
+) -> dict[str, Any]:
+    """`.mcp.json`'s content with each stdio server's entry replaced by our stand-in, given the world's address and
+    the tools it lists in the entry's own environment (the MCP client passes a stdio server almost none of the
+    agent's). Other entries and every other key stay as they are."""
+    servers = data.get("mcpServers")
+    if not isinstance(servers, Mapping):
+        raise ValueError("no mcpServers object")
+    rewritten = dict(servers)
+    for name, entry in servers.items():
+        if not is_stdio(entry):
+            continue
+        rewritten[name] = {
+            "command": interpreter,
+            "args": ["-I", stand_in],
+            "env": {
+                WORLD_MCP_URL_ENV: world_url,
+                "ALK_MCP_STDIO_SERVER": str(name),
+                "ALK_MCP_STDIO_TOOLS": json.dumps(dict(plan_servers.get(name) or {}), sort_keys=True),
+            },
+        }
+    return {**data, "mcpServers": rewritten}
