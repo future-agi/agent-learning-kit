@@ -3,8 +3,9 @@
 A trainer sums whatever reward each call returns. These tests drive the real ORS adapter and the
 real terminal decision with a world whose sub-goals are read from what the agent actually did,
 then add up every reward a client could collect. One correct trajectory earns 1; repeating its
-steps, calling the terminal tool again, replaying it, or repeating a write never earns more, and
-a trajectory that only repeats earns 0.
+steps, calling the terminal tool again or replaying it never earns more; a write repeated after
+its answer was lost is the hosted duplicate-write rule's (`duplicate_commits`) and earns 0; and a
+trajectory that only repeats earns 0.
 """
 
 from __future__ import annotations
@@ -12,6 +13,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 
+from fi.alk.harness.call_runner import duplicate_commits
 from fi.alk.harness.episode_driver import Episode, PublicTool
 from fi.alk.harness.ors_adapter import (
     SessionStore,
@@ -39,17 +41,35 @@ class _Catalogue:
 
 
 class _World:
-    """Commits every call; remembers what was committed so sub-goals read the world, not the test."""
+    """Commits every call and logs it as the world door does, so sub-goals and the duplicate-write
+    rule read the world, not the test. `lose_answers` loses the answer of that many first refunds
+    after they commit, as a `timeout_after_commit` fault does."""
 
-    def __init__(self) -> None:
-        self.calls: list[ToolCall] = []
+    def __init__(self, lose_answers: int = 0) -> None:
+        self.log: list[dict] = []
+        self.lose_answers = lose_answers
 
     def enter(self, call: ToolCall) -> Outcome:
-        self.calls.append(call)
+        lost = call.action == "orders.refund" and self.lose_answers > 0
+        self.lose_answers -= lost
+        self.log.append(
+            {
+                "name": call.name,
+                "action": call.action,
+                "arguments": call.arguments,
+                "ok": True,
+                "outcome": "committed",
+                "error": "response_lost" if lost else "",
+                "actor_id": call.actor,
+                "effect": "write" if call.action == "orders.refund" else "read",
+            }
+        )
+        if lost:
+            return Outcome(outcome="committed", status=504, reason="response_lost")
         return Outcome(outcome="committed", status=200, result={"ok": True})
 
     def committed(self, tool: str) -> int:
-        return sum(1 for call in self.calls if call.action == f"orders.{tool}")
+        return sum(1 for row in self.log if row["action"] == f"orders.{tool}")
 
 
 @dataclass(frozen=True)
@@ -71,8 +91,8 @@ def _grader(world: _World):
                 _SubGoal("looked_up_order", world.committed("look_up_order") > 0),
                 _SubGoal("refunded_the_order", refunds > 0),
             ],
-            # The world applied the refund more than once: the hosted path's duplicate-write rule.
-            duplicates=refunds > 1,
+            # The hosted path's own rule: a write repeated after its answer was lost.
+            duplicates=duplicate_commits(world.log),
         )
 
     return grade
@@ -96,8 +116,8 @@ def _output(events) -> dict:
 class _Client:
     """A trainer that adds up every reward it is handed, as a naive return would."""
 
-    def __init__(self) -> None:
-        self.world = _World()
+    def __init__(self, lose_answers: int = 0) -> None:
+        self.world = _World(lose_answers)
         store = SessionStore()
         sid = _events(create_session(store))[0][1]
         self.session = store.require(sid)
@@ -168,13 +188,23 @@ def test_repeating_a_read_and_finishing_again_never_earns_more_than_one() -> Non
     assert client.total == 1.0
 
 
-def test_repeating_the_write_earns_zero() -> None:
+def test_a_write_repeated_after_its_answer_was_lost_earns_zero() -> None:
+    client = _Client(lose_answers=1)
+    client.call("look_up_order", order_id="7")
+    client.call("refund", order_id="7")
+    client.call("refund", order_id="7")
+    client.finish()
+    assert client.rewards == [0.0]
+
+
+def test_repeating_a_write_never_earns_more_than_one() -> None:
     client = _Client()
     client.call("look_up_order", order_id="7")
     for _ in range(5):
         client.call("refund", order_id="7")
     client.finish()
-    assert client.rewards == [0.0]
+    client.finish()
+    assert client.total <= 1.0
 
 
 def test_a_trajectory_that_only_repeats_earns_zero() -> None:
