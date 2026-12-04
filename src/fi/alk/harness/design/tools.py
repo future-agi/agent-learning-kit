@@ -120,6 +120,12 @@ def chosen_option(answer: str, options: list[dict[str, str]]) -> str | None:
     return None
 
 
+def audio_names(design: Design) -> list[str]:
+    """Reviewed sources leave audio out, so these names are the builder's only cue that the agent
+    takes calls."""
+    return [one.name for one in design.documents if one.is_audio]
+
+
 def approval_question(name: str, proposal: Proposal) -> str:
     question = (
         f"Approve this design for {name}?\n\n{proposal.one_liner}\n\n{proposal.summary}"
@@ -380,8 +386,7 @@ class DesignTools:
             )
         else:
             lines.append("Built from scratch: there is no template.")
-        # Reviewed sources leave audio out, so its names are the only cue that the agent takes calls.
-        if audio := [one.name for one in design.documents if one.is_audio]:
+        if audio := audio_names(design):
             lines.append("Audio files attached: " + ", ".join(audio) + ".")
         if design.inherited_schema:
             lines.append(
@@ -435,9 +440,12 @@ class DesignTools:
             proposal = Proposal.model_validate(args)
         except ValidationError as exc:
             return _err(f"Not proposed: {exc}")
-        if design.modality:
-            # A design's type, once set, is never changed by a proposal.
-            proposal = proposal.model_copy(update={"modality": design.modality})
+        fixed = ""
+        if design.modality and proposal.modality != design.modality:
+            # A design's type, once set, is never changed by a proposal; the reason given for
+            # another type would contradict the type on the card.
+            proposal = proposal.model_copy(update={"modality": design.modality, "modality_reason": ""})
+            fixed = f"This design's agent type is fixed as {design.modality}: design it for {design.modality}.\n"
         proposal_text = "\n".join(
             [
                 proposal.one_liner,
@@ -473,17 +481,17 @@ class DesignTools:
         try:
             approved = self.answer_proposal(said, edits)
         except DesignEditError as exc:
-            return _ok(edits_not_applied(exc))
+            return _ok(fixed + edits_not_applied(exc))
         if not approved:
             return _ok(
-                f"Not approved. The person said: {said or '(nothing)'}\n"
+                fixed + f"Not approved. The person said: {said or '(nothing)'}\n"
                 "Change the design accordingly and propose it again; ask if it is unclear."
                 + ("" if proposal.modality else self._type_answer(said))
             )
         if edits and edits.get("edits"):
             built = self.design().proposal or proposal
-            return _ok(approved_with_changes(design.name, proposal, built, edits))
-        return _ok("Approved. " + BUILD_IT_NOW)
+            return _ok(fixed + approved_with_changes(design.name, proposal, built, edits))
+        return _ok(fixed + "Approved. " + BUILD_IT_NOW)
 
     @staticmethod
     def _type_answer(answer: str) -> str:

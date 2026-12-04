@@ -897,10 +897,12 @@ def test_a_preset_agent_type_is_kept_over_a_proposed_one(tmp_path, monkeypatch):
     open_design(tmp_path, name="returns", modality="voice")
     stage, tools = _stage(tmp_path)
     proposal = {"one_liner": "Handle returns", "summary": "Answer", "use_cases": ["Damaged item"]}
+    replaced = {**proposal, "modality": "chat", "modality_reason": "you wrote 'a chat widget on our site'"}
     try:
-        assert not _tool(stage, "design", "propose_design", {**proposal, "modality": "chat"}).get("is_error")
+        assert not _tool(stage, "design", "propose_design", replaced).get("is_error")
         design = load_design(tmp_path)
         assert design.modality == "voice" and design.proposal.modality == "voice"
+        assert design.proposal.modality_reason == ""
     finally:
         tools.world.close()
 
@@ -930,6 +932,7 @@ def test_the_builder_is_told_to_ask_when_no_agent_type_is_set(tmp_path, monkeypa
 
 
 def test_the_brief_names_attached_audio_files(tmp_path, monkeypatch):
+    from fi.alk.harness.design.tools import audio_names
     from fi.alk.harness.design.workspace import DocumentRecord
 
     monkeypatch.setenv("ALK_HARNESS_MODEL", "test-model")
@@ -943,7 +946,12 @@ def test_the_brief_names_attached_audio_files(tmp_path, monkeypatch):
         reviewed_snapshot=private,
         source_review_receipt=receipt,
     )
-    assert [one.name for one in load_design(workspace).documents if one.is_audio] == ["calls.wav"]
+    assert audio_names(load_design(workspace)) == ["calls.wav"]
+    stage, tools = _stage(workspace)
+    try:
+        assert "calls.wav" in tools.brief()
+    finally:
+        tools.world.close()
 
 
 def test_approving_voice_from_an_undecided_design_reopens_the_session_as_voice(tmp_path, monkeypatch):
@@ -985,6 +993,7 @@ def test_an_undecided_proposal_asks_for_the_type_and_the_answer_is_never_an_appr
 
 
 def test_an_audio_only_design_needs_no_review_but_other_documents_do(tmp_path, monkeypatch):
+    from fi.alk.harness.design.tools import audio_names
     from fi.alk.harness.design.workspace import DocumentRecord
 
     monkeypatch.setenv("ALK_HARNESS_MODEL", "test-model")
@@ -997,7 +1006,7 @@ def test_an_audio_only_design_needs_no_review_but_other_documents_do(tmp_path, m
     stage, tools = _stage(tmp_path / "audio")
     try:
         assert not _tool(stage, "design", "propose_design", proposal).get("is_error")
-        assert [one.name for one in load_design(tmp_path / "audio").documents if one.is_audio] == ["calls"]
+        assert audio_names(load_design(tmp_path / "audio")) == ["calls"]
     finally:
         tools.world.close()
 
