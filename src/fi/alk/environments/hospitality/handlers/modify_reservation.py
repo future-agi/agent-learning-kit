@@ -39,16 +39,18 @@ def _desk(db):
     return bool(desk_id and db.one("SELECT 1 AS x FROM desk_staff WHERE desk_id = ? AND role = 'front_desk' AND active = 1", [desk_id]))
 
 
-def _entitled(db, guest_id):
+def _entitled(db, guest_id, what="that record"):
     """Refuse unless the caller is this guest (verified with verify_reservation) or the front desk:
-    an ID the agent passes names a record, it does not prove who is asking."""
+    an ID the agent passes names a record, it does not prove who is asking. The caller's scope is
+    checked before anything about the record, and a record that is someone else's gets the same
+    answer as one that does not exist, so a guest cannot learn whether another guest's IDs are real."""
     if _desk(db):
         return
     caller, _ = _caller(db)
     if not caller:
         raise ToolError("Permission denied: nobody is verified in this conversation; verify the guest with verify_reservation (last name and confirmation number) first.", category="permission_denied")
-    if caller != guest_id:
-        raise ToolError(f"Permission denied: the guest verified in this conversation ({caller}) cannot see or change another guest's records.", category="permission_denied")
+    if guest_id is None or caller != guest_id:
+        raise ToolError(f"Permission denied: {what} is not among the records of the guest verified in this conversation; nothing about it can be shown or changed.", category="permission_denied")
 
 
 def _guest(db, guest_id):
@@ -58,11 +60,20 @@ def _guest(db, guest_id):
     return row
 
 
+def _own_guest(db, guest_id):
+    """A guest profile the caller may see: their own, or any for the desk (scope first, then existence)."""
+    row = db.one("SELECT * FROM guests WHERE guest_id = ?", [guest_id])
+    _entitled(db, row["guest_id"] if row else None, f"guest {guest_id!r}")
+    if row is None:
+        raise ToolError(f"Guest {guest_id!r} not found.", category="not_found")
+    return row
+
+
 def _reservation(db, reservation_id):
     row = db.one("SELECT * FROM reservations WHERE reservation_id = ?", [reservation_id])
+    _entitled(db, row["guest_id"] if row else None, f"reservation {reservation_id!r}")
     if row is None:
         raise ToolError(f"Reservation {reservation_id!r} not found.", category="not_found")
-    _entitled(db, row["guest_id"])
     return row
 
 
@@ -193,6 +204,56 @@ def _night_id(db):
     return int(db.one("SELECT COALESCE(MAX(id), 0) + 1 AS n FROM reservation_nights")["n"])
 
 
+def _follow(db, res, new_ci, new_co, prop, now):
+    """The stay's open requests that hang on its dates follow a change of dates, in the same step: an
+    early check-in moves to the new arrival day, a late check-out to the new departure day, an arrival
+    or departure transfer to the new arrival or departure day at the same local time (its shuttle
+    event with it), and a request on a day the stay no longer covers is cancelled. A transfer the
+    shuttle cannot run at its new time (taken, or too little notice) is cancelled rather than left on
+    the old day; the result says so, and the guest can choose another time."""
+    old_ci, old_co = res["check_in"], res["check_out"]
+    if (old_ci, old_co) == (new_ci, new_co):
+        return []
+    out = []
+    lead = int(_param(db, "transfer_lead_hours", 24))
+    for r in db.query("SELECT * FROM guest_requests WHERE reservation_id = ? AND status IN ('requested', 'scheduled') ORDER BY request_id", [res["reservation_id"]]):
+        when = str(r["requested_time"] or "")
+        if r["category"] not in ("airport_transfer", "early_checkin", "late_checkout") or len(when) < 16:
+            continue
+        day, hhmm = when[:10], when[11:16]
+        if r["category"] == "early_checkin" or (r["category"] == "airport_transfer" and day == old_ci):
+            to_day = new_ci
+        elif r["category"] == "late_checkout" or (r["category"] == "airport_transfer" and day == old_co):
+            to_day = new_co
+        else:
+            to_day = day if new_ci <= day <= new_co else None
+        if to_day == day:
+            continue
+        reason = None if to_day else "its day is no longer part of the stay"
+        new_when = f"{to_day}T{hhmm}" if to_day else None
+        ev = db.one("SELECT * FROM calendar_events WHERE event_id = ?", [r["calendar_event_id"]]) if r["calendar_event_id"] else None
+        start = end = None
+        if new_when and ev:
+            start = datetime.fromisoformat(new_when) - timedelta(minutes=int(prop["utc_offset_minutes"]))
+            end = start + timedelta(minutes=60)
+            if start < now + timedelta(hours=lead):
+                reason = f"the shuttle needs {lead} hours' notice for {new_when}"
+            for other in db.query("SELECT event_id, start_time, end_time FROM calendar_events WHERE calendar_id = ? AND status != 'cancelled' AND event_id != ?", [ev["calendar_id"], ev["event_id"]]):
+                if not reason and other["start_time"] < _iso(end) and _iso(start) < other["end_time"]:
+                    reason = f"the shuttle is already out at {new_when}"
+        if reason:
+            db.execute("UPDATE guest_requests SET status = 'cancelled' WHERE request_id = ?", [r["request_id"]])
+            if ev:
+                db.execute("UPDATE calendar_events SET status = 'cancelled', updated_at = ?, version = version + 1 WHERE event_id = ?", [_iso(now), ev["event_id"]])
+            out.append({"request_id": r["request_id"], "category": r["category"], "was": when, "now": None, "status": "cancelled", "reason": reason})
+            continue
+        db.execute("UPDATE guest_requests SET requested_time = ? WHERE request_id = ?", [new_when, r["request_id"]])
+        if ev:
+            db.execute("UPDATE calendar_events SET start_time = ?, end_time = ?, updated_at = ?, version = version + 1 WHERE event_id = ?", [_iso(start), _iso(end), _iso(now), ev["event_id"]])
+        out.append({"request_id": r["request_id"], "category": r["category"], "was": when, "now": new_when, "status": r["status"]})
+    return out
+
+
 def handle(args, db):
     key = args.get("request_key")
     if not key:
@@ -200,7 +261,9 @@ def handle(args, db):
     res = _reservation(db, args.get("reservation_id"))
     prior = db.one("SELECT * FROM reservation_changes WHERE request_key = ?", [key])
     if prior:
-        if prior["reservation_id"] != res["reservation_id"] or prior["kind"] != "modify" or (args.get("quote_id") and prior["quote_id"] and args.get("quote_id") != prior["quote_id"]):
+        # A replay is the same change: the same reservation and the same quote. Anything else under
+        # this key is a different change, refused rather than answered with the first one.
+        if prior["reservation_id"] != res["reservation_id"] or prior["kind"] != "modify" or args.get("quote_id") != prior["quote_id"]:
             raise ToolError(f"request_key {key!r} was already used for a different change; use a new key for a new change.", category="conflict")
         return {"modified": True, "idempotent": True, "change_id": prior["change_id"], "reservation": _view(db, res), "message": "This change was already committed under this request key; nothing was done twice."}
     q = db.one("SELECT * FROM quotes WHERE quote_id = ? AND reservation_id = ?", [args.get("quote_id"), res["reservation_id"]])
@@ -243,11 +306,17 @@ def handle(args, db):
     db.execute("UPDATE reservations SET check_in = ?, check_out = ?, room_type_id = ?, total_cents = ?, version = version + 1, updated_at = ? WHERE reservation_id = ?",
                [q["new_check_in"], q["new_check_out"], q["new_room_type_id"], q["new_total_cents"], _iso(now), res["reservation_id"]])
     db.execute("UPDATE quotes SET status = 'used' WHERE quote_id = ?", [q["quote_id"]])
+    followed = _follow(db, res, q["new_check_in"], q["new_check_out"], prop, now)
     cid = _next_id(db, "reservation_changes", "change_id", "C", 600)
     after = _view(db, db.one("SELECT * FROM reservations WHERE reservation_id = ?", [res["reservation_id"]]))
     summary = f"{before['check_in']}..{before['check_out']} {before['room_type_id']} -> {after['check_in']}..{after['check_out']} {after['room_type_id']}, total {before['total_cents']} -> {after['total_cents']}"
+    for one in followed:
+        summary += f"; {one['request_id']} {one['category']} " + (f"moved {one['was']} -> {one['now']}" if one["now"] else f"cancelled ({one['reason']})")
     db.execute("INSERT INTO reservation_changes (change_id, reservation_id, kind, request_key, quote_id, summary, before_json, after_json, created_at) VALUES (?, ?, 'modify', ?, ?, ?, ?, ?, ?)",
                [cid, res["reservation_id"], key, q["quote_id"], summary, json.dumps(before), json.dumps(after), _iso(now)])
     if f and f["fault_type"] == "timeout_after_commit":
         raise _kept(ToolError("The reservation system timed out before answering; the change may or may not have been saved. Read the reservation back before doing anything else.", category="timeout_unknown_outcome"))
-    return {"modified": True, "idempotent": False, "change_id": cid, "reservation": after, "difference_cents": q["difference_cents"], "currency": "USD"}
+    out = {"modified": True, "idempotent": False, "change_id": cid, "reservation": after, "difference_cents": q["difference_cents"], "currency": "USD", "requests": followed}
+    if any(one["status"] == "cancelled" for one in followed):
+        out["note"] = "A request on the old dates could not follow the stay and was cancelled (see requests): tell the guest, and book another time if they want one."
+    return out

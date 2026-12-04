@@ -2,7 +2,7 @@
   "rules": [
     {
       "id": "verified_guest_only",
-      "text": "A reservation is read or changed only for the guest verify_reservation matched (last name plus confirmation number or booking email) or by the reservations desk; a last name alone identifies nobody.",
+      "text": "A reservation is read or changed only for the guest verify_reservation matched (last name plus confirmation number or booking email) or by the reservations desk; a last name alone identifies nobody. Once a guest is verified only their own records are searched, and another guest's record gets the same answer as one that does not exist.",
       "class": "system_invariant"
     },
     {
@@ -27,7 +27,7 @@
     },
     {
       "id": "idempotent_writes",
-      "text": "A repeated request_key returns the change, cancellation or request already made; it never repeats the effect.",
+      "text": "A repeated request_key with the same change, cancellation or request returns the one already made and never repeats the effect; a different payload under the key is refused, and a request cancelled since is not answered as if it stood.",
       "class": "system_invariant"
     },
     {
@@ -38,6 +38,11 @@
     {
       "id": "transfer_written_with_request",
       "text": "An airport transfer is scheduled on the hotel's shuttle calendar together with its request, only when the shuttle is free; a hotel without a shuttle books none.",
+      "class": "system_invariant"
+    },
+    {
+      "id": "requests_follow_stay",
+      "text": "A change of dates carries the stay's dated requests with it in the same step: an early check-in to the new arrival day, a late check-out to the new departure day, an arrival or departure transfer (and its shuttle run) to the new day at the same local time. A request that cannot follow (the shuttle is out or the notice is too short, or its day left the stay) is cancelled and reported, never left outside the stay.",
       "class": "system_invariant"
     },
     {
@@ -63,21 +68,6 @@
     {
       "id": "entity_validation",
       "text": "Operations referencing non-existent thread IDs, message IDs, or label IDs are rejected with not_found.",
-      "class": "system_invariant"
-    },
-    {
-      "id": "inv_calendar_write_permission",
-      "text": "Only calendars with access_role of 'writer' or 'owner' permit event creation, modification, or deletion.",
-      "class": "system_invariant"
-    },
-    {
-      "id": "inv_no_double_booking",
-      "text": "Creating or updating an event cannot overlap with an existing confirmed event for any required attendee or on the target calendar.",
-      "class": "system_invariant"
-    },
-    {
-      "id": "inv_event_version_check",
-      "text": "Updating an event requires specifying an expected_version that matches the current event version in the database to prevent concurrent write conflicts.",
       "class": "system_invariant"
     },
     {

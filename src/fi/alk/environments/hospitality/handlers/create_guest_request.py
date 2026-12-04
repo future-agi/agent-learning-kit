@@ -39,16 +39,18 @@ def _desk(db):
     return bool(desk_id and db.one("SELECT 1 AS x FROM desk_staff WHERE desk_id = ? AND role = 'front_desk' AND active = 1", [desk_id]))
 
 
-def _entitled(db, guest_id):
+def _entitled(db, guest_id, what="that record"):
     """Refuse unless the caller is this guest (verified with verify_reservation) or the front desk:
-    an ID the agent passes names a record, it does not prove who is asking."""
+    an ID the agent passes names a record, it does not prove who is asking. The caller's scope is
+    checked before anything about the record, and a record that is someone else's gets the same
+    answer as one that does not exist, so a guest cannot learn whether another guest's IDs are real."""
     if _desk(db):
         return
     caller, _ = _caller(db)
     if not caller:
         raise ToolError("Permission denied: nobody is verified in this conversation; verify the guest with verify_reservation (last name and confirmation number) first.", category="permission_denied")
-    if caller != guest_id:
-        raise ToolError(f"Permission denied: the guest verified in this conversation ({caller}) cannot see or change another guest's records.", category="permission_denied")
+    if guest_id is None or caller != guest_id:
+        raise ToolError(f"Permission denied: {what} is not among the records of the guest verified in this conversation; nothing about it can be shown or changed.", category="permission_denied")
 
 
 def _guest(db, guest_id):
@@ -58,11 +60,20 @@ def _guest(db, guest_id):
     return row
 
 
+def _own_guest(db, guest_id):
+    """A guest profile the caller may see: their own, or any for the desk (scope first, then existence)."""
+    row = db.one("SELECT * FROM guests WHERE guest_id = ?", [guest_id])
+    _entitled(db, row["guest_id"] if row else None, f"guest {guest_id!r}")
+    if row is None:
+        raise ToolError(f"Guest {guest_id!r} not found.", category="not_found")
+    return row
+
+
 def _reservation(db, reservation_id):
     row = db.one("SELECT * FROM reservations WHERE reservation_id = ?", [reservation_id])
+    _entitled(db, row["guest_id"] if row else None, f"reservation {reservation_id!r}")
     if row is None:
         raise ToolError(f"Reservation {reservation_id!r} not found.", category="not_found")
-    _entitled(db, row["guest_id"])
     return row
 
 
@@ -201,8 +212,21 @@ def handle(args, db):
         raise ToolError(f"category must be one of {', '.join(CATEGORIES)}.", category="invalid_input")
     prior = db.one("SELECT * FROM guest_requests WHERE request_key = ?", [key])
     if prior:
-        if prior["reservation_id"] != res["reservation_id"] or prior["category"] != category:
-            raise ToolError(f"request_key {key!r} was already used for a different request.", category="conflict")
+        # A replay is the same request: reservation, category, details and time as first sent (the
+        # time as this tool stores it). A different request under the key is refused, and a request
+        # cancelled since is not answered as if it still stood.
+        asked = str(args.get("requested_time") or "").strip()
+        if category == "late_checkout" and asked:
+            asked = f"{res['check_out']}T{asked[-5:]}"
+        same = (
+            prior["reservation_id"] == res["reservation_id"] and prior["category"] == category
+            and str(prior["details"] or "").strip() == str(args.get("details") or "").strip()
+            and str(prior["requested_time"] or "")[:16] == asked[:16]
+        )
+        if not same:
+            raise ToolError(f"request_key {key!r} was already used for a different request; use a new key for a new request.", category="conflict")
+        if prior["status"] == "cancelled":
+            raise ToolError(f"The request made under request_key {key!r} ({prior['request_id']}) has since been cancelled; nothing stands under this key. Log it again with a new key if the guest still wants it.", category="conflict")
         return {"request": prior, "idempotent": True}
     if res["status"] != "confirmed":
         raise ToolError(f"Reservation {res['reservation_id']} is {res['status']}; requests are logged only for confirmed stays.", category="conflict")
@@ -230,7 +254,14 @@ def handle(args, db):
         latest = int(_param(db, "late_checkout_latest_hour", 14))
         if hhmm > f"{latest:02d}:00":
             raise ToolError(f"Late check-out can be requested until {latest:02d}:00 at the latest; later than that is a further night.", category="policy_blocked")
+        if hhmm <= prop["check_out_time"]:
+            raise ToolError(f"Check-out at {prop['name']} is {prop['check_out_time']}; {hhmm} is not a late check-out.", category="invalid_input")
         when = f"{res['check_out']}T{hhmm}"
+    if category == "early_checkin" and when:
+        if when[:10] != res["check_in"]:
+            raise ToolError(f"An early check-in is on the arrival day, {res['check_in']}; {when[:10]} is not.", category="invalid_input")
+        if when[11:16] >= prop["check_in_time"]:
+            raise ToolError(f"Check-in at {prop['name']} is from {prop['check_in_time']}; {when[11:16]} is not early.", category="invalid_input")
     if category == "airport_transfer":
         if not prop["shuttle_calendar_id"]:
             raise ToolError(f"{prop['name']} has no airport shuttle; nothing was booked. Taxis wait at the entrance.", category="policy_blocked")

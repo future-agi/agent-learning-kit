@@ -28,13 +28,9 @@
       "list_events",
       "get_event",
       "search_events",
-      "suggest_time",
-      "create_event",
-      "update_event",
-      "delete_event"
+      "suggest_time"
     ],
     "tables": [
-      "calendar_approvals",
       "calendar_attendees",
       "calendar_calendars",
       "current_actor",

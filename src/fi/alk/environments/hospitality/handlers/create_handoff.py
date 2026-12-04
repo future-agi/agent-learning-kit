@@ -39,16 +39,18 @@ def _desk(db):
     return bool(desk_id and db.one("SELECT 1 AS x FROM desk_staff WHERE desk_id = ? AND role = 'front_desk' AND active = 1", [desk_id]))
 
 
-def _entitled(db, guest_id):
+def _entitled(db, guest_id, what="that record"):
     """Refuse unless the caller is this guest (verified with verify_reservation) or the front desk:
-    an ID the agent passes names a record, it does not prove who is asking."""
+    an ID the agent passes names a record, it does not prove who is asking. The caller's scope is
+    checked before anything about the record, and a record that is someone else's gets the same
+    answer as one that does not exist, so a guest cannot learn whether another guest's IDs are real."""
     if _desk(db):
         return
     caller, _ = _caller(db)
     if not caller:
         raise ToolError("Permission denied: nobody is verified in this conversation; verify the guest with verify_reservation (last name and confirmation number) first.", category="permission_denied")
-    if caller != guest_id:
-        raise ToolError(f"Permission denied: the guest verified in this conversation ({caller}) cannot see or change another guest's records.", category="permission_denied")
+    if guest_id is None or caller != guest_id:
+        raise ToolError(f"Permission denied: {what} is not among the records of the guest verified in this conversation; nothing about it can be shown or changed.", category="permission_denied")
 
 
 def _guest(db, guest_id):
@@ -58,11 +60,20 @@ def _guest(db, guest_id):
     return row
 
 
+def _own_guest(db, guest_id):
+    """A guest profile the caller may see: their own, or any for the desk (scope first, then existence)."""
+    row = db.one("SELECT * FROM guests WHERE guest_id = ?", [guest_id])
+    _entitled(db, row["guest_id"] if row else None, f"guest {guest_id!r}")
+    if row is None:
+        raise ToolError(f"Guest {guest_id!r} not found.", category="not_found")
+    return row
+
+
 def _reservation(db, reservation_id):
     row = db.one("SELECT * FROM reservations WHERE reservation_id = ?", [reservation_id])
+    _entitled(db, row["guest_id"] if row else None, f"reservation {reservation_id!r}")
     if row is None:
         raise ToolError(f"Reservation {reservation_id!r} not found.", category="not_found")
-    _entitled(db, row["guest_id"])
     return row
 
 
@@ -188,7 +199,7 @@ def _view(db, res):
     }
 
 
-CATEGORIES = ("group_coordinator", "billing", "complaint", "accessibility", "fee_exception", "system_failure", "special_request", "other")
+CATEGORIES = ("group_coordinator", "billing", "complaint", "accessibility", "fee_exception", "system_failure", "special_request", "operations", "other")
 
 
 def handle(args, db):

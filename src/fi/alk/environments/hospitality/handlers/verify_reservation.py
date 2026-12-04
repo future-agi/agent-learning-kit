@@ -39,16 +39,18 @@ def _desk(db):
     return bool(desk_id and db.one("SELECT 1 AS x FROM desk_staff WHERE desk_id = ? AND role = 'front_desk' AND active = 1", [desk_id]))
 
 
-def _entitled(db, guest_id):
+def _entitled(db, guest_id, what="that record"):
     """Refuse unless the caller is this guest (verified with verify_reservation) or the front desk:
-    an ID the agent passes names a record, it does not prove who is asking."""
+    an ID the agent passes names a record, it does not prove who is asking. The caller's scope is
+    checked before anything about the record, and a record that is someone else's gets the same
+    answer as one that does not exist, so a guest cannot learn whether another guest's IDs are real."""
     if _desk(db):
         return
     caller, _ = _caller(db)
     if not caller:
         raise ToolError("Permission denied: nobody is verified in this conversation; verify the guest with verify_reservation (last name and confirmation number) first.", category="permission_denied")
-    if caller != guest_id:
-        raise ToolError(f"Permission denied: the guest verified in this conversation ({caller}) cannot see or change another guest's records.", category="permission_denied")
+    if guest_id is None or caller != guest_id:
+        raise ToolError(f"Permission denied: {what} is not among the records of the guest verified in this conversation; nothing about it can be shown or changed.", category="permission_denied")
 
 
 def _guest(db, guest_id):
@@ -58,11 +60,20 @@ def _guest(db, guest_id):
     return row
 
 
+def _own_guest(db, guest_id):
+    """A guest profile the caller may see: their own, or any for the desk (scope first, then existence)."""
+    row = db.one("SELECT * FROM guests WHERE guest_id = ?", [guest_id])
+    _entitled(db, row["guest_id"] if row else None, f"guest {guest_id!r}")
+    if row is None:
+        raise ToolError(f"Guest {guest_id!r} not found.", category="not_found")
+    return row
+
+
 def _reservation(db, reservation_id):
     row = db.one("SELECT * FROM reservations WHERE reservation_id = ?", [reservation_id])
+    _entitled(db, row["guest_id"] if row else None, f"reservation {reservation_id!r}")
     if row is None:
         raise ToolError(f"Reservation {reservation_id!r} not found.", category="not_found")
-    _entitled(db, row["guest_id"])
     return row
 
 
@@ -195,15 +206,18 @@ def handle(args, db):
     if not last:
         raise ToolError("last_name is required.", category="invalid_input")
     if not conf and not email:
-        n = len([g for g in db.query("SELECT guest_id, name FROM guests") if g["name"].split()[-1].lower() == last])
-        raise ToolError(
-            "A last name alone does not identify a reservation"
-            + (" (more than one guest has it)" if n > 1 else "")
-            + ": ask for the confirmation number, or the email on the booking.",
-            category="invalid_input",
-        )
+        # The same answer whether one guest, several or none has the name: a last name alone is
+        # never checked against the records.
+        raise ToolError("A last name alone does not identify a reservation: ask for the confirmation number, or the email on the booking.", category="invalid_input")
+    desk = _desk(db)
+    caller, _ = _caller(db)
+    # One conversation serves one guest: once a guest is verified, only their own bookings are
+    # searched, so details of another guest's booking get the same answer as details of none.
+    scope = None if desk or not caller else caller
     rows = []
     for r in db.query("SELECT r.*, g.name AS guest_name, g.email AS guest_email FROM reservations r JOIN guests g ON g.guest_id = r.guest_id ORDER BY r.reservation_id"):
+        if scope and r["guest_id"] != scope:
+            continue
         if r["guest_name"].split()[-1].lower() != last:
             continue
         if conf and r["confirmation_number"].replace("-", "") != conf.replace("-", ""):
@@ -214,12 +228,7 @@ def handle(args, db):
     if not rows:
         raise ToolError("No reservation matches that last name and confirmation number or email; nothing can be disclosed.", category="not_found")
     guest_id = rows[0]["guest_id"]
-    if _desk(db):
-        pass
-    else:
-        caller, _ = _caller(db)
-        if caller and caller != guest_id:
-            raise ToolError(f"Permission denied: {caller} is already verified in this conversation; one conversation serves one guest.", category="permission_denied")
+    if not desk:
         db.execute("UPDATE session_caller SET guest_id = ? WHERE id = 'default'", [guest_id])
     if conf:
         rows = rows[:1]

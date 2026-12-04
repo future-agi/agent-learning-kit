@@ -415,6 +415,8 @@ INSERT INTO handoffs VALUES('HO500','G03','R22','billing','Confirm no charge for
 INSERT INTO current_actor VALUES('default','U_RESDESK');
 INSERT INTO desk_staff VALUES('D01','Rosa Delgado','rosa.delgado@meridianstays.example','front_desk',1);
 INSERT INTO desk_staff VALUES('D02','Ben Ortiz','ben.ortiz@meridianstays.example','night_auditor',1);
+INSERT INTO desk_staff VALUES('D03','Kwame Asante','kwame.asante@meridianstays.example','front_desk',1);
+INSERT INTO desk_staff VALUES('D04','Elena Petrova','elena.petrova@meridianstays.example','front_desk',1);
 INSERT INTO session_caller VALUES('default',NULL,NULL);
 
 -- gmail_inbox_triage: tables attached by attach_capability; the rows are this vertical's own, linked to its records.
@@ -461,16 +463,6 @@ CREATE TABLE gmail_threads (
 );
 
 -- calendar_scheduling_desk: tables attached by attach_capability; the rows are this vertical's own, linked to its records.
-CREATE TABLE calendar_approvals (
-    approval_id TEXT PRIMARY KEY,
-    actor_id TEXT NOT NULL,
-    operation TEXT NOT NULL,
-    target_id TEXT,
-    payload_hash TEXT NOT NULL,
-    status TEXT NOT NULL DEFAULT 'approved',
-    created_at TEXT NOT NULL,
-    expires_at TEXT NOT NULL
-);
 CREATE TABLE calendar_attendees (
     email TEXT PRIMARY KEY,
     display_name TEXT NOT NULL,
