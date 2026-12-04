@@ -43,11 +43,17 @@ from typing import Any
 import psycopg
 
 from fi.alk.harness import request_binding
-from fi.alk.harness.world_tools import WorldTools, attach_servers, load_handlers
+from fi.alk.harness.world_tools import (
+    WorldTools,
+    attach_servers,
+    load_handlers,
+    too_long,
+)
 
 RESULT_LIMIT = 15_000
 BINDING_FILE = "binding.json"
-_TOO_LONG = "the result exceeded the 15,000 character limit"
+# What `WorldTools.call` answers a call whose result is over `RESULT_LIMIT`.
+_TOO_LONG = too_long(RESULT_LIMIT)
 
 
 def _parsed(raw: Any) -> Any:
@@ -133,14 +139,19 @@ def make_handler(
         arguments: Any,
         call_id: str | None = None,
         tool_id: str | None = None,
+        *,
+        result_limit: int | None = None,
     ) -> Any:
         # Only a bound request is remembered: its tables exist and its ids are the provider's.
+        # A Retell answer over the limit is checked inside the call, so the writes of a call the
+        # agent is told failed are undone and its trace says it failed.
         return world.call(
             name,
             arguments,
             provider_call_id=call_id,
             tool_call_id=tool_id,
             remember=request_binding_on,
+            result_limit=result_limit,
         )
 
     def check_binding(headers: Any, body: Any, requests: list[tuple[str, Any]]) -> None:
@@ -235,7 +246,9 @@ def make_handler(
             elif path.startswith("/tools/"):
                 self._canonical(path.removeprefix("/tools/"), body)
             elif is_tool_path:
-                self._answer_retell(call(path.rsplit("/", 1)[-1], body))
+                self._answer_retell(
+                    call(path.rsplit("/", 1)[-1], body, result_limit=RESULT_LIMIT)
+                )
             else:
                 self._reply(404, {"error": "not found"})
 
@@ -305,6 +318,7 @@ def make_handler(
                     arguments,
                     request_binding.provider_call_id(body),
                     retell_operation_id(body, name, arguments),
+                    result_limit=RESULT_LIMIT,
                 )
             )
 

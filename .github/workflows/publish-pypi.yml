@@ -26,6 +26,8 @@ on:
       - tests/harness/test_ready_environments.py
       - tests/harness/test_ready_splits.py
       - tests/harness/test_suite_splits.py
+      - tests/harness/test_world_tools_result_limit.py
+      - tests/harness/test_world_call_transactions.py
       - tests/fixtures/split_cases.json
       - tests/test_splits.py
 
@@ -470,6 +472,19 @@ jobs:
           uv run --frozen --python 3.12 --extra harness-stores --with pytest \
             pytest -q -rs tests/test_splits.py tests/harness/test_suite_splits.py \
             tests/harness/test_ready_splits.py | tee pytest.out
+          ! grep -q "SKIPPED" pytest.out
+      # A tool answer longer than the tool server can deliver is undone and traced as a failure.
+      # These need psycopg and a server, which kit-tests does not install.
+      - name: Check that an over-long tool answer keeps no write
+        env:
+          ALK_TEST_POSTGRES_URL: postgresql://postgres:postgres@localhost:5432/postgres
+        shell: bash
+        run: |
+          set -euo pipefail
+          uv run --frozen --python 3.12 --extra harness-stores --with pytest \
+            pytest -q -rs tests/harness/test_world_tools_result_limit.py \
+            tests/harness/test_world_call_transactions.py::test_a_retell_answer_over_the_limit_keeps_nothing_and_is_traced_as_a_fault \
+            | tee pytest.out
           ! grep -q "SKIPPED" pytest.out
 
   ready-environments-version:

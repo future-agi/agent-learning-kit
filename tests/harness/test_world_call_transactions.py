@@ -46,6 +46,11 @@ RIVAL = (
     "        error.keep_writes = True\n"
     "    raise error\n"
 )
+LONG = (
+    "def handle(args, db):\n"
+    "    db.execute('INSERT INTO events (event_id, slot) VALUES (?, ?)', ['EV-LONG', args['slot']])\n"
+    "    return 'x' * 20000\n"
+)
 SCHEMA = (
     "CREATE TABLE appointments (appointment_id TEXT PRIMARY KEY, slot TEXT NOT NULL, request_key TEXT NOT NULL);"
     "CREATE TABLE events (event_id TEXT PRIMARY KEY, slot TEXT NOT NULL);"
@@ -234,7 +239,7 @@ def pg_world():
             "error TEXT, at DOUBLE PRECISION, agent_tool TEXT, provider_call_id TEXT, tool_call_id TEXT, status TEXT)"
         )
         connection.execute(request_binding.REQUEST_BINDING_SQL)
-    handlers = {tool: (source, compile(source, f"<handler:{tool}>", "exec")) for tool, source in (("book", BOOK), ("rival", RIVAL))}
+    handlers = {tool: (source, compile(source, f"<handler:{tool}>", "exec")) for tool, source in (("book", BOOK), ("rival", RIVAL), ("long", LONG))}
     parameters = {"type": "object", "properties": {"slot": {"type": "string"}, "request_key": {"type": "string"}, "kept": {"type": "boolean"}}}
     tools = [ToolDefinition(name=tool, description=tool, parameters=parameters, mutates_state=True) for tool in handlers]
     yield WorldTools(handlers, tools, url), url
@@ -466,6 +471,21 @@ def test_a_write_whose_answer_cannot_be_stored_does_not_stand(tool_server) -> No
     _allow_inserts(url, "_alk_tool_responses")
     assert _post(address, _retell("book", args, said)) == {"appointment_id": "AS3", "idempotent": False}
     assert _pg_rows(url) == {"appointments": ["AS3"], "events": ["EV-AS3"]}
+
+
+def test_a_retell_answer_over_the_limit_keeps_nothing_and_is_traced_as_a_fault(tool_server) -> None:
+    from fi.alk.harness.release_tool_server import _TOO_LONG
+
+    address, url = tool_server
+    args = {"slot": "S4"}
+    said = [_invocation("tc-4", "long", args)]
+    assert _post(address, _retell("long", args, said)) == {"error": _TOO_LONG}
+    # The agent was told the call failed: what it wrote is undone, and the trace says it failed.
+    assert _pg_rows(url)["events"] == []
+    assert _execute(url, "SELECT name, ok, status, result, error FROM _alk_tool_trace", ()) == [("long", False, "fault", "null", _TOO_LONG)]
+    # A repeat delivery is answered from the stored outcome, the same failure, without running.
+    assert _post(address, _retell("long", args, said)) == {"error": _TOO_LONG}
+    assert _trace_names(url) == ["long"]
 
 
 @pytest.mark.parametrize(

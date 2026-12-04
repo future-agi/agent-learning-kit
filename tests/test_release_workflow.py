@@ -309,6 +309,24 @@ def test_bump_job_is_wired():
     assert job["concurrency"] == {"group": "release-pr", "cancel-in-progress": False}
 
 
+def test_the_result_limit_tests_run_on_postgresql_and_never_skip():
+    # kit-tests has no psycopg, so there they skip; this job has it and a server.
+    tests = (
+        "tests/harness/test_world_tools_result_limit.py",
+        "tests/harness/test_world_call_transactions.py",
+    )
+    (step,) = [
+        s
+        for s in _steps("ready-environments-check")
+        if all(test in s.get("run", "") for test in tests)
+    ]
+    assert step["env"]["ALK_TEST_POSTGRES_URL"].startswith("postgresql://")
+    assert "--extra harness-stores" in step["run"]
+    assert step["run"].rstrip().endswith('! grep -q "SKIPPED" pytest.out')
+    for test in tests:
+        assert test in TRIGGERS["pull_request"]["paths"], test
+
+
 def test_ci_runs_the_release_tests():
     smoke = (WORKFLOWS / "sdk-smoke.yml").read_text(encoding="utf-8")
     for name in (

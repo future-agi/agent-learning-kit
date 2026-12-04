@@ -57,6 +57,11 @@ _SERVER_ENV = ("PYTHONPATH", "LANG", "TZ", "SSL_CERT_FILE", "SSL_CERT_DIR")
 _OUTCOMES = {"ok": "committed", "refused": "refused"}
 
 
+def too_long(limit: int) -> str:
+    """What the agent is told of an answer longer than its caller can deliver."""
+    return f"the result exceeded the {limit:,} character limit"
+
+
 def _postgres(statement: str) -> str:
     """SQLite-style ``?`` placeholders to psycopg's, escaping literal ``%`` first."""
     return re.sub(r"\?", "%s", statement.replace("%", "%%"))
@@ -343,6 +348,7 @@ class WorldTools:
         provider_call_id: str | None = None,
         tool_call_id: str | None = None,
         remember: bool = False,
+        result_limit: int | None = None,
     ) -> BoundResult:
         """Run one agent call and record its trace rows; never raises for the world's sake.
 
@@ -350,7 +356,11 @@ class WorldTools:
         always has its record. A call whose writes are undone still leaves its rows: its effect
         runs in a savepoint rolled back on its own. With ``remember`` (a provider's operation id
         in ``tool_call_id``) the outcome is stored in that transaction too, and a repeat delivery
-        of the operation gets the stored outcome without running or tracing it again."""
+        of the operation gets the stored outcome without running or tracing it again.
+
+        ``result_limit`` is the most characters the caller can hand the agent. A longer answer
+        never reaches it, so the call is the environment's fault: its writes are undone, and its
+        trace rows and stored outcome say what the agent was told."""
         try:
             with (
                 psycopg.connect(
@@ -384,6 +394,18 @@ class WorldTools:
                         ),
                         environment_tools=self._tools_for(agent_tool),
                     )
+                    if (
+                        outcome.status == "ok"
+                        and result_limit is not None
+                        and len(outcome.content) > result_limit
+                    ):
+                        refusal = too_long(result_limit)
+                        outcome = BoundResult(
+                            status="fault",
+                            content=refusal,
+                            error=refusal,
+                            operations=outcome.operations,
+                        )
                     if outcome.status != "ok" and not any(
                         operation.keep_writes for operation in outcome.operations
                     ):

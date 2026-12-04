@@ -17,6 +17,10 @@ All notable release changes for Agent Learning Kit are tracked here.
   `pull_scenarios`. Use Environments instead. Local text and LiveKit runs and `pull_personas` do not warn.
   The warning goes to stderr, appears once per calling line, and `generate_scenario` warns once even though
   it calls the other two.
+- A Retell tool call whose result is over 15,000 characters is now an environment fault: its writes are
+  undone and its trace rows record the failure the agent was told of. Before, the agent was told the call
+  failed while the world kept its writes and the trace recorded it as a success with the full result, so
+  grading credited the agent with an answer it never received. `WorldTools.call` takes `result_limit`.
 - A hosted chat conversation whose lease the platform refuses (HTTP 401: expired, inactive or invalid) now ends
   instead of calling the conversation endpoints again. Before, a turn kept polling for commands every half second
   and the activity and event streams kept posting, each refused, until the process was stopped. The client logs the
