@@ -2078,16 +2078,76 @@ class OutboundAdapter:
         if sequence is not None:
             await self._flush_through_sequence(sequence)
 
+    def _prepare_scenario_turn_payload(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """Mask every declared secret on uncut fields in O(n) before bounding for regex redaction.
+
+        Exact-match redaction runs first on the full uncut strings so declared secrets of arbitrary
+        length straddling contract cut boundaries can never leak a prefix; bounding afterwards
+        keeps built-in regex redaction fast while preserving headroom past the final contract caps.
+        """
+        secrets = tuple(
+            secret
+            for secret in self._extra_secret_values
+            if len(secret) >= ob._SHORTEST_REDACTABLE_SECRET
+        )
+        result = dict(payload)
+        has_bool_truncated = isinstance(result.get("truncated"), bool)
+        was_truncated = bool(result["truncated"]) if has_bool_truncated else False
+
+        def scrub_and_bound(value: Any, bound: int, *, track_truncation: bool) -> Any:
+            nonlocal was_truncated
+            if not isinstance(value, str):
+                return value
+            cleaned = value
+            for secret in secrets:
+                cleaned = cleaned.replace(secret, "***")
+            if len(cleaned) > bound:
+                cleaned = cleaned[:bound]
+                if track_truncation:
+                    was_truncated = True
+            return cleaned
+
+        text_bound = ob.SCENARIO_TURN_TEXT_MAX_CHARS + 512
+        participant_bound = ob.SCENARIO_TURN_PARTICIPANT_MAX_CHARS + 256
+        preview_bound = ob.SCENARIO_TURN_TOOL_PREVIEW_MAX_CHARS + 256
+
+        result["text"] = scrub_and_bound(
+            result.get("text"), text_bound, track_truncation=True
+        )
+        result["participant"] = scrub_and_bound(
+            result.get("participant"), participant_bound, track_truncation=False
+        )
+        raw_tool_calls = result.get("tool_calls")
+        if isinstance(raw_tool_calls, list):
+            if len(raw_tool_calls) > ob.SCENARIO_TURN_MAX_TOOL_CALLS:
+                was_truncated = True
+            scrubbed_calls: list[Any] = []
+            for entry in raw_tool_calls[: ob.SCENARIO_TURN_MAX_TOOL_CALLS]:
+                if not isinstance(entry, dict):
+                    scrubbed_calls.append(entry)
+                    continue
+                updated = dict(entry)
+                for key in ("args_preview", "result_preview"):
+                    updated[key] = scrub_and_bound(
+                        updated.get(key), preview_bound, track_truncation=True
+                    )
+                scrubbed_calls.append(updated)
+            result["tool_calls"] = scrubbed_calls
+        if has_bool_truncated and was_truncated:
+            result["truncated"] = True
+        return result
+
     async def scenario_turn(self, payload: Mapping[str, Any]) -> None:
         """Spool a per-turn `scenario_turn` event for periodic (<= 2 s) batched flush.
 
         Strictly best-effort: telemetry failures are logged and never abort a running trial.
         """
         try:
+            prepared = self._prepare_scenario_turn_payload(payload)
             await self.emit_event(
                 type_=ob.OutboundEventType.SCENARIO_TURN,
                 stage=HarnessStage.RUNNING,
-                payload=dict(payload),
+                payload=prepared,
                 flush=False,
             )
         except Exception as exc:  # noqa: BLE001 - best-effort telemetry, never fails a trial

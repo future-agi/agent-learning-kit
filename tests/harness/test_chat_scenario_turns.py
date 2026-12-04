@@ -30,7 +30,6 @@ from test_live_heartbeat_flush import (
 
 from fi.alk.harness import (
     chat_call_runner,
-    chat_turns,
     chat_worker,
     hosted_agent,
     hosted_entrypoint,
@@ -667,18 +666,19 @@ def test_redact_all_declared_secrets_before_truncation_and_enforce_32kb_cap(
     ob.ScenarioTurnPayload.model_validate(second_turn)
 
 
-def test_emitter_caps_tool_calls_and_previews_before_redaction() -> None:
-    """F13: >100 tool calls and huge tool outputs are bounded before serialization/redaction."""
+def test_emitter_caps_tool_call_count_and_preserves_uncut_fields_for_parent_redaction() -> None:
+    """Slices >100 tool calls before serialization while leaving strings uncut for parent redaction."""
     emitted: list[dict[str, Any]] = []
 
     async def capture(payload: Mapping[str, Any]) -> None:
         emitted.append(dict(payload))
 
-    huge_calls = [
+    sentinel_secret = "DECLARED_SECRET_" + ("S" * 900)
+    calls = [
         Call(
             name=f"tool_{index}",
-            arguments={"blob": "a" * 50_000},
-            result="r" * 50_000,
+            arguments={"i": index},
+            result=("r" * 410) + sentinel_secret if index == 0 else "",
             ok=True,
         )
         for index in range(120)
@@ -686,9 +686,9 @@ def test_emitter_caps_tool_calls_and_previews_before_redaction() -> None:
 
     async def exercise() -> None:
         emitter = ChatTurnEmitter(
-            scenario_key="bound-work__t1",
+            scenario_key="bound-count__t1",
             emit=capture,
-            world_calls=huge_calls,
+            world_calls=calls,
         )
         emitter._seen_calls = 0
         emitter.on_exchange(Exchange("agent", "Done."))
@@ -700,9 +700,90 @@ def test_emitter_caps_tool_calls_and_previews_before_redaction() -> None:
     payload = emitted[0]
     assert payload["truncated"] is True
     assert len(payload["tool_calls"]) == ob.SCENARIO_TURN_MAX_TOOL_CALLS
-    for entry in payload["tool_calls"]:
-        assert len(entry["args_preview"]) <= chat_turns._RAW_PREVIEW_BOUND_CHARS
-        assert len(entry["result_preview"]) <= chat_turns._RAW_PREVIEW_BOUND_CHARS
+    # Worker did not cut the string mid-secret; the full declared secret reaches the parent intact.
+    assert sentinel_secret in payload["tool_calls"][0]["result_preview"]
+
+
+def test_hundred_tool_calls_with_secrets_crossing_preview_and_arbitrary_length_boundaries(
+    tmp_path: Path,
+) -> None:
+    """R2 regression: 100 tool calls with short siblings (< 32 KB total) and declared secrets
+    crossing char 419 and char 488 (including a 1219-char secret) are masked completely before any cut."""
+    clock = _StepClock(0.0)
+    transport = RecordingTransport()
+    short_secret = "TOOLSECRET_1234567890ABCDEF"
+    long_secret = "LONGDECLAREDSECRET_" + ("Z" * 1200)
+    adapter = _build_adapter_with_secrets(
+        tmp_path,
+        transport,
+        extra_secret_values=(short_secret, long_secret),
+    )
+
+    hundred_calls = [
+        Call(
+            name="tool_0",
+            arguments={},
+            # Crosses the former 419-char preview_bound while staying under 500 chars and 32 KB total.
+            result=("p" * 410) + short_secret,
+            ok=True,
+            runtime_ids={"call_id": "c-0"},
+        ),
+        Call(
+            name="tool_1",
+            arguments={},
+            # Crosses the 500-char preview boundary with an arbitrarily long (1219-char) secret.
+            result=("q" * 480) + long_secret + "trailing",
+            ok=True,
+            runtime_ids={"call_id": "c-1"},
+        ),
+        *(
+            Call(
+                name=f"tool_{index}",
+                arguments={},
+                result="",
+                ok=True,
+                runtime_ids={"call_id": f"c-{index}"},
+            )
+            for index in range(2, 100)
+        ),
+    ]
+
+    async def exercise() -> None:
+        emitter = ChatTurnEmitter(
+            scenario_key="hundred-calls-secret__t1",
+            emit=adapter.scenario_turn,
+            secret_values=(),
+            world_calls=hundred_calls,
+            monotonic_clock=clock,
+        )
+        emitter._seen_calls = 0
+        clock.advance(0.1)
+        emitter.on_exchange(Exchange("agent", "Completed 100 tool calls."))
+        await emitter.drain()
+        await adapter.aflush_events()
+
+    asyncio.run(exercise())
+
+    records = [
+        rec["payload"]
+        for rec in transport.event_records
+        if rec["type"] == ob.OutboundEventType.SCENARIO_TURN.value
+    ]
+    assert len(records) == 1
+    payload = records[0]
+    assert len(payload["tool_calls"]) == 100
+    assert len(ob.canonical_bytes(payload)) <= ob.EVENT_PAYLOAD_MAX_BYTES
+
+    preview_0 = payload["tool_calls"][0]["result_preview"]
+    assert "TOOLSECR" not in preview_0
+    assert preview_0 == ("p" * 410) + "***"
+
+    preview_1 = payload["tool_calls"][1]["result_preview"]
+    assert "LONGDECLARED" not in preview_1
+    assert "ZZZZ" not in preview_1
+    assert preview_1 == ("q" * 480) + "***trailing"
+
+    ob.ScenarioTurnPayload.model_validate(payload)
 
 
 def test_hosted_chat_runner_cancels_actors_before_draining_turn_emitter(

@@ -214,13 +214,16 @@ class _ChatTurnAnnouncer:
                 return
             seq = self._next_seq
             self._next_seq += 1
-            try:
-                send_message(
-                    self._channel,
-                    encode_message(
-                        {"op": "scenario_turn", "seq": seq, "payload": dict(payload)}
-                    ),
+            encoded = encode_message(
+                {"op": "scenario_turn", "seq": seq, "payload": dict(payload)}
+            )
+            if len(encoded) > MAX_CHANNEL_MESSAGE_BYTES:
+                logger.warning(
+                    "chat_worker_turn_payload_too_large bytes=%s", len(encoded)
                 )
+                return
+            try:
+                send_message(self._channel, encoded)
                 self._wait_for_ack(seq)
             except Exception as exc:  # noqa: BLE001 - best-effort telemetry, never fails the call
                 self._broken = True
