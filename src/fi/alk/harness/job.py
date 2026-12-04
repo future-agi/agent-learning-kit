@@ -393,13 +393,15 @@ class PolicyEndpoint(BaseModel):
         """
         target = urlsplit(value)
         if target.scheme != "https" or not target.hostname:
-            raise ValueError("the policy endpoint must be an absolute https URL")
+            raise ValueError("policy_endpoint_not_https: the policy endpoint must be an absolute https URL")
         try:
             address = ipaddress.ip_address(target.hostname)
         except ValueError:
             return value  # a host name: Platform checked where it resolves
         if not address.is_global:
-            raise ValueError("the policy endpoint must not be a loopback, private or link-local address")
+            raise ValueError(
+                "policy_endpoint_not_public: the policy endpoint must not be a loopback, private or link-local address"
+            )
         return value
 
 
