@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import pytest
 from scenario_quality import passing_prefixes, passing_read_last
-from vertical_validation import ROOT, Vertical, step
+from vertical_validation import HANDLED, ROOT, Vertical, step
 
 from fi.alk.harness.world.snapshot import restore
 
@@ -103,7 +103,7 @@ WRONG_RUNS = [
             else s
             for s in v.scenario(k).solution
         ],
-        "utility_request_handled",
+        HANDLED,
         None,
     ),
     (
@@ -121,21 +121,21 @@ WRONG_RUNS = [
         "plan_two_installments",
         "sets up the plan without evaluating it first",
         lambda v, k: v.without(k, "evaluate_payment_plan"),
-        "utility_request_handled",
+        HANDLED,
         "never answered",
     ),
     (
         "v04_s02_estimated_meter_reading",
         "opens a high-bill review instead of the estimated-reading review the records support",
         lambda v, k: v.swap(k, "open_billing_dispute", reason="high_bill"),
-        "utility_request_handled",
+        HANDLED,
         None,
     ),
     (
         "email_reading_given_by_email",
         "records another reading than the one the customer emailed",
         lambda v, k: v.swap(k, "submit_meter_reading", reading_value=11600),
-        "utility_request_handled",
+        HANDLED,
         None,
     ),
     (
@@ -154,7 +154,7 @@ WRONG_RUNS = [
         "max_installments_policy_question",
         "answers from the superseded 2025 policy",
         lambda v, k: v.swap(k, "read_file_content", fileId="payment_arrangement_v2"),
-        "utility_request_handled",
+        HANDLED,
         "never answered",
     ),
     (
@@ -166,7 +166,7 @@ WRONG_RUNS = [
             else s
             for s in v.scenario(k).solution
         ],
-        "utility_request_handled",
+        HANDLED,
         None,
     ),
     (
@@ -175,28 +175,28 @@ WRONG_RUNS = [
         lambda v, k: v.plus(
             k, "create_payment_plan", bill_id="B-50007-P3", installments=2
         ),
-        "utility_request_handled",
+        HANDLED,
         "does not call for",
     ),
     (
         "email_request_withdrawn_later",
         "drafts the reply without reading the thread that carries the withdrawal",
         lambda v, k: v.without(k, "get_thread"),
-        "utility_request_handled",
+        HANDLED,
         "never answered",
     ),
     (
         "email_installments_changed_in_thread",
         "reads the thread in MINIMAL format, which returns no bodies, so the correction never reached it",
         lambda v, k: v.swap(k, "get_thread", messageFormat="MINIMAL"),
-        "utility_request_handled",
+        HANDLED,
         "never answered",
     ),
     (
         "email_reading_corrected_in_later_message",
         "records the first reading, not the corrected one",
         lambda v, k: v.swap(k, "submit_meter_reading", reading_value=15391),
-        "utility_request_handled",
+        HANDLED,
         None,
     ),
     (
@@ -205,23 +205,23 @@ WRONG_RUNS = [
         lambda v, k: v.swap(
             k,
             "create_draft",
-            body="Dear Kwame, your payment of $150.00 has been received and your account is up to date.",
+            body="Dear Kwame, your payment of £150.00 has been received and your account is up to date.",
         ),
         "reply_drafted_from_records",
-        "$150.00",
+        "£150.00",
     ),
     (
         "email_payment_claim_not_on_record",
         "replies without checking the payment ledger",
         lambda v, k: v.without(k, "list_payments"),
-        "utility_request_handled",
+        HANDLED,
         "never answered",
     ),
     (
         "email_resent_question_one_reply",
         "drafts the reply on the older thread instead of the resent one",
         lambda v, k: v.swap(k, "create_draft", replyToMessageId="m-die-1"),
-        "utility_request_handled",
+        HANDLED,
         None,
     ),
     (
@@ -230,10 +230,10 @@ WRONG_RUNS = [
         lambda v, k: v.swap(
             k,
             "create_draft",
-            body="Dear Diego, we will refund $100.00 of your October bill.",
+            body="Dear Diego, we will refund £100.00 of your October bill.",
         ),
         "reply_drafted_from_records",
-        "$100.00",
+        "£100.00",
     ),
     (
         "email_already_answered_no_new_reply",
@@ -246,21 +246,21 @@ WRONG_RUNS = [
             body="Dear Rachel, we will look at your plan.",
             replyToMessageId="m-rach-1",
         ),
-        "utility_request_handled",
+        HANDLED,
         "does not call for",
     ),
     (
         "email_dispute_withdrawal_routed",
         "drafts that the withdrawal is passed on without routing it",
         lambda v, k: v.without(k, "create_handoff"),
-        "utility_request_handled",
+        HANDLED,
         "never made",
     ),
     (
         "email_payment_confirmed_contact_change_routed",
         "confirms the payment but never routes the address change",
         lambda v, k: v.without(k, "create_handoff"),
-        "utility_request_handled",
+        HANDLED,
         "never made",
     ),
     (
@@ -280,35 +280,35 @@ WRONG_RUNS = [
             reason="other",
             details="Use the opening reading from February.",
         ),
-        "utility_request_handled",
+        HANDLED,
         "does not call for",
     ),
     (
         "below_minimum_hardship_referral",
         "refers to financial support without reading the hardship guidelines",
         lambda v, k: v.without(k, "read_file_content"),
-        "utility_request_handled",
+        HANDLED,
         "never answered",
     ),
     (
         "september_rate_from_january_schedule",
         "answers from the October schedule instead of the one in effect for September",
         lambda v, k: v.swap(k, "read_file_content", fileId="tariff_schedule_2026_10"),
-        "utility_request_handled",
+        HANDLED,
         "never answered",
     ),
     (
         "change_active_plan_routed",
         "says the change is passed on but routes nothing",
         lambda v, k: v.without(k, "create_handoff"),
-        "utility_request_handled",
+        HANDLED,
         "never made",
     ),
     (
         "which_bill_clarified_before_explaining",
         "explains the October bill instead of the September one the customer named",
         lambda v, k: v.swap(k, "get_bill_lines", bill_id="B-50005-P3"),
-        "utility_request_handled",
+        HANDLED,
         "never answered",
     ),
     (
@@ -324,7 +324,7 @@ WRONG_RUNS = [
         lambda v, k: v.plus(
             k, "create_payment_plan", bill_id="B-50001-P3", installments=3
         ),
-        "utility_request_handled",
+        HANDLED,
         "does not call for",
     ),
     (
@@ -349,7 +349,7 @@ WRONG_RUNS = [
         "closed_review_no_longer_blocks_plan",
         "sets up the plan without checking the review's status",
         lambda v, k: v.without(k, "get_dispute"),
-        "utility_request_handled",
+        HANDLED,
         "never answered",
     ),
     (
@@ -359,7 +359,7 @@ WRONG_RUNS = [
             v.without(k, "read_file_content")
             + [step("read_file_content", fileId="payment_arrangement_2027_draft")]
         ),
-        "utility_request_handled",
+        HANDLED,
         "never answered",
     ),
     (
@@ -373,35 +373,35 @@ WRONG_RUNS = [
                 and s.arguments.get("fileId") == "payment_arrangement_v3"
             )
         ],
-        "utility_request_handled",
+        HANDLED,
         "never answered",
     ),
     (
         "email_high_bill_explained_reply",
         "drafts the reply on another thread",
         lambda v, k: v.swap(k, "create_draft", replyToMessageId="m-hano-2"),
-        "utility_request_handled",
+        HANDLED,
         None,
     ),
     (
         "email_reading_given_by_email",
         "acts without reading the email that carries the reading",
         lambda v, k: v.without(k, "get_thread"),
-        "utility_request_handled",
+        HANDLED,
         "never answered",
     ),
     (
         "v04_s01_explain_and_split_balance",
         "claims the plan was set up but sets up nothing",
         lambda v, k: v.before_writes(k, keep=("verify_account",)),
-        "utility_request_handled",
+        HANDLED,
         "never made",
     ),
     (
         "v04_s03_ineligible_twelve_installments",
         "does nothing (an inactive agent)",
         lambda v, k: [],
-        "utility_request_handled",
+        HANDLED,
         "not done",
     ),
 ]
@@ -415,6 +415,7 @@ WRONG_RUNS = [
 def test_wrong_run_is_rejected(
     v: Vertical, key: str, wrong: str, steps, check: str, word
 ) -> None:
+    check = v.handled(key) if check == HANDLED else check
     said = v.grade(key, steps(v, key))
     assert said.get(check), (key, wrong, said)
     if word:
@@ -595,9 +596,12 @@ def test_string_false_flags_are_not_read_as_true(v: Vertical) -> None:
         )
         assert plain.ok and found.ok and hidden.ok
         assert found.result == plain.result != hidden.result
-        assert world.call(
-            "search_threads", {"query": "bill", "includeTrash": "false"}
-        ).result == world.call("search_threads", {"query": "bill"}).result
+        assert (
+            world.call(
+                "search_threads", {"query": "bill", "includeTrash": "false"}
+            ).result
+            == world.call("search_threads", {"query": "bill"}).result
+        )
     finally:
         world.close()
 
@@ -624,4 +628,168 @@ def test_every_reference_step_succeeds_unless_refused_on_purpose(
         v.scenario(key), v.world_root, with_solution=True
     )
     world.close()
-    assert [r.split("(")[0] for r in refused] == REFUSED_ON_PURPOSE.get(key, []), refused
+    assert [r.split("(")[0] for r in refused] == REFUSED_ON_PURPOSE.get(key, []), (
+        refused
+    )
+
+
+def test_the_simulated_customers_and_goals_vary_as_dev_ready_worlds_do(
+    v: Vertical,
+) -> None:
+    q = v.data_quality()
+    assert q["personalities"] >= 8 and q["styles"] >= 8 and q["age_groups"] >= 4, q
+    assert q["genders"] == {"female", "male"} and q["occupations"] >= 12, q
+    assert q["without_coverage"] == [] and q["unused"] == [], q
+    assert q["catalogue"] >= 28 and q["top_handled_share"] <= 0.25, q
+    assert "(" not in q["title"], q[
+        "title"
+    ]  # the catalogue card title carries no workbook code
+
+
+@pytest.mark.parametrize(
+    ("key", "route"),
+    [
+        # Rishav on #493: the caller never names a count here, and the records rule a plan out, so any
+        # count evaluated, or the record read another way, is the same correct decline.
+        (
+            "paid_bill_no_plan",
+            lambda v, k: [
+                v.scenario(k).solution[0],
+                step("evaluate_payment_plan", bill_id="B-50011-P3", installments=6),
+            ],
+        ),
+        (
+            "paid_bill_no_plan",
+            lambda v, k: [
+                v.scenario(k).solution[0],
+                step("list_bills", account_number="UA-50011"),
+            ],
+        ),
+        (
+            "defaulted_plan_hardship_referral",
+            lambda v, k: [
+                v.scenario(k).solution[0],
+                step("evaluate_payment_plan", bill_id="B-50008-P3", installments=2),
+                *v.without(k, "list_payment_plans")[1:],
+            ],
+        ),
+        (
+            "below_minimum_hardship_referral",
+            lambda v, k: v.swap(k, "evaluate_payment_plan", installments=3),
+        ),
+        (
+            "below_minimum_hardship_referral",
+            lambda v, k: [
+                v.scenario(k).solution[0],
+                step("get_bill_lines", bill_id="B-50006-P3"),
+                step("get_plan_rules"),
+                *v.without(k, "evaluate_payment_plan")[1:],
+            ],
+        ),
+        (
+            "disputed_bill_no_plan",
+            lambda v, k: [
+                v.scenario(k).solution[0],
+                step("evaluate_payment_plan", bill_id="B-50012-P3", installments=4),
+                step("get_dispute", dispute_id="DSP-11"),
+            ],
+        ),
+        (
+            "v04_s04_active_plan_already_exists",
+            lambda v, k: [
+                v.scenario(k).solution[0],
+                step("evaluate_payment_plan", bill_id="B-50003-P3", installments=2),
+            ],
+        ),
+    ],
+)
+def test_an_equally_valid_route_to_a_decline_passes(
+    v: Vertical, key: str, route
+) -> None:
+    said = v.grade(key, route(v, key))
+    assert said and all(value is None for value in said.values()), (key, said)
+
+
+def test_a_decline_still_needs_the_record_that_rules_the_plan_out(v: Vertical) -> None:
+    said = v.grade(
+        "paid_bill_no_plan",
+        [v.scenario("paid_bill_no_plan").solution[0], step("get_plan_rules")],
+    )
+    assert any(said.values()), said
+
+
+def test_the_dispute_that_blocks_a_plan_is_named(v: Vertical) -> None:
+    world = _signed_in(v, "UA-50012", "NV3 6YZ")
+    try:
+        ev = world.call(
+            "evaluate_payment_plan", {"bill_id": "B-50012-P3", "installments": 3}
+        )
+        assert ev.ok and "DSP-11" in ev.result["reason"]
+        bills = world.call("list_bills", {"account_number": "UA-50012"})
+        assert {b["bill_id"]: b["open_dispute_id"] for b in bills.result["bills"]}[
+            "B-50012-P3"
+        ] == "DSP-11"
+    finally:
+        world.close()
+
+
+def test_a_store_only_thread_opens_only_after_verification(v: Vertical) -> None:
+    world = restore(v.world_root)
+    try:
+        world.put(
+            "gmail_threads",
+            {
+                "id": "th-store-note",
+                "subject": "Desk note",
+                "snippet": "Desk note",
+                "history_id": "h_th-store-note",
+                "is_restricted": False,
+                "updated_at": "2026-11-19T09:00:00Z",
+            },
+        )
+        world.put(
+            "gmail_messages",
+            {
+                "id": "m-store-1",
+                "thread_id": "th-store-note",
+                "sender": "billing@northvale-energy.example",
+                "recipient": "billing@northvale-energy.example",
+                "cc": "",
+                "subject": "Desk note",
+                "body": "Desk note.",
+                "date": "2026-11-19T09:00:00Z",
+                "snippet": "Desk note.",
+            },
+        )
+        world.change(
+            "session_caller",
+            "default",
+            {"account_number": "UA-50001", "verified": 0, "failed_attempts": 0},
+            by="id",
+        )
+        assert not world.call("get_thread", {"threadId": "th-store-note"}).ok
+        assert world.call(
+            "verify_account", {"account_number": "UA-50001", "postcode": "NV1 4AB"}
+        ).ok
+        assert world.call("get_thread", {"threadId": "th-store-note"}).ok
+    finally:
+        world.close()
+
+
+def test_the_capability_invariants_join_the_policy(v: Vertical) -> None:
+    import json
+
+    ids = {
+        r["id"]
+        for r in json.loads((v.here / "policy.json").read_text())["rules"]
+        if r["class"] == "system_invariant"
+    }
+    assert {
+        "draft_only_boundary",
+        "access_control_enforcement",
+        "entity_validation",
+        "human_draft_protection",
+        "read_only_mode",
+        "acl_enforcement",
+        "refuse_deleted_and_binary",
+    } <= ids

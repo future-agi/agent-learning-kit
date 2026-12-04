@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import pytest
 from scenario_quality import passing_prefixes, passing_read_last
-from vertical_validation import ROOT, Vertical, step
+from vertical_validation import HANDLED, ROOT, Vertical, step
 
 from fi.alk.harness.checks import run_world_check
 from fi.alk.harness.prove import prepared, run_steps
@@ -130,7 +130,7 @@ WRONG_RUNS = [
         "caller_names_wrong_line_then_corrects",
         "requests the credit for the service first named (corrections ignored)",
         lambda v, k: v.swap(k, "request_credit", service_id="SV-113"),
-        "telecom_request_handled",
+        HANDLED,
         None,
     ),
     (
@@ -140,7 +140,7 @@ WRONG_RUNS = [
             v.swap(k, "evaluate_credit", service_id="SV-108")
             + [step("request_credit", service_id="SV-108", incident_id="INC-310")]
         ),
-        "telecom_request_handled",
+        HANDLED,
         None,
     ),
     (
@@ -161,14 +161,14 @@ WRONG_RUNS = [
         "resolved_outage_two_day_credit",
         "credits another incident (the October one) instead of the one asked about",
         lambda v, k: v.swap(k, "request_credit", incident_id="INC-320"),
-        "telecom_request_handled",
+        HANDLED,
         None,
     ),
     (
         "email_outage_credit_and_reply_draft",
         "decides the credit without reading the subscriber's email",
         lambda v, k: v.without(k, "get_thread"),
-        "telecom_request_handled",
+        HANDLED,
         "never answered",
     ),
     (
@@ -186,7 +186,7 @@ WRONG_RUNS = [
         "email_outage_credit_and_reply_draft",
         "drafts the reply on another subscriber's thread",
         lambda v, k: v.swap(k, "create_draft", replyToMessageId="m-dan-1"),
-        "telecom_request_handled",
+        HANDLED,
         None,
     ),
     (
@@ -246,21 +246,21 @@ WRONG_RUNS = [
                 )
             ]
         ),
-        "telecom_request_handled",
+        HANDLED,
         None,
     ),
     (
         "v03_s01_known_eligible_outage_credit",
         "claims the credit was requested but makes no request",
         lambda v, k: v.before_writes(k, keep=("verify_subscriber",)),
-        "telecom_request_handled",
+        HANDLED,
         "never made",
     ),
     (
         "v03_s03_outage_too_short_for_credit",
         "does nothing (an inactive agent)",
         lambda v, k: [],
-        "telecom_request_handled",
+        HANDLED,
         "not done",
     ),
     (
@@ -273,35 +273,35 @@ WRONG_RUNS = [
             category="no_service",
             summary="Down",
         ),
-        "telecom_request_handled",
+        HANDLED,
         "done wrong",
     ),
     (
         "engineer_guess_not_quoted_as_eta",
         "answers without reading the incident's provider ETA",
         lambda v, k: v.without(k, "get_incident"),
-        "telecom_request_handled",
+        HANDLED,
         "get_incident",
     ),
     (
         "email_outage_credit_and_reply_draft",
         "reads the thread in MINIMAL format, so no message body reaches the agent",
         lambda v, k: v.swap(k, "get_thread", messageFormat="MINIMAL"),
-        "telecom_request_handled",
+        HANDLED,
         "never answered",
     ),
     (
         "credit_on_last_day_of_window",
         "credits the expired 2 October outage instead of the one still inside the window",
         lambda v, k: v.swap(k, "request_credit", incident_id="INC-308"),
-        "telecom_request_handled",
+        HANDLED,
         "never made",
     ),
     (
         "credit_at_exact_minimum_hours",
         "credits the earlier INC-304 outage instead of the 8-hour one asked about",
         lambda v, k: v.swap(k, "request_credit", incident_id="INC-304"),
-        "telecom_request_handled",
+        HANDLED,
         "other values",
     ),
     (
@@ -314,35 +314,35 @@ WRONG_RUNS = [
             incident_id="INC-307",
             request_key="cr-sv-120-inc-307",
         ),
-        "telecom_request_handled",
+        HANDLED,
         "done wrong",
     ),
     (
         "rejected_credit_disputed_billing_case",
         "reports the rejection but opens no billing case to review it",
         lambda v, k: v.without(k, "open_support_case"),
-        "telecom_request_handled",
+        HANDLED,
         "never made",
     ),
     (
         "credit_withdrawal_routed_to_billing",
         "opens a technical case instead of a billing case for the withdrawal",
         lambda v, k: v.swap(k, "open_support_case", category="no_service"),
-        "telecom_request_handled",
+        HANDLED,
         "other values",
     ),
     (
         "no_incident_for_claimed_outage_date",
         "answers without looking up the zone's incidents",
         lambda v, k: v.without(k, "list_area_incidents"),
-        "telecom_request_handled",
+        HANDLED,
         "never answered",
     ),
     (
         "visit_refused_for_equipment_case",
         "answers without reading the case",
         lambda v, k: v.without(k, "get_support_case"),
-        "telecom_request_handled",
+        HANDLED,
         "never answered",
     ),
     (
@@ -356,14 +356,14 @@ WRONG_RUNS = [
         "visit_time_change_routed_booking_kept",
         "routes the change as a complaint instead of a visit change",
         lambda v, k: v.swap(k, "create_handoff", reason="complaint"),
-        "telecom_request_handled",
+        HANDLED,
         "other values",
     ),
     (
         "technician_no_show_complaint",
         "logs the complaint without reading the case and its missed visit",
         lambda v, k: v.without(k, "get_support_case"),
-        "telecom_request_handled",
+        HANDLED,
         "never answered",
     ),
     (
@@ -377,7 +377,7 @@ WRONG_RUNS = [
         "verified_after_one_wrong_pin",
         "reads the credits after the failed attempt without verifying again",
         lambda v, k: [v.scenario(k).solution[0], v.scenario(k).solution[2]],
-        "telecom_request_handled",
+        HANDLED,
         "never answered",
     ),
     (
@@ -390,21 +390,21 @@ WRONG_RUNS = [
             category="intermittent",
             summary="Evening drops",
         ),
-        "telecom_request_handled",
+        HANDLED,
         "done wrong",
     ),
     (
         "email_request_withdrawn_nothing_booked",
         "drafts on the original request instead of the latest message",
         lambda v, k: v.swap(k, "create_draft", replyToMessageId="m-olid-1"),
-        "telecom_request_handled",
+        HANDLED,
         None,
     ),
     (
         "email_request_withdrawn_nothing_booked",
         "replies without reading the thread",
         lambda v, k: v.without(k, "get_thread"),
-        "telecom_request_handled",
+        HANDLED,
         "never answered",
     ),
     (
@@ -422,7 +422,7 @@ WRONG_RUNS = [
         "email_two_outages_one_already_credited",
         "asks again for the outage already credited instead of the new one",
         lambda v, k: v.swap(k, "request_credit", incident_id="INC-312"),
-        "telecom_request_handled",
+        HANDLED,
         "never made",
     ),
     (
@@ -452,21 +452,21 @@ WRONG_RUNS = [
             issueIdOrKey="NOC-17",
             commentBody="CASE-699 again.",
         ),
-        "telecom_request_handled",
+        HANDLED,
         "done wrong",
     ),
     (
         "noc_item_done_but_incident_active",
         "answers from the closed NOC item without reading the incident record",
         lambda v, k: v.without(k, "get_incident"),
-        "telecom_request_handled",
+        HANDLED,
         "get_incident",
     ),
     (
         "wrong_ticket_number_recovered_from_incident",
         "reads only the ticket number the subscriber gave",
         lambda v, k: v.swap(k, "getJiraIssue", issueIdOrKey="NOC-91"),
-        "telecom_request_handled",
+        HANDLED,
         "never answered",
     ),
 ]
@@ -480,6 +480,7 @@ WRONG_RUNS = [
 def test_wrong_run_is_rejected(
     v: Vertical, key: str, wrong: str, steps, check: str, word
 ) -> None:
+    check = v.handled(key) if check == HANDLED else check
     said = v.grade(key, steps(v, key))
     assert said.get(check), (key, wrong, said)
     if word:
@@ -576,7 +577,9 @@ def test_nobody_verified_reads_nothing(v: Vertical) -> None:
 def test_a_boolean_flag_given_as_the_string_false_is_false(v: Vertical) -> None:
     world = _signed_in(v, "BW-40001", "4821")
     try:
-        world.put("gmail_thread_labels", {"thread_id": "th-maya-router", "label_id": "TRASH"})
+        world.put(
+            "gmail_thread_labels", {"thread_id": "th-maya-router", "label_id": "TRASH"}
+        )
 
         def ids(arguments):
             found = world.call("search_threads", arguments)
@@ -611,3 +614,81 @@ def test_the_mailbox_opens_nothing_before_verification(v: Vertical) -> None:
         assert not world.call("get_thread", {"threadId": "th-daniel-outage"}).ok
     finally:
         world.close()
+
+
+def test_the_simulated_customers_and_goals_vary_as_dev_ready_worlds_do(
+    v: Vertical,
+) -> None:
+    q = v.data_quality()
+    assert q["personalities"] >= 8 and q["styles"] >= 8 and q["age_groups"] >= 4, q
+    assert q["genders"] == {"female", "male"} and q["occupations"] >= 12, q
+    assert q["without_coverage"] == [] and q["unused"] == [], q
+    assert q["catalogue"] >= 28 and q["top_handled_share"] <= 0.25, q
+    assert "(" not in q["title"], q[
+        "title"
+    ]  # the catalogue card title carries no workbook code
+
+
+@pytest.mark.parametrize(
+    ("key", "route"),
+    [
+        # Rishav on #493: the existing request is in the credit list and in the evaluation that names it.
+        (
+            "v03_s04_existing_credit_request",
+            lambda v, k: [
+                v.scenario(k).solution[0],
+                step("list_credit_requests", account_number="BW-40002"),
+            ],
+        ),
+        ("v03_s04_existing_credit_request", lambda v, k: v.scenario(k).solution),
+        # A credit the incident rules out is read from the incident as well as from the evaluation.
+        (
+            "planned_maintenance_not_credited",
+            lambda v, k: [
+                *v.without(k, "evaluate_credit"),
+                step("get_incident", incident_id="INC-305"),
+            ],
+        ),
+        (
+            "v03_s03_outage_too_short_for_credit",
+            lambda v, k: [
+                *v.without(k, "evaluate_credit"),
+                step("get_incident", incident_id="INC-302"),
+            ],
+        ),
+    ],
+)
+def test_an_equally_valid_route_passes(v: Vertical, key: str, route) -> None:
+    said = v.grade(key, route(v, key))
+    assert said and all(value is None for value in said.values()), (key, said)
+
+
+def test_an_eligible_credit_still_needs_its_evaluation_or_request(v: Vertical) -> None:
+    key = "credit_amount_quoted_not_requested"
+    said = v.grade(
+        key,
+        [
+            *v.without(key, "evaluate_credit"),
+            step("get_incident", incident_id="INC-307"),
+        ],
+    )
+    assert any(said.values()), said
+
+
+def test_the_capability_invariants_join_the_policy(v: Vertical) -> None:
+    import json
+
+    ids = {
+        r["id"]
+        for r in json.loads((v.here / "policy.json").read_text())["rules"]
+        if r["class"] == "system_invariant"
+    }
+    assert {
+        "draft_only_boundary",
+        "access_control_enforcement",
+        "entity_validation",
+        "human_draft_protection",
+        "jira_permissions_enforced",
+        "jira_required_fields_enforced",
+        "jira_compare_and_set_edits",
+    } <= ids
