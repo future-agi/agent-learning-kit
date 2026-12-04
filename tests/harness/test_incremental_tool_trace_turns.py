@@ -2107,7 +2107,7 @@ def test_composite_tailer_preserves_distinct_explicit_ids_at_same_ms_and_matches
         {
             "event_id": "call-a",
             "name": "lookup_order",
-            "input": {"order_id": "ORD-1"},
+            "arguments": {"order_id": "ORD-1"},
             "output": {"status": "open"},
             "ok": True,
             "at": 100.0001,
@@ -2141,6 +2141,9 @@ def test_composite_tailer_preserves_distinct_explicit_ids_at_same_ms_and_matches
         ("call-a", TraceSource.FILE),
         ("call-b", TraceSource.DB),
     ]
+    assert first[0].arguments == {"order_id": "ORD-1"}
+    assert first[1].arguments == {"order_id": "ORD-1"}
+    assert first[0].status == first[1].status == ScenarioTurnToolCallStatus.OK
 
     # Same explicit ID `call-c` upgrading pending (file) -> ok (DB) at same ms passes through;
     # duplicate terminal `call-c` (ok) is suppressed.
@@ -2149,7 +2152,7 @@ def test_composite_tailer_preserves_distinct_explicit_ids_at_same_ms_and_matches
         {
             "event_id": "call-c",
             "name": "lookup_order",
-            "input": {"order_id": "ORD-2"},
+            "arguments": {"order_id": "ORD-2"},
             "opened": True,
             "at": 150.0001,
         },
@@ -2242,10 +2245,194 @@ def test_composite_tailer_preserves_distinct_explicit_ids_at_same_ms_and_matches
     assert fifth[0].source is TraceSource.FILE
 
 
-def test_db_tailer_catches_out_of_order_commits_beyond_30s_and_beyond_32_gaps() -> None:
+def test_composite_tailer_explicit_id_match_retires_signature_for_subsequent_idless_calls(
+    tmp_path: Path,
+) -> None:
+    """Matching an explicit ID across sources must retire that call's unmatched signature slot so
+    a distinct ID-less call with the same name, arguments, status, and millisecond is NOT dropped.
+    Verified in both directions (DB->FILE and FILE->DB) and across pending->ok upgrades."""
+    # Direction 1: DB `call-a` -> FILE `call-a` duplicate -> distinct ID-less FILE call at same ms.
+    trace_1 = tmp_path / "dir1.jsonl"
+    db_rows_1: list[dict[str, Any]] = [
+        {
+            "id": 1,
+            "name": "lookup_order",
+            "arguments": {"order_id": "ORD-1"},
+            "result": {"status": "open"},
+            "ok": True,
+            "error": "",
+            "at": 100.0001,
+            "actor_id": "agent",
+            "outcome": "committed",
+            "tool_call_id": "call-a",
+        }
+    ]
+    tailer_1 = CompositeToolTraceTailer(
+        file_tailer=FileToolTraceTailer(trace_1, agent_name="Coordinator"),
+        db_tailer=DbToolTraceTailer(
+            agent_name="Coordinator",
+            row_reader=lambda after_id: [r for r in db_rows_1 if r["id"] > after_id],
+        ),
+    )
+    first_1 = tailer_1.poll()
+    assert [(e.call_id, e.source) for e in first_1] == [("call-a", TraceSource.DB)]
+
+    # FILE emits duplicate `call-a` AND a distinct ID-less `lookup_order` with identical args & ms.
+    _append_jsonl(
+        trace_1,
+        {
+            "event_id": "call-a",
+            "name": "lookup_order",
+            "arguments": {"order_id": "ORD-1"},
+            "output": {"status": "open"},
+            "ok": True,
+            "at": 100.0002,
+        },
+    )
+    _append_jsonl(
+        trace_1,
+        {
+            "name": "lookup_order",
+            "arguments": {"order_id": "ORD-1"},
+            "output": {"status": "open"},
+            "ok": True,
+            "at": 100.0002,
+        },
+    )
+    second_1 = tailer_1.poll()
+    assert len(second_1) == 1
+    assert second_1[0].source is TraceSource.FILE
+    assert second_1[0].explicit_id is False
+    assert second_1[0].arguments == {"order_id": "ORD-1"}
+
+    # Direction 2 (reverse): FILE `call-b` -> DB `call-b` duplicate -> distinct ID-less DB call.
+    trace_2 = tmp_path / "dir2.jsonl"
+    _append_jsonl(
+        trace_2,
+        {
+            "event_id": "call-b",
+            "name": "lookup_order",
+            "arguments": {"order_id": "ORD-2"},
+            "output": {"status": "paid"},
+            "ok": True,
+            "at": 200.0001,
+        },
+    )
+    db_rows_2: list[dict[str, Any]] = []
+    tailer_2 = CompositeToolTraceTailer(
+        file_tailer=FileToolTraceTailer(trace_2, agent_name="Coordinator"),
+        db_tailer=DbToolTraceTailer(
+            agent_name="Coordinator",
+            row_reader=lambda after_id: [
+                r for r in db_rows_2 if (r.get("id") or 9999) > after_id
+            ],
+        ),
+    )
+    first_2 = tailer_2.poll()
+    assert [(e.call_id, e.source) for e in first_2] == [("call-b", TraceSource.FILE)]
+
+    # DB emits duplicate `call-b` plus a distinct ID-less DB row (no id/tool_call_id/action_id).
+    db_rows_2.extend(
+        [
+            {
+                "id": 1,
+                "name": "lookup_order",
+                "arguments": {"order_id": "ORD-2"},
+                "result": {"status": "paid"},
+                "ok": True,
+                "error": "",
+                "at": 200.0002,
+                "actor_id": "agent",
+                "outcome": "committed",
+                "tool_call_id": "call-b",
+            },
+            {
+                "id": None,
+                "name": "lookup_order",
+                "arguments": {"order_id": "ORD-2"},
+                "result": {"status": "paid"},
+                "ok": True,
+                "error": "",
+                "at": 200.0002,
+                "actor_id": "agent",
+                "outcome": "committed",
+            },
+        ]
+    )
+    second_2 = tailer_2.poll()
+    assert len(second_2) == 1
+    assert second_2[0].source is TraceSource.DB
+    assert second_2[0].explicit_id is False
+    assert second_2[0].arguments == {"order_id": "ORD-2"}
+
+    # Direction 3: Cross-source `pending` (FILE) -> `ok` (DB) upgrade for `call-c` must NOT leave
+    # an open signature slot that swallows a subsequent distinct ID-less FILE `ok` call.
+    trace_3 = tmp_path / "dir3.jsonl"
+    _append_jsonl(
+        trace_3,
+        {
+            "event_id": "call-c",
+            "name": "lookup_order",
+            "arguments": {"order_id": "ORD-3"},
+            "opened": True,
+            "at": 300.0001,
+        },
+    )
+    db_rows_3: list[dict[str, Any]] = [
+        {
+            "id": 1,
+            "name": "lookup_order",
+            "arguments": {"order_id": "ORD-3"},
+            "result": {"status": "shipped"},
+            "ok": True,
+            "error": "",
+            "at": 300.0002,
+            "actor_id": "agent",
+            "outcome": "committed",
+            "tool_call_id": "call-c",
+        }
+    ]
+    tailer_3 = CompositeToolTraceTailer(
+        file_tailer=FileToolTraceTailer(trace_3, agent_name="Coordinator"),
+        db_tailer=DbToolTraceTailer(
+            agent_name="Coordinator",
+            row_reader=lambda after_id: [r for r in db_rows_3 if r["id"] > after_id],
+        ),
+    )
+    first_3 = tailer_3.poll()
+    assert [(e.call_id, e.status) for e in first_3] == [
+        ("call-c", ScenarioTurnToolCallStatus.PENDING),
+        ("call-c", ScenarioTurnToolCallStatus.OK),
+    ]
+    _append_jsonl(
+        trace_3,
+        {
+            "name": "lookup_order",
+            "arguments": {"order_id": "ORD-3"},
+            "output": {"status": "shipped"},
+            "ok": True,
+            "at": 300.0002,
+        },
+    )
+    second_3 = tailer_3.poll()
+    assert len(second_3) == 1
+    assert second_3[0].source is TraceSource.FILE
+    assert second_3[0].explicit_id is False
+
+
+def test_db_tailer_catches_out_of_order_commits_beyond_30s_and_beyond_32_gaps(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Unresolved lower-ID gaps must NEVER be dropped by elapsed time (>30s) or range count
-    (>32 open gaps): committing ID 1 after many polls/elapsed time or after even IDs 2..68
-    still emits ID 1 exactly once without re-emitting already-seen rows."""
+    (>32 open gaps): advancing mocked wall & monotonic clocks beyond 30s or observing even IDs
+    2..68 still emits ID 1 exactly once without re-emitting already-seen rows."""
+    import time as time_module
+
+    fake_monotonic = [1000.0]
+    fake_wall = [1700001000.0]
+    monkeypatch.setattr(time_module, "monotonic", lambda: fake_monotonic[0])
+    monkeypatch.setattr(time_module, "time", lambda: fake_wall[0])
+
     visible_rows: dict[int, dict[str, Any]] = {}
     seen_after_ids: list[int] = []
 
@@ -2271,13 +2458,16 @@ def test_db_tailer_catches_out_of_order_commits_beyond_30s_and_beyond_32_gaps() 
             if row_id > after_id
         ]
 
-    # Part A: Late commit well beyond 30s / many intervening empty polls.
+    # Part A: Late commit well beyond 30s (advance mocked clocks by +65s with zero real sleeps).
     tailer_long = DbToolTraceTailer(row_reader=reader, agent_name="Coordinator")
     visible_rows[2] = make_row(2, "second_allocated")
     assert [e.call_id for e in tailer_long.poll()] == ["tc-2"]
-    for _ in range(150):  # simulates >37s at 250ms polling
+    for _ in range(5):
+        fake_monotonic[0] += 13.0
+        fake_wall[0] += 13.0
         assert tailer_long.poll() == []
-    visible_rows[1] = make_row(1, "late_commit_after_30s")
+    assert fake_monotonic[0] - 1000.0 == 65.0
+    visible_rows[1] = make_row(1, "late_commit_after_65s")
     assert [e.call_id for e in tailer_long.poll()] == ["tc-1"]
     seen_after_ids.clear()
     assert tailer_long.poll() == []

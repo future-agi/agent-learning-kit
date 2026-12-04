@@ -853,12 +853,16 @@ class CompositeToolTraceTailer:
         self._db_lock = threading.Lock()
         self._dedup_lock = threading.Lock()
         self._seen_explicit_status: dict[str, ScenarioTurnToolCallStatus] = {}
+        self._seen_explicit_sources: dict[str, set[TraceSource]] = {}
         self._unmatched_unidentified: dict[
             TraceSource, dict[tuple[str, int, str, str], int]
         ] = {source: {} for source in TraceSource}
         self._unmatched_identified: dict[
-            TraceSource, dict[tuple[str, int, str, str], int]
+            TraceSource, dict[tuple[str, int, str, str], list[str]]
         ] = {source: {} for source in TraceSource}
+        self._identified_slot_index: dict[
+            str, list[tuple[TraceSource, tuple[str, int, str, str]]]
+        ] = {}
 
     @classmethod
     def from_runtime(
@@ -941,13 +945,12 @@ class CompositeToolTraceTailer:
                 combined.extend(self._deduplicate(db_events))
         return combined
 
-    @staticmethod
-    def _consume_cross_source(
-        buckets: dict[TraceSource, dict[tuple[str, int, str, str], int]],
+    def _consume_cross_source_unidentified(
+        self,
         event_source: TraceSource,
         fingerprint: tuple[str, int, str, str],
     ) -> bool:
-        for other_source, counts in buckets.items():
+        for other_source, counts in self._unmatched_unidentified.items():
             if other_source is event_source:
                 continue
             available = counts.get(fingerprint, 0)
@@ -959,17 +962,103 @@ class CompositeToolTraceTailer:
                 return True
         return False
 
-    @staticmethod
-    def _increment_bucket(
-        buckets: dict[TraceSource, dict[tuple[str, int, str, str], int]],
+    def _increment_unidentified(
+        self,
         event_source: TraceSource,
         fingerprint: tuple[str, int, str, str],
     ) -> None:
-        counts = buckets[event_source]
+        counts = self._unmatched_unidentified[event_source]
         if fingerprint not in counts and len(counts) >= _MAX_SEEN_IDS:
             oldest = next(iter(counts))
             del counts[oldest]
         counts[fingerprint] = counts.get(fingerprint, 0) + 1
+
+    def _add_identified_slot(
+        self,
+        call_id: str,
+        event_source: TraceSource,
+        fingerprint: tuple[str, int, str, str],
+    ) -> None:
+        source_map = self._unmatched_identified[event_source]
+        if fingerprint not in source_map and len(source_map) >= _MAX_SEEN_IDS:
+            oldest_fp = next(iter(source_map))
+            evicted_ids = source_map.pop(oldest_fp)
+            for evicted_id in evicted_ids:
+                slots = self._identified_slot_index.get(evicted_id)
+                if slots is not None:
+                    try:
+                        slots.remove((event_source, oldest_fp))
+                    except ValueError:
+                        pass
+                    if not slots:
+                        del self._identified_slot_index[evicted_id]
+        source_map.setdefault(fingerprint, []).append(call_id)
+        self._identified_slot_index.setdefault(call_id, []).append(
+            (event_source, fingerprint)
+        )
+
+    def _consume_cross_source_identified(
+        self,
+        event_source: TraceSource,
+        fingerprint: tuple[str, int, str, str],
+    ) -> bool:
+        for other_source, source_map in self._unmatched_identified.items():
+            if other_source is event_source:
+                continue
+            call_ids = source_map.get(fingerprint)
+            if not call_ids:
+                continue
+            matched_call_id = call_ids.pop(0)
+            if not call_ids:
+                del source_map[fingerprint]
+            slots = self._identified_slot_index.get(matched_call_id)
+            if slots is not None:
+                try:
+                    slots.remove((other_source, fingerprint))
+                except ValueError:
+                    pass
+                if not slots:
+                    del self._identified_slot_index[matched_call_id]
+            return True
+        return False
+
+    def _retire_cross_source_identified(
+        self,
+        call_id: str,
+        incoming_source: TraceSource,
+    ) -> None:
+        slots = self._identified_slot_index.get(call_id)
+        if not slots:
+            return
+        remaining: list[tuple[TraceSource, tuple[str, int, str, str]]] = []
+        for slot_source, slot_fp in slots:
+            if slot_source is incoming_source:
+                remaining.append((slot_source, slot_fp))
+                continue
+            source_map = self._unmatched_identified[slot_source]
+            call_ids = source_map.get(slot_fp)
+            if call_ids is not None:
+                try:
+                    call_ids.remove(call_id)
+                except ValueError:
+                    pass
+                if not call_ids:
+                    del source_map[slot_fp]
+        if remaining:
+            self._identified_slot_index[call_id] = remaining
+        else:
+            del self._identified_slot_index[call_id]
+
+    def _record_explicit_source(self, call_id: str, event_source: TraceSource) -> int:
+        if (
+            call_id not in self._seen_explicit_sources
+            and len(self._seen_explicit_sources) >= _MAX_SEEN_IDS
+        ):
+            oldest = next(iter(self._seen_explicit_sources))
+            del self._seen_explicit_sources[oldest]
+        sources = self._seen_explicit_sources.setdefault(call_id, set())
+        sources.add(event_source)
+        return len(sources)
 
     def _deduplicate(self, events: list[LiveTraceEvent]) -> list[LiveTraceEvent]:
         if not events:
@@ -980,6 +1069,10 @@ class CompositeToolTraceTailer:
             if reliable_id:
                 previous = self._seen_explicit_status.get(event.call_id)
                 if is_redundant_tool_status(previous, event.status):
+                    # Explicit-ID cross-source match retires the other source's unmatched
+                    # signature slot so a subsequent distinct ID-less call is never swallowed.
+                    self._retire_cross_source_identified(event.call_id, event.source)
+                    self._record_explicit_source(event.call_id, event.source)
                     continue
 
             fingerprint: tuple[str, int, str, str] | None = None
@@ -994,27 +1087,28 @@ class CompositeToolTraceTailer:
                 if reliable_id:
                     # Distinct reliable explicit IDs are never collapsed against each other;
                     # only match 1-to-1 against an earlier observation lacking reliable identity.
-                    if self._consume_cross_source(
-                        self._unmatched_unidentified, event.source, fingerprint
+                    if self._consume_cross_source_unidentified(
+                        event.source, fingerprint
                     ):
                         continue
                 else:
-                    if self._consume_cross_source(
-                        self._unmatched_unidentified, event.source, fingerprint
-                    ) or self._consume_cross_source(
-                        self._unmatched_identified, event.source, fingerprint
+                    if self._consume_cross_source_unidentified(
+                        event.source, fingerprint
+                    ) or self._consume_cross_source_identified(
+                        event.source, fingerprint
                     ):
                         continue
 
             if reliable_id:
+                self._retire_cross_source_identified(event.call_id, event.source)
                 _record_seen(self._seen_explicit_status, event.call_id, event.status)
-            if fingerprint is not None:
-                target_buckets = (
-                    self._unmatched_identified
-                    if reliable_id
-                    else self._unmatched_unidentified
+                seen_source_count = self._record_explicit_source(
+                    event.call_id, event.source
                 )
-                self._increment_bucket(target_buckets, event.source, fingerprint)
+                if fingerprint is not None and seen_source_count == 1:
+                    self._add_identified_slot(event.call_id, event.source, fingerprint)
+            elif fingerprint is not None:
+                self._increment_unidentified(event.source, fingerprint)
             accepted.append(event)
         return accepted
 
