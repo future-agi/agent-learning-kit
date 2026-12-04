@@ -2068,6 +2068,15 @@ class OutboundAdapter:
         if sequence is not None:
             await self._flush_through_sequence(sequence)
 
+    async def scenario_grading(self, *, scenario_key: str) -> None:
+        sequence = await self._aemit_event(
+            stage=HarnessStage.RUNNING,
+            type_=ob.OutboundEventType.SCENARIO_GRADING,
+            payload={"scenario_key": scenario_key},
+        )
+        if sequence is not None:
+            await self._flush_through_sequence(sequence)
+
     async def call_connected(self, *, scenario_key: str, provider_call_id: str) -> None:
         sequence = await self._aemit_event(
             stage=HarnessStage.RUNNING,
