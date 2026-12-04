@@ -16,7 +16,6 @@ import math
 import re
 import threading
 import time
-from collections import Counter
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
@@ -1255,8 +1254,10 @@ def merge_voice_turn_tool_calls(
         return merged, False
 
     index_by_id: dict[str, int] = {}
-    all_existing_signatures: Counter[tuple[str, str, str]] = Counter()
-    unidentified_existing_signatures: Counter[tuple[str, str, str]] = Counter()
+    open_identified_indices: dict[tuple[str, str, str], list[int]] = {}
+    open_unidentified_indices: dict[tuple[str, str, str], list[int]] = {}
+    existing_open_slot: dict[int, tuple[bool, tuple[str, str, str]]] = {}
+
     for idx, entry in enumerate(merged):
         call_id = str(entry.get("id") or "").strip()
         reliable = has_reliable_call_id(call_id)
@@ -1267,9 +1268,37 @@ def merge_voice_turn_tool_calls(
             str(entry.get("status") or "").strip().lower(),
             _canonical_args_signature(str(entry.get("args_preview") or "")),
         )
-        all_existing_signatures[signature] += 1
-        if not reliable:
-            unidentified_existing_signatures[signature] += 1
+        existing_open_slot[idx] = (reliable, signature)
+        target_map = open_identified_indices if reliable else open_unidentified_indices
+        target_map.setdefault(signature, []).append(idx)
+
+    def _retire_existing_index(idx: int) -> None:
+        slot = existing_open_slot.pop(idx, None)
+        if slot is None:
+            return
+        was_reliable, slot_sig = slot
+        target_map = open_identified_indices if was_reliable else open_unidentified_indices
+        bucket = target_map.get(slot_sig)
+        if bucket is not None:
+            try:
+                bucket.remove(idx)
+            except ValueError:
+                pass
+            if not bucket:
+                del target_map[slot_sig]
+
+    def _consume_signature(
+        target_map: dict[tuple[str, str, str], list[int]],
+        signature: tuple[str, str, str],
+    ) -> bool:
+        bucket = target_map.get(signature)
+        if not bucket:
+            return False
+        matched_idx = bucket.pop(0)
+        if not bucket:
+            del target_map[signature]
+        existing_open_slot.pop(matched_idx, None)
+        return True
 
     for event in trace_events:
         entry = tool_call_dict_from_trace_event(event, secret_values=secret_values)
@@ -1277,6 +1306,7 @@ def merge_voice_turn_tool_calls(
         entry_reliable = event.explicit_id and has_reliable_call_id(entry_id)
         if entry_reliable and entry_id in index_by_id:
             existing_idx = index_by_id[entry_id]
+            _retire_existing_index(existing_idx)
             existing_status = parse_tool_call_status(merged[existing_idx].get("status"))
             if existing_status is ScenarioTurnToolCallStatus.PENDING and (
                 event.status is not ScenarioTurnToolCallStatus.PENDING
@@ -1290,15 +1320,12 @@ def merge_voice_turn_tool_calls(
             _canonical_args_signature(entry["args_preview"]),
         )
         if entry_reliable:
-            if unidentified_existing_signatures[signature] > 0:
-                unidentified_existing_signatures[signature] -= 1
-                all_existing_signatures[signature] -= 1
+            if _consume_signature(open_unidentified_indices, signature):
                 continue
         else:
-            if all_existing_signatures[signature] > 0:
-                all_existing_signatures[signature] -= 1
-                if unidentified_existing_signatures[signature] > 0:
-                    unidentified_existing_signatures[signature] -= 1
+            if _consume_signature(open_unidentified_indices, signature) or _consume_signature(
+                open_identified_indices, signature
+            ):
                 continue
 
         if len(merged) >= SCENARIO_TURN_MAX_TOOL_CALLS:

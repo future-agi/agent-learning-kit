@@ -1876,6 +1876,77 @@ def test_merge_tool_calls_preserves_distinct_explicit_ids_with_identical_args_an
     )
     assert [entry["id"] for entry in merged_synthetic] == ["call-0-0", "call-b"]
 
+    # Explicit-ID duplicate retires existing `call-a`'s signature slot so a subsequent distinct
+    # ID-less trace call with identical name/args/status is preserved (strictly 1-to-1).
+    merged_retire_dup, _ = merge_voice_turn_tool_calls(
+        existing_explicit,
+        [
+            LiveTraceEvent(
+                call_id="call-a",
+                name="lookup_order",
+                status=ScenarioTurnToolCallStatus.OK,
+                arguments={"order_id": "ORD-1"},
+                result={"status": "open"},
+                explicit_id=True,
+            ),
+            LiveTraceEvent(
+                call_id="trace-2",
+                name="lookup_order",
+                status=ScenarioTurnToolCallStatus.OK,
+                arguments={"order_id": "ORD-1"},
+                result={"status": "open"},
+                explicit_id=False,
+            ),
+        ],
+        secret_values=(),
+    )
+    assert [entry["id"] for entry in merged_retire_dup] == ["call-a", "trace-2"]
+
+    # Pending -> ok explicit-ID upgrade also retires existing `call-a`'s signature slot so neither
+    # a distinct ID-less pending call nor a distinct ID-less ok call is swallowed afterward.
+    merged_retire_upgrade, _ = merge_voice_turn_tool_calls(
+        [
+            {
+                "id": "call-a",
+                "name": "lookup_order",
+                "status": "pending",
+                "args_preview": '{"order_id": "ORD-1"}',
+            }
+        ],
+        [
+            LiveTraceEvent(
+                call_id="call-a",
+                name="lookup_order",
+                status=ScenarioTurnToolCallStatus.OK,
+                latency_ms=35,
+                arguments={"order_id": "ORD-1"},
+                result={"status": "shipped"},
+                explicit_id=True,
+            ),
+            LiveTraceEvent(
+                call_id="trace-pend",
+                name="lookup_order",
+                status=ScenarioTurnToolCallStatus.PENDING,
+                arguments={"order_id": "ORD-1"},
+                explicit_id=False,
+            ),
+            LiveTraceEvent(
+                call_id="trace-ok",
+                name="lookup_order",
+                status=ScenarioTurnToolCallStatus.OK,
+                arguments={"order_id": "ORD-1"},
+                result={"status": "shipped"},
+                explicit_id=False,
+            ),
+        ],
+        secret_values=(),
+    )
+    assert [(entry["id"], entry["status"]) for entry in merged_retire_upgrade] == [
+        ("call-a", "ok"),
+        ("trace-pend", "pending"),
+        ("trace-ok", "ok"),
+    ]
+
 
 def test_chat_deduplicates_explicit_ids_in_both_arrival_orders_and_preserves_pending_to_terminal(
     tmp_path: Path,
