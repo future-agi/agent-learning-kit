@@ -122,8 +122,11 @@ in any language, config, an example env file, a start script, including hidden f
 `.agent/`), or when the agent's own code loads the server's module. That covers absolute and
 relative imports, a package that re-exports it, and `importlib.import_module` or `__import__` with
 a literal name; an import under `if TYPE_CHECKING:` never runs and doesn't count. Where compose
-can't tell (a module name computed at run time, a file loaded by path, a Python file it can't
-parse), the server's tools keep the in-process door and its settings stay asked for, as before.
+can't tell (a module name computed at run time, a file loaded by path or found with `find_spec`,
+code run from a string with `exec` or `eval`, a Python file it can't parse or over 2 MB), the
+server's tools keep the in-process door and its settings stay asked for, as before. Every Python
+file in the agent's folder is read, tests and scripts included, so a test that imports the server
+also keeps its settings asked for; the server is still replaced either way.
 Documents, version-control, virtual-env, cache and dependency folders don't count, and a file too
 large or unreadable to scan keeps every setting.
 
