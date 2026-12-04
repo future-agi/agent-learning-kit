@@ -2697,6 +2697,11 @@ class CallSummary(BaseModel):
     target_metrics: dict[str, Any] | None = None
     # Writes the world applied twice after the agent's answer was lost; sent only when there were some.
     duplicate_commits: int = Field(default=0, ge=0)
+    # RL path B: the agent's model calls the trainer's relay forwarded in this episode; sent only on such a run.
+    policy_calls: int | None = Field(default=None, ge=0)
+    # RL path B: the rules the trainer's reward is computed by (`terminal_verdict.REWARD_DEFINITION`), so Platform
+    # can refuse to label a reward scored by rules it does not know.
+    reward_definition: str | None = None
     # Sent only for an agent driven with text instead of speech; such a call has no speed figures.
     mode: Literal["text_rehearsal"] | None = None
 
@@ -2745,7 +2750,7 @@ def _unset_default_fields(model: BaseModel, prefix: str = "") -> list[str]:
 
 
 _LATER_CALL_FIELDS = frozenset(
-    {"stop_reason", "target_metrics", "duplicate_commits", "mode"}
+    {"stop_reason", "target_metrics", "duplicate_commits", "policy_calls", "reward_definition", "mode"}
 )
 
 

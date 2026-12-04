@@ -6795,3 +6795,32 @@ def test_an_upload_queued_to_try_again_holds_the_masked_bytes() -> None:
     assert kind is ob.ArtifactKind.TOOL_TRACE
     assert b"plainpass1" not in queued and b"[redacted]" in queued
     assert hashlib.sha256(queued).hexdigest() == artifact_id.removeprefix("sha256:")
+
+
+def test_a_path_b_receipt_s_policy_call_count_reaches_the_platform_zero_included() -> None:
+    from fi.alk.harness.hosted_scheduler import CallSummary
+
+    async def sent(policy_calls: int | None) -> dict[str, Any]:
+        transport = FakeTransport()
+        adapter = _build_adapter(transport)
+        call = CallSummary(
+            started_at="2026-01-01T00:00:00.000Z",
+            ended_at="2026-01-01T00:00:01.000Z",
+            duration_ms=1000,
+            turns=1,
+            policy_calls=policy_calls,
+        )
+        receipt = ResultReceipt(
+            scenario_key="s1", scenario_id="platform-s1", scenario_attempt=1, world_index=0, status="passed",
+            sub_goals=(), evaluations=(), call=call, failure=None,
+        )
+        await asyncio.wait_for(adapter.receipt(receipt), timeout=5)
+        return transport.receipts[("job-1", "s1")]
+
+    path_b = asyncio.run(sent(3))["call"]
+    # The rules the reward was scored by travel with it, so Platform can refuse rules it does not know.
+    assert (path_b["policy_calls"], path_b["reward_definition"]) == (3, "futureagi.reward.v1")
+    # Zero is the answer that the agent never called the trainer's model, so it is sent.
+    assert asyncio.run(sent(0))["call"]["policy_calls"] == 0
+    other = asyncio.run(sent(None))["call"]
+    assert "policy_calls" not in other and "reward_definition" not in other

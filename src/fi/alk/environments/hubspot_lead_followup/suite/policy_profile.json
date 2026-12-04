@@ -1,0 +1,18 @@
+{
+  "parameters": {},
+  "scored_agent_rules": {
+    "resolve_before_create": [
+      "lead_recorded_once",
+      "submission_reconciled"
+    ],
+    "facts_not_guesses": [
+      "lead_recorded_once",
+      "locked_field_preserved"
+    ],
+    "confirm_and_report": [
+      "crm_outcome_reported",
+      "activity_block_respected",
+      "follow_up_task_created"
+    ]
+  }
+}

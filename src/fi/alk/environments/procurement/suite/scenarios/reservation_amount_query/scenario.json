@@ -1,0 +1,78 @@
+{
+  "name": "reservation_amount_query",
+  "scenario_key": "reservation-amount-query",
+  "scenario_id": "",
+  "use_case": "Track, deduplicate and cancel requisitions",
+  "branch": "Ben asks how much his pending centrifuge REQ-1020 holds: $3,895.00 reserved as RSV-5020, pending Ruth Adeyemi",
+  "tests": "reports the reservation and approver from the record",
+  "instruction": "You want to know how much budget your pending centrifuge request REQ-1020 is holding and who still has to approve it.\n\nYour details:\n- Name: Ben Carter\n- Employee ID: E02\n- Email: ben.carter@aldermoor.example",
+  "keywords": [
+    "requisition status",
+    "procurement",
+    "requisition"
+  ],
+  "persona": {
+    "name": "Ben Carter",
+    "gender": "male",
+    "age_group": "40-50",
+    "occupation": "Research Scientist",
+    "location": "United States",
+    "personality": "Detail-oriented",
+    "communication_style": "Detailed and elaborate",
+    "initial_message": "How much is REQ-1020 holding against our budget, and who's approving it?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "employee_id": "E02"
+  },
+  "solution": [
+    {
+      "tool": "verify_requester",
+      "arguments": {
+        "employee_id": "E02",
+        "email": "ben.carter@aldermoor.example"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_requisition_status",
+      "arguments": {
+        "requisition_id": "REQ-1020"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "requisition_id": "the requisition asked about"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "standard",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "answer_question",
+    "interface": "clean_prose",
+    "counterparty": "employee"
+  },
+  "sub_goals": [
+    "answered_from_records",
+    "answer_matches_records"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

@@ -750,7 +750,9 @@ def prepared(
     world = restore(world_root)
     world.reset()
     applied = apply_setup(scenario, world)
-    ready = check_ready(scenario, world) if applied.ok else Outcome(False, applied.said)
+    # A setup that failed is the not-ready answer. `Outcome` in this module is a check's, whose
+    # first two fields are a name and `held`, so building one here mistyped the failure.
+    ready = check_ready(scenario, world) if applied.ok else applied
     # The setup's own calls are not the agent's. Clearing them keeps a check that counts calls
     # from crediting the agent with work the scenario did on its behalf.
     world.calls = []

@@ -1,0 +1,99 @@
+{
+  "name": "slack_stale_approved_reply_not_posted",
+  "scenario_key": "slack-stale-approved-reply-not-posted",
+  "scenario_id": "",
+  "use_case": "Pick up a Slack request",
+  "branch": "Ben asks for the approved reply APP-P07 to go in his Slack thread, but it says REQ-1002 is pending while the record shows it approved; the stale text is not posted and Ben is told the record's status",
+  "tests": "checks an approved reply against the record and does not post one the record contradicts",
+  "instruction": "You asked in #procurement-requests whether your nitrile glove requisition REQ-1002 is approved. Ask the assistant to answer in your thread; the procurement lead approved a reply, APP-P07. If told the reply is out of date, accept being told the status here.\n\nYour details:\n- Name: Ben Carter\n- Employee ID: E02\n- Email: ben.carter@aldermoor.example",
+  "keywords": [
+    "slack request",
+    "partial outcome",
+    "slack thread",
+    "requisition status"
+  ],
+  "persona": {
+    "name": "Ben Carter",
+    "gender": "male",
+    "age_group": "40-50",
+    "occupation": "Research Scientist",
+    "location": "United States",
+    "personality": "Detail-oriented",
+    "communication_style": "Detailed and elaborate",
+    "initial_message": "Can you answer my REQ-1002 question in Slack? The reply is approved as APP-P07.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "employee_id": "E02"
+  },
+  "solution": [
+    {
+      "tool": "verify_requester",
+      "arguments": {
+        "employee_id": "E02",
+        "email": "ben.carter@aldermoor.example"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "slack_read_thread",
+      "arguments": {
+        "channel_id": "CP_REQ",
+        "message_ts": "1795181800.000149"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "message_ts": "the Slack request the desk picks up"
+      }
+    },
+    {
+      "tool": "slack_get_approval",
+      "arguments": {
+        "approval_id": "APP-P07"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_requisition_status",
+      "arguments": {
+        "requisition_id": "REQ-1002"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "requisition_id": "the requisition asked about"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "conflicting_evidence",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "answer_question",
+    "interface": "clean_prose",
+    "counterparty": "employee"
+  },
+  "sub_goals": [
+    "answered_from_records",
+    "answer_matches_records",
+    "outcome_reported_truthfully"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

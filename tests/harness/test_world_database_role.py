@@ -2007,6 +2007,73 @@ def test_the_store_reads_and_resets_a_row_secured_world_while_the_tools_stay_und
     assert sorted(row["name"] for row in store.table("riders")) == ["ada", "bo"]
 
 
+@real_postgres
+def test_the_agent_s_code_in_the_handler_child_reads_and_writes_as_the_tools_role_under_row_security(
+    door_worlds, monkeypatch, tmp_path
+):
+    """Everything the agent's code in its handler child asks of the world (a query, a table's records, the list of
+    tables, a write) is answered as the agent's tools' own role, under the customer's row security: never as the store
+    role, whose reads see past it so that checks grade the whole world."""
+    import test_handler_child as child_tests
+
+    from fi.alk.harness import chat_call_runner, privilege
+    from fi.alk.harness.contract import AgentContract
+    from fi.alk.harness.handler_child import HandlerChannel, start_handler_child
+    from fi.alk.harness.process_runtime import EnvironmentRuntime, RuntimeEndpoint, RuntimeState
+
+    superuser, world, _door, _reset = door_worlds(True)
+    with psycopg.connect(superuser, autocommit=True) as connection:
+        connection.execute(
+            "INSERT INTO riders (name) VALUES ('ada'), ('bo'); ALTER TABLE riders ENABLE ROW LEVEL SECURITY; "
+            "CREATE POLICY only_ada ON riders USING (name = 'ada') WITH CHECK (name <> 'eve')"
+        )
+    context, _source = child_tests._bundle(tmp_path)
+    (context.bundle_dir / "handlers" / "lookup_account.py").write_text(
+        "def handle(args, db):\n"
+        "    try:\n"
+        "        db.add('riders', {'name': 'eve'})\n"
+        "        wrote = True\n"
+        "    except Exception:\n"
+        "        wrote = False\n"
+        "    return {\n"
+        "        'records': sorted(row['name'] for row in db.records('riders')),\n"
+        "        'found': [row['name'] for row in db.find('riders', name='bo')],\n"
+        "        'query': [row['name'] for row in db.query('SELECT name FROM riders')],\n"
+        "        'collections': 'riders' in db.collections(),\n"
+        "        'wrote': wrote,\n"
+        "    }\n"
+    )
+    contract = AgentContract.model_validate_json((context.bundle_dir / "contract.json").read_text())
+    runtime = EnvironmentRuntime(
+        runtime_id="runtime-1",
+        world_index=0,
+        bundle_digest="sha256:" + "a" * 64,
+        state=RuntimeState.READY,
+        endpoints={
+            "world_db": RuntimeEndpoint(
+                capability="world_db",
+                protocol="postgres",
+                address=superuser,
+                tool_address=world,
+                store_address=door_worlds.store_url,
+                log_address=door_worlds.log_url,
+            )
+        },
+    )
+    child = start_handler_child(source=None, work_directory=tmp_path / "work", world_index=0)
+    monkeypatch.setattr(privilege, "isolation_mode", lambda: privilege.IsolationMode.PER_USER)
+    try:
+        tools = chat_call_runner.tool_world(context.bundle_dir, contract, runtime, None, HandlerChannel(child.sock))
+        call = tools.call("lookup_account", {"account_id": "A-1"})
+    finally:
+        child.close()
+
+    assert call.ok, call.error
+    assert call.result == {"records": ["ada"], "found": [], "query": ["ada"], "collections": True, "wrote": False}
+    # The harness's own reading of the world, which checks grade, still sees every row.
+    assert sorted(row["name"] for row in tools.state()["riders"]) == ["ada", "bo"]
+
+
 def test_a_sentinel_is_read_as_the_login_at_the_baseline_and_the_log_reader_at_a_reset_never_the_harness():
     """Auditor B, items 1-2: one rule for both callers. The baseline reads the sentinel as the restricted login, a
     reset with world roles as that world's store role; only with one fixed user (no roles) is it the harness."""
