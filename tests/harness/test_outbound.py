@@ -103,6 +103,7 @@ from fi.alk.harness.outbound import (
     load_capabilities,
     priority_class,
     redact_outbound_text,
+    sanitize_rejected_event_record,
     sha256_digest,
     enforce_event_payload_cap,
     truncate_heartbeat_payload,
@@ -4294,3 +4295,74 @@ def test_enforce_event_payload_cap_preserves_hard_rejection_for_unbounded_types(
     }
     unchanged = enforce_event_payload_cap(OutboundEventType.BASELINE_FROZEN, oversized)
     assert unchanged == oversized
+
+
+def test_sanitize_rejected_event_record_redacts_call_monitor_listen_url() -> None:
+    listen_url = "wss://monitor.vapi.ai/listen/secret-bearer-token"
+    record = _event(
+        OutboundEventType.CALL_MONITOR,
+        HarnessStage.RUNNING,
+        {
+            "scenario_key": "s1",
+            "provider": "vapi",
+            "listen_url": listen_url,
+            "expires_at": "2026-08-25T11:14:03.412Z",
+        },
+    )
+    raw_bytes = canonical_bytes({**record, "sequence": 1})
+    sanitized_bytes, extracted_secrets = sanitize_rejected_event_record(raw_bytes)
+    assert extracted_secrets == (listen_url,)
+    assert listen_url.encode("utf-8") not in sanitized_bytes
+    decoded = json.loads(sanitized_bytes.decode("utf-8"))
+    assert decoded["payload"] == {
+        "scenario_key": "s1",
+        "provider": "vapi",
+        "expires_at": "2026-08-25T11:14:03.412Z",
+        "redacted": True,
+    }
+
+
+def test_sanitize_rejected_event_record_leaves_non_call_monitor_events_unchanged() -> None:
+    record = _event(
+        OutboundEventType.HEARTBEAT,
+        HarnessStage.RUNNING,
+        {"active": ["s1"], "queued": 2},
+    )
+    raw_bytes = canonical_bytes({**record, "sequence": 1})
+    sanitized_bytes, extracted_secrets = sanitize_rejected_event_record(raw_bytes)
+    assert sanitized_bytes == raw_bytes
+    assert extracted_secrets == ()
+
+
+def test_events_client_flush_bounds_transport_timeout_by_deadline(tmp_path: Path) -> None:
+    spool = OutboundSpool(tmp_path, "events", sequenced=True)
+    _spooled_log_event(spool, "event_timeout")
+    recorded_timeouts: list[float] = []
+    platform = _platform()
+    original_request = platform.request
+
+    def recording_request(
+        method: str,
+        url: str,
+        *,
+        headers: dict[str, str],
+        json_body: dict[str, Any] | None = None,
+        data: Any = None,
+        timeout: float = 30.0,
+    ) -> TransportResponse:
+        recorded_timeouts.append(timeout)
+        return original_request(
+            method, url, headers=headers, json_body=json_body, data=data, timeout=timeout
+        )
+
+    platform.request = recording_request  # type: ignore[method-assign]
+    client = EventsClient(
+        _capabilities(),
+        spool,
+        platform,
+        sleep=lambda _seconds: None,
+        now=lambda: 100.0,
+    )
+    result = client.flush(deadline=101.75)
+    assert result.error is None
+    assert recorded_timeouts == [pytest.approx(1.75)]

@@ -661,6 +661,20 @@ IMMEDIATE_FLUSH_EVENT_TYPES: frozenset[OutboundEventType] = frozenset(
     }
 )
 
+BEST_EFFORT_V14_EVENT_TYPES: frozenset[OutboundEventType] = frozenset(
+    {
+        OutboundEventType.HEARTBEAT,
+        OutboundEventType.SCENARIO_TURN,
+        OutboundEventType.SCENARIO_GRADING,
+        OutboundEventType.PROVIDER_PAUSED,
+        OutboundEventType.PROVIDER_RESUMED,
+        OutboundEventType.CALL_MONITOR,
+    }
+)
+_BEST_EFFORT_V14_TYPE_VALUES: frozenset[str] = frozenset(
+    event_type.value for event_type in BEST_EFFORT_V14_EVENT_TYPES
+)
+
 
 class StageChangedPayload(BaseModel):
     """No `populate_by_name` -- the wire key is `from` (a Python keyword, hence the `from_stage`
@@ -1119,6 +1133,35 @@ def enforce_event_payload_cap(
             bounded, max_payload_bytes=max_payload_bytes
         )
     return bounded
+
+
+def sanitize_rejected_event_record(body: bytes) -> tuple[bytes, tuple[str, ...]]:
+    """Strip capability URLs from rejected event records before persisting or uploading
+    them as `log` artifacts. Returns `(sanitized_bytes, extracted_secrets)` so callers
+    can also scrub any rejection message that echoed the capability URL."""
+    try:
+        decoded = json.loads(body.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return body, ()
+    if not isinstance(decoded, dict):
+        return body, ()
+    if decoded.get("type") != OutboundEventType.CALL_MONITOR.value:
+        return body, ()
+    payload = decoded.get("payload")
+    if not isinstance(payload, dict) or "listen_url" not in payload:
+        return body, ()
+    raw_listen_url = payload.get("listen_url")
+    secrets = (
+        (raw_listen_url,)
+        if isinstance(raw_listen_url, str) and raw_listen_url
+        else ()
+    )
+    redacted_payload = {
+        key: value for key, value in payload.items() if key != "listen_url"
+    }
+    redacted_payload["redacted"] = True
+    sanitized_record = {**decoded, "payload": redacted_payload}
+    return canonical_bytes(sanitized_record), secrets
 
 
 class TerminalFailure(BaseModel):
@@ -2668,6 +2711,7 @@ class EventsClient:
         retry_policy: RetryPolicy | None = None,
         sleep: Callable[[float], None] = time.sleep,
         rng: Callable[[], float] = random.random,
+        now: Callable[[], float] = time.monotonic,
         batch_size: int = EVENTS_MAX_BATCH,
         channel_state: ChannelState | None = None,
     ) -> None:
@@ -2677,6 +2721,7 @@ class EventsClient:
         self._retry_policy = retry_policy or RetryPolicy()
         self._sleep = sleep
         self._rng = rng
+        self._now = now
         self._batch_size = max(1, min(batch_size, EVENTS_MAX_BATCH))
         self._channel_state = channel_state or ChannelState()
 
@@ -2708,6 +2753,8 @@ class EventsClient:
 
         response: TransportResponse | None = None
         error: ChannelError | None = None
+        dropped_v14_records: list[SpooledRecord] = []
+        dropped_v14_rejected: list[dict[str, Any]] = []
         while True:
             body_bytes = _encode_events_batch(batch)
             headers = {
@@ -2716,11 +2763,17 @@ class EventsClient:
             }
 
             def perform(_attempt: int) -> TransportResponse:
+                request_kwargs: dict[str, Any] = {
+                    "headers": headers,
+                    "data": body_bytes,
+                }
+                if deadline is not None:
+                    remaining = deadline - self._now()
+                    request_kwargs["timeout"] = min(30.0, max(0.001, remaining))
                 return self._transport.request(
                     "POST",
                     self._capabilities.endpoints.events,
-                    headers=headers,
-                    data=body_bytes,
+                    **request_kwargs,
                 )
 
             try:
@@ -2729,6 +2782,7 @@ class EventsClient:
                     retry_policy=self._retry_policy,
                     sleep=self._sleep,
                     rng=self._rng,
+                    now=self._now,
                     deadline=deadline,
                 )
             except (HostedFencedError, HostedChannelFailedError) as exc:
@@ -2746,11 +2800,76 @@ class EventsClient:
                 )
                 batch = batch[: len(batch) // 2]
                 continue
+            # Older platforms that validate a whole batch with a strict v1.3 schema return
+            # HTTP 400/422 whenever a v1.4 live-view event is present. Drop only the best-effort
+            # v1.4 records from the batch/spool so critical legacy events (e.g. `terminal`) are
+            # never stranded behind an unsupported v1.4 event.
+            if (
+                error is not None
+                and error.outcome is ChannelOutcome.PERMANENT_ITEM
+                and error.status_code in (400, 422)
+            ):
+                v14_records: list[SpooledRecord] = []
+                remaining_records: list[SpooledRecord] = []
+                for record in batch:
+                    decoded_type: Any = None
+                    decoded_event_id: Any = None
+                    try:
+                        decoded = record.decode()
+                        if isinstance(decoded, dict):
+                            decoded_type = decoded.get("type")
+                            decoded_event_id = decoded.get("event_id")
+                    except ValueError:
+                        pass
+                    if decoded_type in _BEST_EFFORT_V14_TYPE_VALUES:
+                        v14_records.append(record)
+                        dropped_v14_rejected.append(
+                            {
+                                "event_id": decoded_event_id,
+                                "sequence": record.sequence,
+                                "code": error.code,
+                                "message": error.message,
+                            }
+                        )
+                    else:
+                        remaining_records.append(record)
+                if v14_records:
+                    v14_sequences = {
+                        record.sequence
+                        for record in v14_records
+                        if record.sequence is not None
+                    }
+                    self._spool.drop_many(v14_sequences)
+                    dropped_v14_records.extend(v14_records)
+                    if remaining_records:
+                        batch = remaining_records
+                        continue
+                    target_watermark = self._spool.watermark()
+                    all_dropped_v14_sequences = {
+                        record.sequence
+                        for record in dropped_v14_records
+                        if record.sequence is not None
+                    }
+                    while (target_watermark + 1) in all_dropped_v14_sequences:
+                        target_watermark += 1
+                    if target_watermark > self._spool.watermark():
+                        self._spool.advance_watermark(target_watermark)
+                    return EventsFlushResult(
+                        delivered_count=0,
+                        acked_through_sequence=self._spool.watermark(),
+                        rejected=dropped_v14_rejected,
+                        error=None,
+                        dropped_records=dropped_v14_records,
+                    )
             break
 
         if error is not None or response is None:
             return EventsFlushResult(
-                delivered_count=0, acked_through_sequence=None, rejected=[], error=error
+                delivered_count=0,
+                acked_through_sequence=None,
+                rejected=dropped_v14_rejected,
+                error=error,
+                dropped_records=dropped_v14_records,
             )
 
         # N2/N3: the ack body is untrusted platform input, defensively parsed -- a wrong type or a
@@ -2848,11 +2967,23 @@ class EventsClient:
             return EventsFlushResult(
                 delivered_count=0,
                 acked_through_sequence=self._spool.watermark(),
-                rejected=[],
+                rejected=dropped_v14_rejected,
                 error=None,
                 ack_out_of_range=True,
-                dropped_records=dropped_records,
+                dropped_records=[*dropped_v14_records, *dropped_records],
             )
+
+        final_acked = acked_through
+        if dropped_v14_records:
+            dropped_v14_sequences = {
+                record.sequence
+                for record in dropped_v14_records
+                if record.sequence is not None
+            }
+            while (final_acked + 1) in dropped_v14_sequences:
+                final_acked += 1
+            if final_acked > acked_through:
+                self._spool.advance_watermark(final_acked)
 
         delivered_count = sum(
             1
@@ -2863,10 +2994,10 @@ class EventsClient:
         )
         return EventsFlushResult(
             delivered_count=delivered_count,
-            acked_through_sequence=acked_through,
-            rejected=valid_rejected,
+            acked_through_sequence=final_acked,
+            rejected=[*dropped_v14_rejected, *valid_rejected],
             error=None,
-            dropped_records=dropped_records,
+            dropped_records=[*dropped_v14_records, *dropped_records],
         )
 
 
@@ -3693,6 +3824,7 @@ __all__ = [
     "EVENT_SCHEMA_VERSION",
     "FLUSH_WINDOW_SECONDS",
     "HEARTBEAT_MAX_ACTIVE_ITEMS",
+    "BEST_EFFORT_V14_EVENT_TYPES",
     "IMMEDIATE_FLUSH_EVENT_TYPES",
     "MANIFEST_SCHEMA_VERSION",
     "RESULT_SCHEMA_VERSION",
@@ -3780,6 +3912,7 @@ __all__ = [
     "load_capabilities",
     "priority_class",
     "redact_outbound_text",
+    "sanitize_rejected_event_record",
     "enforce_event_payload_cap",
     "sha256_digest",
     "truncate_heartbeat_payload",

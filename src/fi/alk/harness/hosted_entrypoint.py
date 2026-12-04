@@ -1242,10 +1242,11 @@ class OutboundAdapter:
         channel_state: ob.ChannelState,
         extra_secret_values: tuple[str, ...] = (),
         clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+        monotonic_clock: Callable[[], float] = time.monotonic,
         flush_window_seconds: float = ob.FLUSH_WINDOW_SECONDS,
         heartbeat_interval_seconds: float | None = ob.DEFAULT_HEARTBEAT_INTERVAL_SECONDS,
         flush_interval_seconds: float | None = ob.DEFAULT_EVENT_FLUSH_INTERVAL_SECONDS,
-        wait_for_tick: Callable[[asyncio.Event, float], Awaitable[bool]] | None = None,
+        wait_for_tick: Callable[[asyncio.Event, float, asyncio.Event | None], Awaitable[bool]] | None = None,
     ) -> None:
         self._capabilities = capabilities
         self._spool = events_spool
@@ -1310,6 +1311,7 @@ class OutboundAdapter:
         # concurrent scenarios at W>1 racing the same remaining budget could otherwise both pass
         # the check against a snapshot neither has updated yet.
         self._artifact_budget_lock = asyncio.Lock()
+        self._monotonic_clock = monotonic_clock
         self._heartbeat_interval_seconds = heartbeat_interval_seconds
         self._flush_interval_seconds = flush_interval_seconds
         self._wait_for_tick_fn = wait_for_tick
@@ -1317,12 +1319,15 @@ class OutboundAdapter:
         self._sync_flush_lock = Lock()
         self._flush_lock = asyncio.Lock()
         self._stop_event: asyncio.Event | None = None
+        self._flush_requested: asyncio.Event | None = None
+        self._has_periodic_flush_loop = False
         self._background_tasks: list[asyncio.Task[None]] = []
         self._active_scenarios: set[str] = set()
         self._completed_scenarios: set[str] = set()
         self._seen_started_scenarios: set[str] = set()
         self._queued_scenarios: set[str] | None = None
         self._planned_scenario_count = 0
+        self._redacted_capability_urls: set[str] = set()
 
     def _persist_offline_json(self, relative_path: Path, value: object) -> None:
         """Mirror outbound records for control-plane recovery when HTTPS is unavailable.
@@ -1428,7 +1433,7 @@ class OutboundAdapter:
 
     def arm_flush_window(self) -> None:
         if self._flush_window_start is None:
-            self._flush_window_start = time.monotonic()
+            self._flush_window_start = self._monotonic_clock()
 
     def deadline(self) -> float | None:
         if self._flush_window_start is None:
@@ -1504,20 +1509,85 @@ class OutboundAdapter:
             or (self._stop_event is not None and self._stop_event.is_set())
         )
 
-    async def _wait_for_tick(self, interval: float) -> bool:
-        assert self._stop_event is not None
+    async def _wait_for_delay(
+        self,
+        stop_event: asyncio.Event,
+        delay: float,
+        wake_event: asyncio.Event | None = None,
+    ) -> bool:
         if self._wait_for_tick_fn is not None:
-            return await self._wait_for_tick_fn(self._stop_event, interval)
-        try:
-            await asyncio.wait_for(self._stop_event.wait(), timeout=interval)
+            return await self._wait_for_tick_fn(stop_event, delay, wake_event)
+        if stop_event.is_set():
             return True
-        except asyncio.TimeoutError:
+        if wake_event is not None and wake_event.is_set():
             return False
+        if delay <= 0:
+            return False
+        if wake_event is None:
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=delay)
+                return True
+            except asyncio.TimeoutError:
+                return False
+        stop_task = asyncio.create_task(stop_event.wait())
+        wake_task = asyncio.create_task(wake_event.wait())
+        try:
+            await asyncio.wait(
+                (stop_task, wake_task),
+                timeout=delay,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            return stop_event.is_set()
+        finally:
+            for task in (stop_task, wake_task):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(stop_task, wake_task, return_exceptions=True)
+
+    async def _acquire_flush_lock(self, deadline: float | None) -> bool:
+        if deadline is None:
+            await self._flush_lock.acquire()
+            return True
+        remaining = deadline - self._monotonic_clock()
+        if remaining <= 0:
+            return False
+        if not self._flush_lock.locked():
+            await self._flush_lock.acquire()
+            return True
+        acquire_task = asyncio.create_task(self._flush_lock.acquire())
+        wait_stop = asyncio.Event()
+        timer_task = asyncio.create_task(self._wait_for_delay(wait_stop, remaining))
+        acquired = False
+        try:
+            done, _pending = await asyncio.wait(
+                (acquire_task, timer_task),
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if acquire_task in done and not acquire_task.cancelled():
+                acquire_task.result()
+                acquired = True
+                return True
+            return False
+        finally:
+            wait_stop.set()
+            for task in (acquire_task, timer_task):
+                if not task.done():
+                    task.cancel()
+            results = await asyncio.gather(
+                acquire_task, timer_task, return_exceptions=True
+            )
+            if not acquired and results[0] is True:
+                self._flush_lock.release()
 
     def start_background_loops(self) -> None:
         if self._background_tasks:
             return
         self._stop_event = asyncio.Event()
+        self._flush_requested = asyncio.Event()
+        self._has_periodic_flush_loop = (
+            self._flush_interval_seconds is not None
+            and self._flush_interval_seconds > 0
+        )
         if (
             self._heartbeat_interval_seconds is not None
             and self._heartbeat_interval_seconds > 0
@@ -1528,10 +1598,7 @@ class OutboundAdapter:
                     name="alk-outbound-heartbeat",
                 )
             )
-        if (
-            self._flush_interval_seconds is not None
-            and self._flush_interval_seconds > 0
-        ):
+        if self._has_periodic_flush_loop:
             self._background_tasks.append(
                 asyncio.create_task(
                     self._periodic_flush_loop(),
@@ -1542,6 +1609,7 @@ class OutboundAdapter:
     async def stop_background_loops(self, *, grace_seconds: float = 2.0) -> None:
         tasks = list(self._background_tasks)
         self._background_tasks.clear()
+        self._has_periodic_flush_loop = False
         if self._stop_event is not None:
             self._stop_event.set()
         if not tasks:
@@ -1561,8 +1629,8 @@ class OutboundAdapter:
                         exc,
                     )
 
-    def _tick_deadline(self, interval: float) -> float:
-        tick_deadline = time.monotonic() + max(interval, 1.0)
+    def _tick_deadline(self, budget_seconds: float) -> float:
+        tick_deadline = self._monotonic_clock() + max(budget_seconds, 0.05)
         flush_window_deadline = self.deadline()
         if flush_window_deadline is not None:
             return min(tick_deadline, flush_window_deadline)
@@ -1570,13 +1638,38 @@ class OutboundAdapter:
 
     async def _heartbeat_loop(self) -> None:
         assert self._heartbeat_interval_seconds is not None
+        assert self._stop_event is not None
         interval = self._heartbeat_interval_seconds
+        next_tick = self._monotonic_clock() + interval
         while not self._should_stop_loops():
-            stopped = await self._wait_for_tick(interval)
-            if stopped or self._should_stop_loops():
-                break
+            delay = max(0.0, next_tick - self._monotonic_clock())
+            if delay > 0:
+                stopped = await self._wait_for_delay(self._stop_event, delay)
+                if stopped or self._should_stop_loops():
+                    break
+            now = self._monotonic_clock()
+            if now < next_tick:
+                continue
+            while next_tick <= now:
+                next_tick += interval
             try:
-                await self.heartbeat(deadline=self._tick_deadline(interval))
+                if self._has_periodic_flush_loop and self._flush_requested is not None:
+                    # Decouple heartbeat emission from slow HTTP delivery: spool on exact
+                    # monotonic cadence and wake the periodic flusher immediately.
+                    active, queued = self.heartbeat_snapshot()
+                    sequence = await self._aemit_event(
+                        stage=None,
+                        type_=ob.OutboundEventType.HEARTBEAT,
+                        payload={"active": active, "queued": queued},
+                    )
+                    if sequence is not None:
+                        self._flush_requested.set()
+                else:
+                    flush_deadline = next_tick
+                    window_deadline = self.deadline()
+                    if window_deadline is not None:
+                        flush_deadline = min(flush_deadline, window_deadline)
+                    await self.heartbeat(deadline=flush_deadline)
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -1584,11 +1677,32 @@ class OutboundAdapter:
 
     async def _periodic_flush_loop(self) -> None:
         assert self._flush_interval_seconds is not None
+        assert self._stop_event is not None
+        assert self._flush_requested is not None
         interval = self._flush_interval_seconds
+        next_tick = self._monotonic_clock() + interval
         while not self._should_stop_loops():
-            stopped = await self._wait_for_tick(interval)
-            if stopped or self._should_stop_loops():
-                break
+            woke_by_request = self._flush_requested.is_set()
+            if woke_by_request:
+                self._flush_requested.clear()
+            else:
+                delay = max(0.0, next_tick - self._monotonic_clock())
+                if delay > 0:
+                    stopped = await self._wait_for_delay(
+                        self._stop_event, delay, wake_event=self._flush_requested
+                    )
+                    if stopped or self._should_stop_loops():
+                        break
+                woke_by_request = self._flush_requested.is_set()
+                if woke_by_request:
+                    self._flush_requested.clear()
+            now = self._monotonic_clock()
+            due_by_timer = now >= next_tick
+            if due_by_timer:
+                while next_tick <= now:
+                    next_tick += interval
+            if not woke_by_request and not due_by_timer:
+                continue
             try:
                 await self._flush_pending_once(deadline=self._tick_deadline(interval))
             except asyncio.CancelledError:
@@ -1596,18 +1710,27 @@ class OutboundAdapter:
             except Exception:
                 logger.warning("outbound periodic flush tick failed", exc_info=True)
 
-    async def _flush_pending_once(self, *, deadline: float | None = None) -> None:
-        target_sequence = self._spool.next_sequence - 1
-        effective_deadline = self.deadline() if deadline is None else deadline
-        while not self._should_stop_loops():
+    async def _flush_through_sequence(
+        self, target_sequence: int, *, deadline: float | None = None
+    ) -> None:
+        while not self.is_fenced and self._channel_failed_error is None:
             before = self._spool.watermark()
             if before >= target_sequence or not self._spool.pending_since_watermark():
                 break
-            await self.aflush_events(deadline=effective_deadline)
-            if self._should_stop_loops() or self._spool.watermark() == before:
+            if deadline is not None and self._monotonic_clock() >= deadline:
                 break
-            if effective_deadline is not None and time.monotonic() >= effective_deadline:
+            await self.aflush_events(deadline=deadline)
+            if self.is_fenced or self._channel_failed_error is not None:
                 break
+            if self._spool.watermark() == before:
+                break
+
+    async def _flush_pending_once(self, *, deadline: float | None = None) -> None:
+        target_sequence = self._spool.next_sequence - 1
+        effective_deadline = self.deadline() if deadline is None else deadline
+        if target_sequence <= self._spool.watermark():
+            return
+        await self._flush_through_sequence(target_sequence, deadline=effective_deadline)
 
     def _emit_event(
         self,
@@ -1615,10 +1738,10 @@ class OutboundAdapter:
         stage: HarnessStage | None,
         type_: ob.OutboundEventType,
         payload: dict[str, Any],
-    ) -> None:
+    ) -> int | None:
         with self._emit_lock:
             if self.is_fenced:
-                return  # "stop emitting" -- no event of any type once fenced.
+                return None  # "stop emitting" -- no event of any type once fenced.
             resolved_stage = self._current_stage if stage is None else stage
             if self._terminal_emitted:
                 # `_bounded_close()` runs after the terminal is spooled -- an in-flight reconcile
@@ -1633,7 +1756,7 @@ class OutboundAdapter:
                     type_.value,
                     resolved_stage.value,
                 )
-                return
+                return None
             event_id = f"event_{uuid.uuid4().hex}"
             record = self._event_builder(
                 event_id=event_id,
@@ -1642,12 +1765,17 @@ class OutboundAdapter:
                 type=type_,
                 payload=payload,
             )
+            if type_ is ob.OutboundEventType.CALL_MONITOR:
+                raw_listen_url = payload.get("listen_url")
+                if isinstance(raw_listen_url, str) and raw_listen_url:
+                    self._redacted_capability_urls.add(raw_listen_url)
             spooled = self._spool.append(record)
             if type_ is ob.OutboundEventType.TERMINAL:
                 self._terminal_sequence = spooled.sequence
                 self._terminal_emitted = True
             if stage is not None:
                 self._current_stage = stage
+            return spooled.sequence
 
     async def _aemit_event(
         self,
@@ -1655,10 +1783,10 @@ class OutboundAdapter:
         stage: HarnessStage | None,
         type_: ob.OutboundEventType,
         payload: dict[str, Any],
-    ) -> None:
+    ) -> int | None:
         # the spool append fsyncs the file AND its directory -- routed off the event loop so
         # it never stalls every other concurrently-running scenario at W>1.
-        await asyncio.to_thread(
+        return await asyncio.to_thread(
             self._emit_event, stage=stage, type_=type_, payload=payload
         )
 
@@ -1671,12 +1799,12 @@ class OutboundAdapter:
         flush: bool | None = None,
         deadline: float | None = None,
     ) -> None:
-        await self._aemit_event(stage=stage, type_=type_, payload=payload)
+        sequence = await self._aemit_event(stage=stage, type_=type_, payload=payload)
         should_flush = (
             flush if flush is not None else type_ in ob.IMMEDIATE_FLUSH_EVENT_TYPES
         )
-        if should_flush:
-            await self.aflush_events(deadline=deadline)
+        if sequence is not None and should_flush:
+            await self._flush_through_sequence(sequence, deadline=deadline)
 
     async def heartbeat(self, *, deadline: float | None = None) -> None:
         if self._should_stop_loops():
@@ -1718,23 +1846,48 @@ class OutboundAdapter:
     def flush_events(
         self, *, deadline: float | None = None
     ) -> ob.EventsFlushResult | None:
-        with self._sync_flush_lock:
+        if deadline is None:
+            acquired = self._sync_flush_lock.acquire()
+        else:
+            remaining = deadline - self._monotonic_clock()
+            if remaining <= 0:
+                return None
+            acquired = self._sync_flush_lock.acquire(timeout=remaining)
+        if not acquired:
+            return None
+        try:
+            if deadline is not None and self._monotonic_clock() >= deadline:
+                return None
             return self._guarded(lambda: self._events.flush(deadline=deadline))
+        finally:
+            self._sync_flush_lock.release()
 
     async def aflush_events(self, *, deadline: float | None = None) -> None:
-        async with self._flush_lock:
+        if not await self._acquire_flush_lock(deadline):
+            return
+        try:
             result = await asyncio.to_thread(self.flush_events, deadline=deadline)
+        finally:
+            self._flush_lock.release()
+        if self._should_stop_loops() and self._stop_event is not None:
+            self._stop_event.set()
         # a rejected event's own payload never reaches the platform any other way -- surface
         # it via a `log` event (error) and keep the bytes recoverable as a `log`-kind artifact,
         # keyed off `dropped_records` (captured before the spool physically drops them).
         if result is None:
             return
         if result.error is not None:
+            error_message = result.error.message
+            for secret in tuple(self._redacted_capability_urls):
+                error_message = error_message.replace(secret, "[REDACTED]")
             logger.warning(
                 "outbound events flush failed: code=%s status=%s message=%s",
                 result.error.code,
                 result.error.status_code,
-                result.error.message,
+                ob.redact_outbound_text(
+                    error_message,
+                    self._extra_secret_values + tuple(self._redacted_capability_urls),
+                ),
             )
             return
         if not result.rejected:
@@ -1751,16 +1904,29 @@ class OutboundAdapter:
         }
         for entry in result.rejected:
             sequence = entry.get("sequence")
+            record = dropped_by_sequence.get(sequence)
+            sanitized_body: bytes | None = None
+            redacted_secrets: tuple[str, ...] = ()
+            if record is not None:
+                sanitized_body, redacted_secrets = ob.sanitize_rejected_event_record(
+                    record.body
+                )
+            rejection_message = (
+                f"event sequence={sequence} rejected by the platform: "
+                f"{entry.get('code', 'unknown')}: {entry.get('message', '')}"
+            )
+            all_redacted = redacted_secrets + tuple(self._redacted_capability_urls)
+            for secret in all_redacted:
+                rejection_message = rejection_message.replace(secret, "[REDACTED]")
+            rejection_message = ob.redact_outbound_text(
+                rejection_message, self._extra_secret_values + all_redacted
+            )
             await self.log(
                 level="error",
-                message=(
-                    f"event sequence={sequence} rejected by the platform: "
-                    f"{entry.get('code', 'unknown')}: {entry.get('message', '')}"
-                ),
+                message=rejection_message,
             )
-            record = dropped_by_sequence.get(sequence)
-            if record is not None:
-                await self.upload_artifact(record.body, kind=ob.ArtifactKind.LOG)
+            if sanitized_body is not None:
+                await self.upload_artifact(sanitized_body, kind=ob.ArtifactKind.LOG)
 
     # -- OutboundPort (hosted_scheduler.py) ----------------------------------------------------
 
@@ -1771,7 +1937,7 @@ class OutboundAdapter:
         self._seen_started_scenarios.add(scenario_key)
         if self._queued_scenarios is not None:
             self._queued_scenarios.discard(scenario_key)
-        await self._aemit_event(
+        sequence = await self._aemit_event(
             stage=HarnessStage.RUNNING,
             type_=ob.OutboundEventType.SCENARIO_STARTED,
             payload={
@@ -1782,16 +1948,18 @@ class OutboundAdapter:
         )
         # Sent as the call starts, not with its receipt: the platform shows the call under way, and a stop's seal
         # wait knows it is in flight.
-        await self.aflush_events()
+        if sequence is not None:
+            await self._flush_through_sequence(sequence)
 
     async def call_connected(self, *, scenario_key: str, provider_call_id: str) -> None:
-        await self._aemit_event(
+        sequence = await self._aemit_event(
             stage=HarnessStage.RUNNING,
             type_=ob.OutboundEventType.CALL_CONNECTED,
             payload={"scenario_key": scenario_key, "provider_call_id": provider_call_id},
         )
         # Sent while the call is live: a stop checks this call with its provider by id.
-        await self.aflush_events()
+        if sequence is not None:
+            await self._flush_through_sequence(sequence)
 
     async def scenario_retried(
         self, *, scenario_key: str, from_world: int, to_world: int, cause: str = ""
@@ -2270,7 +2438,7 @@ class OutboundAdapter:
             if self.is_fenced or not self._spool.pending_since_watermark():
                 break
             if self._spool.watermark() == before or (
-                deadline is not None and time.monotonic() >= deadline
+                deadline is not None and self._monotonic_clock() >= deadline
             ):
                 break
         return self.is_fenced
@@ -2295,7 +2463,7 @@ class OutboundAdapter:
             if self.is_fenced or not self._spool.pending_since_watermark():
                 break
             if self._spool.watermark() == before or (
-                deadline is not None and time.monotonic() >= deadline
+                deadline is not None and self._monotonic_clock() >= deadline
             ):
                 break
         await self.push_manifest(complete=complete, deadline=deadline)
@@ -2492,13 +2660,14 @@ class HostedEntrypointDeps:
     )
     retry_policy: Callable[[], ob.RetryPolicy] = field(default=lambda: ob.RetryPolicy())
     clock: Callable[[], datetime] = field(default=lambda: datetime.now(timezone.utc))
+    monotonic_clock: Callable[[], float] = field(default=lambda: time.monotonic())
     cancel_path: Path = field(default_factory=lambda: Path(CANCEL_SIGNAL_PATH))
     secrets_path: Path = field(default_factory=lambda: SECRETS_PATH)
     simulator_secrets_path: Path = field(default_factory=lambda: SIMULATOR_SECRETS_PATH)
     flush_window_seconds: float = ob.FLUSH_WINDOW_SECONDS
     heartbeat_interval_seconds: float | None = ob.DEFAULT_HEARTBEAT_INTERVAL_SECONDS
     flush_interval_seconds: float | None = ob.DEFAULT_EVENT_FLUSH_INTERVAL_SECONDS
-    wait_for_tick: Callable[[asyncio.Event, float], Awaitable[bool]] | None = None
+    wait_for_tick: Callable[[asyncio.Event, float, asyncio.Event | None], Awaitable[bool]] | None = None
     install_sigterm_handler: Callable[[CancelState], Callable[[], None]] = field(
         default=default_install_sigterm_handler
     )
@@ -2648,6 +2817,7 @@ async def run_job(
         events_spool,
         transport,
         retry_policy=retry_policy,
+        now=deps.monotonic_clock,
         channel_state=channel_state,
     )
     results_client = ob.ResultsClient(
@@ -2688,6 +2858,7 @@ async def run_job(
         channel_state=channel_state,
         extra_secret_values=declared_secret_values,
         clock=deps.clock,
+        monotonic_clock=deps.monotonic_clock,
         flush_window_seconds=deps.flush_window_seconds,
         heartbeat_interval_seconds=deps.heartbeat_interval_seconds,
         flush_interval_seconds=deps.flush_interval_seconds,
