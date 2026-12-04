@@ -46,6 +46,7 @@ from fi.alk.harness.tool_trace_stream import (
     CompositeToolTraceTailer,
     DbToolTraceTailer,
     FileToolTraceTailer,
+    LiveTraceEvent,
     TraceSource,
     VoiceTurnTraceCoordinator,
 )
@@ -1748,3 +1749,541 @@ def test_voice_coordinator_suppresses_stale_or_duplicate_room_tool_after_live_po
         assert emitted[2]["text"] == "Anything else I can help with?"
 
     asyncio.run(_run())
+
+
+def test_merge_tool_calls_preserves_distinct_explicit_ids_with_identical_args_and_dedups_unidentified() -> None:
+    """Two repeated identical tool calls with distinct explicit IDs (`call-a`, `call-b`) must
+    both be preserved across voice and chat merging; signature fallback applies only when at
+    least one observation lacks a reliable explicit ID."""
+    from fi.alk.harness.tool_trace_stream import merge_voice_turn_tool_calls
+
+    existing_explicit = [
+        {
+            "id": "call-a",
+            "name": "lookup_order",
+            "status": "ok",
+            "latency_ms": 12,
+            "args_preview": '{"order_id": "ORD-1"}',
+            "result_preview": '{"status": "open"}',
+        }
+    ]
+    trace_distinct = [
+        LiveTraceEvent(
+            call_id="call-b",
+            name="lookup_order",
+            status=ScenarioTurnToolCallStatus.OK,
+            latency_ms=15,
+            arguments={"order_id": "ORD-1"},
+            result={"status": "open"},
+            role=ScenarioTurnRole.AGENT,
+            participant="Coordinator",
+            explicit_id=True,
+        )
+    ]
+    merged, truncated = merge_voice_turn_tool_calls(
+        existing_explicit, trace_distinct, secret_values=()
+    )
+    assert not truncated
+    assert [entry["id"] for entry in merged] == ["call-a", "call-b"]
+
+    # Two identical explicit-ID trace calls with no prior calls both survive.
+    trace_two = [
+        LiveTraceEvent(
+            call_id="call-a",
+            name="lookup_order",
+            status=ScenarioTurnToolCallStatus.OK,
+            arguments={"order_id": "ORD-1"},
+            result={"status": "open"},
+            explicit_id=True,
+        ),
+        LiveTraceEvent(
+            call_id="call-b",
+            name="lookup_order",
+            status=ScenarioTurnToolCallStatus.OK,
+            arguments={"order_id": "ORD-1"},
+            result={"status": "open"},
+            explicit_id=True,
+        ),
+    ]
+    merged_two, _ = merge_voice_turn_tool_calls([], trace_two, secret_values=())
+    assert [entry["id"] for entry in merged_two] == ["call-a", "call-b"]
+
+    # Same explicit ID upgrades pending -> ok without duplicating.
+    merged_upgrade, _ = merge_voice_turn_tool_calls(
+        [
+            {
+                "id": "call-a",
+                "name": "lookup_order",
+                "status": "pending",
+                "args_preview": '{"order_id": "ORD-1"}',
+            }
+        ],
+        [
+            LiveTraceEvent(
+                call_id="call-a",
+                name="lookup_order",
+                status=ScenarioTurnToolCallStatus.OK,
+                latency_ms=42,
+                arguments={"order_id": "ORD-1"},
+                result={"status": "shipped"},
+                explicit_id=True,
+            )
+        ],
+        secret_values=(),
+    )
+    assert len(merged_upgrade) == 1
+    assert merged_upgrade[0]["id"] == "call-a"
+    assert merged_upgrade[0]["status"] == "ok"
+
+    # Signature fallback deduplicates an ID-less trace duplicate against an explicit existing call,
+    # while a second ID-less trace call is NOT collapsed against the first.
+    merged_unidentified, _ = merge_voice_turn_tool_calls(
+        existing_explicit,
+        [
+            LiveTraceEvent(
+                call_id="trace-1",
+                name="lookup_order",
+                status=ScenarioTurnToolCallStatus.OK,
+                arguments={"order_id": "ORD-1"},
+                result={"status": "open"},
+                explicit_id=False,
+            ),
+            LiveTraceEvent(
+                call_id="trace-2",
+                name="lookup_order",
+                status=ScenarioTurnToolCallStatus.OK,
+                arguments={"order_id": "ORD-1"},
+                result={"status": "open"},
+                explicit_id=False,
+            ),
+        ],
+        secret_values=(),
+    )
+    assert [entry["id"] for entry in merged_unidentified] == ["call-a", "trace-2"]
+
+    # Synthetic existing call (`call-0-0`) matches at most one explicit trace call, preserving the second.
+    merged_synthetic, _ = merge_voice_turn_tool_calls(
+        [
+            {
+                "id": "call-0-0",
+                "name": "lookup_order",
+                "status": "ok",
+                "args_preview": '{"order_id": "ORD-1"}',
+            }
+        ],
+        trace_two,
+        secret_values=(),
+    )
+    assert [entry["id"] for entry in merged_synthetic] == ["call-0-0", "call-b"]
+
+
+def test_chat_deduplicates_explicit_ids_in_both_arrival_orders_and_preserves_pending_to_terminal(
+    tmp_path: Path,
+) -> None:
+    """Chat emitter tracks emitted explicit IDs and statuses bidirectionally across both
+    `on_exchange` (`world_calls`) and `emit_trace_events`, suppressing duplicate terminal
+    observations in either arrival order while preserving `pending -> terminal` transitions."""
+    trace = tmp_path / "chat-bidir.jsonl"
+    clock = _StepClock(10.0)
+    emitted: list[dict[str, Any]] = []
+
+    async def capture(payload: Mapping[str, Any]) -> None:
+        emitted.append(dict(payload))
+
+    world_calls: list[Any] = []
+    tailer = CompositeToolTraceTailer(
+        file_tailer=FileToolTraceTailer(trace, agent_name="Support Agent")
+    )
+
+    async def _run() -> None:
+        emitter = ChatTurnEmitter(
+            scenario_key="chat-bidir",
+            emit=capture,
+            agent_name="Support Agent",
+            world_calls=world_calls,
+            monotonic_clock=clock,
+            trace_tailer=tailer,
+            poll_interval_seconds=None,
+        )
+
+        # --- Arrival Order A: `world_calls` arrives on `on_exchange` BEFORE trace arrives ---
+        world_calls.append(
+            SimpleNamespace(
+                name="check_balance",
+                arguments={"acct": "A-1"},
+                result={"balance": 500},
+                ok=True,
+                error="",
+                at=10.1,
+                ended_at=10.2,
+                runtime_ids={"call_id": "call-ex-first"},
+            )
+        )
+        world_calls.append(
+            SimpleNamespace(
+                name="hold_funds",
+                arguments={"acct": "A-1"},
+                result=None,
+                ok=None,  # pending!
+                error="",
+                at=10.2,
+                ended_at=0.0,
+                runtime_ids={"call_id": "call-pend-ex"},
+            )
+        )
+        clock.advance(0.25)
+        emitter.on_exchange(Exchange("agent", "Checking your account now."))
+        await emitter._queue.join()
+        assert len(emitted) == 1
+        assert [(c["id"], c["status"]) for c in emitted[0]["tool_calls"]] == [
+            ("call-ex-first", "ok"),
+            ("call-pend-ex", "pending"),
+        ]
+
+        # Late trace lines arrive after the exchange:
+        # - `call-ex-first` terminal duplicate -> MUST be suppressed!
+        # - `call-ex-first` stale pending -> MUST be suppressed!
+        # - `call-pend-ex` terminal upgrade (ok) -> MUST be emitted!
+        emitter.emit_trace_events(
+            (
+                LiveTraceEvent(
+                    call_id="call-ex-first",
+                    name="check_balance",
+                    status=ScenarioTurnToolCallStatus.OK,
+                    arguments={"acct": "A-1"},
+                    result={"balance": 500},
+                    explicit_id=True,
+                ),
+                LiveTraceEvent(
+                    call_id="call-ex-first",
+                    name="check_balance",
+                    status=ScenarioTurnToolCallStatus.PENDING,
+                    arguments={"acct": "A-1"},
+                    explicit_id=True,
+                ),
+                LiveTraceEvent(
+                    call_id="call-pend-ex",
+                    name="hold_funds",
+                    status=ScenarioTurnToolCallStatus.OK,
+                    latency_ms=140,
+                    arguments={"acct": "A-1"},
+                    result={"held": True},
+                    explicit_id=True,
+                ),
+            )
+        )
+        await emitter._queue.join()
+        assert len(emitted) == 2
+        assert [(c["id"], c["status"]) for c in emitted[1]["tool_calls"]] == [
+            ("call-pend-ex", "ok"),
+        ]
+
+        # Duplicate terminal observation for `call-pend-ex` is now suppressed too.
+        emitter.emit_trace_events(
+            (
+                LiveTraceEvent(
+                    call_id="call-pend-ex",
+                    name="hold_funds",
+                    status=ScenarioTurnToolCallStatus.OK,
+                    arguments={"acct": "A-1"},
+                    explicit_id=True,
+                ),
+            )
+        )
+        await emitter._queue.join()
+        assert len(emitted) == 2
+
+        # --- Arrival Order B: trace arrives BEFORE `world_calls` ---
+        _append_jsonl(
+            trace,
+            {
+                "event_id": "call-tr-done",
+                "name": "fetch_tier",
+                "input": {"acct": "A-1"},
+                "output": {"tier": "gold"},
+                "ok": True,
+                "at": 10.5,
+                "ended_at": 10.6,
+            },
+        )
+        _append_jsonl(
+            trace,
+            {
+                "event_id": "call-tr-pend",
+                "name": "apply_credit",
+                "input": {"amount": 25},
+                "opened": True,
+                "at": 10.6,
+            },
+        )
+        clock.advance(0.4)
+        await emitter.poll_trace_once()
+        await emitter._queue.join()
+        assert len(emitted) == 3
+        assert [(c["id"], c["status"]) for c in emitted[2]["tool_calls"]] == [
+            ("call-tr-done", "ok"),
+            ("call-tr-pend", "pending"),
+        ]
+
+        # Duplicate pending for `call-tr-pend` is suppressed.
+        emitter.emit_trace_events(
+            (
+                LiveTraceEvent(
+                    call_id="call-tr-pend",
+                    name="apply_credit",
+                    status=ScenarioTurnToolCallStatus.PENDING,
+                    arguments={"amount": 25},
+                    explicit_id=True,
+                ),
+            )
+        )
+        await emitter._queue.join()
+        assert len(emitted) == 3
+
+        # Now `world_calls` receives both `call-tr-done` (duplicate ok -> suppress!)
+        # and `call-tr-pend` (pending -> error upgrade -> emit!).
+        world_calls.append(
+            SimpleNamespace(
+                name="fetch_tier",
+                arguments={"acct": "A-1"},
+                result={"tier": "gold"},
+                ok=True,
+                error="",
+                at=10.5,
+                ended_at=10.6,
+                runtime_ids={"call_id": "call-tr-done"},
+            )
+        )
+        world_calls.append(
+            SimpleNamespace(
+                name="apply_credit",
+                arguments={"amount": 25},
+                result=None,
+                ok=False,
+                error="limit_exceeded",
+                at=10.6,
+                ended_at=10.7,
+                runtime_ids={"call_id": "call-tr-pend"},
+            )
+        )
+        clock.advance(0.2)
+        emitter.on_exchange(Exchange("agent", "The credit could not be applied."))
+        await emitter._queue.join()
+        assert len(emitted) == 4
+        assert [(c["id"], c["status"]) for c in emitted[3]["tool_calls"]] == [
+            ("call-tr-pend", "error"),
+        ]
+
+        # Late trace completion for `call-tr-pend` must NOT re-emit now that exchange finalized it.
+        _append_jsonl(
+            trace,
+            {
+                "event_id": "call-tr-pend",
+                "name": "apply_credit",
+                "input": {"amount": 25},
+                "output": None,
+                "ok": False,
+                "error": "limit_exceeded",
+                "at": 10.6,
+                "ended_at": 10.7,
+            },
+        )
+        await emitter.poll_trace_once()
+        await emitter.drain()
+        assert len(emitted) == 4
+
+    asyncio.run(_run())
+
+
+def test_db_tailer_catches_out_of_order_lower_id_commits_and_expires_rolled_back_gaps() -> None:
+    """When concurrent Postgres writers allocate ID 1 and commit ID 2 first, polling does not
+    permanently skip ID 1; once ID 1 commits on a later poll it is emitted exactly once without
+    duplicating ID 2, and rolled-back sequence gaps expire cleanly without infinite rescans."""
+    visible_rows: dict[int, dict[str, Any]] = {}
+    seen_after_ids: list[int] = []
+    clock = _StepClock(100.0)
+
+    def make_row(row_id: int, name: str) -> dict[str, Any]:
+        return {
+            "id": row_id,
+            "name": name,
+            "arguments": {"seq": row_id},
+            "result": {"ok": True},
+            "ok": True,
+            "error": "",
+            "at": 1700000000.0 + row_id,
+            "actor_id": "agent",
+            "outcome": "committed",
+            "tool_call_id": f"tc-{row_id}",
+        }
+
+    def reader(after_id: int) -> list[dict[str, Any]]:
+        seen_after_ids.append(after_id)
+        return [
+            visible_rows[row_id]
+            for row_id in sorted(visible_rows)
+            if row_id > after_id
+        ]
+
+    tailer = DbToolTraceTailer(
+        row_reader=reader,
+        agent_name="Coordinator",
+        monotonic_clock=clock,
+        gap_expiry_seconds=30.0,
+    )
+
+    # Poll 1: ID 2 commits while ID 1 is still in-flight.
+    visible_rows[2] = make_row(2, "second_allocated")
+    batch1 = tailer.poll()
+    assert [event.call_id for event in batch1] == ["tc-2"]
+    assert seen_after_ids == [0]
+
+    # Poll 2: ID 1 commits, and ID 4 commits while ID 3 is still in-flight.
+    clock.advance(1.0)
+    visible_rows[1] = make_row(1, "first_allocated_late_commit")
+    visible_rows[4] = make_row(4, "fourth_allocated")
+    batch2 = tailer.poll()
+    assert [event.call_id for event in batch2] == ["tc-1", "tc-4"]
+
+    # Poll 3: ID 3 commits, closing all open gaps.
+    clock.advance(1.0)
+    visible_rows[3] = make_row(3, "third_allocated_late_commit")
+    batch3 = tailer.poll()
+    assert [event.call_id for event in batch3] == ["tc-3"]
+
+    # Poll 4: With all gaps closed, cursor queries strictly after high-water ID 4!
+    clock.advance(1.0)
+    seen_after_ids.clear()
+    assert tailer.poll() == []
+    assert seen_after_ids == [4]
+
+    # Poll 5: Rolled-back transaction leaves permanent gap at ID 5 while ID 6 commits.
+    visible_rows[6] = make_row(6, "after_rollback")
+    batch5 = tailer.poll()
+    assert [event.call_id for event in batch5] == ["tc-6"]
+
+    # Before gap_expiry_seconds elapses, poll still watches gap (4, 6).
+    clock.advance(10.0)
+    seen_after_ids.clear()
+    assert tailer.poll() == []
+    assert seen_after_ids[0] == 4
+
+    # Once gap_expiry_seconds passes, rolled-back gap expires and polling resumes from ID 6.
+    clock.advance(25.0)
+    seen_after_ids.clear()
+    assert tailer.poll() == []
+    assert seen_after_ids == [6]
+
+
+def test_db_tailer_sql_fetches_open_gaps_and_forward_rows_without_starvation() -> None:
+    """Exercise the real SQL path (`_fetch_rows_from_db`) with a fake psycopg connection to verify
+    that an open gap triggers a bounded PK gap query plus a separate forward query so >200 new
+    forward rows never starve while an earlier ID is still uncommitted."""
+    columns = [
+        "id",
+        "name",
+        "arguments",
+        "result",
+        "ok",
+        "error",
+        "at",
+        "actor_id",
+        "outcome",
+        "tool_call_id",
+    ]
+    table_rows: dict[int, tuple[Any, ...]] = {}
+    executed_queries: list[tuple[str, tuple[Any, ...]]] = []
+
+    def insert_row(row_id: int) -> None:
+        table_rows[row_id] = (
+            row_id,
+            f"tool_{row_id}",
+            {"n": row_id},
+            {"ok": True},
+            True,
+            "",
+            1700000000.0 + row_id,
+            "agent",
+            "committed",
+            f"sql-tc-{row_id}",
+        )
+
+    class _FakeCursor:
+        def __init__(self, rows: list[tuple[Any, ...]]) -> None:
+            self.description = [(col,) for col in columns]
+            self._rows = rows
+
+        def fetchall(self) -> list[tuple[Any, ...]]:
+            return list(self._rows)
+
+    class _FakeConnection:
+        def execute(self, sql: str, params: tuple[Any, ...]) -> _FakeCursor:
+            executed_queries.append((sql, params))
+            limit = int(params[-1])
+            if "id > %s AND id < %s" in sql:
+                # Gap query: pairs of (lo, hi) before limit
+                ranges = [
+                    (int(params[i]), int(params[i + 1]))
+                    for i in range(0, len(params) - 1, 2)
+                ]
+                matched = [
+                    table_rows[rid]
+                    for rid in sorted(table_rows)
+                    if any(lo < rid < hi for lo, hi in ranges)
+                ][:limit]
+                return _FakeCursor(matched)
+            after_id = int(params[0])
+            matched = [
+                table_rows[rid] for rid in sorted(table_rows) if rid > after_id
+            ][:limit]
+            return _FakeCursor(matched)
+
+        def close(self) -> None:
+            pass
+
+    clock = _StepClock(50.0)
+    tailer = DbToolTraceTailer(
+        "postgresql://user:pass@localhost/world",
+        agent_name="SQL Agent",
+        monotonic_clock=clock,
+        gap_expiry_seconds=30.0,
+    )
+    tailer._connection = _FakeConnection()
+
+    # Poll 1: ID 2 commits before ID 1 -> single forward query, records open gap (0, 2).
+    insert_row(2)
+    b1 = tailer.poll()
+    assert [e.call_id for e in b1] == ["sql-tc-2"]
+    assert len(executed_queries) == 1
+    assert "id > %s AND id < %s" not in executed_queries[0][0]
+
+    # Poll 2: 220 forward rows (3..222) commit while ID 1 is STILL in-flight!
+    # Forward query must still advance through 3..202 without starvation!
+    for rid in range(3, 223):
+        insert_row(rid)
+    executed_queries.clear()
+    clock.advance(1.0)
+    b2 = tailer.poll()
+    assert len(executed_queries) == 2
+    assert "id > %s AND id < %s" in executed_queries[0][0]
+    assert executed_queries[0][1][:2] == (0, 2)
+    assert executed_queries[1][1][0] == 2
+    assert len(b2) == 200
+    assert b2[0].call_id == "sql-tc-3"
+    assert b2[-1].call_id == "sql-tc-202"
+
+    # Poll 3: ID 1 finally commits! Gap query captures ID 1 AND forward query captures 203..222.
+    insert_row(1)
+    executed_queries.clear()
+    clock.advance(1.0)
+    b3 = tailer.poll()
+    assert [e.call_id for e in b3[:2]] == ["sql-tc-1", "sql-tc-203"]
+    assert b3[-1].call_id == "sql-tc-222"
+    assert len(b3) == 21
+
+    # Poll 4: Gap (0, 2) is closed -> back to a single forward query with after_id=222.
+    executed_queries.clear()
+    clock.advance(1.0)
+    assert tailer.poll() == []
+    assert len(executed_queries) == 1
+    assert executed_queries[0][1][0] == 222

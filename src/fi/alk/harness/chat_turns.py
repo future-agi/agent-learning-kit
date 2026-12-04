@@ -26,7 +26,10 @@ from .tool_trace_stream import (
     LiveTraceEvent,
     build_trace_turn_payload,
     group_trace_events_for_turns,
+    has_reliable_call_id,
+    is_redundant_tool_status,
     merge_voice_turn_tool_calls,
+    parse_tool_call_status,
 )
 
 if TYPE_CHECKING:
@@ -71,6 +74,30 @@ def _serialize_preview(value: Any) -> str:
         return str(value)
 
 
+def _extract_explicit_call_id(call: Any) -> str:
+    runtime_ids = getattr(call, "runtime_ids", None)
+    if not isinstance(runtime_ids, Mapping):
+        return ""
+    return str(
+        runtime_ids.get("call_id")
+        or runtime_ids.get("tool_call_id")
+        or runtime_ids.get("event_id")
+        or runtime_ids.get("action_id")
+        or ""
+    ).strip()
+
+
+def _call_status(call: Any) -> ScenarioTurnToolCallStatus:
+    ok = getattr(call, "ok", True)
+    refused = bool(getattr(call, "refused", False))
+    error = str(getattr(call, "error", "") or "").strip()
+    if ok is False or refused or error:
+        return ScenarioTurnToolCallStatus.ERROR
+    if ok is None:
+        return ScenarioTurnToolCallStatus.PENDING
+    return ScenarioTurnToolCallStatus.OK
+
+
 def _tool_call_payload(
     call: Any,
     *,
@@ -78,25 +105,13 @@ def _tool_call_payload(
     index: int,
     secret_values: tuple[str, ...],
 ) -> dict[str, Any]:
-    runtime_ids = getattr(call, "runtime_ids", None)
-    raw_id = ""
-    if isinstance(runtime_ids, Mapping):
-        raw_id = str(
-            runtime_ids.get("call_id") or runtime_ids.get("tool_call_id") or ""
-        ).strip()
+    raw_id = _extract_explicit_call_id(call)
     call_id = _mask_local_text(raw_id or f"call-{turn}-{index}", secret_values)
     tool_name = _mask_local_text(
         str(getattr(call, "name", "") or "").strip() or "tool", secret_values
     )
-    ok = getattr(call, "ok", True)
-    refused = bool(getattr(call, "refused", False))
     error = str(getattr(call, "error", "") or "").strip()
-    if ok is False or refused or error:
-        status = ScenarioTurnToolCallStatus.ERROR
-    elif ok is None:
-        status = ScenarioTurnToolCallStatus.PENDING
-    else:
-        status = ScenarioTurnToolCallStatus.OK
+    status = _call_status(call)
     started_at = getattr(call, "at", 0.0)
     ended_at = getattr(call, "ended_at", 0.0)
     if (
@@ -172,7 +187,7 @@ class ChatTurnEmitter:
         self._trace_tailer = trace_tailer
         self._poll_interval_seconds = poll_interval_seconds
         self._poll_task: asyncio.Task[None] | None = None
-        self._emitted_explicit_call_ids: set[str] = set()
+        self._emitted_tool_status: dict[str, ScenarioTurnToolCallStatus] = {}
         self._queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
         self._worker: asyncio.Task[None] | None = None
         self._closed = False
@@ -222,31 +237,73 @@ class ChatTurnEmitter:
             return role, "caller"
         return role, "system"
 
+    def _record_emitted_status(
+        self, call_id: str, status: ScenarioTurnToolCallStatus
+    ) -> None:
+        normalized = call_id.strip()
+        if not normalized or not has_reliable_call_id(normalized):
+            return
+        if is_redundant_tool_status(self._emitted_tool_status.get(normalized), status):
+            return
+        if (
+            normalized not in self._emitted_tool_status
+            and len(self._emitted_tool_status) >= 4096
+        ):
+            oldest = next(iter(self._emitted_tool_status))
+            del self._emitted_tool_status[oldest]
+        self._emitted_tool_status[normalized] = status
+
+    def _filter_trace_events(
+        self, events: Sequence[LiveTraceEvent]
+    ) -> list[LiveTraceEvent]:
+        filtered: list[LiveTraceEvent] = []
+        batch_status: dict[str, ScenarioTurnToolCallStatus] = {}
+        for event in events:
+            if (
+                not event.is_handoff_only
+                and not event.has_handoff
+                and event.explicit_id
+                and event.call_id
+                and has_reliable_call_id(event.call_id)
+            ):
+                previous = batch_status.get(
+                    event.call_id,
+                    self._emitted_tool_status.get(event.call_id),
+                )
+                if is_redundant_tool_status(previous, event.status):
+                    continue
+                batch_status[event.call_id] = event.status
+            filtered.append(event)
+        return filtered
+
     def _collect_tool_calls(
         self, role: ScenarioTurnRole, turn: int
-    ) -> tuple[list[dict[str, Any]], bool]:
+    ) -> tuple[list[dict[str, Any]], bool, list[tuple[str, ScenarioTurnToolCallStatus]]]:
         if self._world_calls is None:
-            return [], False
+            return [], False, []
         total_calls = len(self._world_calls)
         if total_calls < self._seen_calls:
             self._seen_calls = total_calls
         if role is not ScenarioTurnRole.AGENT or total_calls <= self._seen_calls:
-            return [], False
+            return [], False, []
         raw_new_calls = self._world_calls[self._seen_calls : total_calls]
         self._seen_calls = total_calls
-        new_calls = []
+        new_calls: list[tuple[Any, str, ScenarioTurnToolCallStatus]] = []
         for call in raw_new_calls:
-            ids = getattr(call, "runtime_ids", None)
-            explicit_id = (
-                str(ids.get("call_id") or ids.get("tool_call_id") or "").strip()
-                if isinstance(ids, Mapping)
-                else ""
-            )
-            if explicit_id and explicit_id in self._emitted_explicit_call_ids:
+            explicit_id = _extract_explicit_call_id(call)
+            call_status = _call_status(call)
+            if (
+                explicit_id
+                and has_reliable_call_id(explicit_id)
+                and is_redundant_tool_status(
+                    self._emitted_tool_status.get(explicit_id),
+                    call_status,
+                )
+            ):
                 continue
-            new_calls.append(call)
+            new_calls.append((call, explicit_id, call_status))
         if not new_calls:
-            return [], False
+            return [], False, []
         was_truncated = len(new_calls) > SCENARIO_TURN_MAX_TOOL_CALLS
         selected = new_calls[:SCENARIO_TURN_MAX_TOOL_CALLS]
         tool_calls = [
@@ -256,9 +313,14 @@ class ChatTurnEmitter:
                 index=index,
                 secret_values=self._secret_values,
             )
-            for index, call in enumerate(selected)
+            for index, (call, _explicit_id, _status) in enumerate(selected)
         ]
-        return tool_calls, was_truncated
+        emitted_pairs = [
+            (explicit_id, call_status)
+            for _call, explicit_id, call_status in selected
+            if explicit_id and has_reliable_call_id(explicit_id)
+        ]
+        return tool_calls, was_truncated, emitted_pairs
 
     def _elapsed_ms(self) -> int:
         try:
@@ -272,7 +334,10 @@ class ChatTurnEmitter:
         if self._closed or not events:
             return
         try:
-            for role, participant, unit_events, handoff in group_trace_events_for_turns(events):
+            filtered_events = self._filter_trace_events(events)
+            if not filtered_events:
+                return
+            for role, participant, unit_events, handoff in group_trace_events_for_turns(filtered_events):
                 elapsed_ms = self._elapsed_ms()
                 start_ms = self._last_end_ms
                 end_ms = max(start_ms, elapsed_ms)
@@ -292,13 +357,8 @@ class ChatTurnEmitter:
                 )
                 self._queue.put_nowait(payload)
                 for event in unit_events:
-                    if (
-                        event.explicit_id
-                        and event.status is not ScenarioTurnToolCallStatus.PENDING
-                    ):
-                        if len(self._emitted_explicit_call_ids) >= 4096:
-                            self._emitted_explicit_call_ids.clear()
-                        self._emitted_explicit_call_ids.add(event.call_id)
+                    if event.explicit_id and event.call_id and not event.is_handoff_only:
+                        self._record_emitted_status(event.call_id, event.status)
             self._ensure_worker()
         except Exception as exc:  # noqa: BLE001 - best-effort telemetry, never aborts a trial
             logger.warning(
@@ -382,6 +442,9 @@ class ChatTurnEmitter:
                         coordinator_trace_events.append(event)
                 if separate_events:
                     self.emit_trace_events(separate_events)
+                coordinator_trace_events = self._filter_trace_events(
+                    coordinator_trace_events
+                )
 
             elapsed_ms = self._elapsed_ms()
             start_ms = self._last_end_ms
@@ -390,7 +453,9 @@ class ChatTurnEmitter:
             turn_index = self._next_turn
             self._next_turn += 1
 
-            tool_calls, truncated = self._collect_tool_calls(role, turn_index)
+            tool_calls, truncated, emitted_world_ids = self._collect_tool_calls(
+                role, turn_index
+            )
             if coordinator_trace_events:
                 tool_calls, trace_cut = merge_voice_turn_tool_calls(
                     tool_calls,
@@ -398,6 +463,19 @@ class ChatTurnEmitter:
                     secret_values=self._secret_values,
                 )
                 truncated = truncated or trace_cut
+
+            for raw_id, status in emitted_world_ids:
+                self._record_emitted_status(raw_id, status)
+            for event in coordinator_trace_events:
+                if event.explicit_id and event.call_id and not event.is_handoff_only:
+                    self._record_emitted_status(event.call_id, event.status)
+            for tool_call in tool_calls:
+                call_id = str(tool_call.get("id") or "").strip()
+                if call_id and has_reliable_call_id(call_id):
+                    self._record_emitted_status(
+                        call_id,
+                        parse_tool_call_status(tool_call.get("status")),
+                    )
 
             redacted_text = _mask_local_text(
                 str(getattr(exchange, "text", "") or ""), self._secret_values

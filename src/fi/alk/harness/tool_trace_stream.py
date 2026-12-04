@@ -16,6 +16,7 @@ import math
 import re
 import threading
 import time
+from collections import Counter
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
@@ -53,6 +54,10 @@ _MAX_TRACE_LINE_BYTES = 256 * 1024
 _MAX_DB_ROWS_PER_POLL = 200
 _MAX_SEEN_IDS = 4096
 _MAX_CONSECUTIVE_DB_ERRORS = 3
+_DEFAULT_DB_GAP_EXPIRY_SECONDS = 30.0
+_MAX_PENDING_GAP_RANGES = 32
+_MAX_SEEN_DB_ROW_IDS = 16384
+_SYNTHETIC_CALL_ID_RE = re.compile(r"^(?:call-\d+-\d+|tool-\d+|trace-\d+|db-seq-\d+)$")
 _DB_CONNECT_TIMEOUT_SECONDS = 1
 _DB_STATEMENT_TIMEOUT_MS = 500
 DEFAULT_LIVE_TRACE_POLL_INTERVAL_SECONDS = 0.25
@@ -190,12 +195,12 @@ class LiveTraceEvent:
     call_id: str
     name: str
     status: ScenarioTurnToolCallStatus
-    latency_ms: int | None
-    arguments: Any
-    result: Any
-    error: str
-    role: ScenarioTurnRole
-    participant: str
+    latency_ms: int | None = None
+    arguments: Any = None
+    result: Any = None
+    error: str = ""
+    role: ScenarioTurnRole = ScenarioTurnRole.AGENT
+    participant: str = "agent"
     handoff_from: str = ""
     handoff_to: str = ""
     is_handoff_only: bool = False
@@ -531,7 +536,9 @@ class FileToolTraceTailer:
 class DbToolTraceTailer:
     """O(delta) incremental tailer for the world's Postgres `_alk_tool_trace` table.
 
-    Tracks the monotonic row `id` cursor per trial so only newly inserted agent rows are read.
+    Tracks the high-water `id` cursor plus open gap intervals `(low_exclusive, high_exclusive)` so
+    concurrent transactions that allocate a lower `bigserial` ID and commit after a higher ID are
+    captured without re-scanning already-seen rows or starving forward progress.
     Strictly best-effort: connection/query failures never fail a trial and never log DSNs.
     """
 
@@ -544,6 +551,8 @@ class DbToolTraceTailer:
         row_reader: Callable[[int], Sequence[Mapping[str, Any]]] | None = None,
         start_after_id: int = 0,
         min_at: float | None = None,
+        monotonic_clock: Callable[[], float] = time.monotonic,
+        gap_expiry_seconds: float = _DEFAULT_DB_GAP_EXPIRY_SECONDS,
     ) -> None:
         self._dsn = (dsn or "").strip() or None
         self._agent_name = agent_name.strip() or "agent"
@@ -551,15 +560,89 @@ class DbToolTraceTailer:
         self._row_reader = row_reader
         self._last_id = max(0, int(start_after_id))
         self._min_at = _finite_float(min_at)
+        self._monotonic_clock = monotonic_clock
+        self._gap_expiry_seconds = max(0.0, float(gap_expiry_seconds))
         self._connection: Any = None
         self._consecutive_errors = 0
         self._disabled = False
         self._seq = 0
         self._seen_status: dict[str, ScenarioTurnToolCallStatus] = {}
+        self._pending_ranges: list[tuple[int, int, float]] = []
+        self._seen_row_ids: set[int] = set()
 
     @property
     def configured(self) -> bool:
         return self._row_reader is not None or self._dsn is not None
+
+    def _now(self) -> float:
+        try:
+            return float(self._monotonic_clock())
+        except Exception:  # noqa: BLE001 - best-effort clock
+            return 0.0
+
+    def _prune_expired_gaps(self, now: float) -> None:
+        if not self._pending_ranges:
+            self._seen_row_ids.clear()
+            return
+        self._pending_ranges = [
+            entry for entry in self._pending_ranges if now < entry[2]
+        ]
+        self._prune_seen_row_ids()
+
+    def _prune_seen_row_ids(self) -> None:
+        if not self._pending_ranges:
+            self._seen_row_ids.clear()
+            return
+        active_floor = min(low for low, _, _ in self._pending_ranges)
+        if self._seen_row_ids:
+            self._seen_row_ids = {
+                row_id for row_id in self._seen_row_ids if row_id > active_floor
+            }
+        while len(self._seen_row_ids) > _MAX_SEEN_DB_ROW_IDS and self._pending_ranges:
+            self._pending_ranges.pop(0)
+            if not self._pending_ranges:
+                self._seen_row_ids.clear()
+                return
+            active_floor = min(low for low, _, _ in self._pending_ranges)
+            self._seen_row_ids = {
+                row_id for row_id in self._seen_row_ids if row_id > active_floor
+            }
+
+    def _record_observed_row_id(self, row_id: int, now: float) -> bool:
+        """Mark `row_id` as observed, updating open gap intervals. Returns False if already seen."""
+        if row_id in self._seen_row_ids:
+            return False
+        if row_id > self._last_id:
+            if row_id > self._last_id + 1 and self._gap_expiry_seconds > 0:
+                if len(self._pending_ranges) >= _MAX_PENDING_GAP_RANGES:
+                    self._pending_ranges.pop(0)
+                self._pending_ranges.append(
+                    (self._last_id, row_id, now + self._gap_expiry_seconds)
+                )
+            self._last_id = row_id
+            if self._pending_ranges:
+                self._seen_row_ids.add(row_id)
+            return True
+
+        # Row ID is <= high-water mark: accept only if it fills an open gap interval.
+        matched = False
+        updated_ranges: list[tuple[int, int, float]] = []
+        for low_exclusive, high_exclusive, expires_at in self._pending_ranges:
+            if low_exclusive < row_id < high_exclusive:
+                matched = True
+                if row_id - low_exclusive > 1:
+                    updated_ranges.append((low_exclusive, row_id, expires_at))
+                if high_exclusive - row_id > 1:
+                    updated_ranges.append((row_id, high_exclusive, expires_at))
+            else:
+                updated_ranges.append((low_exclusive, high_exclusive, expires_at))
+        if not matched:
+            return False
+        self._pending_ranges = updated_ranges[-_MAX_PENDING_GAP_RANGES:]
+        if self._pending_ranges:
+            self._seen_row_ids.add(row_id)
+        self._prune_seen_row_ids()
+        return True
 
     def _connect(self) -> Any:
         if self._connection is not None:
@@ -577,14 +660,59 @@ class DbToolTraceTailer:
         )
         return self._connection
 
-    def _fetch_rows_from_db(self, after_id: int) -> list[dict[str, Any]]:
+    def _fetch_rows_from_db(self) -> list[dict[str, Any]]:
         connection = self._connect()
+        fetched: list[dict[str, Any]] = []
+        if self._pending_ranges:
+            clauses = " OR ".join(
+                "(id > %s AND id < %s)" for _ in self._pending_ranges
+            )
+            gap_params: list[Any] = []
+            for low_exclusive, high_exclusive, _ in self._pending_ranges:
+                gap_params.extend((low_exclusive, high_exclusive))
+            gap_params.append(_MAX_DB_ROWS_PER_POLL)
+            gap_cursor = connection.execute(
+                f'SELECT * FROM public."{_TOOL_TRACE_TABLE}" WHERE {clauses} ORDER BY id ASC LIMIT %s',  # noqa: S608 - fixed identifier and bounded clause count
+                tuple(gap_params),
+            )
+            gap_columns = [description[0] for description in gap_cursor.description or []]
+            fetched.extend(
+                logged_rows(
+                    dict(zip(gap_columns, row, strict=True))
+                    for row in gap_cursor.fetchall()
+                )
+            )
         cursor = connection.execute(
             f'SELECT * FROM public."{_TOOL_TRACE_TABLE}" WHERE id > %s ORDER BY id ASC LIMIT %s',  # noqa: S608 - fixed identifier
-            (after_id, _MAX_DB_ROWS_PER_POLL),
+            (self._last_id, _MAX_DB_ROWS_PER_POLL),
         )
         columns = [description[0] for description in cursor.description or []]
-        return logged_rows(dict(zip(columns, row, strict=True)) for row in cursor.fetchall())
+        fetched.extend(
+            logged_rows(
+                dict(zip(columns, row, strict=True)) for row in cursor.fetchall()
+            )
+        )
+        return fetched
+
+    def _fetch_rows_from_reader(self) -> list[Mapping[str, Any]]:
+        assert self._row_reader is not None
+        if not self._pending_ranges:
+            return list(self._row_reader(self._last_id))
+        lowest_gap_floor = min(low for low, _, _ in self._pending_ranges)
+        fetched = list(self._row_reader(lowest_gap_floor))
+        max_fetched_id = max(
+            (
+                row["id"]
+                for row in fetched
+                if isinstance(row, Mapping)
+                and isinstance(row.get("id"), int)
+                and not isinstance(row.get("id"), bool)
+            ),
+            default=lowest_gap_floor,
+        )
+        if max_fetched_id <= self._last_id:
+            fetched.extend(self._row_reader(self._last_id))
+        return fetched
 
     def close(self) -> None:
         if self._connection is not None:
@@ -681,11 +809,13 @@ class DbToolTraceTailer:
     def poll(self) -> list[LiveTraceEvent]:
         if self._disabled or not self.configured:
             return []
+        now = self._now()
+        self._prune_expired_gaps(now)
         try:
             rows = (
-                list(self._row_reader(self._last_id))
+                self._fetch_rows_from_reader()
                 if self._row_reader is not None
-                else self._fetch_rows_from_db(self._last_id)
+                else self._fetch_rows_from_db()
             )
             self._consecutive_errors = 0
         except Exception as exc:  # noqa: BLE001 - best-effort telemetry, never log DSN
@@ -696,16 +826,31 @@ class DbToolTraceTailer:
             logger.debug("db_tool_trace_poll_failed: %s", type(exc).__name__)
             return []
 
-        events: list[LiveTraceEvent] = []
+        # Process integer-ID rows in ascending ID order so gap intervals stay disjoint.
+        int_rows: list[tuple[int, Mapping[str, Any]]] = []
+        other_rows: list[Mapping[str, Any]] = []
         for row in rows:
             if not isinstance(row, Mapping):
                 continue
             raw_id = row.get("id")
-            if isinstance(raw_id, int) and not isinstance(raw_id, bool) and raw_id > self._last_id:
-                self._last_id = raw_id
+            if isinstance(raw_id, int) and not isinstance(raw_id, bool):
+                int_rows.append((raw_id, row))
+            else:
+                other_rows.append(row)
+        int_rows.sort(key=lambda pair: pair[0])
+
+        events: list[LiveTraceEvent] = []
+        for row_id, row in int_rows:
+            if not self._record_observed_row_id(row_id, now):
+                continue
             converted = self._convert_row(row)
             if converted is not None:
                 events.append(converted)
+        for row in other_rows:
+            converted = self._convert_row(row)
+            if converted is not None:
+                events.append(converted)
+        self._prune_seen_row_ids()
         return events
 
 
@@ -917,62 +1062,15 @@ def build_trace_turn_payload(
     }
 
 
-def merge_voice_turn_tool_calls(
-    existing_calls: Sequence[Mapping[str, Any]],
-    trace_events: Sequence[LiveTraceEvent],
-    *,
-    secret_values: tuple[str, ...],
-) -> tuple[list[dict[str, Any]], bool]:
-    """Attach incrementally tailed coordinator tool calls onto a voice agent turn with dedup."""
-    merged: list[dict[str, Any]] = [
-        dict(entry) for entry in existing_calls if isinstance(entry, Mapping)
-    ]
-    truncated = False
-    if not trace_events:
-        return merged, False
-
-    index_by_id: dict[str, int] = {}
-    seen_signatures: set[tuple[str, str, str]] = set()
-    for idx, entry in enumerate(merged):
-        call_id = str(entry.get("id") or "").strip()
-        if call_id:
-            index_by_id[call_id] = idx
-        seen_signatures.add(
-            (
-                str(entry.get("name") or "").strip().lower(),
-                str(entry.get("status") or "").strip().lower(),
-                str(entry.get("args_preview") or "").strip(),
-            )
-        )
-
-    for event in trace_events:
-        entry = tool_call_dict_from_trace_event(event, secret_values=secret_values)
-        entry_id = entry["id"]
-        if event.explicit_id and entry_id in index_by_id:
-            existing_idx = index_by_id[entry_id]
-            existing_status = str(merged[existing_idx].get("status") or "").strip().lower()
-            if existing_status == ScenarioTurnToolCallStatus.PENDING.value and (
-                event.status is not ScenarioTurnToolCallStatus.PENDING
-            ):
-                merged[existing_idx] = entry
-            continue
-        signature = (
-            entry["name"].strip().lower(),
-            entry["status"].strip().lower(),
-            entry["args_preview"].strip(),
-        )
-        if signature in seen_signatures:
-            continue
-        if len(merged) >= SCENARIO_TURN_MAX_TOOL_CALLS:
-            truncated = True
-            continue
-        index_by_id[entry_id] = len(merged)
-        seen_signatures.add(signature)
-        merged.append(entry)
-    return merged, truncated
+def has_reliable_call_id(call_id: str) -> bool:
+    """Return True when `call_id` carries an explicit provider/trace ID rather than a synthetic fallback."""
+    normalized = call_id.strip()
+    if not normalized:
+        return False
+    return _SYNTHETIC_CALL_ID_RE.match(normalized) is None
 
 
-def _parse_tool_call_status(raw: Any) -> ScenarioTurnToolCallStatus:
+def parse_tool_call_status(raw: Any) -> ScenarioTurnToolCallStatus:
     text = str(raw or "").strip().lower()
     if text == ScenarioTurnToolCallStatus.PENDING.value:
         return ScenarioTurnToolCallStatus.PENDING
@@ -981,7 +1079,7 @@ def _parse_tool_call_status(raw: Any) -> ScenarioTurnToolCallStatus:
     return ScenarioTurnToolCallStatus.OK
 
 
-def _is_redundant_tool_status(
+def is_redundant_tool_status(
     previous: ScenarioTurnToolCallStatus | None,
     incoming: ScenarioTurnToolCallStatus,
 ) -> bool:
@@ -990,6 +1088,97 @@ def _is_redundant_tool_status(
     if previous is ScenarioTurnToolCallStatus.PENDING:
         return incoming is ScenarioTurnToolCallStatus.PENDING
     return True
+
+
+def _canonical_args_signature(raw_args: str) -> str:
+    stripped = raw_args.strip()
+    if not stripped:
+        return ""
+    if stripped[0] in "{[":
+        try:
+            parsed = json.loads(stripped)
+            return json.dumps(
+                parsed, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+            )
+        except (ValueError, RecursionError):
+            pass
+    return stripped
+
+
+def merge_voice_turn_tool_calls(
+    existing_calls: Sequence[Mapping[str, Any]],
+    trace_events: Sequence[LiveTraceEvent],
+    *,
+    secret_values: tuple[str, ...],
+) -> tuple[list[dict[str, Any]], bool]:
+    """Attach incrementally tailed coordinator tool calls onto an agent turn with identity-safe dedup.
+
+    Calls with distinct reliable explicit IDs are always preserved even when they share identical
+    names, statuses, and arguments. Signature matching is restricted to cross-source fallback when
+    at least one side lacks a reliable explicit ID, matching at most one existing observation per
+    signature so legitimate repeated calls never collapse.
+    """
+    merged: list[dict[str, Any]] = [
+        dict(entry) for entry in existing_calls if isinstance(entry, Mapping)
+    ]
+    truncated = False
+    if not trace_events:
+        return merged, False
+
+    index_by_id: dict[str, int] = {}
+    all_existing_signatures: Counter[tuple[str, str, str]] = Counter()
+    unidentified_existing_signatures: Counter[tuple[str, str, str]] = Counter()
+    for idx, entry in enumerate(merged):
+        call_id = str(entry.get("id") or "").strip()
+        reliable = has_reliable_call_id(call_id)
+        if reliable:
+            index_by_id[call_id] = idx
+        signature = (
+            str(entry.get("name") or "").strip().lower(),
+            str(entry.get("status") or "").strip().lower(),
+            _canonical_args_signature(str(entry.get("args_preview") or "")),
+        )
+        all_existing_signatures[signature] += 1
+        if not reliable:
+            unidentified_existing_signatures[signature] += 1
+
+    for event in trace_events:
+        entry = tool_call_dict_from_trace_event(event, secret_values=secret_values)
+        entry_id = entry["id"]
+        entry_reliable = event.explicit_id and has_reliable_call_id(entry_id)
+        if entry_reliable and entry_id in index_by_id:
+            existing_idx = index_by_id[entry_id]
+            existing_status = parse_tool_call_status(merged[existing_idx].get("status"))
+            if existing_status is ScenarioTurnToolCallStatus.PENDING and (
+                event.status is not ScenarioTurnToolCallStatus.PENDING
+            ):
+                merged[existing_idx] = entry
+            continue
+
+        signature = (
+            entry["name"].strip().lower(),
+            entry["status"].strip().lower(),
+            _canonical_args_signature(entry["args_preview"]),
+        )
+        if entry_reliable:
+            if unidentified_existing_signatures[signature] > 0:
+                unidentified_existing_signatures[signature] -= 1
+                all_existing_signatures[signature] -= 1
+                continue
+        else:
+            if all_existing_signatures[signature] > 0:
+                all_existing_signatures[signature] -= 1
+                if unidentified_existing_signatures[signature] > 0:
+                    unidentified_existing_signatures[signature] -= 1
+                continue
+
+        if len(merged) >= SCENARIO_TURN_MAX_TOOL_CALLS:
+            truncated = True
+            continue
+        if entry_reliable:
+            index_by_id[entry_id] = len(merged)
+        merged.append(entry)
+    return merged, truncated
 
 
 class VoiceTurnTraceCoordinator:
@@ -1059,11 +1248,12 @@ class VoiceTurnTraceCoordinator:
                 continue
             call_id = str(call.get("id") or "").strip()
             if call_id:
-                _record_seen(
-                    self._emitted_tool_status,
-                    call_id,
-                    _parse_tool_call_status(call.get("status")),
-                )
+                if has_reliable_call_id(call_id):
+                    status = parse_tool_call_status(call.get("status"))
+                    if not is_redundant_tool_status(
+                        self._emitted_tool_status.get(call_id), status
+                    ):
+                        _record_seen(self._emitted_tool_status, call_id, status)
 
     def _filter_redundant_trace_events(
         self, events: Sequence[LiveTraceEvent]
@@ -1075,7 +1265,7 @@ class VoiceTurnTraceCoordinator:
                 and not event.has_handoff
                 and event.explicit_id
                 and event.call_id
-                and _is_redundant_tool_status(
+                and is_redundant_tool_status(
                     self._emitted_tool_status.get(event.call_id),
                     event.status,
                 )
@@ -1091,9 +1281,13 @@ class VoiceTurnTraceCoordinator:
                 filtered.append(call)
                 continue
             call_id = str(call.get("id") or "").strip()
-            if call_id and _is_redundant_tool_status(
-                self._emitted_tool_status.get(call_id),
-                _parse_tool_call_status(call.get("status")),
+            if (
+                call_id
+                and has_reliable_call_id(call_id)
+                and is_redundant_tool_status(
+                    self._emitted_tool_status.get(call_id),
+                    parse_tool_call_status(call.get("status")),
+                )
             ):
                 continue
             filtered.append(call)
