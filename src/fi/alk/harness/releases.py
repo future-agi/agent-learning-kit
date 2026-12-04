@@ -52,7 +52,9 @@ from .mcp_stdio_plan import (
     STDIO_PLAN_ENV,
     WORLD_MCP_URL_ENV,
     StdioPlan,
+    config_folders,
     plan_stdio_servers,
+    server_only_environment,
 )
 
 ENVIRONMENT_RELEASE_SCHEMA = "futureagi.environment-release.v1"
@@ -2163,19 +2165,51 @@ def _code_agent_stdio_plan(
 ) -> StdioPlan | None:
     """The stdio tool servers of a Python code agent's `.mcp.json`, in the folder its start runs in, and which of
     its tools each serves; None when it has none."""
-    from .bundle_author_v2 import _unwrapped_start
-
-    if str(language or "python").strip().lower() not in {"", "python", "py"}:
+    if not _is_python(language):
         return None
-    _, folder = _unwrapped_start(list(control.run_command))
     root = (source / control.working_directory).resolve()
-    start = (root / folder).resolve()
-    if not start.is_relative_to(root):
+    start = _code_agent_start(source, control)
+    if start is None:
         return None
     relative = start.relative_to(root) / MCP_CONFIG_FILE
     return plan_stdio_servers(
         start, agent_tools, bound, config_path=relative.as_posix()
     )
+
+
+def _is_python(language: str) -> bool:
+    return str(language or "python").strip().lower() in {"", "python", "py"}
+
+
+def _code_agent_start(source: Path, control: Any) -> Path | None:
+    """The folder a code agent's start runs in, inside its build tree."""
+    from .bundle_author_v2 import _unwrapped_start
+
+    _, folder = _unwrapped_start(list(control.run_command))
+    root = (source / control.working_directory).resolve()
+    start = (root / folder).resolve()
+    return start if start.is_relative_to(root) else None
+
+
+def _stdio_server_settings(source: Path, runtime: Mapping[str, Any], language: str) -> set[str]:
+    """The required settings that only some stdio server in the source reads (`server_only_environment`). The
+    plan is made without them; once the agent's start is known, `_code_agent_process` checks that the server
+    reading each one is in the `.mcp.json` the world swaps."""
+    if not _is_python(language):
+        return set()
+    required = runtime.get("required_environment") or {}
+    names = {
+        str(name)
+        for values in (required.values() if isinstance(required, Mapping) else ())
+        for name in (values or ())
+    }
+    if not names:
+        return set()
+    root = source.resolve()
+    found: set[str] = set()
+    for folder in config_folders(root):
+        found |= server_only_environment(folder, names, root=root)
+    return found
 
 
 def _code_agent_process(
@@ -2209,33 +2243,59 @@ def _code_agent_process(
         )
     entrypoints = list(code_agent.get("tool_entrypoints") or [])
     language = str(runtime.get("language") or "python")
-    try:
-        plan = resolve_environment_plan(
-            source,
-            job,
-            contract_modality="chat",
-            contract_interface_kind=str(
-                (runtime.get("interface") or {}).get("kind") or ""
+    required = dict(runtime.get("required_environment") or {})
+
+    def planned(excluded: set[str]) -> Any:
+        contract_runtime = dict(runtime)
+        if excluded:
+            contract_runtime["required_environment"] = {
+                process: [name for name in names if name not in excluded]
+                for process, names in required.items()
+            }
+        try:
+            plan = resolve_environment_plan(
+                source,
+                job,
+                contract_modality="chat",
+                contract_interface_kind=str(
+                    (runtime.get("interface") or {}).get("kind") or ""
+                ),
+                contract_runtime=contract_runtime,
+                runtime_dependencies=code_agent.get("runtime_dependencies"),
+                tool_entrypoints=entrypoints,
+                dependencies=code_agent.get("dependencies"),
+            )
+        except BundleAuthorError as exc:
+            raise ReleaseError("compose_agent_unplanned", str(exc)) from exc
+        control = next(
+            (
+                process
+                for process in plan.processes
+                if process.name == plan.control_service
             ),
-            contract_runtime=dict(runtime),
-            runtime_dependencies=code_agent.get("runtime_dependencies"),
-            tool_entrypoints=entrypoints,
-            dependencies=code_agent.get("dependencies"),
+            None,
         )
-    except BundleAuthorError as exc:
-        raise ReleaseError("compose_agent_unplanned", str(exc)) from exc
-    control = next(
-        (
-            process
-            for process in plan.processes
-            if process.name == plan.control_service
-        ),
-        None,
-    )
-    if control is None:
-        raise ReleaseError(
-            "compose_agent_unplanned", "the agent's code has no process that answers it"
+        if control is None:
+            raise ReleaseError(
+                "compose_agent_unplanned", "the agent's code has no process that answers it"
+            )
+        return plan, control
+
+    # A setting only a stdio server reads (its API address, say) is never read in a world: the
+    # server is swapped for the stand-in, so it is not asked of the agent. Which `.mcp.json` the
+    # agent starts with is known only once its process is planned; a setting read by a server in
+    # another one is asked for again, and the plan's own check decides it.
+    server_settings = _stdio_server_settings(source, runtime, language)
+    plan, control = planned(server_settings)
+    if server_settings:
+        start = _code_agent_start(source, control)
+        swapped = (
+            server_only_environment(start, server_settings, root=source.resolve())
+            if start is not None
+            else set()
         )
+        if swapped != server_settings:
+            plan, control = planned(swapped)
     if extra := sorted(set(control.depends_on) - {"world-db"}):
         raise ReleaseError(
             "compose_agent_unplanned",

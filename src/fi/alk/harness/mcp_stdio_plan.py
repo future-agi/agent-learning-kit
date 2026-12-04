@@ -121,6 +121,79 @@ def imported_by_agent(folder: Path, module: str) -> bool:
     return False
 
 
+def _python_files(root: Path) -> Iterable[Path]:
+    for path in root.rglob("*.py"):
+        if any(part.startswith(".") or part in _SKIPPED_FOLDERS for part in path.relative_to(root).parts[:-1]):
+            continue
+        yield path
+
+
+def _module_files(folder: Path, module: str) -> set[Path]:
+    """The files a server's module runs from: `tools/bank.py`, or a package's `__init__.py` and `__main__.py`."""
+    base = folder / Path(*module.split("."))
+    return {
+        path.resolve()
+        for path in (base.with_suffix(".py"), base / "__init__.py", base / "__main__.py")
+        if path.is_file()
+    }
+
+
+def _strings_in(path: Path, names: set[str]) -> set[str]:
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+    except (OSError, SyntaxError, UnicodeDecodeError, ValueError):
+        return set()
+    return {
+        node.value
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value in names
+    }
+
+
+def server_only_environment(folder: Path, names: Iterable[str], *, root: Path | None = None) -> set[str]:
+    """Of `names`, the settings only the stdio servers in `folder`'s `.mcp.json` read: named in a server's own module
+    or in its entry's `env`, and in no other Python file under `root` (the folder when not given). In a world every
+    stdio server is the stand-in, so nothing there reads them and the agent is not asked for them. A setting the
+    agent's own code also reads is kept."""
+    wanted = {name for name in names if name}
+    path = folder / MCP_CONFIG_FILE
+    if not wanted or not path.is_file():
+        return set()
+    try:
+        entries = read_config(path)
+    except ValueError:
+        return set()
+    stdio = [entry for entry in entries.values() if is_stdio(entry)]
+    servers: set[Path] = set()
+    read: set[str] = set()
+    for entry in stdio:
+        environment = entry.get("env")
+        if isinstance(environment, Mapping):
+            read |= wanted & {str(key) for key in environment}
+        for module in server_modules(entry):
+            servers |= _module_files(folder, module)
+    for server in servers:
+        read |= _strings_in(server, wanted)
+    if not read:
+        return set()
+    for other in _python_files(root or folder):
+        if other.resolve() not in servers:
+            read -= _strings_in(other, read)
+            if not read:
+                break
+    return read
+
+
+def config_folders(root: Path) -> list[Path]:
+    """Every folder under `root` with a `.mcp.json`, hidden and dependency folders aside."""
+    return sorted(
+        path.parent
+        for path in root.rglob(MCP_CONFIG_FILE)
+        if path.is_file()
+        and not any(part.startswith(".") or part in _SKIPPED_FOLDERS for part in path.relative_to(root).parts[:-1])
+    )
+
+
 def plan_stdio_servers(
     folder: Path,
     agent_tools: Sequence[str],

@@ -30,6 +30,7 @@ from fi.alk.harness.mcp_stdio_plan import (
     plan_stdio_servers,
     rewrite_config,
     server_modules,
+    server_only_environment,
 )
 from fi.alk.harness.releases import ReleaseError
 
@@ -387,6 +388,72 @@ def test_an_mcp_file_compose_cant_read_is_refused_even_when_every_tool_is_routed
         _code_agent_process(source, _job(), code_agent, ["lock_card"])
     assert refused.value.code == "compose_agent_tools_unbound"
     assert ".mcp.json is not JSON" in refused.value.detail
+
+
+def _reads_setting(tmp_path: Path, *, agent_reads: bool = False, server_folder: str = ".") -> tuple[Path, dict]:
+    """An agent whose stdio server reads BANK_API_URL, which the reading listed as required."""
+    source = _stdio_agent_source(tmp_path)
+    if server_folder != ".":
+        (source / ".mcp.json").unlink()
+        (source / server_folder).mkdir()
+        (source / server_folder / ".mcp.json").write_text(
+            json.dumps({"mcpServers": {"bank": {"command": "python", "args": ["bank.py"]}}}), encoding="utf-8"
+        )
+        (source / server_folder / "bank.py").write_text(
+            'import os\nURL = os.environ["BANK_API_URL"]\n', encoding="utf-8"
+        )
+    (source / "server.py").write_text(
+        'import os\nURL = os.environ["BANK_API_URL"]\ndef lock_card(card_id):\n    pass\n', encoding="utf-8"
+    )
+    if agent_reads:
+        (source / "app.py").write_text('import os\nos.getenv("BANK_API_URL")\n', encoding="utf-8")
+    runtime = {**_RUNTIME, "required_environment": {"agent": ["BANK_API_URL"]}}
+    code_agent = {
+        "runtime": runtime,
+        "tool_entrypoints": [{"mode": "import", "tool": "lock_card", "module": "server", "callable": "lock_card"}],
+    }
+    return source, code_agent
+
+
+def test_a_setting_only_the_stdio_server_reads_is_not_asked_of_the_agent(tmp_path):
+    from fi.alk.harness.releases import _code_agent_process
+
+    source, code_agent = _reads_setting(tmp_path)
+    process, _, _ = _code_agent_process(source, _job(), code_agent, ["lock_card"])
+    assert json.loads(process.environment[STDIO_PLAN_ENV])["servers"] == {"bank": {"lock_card": "lock_card"}}
+
+
+def test_a_setting_the_agents_own_code_also_reads_is_still_asked_for(tmp_path):
+    from fi.alk.harness.releases import _code_agent_process
+
+    source, code_agent = _reads_setting(tmp_path, agent_reads=True)
+    with pytest.raises(ReleaseError) as refused:
+        _code_agent_process(source, _job(), code_agent, ["lock_card"])
+    assert refused.value.code == "compose_agent_unplanned"
+    assert "target_runtime_configuration_missing" in refused.value.detail
+    assert "BANK_API_URL" in refused.value.detail
+
+
+def test_a_setting_read_by_a_server_the_agent_does_not_start_is_still_asked_for(tmp_path):
+    from fi.alk.harness.releases import _code_agent_process
+
+    # The only server reading it is in tools/.mcp.json; the agent starts in the root, which has no file,
+    # so that server is never swapped and would run for real.
+    source, code_agent = _reads_setting(tmp_path, server_folder="tools")
+    (source / "server.py").write_text("def lock_card(card_id):\n    pass\n", encoding="utf-8")
+    code_agent["tool_entrypoints"] = []
+    with pytest.raises(ReleaseError) as refused:
+        _code_agent_process(source, _job(), code_agent, ["lock_card"])
+    assert "BANK_API_URL" in refused.value.detail
+
+
+def test_a_setting_named_in_a_server_entrys_own_env_counts_as_the_servers(tmp_path):
+    folder = _agent_folder(
+        tmp_path, {"bank": {"command": "npx", "args": ["bank-mcp"], "env": {"BANK_TOKEN": "x"}}}
+    )
+    assert server_only_environment(folder, ["BANK_TOKEN", "OTHER"]) == {"BANK_TOKEN"}
+    (folder / "app.py").write_text('TOKEN = "BANK_TOKEN"\n', encoding="utf-8")
+    assert server_only_environment(folder, ["BANK_TOKEN"]) == set()
 
 
 def test_a_server_module_the_agent_also_imports_keeps_the_door_in_front_of_its_tool(tmp_path):
