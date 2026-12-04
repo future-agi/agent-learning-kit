@@ -2195,6 +2195,90 @@ class OutboundAdapter:
         if sequence is not None:
             await self._flush_through_sequence(sequence)
 
+    def _prepare_scenario_turn_payload(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """Mask every declared secret on uncut fields in O(n) before bounding for regex redaction.
+
+        Exact-match redaction runs first on the full uncut strings so declared secrets of arbitrary
+        length straddling contract cut boundaries can never leak a prefix; bounding afterwards
+        keeps built-in regex redaction fast while preserving headroom past the final contract caps.
+        """
+        secrets = tuple(
+            secret
+            for secret in self._extra_secret_values
+            if len(secret) >= ob._SHORTEST_REDACTABLE_SECRET
+        )
+        result = dict(payload)
+        has_bool_truncated = isinstance(result.get("truncated"), bool)
+        was_truncated = bool(result["truncated"]) if has_bool_truncated else False
+
+        def scrub_and_bound(value: Any, bound: int, *, track_truncation: bool) -> Any:
+            nonlocal was_truncated
+            if not isinstance(value, str):
+                return value
+            cleaned = value
+            for secret in secrets:
+                cleaned = cleaned.replace(secret, "***")
+            if len(cleaned) > bound:
+                cleaned = cleaned[:bound]
+                if track_truncation:
+                    was_truncated = True
+            return cleaned
+
+        text_bound = ob.SCENARIO_TURN_TEXT_MAX_CHARS + 512
+        participant_bound = ob.SCENARIO_TURN_PARTICIPANT_MAX_CHARS + 256
+        preview_bound = ob.SCENARIO_TURN_TOOL_PREVIEW_MAX_CHARS + 256
+
+        result["text"] = scrub_and_bound(
+            result.get("text"), text_bound, track_truncation=True
+        )
+        result["participant"] = scrub_and_bound(
+            result.get("participant"), participant_bound, track_truncation=False
+        )
+        raw_tool_calls = result.get("tool_calls")
+        if isinstance(raw_tool_calls, list):
+            if len(raw_tool_calls) > ob.SCENARIO_TURN_MAX_TOOL_CALLS:
+                was_truncated = True
+            scrubbed_calls: list[Any] = []
+            for entry in raw_tool_calls[: ob.SCENARIO_TURN_MAX_TOOL_CALLS]:
+                if not isinstance(entry, dict):
+                    scrubbed_calls.append(entry)
+                    continue
+                updated = dict(entry)
+                if isinstance(updated.get("id"), str):
+                    cleaned_id = scrub_and_bound(
+                        updated["id"], 128 + 256, track_truncation=False
+                    )
+                    updated["id"] = ob.redact_outbound_text(cleaned_id)[:128] or "call"
+                if isinstance(updated.get("name"), str):
+                    cleaned_name = scrub_and_bound(
+                        updated["name"], 255 + 256, track_truncation=False
+                    )
+                    updated["name"] = ob.redact_outbound_text(cleaned_name)[:255] or "tool"
+                for key in ("args_preview", "result_preview"):
+                    updated[key] = scrub_and_bound(
+                        updated.get(key), preview_bound, track_truncation=True
+                    )
+                scrubbed_calls.append(updated)
+            result["tool_calls"] = scrubbed_calls
+        handoff = result.get("handoff")
+        if isinstance(handoff, dict):
+            updated_handoff = dict(handoff)
+            for key in ("from", "to"):
+                if isinstance(updated_handoff.get(key), str):
+                    cleaned_party = scrub_and_bound(
+                        updated_handoff[key], participant_bound, track_truncation=False
+                    )
+                    updated_handoff[key] = (
+                        ob.redact_outbound_text(cleaned_party)[
+                            : ob.SCENARIO_TURN_PARTICIPANT_MAX_CHARS
+                        ]
+                        or "unknown"
+                    )
+            result["handoff"] = updated_handoff
+        if has_bool_truncated and was_truncated:
+            result["truncated"] = True
+        return result
+
     async def scenario_turn(self, payload: Mapping[str, Any]) -> None:
         """Spool a per-turn `scenario_turn` event for periodic (<= 2 s) batched flush.
 
@@ -2206,6 +2290,8 @@ class OutboundAdapter:
         try:
             if not isinstance(payload, Mapping):
                 raise TypeError("scenario_turn payload must be a mapping")
+            if "turn" not in payload or "role" not in payload:
+                raise ValueError("scenario_turn payload missing required turn or role")
             raw_tool_calls = payload.get("tool_calls")
             tool_calls = (
                 raw_tool_calls
@@ -2227,14 +2313,15 @@ class OutboundAdapter:
                 handoff=payload.get("handoff"),
                 extra_secret_values=self._extra_secret_values,
             )
+            prepared = self._prepare_scenario_turn_payload(normalized)
             await self._aemit_event(
                 stage=HarnessStage.RUNNING,
                 type_=ob.OutboundEventType.SCENARIO_TURN,
-                payload=normalized,
+                payload=prepared,
             )
         except Exception as exc:  # noqa: BLE001 - best-effort telemetry, never fails a call or leaks secrets
             logger.warning(
-                "outbound scenario_turn dropped scenario=%s: %s",
+                "scenario_turn_not_spooled scenario=%s: %s",
                 scenario_key,
                 type(exc).__name__,
             )

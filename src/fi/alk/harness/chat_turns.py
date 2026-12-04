@@ -12,14 +12,12 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 from .outbound import (
-    EVENT_PAYLOAD_MAX_BYTES,
     SCENARIO_TURN_MAX_TOOL_CALLS,
-    SCENARIO_TURN_PARTICIPANT_MAX_CHARS,
-    SCENARIO_TURN_TEXT_MAX_CHARS,
-    SCENARIO_TURN_TOOL_PREVIEW_MAX_CHARS,
     ScenarioTurnRole,
     ScenarioTurnToolCallStatus,
-    redact_outbound_text,
+    _SHORTEST_REDACTABLE_SECRET,
+    _USERINFO_PATTERN,
+    _mask_userinfo,
 )
 from .run.conversation import Exchange
 
@@ -28,16 +26,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-_TURN_DRAIN_TIMEOUT_SECONDS = 2.0
-
-# Bound raw serialization work on the event loop while keeping generous headroom past the final
-# contract limits (4000 / 500 / 120) so secrets straddling those cut boundaries remain whole for
-# full declared-secret redaction in `build_event_record` before final truncation.
-_RAW_SECRET_HEADROOM_CHARS = 256
-_RAW_TEXT_BOUND_CHARS = SCENARIO_TURN_TEXT_MAX_CHARS + 2 * _RAW_SECRET_HEADROOM_CHARS
-_RAW_PREVIEW_BOUND_CHARS = SCENARIO_TURN_TOOL_PREVIEW_MAX_CHARS + _RAW_SECRET_HEADROOM_CHARS
-_RAW_PARTICIPANT_BOUND_CHARS = SCENARIO_TURN_PARTICIPANT_MAX_CHARS + _RAW_SECRET_HEADROOM_CHARS
-_RAW_PREVIEW_MAX_COLLECTION_ITEMS = 64
+_TURN_DRAIN_TIMEOUT_SECONDS = 5.0
 
 _SPEAKER_TO_ROLE: dict[str, ScenarioTurnRole] = {
     "customer": ScenarioTurnRole.CALLER,
@@ -47,62 +36,30 @@ _SPEAKER_TO_ROLE: dict[str, ScenarioTurnRole] = {
 }
 
 
-def _bound_preview_value(value: Any, limit: int, *, depth: int = 0) -> tuple[Any, bool]:
-    if isinstance(value, str):
-        if len(value) > limit:
-            return value[:limit], True
-        return value, False
-    if depth >= 4:
-        text = str(value)
-        if len(text) > limit:
-            return text[:limit], True
-        return text, False
-    if isinstance(value, Mapping):
-        bounded: dict[str, Any] = {}
-        cut = False
-        for index, (key, item) in enumerate(value.items()):
-            if index >= _RAW_PREVIEW_MAX_COLLECTION_ITEMS:
-                cut = True
-                break
-            key_str = str(key)
-            if len(key_str) > limit:
-                key_str = key_str[:limit]
-                cut = True
-            bounded_item, item_cut = _bound_preview_value(item, limit, depth=depth + 1)
-            bounded[key_str] = bounded_item
-            cut = cut or item_cut
-        return bounded, cut
-    if isinstance(value, (list, tuple)):
-        bounded_list: list[Any] = []
-        cut = False
-        for index, item in enumerate(value):
-            if index >= _RAW_PREVIEW_MAX_COLLECTION_ITEMS:
-                cut = True
-                break
-            bounded_item, item_cut = _bound_preview_value(item, limit, depth=depth + 1)
-            bounded_list.append(bounded_item)
-            cut = cut or item_cut
-        return bounded_list, cut
-    return value, False
+def _mask_local_text(value: str, secret_values: tuple[str, ...]) -> str:
+    """Linear-time local secret and URL-userinfo masking without cutting the string.
+
+    Never truncates strings in the worker so full declared-secret redaction in the parent
+    (`OutboundAdapter.scenario_turn` / `build_event_record`) always sees every secret whole.
+    """
+    cleaned = value
+    for secret in secret_values:
+        if len(secret) >= _SHORTEST_REDACTABLE_SECRET:
+            cleaned = cleaned.replace(secret, "***")
+    if "://" in cleaned:
+        cleaned = _USERINFO_PATTERN.sub(_mask_userinfo, cleaned)
+    return cleaned
 
 
-def _bounded_preview_text(value: Any, limit: int = _RAW_PREVIEW_BOUND_CHARS) -> tuple[str, bool]:
+def _serialize_preview(value: Any) -> str:
     if value is None:
-        return "", False
+        return ""
     if isinstance(value, str):
-        if len(value) > limit:
-            return value[:limit], True
-        return value, False
-    bounded_value, cut = _bound_preview_value(value, limit)
+        return value
     try:
-        rendered = json.dumps(
-            bounded_value, sort_keys=True, default=str, ensure_ascii=False
-        )
+        return json.dumps(value, sort_keys=True, default=str, ensure_ascii=False)
     except Exception:  # noqa: BLE001 - best-effort preview serialization
-        rendered = str(bounded_value)
-    if len(rendered) > limit:
-        return rendered[:limit], True
-    return rendered, cut
+        return str(value)
 
 
 def _tool_call_payload(
@@ -111,16 +68,17 @@ def _tool_call_payload(
     turn: int,
     index: int,
     secret_values: tuple[str, ...],
-    preview_bound: int,
-) -> tuple[dict[str, Any], bool]:
+) -> dict[str, Any]:
     runtime_ids = getattr(call, "runtime_ids", None)
     raw_id = ""
     if isinstance(runtime_ids, Mapping):
         raw_id = str(
             runtime_ids.get("call_id") or runtime_ids.get("tool_call_id") or ""
         ).strip()
-    call_id = (raw_id or f"call-{turn}-{index}")[:128]
-    tool_name = (str(getattr(call, "name", "") or "").strip() or "tool")[:255]
+    call_id = _mask_local_text(raw_id or f"call-{turn}-{index}", secret_values)
+    tool_name = _mask_local_text(
+        str(getattr(call, "name", "") or "").strip() or "tool", secret_values
+    )
     ok = getattr(call, "ok", True)
     refused = bool(getattr(call, "refused", False))
     error = str(getattr(call, "error", "") or "").strip()
@@ -145,28 +103,25 @@ def _tool_call_payload(
         latency_ms: int | None = int(round((ended_at - started_at) * 1000.0))
     else:
         latency_ms = None
-    raw_args, args_cut = _bounded_preview_text(
-        getattr(call, "arguments", None), preview_bound
+    args_preview = _mask_local_text(
+        _serialize_preview(getattr(call, "arguments", None)), secret_values
     )
-    args_preview = redact_outbound_text(raw_args, secret_values)
     raw_result_value = (
         error
         if status is ScenarioTurnToolCallStatus.ERROR and error
         else getattr(call, "result", None)
     )
-    raw_result, result_cut = _bounded_preview_text(raw_result_value, preview_bound)
-    result_preview = redact_outbound_text(raw_result, secret_values)
-    return (
-        {
-            "id": call_id,
-            "name": tool_name,
-            "status": status.value,
-            "latency_ms": latency_ms,
-            "args_preview": args_preview,
-            "result_preview": result_preview,
-        },
-        args_cut or result_cut,
+    result_preview = _mask_local_text(
+        _serialize_preview(raw_result_value), secret_values
     )
+    return {
+        "id": call_id,
+        "name": tool_name,
+        "status": status.value,
+        "latency_ms": latency_ms,
+        "args_preview": args_preview,
+        "result_preview": result_preview,
+    }
 
 
 class ChatTurnEmitter:
@@ -174,8 +129,8 @@ class ChatTurnEmitter:
 
     `on_exchange` is synchronous inside `converse`, so turn indices and monotonic offsets
     are captured immediately while async delivery runs sequentially on a queue worker.
-    Final field/byte truncation runs in `build_event_record` after full declared-secret
-    redaction so secrets straddling contract cut boundaries never leak prefixes.
+    Strings are never truncated before parent declared-secret redaction so secrets of any
+    length straddling contract cut boundaries never leak prefixes.
     """
 
     def __init__(
@@ -264,25 +219,15 @@ class ChatTurnEmitter:
         self._seen_calls = total_calls
         was_truncated = len(new_calls) > SCENARIO_TURN_MAX_TOOL_CALLS
         selected = new_calls[:SCENARIO_TURN_MAX_TOOL_CALLS]
-        preview_bound = min(
-            _RAW_PREVIEW_BOUND_CHARS,
-            max(
-                _RAW_SECRET_HEADROOM_CHARS,
-                (EVENT_PAYLOAD_MAX_BYTES // max(1, 2 * len(selected)))
-                + _RAW_SECRET_HEADROOM_CHARS,
-            ),
-        )
-        tool_calls: list[dict[str, Any]] = []
-        for index, call in enumerate(selected):
-            entry, entry_cut = _tool_call_payload(
+        tool_calls = [
+            _tool_call_payload(
                 call,
                 turn=turn,
                 index=index,
                 secret_values=self._secret_values,
-                preview_bound=preview_bound,
             )
-            tool_calls.append(entry)
-            was_truncated = was_truncated or entry_cut
+            for index, call in enumerate(selected)
+        ]
         return tool_calls, was_truncated
 
     def on_exchange(self, exchange: Exchange) -> None:
@@ -304,14 +249,11 @@ class ChatTurnEmitter:
             role, raw_participant = self._resolve_role_and_participant(exchange)
             tool_calls, truncated = self._collect_tool_calls(role, turn_index)
 
-            raw_text = str(getattr(exchange, "text", "") or "")
-            if len(raw_text) > _RAW_TEXT_BOUND_CHARS:
-                raw_text = raw_text[:_RAW_TEXT_BOUND_CHARS]
-                truncated = True
-            redacted_text = redact_outbound_text(raw_text, self._secret_values)
-            bounded_participant = raw_participant[:_RAW_PARTICIPANT_BOUND_CHARS]
-            redacted_participant = redact_outbound_text(
-                bounded_participant, self._secret_values
+            redacted_text = _mask_local_text(
+                str(getattr(exchange, "text", "") or ""), self._secret_values
+            )
+            redacted_participant = _mask_local_text(
+                raw_participant, self._secret_values
             )
             payload = {
                 "scenario_key": self._scenario_key,
