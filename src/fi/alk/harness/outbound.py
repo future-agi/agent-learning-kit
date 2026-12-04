@@ -96,6 +96,8 @@ HEARTBEAT_MAX_ACTIVE_ITEMS = 5000
 SCENARIO_TURN_TEXT_MAX_CHARS = 4000
 SCENARIO_TURN_PARTICIPANT_MAX_CHARS = 120
 SCENARIO_TURN_TOOL_PREVIEW_MAX_CHARS = 500
+SCENARIO_TURN_TOOL_ID_MAX_CHARS = 128
+SCENARIO_TURN_TOOL_NAME_MAX_CHARS = 255
 SCENARIO_TURN_MAX_TOOL_CALLS = 100
 # N7: a cumulative-bytes cap on top of EVENTS_MAX_BATCH's event-count cap. 100 events * 32KB could
 # reach ~3.2MB; this keeps a proactively-built batch comfortably under a common ~1MB ingress cap
@@ -1040,6 +1042,14 @@ def truncate_scenario_turn_payload(
                 capped_calls.append(entry)
                 continue
             updated = dict(entry)
+            raw_id = updated.get("id")
+            if isinstance(raw_id, str) and len(raw_id) > SCENARIO_TURN_TOOL_ID_MAX_CHARS:
+                updated["id"] = raw_id[:SCENARIO_TURN_TOOL_ID_MAX_CHARS]
+                was_truncated = True
+            raw_name = updated.get("name")
+            if isinstance(raw_name, str) and len(raw_name) > SCENARIO_TURN_TOOL_NAME_MAX_CHARS:
+                updated["name"] = raw_name[:SCENARIO_TURN_TOOL_NAME_MAX_CHARS]
+                was_truncated = True
             for key in ("args_preview", "result_preview"):
                 raw_preview = updated.get(key)
                 if isinstance(raw_preview, str):
@@ -1049,6 +1059,21 @@ def truncate_scenario_turn_payload(
                     was_truncated = was_truncated or preview_cut
             capped_calls.append(updated)
         result["tool_calls"] = capped_calls
+
+    raw_handoff = result.get("handoff")
+    if isinstance(raw_handoff, dict):
+        updated_handoff = dict(raw_handoff)
+        for key in ("from", "to"):
+            raw_participant = updated_handoff.get(key)
+            if (
+                isinstance(raw_participant, str)
+                and len(raw_participant) > SCENARIO_TURN_PARTICIPANT_MAX_CHARS
+            ):
+                updated_handoff[key], participant_cut = truncate_text(
+                    raw_participant, SCENARIO_TURN_PARTICIPANT_MAX_CHARS
+                )
+                was_truncated = was_truncated or participant_cut
+        result["handoff"] = updated_handoff
 
     if has_bool_truncated and was_truncated:
         result["truncated"] = True
@@ -1386,7 +1411,7 @@ def build_event_record(
                     redacted_calls.append(entry)
                     continue
                 redacted_entry = dict(entry)
-                for key in ("args_preview", "result_preview"):
+                for key in ("id", "name", "args_preview", "result_preview"):
                     raw_preview = redacted_entry.get(key)
                     if isinstance(raw_preview, str):
                         redacted_entry[key] = redact_outbound_text(
@@ -1394,6 +1419,16 @@ def build_event_record(
                         )
                 redacted_calls.append(redacted_entry)
             payload["tool_calls"] = redacted_calls
+        handoff = payload.get("handoff")
+        if isinstance(handoff, dict):
+            redacted_handoff = dict(handoff)
+            for key in ("from", "to"):
+                raw_participant = redacted_handoff.get(key)
+                if isinstance(raw_participant, str):
+                    redacted_handoff[key] = redact_outbound_text(
+                        raw_participant, extra_secret_values
+                    )
+            payload["handoff"] = redacted_handoff
     elif type is OutboundEventType.WORLD_UNHEALTHY:
         cause = payload.get("cause")
         if isinstance(cause, str):

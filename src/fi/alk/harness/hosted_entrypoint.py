@@ -2229,22 +2229,30 @@ class OutboundAdapter:
             if not isinstance(raw_call, Mapping):
                 continue
             cleaned_id = scrub_and_bound(
-                str(raw_call.get("id") or ""), 128 + 256, track_truncation=False
+                str(raw_call.get("id") or ""),
+                ob.SCENARIO_TURN_TOOL_ID_MAX_CHARS + 256,
+                track_truncation=True,
             )
+            redacted_id = ob.redact_outbound_text(
+                cleaned_id, self._extra_secret_values
+            ).strip()
+            if len(redacted_id) > ob.SCENARIO_TURN_TOOL_ID_MAX_CHARS:
+                was_truncated = True
             tool_id = (
-                ob.redact_outbound_text(cleaned_id, self._extra_secret_values).strip()[
-                    :128
-                ]
-                or f"tool-{index}"
+                redacted_id[: ob.SCENARIO_TURN_TOOL_ID_MAX_CHARS] or f"tool-{index}"
             )
             cleaned_name = scrub_and_bound(
-                str(raw_call.get("name") or ""), 255 + 256, track_truncation=False
+                str(raw_call.get("name") or ""),
+                ob.SCENARIO_TURN_TOOL_NAME_MAX_CHARS + 256,
+                track_truncation=True,
             )
+            redacted_name = ob.redact_outbound_text(
+                cleaned_name, self._extra_secret_values
+            ).strip()
+            if len(redacted_name) > ob.SCENARIO_TURN_TOOL_NAME_MAX_CHARS:
+                was_truncated = True
             tool_name = (
-                ob.redact_outbound_text(cleaned_name, self._extra_secret_values).strip()[
-                    :255
-                ]
-                or "unknown_tool"
+                redacted_name[: ob.SCENARIO_TURN_TOOL_NAME_MAX_CHARS] or "unknown_tool"
             )
             raw_status = raw_call.get("status")
             status_text = (
@@ -2285,19 +2293,25 @@ class OutboundAdapter:
             cleaned_from = scrub_and_bound(
                 str(raw_handoff.get("from") or ""),
                 participant_bound,
-                track_truncation=False,
+                track_truncation=True,
             )
-            from_participant = ob.redact_outbound_text(
+            redacted_from = ob.redact_outbound_text(
                 cleaned_from, self._extra_secret_values
-            ).strip()[: ob.SCENARIO_TURN_PARTICIPANT_MAX_CHARS]
+            ).strip()
+            if len(redacted_from) > ob.SCENARIO_TURN_PARTICIPANT_MAX_CHARS:
+                was_truncated = True
+            from_participant = redacted_from[: ob.SCENARIO_TURN_PARTICIPANT_MAX_CHARS]
             cleaned_to = scrub_and_bound(
                 str(raw_handoff.get("to") or ""),
                 participant_bound,
-                track_truncation=False,
+                track_truncation=True,
             )
-            to_participant = ob.redact_outbound_text(
+            redacted_to = ob.redact_outbound_text(
                 cleaned_to, self._extra_secret_values
-            ).strip()[: ob.SCENARIO_TURN_PARTICIPANT_MAX_CHARS]
+            ).strip()
+            if len(redacted_to) > ob.SCENARIO_TURN_PARTICIPANT_MAX_CHARS:
+                was_truncated = True
+            to_participant = redacted_to[: ob.SCENARIO_TURN_PARTICIPANT_MAX_CHARS]
             if from_participant and to_participant:
                 normalized_handoff = {
                     "from": from_participant,
