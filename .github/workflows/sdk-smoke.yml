@@ -8,6 +8,13 @@ on:
   push:
   pull_request:
 
+# Only first-attempt PR runs share a group; keep pushes and explicit reruns independent.
+concurrency:
+  group: >-
+    ${{ github.workflow }}-${{ github.event_name }}-${{
+      github.event_name == 'pull_request' && github.run_attempt == '1' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == '1' }}
+
 jobs:
   openai-agents-sdk:
     # The kit's hook against the real OpenAI Agents SDK, pinned to the version its internals were
@@ -404,6 +411,7 @@ jobs:
           tests/test_retell_webcall_bridge.py
           tests/harness/test_process_runtime.py
           tests/harness/test_provider_import.py
+          tests/harness/test_provider_drift.py
           tests/harness/test_multi_agent_compatibility_references.py
           tests/harness/test_source_folder.py
           tests/test_harness_sandbox_server.py
@@ -512,6 +520,7 @@ jobs:
           tests/harness/test_authoring_entrypoint_find_agents.py
           tests/harness/test_seed_contract.py
           tests/harness/test_browser_environment.py
+          tests/harness/test_container_image.py
           tests/test_bump_deployment_values.py
           tests/test_release_workflow.py
           tests/test_e2b_template_build_id.py

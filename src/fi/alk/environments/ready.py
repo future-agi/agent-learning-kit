@@ -41,13 +41,17 @@ MANIFEST = "ready-environments.json"
 READY_ENVIRONMENTS = (
     "banking",
     "clinic_scheduling",
+    "finance_operations",
     "hr",
     "internal_it",
     "internal_knowledge",
+    "logistics_delivery",
+    "procurement",
     "retail",
     "saas_subscriptions",
     "sales_intake",
     "service_scheduling",
+    "taskly_site",
 )
 # The platform refuses the whole list when one archive is past these, so a release fails here
 # first. They mirror future-agi's simulate/services/ready_environments.py: keep them equal.

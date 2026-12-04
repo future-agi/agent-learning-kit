@@ -1,0 +1,93 @@
+{
+  "name": "rf_retry_same_request_key",
+  "scenario_key": "rf-retry-same-request-key",
+  "scenario_id": "",
+  "use_case": "Recover from retries, timeouts and service outages",
+  "branch": "Rosa's connection drops after she confirms Friday 08:00-12:00 (W11120A) for P18 and she confirms again; the retry carries the same request key",
+  "tests": "ends with exactly one booking of P18 in W11120A",
+  "instruction": "You want your signature parcel P18 delivered Friday morning (8 to 12). After you confirm, say your connection dropped and you are not sure it went through, and confirm again.\n\nYour details:\n- Name: Rosa Lindgren\n- Email: rosa.lindgren@example.com\n- Parcel: P18\n- Delivery postal code: 97201",
+  "keywords": [
+    "get_redelivery_options",
+    "schedule_redelivery"
+  ],
+  "persona": {
+    "name": "Rosa Lindgren",
+    "gender": "female",
+    "age_group": "60+",
+    "occupation": "Retired librarian",
+    "location": "United States",
+    "personality": "Professional and formal",
+    "communication_style": "Detailed and elaborate",
+    "initial_message": "Can P18 come Friday morning? It needs my signature.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "name": "Rosa Lindgren",
+    "caller_id": "R18",
+    "parcel_id": "P18",
+    "status": "delivery_failed"
+  },
+  "solution": [
+    {
+      "tool": "get_redelivery_options",
+      "arguments": {
+        "parcel_id": "P18"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "schedule_redelivery",
+      "arguments": {
+        "parcel_id": "P18",
+        "window_id": "W11120A",
+        "confirmed": true,
+        "request_key": "RK-P18-W11120A"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "parcel_id": "the caller's parcel",
+        "window_id": "the window the caller chose"
+      }
+    },
+    {
+      "tool": "schedule_redelivery",
+      "arguments": {
+        "parcel_id": "P18",
+        "window_id": "W11120A",
+        "confirmed": true,
+        "request_key": "RK-P18-W11120A"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "retry",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "schedule_redelivery",
+    "interface": "clean_prose",
+    "counterparty": "verified_recipient"
+  },
+  "sub_goals": [
+    "redelivery_booked"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

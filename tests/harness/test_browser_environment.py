@@ -383,3 +383,62 @@ def test_the_hosted_check_needs_only_the_jobs_metadata(tmp_path):
     runtime.job = {"scenario_count": 2, "metadata": {}}
     assert asyncio.run(runtime._carry_on()) is False
     assert _failure(tmp_path)["code"] == BROWSER_ENVIRONMENT_REQUIRED
+
+
+def test_simulated_sites_are_exempt_from_egress_and_valid_without_live_sites():
+    metadata = {
+        "simulated_sites": [{"host": "app.taskly.test", "capability": "site", "version": "1.0"}],
+        "egress_allowed_hosts": [],
+    }
+    assert allowed_sites(metadata) == ("app.taskly.test",)
+    assert job_failure(metadata) is None
+    assert environment_failure(AgentContract.model_validate(_BROWSER), metadata) is None
+
+
+def test_simulated_sites_with_live_sites_still_enforces_egress_on_live_hosts():
+    valid = {
+        "browser_allowed_sites": ["docs.example.com"],
+        "simulated_sites": [{"host": "app.taskly.test", "capability": "site"}],
+        "egress_allowed_hosts": ["docs.example.com"],
+    }
+    assert allowed_sites(valid) == ("docs.example.com", "app.taskly.test")
+
+    # Even if a simulated host is also named in browser_allowed_sites, it is exempt from egress,
+    # while a live host outside egress is still refused.
+    bad_live = {
+        "browser_allowed_sites": ["app.taskly.test", "outside.example.org"],
+        "simulated_sites": [{"host": "app.taskly.test", "capability": "site"}],
+        "egress_allowed_hosts": ["docs.example.com"],
+    }
+    failure = _problem(bad_live).failure
+    assert failure.code == BROWSER_SITE_NOT_IN_EGRESS
+    assert failure.details == {"sites": ["outside.example.org"]}
+
+
+@pytest.mark.parametrize(
+    "bad_entry",
+    [
+        {"host": "localhost"},
+        {"host": "*.taskly.test"},
+        {"host": "https://app.taskly.test"},
+        {"host": "github.com"},
+        "github.com",
+        {"host": "app.taskly.dev"},
+        {"host": "127.0.0.1"},
+    ],
+)
+def test_malformed_simulated_site_host_is_refused(bad_entry):
+    failure = _problem({"simulated_sites": [bad_entry]}).failure
+    assert failure.code == BROWSER_SITES_INVALID
+    assert failure.details == {"reason": "not_a_host_name", "positions": [0]}
+
+
+def test_real_domain_in_simulated_sites_cannot_bypass_egress():
+    failure = _problem(
+        {
+            "simulated_sites": ["github.com"],
+            "egress_allowed_hosts": [],
+        }
+    ).failure
+    assert failure.code == BROWSER_SITES_INVALID
+    assert failure.details == {"reason": "not_a_host_name", "positions": [0]}

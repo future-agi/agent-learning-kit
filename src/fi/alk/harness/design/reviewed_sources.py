@@ -228,13 +228,13 @@ def bind_reviewed_sources(
                 "The resumed design has a different approved snapshot.",
             )
         if design.reviewed_source is None and (
-            design.provenance or (design.documents and design.stage != "interview")
+            design.provenance or (design.reviewable_documents and design.stage != "interview")
         ):
             raise ReleaseError(
                 "source_snapshot_changed",
                 "Start a new design to replace unreviewed source changes.",
             )
-        _validate_receipt(receipt, reviewed, design.documents)
+        _validate_receipt(receipt, reviewed, design.reviewable_documents)
         evidence = project_evidence(
             reviewed,
             task=design.requirements.strip() or f"Design {design.name}",
@@ -272,7 +272,7 @@ def bind_reviewed_sources(
 
 def load_evidence(workspace: Path, design: Design) -> dict[str, Any]:
     if design.reviewed_source is None:
-        if design.documents:
+        if design.reviewable_documents:
             raise ReleaseError("source_review_required", REVIEW_REQUIRED)
         return {}
     try:

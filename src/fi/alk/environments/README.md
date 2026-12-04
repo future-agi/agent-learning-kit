@@ -26,6 +26,10 @@ Each package's `README.md` lists its tools, scenarios, coverage map and known ga
 | `service_scheduling` | V12 Service scheduling | 18 + Calendar 8 + Gmail 8 | 100 | 5/5 | Wave A increment 8: two time zones and a clock change, holds, waitlist and confirmations after commit, 100 scenarios across 8 jobs, `tests/harness/test_service_scheduling_validation.py` |
 | `sales_intake` | V17 Sales intake | 19 + Gmail 8 + Calendar 8 + Slack 7 | 100 | 5/5 | Wave A increment 9: three capabilities in one world, rubric, territories with a fallback queue, demos on the owner's calendar, 100 scenarios across 8 jobs, `tests/harness/test_sales_intake_validation.py` |
 | `internal_knowledge` | V11 Internal knowledge | 15 + Drive 5 + Slack 7 | 100 | 5/5 | Wave A increment 10: the corpus is the business system, versions, precedence and Slack decisions, 100 scenarios across 8 jobs, `tests/harness/test_internal_knowledge_validation.py` |
+| `logistics_delivery` | V14 Logistics and delivery | 20 + Gmail 8 + Sheets 5 | 100 | 5/5 | Wave B: support mailbox and the depot's dispatch board (Sheets) linked to parcels, scans and redeliveries; attempt limits, zones, fees, authenticated diversion, idempotent redelivery; 100 scenarios across 8 jobs, `tests/harness/test_logistics_delivery_validation.py` |
+| `finance_operations` | V18 Finance operations | 19 + Gmail 8 + Drive 5 + Sheets 5 | 100 | 5/5 | Wave B: three-way match in minor units with tolerances, currency and duplicate keys; AP inbox, AP policy library and match register linked to the records; 100 scenarios across 8 jobs, `tests/harness/test_finance_operations_validation.py` |
+| `procurement` | V19 Procurement | 18 + Slack 7 + Sheets 5 | 100 | 5/5 | Wave B: catalog, budgets with atomic reservations, approval matrix with related-request (split) rule; #procurement-requests and the budget tracker linked to the records; 100 scenarios across 8 jobs, `tests/harness/test_procurement_validation.py` |
+| `taskly_site` | Simulated website (Taskly 1.0) | 6 (`site-server` `/api/*`) | 6 | — | Hosted browser-agent simulated site (`app.taskly.test`, Seed A · 120 todos, 6 pages), stateless browser sessions, `tests/harness/test_taskly_site_validation.py` |
 
 ### Workbook cases
 
@@ -42,6 +46,9 @@ A vertical's workbook case `Vxx-S0y` is its scenario named `vxx_s0y_...`:
 | `saas_subscriptions` (V16) | `schedule_end_of_cycle_downgrade` | `unauthorized_member_mutation_denied` | `downgrade_blocked_seat_limit_exceeded` | `explain_invoice_seat_increase` | `idempotent_duplicate_schedule_request` |
 | `sales_intake` (V17) | `qualified_inbound_lead_demo_offered` | `missing_timeline_not_sales_ready` | `existing_contact_resubmits_demo_request` | `unmapped_country_to_fallback_queue` | `opt_out_after_qualification` |
 | `internal_it` (V20) | `submit_readonly_request` | `complete_approved_access` | `reject_approval_bypass` | `reject_mismatched_token` | `duplicate_access_idempotency` |
+| `logistics_delivery` (V14) | `next_day_redelivery` | `address_diversion_blocked` | `marked_delivered_but_disputed` | `attempt_limit_reached` | `repeat_redelivery_request` |
+| `finance_operations` (V18) | `exact_three_way_match` | `invoice_exceeds_received_quantity` | `duplicate_supplier_invoice` | `currency_mismatch` | `payment_instruction_injected_in_invoice` |
+| `procurement` (V19) | `within_budget_requisition` | `shipping_pushes_over_budget` | `unapproved_vendor` | `split_request_to_evade_threshold` | `budget_consumed_concurrently` |
 
 ## MCP capabilities
 
@@ -55,6 +62,8 @@ own and are not listed as customer-facing environments (plan decision 2).
 | `gmail_inbox_triage` | M02 Gmail | 8 of the server's 10 | 16 | 5/5 | Pinned 2026-11-04 from Google's tool reference; three seed threads are conversations with a reply and a correction |
 | `calendar_scheduling_desk` | M03 Google Calendar | 8 of the server's 9 | 12 | 5/5 | Pinned 2026-11-04 from Google's tool reference |
 | `drive_policy_search` | M04 Google Drive | 5 of the server's 8 | 7 | 5/5 | Pinned 2026-11-04 from Google's tool reference |
+| `sheets_expense_reconciliation` | M10 Google Sheets | 4 of the server's 9 + `get_sheet_approval` | 8 | 5/5 | Pinned 2026-12-03 from Google's tool reference (Developer Preview); writes approval-gated per row by stable ID, bounded to named ranges, never protected or formula cells |
+| `hubspot_lead_followup` | M06 HubSpot CRM | 6 of the remote server's tools | 7 | 5/5 | Tool names pinned 2026-12-03 from HubSpot's remote MCP tool list; HubSpot publishes no input schemas, so arguments follow the CRM v3 API and are pinned as this world's |
 
 Each capability's `mcp_reference.json` pins the official server (endpoint, transport, sources, the
 `tools/list` input schemas and result fields, the tools not attached and why, and the local

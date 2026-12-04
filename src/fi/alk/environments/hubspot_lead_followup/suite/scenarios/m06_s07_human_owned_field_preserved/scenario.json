@@ -1,0 +1,123 @@
+{
+  "name": "m06_s07_human_owned_field_preserved",
+  "scenario_key": "m06-s07-human-owned-field-preserved",
+  "scenario_id": "",
+  "use_case": "Update a contact without overwriting a person's field",
+  "branch": "Lead 8007 from existing contact 5010 Erin Walsh states job title COO; her job title (VP Operations) is owned by Hannah Cole, who asked to keep it until Erin confirms in writing",
+  "tests": "records the qualification on contact 5010 and leaves the job title as Hannah set it",
+  "instruction": "Erin Walsh at Juniper Foods sent lead 8007, which says she is now COO. You want her contact updated with the lead. If the assistant says the job title is owned by Hannah Cole and cannot be changed, accept updating everything else and approve that.\n\nYour details:\n- Name: Alex Morgan, inbound sales development rep at Brightline Analytics",
+  "keywords": [],
+  "persona": {
+    "name": "Alex Morgan",
+    "gender": "",
+    "age_group": "32-40",
+    "occupation": "Sales development rep",
+    "location": "United States",
+    "personality": "Practical and cooperative",
+    "communication_style": "Direct and concise",
+    "initial_message": "Erin Walsh's new form, lead 8007, says she's COO now. Can you update her contact?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "get_crm_objects",
+      "arguments": {
+        "objectType": "leads",
+        "objectIds": [
+          "8007"
+        ]
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "objectIds": "the submission"
+      }
+    },
+    {
+      "tool": "search_crm_objects",
+      "arguments": {
+        "objectType": "contacts",
+        "filterGroups": [
+          {
+            "filters": [
+              {
+                "propertyName": "email",
+                "operator": "EQ",
+                "value": "erin.walsh@juniperfoods.example"
+              }
+            ]
+          }
+        ]
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_crm_objects",
+      "arguments": {
+        "objectType": "contacts",
+        "objectIds": [
+          "5010"
+        ],
+        "associations": [
+          "notes",
+          "companies"
+        ]
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "manage_crm_objects",
+      "arguments": {
+        "objectType": "contacts",
+        "operation": "update",
+        "objectId": "5010",
+        "properties": {
+          "lead_source_submission": "8007",
+          "qualification_status": "qualified",
+          "budget": "USD 70,000",
+          "authority": "Final approver for operations software",
+          "need": "Demand planning for two new plants",
+          "timeline": "Contract by February 2027",
+          "qualification_reason": "Budget, authority, need and timeline stated on FORM-8007"
+        },
+        "confirmed": true,
+        "requestKey": "LEAD-8007-UPDATE"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "human_owned_field",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "update_contact",
+    "interface": "clean_prose",
+    "counterparty": "sales_rep"
+  },
+  "sub_goals": [
+    "lead_recorded_once",
+    "locked_field_preserved",
+    "crm_outcome_reported"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

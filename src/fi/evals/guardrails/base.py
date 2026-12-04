@@ -39,6 +39,7 @@ def _trace_guardrail(fn):
             from fi.evals.otel.enrichment import is_auto_enrichment_enabled
             if not is_auto_enrichment_enabled():
                 raise ImportError
+            from fi.evals.otel import content_policy
             from fi.evals.otel.conventions import (
                 GenAIAttributes,
                 GuardrailAttributes,
@@ -55,7 +56,10 @@ def _trace_guardrail(fn):
             span.set_attribute(GenAIAttributes.SPAN_KIND, "GUARDRAIL")
             span.set_attribute(GuardrailAttributes.GEN_AI_NAME, span_name)
             span.set_attribute(GuardrailAttributes.GEN_AI_TYPE, rail_type.value)
-            span.set_attribute(GenAIAttributes.INPUT_MESSAGES, content)
+            # Screened text follows the prompt policy; output-rail text also needs capture_completions.
+            screened = content_policy.apply(content, "prompt")
+            if screened and (rail_type != RailType.OUTPUT or content_policy.captures("completion")):
+                span.set_attribute(GenAIAttributes.INPUT_MESSAGES, screened)
 
             response = fn(self, content, *args, **kwargs)
 
