@@ -13,9 +13,11 @@ import fi.alk as alk
 from fi.alk._user_agent import alk_user_agent, with_alk_user_agent
 from fi.alk.config import AgentLearningConfig
 from fi.alk.harness.platform import Platform
-from fi.alk.studio import _download
+from fi.alk.studio import _download, _generate
 from fi.alk.telemetry import _emit, _run, _sync, _url, build_ledger_row
 from fi.alk.telemetry._ledger import RunLedger
+from fi.opt.observability import _FutureAGISDKDatasetPublisher
+from fi.simulate.results.futureagi import _open_client
 
 
 class _RecorderServer:
@@ -72,7 +74,10 @@ def test_with_alk_user_agent_adds_token_and_honors_caller_header() -> None:
     assert kept_lower == {"X-Api-Key": "k", "user-agent": "custom-lower/2.0"}
 
 
-def test_harness_platform_calls_and_recording_upload_send_alk_user_agent(tmp_path: Path) -> None:
+def test_harness_platform_calls_and_recording_upload_send_alk_user_agent(
+    monkeypatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
     expected = alk_user_agent()
     audio = tmp_path / "call.wav"
     audio.write_bytes(b"RIFF\x00\x00\x00\x00WAVE")
@@ -86,7 +91,8 @@ def test_harness_platform_calls_and_recording_upload_send_alk_user_agent(tmp_pat
         assert server.user_agents == [expected, expected]
 
 
-def test_telemetry_url_resolve_sends_alk_user_agent() -> None:
+def test_telemetry_url_resolve_sends_alk_user_agent(monkeypatch) -> None:
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
     expected = alk_user_agent()
     with _RecorderServer(body={"results": [{"name": "agent-learning", "id": "proj-1"}]}) as server:
         cfg = AgentLearningConfig(api_key="k", secret_key="s", api_url=server.base_url)
@@ -131,7 +137,8 @@ def test_telemetry_run_and_sync_pass_alk_user_agent_header(monkeypatch, tmp_path
     assert captured[1]["User-Agent"] == expected
 
 
-def test_studio_download_sends_alk_user_agent_and_honors_override() -> None:
+def test_studio_download_sends_alk_user_agent_and_honors_override(monkeypatch) -> None:
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
     expected = alk_user_agent()
     cfg = AgentLearningConfig(api_key="k", secret_key="s")
     assert _download._headers(cfg)["User-Agent"] == expected
@@ -142,7 +149,54 @@ def test_studio_download_sends_alk_user_agent_and_honors_override() -> None:
             f"{server.base_url}/items/",
             {"X-Api-Key": "k", "User-Agent": "caller-override/1.0"},
         )
-        assert server.user_agents == [expected, "caller-override/1.0"]
+        _generate._request_json(f"{server.base_url}/generate/", {"X-Api-Key": "k"})
+        assert server.user_agents == [expected, "caller-override/1.0", expected]
+
+
+def test_simulate_results_futureagi_client_sends_alk_user_agent(monkeypatch) -> None:
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
+    expected = alk_user_agent()
+    with _RecorderServer(body={"result": {"ok": True}}) as server:
+        with _open_client(server.base_url, "k", "s") as client:
+            resp = client.post("/simulate/api/alk-simulate/ping/", json={"ok": True})
+            assert resp.status_code == 200
+        assert server.user_agents == [expected]
+
+
+def test_opt_dataset_publisher_overrides_user_agent_to_alk() -> None:
+    expected = alk_user_agent()
+    captured_kwargs: dict[str, Any] = {}
+
+    class _FakeDataset:
+        def __init__(self, **kwargs: Any) -> None:
+            captured_kwargs.update(kwargs)
+
+        def get_config(self) -> Any:
+            return type("Cfg", (), {"id": "ds-1", "name": "reg"})()
+
+        def add_rows(self, rows: Any) -> _FakeDataset:
+            return self
+
+    class _FakeModelTypes:
+        GENERATIVE_LLM = "generative_llm"
+
+    publisher = object.__new__(_FutureAGISDKDatasetPublisher)
+    publisher.Dataset = _FakeDataset
+    publisher.DatasetConfig = lambda **kw: kw
+    publisher.ModelTypes = _FakeModelTypes
+    publisher.fi_api_key = "k"
+    publisher.fi_secret_key = "s"
+    publisher.fi_base_url = "https://api.example"
+    publisher.timeout = 10
+
+    publisher.publish_regression_dataset(
+        dataset_name="reg",
+        dataset_id="ds-1",
+        columns=[],
+        rows=[],
+        metadata={},
+    )
+    assert captured_kwargs["user_agent"] == expected
 
 
 def test_public_alk_api_unchanged() -> None:
