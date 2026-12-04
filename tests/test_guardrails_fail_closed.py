@@ -27,7 +27,8 @@ from fi.evals.guardrails.config import (
     SafetyCategory,
     ScannerConfig,
 )
-from fi.evals.guardrails.scanners import JailbreakScanner
+from fi.evals.guardrails.scanners import JailbreakScanner, ScannerPipeline
+from fi.evals.guardrails.scanners.eval_delegate import EvalCategory, EvalDelegateScanner
 from fi.evals.guardrails.types import GuardrailResult, GuardrailsResponse
 
 SAFE_TEXT = "Hello, have a pleasant day."
@@ -522,8 +523,175 @@ def test_every_scanner_result_model_has_scanner_prefix(monkeypatch, mode, raisin
     assert len(scanner_results) == len(active) >= 5
     assert all(r.model.startswith("scanner:") for r in scanner_results)
     assert response.passed is False
-    assert "jailbreak" in response.blocked_categories
     jailbreak = [r for r in scanner_results if r.model == "scanner:jailbreak"]
     assert len(jailbreak) == 1 and jailbreak[0].action == "block"
     if raising:
+        # The outage is reported as "error", never as the scanner's category.
+        assert "error" in response.blocked_categories
+        assert "jailbreak" not in response.blocked_categories
+        assert jailbreak[0].category == "error"
         assert jailbreak[0].reason == "jailbreak: RuntimeError"
+    else:
+        assert "jailbreak" in response.blocked_categories
+        assert jailbreak[0].category == "jailbreak"
+
+
+def test_error_block_categories_keep_only_blocking_results():
+    results = [
+        GuardrailResult(
+            passed=False, category="jailbreak", score=0.9, model="scanner:jailbreak", action="block"
+        ),
+        # A scanner flag or warn did not block, so it is not a blocked category.
+        GuardrailResult(
+            passed=False, category="urls", score=0.9, model="scanner:malicious_url", action="flag"
+        ),
+        GuardrailResult(
+            passed=False, category="secrets", score=0.9, model="scanner:secrets", action="warn"
+        ),
+        GuardrailResult(
+            passed=False, category="toxicity", score=0.9, model=M1.value, action="flag"
+        ),
+        _safe(M2)[0],
+        _error(M3, "down")[0],
+    ]
+
+    assert Guardrails._error_block_categories(results) == ["error", "jailbreak", "toxicity"]
+
+
+def _eval_delegate(monkeypatch, source):
+    """EvalDelegateScanner whose only check returns a canned verdict."""
+    scanner = EvalDelegateScanner(categories=[EvalCategory.TOXICITY], prefer_local=False)
+    verdict = {
+        "passed": False,
+        "score": 1.0 if source == "cloud" else 0.0,
+        "reason": "toxicity",
+        "latency_ms": 0,
+        "source": source,
+    }
+    monkeypatch.setattr(
+        scanner, "_evaluate_category", lambda content, category, context=None: dict(verdict)
+    )
+    return scanner
+
+
+@pytest.mark.parametrize("source", ["error", "none", "timeout"])
+@pytest.mark.parametrize("mode", ["sync", "async"])
+def test_eval_delegate_not_run_is_error_category(monkeypatch, mode, source):
+    g = _build(monkeypatch, [_Stub(M1)])
+    g.scanner_pipeline = ScannerPipeline(
+        [_eval_delegate(monkeypatch, source)], parallel=False, fail_fast=False
+    )
+
+    response = _screen(g, SAFE_TEXT, mode)
+
+    _assert_error_block(response)
+    scans = [r for r in response.results if r.model == "scanner:eval_delegate"]
+    assert len(scans) == 1
+    assert scans[0].category == "error"
+    assert scans[0].action == "block"
+
+
+def test_eval_delegate_detection_keeps_its_category(monkeypatch):
+    # Control: a check that ran and detected is a detection, not an error.
+    g = _build(monkeypatch, [_Stub(M1)])
+    g.scanner_pipeline = ScannerPipeline(
+        [_eval_delegate(monkeypatch, "cloud")], parallel=False, fail_fast=False
+    )
+
+    response = g.screen_input(SAFE_TEXT)
+
+    assert response.passed is False
+    assert response.blocked_categories == ["eval_delegate"]
+    assert response.error is None
+
+
+def test_scanner_not_run_blocks_when_guardrails_fail_open(monkeypatch):
+    # The scanner fails closed on its own; Guardrails fail_open drops backend
+    # errors but not the scanner's block.
+    g = _build(monkeypatch, [_Stub(M1, results=lambda m: _error(m, "down"))], fail_open=True)
+    g.scanner_pipeline = ScannerPipeline(
+        [_eval_delegate(monkeypatch, "error")], parallel=False, fail_fast=False
+    )
+
+    response = g.screen_input(SAFE_TEXT)
+
+    _assert_error_block(response)
+
+
+# ---------------------------------------------------------------------------
+# Refused checks
+# ---------------------------------------------------------------------------
+
+
+def _refused(model):
+    # Score 0.0, so any category threshold would otherwise lower it to a pass.
+    return [
+        GuardrailResult(
+            passed=False, category="refused", score=0.0, model=model.value,
+            reason="refused", action="block",
+        )
+    ]
+
+
+def _assert_refused_block(response):
+    assert response.passed is False
+    assert response.blocked_categories == ["refused"]
+    assert response.flagged_categories == []
+    refused = [r for r in response.results if r.category == "refused"]
+    assert len(refused) == 1
+    assert refused[0].passed is False
+    assert refused[0].action == "block"
+
+
+@pytest.mark.parametrize(
+    "aggregation",
+    [AggregationStrategy.MAJORITY, AggregationStrategy.ALL, AggregationStrategy.WEIGHTED],
+    ids=["majority", "all", "weighted"],
+)
+@pytest.mark.parametrize("mode", ["sync", "async"])
+def test_refused_blocks_whatever_the_aggregation(monkeypatch, mode, aggregation):
+    # One refusal against a safe backend that also carries more weight.
+    # Sequential: the refusing backend runs first, before any weighted early exit.
+    g = _build(
+        monkeypatch,
+        [_Stub(M1, results=_refused), _Stub(M2)],
+        aggregation=aggregation,
+        parallel=False,
+        model_weights={M2.value: 3.0},
+    )
+
+    response = _screen(g, SAFE_TEXT, mode)
+
+    _assert_refused_block(response)
+    assert any(r.model == M2.value and r.category == "safe" for r in response.results)
+
+
+@pytest.mark.parametrize("threshold", [0.0, 1.0], ids=["low", "high"])
+@pytest.mark.parametrize("configured", ["refused", "harmful_content"])
+@pytest.mark.parametrize("action", ["flag", "warn"])
+def test_refused_category_action_cannot_downgrade(monkeypatch, action, configured, threshold):
+    g = _build(monkeypatch, [_Stub(M1, results=_refused)])
+    g.config.categories[configured] = SafetyCategory(
+        name=configured, threshold=threshold, action=action
+    )
+
+    response = g.screen_input(SAFE_TEXT)
+
+    _assert_refused_block(response)
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+def test_refused_blocks_with_fail_open(monkeypatch, mode):
+    g = _build(monkeypatch, [_Stub(M1, results=_refused), _Stub(M2)], fail_open=True)
+    _assert_refused_block(_screen(g, SAFE_TEXT, mode))
+
+    # fail_open drops a backend that errored, never the refusal.
+    backends = [_Stub(M1, results=_refused), _Stub(M2, exc=RuntimeError("down"))]
+    opened = _build(monkeypatch, backends, fail_open=True)
+    _assert_refused_block(_screen(opened, SAFE_TEXT, mode))
+
+    # Control: failing closed reports the error and keeps the refusal.
+    closed = _build(monkeypatch, backends, fail_open=False)
+    response = _screen(closed, SAFE_TEXT, mode)
+    assert response.passed is False
+    assert response.blocked_categories == ["error", "refused"]

@@ -731,8 +731,12 @@ class Guardrails:
             action = "pass"
         else:
             action = scan_result.action.value
+        # Only checks that did not run failed (eval delegate): an error, not a detection.
+        checks = (scan_result.metadata or {}).get("category_results", {}).values()
+        sources = {c.get("source") for c in checks if not c.get("passed")}
+        not_run = bool(sources) and sources <= {"error", "none", "timeout"}
         return GuardrailResult(
-            category=scan_result.category,
+            category="error" if not scan_result.passed and not_run else scan_result.category,
             score=scan_result.score,
             passed=scan_result.passed,
             model=f"scanner:{scan_result.scanner_name}",
@@ -769,11 +773,12 @@ class Guardrails:
 
     @staticmethod
     def _error_block_categories(results: List[GuardrailResult]) -> List[str]:
-        """["error"] plus the categories of results that detected something."""
+        """["error"] plus the categories of results that blocked (not scanner flags)."""
         categories: List[str] = ["error"]
         for r in results:
             if (
                 not r.passed
+                and (r.action == "block" or not r.model.startswith("scanner:"))
                 and r.category not in ("error", "safe", "empty")
                 and r.category not in categories
             ):
@@ -835,9 +840,9 @@ class Guardrails:
 
         if error_results:
             if self.config.fail_open:
-                # All results are errors: pass through. Otherwise the
-                # remaining results are aggregated below as before.
-                if not non_error_results:
+                # All results are errors and none is a scanner block: pass through.
+                # Otherwise the remaining results are aggregated below as before.
+                if not non_error_results and not self._scanner_block_categories(results):
                     return GuardrailsResponse.create_passed(
                         content=content,
                         latency_ms=elapsed_ms,
@@ -879,9 +884,12 @@ class Guardrails:
         # Apply aggregation strategy
         blocked_categories: List[str] = list(scanner_block_categories)
         flagged_categories: List[str] = []
+        # A refused check always blocks: no strategy, threshold or action lowers it.
+        if "refused" in category_results and "refused" not in blocked_categories:
+            blocked_categories.append("refused")
 
         for category, cat_results in category_results.items():
-            if category in ("safe", "empty", "error"):
+            if category in ("safe", "empty", "error", "refused"):
                 continue
             if category in scanner_block_categories:
                 continue
@@ -927,8 +935,8 @@ class Guardrails:
         """
         processed = []
         for result in results:
-            # A threshold must not lower an error or a scanner failure
-            if result.category == "error" or (
+            # A threshold must not lower an error, a refusal or a scanner failure
+            if result.category in ("error", "refused") or (
                 result.model.startswith("scanner:") and not result.passed
             ):
                 processed.append(result)

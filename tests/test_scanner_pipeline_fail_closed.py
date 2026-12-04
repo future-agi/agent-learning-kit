@@ -61,7 +61,8 @@ def test_scanner_exception_blocks(mode):
     scan = result.results[0]
     assert scan.passed is False
     assert scan.scanner_name == "raiser"
-    assert scan.category == "raiser_category"
+    # An outage is an error, never the scanner's detection category.
+    assert scan.category == "error"
     assert scan.action == ScannerAction.BLOCK
     assert scan.score == 1.0
     assert scan.reason == "raiser: RuntimeError"
@@ -148,7 +149,7 @@ def test_guardrails_passes_fail_open_to_pipeline(monkeypatch, fail_open):
 
 
 @pytest.mark.parametrize("mode", ["sync", "async"])
-def test_guardrails_scanner_exception_blocks_under_its_category(monkeypatch, mode):
+def test_guardrails_scanner_exception_blocks_as_error(monkeypatch, mode):
     def _raise(self, content, context=None):
         raise RuntimeError("kaboom")
 
@@ -162,10 +163,11 @@ def test_guardrails_scanner_exception_blocks_under_its_category(monkeypatch, mod
         response = asyncio.run(g.screen_input_async(SAFE_TEXT))
 
     assert response.passed is False
-    assert response.blocked_categories == ["jailbreak"]
+    assert response.blocked_categories == ["error"]
     assert len(response.results) == 1
     scan = response.results[0]
     assert scan.model == "scanner:jailbreak"
+    assert scan.category == "error"
     assert scan.passed is False
     assert scan.action == "block"
     assert scan.reason == "jailbreak: RuntimeError"

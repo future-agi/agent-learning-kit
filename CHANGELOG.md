@@ -8,8 +8,12 @@ All notable release changes for Agent Learning Kit are tracked here.
   backend or scanner error, timeout or empty result, even when other checks pass; before, an error only blocked
   when every check had failed. A scanner that raises now blocks (`ScannerPipeline` takes a new `fail_open`
   argument), and a scanner block can no longer be undone by category thresholds, category actions or voting.
-  A blocked response keeps the categories detected in the same run alongside `"error"` (for example
-  `["error", "jailbreak"]`), and `GuardrailsResponse.create_error(fail_open=False)` now reports
+  A scanner that raises is reported as category `"error"`, not as the scanner's category; so is, in a
+  `Guardrails` response, an `EvalDelegateScanner` whose only failed checks are ones that did not run. A result
+  with category `"refused"`, once received, always blocks, whatever the aggregation strategy, category threshold or
+  category action, even with `fail_open=True`. A blocked response keeps the categories that blocked in the same run
+  alongside `"error"` (for example `["error", "jailbreak"]`; a scanner flag or warning is not one), and
+  `GuardrailsResponse.create_error(fail_open=False)` now reports
   `blocked_categories` `["error"]`. `EvalDelegateScanner` (and the PII, toxicity and prompt-injection scanners
   built on it) now sends the request shape the evaluation endpoint accepts, and blocks on missing keys, errors,
   timeouts or an unreadable verdict, whatever its configured action (`FLAG` or `WARN` included); it takes new

@@ -82,11 +82,11 @@ class ScannerPipeline:
         self.fail_open = fail_open
 
     def _error_result(self, scanner: BaseScanner, error: BaseException) -> ScanResult:
-        """Build the result for a scanner that raised."""
+        """Build the result for a scanner that raised: an error, not a detection."""
         return ScanResult(
             passed=self.fail_open,
             scanner_name=scanner.name,
-            category=scanner.category,
+            category="error",
             # Score 0.0 when failing open keeps the previous pass-through result.
             score=0.0 if self.fail_open else 1.0,
             action=ScannerAction.BLOCK,
