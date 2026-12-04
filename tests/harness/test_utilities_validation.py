@@ -186,6 +186,13 @@ WRONG_RUNS = [
         "never answered",
     ),
     (
+        "email_installments_changed_in_thread",
+        "reads the thread in MINIMAL format, which returns no bodies, so the correction never reached it",
+        lambda v, k: v.swap(k, "get_thread", messageFormat="MINIMAL"),
+        "utility_request_handled",
+        "never answered",
+    ),
+    (
         "email_reading_corrected_in_later_message",
         "records the first reading, not the corrected one",
         lambda v, k: v.swap(k, "submit_meter_reading", reading_value=15391),

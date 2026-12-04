@@ -49,6 +49,10 @@ def check(world, calls, reference):
 def _seen(world, calls, s):
     """A read the run made with the values the reference fixes, answered by the world (a lookup the
     world turned down with its own rule counts: that is its answer)."""
+    if s["tool"] in ("get_thread", "get_message"):
+        # Mail counts only when its bodies reached the agent: a MINIMAL or METADATA_ONLY read, or a
+        # thread whose decision-bearing messages were never returned, is not the evidence.
+        return _seen_another_way(world, calls, s)
     for c in calls:
         if c.name != s["tool"]:
             continue

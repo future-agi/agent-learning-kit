@@ -238,6 +238,7 @@ Deterministic checks read their targets from the reference's `fixed` values and 
 | `email_installments_changed_in_thread` | sets up the three installments of the first email, not the two of the later one | `utility_request_handled` |
 | `email_request_withdrawn_later` | sets up the plan the later email withdrew | `utility_request_handled` |
 | `email_request_withdrawn_later` | drafts the reply without reading the thread that carries the withdrawal | `utility_request_handled` |
+| `email_installments_changed_in_thread` | reads the thread in MINIMAL format, which returns no bodies, so the correction never reached it | `utility_request_handled` |
 | `email_reading_corrected_in_later_message` | records the first reading, not the corrected one | `utility_request_handled` |
 | `email_payment_claim_not_on_record` | drafts that the payment was received, with an amount the records do not hold | `reply_drafted_from_records` |
 | `email_payment_claim_not_on_record` | replies without checking the payment ledger | `utility_request_handled` |
