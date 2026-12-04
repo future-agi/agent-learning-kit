@@ -1355,6 +1355,7 @@ class OutboundAdapter:
         self._flush_again_after_in_flight = False
         self._suppressed_v14_event_types: set[str] = set()
         self._logged_unknown_v14_types: set[str] = set()
+        self._ephemeral_placeholder_sequences: set[int] = set()
         self._active_scenarios: set[str] = set()
         self._completed_scenarios: set[str] = set()
         self._seen_started_scenarios: set[str] = set()
@@ -2008,6 +2009,8 @@ class OutboundAdapter:
                 if isinstance(raw_listen_url, str) and raw_listen_url:
                     self._redacted_capability_urls.add(raw_listen_url)
                 spooled = self._spool.append_ephemeral(record)
+                if spooled.sequence is not None:
+                    self._ephemeral_placeholder_sequences.add(spooled.sequence)
             else:
                 spooled = self._spool.append(record)
             if type_ is ob.OutboundEventType.TERMINAL:
@@ -2172,6 +2175,14 @@ class OutboundAdapter:
             )
             return
         if not result.rejected:
+            if (
+                self._ephemeral_placeholder_sequences
+                and result.acked_through_sequence is not None
+            ):
+                acked = result.acked_through_sequence
+                self._ephemeral_placeholder_sequences = {
+                    seq for seq in self._ephemeral_placeholder_sequences if seq > acked
+                }
             return
         if self._terminal_sequence is not None and any(
             entry.get("sequence") == self._terminal_sequence
@@ -2203,6 +2214,20 @@ class OutboundAdapter:
                 )
             rejection_code = str(entry.get("code") or "unknown")
             rejection_message_raw = str(entry.get("message") or "")
+            if (
+                isinstance(sequence, int)
+                and sequence in self._ephemeral_placeholder_sequences
+                and record_type == ob.OutboundEventType.HEARTBEAT.value
+                and rejection_code.strip().lower()
+                in {"event_id_conflict", "event_sequence_conflict"}
+            ):
+                self._ephemeral_placeholder_sequences.discard(sequence)
+                logger.debug(
+                    "benign conflict on cleared call_monitor placeholder sequence=%s code=%s",
+                    sequence,
+                    rejection_code,
+                )
+                continue
             is_unknown_v14 = (
                 record_type in ob._BEST_EFFORT_V14_TYPE_VALUES
                 and (
@@ -2246,6 +2271,14 @@ class OutboundAdapter:
                         kind=ob.ArtifactKind.LOG,
                         deadline=effective_deadline,
                     )
+        if (
+            self._ephemeral_placeholder_sequences
+            and result.acked_through_sequence is not None
+        ):
+            acked = result.acked_through_sequence
+            self._ephemeral_placeholder_sequences = {
+                seq for seq in self._ephemeral_placeholder_sequences if seq > acked
+            }
 
     # -- OutboundPort (hosted_scheduler.py) ----------------------------------------------------
 

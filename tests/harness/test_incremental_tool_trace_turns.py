@@ -2893,7 +2893,7 @@ def test_composite_tailer_close_does_not_block_event_loop_prevents_reconnect_and
     close_elapsed = asyncio.run(exercise())
     assert close_elapsed < 0.25
     assert len(created_connections) == 1
-    assert created_connections[0].cancelled is True
+    assert created_connections[0].cancelled is False
     assert created_connections[0].closed is True
     assert connect_kwargs[0]["keepalives"] == 1
     assert connect_kwargs[0]["keepalives_idle"] == 15
@@ -3041,3 +3041,266 @@ def test_db_tailer_caps_pending_gaps_and_seen_row_ids_and_logs_once(
         rec for rec in caplog.records if "db_tool_trace_gap_cap_reached" in rec.getMessage()
     ]
     assert len(cap_warnings) == 1
+
+
+def test_composite_tailer_close_never_blocks_event_loop_on_silent_tcp_cancel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MAJOR 1 regression: drain()/close() must never invoke blocking PQcancel synchronously
+    on the event loop against a silent/vanished Postgres listener."""
+    import socket
+    import sys
+    import threading
+    import time
+    import types
+
+    # Real silent-accept TCP listener that accepts connections and never replies.
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(5)
+    port = listener.getsockname()[1]
+    accepted: list[socket.socket] = []
+    stop_accept = threading.Event()
+
+    def _accept_silently() -> None:
+        listener.settimeout(0.1)
+        while not stop_accept.is_set():
+            try:
+                sock, _ = listener.accept()
+                accepted.append(sock)
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+
+    accept_thread = threading.Thread(target=_accept_silently, daemon=True)
+    accept_thread.start()
+
+    poll_started = threading.Event()
+    release_poll = threading.Event()
+    cancel_called = False
+    created_connections: list[Any] = []
+
+    class _SilentPostgresConnection:
+        def __init__(self) -> None:
+            self.closed = False
+
+        def cancel(self) -> None:
+            nonlocal cancel_called
+            cancel_called = True
+            # Mimics libpq PQcancel opening a new TCP connection to the silent peer and blocking.
+            with socket.create_connection(("127.0.0.1", port), timeout=5.0) as probe:
+                probe.recv(1)
+
+        def execute(self, _sql: str, _params: tuple[Any, ...]) -> Any:
+            poll_started.set()
+            release_poll.wait(timeout=2.0)
+
+            class _EmptyCursor:
+                description = [("id",)]
+
+                def fetchall(self) -> list[Any]:
+                    return []
+
+            return _EmptyCursor()
+
+        def close(self) -> None:
+            self.closed = True
+
+    def fake_connect(_dsn: str, **_kwargs: Any) -> _SilentPostgresConnection:
+        conn = _SilentPostgresConnection()
+        created_connections.append(conn)
+        return conn
+
+    monkeypatch.setitem(sys.modules, "psycopg", types.SimpleNamespace(connect=fake_connect))
+
+    db_tailer = DbToolTraceTailer(f"postgresql://user:pw@127.0.0.1:{port}/world")
+    composite = CompositeToolTraceTailer(db_tailer=db_tailer)
+
+    async def exercise() -> float:
+        async def noop_emit(_payload: Mapping[str, Any]) -> None:
+            return None
+
+        emitter = ChatTurnEmitter(
+            scenario_key="silent-db",
+            emit=noop_emit,
+            agent_name="Support Agent",
+            trace_tailer=composite,
+            poll_interval_seconds=None,
+            drain_timeout_seconds=0.1,
+        )
+        poll_task = asyncio.create_task(asyncio.to_thread(composite.poll))
+        await asyncio.to_thread(poll_started.wait, 2.0)
+
+        t0 = time.monotonic()
+        await asyncio.wait_for(emitter.drain(), timeout=1.0)
+        elapsed = time.monotonic() - t0
+
+        release_poll.set()
+        await poll_task
+        return elapsed
+
+    try:
+        elapsed = asyncio.run(exercise())
+        assert elapsed < 0.3
+        assert cancel_called is False
+        assert len(created_connections) == 1
+        assert created_connections[0].closed is True
+    finally:
+        stop_accept.set()
+        for sock in accepted:
+            sock.close()
+        listener.close()
+        accept_thread.join(timeout=1.0)
+
+
+def test_chat_emitter_deduplicates_late_db_trace_without_tool_call_id_and_emits_no_blank_trailing_turn() -> None:
+    """MAJOR 2 + Minor 1 regression: when world_calls emits [call-0-0 lookup] before the next
+    0.25 s DB poll sees row id=1 without tool_call_id (db-1), the live view emits lookup ONCE
+    and drain() emits NO duplicate [db-1 lookup] and NO blank `agent '' []` trailing turn."""
+    clock = _StepClock(10.0)
+    emitted: list[dict[str, Any]] = []
+    world_calls: list[Any] = []
+    db_rows: list[dict[str, Any]] = []
+
+    async def capture(payload: Mapping[str, Any]) -> None:
+        emitted.append(dict(payload))
+
+    tailer = CompositeToolTraceTailer(
+        db_tailer=DbToolTraceTailer(
+            row_reader=lambda after_id: [r for r in db_rows if r["id"] > after_id],
+            agent_name="Support Agent",
+        )
+    )
+
+    async def _run() -> None:
+        emitter = ChatTurnEmitter(
+            scenario_key="db-late-dup",
+            emit=capture,
+            agent_name="Support Agent",
+            world_calls=world_calls,
+            monotonic_clock=clock,
+            trace_tailer=tailer,
+            poll_interval_seconds=None,
+        )
+        # Agent replies first with world_calls (no runtime_ids -> call-0-0).
+        world_calls.append(
+            SimpleNamespace(
+                name="lookup",
+                arguments={"id": 1},
+                result="found",
+                ok=True,
+                error="",
+                at=10.1,
+                ended_at=10.2,
+                runtime_ids={},
+            )
+        )
+        clock.advance(0.2)
+        emitter.on_exchange(Exchange("agent", "found it"))
+        await emitter._queue.join()
+
+        # 0.25 s later, DB trace row id=1 (no tool_call_id -> synthetic db-1) is polled.
+        db_rows.append(
+            {
+                "id": 1,
+                "name": "lookup",
+                "arguments": {"id": 1},
+                "result": "found",
+                "ok": True,
+                "error": "",
+                "at": 10.1,
+                "actor_id": "agent",
+                "outcome": "committed",
+            }
+        )
+        clock.advance(0.25)
+        await emitter.poll_trace_once()
+        await emitter.drain()
+
+    asyncio.run(_run())
+
+    assert len(emitted) == 1
+    assert emitted[0]["text"] == "found it"
+    assert [tc["name"] for tc in emitted[0]["tool_calls"]] == ["lookup"]
+
+
+def test_chat_emitter_preserves_subsequent_trace_only_call_after_same_turn_world_and_trace_merge(
+    tmp_path: Path,
+) -> None:
+    """Minor 2 regression: when turn 1 merges a world call with its trace copy in the SAME turn,
+    _emitted_world_signatures is NOT left incremented, so a later genuine trace-only call with
+    the same (name, args) on turn 2 is still emitted."""
+    trace = tmp_path / "chat-retry.jsonl"
+    clock = _StepClock(10.0)
+    emitted: list[dict[str, Any]] = []
+    world_calls: list[Any] = []
+
+    async def capture(payload: Mapping[str, Any]) -> None:
+        emitted.append(dict(payload))
+
+    tailer = CompositeToolTraceTailer(
+        file_tailer=FileToolTraceTailer(trace, agent_name="Support Agent")
+    )
+
+    async def _run() -> None:
+        emitter = ChatTurnEmitter(
+            scenario_key="chat-retry",
+            emit=capture,
+            agent_name="Support Agent",
+            world_calls=world_calls,
+            monotonic_clock=clock,
+            trace_tailer=tailer,
+            poll_interval_seconds=None,
+        )
+        # Turn 1: BOTH world_calls and trace record lookup(id=1); merged in the same turn.
+        _append_jsonl(
+            trace,
+            {
+                "name": "lookup",
+                "arguments": {"id": 1},
+                "output": "v1",
+                "is_error": False,
+                "at": 10.1,
+            },
+        )
+        world_calls.append(
+            SimpleNamespace(
+                name="lookup",
+                arguments={"id": 1},
+                result="v1",
+                ok=True,
+                error="",
+                at=10.1,
+                ended_at=10.2,
+                runtime_ids={},
+            )
+        )
+        await emitter.poll_trace_once()
+        clock.advance(0.2)
+        emitter.on_exchange(Exchange("agent", "turn1"))
+        await emitter._queue.join()
+
+        # Turn 2: genuine trace-only retry with the exact same (name, args) — NOT in world_calls.
+        _append_jsonl(
+            trace,
+            {
+                "name": "lookup",
+                "arguments": {"id": 1},
+                "output": "v2",
+                "is_error": False,
+                "at": 10.5,
+            },
+        )
+        await emitter.poll_trace_once()
+        clock.advance(0.2)
+        emitter.on_exchange(Exchange("agent", "turn2"))
+        await emitter.drain()
+
+    asyncio.run(_run())
+
+    assert len(emitted) == 2
+    assert emitted[0]["text"] == "turn1"
+    assert [tc["name"] for tc in emitted[0]["tool_calls"]] == ["lookup"]
+    assert emitted[1]["text"] == "turn2"
+    assert [tc["name"] for tc in emitted[1]["tool_calls"]] == ["lookup"]

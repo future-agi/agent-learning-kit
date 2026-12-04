@@ -59,7 +59,7 @@ _MAX_SEEN_DB_ROW_IDS = 4096
 _DB_KEEPALIVES_IDLE_SECONDS = 15
 _DB_KEEPALIVES_INTERVAL_SECONDS = 5
 _DB_KEEPALIVES_COUNT = 3
-_SYNTHETIC_CALL_ID_RE = re.compile(r"^(?:call-\d+-\d+|tool-\d+|trace-\d+|db-seq-\d+)$")
+_SYNTHETIC_CALL_ID_RE = re.compile(r"^(?:call-\d+-\d+|tool-\d+|trace-\d+|db-\d+|db-seq-\d+)$")
 _DB_CONNECT_TIMEOUT_SECONDS = 1
 _DB_STATEMENT_TIMEOUT_MS = 500
 DEFAULT_LIVE_TRACE_POLL_INTERVAL_SECONDS = 0.25
@@ -751,12 +751,6 @@ class DbToolTraceTailer:
 
     def mark_closed(self) -> None:
         self._closed = True
-        connection = self._connection
-        if connection is not None:
-            cancel = getattr(connection, "cancel", None)
-            if callable(cancel):
-                with contextlib.suppress(Exception):
-                    cancel()
 
     def _close_connection(self) -> None:
         connection = self._connection
@@ -791,7 +785,7 @@ class DbToolTraceTailer:
             explicit_id = True
         elif isinstance(raw_row_id, int) and not isinstance(raw_row_id, bool):
             call_id = f"db-{raw_row_id}"
-            explicit_id = True
+            explicit_id = False
         else:
             self._seq += 1
             call_id = f"db-seq-{self._seq}"
@@ -1347,6 +1341,7 @@ def merge_voice_turn_tool_calls(
     trace_events: Sequence[LiveTraceEvent],
     *,
     secret_values: tuple[str, ...],
+    matched_existing_indices: set[int] | None = None,
 ) -> tuple[list[dict[str, Any]], bool]:
     """Attach incrementally tailed coordinator tool calls onto an agent turn with identity-safe dedup.
 
@@ -1407,6 +1402,8 @@ def merge_voice_turn_tool_calls(
         if not bucket:
             del target_map[signature]
         existing_open_slot.pop(matched_idx, None)
+        if matched_existing_indices is not None:
+            matched_existing_indices.add(matched_idx)
         return True
 
     prepared_events = [

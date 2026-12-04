@@ -1943,3 +1943,110 @@ def test_vapi_connector_and_originator_omit_listen_enabled_when_call_monitor_uns
 
     asyncio.run(run_originator())
     assert "listenEnabled" not in captured_post["body"]["assistantOverrides"]["monitorPlan"]
+
+
+@pytest.mark.parametrize("conflict_code", ["event_id_conflict", "event_sequence_conflict"])
+def test_cleared_placeholder_event_id_or_sequence_conflict_is_benign_without_error_log_or_artifact(
+    tmp_path: Path, conflict_code: str
+) -> None:
+    """Minor 3 regression: if a live call_monitor was stored before its ack was lost and the
+    cleared durable heartbeat placeholder at the same (sequence, event_id) later hits
+    event_id_conflict or event_sequence_conflict, OutboundAdapter treats it as benign (no
+    error log event, no LOG artifact upload) while advancing the watermark."""
+    from fi.alk.harness.outbound import (
+        ArtifactsClient,
+        ChannelState,
+        ResultsClient,
+        RetryPolicy,
+    )
+
+    class _LostAckConflictTransport:
+        def __init__(self) -> None:
+            self.attempt = 0
+            self.delivered_batches: list[list[dict]] = []
+            self.artifact_uploads: list[tuple[str, bytes]] = []
+
+        def request(
+            self,
+            method: str,
+            url: str,
+            *,
+            headers: dict,
+            data: bytes | None = None,
+            **_kwargs,
+        ):
+            if method == "PUT" and "/artifacts/" in url:
+                self.artifact_uploads.append(
+                    (headers.get("X-Artifact-Kind", ""), bytes(data or b""))
+                )
+                return TransportResponse(201, {}, {})
+            if method == "POST" and url.endswith("/events/"):
+                events = json.loads((data or b"{}").decode("utf-8")).get("events", [])
+                self.attempt += 1
+                if self.attempt == 1:
+                    # Simulate platform storing call_monitor (seq 1) then losing the HTTP response.
+                    assert [e["type"] for e in events] == ["call_monitor"]
+                    return TransportResponse(
+                        503,
+                        {"error": "service_unavailable", "message": "ack lost", "retryable": True},
+                        {},
+                    )
+                self.delivered_batches.append(events)
+                rejected = []
+                for event in events:
+                    if event["sequence"] == 1 and event["type"] == "heartbeat":
+                        rejected.append(
+                            {
+                                "event_id": event["event_id"],
+                                "sequence": event["sequence"],
+                                "code": conflict_code,
+                                "message": "already persisted with original call_monitor digest",
+                            }
+                        )
+                max_seq = max(event["sequence"] for event in events)
+                return TransportResponse(
+                    200,
+                    {"acked_through_sequence": max_seq, "rejected": rejected},
+                    {},
+                )
+            return TransportResponse(200, {}, {})
+
+    transport = _LostAckConflictTransport()
+    capabilities = _capabilities()
+    channel_state = ChannelState()
+    spool = OutboundSpool(tmp_path / "spool", "events", sequenced=True)
+    retry = RetryPolicy(initial_backoff_seconds=0.0, max_backoff_seconds=0.0, max_attempts=1)
+    adapter = he.OutboundAdapter(
+        capabilities=capabilities,
+        events_spool=spool,
+        events_client=EventsClient(
+            capabilities, spool, transport=transport, retry_policy=retry, sleep=lambda _: None, channel_state=channel_state
+        ),
+        results_client=ResultsClient(capabilities, transport=transport, channel_state=channel_state),
+        artifacts_client=ArtifactsClient(capabilities, transport=transport, channel_state=channel_state),
+        channel_state=channel_state,
+    )
+
+    async def run() -> None:
+        await adapter.call_monitor(
+            scenario_key="s1",
+            provider="vapi",
+            listen_url=SECRET_LISTEN_URL,
+            expires_at=None,
+        )
+        # Trial enters grading -> clears ephemeral monitor; retry delivers durable heartbeat placeholder.
+        await adapter.scenario_grading(scenario_key="s1")
+        await adapter.emit_terminal(stage=HarnessStage.COMPLETED)
+        await adapter.drain(complete=True)
+
+    asyncio.run(run())
+
+    assert not adapter.terminal_undelivered
+    assert spool.pending_since_watermark() == []
+    delivered_types = [
+        event["type"] for batch in transport.delivered_batches for event in batch
+    ]
+    assert "log" not in delivered_types
+    assert delivered_types == ["heartbeat", "scenario_grading", "terminal"]
+    assert transport.artifact_uploads == []
+    spool.close()

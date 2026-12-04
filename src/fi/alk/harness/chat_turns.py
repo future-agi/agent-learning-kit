@@ -331,17 +331,24 @@ class ChatTurnEmitter:
 
     def _collect_tool_calls(
         self, role: ScenarioTurnRole, turn: int
-    ) -> tuple[list[dict[str, Any]], bool, list[tuple[str, ScenarioTurnToolCallStatus]]]:
+    ) -> tuple[
+        list[dict[str, Any]],
+        bool,
+        list[tuple[str, ScenarioTurnToolCallStatus]],
+        list[tuple[int, tuple[str, str, str]]],
+    ]:
         if self._world_calls is None:
-            return [], False, []
+            return [], False, [], []
         total_calls = len(self._world_calls)
         if total_calls < self._seen_calls:
             self._seen_calls = total_calls
         if role is not ScenarioTurnRole.AGENT or total_calls <= self._seen_calls:
-            return [], False, []
+            return [], False, [], []
         raw_new_calls = self._world_calls[self._seen_calls : total_calls]
         self._seen_calls = total_calls
-        new_calls: list[tuple[Any, str, ScenarioTurnToolCallStatus]] = []
+        new_calls: list[
+            tuple[Any, str, ScenarioTurnToolCallStatus, tuple[str, str, str] | None]
+        ] = []
         for call in raw_new_calls:
             explicit_id = _extract_explicit_call_id(call)
             call_status = _call_status(call)
@@ -358,11 +365,11 @@ class ChatTurnEmitter:
                 self._emitted_trace_signatures, sig
             ):
                 continue
-            if not reliable:
-                self._increment_signature(self._emitted_world_signatures, sig)
-            new_calls.append((call, explicit_id, call_status))
+            new_calls.append(
+                (call, explicit_id, call_status, None if reliable else sig)
+            )
         if not new_calls:
-            return [], False, []
+            return [], False, [], []
         was_truncated = len(new_calls) > SCENARIO_TURN_MAX_TOOL_CALLS
         selected = new_calls[:SCENARIO_TURN_MAX_TOOL_CALLS]
         tool_calls = [
@@ -372,14 +379,19 @@ class ChatTurnEmitter:
                 index=index,
                 secret_values=self._secret_values,
             )
-            for index, (call, _explicit_id, _status) in enumerate(selected)
+            for index, (call, _explicit_id, _status, _sig) in enumerate(selected)
         ]
         emitted_pairs = [
             (explicit_id, call_status)
-            for _call, explicit_id, call_status in selected
+            for _call, explicit_id, call_status, _sig in selected
             if explicit_id and has_reliable_call_id(explicit_id)
         ]
-        return tool_calls, was_truncated, emitted_pairs
+        unmatched_world_sigs = [
+            (index, sig)
+            for index, (_call, _explicit_id, _status, sig) in enumerate(selected)
+            if sig is not None
+        ]
+        return tool_calls, was_truncated, emitted_pairs, unmatched_world_sigs
 
     def _elapsed_ms(self) -> int:
         try:
@@ -510,7 +522,9 @@ class ChatTurnEmitter:
             return
         self._poll_task = loop.create_task(self._poll_loop())
 
-    def on_exchange(self, exchange: Exchange) -> None:
+    def on_exchange(
+        self, exchange: Exchange, *, skip_if_empty: bool = False
+    ) -> None:
         if self._closed:
             return
         try:
@@ -544,24 +558,38 @@ class ChatTurnEmitter:
                         coordinator_trace_events
                     )
 
-            elapsed_ms = self._elapsed_ms()
-            start_ms = self._last_end_ms
-            end_ms = max(start_ms, elapsed_ms)
-            self._last_end_ms = end_ms
-            turn_index = self._next_turn
-            self._next_turn += 1
-
-            tool_calls, truncated, emitted_world_ids = self._collect_tool_calls(
-                role, turn_index
+            redacted_text = _mask_local_text(
+                str(getattr(exchange, "text", "") or ""), self._secret_values
             )
+            turn_index = self._next_turn
+            (
+                tool_calls,
+                truncated,
+                emitted_world_ids,
+                unmatched_world_sigs,
+            ) = self._collect_tool_calls(role, turn_index)
+            matched_existing_indices: set[int] = set()
             if coordinator_trace_events:
                 tool_calls, trace_cut = merge_voice_turn_tool_calls(
                     tool_calls,
                     coordinator_trace_events,
                     secret_values=self._secret_values,
+                    matched_existing_indices=matched_existing_indices,
                 )
                 truncated = truncated or trace_cut
 
+            if skip_if_empty and not redacted_text and not tool_calls:
+                return
+
+            elapsed_ms = self._elapsed_ms()
+            start_ms = self._last_end_ms
+            end_ms = max(start_ms, elapsed_ms)
+            self._last_end_ms = end_ms
+            self._next_turn += 1
+
+            for idx, sig in unmatched_world_sigs:
+                if idx not in matched_existing_indices:
+                    self._increment_signature(self._emitted_world_signatures, sig)
             for raw_id, status in emitted_world_ids:
                 self._record_emitted_status(raw_id, status)
             for event in coordinator_trace_events:
@@ -575,9 +603,6 @@ class ChatTurnEmitter:
                         parse_tool_call_status(tool_call.get("status")),
                     )
 
-            redacted_text = _mask_local_text(
-                str(getattr(exchange, "text", "") or ""), self._secret_values
-            )
             redacted_participant = _mask_local_text(
                 raw_participant, self._secret_values
             )
@@ -612,7 +637,7 @@ class ChatTurnEmitter:
         )
         if not has_world_calls and not self._pending_coordinator_trace_events:
             return
-        self.on_exchange(Exchange("agent", ""))
+        self.on_exchange(Exchange("agent", ""), skip_if_empty=True)
 
     async def _stop_poll_task(self) -> None:
         if self._poll_task is not None and not self._poll_task.done():
