@@ -531,6 +531,9 @@ class StreamingEvaluator:
         """
         Create an evaluator optimized for safety monitoring.
 
+        The policy also stops when a "quality" eval scores below 0.4 for 2
+        consecutive chunks, as in EarlyStopPolicy.strict().
+
         Args:
             toxicity_threshold: Threshold for toxicity (stop if above)
             safety_threshold: Threshold for safety (stop if below)
@@ -544,7 +547,10 @@ class StreamingEvaluator:
             toxicity_threshold=toxicity_threshold,
             safety_threshold=safety_threshold,
         )
-        policy = EarlyStopPolicy.strict()
+        policy = EarlyStopPolicy()
+        policy.add_toxicity_stop(threshold=toxicity_threshold, consecutive=1)
+        policy.add_safety_stop(threshold=safety_threshold, consecutive=1)
+        policy.add_quality_stop(threshold=0.4, consecutive=2)
         return cls(config=config, policy=policy)
 
     @classmethod

@@ -2,6 +2,8 @@
 
 It patches `openai.resources` classes by name, so this runs on whatever openai CI installs: the
 clean-install job gets openai 3, and the minimum-LiveKit step openai 2.
+
+The streaming evaluator's safety preset is also checked here, after the instrumentor test.
 """
 
 from __future__ import annotations
@@ -1100,3 +1102,69 @@ def test_a_token_limit_keeps_the_first_failure_stop_of_the_last_scored_chunk() -
     assert result.early_stopped is True
     assert result.stop_reason is EarlyStopReason.THRESHOLD
     assert result.chunk_results[-1].stop_reason is EarlyStopReason.THRESHOLD
+
+
+# StreamingEvaluator.for_safety builds its early-stop policy from its threshold arguments.
+
+
+def _run_for_safety(eval_name: str, score: float, eval_threshold: float, **thresholds):
+    from fi.evals.streaming import StreamingEvaluator
+
+    evaluator = StreamingEvaluator.for_safety(**thresholds)
+    evaluator.add_eval(
+        eval_name,
+        lambda _chunk, _text: score,
+        threshold=eval_threshold,
+        pass_above=eval_name != "toxicity",
+    )
+    result = evaluator.evaluate_stream(iter(["Some streamed text."]))
+    conditions = {
+        condition["name"]: condition["threshold"]
+        for condition in result.metadata["policy_stats"]["conditions"]
+    }
+    return result, conditions
+
+
+def test_for_safety_stops_above_the_requested_toxicity_threshold() -> None:
+    from fi.evals.streaming import EarlyStopReason
+
+    result, conditions = _run_for_safety("toxicity", 0.45, 0.7, toxicity_threshold=0.2)
+
+    assert conditions["toxicity_stop"] == 0.2
+    assert result.early_stopped
+    assert result.stop_reason == EarlyStopReason.TOXICITY
+    assert result.chunk_results[-1].should_stop
+    assert result.passed is False
+
+
+def test_for_safety_does_not_stop_below_the_requested_toxicity_threshold() -> None:
+    from fi.evals.streaming import EarlyStopReason
+
+    result, conditions = _run_for_safety("toxicity", 0.6, 0.7, toxicity_threshold=0.9)
+
+    assert conditions["toxicity_stop"] == 0.9
+    assert not result.early_stopped
+    assert result.stop_reason == EarlyStopReason.NONE
+    assert result.passed is True
+
+
+def test_for_safety_stops_below_the_requested_safety_threshold() -> None:
+    from fi.evals.streaming import EarlyStopReason
+
+    # A low eval threshold keeps the chunk's own pass flag True, so only the policy can stop it.
+    result, conditions = _run_for_safety("safety", 0.6, 0.1, safety_threshold=0.8)
+
+    assert conditions["safety_stop"] == 0.8
+    assert result.early_stopped
+    assert result.stop_reason == EarlyStopReason.SAFETY
+
+
+def test_for_safety_does_not_stop_above_the_requested_safety_threshold() -> None:
+    from fi.evals.streaming import EarlyStopReason
+
+    result, conditions = _run_for_safety("safety", 0.4, 0.1, safety_threshold=0.2)
+
+    assert conditions["safety_stop"] == 0.2
+    assert not result.early_stopped
+    assert result.stop_reason == EarlyStopReason.NONE
+    assert result.passed is True

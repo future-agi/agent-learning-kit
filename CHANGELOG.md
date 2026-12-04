@@ -60,6 +60,9 @@ All notable release changes for Agent Learning Kit are tracked here.
   `stop_on_first_failure` stop, or `ERROR`). The result keeps that stop reason, and `passed` is decided as
   for the same stop mid-stream; before, a `TOXICITY` stop on the limit chunk was reported as `MAX_TOKENS`
   and could pass.
+- `StreamingEvaluator.for_safety(toxicity_threshold=..., safety_threshold=...)` now stops the stream at
+  the thresholds passed in. Before, it always stopped at 0.5 for both, whatever was passed. The
+  defaults (0.5 and 0.5) and the quality stop (below 0.4 for 2 consecutive chunks) are unchanged.
 - Text fetched from Vapi and Retell (prompts, state prompts, messages, tool descriptions and parameter
   schemas) now cleans every string containing `://`, stripping URL userinfo, query strings and
   fragments wherever a link appears in the text. Before, an inline link with a short plain query or
