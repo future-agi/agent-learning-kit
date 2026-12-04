@@ -1182,9 +1182,9 @@ def _serve_agent(descriptor: int) -> None:
 
 
 def main() -> None:
-    if len(sys.argv) > 1:
+    if _AGENT_SOCKET is not None:
         # The agent's own code runs here as it does in its own process: no address-space cap of ours.
-        _serve_agent(int(sys.argv[1]))
+        _serve_agent(_AGENT_SOCKET)
     else:
         _limit_memory()
     while (request := _receive()) is not None:
@@ -1234,22 +1234,29 @@ def _reply(answer: dict[str, Any], call: dict[str, Any], db: _Db) -> None:
         _send({"raised": _raised(exc)})
 
 
-if __name__ == "__main__":
-    # Run as `-c` with nothing on disk visible: the parent hands world_door's (stdlib-only) source in.
-    from types import ModuleType
+# An agent's child is given only its socket's descriptor (`fi.alk.harness.handler_child`); a world's, world_door's source.
+_AGENT_SOCKET = int(sys.argv[1]) if __name__ == "__main__" and len(sys.argv) > 1 and sys.argv[1].isdigit() else None
 
-    _door = ModuleType("world_door")
-    sys.modules["world_door"] = _door
-    exec(compile(sys.argv[1], "world_door.py", "exec"), _door.__dict__)  # noqa: S102 - the kit's own module
-    from world_door import (  # noqa: E402
-        AGENT,
-        is_committed,
-        is_pre_run,
-        is_read,
-        logged_as,
-        named_alike,
-        row_arguments,
-        same_write,
-    )
+
+if __name__ == "__main__":
+    if _AGENT_SOCKET is None:
+        # Run as `-c` with nothing on disk visible: the parent hands world_door's (stdlib-only) source in. An agent's
+        # child runs handlers, never the checks that read the action log, so it goes without: world_door does not
+        # import on the oldest Pythons an agent may use.
+        from types import ModuleType
+
+        _door = ModuleType("world_door")
+        sys.modules["world_door"] = _door
+        exec(compile(sys.argv[1], "world_door.py", "exec"), _door.__dict__)  # noqa: S102 - the kit's own module
+        from world_door import (  # noqa: E402
+            AGENT,
+            is_committed,
+            is_pre_run,
+            is_read,
+            logged_as,
+            named_alike,
+            row_arguments,
+            same_write,
+        )
 
     main()
