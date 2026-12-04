@@ -4,6 +4,12 @@ All notable release changes for Agent Learning Kit are tracked here.
 
 ## Unreleased
 
+- The environment builder (Build from scratch) now decides the agent type, chat or voice, from how people reach
+  the agent: the person's words or attached recordings (.wav, .mp3, .m4a). A design started with a type keeps it.
+  When the type is not settled, the approval card asks how people reach the agent instead of offering "Build this",
+  and a design cannot be approved until its type is set. A design waiting on its approval card from an earlier
+  release is approved as the type it was started with. `--answers auto` answers the type card with its first
+  option (Chat) and says so.
 - A run reported to the platform now links to its connected agent, `/dashboard/agents/connected/{id}/overview`
   (a page added in platform v1.53.0, so a self-hosted platform before v1.53.0 shows a missing page there),
   instead of the old simulation view (`/dashboard/simulate/test/...`), which is being retired. A platform `ui_url`

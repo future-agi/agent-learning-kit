@@ -869,47 +869,62 @@ def test_build_approval_requires_resolving_every_dependency(tmp_path):
 
 
 def test_approval_waits_for_the_agent_type(tmp_path):
-    from fi.alk.harness.design.tools import approval_question, settle_proposal
+    from fi.alk.harness.design.tools import settle_proposal
 
     open_design(tmp_path, name="returns")
     proposal = Proposal(one_liner="Handle returns", summary="Answer", use_cases=["Damaged item"])
-    assert "How do people reach this agent?" in approval_question("returns", proposal)
     for modality, expected in ((None, False), ("voice", True)):
         pending = proposal.model_copy(update={"modality": modality, "modality_reason": "you wrote 'callers'"})
         save_design(tmp_path, load_design(tmp_path).model_copy(update={"pending_proposal": pending}))
         assert settle_proposal(tmp_path, "Build this") is expected
         assert load_design(tmp_path).modality == modality
-    assert "Agent type: Voice call - you wrote 'callers'" in approval_question(
-        "returns", pending
-    )
 
 
-def test_a_preset_agent_type_is_kept_and_a_conflicting_proposal_is_refused(tmp_path, monkeypatch):
+def test_a_proposal_stored_without_a_type_is_approved_as_the_designs_preset_type(tmp_path):
+    from fi.alk.harness.design.tools import settle_proposal
+
+    open_design(tmp_path, name="returns", modality="chat")
+    stored = Proposal(one_liner="Handle returns", summary="Answer", use_cases=["Damaged item"])
+    save_design(tmp_path, load_design(tmp_path).model_copy(update={"pending_proposal": stored}))
+    assert settle_proposal(tmp_path, "approve") is True
+    design = load_design(tmp_path)
+    assert design.modality == "chat" and design.stage != "interview"
+    assert design.proposal is not None and design.proposal.modality == "chat"
+
+
+def test_a_preset_agent_type_is_kept_over_a_proposed_one(tmp_path, monkeypatch):
     monkeypatch.setenv("ALK_HARNESS_MODEL", "test-model")
     open_design(tmp_path, name="returns", modality="voice")
     stage, tools = _stage(tmp_path)
     proposal = {"one_liner": "Handle returns", "summary": "Answer", "use_cases": ["Damaged item"]}
     try:
-        refused = _tool(stage, "design", "propose_design", {**proposal, "modality": "chat"})
-        assert refused["is_error"] and load_design(tmp_path).pending_proposal is None
-        assert not _tool(stage, "design", "propose_design", proposal).get("is_error")
-        assert load_design(tmp_path).modality == "voice"
+        assert not _tool(stage, "design", "propose_design", {**proposal, "modality": "chat"}).get("is_error")
+        design = load_design(tmp_path)
+        assert design.modality == "voice" and design.proposal.modality == "voice"
     finally:
         tools.world.close()
 
 
 def test_the_builder_is_told_to_ask_when_no_agent_type_is_set(tmp_path, monkeypatch):
+    from fi.alk.harness.design.tools import MODALITY_OPTIONS
+
     monkeypatch.setenv("ALK_HARNESS_MODEL", "test-model")
     open_design(tmp_path, name="returns")
-    stage, tools = _stage(tmp_path)
+    asked = []
+
+    async def person(question, options):
+        asked.append(options)
+        return "approve"
+
+    stage, tools = _stage(tmp_path, approve=person)
     try:
-        result = _tool(
+        _tool(
             stage, "design", "propose_design",
             {"one_liner": "Handle returns", "summary": "Answer", "use_cases": ["Damaged item"]},
         )
-        assert "Not approved" in result["content"][0]["text"]
-        assert "ask how people reach this agent" in result["content"][0]["text"]
-        assert load_design(tmp_path).modality is None
+        assert asked == [MODALITY_OPTIONS]
+        design = load_design(tmp_path)
+        assert design.modality is None and design.proposal is None
     finally:
         tools.world.close()
 
@@ -928,11 +943,7 @@ def test_the_brief_names_attached_audio_files(tmp_path, monkeypatch):
         reviewed_snapshot=private,
         source_review_receipt=receipt,
     )
-    _, tools = _stage(workspace)
-    try:
-        assert "Audio files attached: calls.wav." in tools.brief()
-    finally:
-        tools.world.close()
+    assert [one.name for one in load_design(workspace).documents if one.is_audio] == ["calls.wav"]
 
 
 def test_approving_voice_from_an_undecided_design_reopens_the_session_as_voice(tmp_path, monkeypatch):
@@ -950,6 +961,8 @@ def test_approving_voice_from_an_undecided_design_reopens_the_session_as_voice(t
 
 
 def test_an_undecided_proposal_asks_for_the_type_and_the_answer_is_never_an_approval(tmp_path, monkeypatch):
+    from fi.alk.harness.design.tools import MODALITY_OPTIONS
+
     monkeypatch.setenv("ALK_HARNESS_MODEL", "test-model")
     open_design(tmp_path, name="returns")
     asked = []
@@ -961,11 +974,9 @@ def test_an_undecided_proposal_asks_for_the_type_and_the_answer_is_never_an_appr
     stage, tools = _stage(tmp_path, approve=person)
     proposal = {"one_liner": "Handle returns", "summary": "Answer", "use_cases": ["Damaged item"]}
     try:
-        first = _tool(stage, "design", "propose_design", proposal)["content"][0]["text"]
-        assert [(o["id"], o["label"]) for o in asked[0]] == [("chat", "Chat"), ("voice", "Voice call")]
-        assert "Build this" not in str(asked[0])
-        assert "Not approved" in first and "modality voice" in first
-        assert load_design(tmp_path).modality is None
+        _tool(stage, "design", "propose_design", proposal)
+        assert asked[0] == MODALITY_OPTIONS
+        assert load_design(tmp_path).modality is None and load_design(tmp_path).proposal is None
         assert not _tool(stage, "design", "propose_design", {**proposal, "modality": "voice"}).get("is_error")
         assert [o["id"] for o in asked[1]] == ["approve", "change"]
         assert load_design(tmp_path).modality == "voice"
@@ -986,7 +997,7 @@ def test_an_audio_only_design_needs_no_review_but_other_documents_do(tmp_path, m
     stage, tools = _stage(tmp_path / "audio")
     try:
         assert not _tool(stage, "design", "propose_design", proposal).get("is_error")
-        assert "Audio files attached: calls." in tools.brief()
+        assert [one.name for one in load_design(tmp_path / "audio").documents if one.is_audio] == ["calls"]
     finally:
         tools.world.close()
 

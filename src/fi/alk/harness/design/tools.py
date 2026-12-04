@@ -183,11 +183,20 @@ def _edited(
     return apply_edits(proposal, edits, evidence)
 
 
+def _pending(design: Design) -> Proposal | None:
+    """The pending proposal, typed with the design's preset type when it has none: a proposal
+    stored before proposals carried a type must still be approvable."""
+    proposal = design.pending_proposal
+    if proposal is not None and proposal.modality is None and design.modality:
+        return proposal.model_copy(update={"modality": design.modality})
+    return proposal
+
+
 def edits_refusal(
     workspace: Path, answer: str, edits: dict[str, Any]
 ) -> DesignEditError | None:
     design = load_design(workspace)
-    proposal = design.pending_proposal
+    proposal = _pending(design)
     if proposal is None or not _approves(proposal, answer):
         return None
     try:
@@ -202,7 +211,7 @@ def settle_proposal(workspace: Path, answer: str, edits: dict[str, Any] | None =
     sent with an approval are applied first; changes that do not apply raise DesignEditError
     and leave the proposal pending."""
     design = load_design(workspace)
-    proposal = design.pending_proposal
+    proposal = _pending(design)
     approved = _approves(proposal, answer)
     if approved and proposal is not None and edits is not None:
         proposal = _edited(workspace, design, proposal, edits)
@@ -427,11 +436,7 @@ class DesignTools:
         except ValidationError as exc:
             return _err(f"Not proposed: {exc}")
         if design.modality:
-            if proposal.modality not in (None, design.modality):
-                return _err(
-                    f"Not proposed: this design's agent type is already {design.modality} and "
-                    "cannot be changed; propose it as that."
-                )
+            # A design's type, once set, is never changed by a proposal.
             proposal = proposal.model_copy(update={"modality": design.modality})
         proposal_text = "\n".join(
             [

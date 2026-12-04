@@ -102,7 +102,9 @@ class Person:
                 "you chose."
             )
         pending.unlink(missing_ok=True)
-        print(f"[answer] {answer}", file=sys.stderr)
+        picked = self.mode != "console" and options and answer != APPROVE
+        note = " (auto: the first option)" if picked else ""
+        print(f"[answer] {answer}{note}", file=sys.stderr)
         return answer
 
     async def approve(self, question: str, options: list[dict[str, str]]) -> str:
