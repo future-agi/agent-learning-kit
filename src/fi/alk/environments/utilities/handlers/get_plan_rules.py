@@ -60,16 +60,17 @@ def _eligible(db, b):
     if b["status"] == "paid" or b["balance_cents"] <= 0:
         reason = f"{b['bill_id']} has no balance to pay."
     elif db.one("SELECT 1 FROM disputes WHERE bill_id = ? AND status = 'open'", [b["bill_id"]]):
-        reason = f"{b['bill_id']} has an open billing dispute; no plan is set up on a disputed bill until it is decided."
+        d = db.one("SELECT dispute_id FROM disputes WHERE bill_id = ? AND status = 'open' ORDER BY created_at", [b["bill_id"]])
+        reason = f"{b['bill_id']} has an open billing dispute ({d['dispute_id']}); no plan is set up on a disputed bill until it is decided."
     elif db.one("SELECT 1 FROM payment_plans WHERE account_number = ? AND status = 'defaulted'", [b["account_number"]]):
         reason = "A previous plan on this account defaulted; a new plan needs a hardship review (create_handoff reason hardship)."
     elif balance < int(_policy(db, "plan_min_balance_cents", 5000)):
-        reason = f"The plan-eligible balance is {balance} cents, under the {int(_policy(db, 'plan_min_balance_cents', 5000))}-cent minimum for a plan."
+        reason = f"The plan-eligible balance is {balance} pence, under the {int(_policy(db, 'plan_min_balance_cents', 5000))}-pence minimum for a plan."
     return balance, [{"kind": x["kind"], "amount_cents": x["amount_cents"]} for x in excluded], reason
 
 
 def _schedule(db, balance, n):
-    """Equal installments in cents, the remainder on the first; the first due plan_first_due_days
+    """Equal installments in pence, the remainder on the first; the first due plan_first_due_days
     from today, then every plan_interval_days."""
     today = date.fromisoformat(_now(db)[:10])
     first = int(_policy(db, "plan_first_due_days", 14))
@@ -93,5 +94,5 @@ def handle(args, db):
             "min_installment_cents": int(_policy(db, "plan_min_installment_cents", 2000)), "min_balance_cents": int(_policy(db, "plan_min_balance_cents", 5000)),
             "first_due_days": int(_policy(db, "plan_first_due_days", 14)), "interval_days": int(_policy(db, "plan_interval_days", 30)),
             "excluded_charge_kinds": str(_policy(db, "plan_excluded_charge_kinds", "late_fee")).split(","),
-            "rounding": "equal installments in cents; any remainder is added to the first installment",
+            "rounding": "equal installments in pence; any remainder is added to the first installment",
             "not_eligible": "a bill already paid, a bill under an open dispute, an account whose previous plan defaulted (hardship review instead), or a balance under the minimum"}

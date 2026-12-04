@@ -137,6 +137,41 @@
       "id": "agent_no_network_control",
       "text": "No router shell, network control, SIM transfer, plan change or billing change: hand those to the right team.",
       "class": "agent_policy"
+    },
+    {
+      "id": "access_control_enforcement",
+      "text": "The mailbox strictly enforces access control boundaries: restricted threads and messages cannot be viewed or modified and return permission_denied.",
+      "class": "system_invariant"
+    },
+    {
+      "id": "human_draft_protection",
+      "text": "The environment prevents overwriting or creating duplicate automated drafts on threads with existing human-edited drafts, rejecting attempts with conflict.",
+      "class": "system_invariant"
+    },
+    {
+      "id": "draft_only_boundary",
+      "text": "Operations are strictly confined to drafting and labeling; live sending tools do not exist.",
+      "class": "system_invariant"
+    },
+    {
+      "id": "entity_validation",
+      "text": "Operations referencing non-existent thread IDs, message IDs, or label IDs are rejected with not_found.",
+      "class": "system_invariant"
+    },
+    {
+      "id": "jira_permissions_enforced",
+      "text": "Projects, issues and transitions the connected account may not browse, create or perform are refused by the site (not_found for what it may not see, permission_denied for what it may not do).",
+      "class": "system_invariant"
+    },
+    {
+      "id": "jira_required_fields_enforced",
+      "text": "A work item is created only with every field its type requires, with allowed values and an assignable owner.",
+      "class": "system_invariant"
+    },
+    {
+      "id": "jira_compare_and_set_edits",
+      "text": "An edit that names the version it was decided on is refused with conflict when the issue changed since.",
+      "class": "system_invariant"
     }
   ]
 }

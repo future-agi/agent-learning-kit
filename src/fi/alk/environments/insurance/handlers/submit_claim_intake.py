@@ -50,6 +50,30 @@ def _claim(db, claim_id):
     return c
 
 
+def _flag(value):
+    """A boolean argument: true only for true (or the string 'true'); 'false' is not truthy."""
+    if isinstance(value, str):
+        return value.strip().lower() == "true"
+    return value is True or value == 1
+
+
+def _cents(value, name="estimated_amount_cents"):
+    """An amount in cents as a whole number: 12000, 12000.0 or "12000.50" (rounded half up); anything
+    that is not a number is refused when it is recorded, so routing never meets it."""
+    from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+    if value in (None, ""):
+        return 0
+    if isinstance(value, bool):
+        raise ToolError(f"{name} must be a number of cents.", category="invalid_input")
+    try:
+        amount = Decimal(str(value).strip().replace(",", ""))
+    except InvalidOperation:
+        raise ToolError(f"{name} must be a number of cents, not {value!r}.", category="invalid_input")
+    if not amount.is_finite() or amount < 0:
+        raise ToolError(f"{name} must be a non-negative number of cents.", category="invalid_input")
+    return int(amount.quantize(Decimal(1), rounding=ROUND_HALF_UP))
+
+
 def _date(value, name):
     try:
         return date.fromisoformat(str(value or ""))
@@ -127,6 +151,8 @@ def handle(args, db):
     if dup:
         raise ToolError(f"Claim {dup[0]['claim_id']} already covers a {loss_type} loss on {dup[0]['loss_date']} for this policy; update it instead of filing again.", category="conflict")
     fields = dict(args.get("fields") or {})
+    if "estimated_amount_cents" in fields:
+        _cents(fields["estimated_amount_cents"])
     base = {"description": args.get("description"), "location": args.get("location")}
     missing = [f for f in (_j(req["required_fields"]) or []) if (base.get(f) if f in base else fields.get(f)) in (None, "")]
     if status == "submitted" and missing:

@@ -11,6 +11,36 @@ _PRIORITIES = ("Highest", "High", "Medium", "Low", "Lowest")
 _STANDARD = {"summary": "summary", "description": "description", "priority": "priority", "assignee": "assignee", "labels": "labels", "duedate": "duedate", "due date": "duedate"}
 
 
+def _in_caller_scope(db, row):
+    """An operations item that names a claim is read, written or named only for the verified
+    policyholder whose claim it is: another policyholder's claim and its special-handling reason are
+    not the caller's to hear, and before verification no claim's item is. Items that name no claim
+    (the CAT event) are the desk's to read."""
+    claim = (_j(row["custom"]) or {}).get("customfield_30011")
+    if claim in (None, ""):
+        return True
+    me = db.one("SELECT policyholder_id FROM session_caller WHERE id = 'default' AND verified = 1")
+    if me is None:
+        return False
+    return db.one("SELECT 1 FROM claims WHERE upper(claim_id) = upper(?) AND policyholder_id = ?", [str(claim).strip(), me["policyholder_id"]]) is not None
+
+
+def _body_text(value, fmt, what):
+    """A rich-text body as stored: markdown as given, html turned into plain text; any other format
+    is refused rather than stored under the wrong one."""
+    fmt = (fmt or "markdown").strip().lower() if isinstance(fmt, str) or fmt is None else fmt
+    if fmt == "markdown":
+        return value
+    if fmt == "html":
+        import html as _html
+        import re as _re
+        text = _re.sub(r"(?i)<br\s*/?>|</p\s*>|</li\s*>|</h[1-6]\s*>", "\n", str(value))
+        text = _re.sub(r"(?i)<li[^>]*>", "- ", text)
+        text = _html.unescape(_re.sub(r"<[^>]+>", "", text))
+        return "\n".join(line.strip() for line in text.splitlines()).strip()
+    raise ToolError(f"contentFormat for {what} must be markdown or html, not {fmt!r}.", category="invalid_input")
+
+
 def _available(db):
     """The Jira site answers unless the scenario takes it down (jira_service_available false)."""
     row = db.one("SELECT value FROM environment_policy WHERE name = 'jira_service_available'")
@@ -47,7 +77,7 @@ def _issue(db, key):
     if not key:
         raise ToolError("issueIdOrKey is required.", category="invalid_input")
     row = db.one("SELECT * FROM jira_issues WHERE upper(issue_key) = upper(?) OR issue_id = ?", [key, key])
-    if row is None or not _access(db, row["project_key"])["can_browse"] or row["restricted"]:
+    if row is None or not _access(db, row["project_key"])["can_browse"] or row["restricted"] or not _in_caller_scope(db, row):
         raise ToolError(f"Issue {key} does not exist or you do not have permission to see it.", category="not_found")
     return row
 
@@ -163,8 +193,12 @@ def handle(args, db):
         if args.get(name) is not None:
             given[name] = args[name]
     values, meta = _resolve_fields(db, p["project_key"], t["issue_type_id"], given)
+    if values.get("description") is not None:
+        values["description"] = _body_text(values["description"], args.get("contentFormat"), "the description")
     values.setdefault("priority", "Medium")
     _validate(db, p["project_key"], values, meta)
+    if not _in_caller_scope(db, {"project_key": p["project_key"], "custom": json.dumps({k: v for k, v in values.items() if k.startswith("customfield_")})}):
+        raise ToolError("A work item can name only the records of the person this conversation is with.", category="permission_denied")
     present = dict(values, summary=summary)
     missing = [f["name"] for k, f in meta.items() if f["required"] and present.get(k) in (None, "", [])]
     if missing:

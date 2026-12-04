@@ -132,7 +132,7 @@
   },
   {
     "name": "explain_bill_change",
-    "description": "Reconcile a bill against the previous one: kWh used, unit rate, standing charge, days, reading kind and the difference in cents.",
+    "description": "Reconcile a bill against the previous one: kWh used, unit rate, standing charge, days, reading kind and the difference in pence.",
     "parameters": {
       "type": "object",
       "required": [
@@ -167,7 +167,7 @@
   },
   {
     "name": "evaluate_payment_plan",
-    "description": "Apply the payment arrangement rules to one bill and a number of installments: the plan-eligible balance (excluded charges removed), whether the plan is allowed, and the exact schedule (dates and amounts in cents).",
+    "description": "Apply the payment arrangement rules to one bill and a number of installments: the plan-eligible balance (excluded charges removed), whether the plan is allowed, and the exact schedule (dates and amounts in pence).",
     "parameters": {
       "type": "object",
       "required": [

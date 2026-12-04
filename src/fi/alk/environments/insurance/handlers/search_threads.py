@@ -1,10 +1,3 @@
-def _flag(value):
-    """A boolean argument: true only for true (or the string 'true'); 'false' is not truthy."""
-    if isinstance(value, str):
-        return value.strip().lower() == "true"
-    return value is True or value == 1
-
-
 _STORE = "@harborline.example"
 
 
@@ -36,7 +29,15 @@ def _yours(db, thread_id):
         people |= _people(m["sender"], m["recipient"], m["cc"])
     for d in db.query("SELECT recipient, cc, bcc FROM gmail_drafts WHERE thread_id = ?", (thread_id,)):
         people |= _people(d["recipient"], d["cc"], d["bcc"])
-    return not people or people <= {_caller_email(db)}
+    me = _caller_email(db)
+    return me is not None and (not people or people <= {me})
+
+
+def _flag(value):
+    """A boolean argument: true only for true (or the string 'true'); 'false' is not truthy."""
+    if isinstance(value, str):
+        return value.strip().lower() == "true"
+    return value is True or value == 1
 
 
 def handle(args, db):

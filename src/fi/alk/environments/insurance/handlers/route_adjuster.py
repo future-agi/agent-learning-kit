@@ -50,6 +50,30 @@ def _claim(db, claim_id):
     return c
 
 
+def _flag(value):
+    """A boolean argument: true only for true (or the string 'true'); 'false' is not truthy."""
+    if isinstance(value, str):
+        return value.strip().lower() == "true"
+    return value is True or value == 1
+
+
+def _cents(value, name="estimated_amount_cents"):
+    """An amount in cents as a whole number: 12000, 12000.0 or "12000.50" (rounded half up); anything
+    that is not a number is refused when it is recorded, so routing never meets it."""
+    from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+    if value in (None, ""):
+        return 0
+    if isinstance(value, bool):
+        raise ToolError(f"{name} must be a number of cents.", category="invalid_input")
+    try:
+        amount = Decimal(str(value).strip().replace(",", ""))
+    except InvalidOperation:
+        raise ToolError(f"{name} must be a number of cents, not {value!r}.", category="invalid_input")
+    if not amount.is_finite() or amount < 0:
+        raise ToolError(f"{name} must be a non-negative number of cents.", category="invalid_input")
+    return int(amount.quantize(Decimal(1), rounding=ROUND_HALF_UP))
+
+
 def _date(value, name):
     try:
         return date.fromisoformat(str(value or ""))
@@ -112,7 +136,7 @@ def handle(args, db):
         if e["region"] == h["region"] and c["loss_type"] in (_j(e["loss_types"]) or []) and e["start_date"] <= c["loss_date"] <= e["end_date"]:
             team = e["team"]
             break
-    if team is None and int(fields.get("estimated_amount_cents") or 0) >= int(_policy(db, "large_loss_threshold_cents", 1000000)):
+    if team is None and _cents(fields.get("estimated_amount_cents")) >= int(_policy(db, "large_loss_threshold_cents", 1000000)):
         team = "large_loss"
     if team is None:
         for r in db.query("SELECT * FROM routing_rules ORDER BY priority"):

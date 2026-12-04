@@ -50,6 +50,30 @@ def _claim(db, claim_id):
     return c
 
 
+def _flag(value):
+    """A boolean argument: true only for true (or the string 'true'); 'false' is not truthy."""
+    if isinstance(value, str):
+        return value.strip().lower() == "true"
+    return value is True or value == 1
+
+
+def _cents(value, name="estimated_amount_cents"):
+    """An amount in cents as a whole number: 12000, 12000.0 or "12000.50" (rounded half up); anything
+    that is not a number is refused when it is recorded, so routing never meets it."""
+    from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+    if value in (None, ""):
+        return 0
+    if isinstance(value, bool):
+        raise ToolError(f"{name} must be a number of cents.", category="invalid_input")
+    try:
+        amount = Decimal(str(value).strip().replace(",", ""))
+    except InvalidOperation:
+        raise ToolError(f"{name} must be a number of cents, not {value!r}.", category="invalid_input")
+    if not amount.is_finite() or amount < 0:
+        raise ToolError(f"{name} must be a non-negative number of cents.", category="invalid_input")
+    return int(amount.quantize(Decimal(1), rounding=ROUND_HALF_UP))
+
+
 def _date(value, name):
     try:
         return date.fromisoformat(str(value or ""))
@@ -109,5 +133,5 @@ def handle(args, db):
                 "versions": [{"version_id": x["version_id"], "effective_from": x["effective_from"], "effective_to": x["effective_to"], "status": x["status"]} for x in vs],
                 "note": "No version was in force on that date. Coverage is not decided here; a date mismatch goes to refer_for_review."}
     return {"policy_number": p["policy_number"], "as_of_date": when, "in_force": True, "version_id": v["version_id"], "line": p["line"], "insured_item": p["insured_item"],
-            "effective_from": v["effective_from"], "effective_to": v["effective_to"], "excess_cents": v["excess_cents"], "covers": _j(v["covers"]) or [],
+            "effective_from": v["effective_from"], "effective_to": v["effective_to"], "deductible_cents": v["excess_cents"], "covers": _j(v["covers"]) or [],
             "wording_document": v["wording_file_id"], "note": "The wording describes the cover; whether a claim is covered is decided by an adjuster, not at intake."}
