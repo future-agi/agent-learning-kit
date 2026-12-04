@@ -607,6 +607,13 @@ def run_live_upstream_parity(
                 if res.get("done"):
                     break
             artifacts = hosted_t2.finalize(agent_messages=msgs)
+            # Live upstream parity compares the exact deterministic reward_basis
+            # evaluated by _evaluate_tau2_upstream_official (DB, ENV_ASSERTION,
+            # ACTION, COMMUNICATE); NL_ASSERTION uses a separate pinned LLM judge
+            # at run time and is explicitly declared under llm_judged_checks.
+            deterministic_basis = [
+                b for b in (gt["reward_basis"] or ()) if str(b).upper() != "NL_ASSERTION"
+            ]
             outcome = grade_tau2_bench_task(
                 turns_used=artifacts["turns_used"],
                 max_turns=hosted_max_turns,
@@ -619,12 +626,12 @@ def run_live_upstream_parity(
                 executed_actions=artifacts["tool_calls"],
                 env_assertion_results=artifacts["env_assertion_results"],
                 expected_env_assertion_keys=gt["expected_env_assertion_keys"],
-                required_assertions=gt["nl_assertions"],
-                assertion_results=artifacts["assertion_results"],
-                nl_assertions_ungraded=artifacts["nl_assertions_ungraded"],
+                required_assertions=(),
+                assertion_results={},
+                nl_assertions_ungraded=False,
                 expected_outputs=gt["expected_outputs"],
                 outputs=artifacts["outputs"],
-                reward_basis=gt["reward_basis"],
+                reward_basis=deterministic_basis,
             )
             return ("pass" if outcome.passed else "fail"), outcome.reason
 

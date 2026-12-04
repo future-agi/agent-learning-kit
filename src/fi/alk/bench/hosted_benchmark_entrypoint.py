@@ -893,6 +893,7 @@ def _execute_self_contained_parity(
             upstream_runtime_config=upstream_runtime_config,
         )
         loaded_split_counts = _runner_split_counts(runner)
+        loaded_task_ids = list(runner.available_task_ids())
     finally:
         runner.close()
 
@@ -930,6 +931,7 @@ def _execute_self_contained_parity(
         "verification_mode": norm["verification_mode"],
         "source_digest": norm["source_digest"],
         "loaded_split_counts": loaded_split_counts,
+        "loaded_task_ids": loaded_task_ids,
         "parity_report": parity_report,
         "failure": None,
     }
@@ -1001,6 +1003,7 @@ def _execute_self_contained_seal(
 
         available_ids = list(runner.available_task_ids())
         available_set = set(available_ids)
+        task_selection_mode = str(job.get("task_selection_mode") or "").strip().lower()
         raw_selected_ids = job.get("selected_task_ids")
         requested_selected_ids: list[str] = (
             [str(t) for t in raw_selected_ids if str(t).strip()]
@@ -1011,19 +1014,25 @@ def _execute_self_contained_seal(
         if requested_selected_ids:
             unresolved = [t for t in requested_selected_ids if t not in available_set]
             if unresolved:
-                raise BenchmarkEntrypointError(
-                    "unresolved_benchmark_tasks",
-                    (
-                        f"Selected task IDs could not be resolved against {spec.id}: "
-                        f"{unresolved[:10]}"
-                        + (
-                            f" (+{len(unresolved) - 10} more)"
-                            if len(unresolved) > 10
-                            else ""
-                        )
-                    ),
-                )
-            selected_task_ids = list(dict.fromkeys(requested_selected_ids))
+                if task_selection_mode == "all":
+                    # Platform's zero-ALK catalog sends synthetic placeholder IDs for
+                    # task_selection_mode="all"; resolve all authoritative runner tasks.
+                    selected_task_ids = available_ids
+                else:
+                    raise BenchmarkEntrypointError(
+                        "unresolved_benchmark_tasks",
+                        (
+                            f"Selected task IDs could not be resolved against {spec.id}: "
+                            f"{unresolved[:10]}"
+                            + (
+                                f" (+{len(unresolved) - 10} more)"
+                                if len(unresolved) > 10
+                                else ""
+                            )
+                        ),
+                    )
+            else:
+                selected_task_ids = list(dict.fromkeys(requested_selected_ids))
         else:
             selected_task_ids = available_ids
 
@@ -1766,6 +1775,7 @@ def execute_seal_action(job: Mapping[str, Any], output_dir: Path) -> dict[str, A
                     upstream_task_index[task_obj.task_id] = (split_name, task_obj)
 
         aliases = dict(domain_bundle.task_aliases)
+        task_selection_mode = str(job.get("task_selection_mode") or "").strip().lower()
         if requested_selected_ids:
             unresolved: list[str] = []
             seen_ids: set[str] = set()
@@ -1790,18 +1800,26 @@ def execute_seal_action(job: Mapping[str, Any], output_dir: Path) -> dict[str, A
                     selected_task_ids.append(canonical_tid)
                     selected_task_objs.append(entry[1])
             if unresolved:
-                raise BenchmarkEntrypointError(
-                    "unresolved_benchmark_tasks",
-                    (
-                        f"Selected task IDs could not be resolved against upstream {spec.id}: "
-                        f"{unresolved[:10]}"
-                        + (
-                            f" (+{len(unresolved) - 10} more)"
-                            if len(unresolved) > 10
-                            else ""
-                        )
-                    ),
-                )
+                if task_selection_mode == "all":
+                    selected_task_ids = []
+                    selected_task_objs = []
+                    for split_name in ("train", "validation", "test"):
+                        for task_obj in splits_map[split_name]:
+                            selected_task_ids.append(task_obj.task_id)
+                            selected_task_objs.append(task_obj)
+                else:
+                    raise BenchmarkEntrypointError(
+                        "unresolved_benchmark_tasks",
+                        (
+                            f"Selected task IDs could not be resolved against upstream {spec.id}: "
+                            f"{unresolved[:10]}"
+                            + (
+                                f" (+{len(unresolved) - 10} more)"
+                                if len(unresolved) > 10
+                                else ""
+                            )
+                        ),
+                    )
         else:
             for split_name in ("train", "validation", "test"):
                 for task_obj in splits_map[split_name]:

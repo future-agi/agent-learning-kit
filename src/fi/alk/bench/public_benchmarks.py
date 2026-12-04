@@ -3578,17 +3578,21 @@ def _normalize_runner_parity_result(
                 }
             )
 
+    up_cfg = (
+        dict(upstream_runtime_config)
+        if upstream_runtime_config is not None
+        else dict(spec.upstream_runtime_config)
+    )
     raw_mismatch = raw_parity.get("mismatch")
     mismatch: dict[str, Any] | None = (
         dict(raw_mismatch) if isinstance(raw_mismatch, Mapping) else None
     )
+    if mismatch is not None:
+        mismatch.setdefault("config_key", "runtime_config")
+        mismatch.setdefault("current_value", dict(effective_config))
+        mismatch.setdefault("upstream_value", dict(up_cfg))
 
     if mismatch is None:
-        up_cfg = (
-            dict(upstream_runtime_config)
-            if upstream_runtime_config is not None
-            else dict(spec.upstream_runtime_config)
-        )
         all_keys = sorted(set(effective_config.keys()) | set(up_cfg.keys()))
         for key in all_keys:
             if key not in up_cfg:
