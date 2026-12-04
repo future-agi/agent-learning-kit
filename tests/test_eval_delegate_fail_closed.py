@@ -806,12 +806,33 @@ def test_every_advertised_scanner_name_builds_a_scanner():
     from fi.evals.autoeval.pipeline import _get_scanner_class, _scanner_names
     from fi.evals.guardrails.scanners.base import BaseScanner
 
+    from fi.evals.guardrails import scanners as scanner_module
+
     names = _scanner_names()
-    for expected in ("JailbreakScanner", "EvalDelegateScanner", "PIIScanner", "ToxicityScanner", "BiasScanner"):
-        assert expected in names, expected
+    exported = {n for n in scanner_module.__all__ if n.endswith("Scanner") and n != "BaseScanner"}
+    assert exported <= set(names), sorted(exported - set(names))
     assert "ScannerPipeline" not in names and "create_default_pipeline" not in names
-    for name in ("PIIScanner", "ToxicityScanner", "BiasScanner", "SafetyScanner", "ContentModerationScanner"):
+    # Every advertised name, class or factory, builds a scanner by name.
+    for name in names:
         assert isinstance(_get_scanner_class(name)(), BaseScanner), name
+
+
+def test_a_scanner_factory_that_returns_no_scanner_fails_the_build(monkeypatch):
+    from fi.evals.autoeval import AutoEvalPipeline
+    from fi.evals.autoeval.config import AutoEvalConfig, ScannerConfig
+    from fi.evals.guardrails import scanners as scanner_module
+
+    def BogusScanner(**kwargs):
+        return object()
+
+    monkeypatch.setattr(scanner_module, "BogusScanner", BogusScanner, raising=False)
+    monkeypatch.setattr(scanner_module, "__all__", [*scanner_module.__all__, "BogusScanner"])
+    pipeline = AutoEvalPipeline.from_config(
+        AutoEvalConfig(name="bogus", scanners=[ScannerConfig(name="BogusScanner", action="block")])
+    )
+
+    with pytest.raises(ValueError, match="BogusScanner could not be built: TypeError"):
+        pipeline._build_scanner_pipeline()
 
 
 def test_every_built_in_template_and_recommended_scanner_builds():

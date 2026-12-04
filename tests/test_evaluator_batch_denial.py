@@ -165,8 +165,8 @@ def test_rate_limit_without_batch_progress_is_a_refusal_sent_once():
     assert result.eval_results[0].status_code == 429
 
 
-@pytest.mark.parametrize("failed_index", [-1_000_000_000, 1_000_000_000])
-def test_an_out_of_range_failed_index_refuses_at_most_the_batch(failed_index):
+@pytest.mark.parametrize("failed_index, refused", [(-1_000_000_000, 2), (1_000_000_000, 1)])
+def test_an_out_of_range_failed_index_refuses_at_most_the_batch(failed_index, refused):
     # The server's index is clamped to the batch, so it cannot ask for more rows.
     status, body = _denial(429, 0)
     body["failed_index"] = failed_index
@@ -174,5 +174,6 @@ def test_an_out_of_range_failed_index_refuses_at_most_the_batch(failed_index):
         result = _evaluate(backend, ["a", "b"])
 
     assert len(backend.posts) == 1
-    assert 1 <= len(result.eval_results) <= 2
+    # Clamped to the batch: a negative index refuses every item, a huge one refuses one.
+    assert len(result.eval_results) == refused
     assert all(r.output is None and r.status_code == 429 for r in result.eval_results)
