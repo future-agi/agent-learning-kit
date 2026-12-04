@@ -448,12 +448,21 @@ def test_probe_the_kit_s_adk_tool_lines_on_pinned_libraries(
         pytest.skip(
             f"needs google-adk {pinned}, the reference's pin (CI job google-adk-reference)"
         )
-    from fi.alk.harness import simulation_mark_bootstrap, simulation_worker_events
+    from fi.alk.harness import (
+        google_adk_tool_calls,
+        simulation_mark_bootstrap,
+        simulation_worker_events,
+    )
 
     run = copy_example(EXAMPLE, tmp_path / "run", (".adk",))
     hook = tmp_path / "hook"
     hook.mkdir()
-    for module in (simulation_mark_bootstrap, simulation_worker_events):
+    # The modules the runtime puts beside the hook (`process_runtime`), ADK's hand-over reader too.
+    for module in (
+        simulation_mark_bootstrap,
+        simulation_worker_events,
+        google_adk_tool_calls,
+    ):
         shutil.copy2(module.__file__, hook)
     (hook / "sitecustomize.py").write_text(
         "import simulation_mark_bootstrap\nsimulation_mark_bootstrap.install()\n",
