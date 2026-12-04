@@ -3273,7 +3273,8 @@ def _trace_digest(text: str, start: int) -> str:
 
 
 def _read_trace(path: Path) -> tuple[str, os.stat_result]:
-    """The trace's text and the file at its path. Raises `TraceNotText` when it is not UTF-8."""
+    """The trace's text and the file at its path. Raises `TraceNotText` when it is not UTF-8: a byte that is not, before
+    the trial's start as after it, so a character a stopped writer left cut fails every later trial in the world."""
     info = path.stat()
     try:
         return path.read_text(encoding="utf-8"), info
@@ -3325,6 +3326,19 @@ def _a_record(line: str) -> bool:
         return False
 
 
+def _named(line: str) -> bool:
+    """Whether ``line`` is an object the trace's reader counts as a call: one with a name."""
+    try:
+        record = json.loads(line)
+    except (ValueError, RecursionError):
+        return False
+    return (
+        isinstance(record, dict)
+        and isinstance(record.get("name"), str)
+        and bool(record["name"])
+    )
+
+
 def _a_call_record(line: str) -> bool:
     """Whether ``line`` reads as a whole record a writer writes: a call (a name with its arguments or time) or a note
     of a kind, not an object nested in one."""
@@ -3343,12 +3357,17 @@ def _after_an_unended_line(text: str, start: int) -> str:
     that line after this point, its end is that trial's and is dropped. Otherwise what follows is this trial's own, its
     first line included (after a writer that died, cut or run on by its next call: then unreadable, so the capture fails
     rather than reading as no call). One unended first line that parses but is no whole record (an object nested in a
-    dead writer's line) is dropped."""
+    dead writer's line) is dropped, unless it has a name: then it may as well be this trial's own call before its
+    newline, so where the trial starts is unknown."""
     earlier = text[text.rfind("\n", 0, start) + 1 : start]
     end = text.find("\n", start)
     first = text[start:] if end < 0 else text[start : end + 1]
     ended_earlier = _a_record(earlier + first)
     nested = not first.endswith("\n") and _a_record(first) and not _a_call_record(first)
+    if nested and not ended_earlier and _named(first):
+        raise TraceStartUnknown(
+            "an unended line in the tool trace may be the end of an earlier trial's or this trial's own call"
+        )
     return text[start + len(first) :] if ended_earlier or nested else text[start:]
 
 
