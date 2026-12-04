@@ -15,6 +15,11 @@ All notable release changes for Agent Learning Kit are tracked here.
   verdict got the same `run_id`, so `agent-learn runs show`, `runs sync` and `runs forget` refused even its full
   id as ambiguous. A re-run with the same results gets its own `run_id` too. Rows already in the ledger keep
   their ids.
+- `agent-learn runs sync --content` records a run as `metadata`, since it sends the same metadata row as a plain
+  sync; before, `runs list` and `runs show` called it `metadata+content` though no content left the machine. A
+  run emitted to the dashboard with `AGENT_LEARNING_SYNC=auto` is now recorded as `trace`: its trace reached
+  the account, and `runs sync` (or `runs sync --queued`) still sends its ledger row. `runs forget` reminds you
+  about the account-side copy for every synced or emitted run, not only for runs labelled `metadata+content`.
 - A run reported to the platform now links to its connected agent, `/dashboard/agents/connected/{id}/overview`
   (a page added in platform v1.53.0, so a self-hosted platform before v1.53.0 shows a missing page there),
   instead of the old simulation view (`/dashboard/simulate/test/...`), which is being retired. A platform `ui_url`

@@ -190,6 +190,14 @@ def _finalize(rec: RunRecorder, *, project_name: str | None) -> RunSummary:
     summary.status = emit["status"]
     summary.reason = emit.get("reason")
     if emit["status"] == "synced":
+        # Record the copy that reached the account, so `runs list` shows it and
+        # `runs forget` says it exists. It is the run's trace, not its ledger row,
+        # so `runs sync` still sends the row.
+        try:
+            if summary.run_id:
+                RunLedger().write_cursor(summary.run_id, "trace")
+        except Exception:  # noqa: BLE001 — a cursor write failure must not break the run
+            pass
         summary.trace_id = emit.get("trace_id")
         url = _url.build_dashboard_url(proj, summary.trace_id, config=config)
         summary.dashboard_url = url["url"]
