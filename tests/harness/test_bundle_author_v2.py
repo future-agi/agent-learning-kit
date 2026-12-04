@@ -2789,6 +2789,105 @@ def test_bundle_preserves_container_shape_from_descriptive_contract(
     assert '"ticker": "NVDA"' in compiled_world
 
 
+def test_bundle_maps_structured_dict_and_list_data_schema_to_jsonb(
+    tmp_path: Path,
+) -> None:
+    authoring = _authoring(tmp_path)
+    (authoring / "contract.json").write_text(
+        json.dumps(
+            {
+                "modality": "chat",
+                "data_schema": {
+                    "phones": {
+                        "product_id": "string",
+                        "selling_price": "integer",
+                        "offers": {
+                            "auto_coupon": "integer",
+                            "bank_offers": "array[object]",
+                            "flipkart_pay_later": "boolean",
+                        },
+                        "insights": {
+                            "rating": "number",
+                            "pros": "array[string]",
+                        },
+                        "tags": ["string"],
+                        "display_name": {"type": "string", "nullable": False},
+                        "in_stock": {"type": "boolean"},
+                        "status": ["open", "closed"],
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    offers_json = json.dumps(
+        {"auto_coupon": 500, "bank_offers": [], "flipkart_pay_later": True}
+    )
+    insights_json = json.dumps({"rating": 4.4, "pros": ["battery"]})
+    tags_json = json.dumps(["5g", "featured"])
+    database = sqlite3.connect(authoring / "world.sqlite")
+    try:
+        database.execute(
+            "CREATE TABLE phones ("
+            "product_id TEXT PRIMARY KEY NOT NULL, "
+            "selling_price INTEGER NOT NULL, "
+            "offers JSON NOT NULL, "
+            "insights JSON NOT NULL, "
+            "tags JSON NOT NULL, "
+            "display_name TEXT NOT NULL, "
+            "in_stock INTEGER NOT NULL, "
+            "status TEXT NOT NULL)"
+        )
+        database.execute(
+            "INSERT INTO phones VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "MOTO01",
+                22999,
+                offers_json,
+                insights_json,
+                tags_json,
+                "Alice",
+                1,
+                "open",
+            ),
+        )
+        database.commit()
+    finally:
+        database.close()
+
+    contract = json.loads((authoring / "contract.json").read_text(encoding="utf-8"))
+    compiled_world = _sqlite_sql(
+        authoring / "world.sqlite",
+        contract_declarations=_contract_column_declarations(contract),
+    )
+
+    assert '"selling_price" bigint NOT NULL' in compiled_world
+    assert '"offers" jsonb NOT NULL' in compiled_world
+    assert '"insights" jsonb NOT NULL' in compiled_world
+    assert '"tags" jsonb NOT NULL' in compiled_world
+    assert '"display_name" text NOT NULL' in compiled_world
+    assert '"in_stock" boolean NOT NULL' in compiled_world
+    assert '"status" text NOT NULL' in compiled_world
+    # Rows must emit structured JSON values directly (not double-encoded strings)
+    # and scalar descriptor / enum columns must keep their scalar SQL values.
+    assert (
+        '\'{"auto_coupon": 500, "bank_offers": [], "flipkart_pay_later": true}\''
+        in compiled_world
+    )
+    assert '\'{"pros": ["battery"], "rating": 4.4}\'' in compiled_world
+    assert '\'["5g", "featured"]\'' in compiled_world
+    assert "'Alice', TRUE, 'open');" in compiled_world
+
+
+def test_sqlite_value_rejects_invalid_json_with_bundle_author_error() -> None:
+    from fi.alk.harness.bundle_author_v2 import _sqlite_value
+
+    with pytest.raises(
+        BundleAuthorError, match="sqlite_json_value_invalid.*phones.offers"
+    ):
+        _sqlite_value("not-json", "jsonb", column_ref="phones.offers")
+
+
 def test_adopted_source_schema_applies_defaults_for_authored_nulls(
     tmp_path: Path,
 ) -> None:
