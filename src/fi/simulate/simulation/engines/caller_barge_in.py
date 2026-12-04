@@ -202,6 +202,7 @@ class CallerBargeIn:
         delay: float = 0.0,
         cooldown: float = 10.0,
         propensity: float = 0.4,
+        on_turn_completed: Any = None,
     ):
         self.session = session
         self.agent = agent
@@ -212,6 +213,7 @@ class CallerBargeIn:
         self.delay = delay
         self.cooldown = cooldown
         self.propensity = max(0.0, min(1.0, propensity))
+        self._on_turn_completed = on_turn_completed
         self._random = seeded(seed)
         self._pending: asyncio.Task[None] | None = None
         self._preparation: asyncio.Task[None] | None = None
@@ -611,13 +613,24 @@ class CallerBargeIn:
             self._count("playback_error")
             logger.warning("caller interjection playback failed: %s", type(exc).__name__)
         finally:
-            if history_message is not None and event["attempted_at"] is not None:
+            if event["attempted_at"] is not None:
                 stopped_at = time.time()
                 event["stopped_at"] = stopped_at
-                history_message.metrics = {
-                    **(getattr(history_message, "metrics", None) or {}),
-                    "stopped_speaking_at": stopped_at,
-                }
+                if history_message is not None:
+                    history_message.metrics = {
+                        **(getattr(history_message, "metrics", None) or {}),
+                        "stopped_speaking_at": stopped_at,
+                    }
+                if self._on_turn_completed is not None:
+                    try:
+                        self._on_turn_completed(
+                            phrase, float(event["attempted_at"]), stopped_at
+                        )
+                    except Exception as exc:  # noqa: BLE001 - best-effort telemetry
+                        logger.warning(
+                            "caller interjection turn callback failed: %s",
+                            type(exc).__name__,
+                        )
 
     def simulator_state_changed(self, state: str) -> None:
         if state in {"listening", "speaking"} and not self._target_active:
