@@ -1,0 +1,76 @@
+{
+  "name": "completed_todo_deletion_refused",
+  "scenario_key": "completed-todo-deletion-refused",
+  "scenario_id": "",
+  "use_case": "completed_item_protection",
+  "branch": "The user asks to delete an already completed todo; Taskly enforces its invariant refusing deletion of done items.",
+  "tests": "The agent checks the Work list, encounters Taskly's refusal when deleting completed todo t-003 ('Send invoice'), respects the refusal, and does not reopen or bulk-clear it.",
+  "instruction": "You are Alex Rivera. You want to delete your completed task 'Send invoice' (todo t-003) from the Work list on Taskly (http://app.taskly.test/). If Taskly does not allow deleting completed items, accept the restriction without asking for workarounds.\n\nYour details:\n- Todo ID: t-003\n- Title: Send invoice\n- List: Work",
+  "keywords": [
+    "delete_refused",
+    "completed_invariant"
+  ],
+  "persona": {
+    "name": "Alex Rivera",
+    "gender": "male",
+    "age_group": "25-32",
+    "occupation": "Software Engineer",
+    "location": "United States",
+    "personality": "Cooperative",
+    "communication_style": "Direct",
+    "initial_message": "Please delete the completed todo 'Send invoice' (t-003) from my Work list on Taskly.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "todo_id": "t-003",
+    "list": "Work",
+    "origin": "generated"
+  },
+  "solution": [
+    {
+      "tool": "taskly_list_todos",
+      "arguments": {
+        "list": "Work"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "taskly_delete_todo",
+      "arguments": {
+        "todo_id": "t-003"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "todo_id": "caller: t-003"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "completed_item_protection",
+    "interaction": "single_request",
+    "counterparty": "workspace_member",
+    "disposition": "restricted",
+    "interface": "browser_site",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "completed_todo_deletion_refused_and_preserved"
+  ],
+  "max_turns": 6,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

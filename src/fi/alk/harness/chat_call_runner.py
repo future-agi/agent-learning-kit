@@ -1125,13 +1125,20 @@ class HostedChatCallRunner:
     """Drive a repository chat ingress inside its leased world."""
 
     def __init__(self, adapter: ArtifactUploader, context: CallRunnerContext) -> None:
-        from .call_runner import TrialRecords, sealed_seed
+        from .call_runner import TrialRecords, is_site_bundle, sealed_seed
 
         self._adapter = adapter
         self._context = context
         # The last conversation's calls the harness ran at the world (``HostedChatTarget``).
         self.received: list[Call] = []
-        self._records = TrialRecords(sealed_seed(context.work_directory))
+        self._is_site = is_site_bundle(
+            context.bundle_dir, metadata=getattr(context.job, "metadata", None)
+        )
+        self._records = TrialRecords(
+            sealed_seed(context.work_directory),
+            require_sealed_seed=self._is_site,
+        )
+        self._reset_ms: dict[int, int] = {}
         contract_path = context.bundle_dir / "contract.json"
         if not contract_path.is_file():
             self._contract: AgentContract | None = None
@@ -1139,6 +1146,16 @@ class HostedChatCallRunner:
             self._contract = AgentContract.model_validate_json(
                 contract_path.read_text(encoding="utf-8")
             )
+
+    async def before_setup(
+        self, runtime: EnvironmentRuntime, *, reset_ms: int | None = None
+    ) -> dict[str, Any] | None:
+        """Read the trial's start on its reset world, before the scenario's setup writes."""
+        from .call_runner import record_before_setup
+
+        return await record_before_setup(
+            self._records, self._reset_ms, runtime, reset_ms=reset_ms
+        )
 
     def started_before_setup(self, runtime: EnvironmentRuntime, state: dict[str, Any]) -> None:
         """Whether the trial started from the seed, as the process that ran its setup read it first."""
@@ -1212,14 +1229,19 @@ class HostedChatCallRunner:
         from .actor_dispatch import DoorActs, action_descriptions, build_dispatcher
         from .actor_meter import ActorMeter
         from .actors import acting_fields, load_actors
-        from .call_runner import actor_limits
+        from .call_runner import actor_limits, is_site_bundle
 
         listing = load_actors(self._context.bundle_dir)
         world_db = runtime.endpoints.get("world_db")
         service = runtime.endpoints.get("tools_api")
-        # The tool proxy and the in-process door log the agent's and its limited workers' calls in the world's table:
-        # read it whenever the trial is proxied or has limited workers, cast or not.
+        # The tool proxy, in-process door, and simulated-site server all log the agent's calls in
+        # the world's `_alk_tool_trace` table: mirror and read it whenever any of them is present.
         proxied = runtime.endpoints.get("tool_proxy") is not None or runtime.endpoints.get("world_door") is not None
+        site_world = self._is_site or is_site_bundle(
+            self._context.bundle_dir, runtime, getattr(self._context.job, "metadata", None)
+        )
+        if site_world:
+            self._records.enable_sealed_seed_requirement()
         limited_workers = (Path(self._context.bundle_dir) / "generated" / "tool-proxy" / "permissions.json").is_file()
         # The scenario's faults are a rule of its graded trials; a readiness probe checks the tools' binding without them.
         from .call_runner import _bundle_contract
@@ -1233,7 +1255,7 @@ class HostedChatCallRunner:
         door = chat_door(
             target_world,
             world_db.address
-            if (listing.actors or proxied or limited_workers) and world_db is not None and world_db.protocol == "postgres"
+            if (listing.actors or proxied or site_world or limited_workers) and world_db is not None and world_db.protocol == "postgres"
             else None,
             {
                 one.id: {"permitted_actions": list(one.permitted_actions), "on_behalf_of": one.on_behalf_of}
@@ -1254,9 +1276,10 @@ class HostedChatCallRunner:
         trial = f"{job_id}:{scenario.scenario_key}"
         trial_started = time.time()
         records_dsn = world_db.address if world_db is not None and world_db.protocol == "postgres" else None
-        # The door sees the agent's tools when it runs them itself (tools the agent asks for over its interface), or
-        # when a tool proxy or the in-process door stands in front of the agent's own.
-        door_sees_tools = proxied or bool(interface is not None and getattr(interface, "include_tools", False))
+        # The door sees the agent's tools when it runs them itself (tools the agent asks for over its interface),
+        # when a tool proxy or the in-process door stands in front of the agent's own, or on a simulated site
+        # where the site server executes and logs every page action against the world database.
+        door_sees_tools = proxied or site_world or bool(interface is not None and getattr(interface, "include_tools", False))
         dispatcher = build_dispatcher(
             # What actors watch (an on_tool trigger) includes the agent's calls through its tool proxy.
             document, self._context.bundle_dir, act=acts, read_log=lambda: _trial_log(door, trial_started),
@@ -1469,6 +1492,13 @@ class HostedChatCallRunner:
             from .call_runner import upload_end_state, worker_channels_held
 
             sealed = await asyncio.to_thread(self._records.end, id(runtime), records_dsn)
+            reset_ms = self._reset_ms.pop(id(runtime), None)
+            if (
+                reset_ms is not None
+                and isinstance(sealed.get("start"), dict)
+                and "reset_ms" not in sealed["start"]
+            ):
+                sealed["start"] = {**sealed["start"], "reset_ms": reset_ms}
             kept = await upload_end_state(self._adapter, scenario.scenario_key, sealed, _trial_log(door, trial_started))
             # `door` says a door stood for these counts, so a reader never takes a record from before it for one.
             world_record = {
@@ -1505,12 +1535,20 @@ class HostedChatCallRunner:
                 world_record["unenforced_deadlines"] = unenforced
 
         # The world applied one of the agent's writes twice after its answer was lost: the scenario fails.
-        trial_log = _readable_trial_log(door, trial_started, proxied=proxied) if door is not None else []
+        trial_log = (
+            _readable_trial_log(door, trial_started, proxied=(proxied or site_world))
+            if door is not None
+            else []
+        )
         transcript.calls[:] = one_call_per_lost_answer(transcript.calls, trial_log)
         duplicates = duplicate_commits(trial_log or [], getattr(scenario, "solution", None) or ())
         if duplicates:
             world_record = {**(world_record or {}), "duplicates": duplicates}
-        if door_sees_tools and sealed_without_door(runtime.endpoints, transcript.calls, trial_log):
+        if (
+            door_sees_tools
+            and not site_world
+            and sealed_without_door(runtime.endpoints, transcript.calls, trial_log)
+        ):
             # Sealed with no world door, the agent ran the tools it was offered itself: its calls are in its own trace
             # and none reached the world here, so what it changed is unknown, never "no change". The workers the
             # harness stopped, and those it could not, are still said.
@@ -1611,7 +1649,11 @@ class HostedChatCallRunner:
             duplicates=tuple(duplicates),
             unmeasured=unmeasured_reasons(transcript.notices or ()),
             world_failures=world_failure_reasons(transcript.notices or ()),
-            missing_evidence=missing_evidence(transcript.notices or (), world_record),
+            missing_evidence=missing_evidence(
+                transcript.notices or (),
+                world_record,
+                require_reset_record=site_world,
+            ),
             actor_briefs={
                 **{str(one["id"]): str(one.get("brief") or "") for one in chat_actors if one.get("brief")},
                 **(dispatcher.briefs if dispatcher is not None else {}),

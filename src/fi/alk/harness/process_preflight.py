@@ -109,7 +109,8 @@ _SQL_BLOCK_COMMENT = re.compile(r"/\*.*?\*/", re.DOTALL)
 
 # §2b closed placeholder vocabulary.
 _PLACEHOLDER = re.compile(r"\{\{([^{}]+)\}\}")
-_FIXED_PLACEHOLDERS = {"JOB_ID", "WORLD_INDEX", "WORLD_DIR", "DB_NAME"}
+_SITE_KEY = "SITE_KEY"
+_FIXED_PLACEHOLDERS = {"JOB_ID", "WORLD_INDEX", "WORLD_DIR", "DB_NAME", _SITE_KEY}
 # The world database's address as the door's own role, beside the capability it belongs to.
 _WORLD_DOOR_DATABASE_URL = "WORLD_DOOR_DATABASE_URL"
 _WORLD_DATABASE_URL = "WORLD_DATABASE_URL"
@@ -470,6 +471,15 @@ def _verify_placeholder_vocabulary(manifest: EnvironmentBundleV2) -> None:
         for key, value in process.environment.items():
             for match in _PLACEHOLDER.finditer(value):
                 token = match.group(1)
+                if token == _SITE_KEY:
+                    # The per-world site key belongs only to svc-tools (site-server), never the agent.
+                    if process.user is ProcessUser.SVC_TOOLS:
+                        continue
+                    raise PreflightError(
+                        "unknown_placeholder",
+                        f"{process.name}.environment.{key}: {{{{{token}}}}} is only available to "
+                        "svc-tools processes",
+                    )
                 if token in _FIXED_PLACEHOLDERS:
                     continue
                 if token == _WORLD_DOOR_DATABASE_URL:
