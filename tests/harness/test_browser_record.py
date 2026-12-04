@@ -2071,6 +2071,141 @@ def test_a_page_s_refresh_to_an_address_with_a_fragment_is_its_own_request(
     assert {one["host"] for one in body["blocked_page_requests"]} == {"meta.example"}
 
 
+def _tabbed(tmp_path, *tabs: tuple[str, str, str | None]):
+    """A recorder told of each tab, as the browser tells it: (session, tab, the tab that opened it)."""
+    recorder = browser_record.BrowserRecorder(
+        ["shop.test"], tmp_path / "w0-record.json", connect=_refuse_connect
+    )
+    for session, tab, opener in tabs:
+        info = {"type": "page", "targetId": tab}
+        if opener:
+            info["openerId"] = opener
+        recorder.handle(
+            {
+                "method": "Target.attachedToTarget",
+                "params": {"sessionId": session, "targetInfo": info},
+            }
+        )
+    return recorder
+
+
+def _page_moves(recorder, session: str, url: str, **extra) -> None:
+    recorder.handle(
+        {
+            "method": "Network.requestWillBeSent",
+            "sessionId": session,
+            "params": {
+                "request": {"url": url},
+                "type": "Document",
+                "frameId": recorder._tabs[session][1],
+                "initiator": {"type": "script"},
+                "hasUserGesture": False,
+                **extra,
+            },
+        }
+    )
+
+
+def _listener_says(recorder, session: str, row: dict) -> None:
+    recorder.handle(
+        {
+            "method": "Runtime.bindingCalled",
+            "sessionId": session,
+            "params": {"name": recorder.binding, "payload": json.dumps(row)},
+        }
+    )
+
+
+_CLICK = {"kind": "click", "url": "http://shop.test/pay", "target": {"tag": "button"}}
+
+
+def test_a_window_and_the_tab_that_opened_it_are_one_for_the_agent_s_input(
+    tmp_path,
+) -> None:
+    """The agent clicked in the opener, and the window it opened moved; the agent clicked in a window, and the tab
+    that opened it moved: both the agent's. A tab outside that family is not marked by them."""
+    recorder = _tabbed(
+        tmp_path,
+        ("s1", "opener", None),
+        ("s2", "window", "opener"),
+        ("s3", "other", None),
+        ("s4", "second", None),
+        ("s5", "second-window", "second"),
+    )
+    _listener_says(recorder, "s1", _CLICK)
+    _page_moves(recorder, "s2", "http://window.example/x")
+    _page_moves(recorder, "s3", "http://unrelated.example/x")
+    _listener_says(recorder, "s5", _CLICK)
+    _page_moves(recorder, "s4", "http://opener.example/x")
+
+    body = recorder.record.body()
+    assert [one["url"] for one in body["blocked_navigations"]] == [
+        "http://window.example/x",
+        "http://opener.example/x",
+    ]
+    assert {one["host"] for one in body["blocked_page_requests"]} == {
+        "unrelated.example"
+    }
+
+
+def test_a_mark_from_the_listener_makes_the_page_s_moves_the_agent_s_and_leaves_no_row(
+    tmp_path,
+) -> None:
+    """A key, a press or a menu the browser was given is sent as a mark with nothing of what it was."""
+    recorder = _tabbed(tmp_path, ("s1", "tab", None))
+    _listener_says(recorder, "s1", {"kind": "mark"})
+    _page_moves(recorder, "s1", "http://keyed.example/x")
+
+    body = recorder.record.body()
+    assert [one["url"] for one in body["blocked_navigations"]] == [
+        "http://keyed.example/x"
+    ]
+    assert body["rows"] == []
+
+
+def test_each_move_filed_as_the_agent_s_names_its_basis_and_says_it_is_a_guess(
+    tmp_path,
+) -> None:
+    recorder = _tabbed(tmp_path, ("s1", "tab", None))
+    _page_moves(recorder, "s1", "http://marked.example/x", hasUserGesture=True)
+    _page_moves(recorder, "s1", "http://typed.example/x", initiator={"type": "other"})
+    _listener_says(recorder, "s1", _CLICK)
+    _page_moves(recorder, "s1", "http://after.example/x")
+
+    body = recorder.record.body()
+    assert [
+        (one["url"], one["basis"], one["guess"]) for one in body["blocked_navigations"]
+    ] == [
+        ("http://marked.example/x", "input_mark", True),
+        ("http://typed.example/x", "no_page_script", True),
+        ("http://after.example/x", "input_on_page", True),
+    ]
+
+
+def test_a_page_s_refresh_to_an_address_with_an_empty_query_and_a_fragment_is_its_own_request(
+    tmp_path,
+) -> None:
+    # The browser keeps the empty "?" in the request it makes; only the fragment is cut.
+    recorder = _tabbed(tmp_path, ("s1", "tab", None))
+    recorder.handle(
+        {
+            "method": "Page.frameRequestedNavigation",
+            "sessionId": "s1",
+            "params": {
+                "frameId": "tab",
+                "reason": "metaTagRefresh",
+                "url": "http://meta.example/x?#part",
+                "disposition": "currentTab",
+            },
+        }
+    )
+    _page_moves(recorder, "s1", "http://meta.example/x?", initiator={"type": "other"})
+
+    body = recorder.record.body()
+    assert body["blocked_navigations"] == []
+    assert {one["host"] for one in body["blocked_page_requests"]} == {"meta.example"}
+
+
 def test_who_asked_for_a_page_off_the_list_is_read_from_the_browser_s_own_events(
     tmp_path,
 ) -> None:

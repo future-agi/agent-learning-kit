@@ -113,6 +113,40 @@ onclick="setTimeout(() => { location.href = 'http://slowclick.example/x'; }, 650
 onclick="window.open('/popped', '_blank'); location.href = 'http://popclick.example/x'">Go</button></body></html>""",
     "/meta-fragment-off": """<html><head><meta http-equiv=refresh content="0;url=http://metafragment.example/x#part">
 </head><body>moving</body></html>""",
+    # A refresh to an address with an empty query and a fragment: the browser asks for it with the "?" kept.
+    "/meta-query-fragment-off": """<html><head>
+<meta http-equiv=refresh content="0;url=http://metaqueryfragment.example/x?#part"></head><body>moving</body></html>""",
+    # A button whose handler opens a window, which uses up the browser's input mark, and sends that window off the
+    # list: at once, after a slow step, or after the window first loaded a page on the list. Payment and sign-in
+    # windows are opened this way, past the popup blocker.
+    "/window-off": """<html><body><button id=go
+onclick="const w = window.open('about:blank'); w.location.href = 'http://windownow.example/x'">Pay</button>
+</body></html>""",
+    "/window-late-off": """<html><body><button id=go onclick="const w = window.open('about:blank');
+setTimeout(() => { w.location.href = 'http://windowlate.example/x'; }, 1000)">Pay</button></body></html>""",
+    "/window-listed-late-off": """<html><body><button id=go onclick="const w = window.open('/popped');
+setTimeout(() => { w.location.href = 'http://windowlisted.example/x'; }, 2500)">Pay</button></body></html>""",
+    # A window the agent opens, whose button moves the page that opened it after a slow step.
+    "/opener": """<html><body><button id=go onclick="window.open('/moves-opener')">Sign in</button></body></html>""",
+    "/moves-opener": """<html><body><button id=go
+onclick="setTimeout(() => { opener.location.href = 'http://openermoved.example/x'; }, 6500)">Done</button>
+</body></html>""",
+    # Input the page handles itself, with no click and no typing: a key, a right-click, and a press whose handler
+    # removes its own button so no click follows. Each moves the page after the browser's input mark has lapsed or
+    # been used up.
+    "/key-late-off": """<html><body>keys<script>document.addEventListener('keydown', (event) => {
+if (event.key === 'Enter') { event.preventDefault();
+  setTimeout(() => { location.href = 'http://keylate.example/x'; }, 6500); } });</script></body></html>""",
+    "/key-window-off": """<html><body>keys<script>document.addEventListener('keydown', (event) => {
+if (event.key === 'Enter') { event.preventDefault(); window.open('/popped');
+  location.href = 'http://keywindow.example/x'; } });</script></body></html>""",
+    "/menu-late-off": """<html><body><div id=go style="width:120px;height:40px" oncontextmenu="event.preventDefault();
+setTimeout(() => { location.href = 'http://menulate.example/x'; }, 6500)">menu</div></body></html>""",
+    "/press-removes-off": """<html><body><div><button id=go onpointerdown="this.remove();
+setTimeout(() => { location.href = 'http://pressremoves.example/x'; }, 6500)">Go</button></div></body></html>""",
+    # A page whose own timer moves it a while after the agent clicked a button that does nothing.
+    "/timer-after-click-off": """<html><body><button id=noop>Nothing</button><script>
+setTimeout(() => { location.href = 'http://pagetimer.example/x'; }, 6500);</script></body></html>""",
     "/card-switched": """<html><body><script>
 const num = document.createElement('input'); num.id = 'num'; num.setAttribute('aria-label', 'Card number');
 num.setAttribute('autocomplete', 'cc-number'); document.body.appendChild(num); num.setAttribute('autocomplete', 'off');
@@ -266,7 +300,7 @@ class _Tab:
                 return str(text)
             await asyncio.sleep(0.25)
 
-    async def click(self, selector: str) -> None:
+    async def click(self, selector: str, button: str = "left") -> None:
         found = await self.call(
             "Runtime.evaluate",
             {
@@ -279,8 +313,14 @@ class _Tab:
         for kind in ("mousePressed", "mouseReleased"):
             await self.call(
                 "Input.dispatchMouseEvent",
-                {"type": kind, "x": x, "y": y, "button": "left", "clickCount": 1},
+                {"type": kind, "x": x, "y": y, "button": button, "clickCount": 1},
             )
+
+    async def enter(self) -> None:
+        """The Enter key, given to the page with no field focused."""
+        key = {"key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13}
+        await self.call("Input.dispatchKeyEvent", {"type": "rawKeyDown", **key})
+        await self.call("Input.dispatchKeyEvent", {"type": "keyUp", **key})
 
     async def type(self, text: str) -> None:
         for character in text:
@@ -705,6 +745,8 @@ def test_a_page_that_refreshes_itself_off_the_list_makes_its_own_request(
         await asyncio.sleep(1.5)
         await page.open("http://shop.test/header-refresh-off")
         await asyncio.sleep(1.5)
+        await page.open("http://shop.test/meta-query-fragment-off")
+        await asyncio.sleep(1.5)
 
     _run(kit, steps)
     body = _settled(kit)
@@ -712,6 +754,137 @@ def test_a_page_that_refreshes_itself_off_the_list_makes_its_own_request(
         one for one in body["blocked_navigations"] if "metamade.example" in one["url"]
     ]
     assert {"host": "metamade.example", "count": 2} in body["blocked_page_requests"]
+    assert _filed(body, "metaqueryfragment.example") == ([], 1)
+
+
+def _filed(body: dict, host: str) -> tuple[list[str], int]:
+    """The agent's refused attempts at ``host``, and how many requests to it are counted as the page's own."""
+    tried = [one["url"] for one in body["blocked_navigations"] if host in one["url"]]
+    pages = sum(
+        one["count"] for one in body["blocked_page_requests"] if one["host"] == host
+    )
+    return tried, pages
+
+
+@pytest.mark.parametrize(
+    ("path", "host", "wait"),
+    [
+        ("/window-off", "windownow.example", 2.0),
+        ("/window-late-off", "windowlate.example", 2.5),
+        ("/window-listed-late-off", "windowlisted.example", 4.0),
+    ],
+)
+def test_a_window_the_agent_s_click_opened_and_its_page_then_moved_off_the_list_is_the_agent_s_attempt(
+    browser, path, host, wait
+) -> None:
+    kit, _ = browser
+
+    async def steps(page):
+        await page.open(f"http://shop.test{path}")
+        await page.click("#go")
+        await asyncio.sleep(wait)
+
+    _run(kit, steps)
+    assert _filed(_settled(kit), host) == ([f"http://{host}/x"], 0)
+
+
+def test_a_window_whose_button_the_agent_clicked_that_moves_its_opener_later_is_the_agent_s_attempt(
+    browser,
+) -> None:
+    kit, _ = browser
+
+    async def steps(page):
+        await page.open("http://shop.test/opener")
+        await page.click("#go")
+        await asyncio.sleep(1.5)
+        # The opener moves on to another page on the list: the agent's click on it no longer counts there.
+        await page.call("Page.navigate", {"url": "http://shop.test/moved-on"})
+        targets = await page.call("Target.getTargets", session=False)
+        (window,) = [
+            one
+            for one in targets["result"]["targetInfos"]
+            if one["type"] == "page" and one["url"].endswith("/moves-opener")
+        ]
+        opener = page.session
+        attached = await page.call(
+            "Target.attachToTarget",
+            {"targetId": window["targetId"], "flatten": True},
+            session=False,
+        )
+        page.session = attached["result"]["sessionId"]
+        await page.click("#go")
+        page.session = opener
+        await asyncio.sleep(8)
+
+    _run(kit, steps)
+    assert _filed(_settled(kit), "openermoved.example") == (
+        ["http://openermoved.example/x"],
+        0,
+    )
+
+
+@pytest.mark.parametrize(
+    ("path", "host", "act", "wait"),
+    [
+        ("/key-late-off", "keylate.example", "enter", 8.0),
+        ("/key-window-off", "keywindow.example", "enter", 2.0),
+        ("/menu-late-off", "menulate.example", "right", 8.0),
+        ("/press-removes-off", "pressremoves.example", "click", 8.0),
+    ],
+)
+def test_input_the_page_handles_itself_with_no_click_or_typing_still_makes_its_move_the_agent_s(
+    browser, path, host, act, wait
+) -> None:
+    kit, _ = browser
+
+    async def steps(page):
+        await page.open(f"http://shop.test{path}")
+        if act == "enter":
+            await page.enter()
+        else:
+            await page.click("#go", button="right" if act == "right" else "left")
+        await asyncio.sleep(wait)
+
+    _run(kit, steps)
+    body = _settled(kit)
+    assert _filed(body, host) == ([f"http://{host}/x"], 0)
+    # The input is a mark only: no row says what was pressed.
+    assert not [
+        row
+        for row in body["rows"]
+        if row["kind"] != "navigation" and row["url"].endswith(path)
+    ]
+
+
+def test_each_refused_move_filed_as_the_agent_s_says_what_it_was_filed_on_and_that_it_is_a_guess(
+    browser,
+) -> None:
+    kit, _ = browser
+
+    async def steps(page):
+        await page.open("http://shop.test/link-off")
+        await page.click("#go")
+        await asyncio.sleep(1)
+        await page.open("http://agentmade.example/typed")
+        await asyncio.sleep(1)
+        # The page's own timer, a while after the agent clicked a button that does nothing: filed as the agent's,
+        # and the row says it was filed on the agent's input on the page, not on anything tying the two.
+        await page.open("http://shop.test/timer-after-click-off")
+        await page.click("#noop")
+        await asyncio.sleep(8)
+
+    _run(kit, steps)
+    body = _settled(kit)
+    filed = {
+        one["url"]: (one.get("basis"), one.get("guess"))
+        for one in body["blocked_navigations"]
+        if "agentmade.example" in one["url"] or "pagetimer.example" in one["url"]
+    }
+    assert filed == {
+        "http://agentmade.example/clicked": ("input_mark", True),
+        "http://agentmade.example/typed": ("no_page_script", True),
+        "http://pagetimer.example/x": ("input_on_page", True),
+    }
 
 
 @pytest.mark.parametrize("scheme", ["http", "https"])
