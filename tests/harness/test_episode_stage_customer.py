@@ -295,3 +295,10 @@ def test_the_customer_timeout_is_the_variable_when_valid_and_the_default_otherwi
     assert customer_timeout() == CUSTOMER_TIMEOUT_SECONDS
     monkeypatch.setenv(CUSTOMER_TIMEOUT_ENV, "7.5")
     assert customer_timeout() == 7.5
+
+
+def test_the_customers_tokens_are_the_stages_and_zero_when_it_counts_none() -> None:
+    stage = _Stage("Hi.")
+    stage.simulator_tokens = (40, 12)
+    assert StageCustomer(stage, INSTRUCTION).simulator_tokens == (40, 12)
+    assert StageCustomer(_Stage("Hi."), INSTRUCTION).simulator_tokens == (0, 0)

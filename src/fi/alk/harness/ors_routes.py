@@ -23,7 +23,7 @@ from __future__ import annotations
 
 from typing import Any, Callable, Iterator, Protocol, Sequence
 
-from fastapi import APIRouter, Header, HTTPException, Request
+from fastapi import APIRouter, Header, HTTPException, Query, Request
 from fastapi.responses import RedirectResponse, StreamingResponse
 from pydantic import BaseModel
 
@@ -77,6 +77,21 @@ class Releases(Protocol):
 def _refuse(exc: OrsError) -> HTTPException:
     detail = f"{exc.code}: {exc.detail}" if exc.code else exc.detail
     return HTTPException(status_code=exc.status, detail=detail, headers=exc.headers or None)
+
+
+def _shaped(tools: Sequence[PublicTool], fmt: str | None) -> dict[str, Any]:
+    """The tools in the asked format; an unknown format is a 400 that lists the supported ones."""
+    try:
+        return ors_adapter.tools_response(tools, fmt)
+    except ors_adapter.UnknownToolFormat as exc:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": "unknown_tool_format",
+                "message": str(exc),
+                "supported": list(ors_adapter.TOOL_FORMATS),
+            },
+        ) from exc
 
 
 class _ListTasks(BaseModel):
@@ -136,7 +151,7 @@ def ors_router(
 
     @router.get("/list_environments")
     async def list_environments() -> list[str]:
-        return ors_adapter.list_environments(releases.environments())
+        return releases.environments()
 
     @router.get("/{environment}/splits")
     async def splits(environment: str) -> list[dict[str, Any]]:
@@ -152,9 +167,12 @@ def ors_router(
         )
 
     @router.get("/{environment}/tools")
-    async def tools(environment: str) -> dict[str, Any]:
-        """Needs no session: the reference client asks before it has one."""
-        return ors_adapter.tools_response(releases.tools(_environment(environment)))
+    async def tools(
+        environment: str, format: str | None = Query(default=None)
+    ) -> dict[str, Any]:  # noqa: A002
+        """Needs no session: the reference client asks before it has one. `format` picks the
+        shape (ors, openai, anthropic, mcp); an unknown one is a 400 naming the supported ones."""
+        return _shaped(releases.tools(_environment(environment)), format)
 
     # --- lifecycle ---------------------------------------------------------------------
 
@@ -176,7 +194,7 @@ def ors_router(
             raise _refuse(exc) from exc
 
     @router.post("/create")
-    def create(
+    def create(  # sync: opening restores a world and waits on the customer, so it runs off the event loop
         body: _CreateBody,
         x_session_id: str | None = Header(default=None, alias="X-Session-ID"),
     ) -> dict[str, Any]:
@@ -220,7 +238,7 @@ def ors_router(
                 detail = f"unknown task: {exc}" if has_task else "Invalid index"
                 raise HTTPException(status_code=400, detail=detail) from exc
             try:
-                return ors_adapter.create_episode(session, episode)  # releases the episode if it refuses
+                return ors_adapter.create_episode(session, episode)  # closes the episode if it refuses
             except OrsError as exc:
                 raise _refuse(exc) from exc
 
@@ -235,9 +253,10 @@ def ors_router(
     async def task_tools(
         environment: str,
         x_session_id: str | None = Header(default=None, alias="X-Session-ID"),
+        format: str | None = Query(default=None),  # noqa: A002
     ) -> dict[str, Any]:
         """This environment has one set of tools, so these are the same as `/tools`."""
-        return ors_adapter.tools_response(_episode(x_session_id).observe().tools)
+        return _shaped(_episode(x_session_id).observe().tools, format)
 
     # --- acting ------------------------------------------------------------------------
 
@@ -266,7 +285,7 @@ def ors_router(
 
     # Plain defs: each waits for a create or a grade in flight on its session, which must not hold up the loop.
     @router.post("/delete")
-    def delete(
+    def delete(  # sync: closing joins the customer's thread
         x_session_id: str | None = Header(default=None, alias="X-Session-ID"),
     ) -> dict[str, Any]:
         try:

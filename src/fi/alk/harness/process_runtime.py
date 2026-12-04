@@ -7852,6 +7852,10 @@ def _read_policy_endpoint(
     ]
     if endpoint is None or len(keys) != 1:
         raise _policy_unusable("a policy endpoint needs exactly one policy_endpoint secret")
+    if isolation_mode() is not IsolationMode.PER_USER:
+        # The trainer's agent runs here, beside the suite's hidden checks and reference answers; only its own OS
+        # user keeps them out of reach, so a sandbox that runs every process as one user does not run path B.
+        raise _policy_unusable("a policy endpoint needs per-user process isolation, which this sandbox does not grant")
     return endpoint.base_url, keys[0]
 
 

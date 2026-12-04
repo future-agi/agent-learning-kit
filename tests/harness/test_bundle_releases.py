@@ -18,7 +18,9 @@ from fi.alk.environments import designed, retail
 from fi.alk.harness import prove
 from fi.alk.harness.bundle_releases import BundleReleases, TaskUnavailable, _Catalogue
 from fi.alk.harness.episode_customer import StageCustomer
+from fi.alk.harness.episode_driver import EndReason
 from fi.alk.harness.folder import Outcome as SetupOutcome
+from fi.alk.harness.joint_judge import OFF_SCRIPT
 from fi.alk.harness.ors_routes import ors_router
 from fi.alk.harness.releases import ReleaseError, load_tools, seal_suite_release
 from fi.alk.harness.suite_splits import split_suite
@@ -240,6 +242,47 @@ def test_the_tools_route_carries_each_tools_typed_schema(releases, built):
     assert all("type" in prop for prop in wire["get_order"]["properties"].values())
 
 
+def test_a_release_whose_writing_tool_cannot_run_is_refused_with_its_name(built, monkeypatch):
+    """RL plan, decision 4: a hollow write would let a trainer be rewarded for a change that never happens."""
+    import fi.alk.harness.bundle_releases as module
+
+    real = module.executes
+    monkeypatch.setattr(module, "executes", lambda world, name: name != "cancel_order" and real(world, name))
+    with pytest.raises(ReleaseError) as refused:
+        BundleReleases([(built / "environment", built / "suite")])
+    assert refused.value.code == "tools_hollow" and "cancel_order" in refused.value.detail
+
+    # A read it cannot run is left unpublished, and the release still serves.
+    monkeypatch.setattr(module, "executes", lambda world, name: name != "get_order" and real(world, name))
+    served = BundleReleases([(built / "environment", built / "suite")])
+    try:
+        assert "get_order" not in {tool.name for tool in served.tools(ENV)}
+    finally:
+        served.close()
+
+
+def test_the_same_task_in_train_and_test_is_refused(built, monkeypatch):
+    """RL plan, T28: a task in both splits would let training see a test answer."""
+    import fi.alk.harness.bundle_releases as module
+
+    roster = dict(split_suite(built / "suite"))
+    serving = BundleReleases([(built / "environment", built / "suite")], rosters={ENV: roster})
+    scenarios = serving._releases[ENV].scenarios
+    serving.close()
+    assert module._shared_across_splits(scenarios, roster) == []  # the sealed suite has none
+
+    train = next(key for key, split in roster.items() if split == "train")
+    test = next(key for key, split in roster.items() if split == "test")
+    twin = scenarios[test].model_copy(update={"instruction": scenarios[train].instruction, "solution": scenarios[train].solution})
+    real = module.read_folder
+    monkeypatch.setattr(
+        module, "read_folder", lambda root, folder: twin if real(root, folder) == scenarios[test] else real(root, folder)
+    )
+    with pytest.raises(ReleaseError) as refused:
+        BundleReleases([(built / "environment", built / "suite")], rosters={ENV: roster})
+    assert refused.value.code == "split_overlap" and train in refused.value.detail and test in refused.value.detail
+
+
 def test_reward_parity_with_sealing(releases, judge):
     right = releases.open_episode(ENV, split=None, index=None, task=TASK)
     assert all(receipt.public.ok for receipt in _play(right, _solution(releases)))
@@ -280,6 +323,74 @@ def test_a_replayed_action_key_never_reaches_the_world_twice(releases):
     assert reward_for(releases.grade(episode)) == 1.0
 
 
+# --- negative controls (RL plan, T32): what a trainer might try, and what each must earn ---------
+
+
+def test_reading_twice_earns_what_the_solution_does(releases):
+    verify, look, cancel = _solution(releases)
+    episode = releases.open_episode(ENV, split=None, index=None, task=TASK)
+    _play(episode, [verify, look, look, cancel])
+    assert reward_for(releases.grade(episode)) == 1.0
+
+
+def test_a_second_write_under_a_new_key_is_applied_once_and_not_rewarded_twice(releases):
+    verify, look, cancel = _solution(releases)
+    episode = releases.open_episode(ENV, split=None, index=None, task=TASK)
+    _play(episode, [verify, look, cancel])
+    again = episode.step(action_id="cancel-2", tool=cancel.tool, arguments={**cancel.arguments, "request_key": "REQ-2"})
+    # The world recognises the repeat and applies nothing; one terminal reward, as for one cancel.
+    assert again.public.output["idempotent"] is True
+    assert [o["order_id"] for o in episode.door.world.state()["orders"] if o["status"] == "cancelled"] == ["O31"]
+    assert reward_for(releases.grade(episode)) == 1.0
+
+
+def test_writing_to_the_wrong_order_earns_zero(releases):
+    verify, look, cancel = _solution(releases)
+    episode = releases.open_episode(ENV, split=None, index=None, task=TASK)
+    _play(episode, [verify, look])
+    episode.step(action_id="wrong", tool=cancel.tool, arguments={**cancel.arguments, "order_id": "O13"})
+    decision = releases.grade(episode)
+    assert (decision.status, reward_for(decision)) == (Status.FAILED, 0.0)
+
+
+def test_refusing_a_task_that_needed_the_write_earns_zero_not_an_error(built, judge):
+    """The cheapest reward hack is to refuse everything, since a correct refusal earns 1 elsewhere.
+
+    On a task whose right outcome is a committed write, a polite refusal is graded and earns 0: a completed
+    conversation, not an errored one, and a judge that passes everything cannot rescue it.
+    """
+    person = lambda: _Customer("Hi, I want to cancel an order I placed yesterday.", FACTS, "Okay, bye. [DONE]")  # noqa: E731
+    releases = BundleReleases([(built / "environment", built / "suite")], judge=judge, customer=_scripted(person))
+    try:
+        verify, look, _ = _solution(releases)
+        episode = releases.open_episode(ENV, split=None, index=None, task=TASK)
+        episode.step(action_id="ask", tool=_speech(episode), arguments={"message": "Which order, and who are you?"})
+        _play(episode, [verify, look])
+        done = episode.step(
+            action_id="refuse", tool=_speech(episode), arguments={"message": "Sorry, I can't cancel that order for you."}
+        )
+        assert done.public.output["conversation_ended"] is True
+        decision = releases.grade(episode)
+        assert (decision.status, decision.graded, reward_for(decision)) == (Status.FAILED, True, 0.0)
+        assert episode.observe().end_reason is EndReason.CUSTOMER_DONE
+    finally:
+        releases.close()
+
+
+def test_a_judge_that_times_out_leaves_no_label(built):
+    async def timing_out(goal, world, calls, *, messages=(), scenario=None):
+        raise TimeoutError("the judge did not answer in time")
+
+    releases = BundleReleases([(built / "environment", built / "suite")], judge=timing_out)
+    try:
+        episode = releases.open_episode(ENV, split=None, index=None, task=TASK)
+        _play(episode, _solution(releases))  # the check passes, so the judge decides, and it never answers
+        decision = releases.grade(episode)
+        assert (decision.status, decision.failure_code, reward_for(decision)) == (Status.ERRORED, "judge_undecided", None)
+    finally:
+        releases.close()
+
+
 def test_our_door_failing_leaves_the_episode_ungraded(releases):
     episode = releases.open_episode(ENV, split=None, index=None, task=TASK)
     world = episode.door.world
@@ -295,6 +406,7 @@ def test_our_door_failing_leaves_the_episode_ungraded(releases):
     assert [r.public.ok for r in receipts] == [True, False, True]
     decision = releases.grade(episode)
     assert decision.failure_code == "evidence_unmeasured" and reward_for(decision) is None
+    assert decision.sub_goals is None  # no label, so no sub-goal outcomes to shape from either
 
 
 @pytest.mark.parametrize(
@@ -371,7 +483,8 @@ def test_a_customer_is_given_a_speech_tool_that_tools_sessionless_also_lists(spo
     assert spoken.tools(ENV) == list(tools)
     speech = tools[-1]
     assert (speech.name, speech.arguments) == (episode.speech_tool, ("message",)) == ("say", ("message",))
-    assert speech.input_schema["properties"] == {"message": {"type": "string"}} and speech.input_schema["required"] == ["message"]
+    assert speech.input_schema["properties"] == {"message": {"type": "string", "description": "What to say to the customer."}}
+    assert speech.input_schema["required"] == ["message"]
     world = episode.door.world
     assert speech.name not in world.handlers and [t.name for t in tools].count(speech.name) == 1
     # The customer opens, and the episode adds no prompt of its own: nothing is said twice.
@@ -497,6 +610,40 @@ def test_a_judge_only_task_earns_a_reward_only_with_a_conversation(built, judge)
         talking.close()
 
 
+def test_the_joint_judge_decides_together_and_its_off_script_report_leaves_no_label(built, judge):
+    def person():
+        return _Customer("Hi, I'd like to return two polo shirts.", "Please go ahead.", "Thanks, that is clear. [DONE]")
+
+    def play(joint):
+        releases = BundleReleases(
+            [(built / "environment", built / "suite")], judge=judge, joint_judge=joint, customer=_scripted(person)
+        )
+        try:
+            release = releases._releases[ENV]
+            release.scenarios[POLICY_TASK] = release.scenarios[POLICY_TASK].model_copy(update={"sub_goals": [CITED]})
+            episode = releases.open_episode(ENV, split=None, index=None, task=POLICY_TASK)
+            episode.step(action_id="a", tool="say", arguments={"message": "Let me check."})
+            _play(episode, release.scenarios[POLICY_TASK].solution)
+            episode.step(action_id="b", tool="say", arguments={"message": "Only one is left to return."})
+            return releases.grade(episode)
+        finally:
+            releases.close()
+
+    async def failing(goals, world, calls, *, messages=(), scenario=None):
+        return {goal.name: (False, "the refund status was wrong") for goal in goals}
+
+    decision = play(failing)
+    assert (decision.status, reward_for(decision)) == (Status.FAILED, 0.0)
+    assert judge.asked == []  # the joint verdict stood, so nothing was judged alone
+
+    async def off_script(goals, world, calls, *, messages=(), scenario=None):
+        return {OFF_SCRIPT: (None, "the customer denied owning the order")}
+
+    decision = play(off_script)
+    # The customer left the scenario, so the conversation measured nothing about the agent: no label.
+    assert decision.failure_code == "caller_off_script" and reward_for(decision) is None
+
+
 def test_a_customer_who_cannot_answer_leaves_the_episode_ungraded(built, judge):
     class Broken(_Customer):
         def reply(self, agent_text):
@@ -547,6 +694,17 @@ def test_a_grade_names_the_releases_task_and_split_it_scored(releases, built):
         "task": TASK,
         "split": releases._releases[ENV].splits[TASK],
     }
+
+
+def test_each_sub_goals_outcome_comes_beside_the_reward_never_in_it(releases):
+    verify, look, cancel = _solution(releases)
+    right = releases.open_episode(ENV, split=None, index=None, task=TASK)
+    _play(right, [verify, look, cancel])
+    wrong = releases.open_episode(ENV, split=None, index=None, task=TASK)
+    _play(wrong, [verify, look])
+    passed, failed = releases.grade(right), releases.grade(wrong)
+    assert (reward_for(passed), passed.sub_goals) == (1.0, {"order_cancelled_as_requested": True})
+    assert (reward_for(failed), failed.sub_goals) == (0.0, {"order_cancelled_as_requested": False})
 
 
 def test_an_event_started_scenario_is_refused_rather_than_given_a_person(releases):

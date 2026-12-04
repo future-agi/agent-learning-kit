@@ -71,7 +71,7 @@ class Stub:
             with self.lock:
                 self.released += 1
 
-        return Episode(episode_id="x", prompt="p", door=_Door(), catalogue=_Catalogue(), cleanup=cleanup)
+        return Episode(episode_id="x", prompt="p", door=_Door(), catalogue=_Catalogue(), release=cleanup)
 
     def grade(self, episode):
         self.grading.set()
@@ -244,7 +244,7 @@ def test_a_session_in_the_middle_of_a_request_is_not_idle():
     session = store.create()
     released = []
     session.episode = Episode(
-        episode_id="x", prompt="p", door=_Door(), catalogue=_Catalogue(), cleanup=lambda: released.append(1)
+        episode_id="x", prompt="p", door=_Door(), catalogue=_Catalogue(), release=lambda: released.append(1)
     )
     with session.lock:
         store.reap()

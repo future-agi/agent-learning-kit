@@ -20,12 +20,12 @@ hosted verdict means:
 
 from __future__ import annotations
 
-import asyncio
-import inspect
+import json
+import logging
+import os
 import shutil
 import tempfile
 import uuid
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Collection, Mapping, Sequence
@@ -46,8 +46,9 @@ from .checks import reference_of, run_check
 from .contract import AgentContract
 from .episode_driver import Customer, EndReason, Episode, PublicTool
 from .folder import read_folder
-from .hosted_scheduler import SubGoalResult
+from .hosted_scheduler import JUDGE_MODE_ENV, SubGoalResult
 from .job import actors_on, current_actors_switch
+from .joint_judge import OFF_SCRIPT
 from .judge import INCONCLUSIVE, UNMEASURED, judge_sub_goal
 from .ors_adapter import Split, SplitType
 from .prove import executes, has_actors, prepared
@@ -64,8 +65,8 @@ from .releases import (
 from .scenario import Scenario
 from .simulator import SIMULATOR
 from .suite_splits import split_suite
-from .terminal_verdict import Decision, Status, decide
-from .world.runtime import Call, GeneratedWorld
+from .terminal_verdict import Decision, Status, decide, task_results
+from .world.runtime import Call, GeneratedWorld, settled
 from .world.snapshot import restore
 from .world_door import Outcome, ToolCall, routed_faults
 
@@ -76,10 +77,16 @@ Judge = Callable[..., Any]
 # `world_root` is the folder holding the suite's sealed `simulator_prompt.md`.
 CustomerFactory = Callable[..., Customer]
 
+_log = logging.getLogger(__name__)
+
 _SPLIT_TYPES = {"train": SplitType.TRAIN, "test": SplitType.TEST}
 SPEECH_TOOL = "say"
 _SPEECH_DESCRIPTION = "Say something to the customer you are helping. Their answer comes back as the result."
-_SPEECH_SCHEMA = {"type": "object", "properties": {"message": {"type": "string"}}, "required": ["message"]}
+_SPEECH_SCHEMA = {
+    "type": "object",
+    "properties": {"message": {"type": "string", "description": "What to say to the customer."}},
+    "required": ["message"],
+}
 _NO_WORDS = "this episode has no conversation, so what the agent said cannot be judged"
 
 
@@ -119,6 +126,8 @@ class _Catalogue:
 
     def __init__(self, tools: Sequence[ToolDefinition], world: GeneratedWorld, *, speaks: bool = False) -> None:
         runs = [one for one in tools if one.name in world.handlers and executes(world, one.name)]
+        # Writes the world would only acknowledge: a trainer calling one is told it worked while nothing changes.
+        self.hollow_writes = sorted({one.name for one in tools if one.mutates_state} - {one.name for one in runs})
         self._effects = {one.name: "write" if one.mutates_state else "read" for one in runs}
         published = [PublicTool(one.name, one.description, one.parameters) for one in runs]
         # A tool of the release, run or not, keeps its name.
@@ -195,16 +204,14 @@ class _Trial:
         return outcome
 
 
-def _settle(judged: Any) -> Any:
-    """A judge's answer; an async judge runs on its own loop, since `grade` is called from a running one."""
-    if not inspect.isawaitable(judged):
-        return judged
-
-    async def wait() -> Any:
-        return await judged
-
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        return pool.submit(asyncio.run, wait()).result()
+def _shared_across_splits(scenarios: Mapping[str, Scenario], splits: Mapping[str, str]) -> list[list[str]]:
+    """Groups of tasks that are the same task (instruction and reference solution) but sit in different splits."""
+    same: dict[str, list[str]] = {}
+    for key, scenario in scenarios.items():
+        if key in splits:
+            task = json.dumps([scenario.instruction, [step.model_dump(mode="json") for step in scenario.solution]], sort_keys=True)
+            same.setdefault(task, []).append(key)
+    return [sorted(keys) for keys in same.values() if len({splits[key] for key in keys}) > 1]
 
 
 def playable(
@@ -245,14 +252,15 @@ def open_customer(
         raise TaskUnavailable(f"{task}: {exc}") from exc
 
 
-def grade_trial(episode: Episode, judge: Judge) -> Decision:
+def grade_trial(episode: Episode, judge: Judge, joint_judge: Judge | None = None) -> Decision:
     """An episode's terminal decision, stamped with what it scored (T32), on every path: the one grading every
     `Releases` shares, so a reward means the same whatever world the episode ran on. The episode's `door` is its
-    `_Trial`."""
-    return replace(_decision(episode, judge), provenance=episode.door.provenance)
+    `_Trial`. As the hosted scheduler, judged sub-goals go to `joint_judge` together when there is one; those it
+    leaves out, or a joint judge that fails, fall back to `judge` alone."""
+    return replace(_decision(episode, judge, joint_judge), provenance=episode.door.provenance)
 
 
-def _decision(episode: Episode, judge: Judge) -> Decision:
+def _decision(episode: Episode, judge: Judge, joint_judge: Judge | None) -> Decision:
     """Each sub-goal's check through `checks.run_check`, judged ones through `judge`, then `terminal_verdict.decide`
     fed what the chat lane feeds it from the action log: `world_failure_notices`, `duplicate_commits` and the faults
     that never took effect."""
@@ -272,6 +280,7 @@ def _decision(episode: Episode, judge: Judge) -> Decision:
     )
     reference = reference_of(scenario.solution)
     results: list[SubGoalResult] = []
+    pending: list[tuple[int, Any]] = []  # judged sub-goals still to decide, by their place in `results`
     lacking: set[str] = set()
     for name in scenario.sub_goals:
         goal = trial.catalogue.named(name)
@@ -300,16 +309,49 @@ def _decision(episode: Episode, judge: Judge) -> Decision:
             elif not (calls or messages):
                 held, why = None, f"{UNMEASURED}the call left no words, actions or recording to judge it from"
             else:
-                held, why = _judged(judge, goal, world, calls, messages, scenario)
+                pending.append((len(results), goal))
         results.append(SubGoalResult(name, held, why, judged, subject=goal.subject))
+    off_script = ""
+    if pending:
+        together, off_script = _judged_together(
+            joint_judge, [goal for _, goal in pending], world, calls, messages, scenario
+        )
+        for place, goal in pending:
+            held, why = together.get(goal.name) or _judged(judge, goal, world, calls, messages, scenario)
+            results[place] = replace(results[place], held=held, reason=why)
     log = trial.door.log.rows()
-    return decide(
+    decision = decide(
         results,
         unmeasured=unmeasured_reasons(fault_notices(trial.faults, log, calls)) if trial.faults else (),
         world_failures=world_failure_reasons(world_failure_notices(log)),
         duplicates=duplicate_commits(log, scenario.solution),
         lacking_evidence=frozenset(lacking),
+        off_script=off_script or None,
     )
+    if not decision.graded:
+        # An ungraded trial carries no label, so none of its parts may be read as one either.
+        return decision
+    return replace(decision, sub_goals={result.name: result.held for result in task_results(results)})
+
+
+def _judged_together(
+    joint_judge: Judge | None,
+    goals: list[Any],
+    world: GeneratedWorld,
+    calls: list[Call],
+    messages: list[dict[str, str]],
+    scenario: Scenario,
+) -> tuple[dict[str, tuple[bool | None, str]], str]:
+    """The joint judge's verdicts by sub-goal name, and its report of a customer who left the scenario."""
+    if joint_judge is None or os.environ.get(JUDGE_MODE_ENV, "").strip().lower() == "separate":
+        return {}, ""
+    try:
+        decided = settled(joint_judge(goals, world, calls, messages=messages, scenario=scenario))
+        off_script = str(decided.get(OFF_SCRIPT, (None, ""))[1] or "")
+    except Exception:  # noqa: BLE001 - a failed shared judge falls back to judging each alone
+        _log.warning("judging %d sub-goals together failed, judging each alone", len(goals), exc_info=True)
+        return {}, ""
+    return {goal.name: decided[goal.name] for goal in goals if goal.name in decided}, off_script
 
 
 def _judged(
@@ -317,8 +359,9 @@ def _judged(
 ) -> tuple[bool | None, str]:
     """One judged sub-goal; a judge that raises or answers in another shape decides nothing."""
     try:
-        held, why = _settle(judge(goal, world, calls, messages=messages, scenario=scenario))
+        held, why = settled(judge(goal, world, calls, messages=messages, scenario=scenario))
     except Exception:  # noqa: BLE001 - an unusable judge leaves the sub-goal undecided, never failed
+        _log.warning("judging %s failed; it stays undecided", goal.name, exc_info=True)
         return None, ""
     return held, why
 
@@ -383,9 +426,13 @@ class BundleReleases(Served):
         *,
         rosters: Mapping[str, Mapping[str, str]] | None = None,
         judge: Judge = judge_sub_goal,
+        joint_judge: Judge | None = None,
         customer: CustomerFactory | None = None,
     ) -> None:
         self._judge = judge
+        # As the hosted scheduler: judged sub-goals go to one judge together, which also reports a customer
+        # who left the scenario. Sub-goals it leaves out, or a judge that fails, fall back to `judge` alone.
+        self._joint_judge = joint_judge
         self._customer = customer
         self._scratch = tempfile.TemporaryDirectory(prefix="bundle-releases-")
         self._releases: dict[str, _Release] = {}
@@ -417,6 +464,9 @@ class BundleReleases(Served):
             if bad := sorted({name for name in roster.values() if name not in (TRAIN, TEST)}):
                 raise ReleaseError("roster_mismatch", f"roster names unknown splits: {bad}")
             splits = dict(roster)
+        if leaked := _shared_across_splits(scenarios, splits):
+            # The same task in train and test would let training see a test answer.
+            raise ReleaseError("split_overlap", f"identical tasks in more than one split: {leaked}")
         # The world every episode restores from, with the suite's policy profile applied, as sealing proved it.
         world_root = Path(self._scratch.name) / environment.name / WORLD
         shutil.copytree(environment_root / WORLD, world_root)
@@ -426,6 +476,12 @@ class BundleReleases(Served):
             tools = _Catalogue(load_tools(environment_root), probe, speaks=self._customer is not None)
         finally:
             probe.close()
+        if tools.hollow_writes:
+            # A read the world cannot run is only left unpublished; a write would reward changes that never happen.
+            raise ReleaseError(
+                "tools_hollow",
+                f"{environment.name} cannot run these writing tools itself: {', '.join(tools.hollow_writes)}",
+            )
         # A hosted bundle's `contract.json` is `releases._contract`: the suite's name and the agent's tools, nothing the
         # simulator prompt reads. The prompt itself is the suite's sealed `simulator_prompt.md`, copied beside the world.
         simulator_root = Path(self._scratch.name) / environment.name / "simulator"
@@ -489,6 +545,8 @@ class BundleReleases(Served):
                 catalogue=release.tools,
                 customer=customer,
                 speech_tool=speech or "say",
+                turn_limit=max(1, scenario.max_turns) if customer is not None else None,
+                release=world.close,
             )
         except BaseException:
             world.close()  # the episode never opened, so nothing else will release this world
@@ -498,4 +556,4 @@ class BundleReleases(Served):
         """The episode's terminal decision, stamped with what it scored (T32), on every path."""
         if not isinstance(episode.door, _Trial):
             raise ValueError(f"episode {episode.episode_id} was not opened by these releases")
-        return grade_trial(episode, self._judge)
+        return grade_trial(episode, self._judge, self._joint_judge)

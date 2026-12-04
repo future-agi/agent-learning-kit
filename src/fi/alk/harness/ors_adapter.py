@@ -35,10 +35,12 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import threading
 import time
 import uuid
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 
@@ -52,20 +54,20 @@ from .episode_driver import (
 )
 from .terminal_verdict import REWARD_DEFINITION, Decision, Status, reward_for
 
-# The spec's own limits, carried here so a caller does not have to rediscover them.
 # A session nothing has touched for this long is abandoned: its episode is given back and it is forgotten, so a trainer
 # that crashed never keeps a lane for good. `SESSION_IDLE_ENV` overrides it for a sandbox.
 SESSION_IDLE_SECONDS = 15 * 60
 SESSION_IDLE_ENV = "ALK_RL_SESSION_IDLE_SECONDS"
 # How many reaped session ids a store remembers as expired.
 EXPIRED_REMEMBERED = 1024
-# A completed action's result stays replayable for this long, for a dropped connection.
-RESULT_LINGER_SECONDS = 60
 # Responses above this are split across `chunk` events before `end`.
 CHUNK_BYTES = 4096
 
 # Our extension, named so it is obviously not the standard's.
 GRADING_FIELD = "futureagi_grading"
+# Our extension on the terminal result: what the episode used, for the platform to bill as it bills a
+# chat simulation (`text_call`, amount = the simulated people's tokens).
+USAGE_FIELD = "futureagi_usage"
 
 # The terminal tool a client calls to end a rollout. Not in the model-visible `tools` list; it is
 # advertised only as `terminal_tool`. `terminal_tool_name` keeps it clear of any published tool.
@@ -75,7 +77,8 @@ _TERMINAL_DESCRIPTION = (
     "The message is not used: grading reads what happened in the world."
 )
 # The customer ending the conversation ends the episode, either way it ended.
-_CUSTOMER_LEFT = frozenset({EndReason.CUSTOMER_DONE, EndReason.CUSTOMER_GAVE_UP})
+# A conversation that ended on a line to the customer: they left, or it ran out of turns.
+_CONVERSATION_OVER = frozenset({EndReason.CUSTOMER_DONE, EndReason.CUSTOMER_GAVE_UP, EndReason.STEP_LIMIT})
 
 # A release that cannot grade an episode yet yields no decision; that is an ungraded trial.
 _UNGRADED = Decision(
@@ -128,6 +131,8 @@ class Session:
     finished: bool = False
     # Completed action results (the `RunToolOutput` JSON), keyed by task_id, for replay.
     results: dict[str, str] = field(default_factory=dict)
+    # What each task_id asked for (tool and arguments), so a reused id that asks for something else is a conflict.
+    requests: dict[str, str] = field(default_factory=dict)
     # What takes turns on this session: a create (which leases a world), a terminal grade and every way the session
     # ends. One at a time, so an episode is opened once, never torn down mid-grade, and given back exactly once.
     lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
@@ -145,8 +150,10 @@ class Session:
         if self.deleted:
             return
         if self.episode is not None:
-            self.episode.freeze()
-            self.episode.release()
+            self.episode.close()
+        self.episode = None
+        self.results.clear()
+        self.requests.clear()
         self.deleted = True
 
 
@@ -224,14 +231,6 @@ class SessionStore:
 # --- discovery -------------------------------------------------------------------------
 
 
-def health() -> dict[str, Any]:
-    return {"status": "ok"}
-
-
-def list_environments(names: list[str]) -> list[str]:
-    return list(names)
-
-
 def splits_response(splits: list[Split]) -> list[dict[str, Any]]:
     return [{"name": one.name, "type": one.type.value} for one in splits]
 
@@ -243,11 +242,6 @@ def tasks_response(env_name: str, handles: list[str]) -> dict[str, Any]:
     `/create`, so nothing a caller holds can be substituted for them.
     """
     return {"env_name": env_name, "tasks": list(handles)}
-
-
-def task_range(handles: list[str], start: int | None, stop: int | None) -> list[str]:
-    """A slice of a split's handles, with Python slice semantics, as the spec specifies."""
-    return handles[start:stop]
 
 
 def prompt_blocks(observation: PublicObservation) -> list[dict[str, Any]]:
@@ -271,7 +265,145 @@ def terminal_tool_name(published: Iterable[str]) -> str:
     return name
 
 
-def tools_response(tools: Sequence[PublicTool]) -> dict[str, Any]:
+# What an argument's schema keeps: enough for an object argument to keep its own fields and
+# which of them are required, and for a list argument to keep its items' shape.
+_ARGUMENT_SCHEMA_KEYS = (
+    "type",
+    "description",
+    "enum",
+    "items",
+    "properties",
+    "required",
+    "additionalProperties",
+)
+
+
+def _input_schema(tool: PublicTool) -> dict[str, Any]:
+    """The tool's arguments as the release declares them: types, descriptions and which are
+    required, so a trainer's model can call it right first time. Names only when the release
+    declares nothing more."""
+    schema = tool.input_schema or {}
+    properties = schema.get("properties") or {}
+    out: dict[str, Any] = {
+        "type": "object",
+        "properties": {
+            name: {
+                k: v
+                for k, v in dict(properties.get(name) or {}).items()
+                if k in _ARGUMENT_SCHEMA_KEYS
+            }
+            for name in tool.arguments
+        },
+    }
+    required = [name for name in schema.get("required") or () if name in tool.arguments]
+    if required:
+        out["required"] = required
+    return out
+
+
+# The shapes a trainer can ask its tools in. `ors` is the standard's own and the default.
+TOOL_FORMATS = ("ors", "openai", "anthropic", "mcp")
+_NO_ARGUMENTS = {"type": "object", "properties": {}}
+
+
+class UnknownToolFormat(ValueError):
+    """A format we do not produce; the message lists the ones we do."""
+
+    def __init__(self, asked: str) -> None:
+        super().__init__(
+            f"unknown tool format {asked!r}; supported formats: {', '.join(TOOL_FORMATS)}"
+        )
+
+
+_PROVIDER_NAME = re.compile(r"[^A-Za-z0-9_-]")
+_PROVIDER_NAME_MAX = 64
+
+
+def provider_tool_names(names: Iterable[str]) -> dict[str, str]:
+    """Each tool's name as OpenAI and Anthropic accept it (letters, digits, `_` and `-`, at most 64
+    characters), mapped to the tool's own name. Deterministic, so the sandbox resolves a provider
+    name a model sends back to the tool it stands for; a clash gets a numbered suffix."""
+    mapping: dict[str, str] = {}
+    for name in sorted(names):
+        base = _PROVIDER_NAME.sub("_", name)[:_PROVIDER_NAME_MAX] or "tool"
+        candidate, n = base, 1
+        while candidate in mapping:
+            n += 1
+            suffix = f"_{n}"
+            candidate = base[: _PROVIDER_NAME_MAX - len(suffix)] + suffix
+        mapping[candidate] = name
+    return mapping
+
+
+def _in_format(
+    name: str, description: str, schema: Mapping[str, Any], fmt: str
+) -> dict[str, Any]:
+    if fmt == "openai":
+        return {
+            "type": "function",
+            "function": {
+                "name": name,
+                "description": description,
+                "parameters": dict(schema),
+            },
+        }
+    if fmt == "mcp":
+        return {"name": name, "description": description, "inputSchema": dict(schema)}
+    return {"name": name, "description": description, "input_schema": dict(schema)}
+
+
+def tools_response(
+    tools: Sequence[PublicTool], fmt: str | None = None
+) -> dict[str, Any]:
+    """The tools in the shape the trainer asked for: `ors` (the default), `openai`, `anthropic`
+    or `mcp`. An unknown format raises `UnknownToolFormat`, which names the supported ones.
+
+    The provider shapes carry the terminal tool inside `tools` as well, with no arguments, so the
+    list can be handed to that provider's API as it is; `terminal_tool` still names it.
+    """
+    fmt = (fmt or "ors").strip().lower()
+    if fmt not in TOOL_FORMATS:
+        raise UnknownToolFormat(fmt)
+    listing = _ors_tools_response(tools)
+    if fmt == "ors":
+        return listing
+    terminal = listing["terminal_tool"]
+    if fmt == "mcp":
+        shaped = [
+            _in_format(tool["name"], tool["description"], tool["input_schema"], fmt)
+            for tool in listing["tools"]
+        ]
+        shaped.append(
+            _in_format(terminal["name"], terminal["description"], _NO_ARGUMENTS, fmt)
+        )
+        return {"format": fmt, "tools": shaped, "terminal_tool": terminal}
+    # OpenAI and Anthropic accept only [A-Za-z0-9_-]{1,64}; a model calls back with the provider
+    # name, which `/call` resolves to the tool's own name.
+    provider = {
+        real: alias
+        for alias, real in provider_tool_names(
+            [*(t["name"] for t in listing["tools"]), terminal["name"]]
+        ).items()
+    }
+    shaped = [
+        _in_format(
+            provider[tool["name"]], tool["description"], tool["input_schema"], fmt
+        )
+        for tool in listing["tools"]
+    ]
+    shaped.append(
+        _in_format(
+            provider[terminal["name"]], terminal["description"], _NO_ARGUMENTS, fmt
+        )
+    )
+    return {
+        "format": fmt,
+        "tools": shaped,
+        "terminal_tool": {**terminal, "name": provider[terminal["name"]]},
+    }
+
+
+def _ors_tools_response(tools: Sequence[PublicTool]) -> dict[str, Any]:
     """`ListToolsOutput`: the published tools and the terminal tool.
 
     Each tool is exactly `{name, description, input_schema}`, because the reference client
@@ -285,7 +417,7 @@ def tools_response(tools: Sequence[PublicTool]) -> dict[str, Any]:
             {
                 "name": tool.name,
                 "description": tool.description,
-                "input_schema": dict(tool.input_schema),
+                "input_schema": _input_schema(tool),
             }
             for tool in tools
         ],
@@ -321,7 +453,7 @@ def create_episode(session: Session, episode: Episode) -> dict[str, Any]:
         check_unopened(session)
     except OrsError:
         # Refused after the world was built: nothing will ever play it, so its lane goes back now.
-        episode.release()
+        episode.close()
         raise
     session.episode = episode
     session.touch()
@@ -363,9 +495,9 @@ def delete_episode(store: SessionStore, sid: str | None) -> dict[str, Any]:
 
     The reference client calls this in a `finally`, and again from its dead-session teardown,
     so it must be idempotent; a refusal on a clean shutdown helps no one. It no longer carries
-    the reward, which the terminal tool returns. Freezing is a no-op on a finished episode, and
-    what the episode holds (a leased lane) is given back here when grading did not. It waits for a
-    create or a grade in flight on the session, so it never frees a lane that is still being used.
+    the reward, which the terminal tool returns. The world is released here when grading did not
+    release it: a deleted session keeps only its id, for the 410 a late retry gets. It waits for a
+    create or a grade in flight on the session, so it never frees a world that is still being used.
     """
     if not sid:
         raise OrsError(400, "missing X-Session-ID header")
@@ -405,6 +537,9 @@ def grading_status(decision: Decision) -> dict[str, Any]:
     }
     if decision.provenance is not None:
         status["provenance"] = dict(decision.provenance)
+    if decision.sub_goals is not None:
+        # Labelled as observations: what each sub-goal came to, never a second reward to add up.
+        status["observations"] = {"sub_goals": dict(decision.sub_goals)}
     return status
 
 
@@ -440,25 +575,113 @@ def run_tool_success(
     }
 
 
+# What a refusal means, as a model can act on it. Written from the code alone: the world's own
+# reason is for an operator and can quote state the participant must not see, so it is never used.
+_REFUSAL_SENTENCES = {
+    "world_rule": "the world's rules refused this action, so it did not take effect",
+    "request_not_accepted": "the tool would not accept this request, so it did not take effect",
+    "not_permitted": "you are not allowed to take this action, so it did not take effect",
+    "idempotency_conflict": "this action id was already used for a different action, so nothing ran",
+    "door_failed": "the action could not be carried out, so it did not take effect",
+    "evidence_incomplete": "the action's effect could not be recorded",
+    "faulted": "the tool failed, so the action did not take effect",
+}
+
+
+def refusal_error(tool: str, code: str | None) -> str:
+    """A refused or failed action's `error`: its code first, then a plain sentence about it."""
+    code = code or "refused"
+    sentence = _REFUSAL_SENTENCES.get(code, "the action did not take effect")
+    return f"{code}: {tool!r}: {sentence}"
+
+
 def run_tool_error(error: str, reason: str | None = None) -> dict[str, Any]:
     """`RunToolError`. `reason` is one of not_found, name_collision, input_validation,
     episode_finished, or null for a refusal the vocabulary has no word for."""
     return {"ok": False, "error": error, "reason": reason}
 
 
-def terminal_output(decision: Decision, blocks: Sequence[Mapping[str, Any]] = ()) -> dict[str, Any]:
+def terminal_output(
+    decision: Decision,
+    blocks: Sequence[Mapping[str, Any]] = (),
+    *,
+    ended: str | None = None,
+    usage: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
     """The terminal tool's result: the reward, `finished`, and what the reward means.
 
     `reward` is null for an ungraded trial. A client reading only the standard's fields sees
     that null and nothing more, so `futureagi_grading` in `metadata` is what tells it whether to
-    keep the sample.
+    keep the sample. `futureagi_usage` is the episode's usage record, as a chat simulation call
+    records it (see `_usage_record`), when there is a customer.
     """
+    metadata: dict[str, Any] = {
+        # How the episode stopped (completed, step_limit, customer_done, ...), apart from its verdict.
+        GRADING_FIELD: {
+            **grading_status(decision),
+            **({"ended": ended} if ended else {}),
+        }
+    }
+    if usage is not None:
+        metadata[USAGE_FIELD] = dict(usage)
     return run_tool_success(
         [dict(block) for block in blocks],
-        metadata={GRADING_FIELD: grading_status(decision)},
+        metadata=metadata,
         reward=reward_for(decision),
         finished=True,
     )
+
+
+class _RecordedUsage:
+    """Takes the one record `_record_text_usage` makes, instead of journaling and posting it:
+    the RL sandbox has no hosted attempt to post to, so the record rides on the terminal result."""
+
+    def __init__(self) -> None:
+        self.record_kwargs: dict[str, Any] | None = None
+
+    def record(self, **kwargs: Any) -> None:
+        self.record_kwargs = kwargs
+
+
+def _usage_record(episode: Episode) -> dict[str, Any] | None:
+    """The episode's usage record, made by the chat simulation's own `_record_text_usage`, so
+    the action, amount and outcome follow the chat rule. None with no simulated customer."""
+    import asyncio
+    import concurrent.futures
+
+    from .chat_call_runner import record_text_usage
+    from .run.conversation import Transcript
+    from .usage import simulator_funding
+
+    tokens = getattr(getattr(episode, "customer", None), "simulator_tokens", None)
+    if tokens is None:
+        return None
+    transcript = Transcript(
+        simulator_input_tokens=int(tokens[0] or 0),
+        simulator_output_tokens=int(tokens[1] or 0),
+    )
+    recorded = _RecordedUsage()
+    record = record_text_usage(
+        recorded,
+        scenario_key=str(episode.episode_id),
+        started=datetime.now(timezone.utc),
+        funding=simulator_funding(),
+        transcript=transcript,
+        failure=None,
+    )
+    # The route may already run an event loop on this thread, so run the coroutine on its own loop.
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        pool.submit(asyncio.run, record).result()
+    kwargs = recorded.record_kwargs
+    if kwargs is None:
+        return None
+    occurred = kwargs.get("occurred_at")
+    return {
+        # The id the platform's usage serializer requires: one per episode, so a replay is one record.
+        "id": str(uuid.uuid5(uuid.NAMESPACE_URL, f"rl-episode:{episode.episode_id}")),
+        **{key: value for key, value in kwargs.items() if key != "occurred_at"},
+        "occurred_at": occurred.isoformat() if occurred is not None else None,
+    }
 
 
 def call_events(
@@ -493,6 +716,11 @@ def call_events(
         return
     yield _event("task_id", action_id)
 
+    asked = json.dumps([name, dict(arguments or {})], sort_keys=True, default=str)
+    if name and session.requests.setdefault(action_id, asked) != asked:
+        # The same id for another action: refused before anything runs, and the first action's result is kept.
+        yield from _emit(json.dumps(run_tool_error(f"task_id {action_id} was already used for a different action")))
+        return
     if stored is None:
         try:
             # One call at a time on a session, and never beside its create or its teardown: a grade reads a lane
@@ -520,8 +748,12 @@ def _run_tool(
     if session.finished or session.deleted:
         return run_tool_error("the episode is finished", "episode_finished")
     published = {tool.name for tool in episode.observe().tools}
+    terminal = terminal_tool_name(published)
+    if name not in published and name != terminal:
+        # A model fed the OpenAI or Anthropic listing calls back with the provider name.
+        name = provider_tool_names([*published, terminal]).get(name, name)
 
-    if name == terminal_tool_name(published):
+    if name == terminal:
         return _finish(session, episode, grade)
 
     try:
@@ -533,10 +765,10 @@ def _run_tool(
 
     public = receipt.public
     if not public.ok:
-        return run_tool_error(f"{public.error}: {public.refusal}" if public.refusal else public.error or "refused")
+        return run_tool_error(refusal_error(name, public.error))
     blocks = [{"type": "text", "text": json.dumps(public.output)}]
-    if episode.observe().end_reason in _CUSTOMER_LEFT:
-        # The customer ended the conversation, so this line is the episode's last: grade now and
+    if episode.observe().end_reason in _CONVERSATION_OVER:
+        # The conversation is over, so this line is the episode's last: grade now and
         # put the reward on it, as a stock client expects, rather than refusing its next call.
         return _finish(session, episode, grade, blocks)
     return run_tool_success(blocks)
@@ -553,10 +785,15 @@ def _finish(
     Freeze before grading so nothing lands between the two, and mark finished only once grading
     returned: a grader that raised leaves the episode gradable through the terminal tool.
     """
-    episode.freeze()
+    ended = episode.freeze().end_reason
     decision = grade(episode) or _UNGRADED
     session.finished = True
-    return terminal_output(decision, blocks)
+    return terminal_output(
+        decision,
+        blocks,
+        ended=getattr(ended, "value", ended),
+        usage=_usage_record(episode),
+    )
 
 
 def _emit(encoded: str) -> Iterator[str]:

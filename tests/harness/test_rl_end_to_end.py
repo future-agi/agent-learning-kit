@@ -11,6 +11,7 @@ against models copied from the reference implementation.
 
 from __future__ import annotations
 
+import warnings
 from typing import Any, Iterator, Mapping
 
 from fi.alk.harness import ors_adapter
@@ -117,6 +118,10 @@ class _LoopbackTransport:
                 return 200, ors_adapter.create_episode(session, self._episode_for())
             if url.endswith("/delete"):
                 return 200, ors_adapter.delete_episode(self.store, sid)
+            if url.endswith("/delete_session"):
+                # As ors_routes' /delete_session: it forgets the id.
+                self.store.forget(sid)
+                return 200, {"sid": sid}
             if url.endswith("/prompt"):
                 session = self.store.require(sid)
                 return 200, ors_adapter.prompt_blocks(
@@ -192,6 +197,23 @@ def test_a_trainer_refunds_the_eligible_order_and_earns_one() -> None:
     assert result.graded is True
     assert result.reward == 1.0
     assert result.usable is True
+
+
+def test_leaving_the_block_closes_the_session_on_the_adapter() -> None:
+    """The session goes with the episode, so its sandbox is not left idling."""
+    transport = _LoopbackTransport(_Orders(), task="ORD-1041")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        with open_episode(
+            "retail-returns",
+            task="ORD-1041",
+            base_url="https://loopback.invalid",
+            api_key="k", secret_key="s",
+            transport=transport,
+        ) as episode:
+            sid = episode._session_id
+            episode.finish()
+    assert transport.store.get(sid) is None
 
 
 def test_a_trainer_refuses_the_stale_order_and_earns_one_without_writing() -> None:

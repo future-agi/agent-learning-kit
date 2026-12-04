@@ -123,6 +123,10 @@ async def _record_text_usage(
         )
 
 
+# The same function under a public name, for the RL episode, which records its usage as a chat call does.
+record_text_usage = _record_text_usage
+
+
 DEFAULT_CHAT_TARGET_TIMEOUT_SECONDS = 300.0
 # After a person's Stop the call seals what it kept: the actors' last turns get this much, so the transcript reaches the
 # scheduler inside its seal bound (15 s from the stop), as a stopped voice call's teardown is cut short.

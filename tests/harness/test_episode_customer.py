@@ -356,3 +356,16 @@ def test_a_closed_episode_does_not_tell_the_trainer_how_the_customer_left(marker
     text = str(closed.value)
     assert "customer_left" in text
     assert "customer_done" not in text and "gave_up" not in text
+
+
+def test_the_conversation_runs_out_of_turns_as_the_hosted_one_does() -> None:
+    customer = _Customer("Hi.", "Still there?", "Hello?")
+    episode = _episode(customer, turn_limit=2)
+
+    assert _say(episode, "a1", "One moment.").output["conversation_ended"] is False
+    last = _say(episode, "a2", "Still checking.")
+
+    assert last.output["conversation_ended"] is True
+    seen = episode.observe()
+    assert (seen.closed, seen.end_reason) == (True, EndReason.STEP_LIMIT)
+    assert episode.transcript.ended == conversation.RAN_OUT

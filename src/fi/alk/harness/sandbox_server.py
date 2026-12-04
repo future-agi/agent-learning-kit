@@ -2803,6 +2803,7 @@ class _ServedReleases:
 
     def __init__(self) -> None:
         self._loaded: Any | None = None
+        self._request: ServeRequest | None = None
         self._lock = threading.Lock()
 
     def serve(self, root: Path, request: ServeRequest) -> dict[str, Any]:
@@ -2825,6 +2826,8 @@ class _ServedReleases:
             # One locked environment per sandbox, fixed once served, so a session cannot be
             # repointed at another release halfway through.
             if self._loaded is not None:
+                if request == self._request:
+                    return self._summary(request.environment)  # a retry after a lost response
                 raise HTTPException(status_code=409, detail="this sandbox is already serving")
             try:
                 loaded = self._lane_releases(bundle, request) if built else self._bundle_releases(bundle, request)
@@ -2835,26 +2838,28 @@ class _ServedReleases:
                     status_code=400,
                     detail=f"bundle holds {loaded.environments()}, not {request.environment!r}",
                 )
-            self._loaded = loaded
-        tasks = sum(
-            len(loaded.task_handles(request.environment, split.name))
-            for split in loaded.splits(request.environment)
-        )
-        served = {"environment": request.environment, "tasks": tasks}
-        if built:
-            served |= {"lanes": loaded.lane_count, "unserved": loaded.unserved(request.environment)}
+            self._loaded, self._request = loaded, request
+        return self._summary(request.environment)
+
+    def _summary(self, environment: str) -> dict[str, Any]:
+        tasks = sum(len(self._loaded.task_handles(environment, split.name)) for split in self._loaded.splits(environment))
+        served = {"environment": environment, "tasks": tasks}
+        if hasattr(self._loaded, "lane_count"):  # a built environment: its lanes and what they cannot serve
+            served |= {"lanes": self._loaded.lane_count, "unserved": self._loaded.unserved(environment)}
         return served
 
     @staticmethod
     def _bundle_releases(bundle: Path, request: ServeRequest) -> Any:
         from .bundle_releases import BundleReleases
         from .episode_customer import StageCustomer
+        from .joint_judge import judge_sub_goals_jointly
 
         return BundleReleases(
             [(bundle / "environment", bundle / "suite")],
             rosters={request.environment: request.roster},
             # The trainer's model is the agent; the person it serves is the hosted chat customer.
             customer=StageCustomer.for_scenario,
+            joint_judge=judge_sub_goals_jointly,
         )
 
     @staticmethod
@@ -2863,6 +2868,7 @@ class _ServedReleases:
         import tempfile
 
         from .episode_customer import StageCustomer
+        from .joint_judge import judge_sub_goals_jointly
         from .lane_releases import LaneReleases, provision_lanes, redact
         from .process_runtime import ProcessRuntimeError
         from .releases import ReleaseError
@@ -2889,6 +2895,7 @@ class _ServedReleases:
                 source=source,
                 roster=request.roster,
                 customer=StageCustomer.for_scenario,
+                joint_judge=judge_sub_goals_jointly,
             )
         except BaseException:
             # Nothing serves these lanes, so nothing else will stop what the runtime started.

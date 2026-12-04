@@ -78,6 +78,9 @@ class Decision:
     # What was scored: the releases by digest, the task and its split. Set by a grader that knows
     # them; the hosted scheduler's receipt carries the same facts by its own route and leaves it unset.
     provenance: Mapping[str, Any] | None = None
+    # Each task sub-goal's outcome by name: True, False, or None when undecided. An observation for a trainer that
+    # wants to shape its own signal; never part of the reward, which stays the one number above.
+    sub_goals: Mapping[str, bool | None] | None = None
 
     @property
     def graded(self) -> bool:

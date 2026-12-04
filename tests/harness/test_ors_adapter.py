@@ -7,6 +7,7 @@ the pinned reference client: where a test asserts something the spec does not st
 from __future__ import annotations
 
 import json
+import uuid
 
 import pytest
 
@@ -24,11 +25,9 @@ from fi.alk.harness.ors_adapter import (
     create_session,
     delete_episode,
     grading_status,
-    health,
     ping,
     prompt_blocks,
     splits_response,
-    task_range,
     tasks_response,
     terminal_output,
     tools_response,
@@ -104,10 +103,6 @@ def _new(store: SessionStore):
 # --- discovery -------------------------------------------------------------------------
 
 
-def test_health_and_environments() -> None:
-    assert health() == {"status": "ok"}
-
-
 def test_splits_carry_their_type_and_default_to_validation() -> None:
     body = splits_response([Split("train", SplitType.TRAIN), Split("holdout")])
     assert body == [
@@ -120,13 +115,6 @@ def test_tasks_are_opaque_handles_only() -> None:
     """A caller must never hold anything that could substitute for the real task."""
     body = tasks_response("retail-returns", ["h1", "h2"])
     assert body == {"env_name": "retail-returns", "tasks": ["h1", "h2"]}
-
-
-def test_task_range_uses_python_slice_semantics() -> None:
-    handles = ["a", "b", "c", "d"]
-    assert task_range(handles, 1, 3) == ["b", "c"]
-    assert task_range(handles, None, 2) == ["a", "b"]
-    assert task_range(handles, 2, None) == ["c", "d"]
 
 
 def test_the_prompt_is_blocks_and_includes_dialogue_so_far() -> None:
@@ -282,6 +270,21 @@ def test_a_reconnect_replays_rather_than_acting_twice() -> None:
     assert len(door.calls) == 1, "a reconnect must not reach the world a second time"
 
 
+def test_a_reused_task_id_asking_for_another_action_is_refused_before_it_runs() -> None:
+    """RL plan, PR 5: same key, changed arguments is a conflict, never a second action or a silent replay."""
+    door = _Door()
+    store = SessionStore()
+    session = _new(store)
+    create_episode(session, _episode(door))
+
+    first = _call(session, name="refund", arguments={"order_id": "o1"}, task_id="t1")
+    changed = _call(session, name="refund", arguments={"order_id": "o2"}, task_id="t1")
+
+    assert _result(changed)["ok"] is False and "different action" in _result(changed)["error"]
+    assert len(door.calls) == 1, "the conflicting request never reached the world"
+    assert _result(_call(session, name="", task_id="t1")) == _result(first), "the first action's result is kept"
+
+
 def test_a_bare_unknown_task_id_is_an_error_and_executes_nothing() -> None:
     """The reference's rule. Only an unknown id *with a tool name* is our extension."""
     door = _Door()
@@ -312,13 +315,167 @@ def test_an_undeclared_argument_is_input_validation() -> None:
     assert door.calls == []
 
 
+class _TypedCatalogue(_Catalogue):
+    """A release whose tool declares its argument types and which ones it requires."""
+
+    def published(self):
+        schema = {
+            "type": "object",
+            "properties": {
+                "category": {"type": "string", "description": "Footwear or Apparel"},
+                "limit": {"type": "integer"},
+            },
+            "required": ["category"],
+        }
+        return [
+            PublicTool(
+                "get_return_policy",
+                "The policy for a category",
+                schema,
+            )
+        ]
+
+
+def _typed_episode(door: _Door) -> Episode:
+    return Episode(
+        episode_id="ep-1", prompt="Help.", door=door, catalogue=_TypedCatalogue()
+    )  # type: ignore[arg-type]
+
+
+def test_published_tools_carry_the_releases_own_argument_schema() -> None:
+    body = tools_response(_typed_episode(_Door()).observe().tools)["tools"][0]
+    assert body["input_schema"]["required"] == ["category"]
+    assert body["input_schema"]["properties"]["category"]["type"] == "string"
+
+
+def test_an_object_argument_keeps_its_own_fields_and_which_are_required() -> None:
+    nested = {
+        "type": "object",
+        "properties": {
+            "address": {
+                "type": "object",
+                "properties": {"city": {"type": "string"}, "zip": {"type": "string"}},
+                "required": ["city"],
+            }
+        },
+    }
+    body = tools_response([PublicTool("ship", "Ship an order", nested)])[
+        "tools"
+    ][0]
+    address = body["input_schema"]["properties"]["address"]
+    assert address["properties"] == {
+        "city": {"type": "string"},
+        "zip": {"type": "string"},
+    }
+    assert address["required"] == ["city"]
+
+
+class _DottedCatalogue(_Catalogue):
+    def published(self):
+        return [PublicTool("orders.refund", "Refund an order", {"type": "object", "properties": {"order_id": {"type": "string"}}})]
+
+    def world_action(self, tool: str) -> str:
+        return tool
+
+
+def test_provider_formats_give_names_the_provider_accepts_and_a_call_back_resolves() -> (
+    None
+):
+    import re as _re
+
+    tools = (
+        Episode(
+            episode_id="ep-1", prompt="x", door=_Door(), catalogue=_DottedCatalogue()
+        )
+        .observe()
+        .tools
+    )  # type: ignore[arg-type]
+    for fmt in ("openai", "anthropic"):
+        listing = tools_response(tools, fmt)
+        names = [
+            t["function"]["name"] if fmt == "openai" else t["name"]
+            for t in listing["tools"]
+        ]
+        assert all(_re.fullmatch(r"[A-Za-z0-9_-]{1,64}", n) for n in names), names
+        assert "orders_refund" in names
+    assert tools_response(tools, "mcp")["tools"][0]["name"] == "orders.refund"
+
+    door = _Door()
+    session = _new(SessionStore())
+    create_episode(
+        session,
+        Episode(episode_id="ep-1", prompt="x", door=door, catalogue=_DottedCatalogue()),
+    )  # type: ignore[arg-type]
+    body = _result(_call(session, name="orders_refund", arguments={"order_id": "o1"}))
+    assert body["ok"] is True
+    assert [call.action for call in door.calls] == ["orders.refund"]
+
+
+def test_provider_names_that_clash_stay_distinct_and_map_back() -> None:
+    from fi.alk.harness.ors_adapter import provider_tool_names
+
+    mapping = provider_tool_names(["a.b", "a_b", "x" * 80])
+    assert set(mapping.values()) == {"a.b", "a_b", "x" * 80}
+    assert len(mapping) == 3 and all(len(alias) <= 64 for alias in mapping)
+
+
+def test_a_missing_required_argument_is_named_and_nothing_runs() -> None:
+    door = _Door()
+    session = _new(SessionStore())
+    create_episode(session, _typed_episode(door))
+    body = _result(_call(session, name="get_return_policy", arguments={}, task_id="t1"))
+    assert body == {
+        "ok": False,
+        "error": "'get_return_policy' needs the argument category",
+        "reason": "input_validation",
+    }
+    assert door.calls == []
+
+
+def test_a_wrongly_typed_argument_is_named_and_nothing_runs() -> None:
+    door = _Door()
+    session = _new(SessionStore())
+    create_episode(session, _typed_episode(door))
+    body = _result(
+        _call(
+            session, name="get_return_policy", arguments={"category": 31}, task_id="t1"
+        )
+    )
+    assert body["reason"] == "input_validation"
+    assert body["error"] == "'get_return_policy' argument category must be a string"
+    assert door.calls == []
+
+
+def test_a_finished_episode_says_how_it_ended() -> None:
+    session = _new(SessionStore())
+    create_episode(session, _episode())
+    body = _result(_terminal(session))
+    assert body["output"]["metadata"]["futureagi_grading"]["ended"] == "completed"
+
+
 def test_a_refused_action_reports_a_code_and_no_output() -> None:
     door = _Door(Outcome(outcome="refused", status=403, refusal_code="not_permitted"))
     store = SessionStore()
     session = _new(store)
     create_episode(session, _episode(door))
     body = _result(_call(session, name="refund", arguments={"order_id": "o1"}, task_id="t1"))
-    assert body == {"ok": False, "error": "not_permitted", "reason": None}
+    assert body == {
+        "ok": False,
+        "error": "not_permitted: 'refund': you are not allowed to take this action, so it did not take effect",
+        "reason": None,
+    }
+
+
+def test_a_world_rule_refusal_says_why_without_the_worlds_own_reason() -> None:
+    secret = "case limit 3 reached for customer c-77, hidden check expects escalation"
+    door = _Door(Outcome(outcome="refused", status=409, reason=secret, refusal_code="world_rule"))
+    session = _new(SessionStore())
+    create_episode(session, _episode(door))
+    body = _result(_call(session, name="refund", arguments={"order_id": "o1"}, task_id="t1"))
+    assert body["ok"] is False
+    code, tool, sentence = body["error"].split(": ", 2)
+    assert (code, tool) == ("world_rule", "'refund'") and sentence
+    assert "c-77" not in json.dumps(body) and "hidden" not in json.dumps(body)
 
 
 def test_a_large_payload_is_chunked_and_the_concatenation_is_the_json() -> None:
@@ -440,6 +597,14 @@ def test_grading_status_is_what_a_trainer_branches_on() -> None:
     assert grading_status(Decision(status=Status.ERRORED))["graded"] is False
 
 
+def test_sub_goal_outcomes_travel_as_observations_not_as_reward() -> None:
+    decided = Decision(status=Status.FAILED, sub_goals={"looked_up": True, "refunded": False, "explained": None})
+    assert grading_status(decided)["observations"] == {
+        "sub_goals": {"looked_up": True, "refunded": False, "explained": None}
+    }
+    assert "observations" not in grading_status(Decision(status=Status.ERRORED, failure_code="customer_failed"))
+
+
 def test_delete_is_idempotent_and_carries_no_grade() -> None:
     store = SessionStore()
     session = _new(store)
@@ -449,3 +614,82 @@ def test_delete_is_idempotent_and_carries_no_grade() -> None:
     assert delete_episode(store, "unknown") == {"sid": "unknown"}
     with pytest.raises(OrsError):
         delete_episode(store, None)
+
+
+def test_delete_releases_the_world_once_and_keeps_only_the_id() -> None:
+    store = SessionStore()
+    session = _new(store)
+    released: list[str] = []
+    episode = _episode()
+    episode.release = lambda: released.append("world")
+    create_episode(session, episode)
+    delete_episode(store, session.sid)
+    delete_episode(store, session.sid)
+    assert released == ["world"]
+    assert episode.observe().closed
+    assert store.get(session.sid).episode is None
+
+
+# --- usage, for billing ------------------------------------------------------------------
+
+
+class _MeteredCustomer:
+    """A person whose model use the episode can read, as StageCustomer exposes it."""
+
+    simulator_tokens = (120, 30)
+
+    def opening(self) -> str:
+        return "I want a refund."
+
+    def reply(self, agent_text: str) -> str:
+        return "[DONE]"
+
+    def close(self) -> None:
+        pass
+
+
+def test_the_terminal_result_carries_the_chat_calls_own_usage_record() -> None:
+    """The record is what the chat simulation's `record_text_usage` makes for 120 + 30 simulator
+    tokens: a completed, platform-funded text_call of 150, with a stable id per episode."""
+    store = SessionStore()
+    session = _new(store)
+    episode = Episode(
+        episode_id="ep-1",
+        prompt="Refund.",
+        door=_Door(),
+        catalogue=_Catalogue(),
+        customer=_MeteredCustomer(),  # type: ignore[arg-type]
+    )
+    create_episode(session, episode)
+    usage = _result(_terminal(session))["output"]["metadata"]["futureagi_usage"]
+    assert usage["action"] == "text_call"
+    assert usage["amount"] == 150
+    assert (usage["scenario_key"], usage["outcome"], usage["failure_domain"]) == ("ep-1", "completed", None)
+    assert usage["funding"] in {"platform", "customer"}
+    assert usage["occurred_at"]
+    assert usage["id"] == str(uuid.uuid5(uuid.NAMESPACE_URL, "rl-episode:ep-1"))
+
+
+def test_a_move_result_carries_no_usage() -> None:
+    store = SessionStore()
+    session = _new(store)
+    episode = Episode(
+        episode_id="ep-1",
+        prompt="Refund.",
+        door=_Door(),
+        catalogue=_Catalogue(),
+        customer=_MeteredCustomer(),  # type: ignore[arg-type]
+    )
+    create_episode(session, episode)
+    output = _result(_call(session, name="refund", arguments={"order_id": "o1"}))[
+        "output"
+    ]
+    assert output["finished"] is False
+    assert "futureagi_usage" not in (output.get("metadata") or {})
+
+
+def test_an_episode_without_a_customer_reports_no_usage() -> None:
+    store = SessionStore()
+    session = _new(store)
+    create_episode(session, _episode())
+    assert "futureagi_usage" not in _result(_terminal(session))["output"]["metadata"]

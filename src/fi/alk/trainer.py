@@ -46,9 +46,11 @@ from __future__ import annotations
 import json
 import time
 import uuid
+import warnings
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, Iterator, Mapping, Protocol
+from urllib.parse import quote
 
 import requests
 
@@ -62,13 +64,16 @@ _DEFAULT_TIMEOUT = 60.0
 # mended does not also wait for the turn). Its timeout is past both, plus a margin, so the SDK never gives up on an episode
 # the server is still opening.
 _DEFAULT_CREATE_TIMEOUT = 2 * 300.0 + 60.0
+# An action's stream can be silent while it runs: the terminal tool sends nothing until judging ends.
+_STREAM_READ_TIMEOUT = 600.0
 
 # Platform's RL front door. The default address is the configured API URL plus this prefix; a
 # `base_url` you pass yourself is the whole root and is used exactly as given.
 RL_PATH = "/simulate/api/rl/v1"
 # While a session's sandbox boots, the front door answers 503 + `X-Backend-State: starting` and
-# a `Retry-After`. We wait that out for up to this long per call, as the reference client does.
-_STARTING_PATIENCE = 600.0
+# a `Retry-After`. We wait that out for up to this long per call: just past Platform's own boot limit
+# (15 minutes), after which it has failed the session and answers with why.
+_STARTING_PATIENCE = 16 * 60.0
 _DEFAULT_RETRY_AFTER = 2.0
 # Swapped out in tests so they never sleep for real.
 _now = time.monotonic
@@ -76,7 +81,15 @@ _sleep = time.sleep
 
 
 class TrainerError(RuntimeError):
-    """The service refused, or the episode cannot continue."""
+    """The service refused, or the episode cannot continue.
+
+    ``code`` is the service's error code when it sent one, such as ``sandbox_lost``,
+    ``rl_session_limit`` or ``rl_admissions_closed``.
+    """
+
+    def __init__(self, message: str, *, code: str | None = None) -> None:
+        super().__init__(message)
+        self.code = code
 
 
 class ActionAmbiguous(TrainerError):
@@ -99,7 +112,24 @@ class BackendStarting(TrainerError):
         self.retry_after = retry_after
 
 
+class CapacityFull(BackendStarting):
+    """The front door said 429 with a Retry-After: every sandbox the organization may hold is in use.
+
+    The session was refused, not queued, and nothing ran; waiting and asking again is the whole
+    remedy, so it is waited out exactly as a booting sandbox is.
+    """
+
+    def __init__(self, retry_after: float = _DEFAULT_RETRY_AFTER) -> None:
+        super().__init__(retry_after)
+        self.args = ("no capacity right now; retrying after Retry-After",)
+
+
 def _starting(status: int, headers: Mapping[str, str]) -> BackendStarting | None:
+    if status == 429 and headers.get("Retry-After"):
+        try:
+            return CapacityFull(float(headers["Retry-After"]))
+        except ValueError:
+            return CapacityFull()
     if status != 503 or headers.get("X-Backend-State", "").lower() != "starting":
         return None
     try:
@@ -116,6 +146,12 @@ class ToolResult:
     ok: bool
     output: Any = None
     error: str | None = None
+    # Why it was refused when the service says: "input_validation" (fix the call), "not_found"
+    # (no such tool), "episode_finished"; None for a refusal by the world's own rules.
+    reason: str | None = None
+    # The episode ended on this action (the simulated person left the conversation). Its
+    # reward is already decided: call `finish()` to collect it.
+    finished: bool = False
 
 
 @dataclass(frozen=True)
@@ -127,6 +163,14 @@ class EpisodeResult:
     status: str
     grading_code: str | None = None
     grading_detail: str | None = None
+    # The rules that scored it, and what was scored: compare rewards only when these match.
+    reward_definition: str | None = None
+    provenance: Mapping[str, Any] | None = None
+    # Each sub-goal's outcome (True, False, or None when undecided), to shape your own signal from. Not the reward:
+    # the reward is ``reward``, and these never change it.
+    sub_goals: Mapping[str, bool | None] | None = None
+    # How the episode stopped, apart from its verdict: "completed", "step_limit", "customer_done", ...
+    ended: str | None = None
 
     @property
     def usable(self) -> bool:
@@ -176,13 +220,25 @@ class RequestsTransport:
     def stream(
         self, method: str, url: str, *, headers: Mapping[str, str], json_body: Any = None
     ) -> Iterator[tuple[str, str]]:
-        """Server-sent events, yielded as (event name, raw data) as they arrive."""
+        """Server-sent events, yielded as (event name, raw data) as they arrive.
+
+        A connection that drops or times out mid-stream is ambiguous, since the action may have
+        landed: ``Episode.reconnect`` re-sends it under the same id.
+        """
+        try:
+            yield from self._events(method, url, headers=headers, json_body=json_body)
+        except requests.RequestException as exc:
+            raise ActionAmbiguous(f"the connection dropped before the result arrived: {exc}") from exc
+
+    def _events(
+        self, method: str, url: str, *, headers: Mapping[str, str], json_body: Any
+    ) -> Iterator[tuple[str, str]]:
         with self._session.request(
             method,
             url,
             headers={**headers, "Accept": "text/event-stream"},
             json=json_body,
-            timeout=self._timeout_for(url),
+            timeout=(self.timeout, max(self._timeout_for(url), _STREAM_READ_TIMEOUT)),
             stream=True,
         ) as response:
             if (starting := _starting(response.status_code, response.headers)) is not None:
@@ -276,7 +332,7 @@ class Episode:
         self._finished = False
         self._last_action: tuple[str, str, Mapping[str, Any]] | None = None
         self._terminal_tool: str | None = None
-        # The grade, once a call has ended the episode: the terminal tool, or a `say` that ended the conversation.
+        # Set when an action came back finished, e.g. the simulated person ended the conversation.
         self._ended: EpisodeResult | None = None
 
     # --- reading the episode -----------------------------------------------------------
@@ -292,14 +348,23 @@ class Episode:
             str(block.get("text") or "") for block in blocks if block.get("type") == "text"
         )
 
-    def tools(self) -> list[dict[str, Any]]:
-        """The tools this task permits, with their argument names."""
-        listing = self._listing()
+    def tools(self, format: str | None = None) -> list[dict[str, Any]]:  # noqa: A002
+        """The tools this task permits, with their argument schemas.
+
+        ``format`` asks for them in a model provider's shape: ``"openai"``, ``"anthropic"`` or
+        ``"mcp"`` (these include the tool that ends the episode, so the list can be passed to that
+        provider as it is). The default is the Open Reward Standard's own shape. An unknown format
+        raises ``TrainerError`` naming the supported ones.
+        """
+        listing = self._listing(format)
         return list(listing.get("tools") or [])
 
-    def _listing(self) -> Mapping[str, Any]:
+    def _listing(self, format: str | None = None) -> Mapping[str, Any]:  # noqa: A002
+        query = f"?format={quote(format)}" if format else ""
         status, body = self._transport.request(
-            "GET", f"{self._base}/{self._environment}/task_tools", headers=self._headers
+            "GET",
+            f"{self._base}/{self._environment}/task_tools{query}",
+            headers=self._headers,
         )
         self._raise_for(status, body)
         listing = body if isinstance(body, Mapping) else {}
@@ -316,9 +381,17 @@ class Episode:
         """
         if self._finished:
             raise TrainerError("this episode is finished; open a new one")
+        if self._ended is not None:
+            raise TrainerError("the conversation has ended; call finish() to collect the reward")
         action_id = _action_id or uuid.uuid4().hex
         self._last_action = (action_id, tool, arguments)
-        return self._to_result(tool, self._note_end(self._run(tool, arguments, action_id)))
+        return self._settle(tool, self._run(tool, arguments, action_id))
+
+    def _settle(self, tool: str, payload: Mapping[str, Any]) -> ToolResult:
+        result = self._to_result(tool, payload)
+        if result.finished:
+            self._ended = self._episode_result(payload)
+        return result
 
     def say(self, message: str, *, tool: str = "say") -> ToolResult:
         """Speak to the simulated person. Dialogue is an action, so its order is preserved."""
@@ -330,19 +403,12 @@ class Episode:
         Returns ``None`` when nothing has been sent yet. If the first request landed, the
         service replays its result and does not act again; if it never arrived, the service
         runs it now, once. Either way the action happens exactly once. The service keeps a
-        completed result only briefly, so this is for an immediate retry, not for history.
+        completed result until the episode is finished, so this is for a retry, not for history.
         """
         if self._last_action is None:
             return None
         action_id, tool, arguments = self._last_action
-        return self._to_result(tool, self._note_end(self._run(tool, arguments, action_id, reconnecting=True)))
-
-    def _note_end(self, payload: dict[str, Any]) -> dict[str, Any]:
-        """Keep the grade a call carried: the customer ending the conversation grades the episode on that `say`, and the
-        terminal tool is refused after it, so `finish()` returns this."""
-        if payload.get("ok") and (payload.get("output") or {}).get("finished"):
-            self._ended = _result_of(payload)
-        return payload
+        return self._settle(tool, self._run(tool, arguments, action_id, reconnecting=True))
 
     def _run(
         self,
@@ -388,14 +454,20 @@ class Episode:
         """A `RunToolOutput` as the participant sees it. The tool's own result rides in a text
         block as JSON, so it is decoded back to the value the tool returned."""
         if not payload.get("ok"):
-            return ToolResult(tool=tool, ok=False, error=str(payload.get("error") or "refused"))
-        blocks = (payload.get("output") or {}).get("blocks") or []
+            return ToolResult(
+                tool=tool,
+                ok=False,
+                error=str(payload.get("error") or "refused"),
+                reason=payload.get("reason"),
+            )
+        body = payload.get("output") or {}
+        blocks = body.get("blocks") or []
         text = "\n".join(str(b.get("text") or "") for b in blocks if b.get("type") == "text")
         try:
             output: Any = json.loads(text) if text else None
         except ValueError:
             output = text
-        return ToolResult(tool=tool, ok=True, output=output)
+        return ToolResult(tool=tool, ok=True, output=output, finished=bool(body.get("finished")))
 
     # --- finishing ---------------------------------------------------------------------
 
@@ -404,31 +476,56 @@ class Episode:
         if self._finished:
             raise TrainerError("this episode is already finished")
         self._finished = True
-        payload: dict[str, Any] | None = None
+        unreleased: str | None = None
         try:
-            if self._ended is None:  # a `say` that ended the conversation already graded it
+            if self._ended is not None:
+                # Already graded on the action that ended it; asking again would be refused.
+                payload = None
+            else:
                 if self._terminal_tool is None:
                     self._listing()
                 if self._terminal_tool is None:
                     raise TrainerError("this environment advertises no terminal tool to end an episode")
                 payload = self._run(self._terminal_tool, {}, uuid.uuid4().hex)
         finally:
-            status, body = self._release()
-        self._raise_for(status, body)
+            try:
+                status, body = self._transport.request(
+                    "POST", f"{self._base}/delete", headers=self._headers
+                )
+                self._raise_for(status, body)
+            except (TrainerError, requests.RequestException) as exc:
+                # The grade is already in hand: failing to release the episode must not lose it.
+                unreleased = str(exc)
         if payload is None:
-            assert self._ended is not None
-            return self._ended
-        if not payload.get("ok"):
+            result = self._ended
+        elif not payload.get("ok"):
             raise TrainerError(f"the terminal tool was refused: {payload.get('error')}")
-        return _result_of(payload)
+        else:
+            result = self._episode_result(payload)
+        if unreleased is not None:
+            warnings.warn(f"the episode was graded but not released: {unreleased}", stacklevel=2)
+        return result  # type: ignore[return-value]
 
-    def _release(self) -> tuple[int, Any]:
-        """Tear the episode down (`/delete`, whose answer is returned) and close the session, which is what frees its sandbox
-        at once instead of at its idle expiry. The session close never masks anything: a server without it does not matter."""
-        try:
-            return self._transport.request("POST", f"{self._base}/delete", headers=self._headers)
-        finally:
-            _delete_session(self._transport, self._base, self._headers)
+    @staticmethod
+    def _episode_result(payload: Mapping[str, Any]) -> EpisodeResult:
+        """A finished action's reward and what it means, from its `RunToolOutput`."""
+        output = payload.get("output") or {}
+        grading = (output.get("metadata") or {}).get(GRADING_FIELD) or {}
+        graded = bool(grading.get("graded"))
+        reward = output.get("reward")
+        return EpisodeResult(
+            # Guard rather than trust: a null reward with graded=True would otherwise read as a
+            # usable label, which is the one mistake this type exists to prevent.
+            reward=float(reward) if graded and reward is not None else None,
+            graded=graded,
+            status=str(grading.get("status") or "unknown"),
+            grading_code=grading.get("code"),
+            grading_detail=grading.get("detail"),
+            reward_definition=grading.get("reward_definition"),
+            provenance=grading.get("provenance"),
+            sub_goals=(grading.get("observations") or {}).get("sub_goals"),
+            ended=grading.get("ended"),
+        )
 
     def _close_quietly(self) -> None:
         """Release the world on the way out of a block that never finished, without masking an error.
@@ -440,51 +537,25 @@ class Episode:
             return
         self._finished = True
         try:
-            self._release()
+            self._transport.request("POST", f"{self._base}/delete", headers=self._headers)
         except Exception:  # noqa: BLE001 - the original failure matters more than this one
             pass
 
     @staticmethod
     def _raise_for(status: int, body: Any) -> None:
-        if status >= 400:
-            detail = _refusal_text(body)
-            if status == 410:
-                raise TrainerError(f"this episode was already closed ({detail})")
-            raise TrainerError(f"the service refused with {status}: {detail}")
-
-
-def _refusal_text(body: Any) -> Any:
-    """Why the service refused: a sandbox answers `{"detail": ...}`, Platform's front door `{"error": code, "message": ...}`."""
-    if not isinstance(body, Mapping):
-        return body
-    if body.get("detail") is not None:
-        return body["detail"]
-    message = body.get("message")
-    return f"{body['error']}: {message}" if body.get("error") and message else message or body.get("error")
-
-
-def _result_of(payload: Mapping[str, Any]) -> EpisodeResult:
-    """The grade a successful call carried: `reward` and `futureagi_grading` on its output."""
-    output = payload.get("output") or {}
-    grading = (output.get("metadata") or {}).get(GRADING_FIELD) or {}
-    graded = bool(grading.get("graded"))
-    reward = output.get("reward")
-    return EpisodeResult(
-        # Guard rather than trust: a null reward with graded=True would otherwise read as a
-        # usable label, which is the one mistake this type exists to prevent.
-        reward=float(reward) if graded and reward is not None else None,
-        graded=graded,
-        status=str(grading.get("status") or "unknown"),
-        grading_code=grading.get("code"),
-        grading_detail=grading.get("detail"),
-    )
-
-
-def _delete_session(transport: Transport, base: str, headers: Mapping[str, str]) -> None:
-    try:
-        transport.request("POST", f"{base}/delete_session", headers=headers)
-    except Exception:  # noqa: BLE001 - optional in the spec, and never worth masking an outcome
-        pass
+        if status < 400:
+            return
+        # Platform answers {error, message}; the sandbox's own routes answer {detail}.
+        fields = body if isinstance(body, Mapping) else {}
+        if isinstance(fields.get("detail"), Mapping):
+            # A sandbox refusal with a code of its own, e.g. an unknown tool format.
+            fields = fields["detail"]
+        code = fields.get("error")
+        said = fields.get("message") or fields.get("detail") or (body if not fields else None)
+        named = f"{code}: {said}" if code else said
+        if status == 410:
+            raise TrainerError(f"this episode was already closed ({named})", code=code)
+        raise TrainerError(f"the service refused with {status}: {named}", code=code)
 
 
 # --- opening an episode ----------------------------------------------------------------
@@ -564,8 +635,7 @@ def episode(
         raise TrainerError("give exactly one of index= or task=")
 
     base = _root(base_url)
-    # A session plays one environment, named when it opens: `/create_session` has no path to carry the name, so Platform
-    # reads it from `X-Deployment`.
+    # A session plays one environment, named when it opens: ORS leaves that to the deployment.
     headers = {**_headers(api_key, secret_key), "X-Deployment": environment}
     client = _Patient(transport or RequestsTransport(create_timeout=create_timeout))
 
@@ -587,24 +657,103 @@ def episode(
     else:
         opening["split"] = split
         opening["index"] = index
-    held = {**headers, "X-Session-ID": session_id}
+    in_session = {**headers, "X-Session-ID": session_id}
     try:
-        status, body = client.request("POST", f"{base}/create", headers=held, json_body=opening)
+        status, body = client.request("POST", f"{base}/create", headers=in_session, json_body=opening)
         Episode._raise_for(status, body)
-    except BaseException:
-        # A create that timed out here may still be opening an episode on a lane; one refused leaves a session: either way
-        # nothing will use this session, so close it instead of leaving the lane and the sandbox to the idle expiry.
-        _delete_session(client, base, held)
-        raise
 
-    open_episode = Episode(
-        base_url=base,
-        environment=environment,
-        session_id=session_id,
-        headers=headers,
-        transport=client,
-    )
-    try:
-        yield open_episode
+        open_episode = Episode(
+            base_url=base,
+            environment=environment,
+            session_id=session_id,
+            headers=headers,
+            transport=client,
+        )
+        try:
+            yield open_episode
+        finally:
+            open_episode._close_quietly()
     finally:
-        open_episode._close_quietly()
+        # The session holds a sandbox until it closes; left open, it idles until it expires.
+        try:
+            status, _ = client.request("POST", f"{base}/delete_session", headers=in_session)
+        except Exception as exc:  # noqa: BLE001 - the episode's own outcome matters more
+            warnings.warn(f"the session could not be closed: {exc}", stacklevel=2)
+        else:
+            if status >= 400:
+                warnings.warn(f"the session could not be closed: {status}", stacklevel=2)
+
+
+# --- "train my model": we run your agent, your model answers its calls -------------------------
+
+
+def start_run(
+    environment: str,
+    *,
+    policy_base_url: str,
+    policy_api_key: str,
+    tasks: list[str] | None = None,
+    trials: int = 1,
+    idempotency_key: str | None = None,
+    base_url: str | None = None,
+    api_key: str | None = None,
+    secret_key: str | None = None,
+    transport: Transport | None = None,
+) -> dict[str, Any]:
+    """Start a train-split run of the environment's own agent, whose model calls go to your
+    OpenAI-compatible endpoint. Returns the run (``run_id``, ``state``, ``episodes``). The model
+    key is sent once and never returned. Pass ``idempotency_key`` to make a retry safe."""
+    base = _root(base_url)
+    headers = _headers(api_key, secret_key)
+    if idempotency_key:
+        headers["Idempotency-Key"] = idempotency_key
+    body: dict[str, Any] = {
+        "env_name": environment,
+        "trials": trials,
+        "policy": {"base_url": policy_base_url, "api_key": policy_api_key},
+    }
+    if tasks is not None:
+        body["task_specs"] = list(tasks)
+    client = _Patient(transport or RequestsTransport())
+    status, answer = client.request(
+        "POST", f"{base}/runs", headers=headers, json_body=body
+    )
+    Episode._raise_for(status, answer)
+    return dict(answer or {})
+
+
+def run_episodes(
+    run_id: str,
+    *,
+    base_url: str | None = None,
+    api_key: str | None = None,
+    secret_key: str | None = None,
+    transport: Transport | None = None,
+) -> dict[str, Any]:
+    """A run and its episodes so far: each with its task, ``reward`` (1, 0 or None) and grading."""
+    base = _root(base_url)
+    client = _Patient(transport or RequestsTransport())
+    status, answer = client.request(
+        "GET", f"{base}/runs/{run_id}/episodes", headers=_headers(api_key, secret_key)
+    )
+    Episode._raise_for(status, answer)
+    return dict(answer or {})
+
+
+def session_record(
+    session_id: str,
+    *,
+    base_url: str | None = None,
+    api_key: str | None = None,
+    secret_key: str | None = None,
+    transport: Transport | None = None,
+) -> dict[str, Any]:
+    """One finished or running session's record: task, split, release, reward version, status,
+    reward and moves. Readable after the session closed."""
+    base = _root(base_url)
+    client = _Patient(transport or RequestsTransport())
+    status, answer = client.request(
+        "GET", f"{base}/sessions/{session_id}", headers=_headers(api_key, secret_key)
+    )
+    Episode._raise_for(status, answer)
+    return dict(answer or {})

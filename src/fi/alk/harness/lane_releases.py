@@ -396,10 +396,12 @@ class LaneReleases(Served):
         source: str | Path | None = None,
         roster: Mapping[str, str] | None = None,
         judge: Judge = judge_sub_goal,
+        joint_judge: Judge | None = None,
         customer: CustomerFactory | None = None,
         lane_timeout: float | None = None,
     ) -> None:
         self._judge = judge
+        self._joint_judge = joint_judge
         self._customer = customer
         self._lanes = lanes
         self._source = None if source is None else Path(source)
@@ -615,7 +617,7 @@ class LaneReleases(Served):
                 catalogue=built.tools,
                 customer=customer,
                 speech_tool=speech or SPEECH_TOOL,
-                cleanup=lease.release,
+                release=lease.release,
             )
         except CustomerTimeout as exc:  # the opening line: the lane is sound and goes back to the pool
             raise OrsError(
@@ -763,8 +765,8 @@ class LaneReleases(Served):
             # grader must; the tools service not answering is the one failure it counts as the agent's own world.)
             decision = Decision(Status.ERRORED, ENVIRONMENT_FAILED, "; ".join(failed), trial.provenance)
         else:
-            decision = grade_trial(episode, self._judge)
-        episode.release()
+            decision = grade_trial(episode, self._judge, self._joint_judge)
+        episode.close()
         return decision
 
 

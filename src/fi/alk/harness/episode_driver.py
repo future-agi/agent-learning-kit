@@ -108,6 +108,42 @@ class PublicTool:
         return tuple(self.input_schema.get("properties") or ())
 
 
+_JSON_TYPES: dict[str, tuple[type, ...]] = {
+    "string": (str,),
+    "integer": (int,),
+    "number": (int, float),
+    "boolean": (bool,),
+    "array": (list, tuple),
+    "object": (dict,),
+}
+
+
+def argument_problem(tool: PublicTool, arguments: Mapping[str, Any]) -> str | None:
+    """What is wrong with the arguments against the tool's published schema, in words a model can
+    act on, or None. Only the shape the release itself publishes is checked, never world state."""
+    schema = tool.input_schema or {}
+    missing = [name for name in schema.get("required") or () if name not in arguments]
+    if missing:
+        return f"{tool.name!r} needs the argument {', '.join(missing)}"
+    for name, value in arguments.items():
+        wanted = str(
+            ((schema.get("properties") or {}).get(name) or {}).get("type") or ""
+        )
+        kinds = _JSON_TYPES.get(wanted)
+        # A bool is an int in Python; it is not one in JSON.
+        if kinds and (
+            not isinstance(value, kinds)
+            or (isinstance(value, bool) and wanted != "boolean")
+        ):
+            if value is None:
+                continue
+            return f"{tool.name!r} argument {name} must be {'an' if wanted[0] in 'aeiou' else 'a'} {wanted}"
+    # Anything deeper the schema states (an object's own fields, an enum, a list's items).
+    if problems := value_problems(dict(schema), dict(arguments)):
+        return f"{tool.name!r} arguments do not fit its schema: {'; '.join(problems)}"
+    return None
+
+
 @dataclass(frozen=True)
 class PublicResult:
     """What a trainer may read back from one action.
@@ -222,10 +258,13 @@ class Episode:
     # they answer comes back in that action's result. Without one, nothing below changes.
     customer: Customer | None = None
     speech_tool: str = "say"
-    # What gives back what the episode holds beyond its door (a leased runtime lane): run once by `release`.
-    cleanup: Callable[[], None] | None = None
+    # With a customer, the conversation stops after this many agent turns, as the hosted path's `max_turns` does.
+    turn_limit: int | None = None
+    # Frees what the world holds once the episode is done with it; whoever opened the world supplies it.
+    release: Callable[[], None] | None = None
 
     _sequence: int = field(default=0, init=False)
+    _turns: int = field(default=0, init=False)
     _closed: bool = field(default=False, init=False)
     _end_reason: EndReason | None = field(default=None, init=False)
     _messages: list[str] = field(default_factory=list, init=False)
@@ -326,16 +365,16 @@ class Episode:
             self._stop(reason)
         return self.observe()
 
-    def release(self) -> None:
-        """Give back what the episode holds, once, after grading or when it is abandoned. A failed cleanup is logged,
-        never raised: like freezing, it must not undo a grade."""
-        cleanup, self.cleanup = self.cleanup, None
-        if cleanup is None:
+    def close(self) -> None:
+        """Freeze, then free the world. Idempotent; after this the episode can only be observed."""
+        self.freeze()
+        release, self.release = self.release, None
+        if release is None:
             return
         try:
-            cleanup()
-        except Exception:  # noqa: BLE001 - a failed teardown leaves a grade standing
-            _log.warning("episode %s: releasing what it held failed", self.episode_id, exc_info=True)
+            release()
+        except Exception:  # noqa: BLE001 - a failed teardown must not undo a recorded grade
+            _log.warning("episode %s: releasing the world failed", self.episode_id, exc_info=True)
 
     # --- internals ---------------------------------------------------------------------
 
@@ -386,10 +425,14 @@ class Episode:
             self._record("customer", words)
         if words:
             self._messages.append(words)
-        output = {"result": public.output, "customer": words, "conversation_ended": left}
+        self._turns += 1
+        ran_out = not left and self.turn_limit is not None and self._turns >= self.turn_limit
+        output = {"result": public.output, "customer": words, "conversation_ended": left or ran_out}
         self._heard[public.action_id] = output
         if left:
             self._stop(EndReason.CUSTOMER_GAVE_UP if STUCK in said_back else EndReason.CUSTOMER_DONE)
+        elif ran_out:
+            self._stop(EndReason.STEP_LIMIT)
         return replace(receipt, public=replace(public, output=output))
 
     def _reject_unpublished(self, tool: str, arguments: Mapping[str, Any]) -> None:
@@ -408,10 +451,9 @@ class Episode:
                 raise ToolNotPermitted(
                     f"{tool!r} does not declare the argument(s) {', '.join(unknown)}"
                 )
-        # The schema the trainer was shown, what it requires and each argument's type: a call that does not fit it is
-        # the policy's mistake, told why here, never sent on to crash as the world's failure.
-        if problems := value_problems(declared.input_schema, dict(arguments)):
-            raise ToolNotPermitted(f"{tool!r} arguments do not fit its schema: {'; '.join(problems)}")
+        problem = argument_problem(declared, arguments)
+        if problem:
+            raise ToolNotPermitted(problem)
 
     def _call_for(self, tool: str, arguments: Mapping[str, Any], action_id: str) -> ToolCall:
         """The world call for one action, with identity this layer vouches for.

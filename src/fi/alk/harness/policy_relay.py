@@ -130,7 +130,6 @@ def _handler(relay: PolicyRelay) -> type[BaseHTTPRequestHandler]:
             headers["Content-Length"] = str(len(body))
             connection_type = http.client.HTTPSConnection if target.scheme == "https" else http.client.HTTPConnection
             upstream = connection_type(target.hostname, target.port, timeout=relay._timeout)
-            relay.count(episode)
             try:
                 upstream.request(self.command, target.path + path[len(_PREFIX) :], body=body, headers=headers)
                 answer = upstream.getresponse()
@@ -138,6 +137,7 @@ def _handler(relay: PolicyRelay) -> type[BaseHTTPRequestHandler]:
                 upstream.close()
                 self._refuse(502, "policy_unreachable", "the trainer's endpoint could not be reached")
                 return
+            relay.count(episode)  # the call reached the trainer, whatever it answered
             try:
                 self.send_response(answer.status, answer.reason)
                 for key, value in answer.getheaders():
@@ -165,7 +165,8 @@ def _handler(relay: PolicyRelay) -> type[BaseHTTPRequestHandler]:
             self.wfile.write(content)
             self.close_connection = True
 
-        do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = _forward  # noqa: N815 - BaseHTTPRequestHandler API
+        # Model calls are POSTs; nothing else is forwarded with the trainer's key.
+        do_POST = _forward  # noqa: N815 - BaseHTTPRequestHandler API
 
     return Handler
 

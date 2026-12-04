@@ -2301,10 +2301,10 @@ class HostedScheduler:
 
             rng = random.Random(self._job_seed + scenario_index)
             outcome: ResultReceipt | _Retry
-            call_file = _write_call_file(
-                self._pool.call_file(world_index),
-                getattr(scenario, "call_execution_id", None),
-            )
+            episode = getattr(scenario, "call_execution_id", None)
+            # A retry reuses the call execution, so the relay's count still holds the attempts before this one.
+            policy_calls_before = self._pool.policy_calls(episode) if episode else None
+            call_file = _write_call_file(self._pool.call_file(world_index), episode)
             try:
                 try:
                     world = await self._world_factory.create(runtime, rng=rng)
@@ -2332,7 +2332,7 @@ class HostedScheduler:
                     )
             finally:
                 _remove_call_file(call_file)
-            outcome = self._with_policy_calls(outcome, getattr(scenario, "call_execution_id", None))
+            outcome = self._with_policy_calls(outcome, episode, policy_calls_before or 0)
 
             if isinstance(outcome, _Retry):
                 # R6: `mark_unhealthy()` itself emits `world_unhealthy` now (every demotion path
@@ -3021,12 +3021,16 @@ class HostedScheduler:
             reason=note,
         )
 
-    def _with_policy_calls(self, outcome: ResultReceipt | _Retry, episode: str | None) -> ResultReceipt | _Retry:
-        """The receipt with the episode's model calls through the trainer's relay, on a path-B run."""
+    def _with_policy_calls(
+        self, outcome: ResultReceipt | _Retry, episode: str | None, before: int
+    ) -> ResultReceipt | _Retry:
+        """The receipt with this attempt's model calls through the trainer's relay, on a path-B run."""
         if not isinstance(outcome, ResultReceipt) or outcome.call is None or not episode:
             return outcome
         calls = self._pool.policy_calls(episode)
-        return outcome if calls is None else replace(outcome, call=replace(outcome.call, policy_calls=calls))
+        if calls is None:
+            return outcome
+        return replace(outcome, call=replace(outcome.call, policy_calls=calls - before))
 
     @staticmethod
     def _call_summary(outcome: CallOutcome | None) -> CallSummary | None:

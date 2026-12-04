@@ -386,7 +386,7 @@ def test_every_way_an_episode_can_fail_to_open_gives_its_lane_back(built, lane_s
             with pytest.raises(Exception):
                 made.open_episode(ENV, split=None, index=None, task=CANCEL)
         # The one lane is free: an episode opens on it, which a leaked lease would refuse as busy.
-        made.open_episode(ENV, split=None, index=None, task=CANCEL).release()
+        made.open_episode(ENV, split=None, index=None, task=CANCEL).close()
     finally:
         made.close()
 
@@ -412,7 +412,7 @@ def test_a_handler_child_that_cannot_start_is_our_failure_told_without_a_secret_
         assert refused.value.headers == {"Retry-After": "5"}
         assert "its tools could not start" in refused.value.detail and secret not in refused.value.detail
         # The lane is sound and back in the pool.
-        made.open_episode(ENV, split=None, index=None, task=CANCEL).release()
+        made.open_episode(ENV, split=None, index=None, task=CANCEL).close()
     finally:
         made.close()
 
@@ -430,7 +430,7 @@ def test_without_the_lane_s_agent_process_an_episode_fails_loud_and_never_runs_t
                 made.open_episode(ENV, split=None, index=None, task=CANCEL)
         assert (refused.value.status, refused.value.code) == (503, "environment_failed")
         assert "agent process" in refused.value.detail
-        made.open_episode(ENV, split=None, index=None, task=CANCEL).release()
+        made.open_episode(ENV, split=None, index=None, task=CANCEL).close()
     finally:
         made.close()
 
@@ -485,7 +485,7 @@ def test_an_episode_s_sealed_handlers_run_in_a_child_as_the_lane_s_agent_ran(rel
         receipt = episode.step(action_id="a", tool="look_up_order", arguments={"order_id": "O-100"})
         assert receipt.public.ok is True, receipt.public
     finally:
-        episode.release()
+        episode.close()
 
 
 @pytest.mark.parametrize("lane_set", [1], indirect=True)
@@ -996,7 +996,7 @@ def test_a_grader_that_raises_keeps_the_lane_held_and_a_retry_grades_the_same_ep
 @pytest.mark.parametrize("lane_set", [1], indirect=True)
 def test_an_episode_whose_lane_was_given_back_is_never_graded(releases, lane_set, monkeypatch):
     episode = releases.open_episode(ENV, split=None, index=None, task=CANCEL)
-    episode.release()
+    episode.close()
     monkeypatch.setattr(lane_releases, "grade_trial", lambda *args: pytest.fail("graded a lane it does not hold"))
     with pytest.raises(RuntimeError, match="released"):
         releases.grade(episode)
