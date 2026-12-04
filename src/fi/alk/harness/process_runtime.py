@@ -2677,6 +2677,7 @@ def spawn_source_process(
                 "simulation_mark_bootstrap.py",
                 "simulation_worker_events.py",
                 "simulation_measure.py",
+                "google_adk_tool_calls.py",
             ):
                 mark_module = world_dir / module_name
                 if not mark_module.exists():

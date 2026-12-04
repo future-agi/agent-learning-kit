@@ -546,17 +546,29 @@ def _patch_proxy(module) -> None:
 _OBSERVING = ".observing"
 # The frameworks whose instrumentor did not turn on in this process.
 _DECLINED = set()
+# Each framework's last noted state, read when ADK hands a tool call over.
+_STATES = {}
+# What the hook takes where Google ADK hands each tool call to its own telemetry, noted under a key of its own.
+_ADK_TOOL_CALLS = "google.adk.tool_calls"
+# Its states already noted in this process, each with the setting it names.
+_ADK_NOTED = set()
 
 
-def _observing(framework: str, state: str) -> None:
+def _observing(framework: str, state: str, setting: str | None = None) -> None:
     """Note one framework's instrumentor state beside the tool trace; a failure is ignored."""
+    _STATES[framework] = state
+    if framework == _ADK_TOOL_CALLS:
+        if (state, setting) in _ADK_NOTED:
+            return
+        _ADK_NOTED.add((state, setting))
     path = os.environ.get(_TOOL_TRACE)
     if not path:
         return
     try:
-        # A module name and a fixed state hold nothing JSON escapes, so the hook needs no `json`.
+        # A module name, a fixed state and a setting's name hold nothing JSON escapes, so the hook needs no `json`.
+        named = f', "setting": "{setting}"' if setting else ""
         with open(path + _OBSERVING, "a", encoding="utf-8") as handle:
-            handle.write('{"framework": "%s", "state": "%s"}\n' % (framework, state))
+            handle.write(f'{{"framework": "{framework}", "state": "{state}"{named}}}\n')
     except Exception:
         pass
 
@@ -710,11 +722,14 @@ def _patch_tracer(module, path, tool_trace) -> None:
     if getattr(original, _PATCHED, False):
         return
 
+    global _TOOL_SPANS
     call_file = _CallFile(path) if path else None
     tools = None
     if tool_trace:
         try:
             tools = _events()._ToolSpans(tool_trace)
+            tools.dropped = _adk_content_dropped
+            _TOOL_SPANS = tools
         except ImportError:
             # The call stamp still lands; only the tool trace goes unwritten.
             _write("failed")
@@ -736,6 +751,75 @@ def _patch_tracer(module, path, tool_trace) -> None:
     setattr(wrapper, _PATCHED, True)
     cls.start_span = wrapper
     _write("applied")
+
+
+# The tool trace's span writer, once the tracer is patched: where ADK's tool content is held until its span's line.
+_TOOL_SPANS = None
+# The instrumentor states under which the hook takes ADK's tool content.
+_ADK_TAKING = ("on", "process_own")
+
+
+def _adk_calls():
+    """The module beside this one that reads what ADK hands its telemetry."""
+    name = "google_adk_tool_calls"
+    return importlib.import_module(f"{__package__}.{name}" if __package__ else name)
+
+
+def _adk_content_dropped() -> None:
+    _observing(_ADK_TOOL_CALLS, "no_line")
+
+
+def _patch_adk_tool_calls(module) -> None:
+    """Take each tool call's arguments and answer where ADK hands them to its own telemetry, for the call's span line
+    in the tool trace only; ADK's function runs as it would, and its spans are left as they are."""
+    original = getattr(module, "trace_tool_call", None)
+    if getattr(original, _PATCHED, False):
+        return
+    try:
+        calls = _adk_calls()
+        signature = inspect.signature(original) if calls.binds(original) else None
+    except Exception:  # noqa: BLE001 - a module beside the hook that cannot be read turns nothing on
+        signature = None
+    if signature is None:
+        _observing(_ADK_TOOL_CALLS, "not_on")
+        return
+
+    @functools.wraps(original)
+    def trace_tool_call(*args, **kwargs):
+        try:
+            _take_adk_call(calls, signature.bind(*args, **kwargs).arguments)
+        except Exception:  # noqa: BLE001, S110 - taking a call's content never costs the customer's call
+            pass
+        return original(*args, **kwargs)
+
+    setattr(trace_tool_call, _PATCHED, True)
+    module.trace_tool_call = trace_tool_call
+
+
+def _take_adk_call(calls, given) -> None:
+    spans = _TOOL_SPANS
+    # Only while the kit's tracing for ADK is on, or the process's own; read at each call, as either can change.
+    if spans is None or _STATES.get("google.adk") not in _ADK_TAKING:
+        return
+    # ADK imports OpenTelemetry itself before it hands a call over.
+    from opentelemetry.trace import get_current_span
+
+    span = given.get("span") or get_current_span()
+    _observing(_ADK_TOOL_CALLS, "on")
+    if not span.is_recording():
+        # No line is written for a span that does not record, so its content has nowhere to go.
+        _observing(_ADK_TOOL_CALLS, "no_line")
+        return
+    said_no = calls.customer_said_no(os.environ, given.get("invocation_context"))
+    taken = calls.handed(given.get("args"), given.get("function_response_event"))
+    kept = {}
+    for direction, key in (("arguments", "arguments"), ("result", "output")):
+        if said_no[direction]:
+            _observing(_ADK_TOOL_CALLS, "hidden", said_no[direction])
+        elif key in taken:
+            kept[key] = taken[key]
+    if kept and not spans.hold(span.get_span_context().span_id, kept):
+        _observing(_ADK_TOOL_CALLS, "no_line")
 
 
 def _report_chained_failure(err: Exception) -> None:
@@ -838,6 +922,7 @@ def install() -> None:
             _PATCHES["autogen_core.tools"] = functools.partial(
                 _patch_autogen_tools, path=tool_trace
             )
+            _PATCHES["google.adk.telemetry.tracing"] = _patch_adk_tool_calls
         if os.environ.get(_MEASURE):
             _measure().register(_PATCHES, _write, pairs)
         if not _PATCHES:

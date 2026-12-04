@@ -216,6 +216,20 @@ def _scope(span) -> dict:
     return {"scope": name[:256]} if isinstance(name, str) and name else {}
 
 
+# Where a direction of a tool span's line was filled from, when not from the span: the one value it can take.
+HANDOVER = "google_adk_handover"
+
+
+def _fill(record, held) -> None:
+    """Put content held for this span in a direction its line has none of and does not mark as left out."""
+    for key, flag in (("arguments", "input_omitted"), ("output", "output_omitted")):
+        value = held.get(key)
+        if value is None or record.get(key) or record.get(flag):
+            continue
+        _bounded(record, key, value, flag)
+        record[key + "_from"] = HANDOVER
+
+
 def _payload(record, key, span, keys, flag) -> None:
     """Put a tool span's arguments or result in the record, as the tool itself was given or gave them."""
     value = _first(span.attributes or {}, keys) or ""
@@ -346,8 +360,26 @@ class _ToolSpans:
         self._nested_spans = set()
         self._appended = False
         self._lost_marked = False
+        # Content handed over for a live span, until its line is written; and who is told when some is let go unwritten.
+        self._held = {}
+        self.dropped = None
         # Spans start and end on the process's own threads.
         self._lock = threading.RLock()
+
+    def hold(self, span_id, content) -> bool:
+        """Keep ``content`` for the line of the live span ``span_id``; False when no line is coming for it here."""
+        with self._lock:
+            if span_id not in self._live:
+                return False
+            self._held[span_id] = content
+            return True
+
+    def _let_go(self, span_id) -> None:
+        if self._held.pop(span_id, None) is not None and self.dropped is not None:
+            try:
+                self.dropped()
+            except Exception:  # noqa: BLE001, S110 - a note that cannot be written never stops the span's end
+                pass
 
     def started(self, span) -> None:
         context = span.get_span_context()
@@ -358,6 +390,7 @@ class _ToolSpans:
                 # reads as closed, so what ran under it is unknown rather than the top of the app's work.
                 evicted = next(iter(self._live))
                 self._live.pop(evicted)
+                self._let_go(evicted)
                 self._closed[evicted] = None
                 self._nested_spans.discard(evicted)
             self._live[context.span_id] = (
@@ -863,6 +896,8 @@ class _ToolSpans:
             self._jobs.discard(span_id)
             self._nested_spans.discard(span_id)
             self._live.pop(span_id, None)
+            # Content its line did not take: the span wrote no line.
+            self._let_go(span_id)
 
     def _forget_cleared_call(self) -> None:
         """Forget an earlier call's launches once the harness removes the trace, as it does between calls."""
@@ -972,6 +1007,9 @@ class _ToolSpans:
         self._nested(record, span, span_id)
         _payload(record, "arguments", span, _TOOL_ARGUMENT_KEYS, "input_omitted")
         _payload(record, "output", span, _TOOL_RESULT_KEYS, "output_omitted")
+        held = self._held.pop(span_id, None)
+        if held:
+            _fill(record, held)
         worker = (
             _graph_worker(attributes)
             or _first(attributes, ("gen_ai.agent.name",))
