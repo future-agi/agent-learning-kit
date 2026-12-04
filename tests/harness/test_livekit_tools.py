@@ -306,3 +306,137 @@ def test_the_arguments_the_model_gets_wrong_are_still_its_own_mistake(episode):
     for wrong in (misnamed, out_of_range):
         assert (wrong.ok, wrong.refused) == (False, True) and wrong.error.startswith("invalid_input: ")
     assert coerced.ok and coerced.result == "S-tue-0,S-tue-1"
+
+
+# -- an agent built in its entrypoint: the builder's factory does what the entrypoint does, once per episode ---------
+
+_INTAKE_AGENT = '''
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+from lk_fake import Agent, RunContext, function_tool
+
+
+@dataclass
+class IntakeState:
+    session_id: str
+    asked: int = 0
+
+
+class ToolsClient:
+    """Pickles: it holds only where its service is."""
+
+    def __init__(self, log: str) -> None:
+        self.log = log
+
+    async def call(self, endpoint: str, **payload) -> dict:
+        with open(self.log, "a") as written:
+            written.write(endpoint + "\\n")
+        with open(self.log) as read:
+            return {"session_id": f"ses-{sum(1 for _ in read)}"}
+
+
+class IntakeAgent(Agent):
+    def __init__(self, state: IntakeState, client: ToolsClient, context: dict) -> None:
+        self.state, self.client, self.context = state, client, context
+        super().__init__(instructions="intake for " + context["company"])
+
+    @function_tool()
+    async def get_next_question(self) -> dict:
+        self.state.asked += 1
+        return {"session_id": self.state.session_id, "asked": self.state.asked}
+
+
+@dataclass
+class Calendar:
+    booked: list = field(default_factory=list)
+
+
+@dataclass
+class Userdata:
+    cal: Calendar
+
+
+class FrontDesk(Agent):
+    def __init__(self, *, timezone: str) -> None:
+        self.timezone = timezone
+        super().__init__(instructions="desk")
+
+    @function_tool
+    async def book(self, ctx: RunContext[Userdata], slot: str) -> str:
+        ctx.userdata.cal.booked.append(slot)
+        return f"{slot} {self.timezone} {len(ctx.userdata.cal.booked)}"
+'''
+
+
+def _entrypoint_handlers(log: Path) -> dict[str, str]:
+    """Sealed handlers as `tools._binding` writes them for a factory that sets the agent up as its entrypoint does."""
+    from fi.alk.harness.world.tools import _binding
+
+    intake = (
+        "from intake_agent import IntakeState, ToolsClient\n"
+        f"client = ToolsClient({str(log)!r})\n"
+        'started = await client.call("start_call", lead_id="L-1")\n'
+        'return IntakeAgent(IntakeState(session_id=started["session_id"]), client, {"company": "Alderway"})'
+    )
+    desk = (
+        "from intake_agent import Calendar, Userdata\n"
+        'return FrontDesk(timezone="UTC"), Userdata(cal=Calendar())'
+    )
+    return {
+        "get_next_question": _binding(
+            module="intake_agent", called="IntakeAgent.get_next_question", style="method", first_arg="", factory=intake
+        ),
+        "book": _binding(module="intake_agent", called="FrontDesk.book", style="method", first_arg="", factory=desk),
+    }
+
+
+@pytest.fixture
+def entrypoint_episode(tmp_path: Path):
+    folder = tmp_path / "agent"
+    folder.mkdir()
+    (folder / "lk_fake.py").write_text(_LK_FAKE)
+    (folder / "intake_agent.py").write_text(_INTAKE_AGENT)
+    log = tmp_path / "tools-api.log"
+    handlers = _entrypoint_handlers(log)
+    children = []
+
+    def open_episode() -> ChildWorld:
+        child = start_handler_child(source=folder, work_directory=tmp_path / f"work{len(children)}", world_index=0)
+        children.append(child)
+        return ChildWorld(
+            store=_Store(),
+            channel=HandlerChannel(child.sock),
+            tools=[{"name": name} for name in handlers],
+            handlers=handlers,
+            refusal_signature="",
+        )
+
+    yield open_episode, log
+    for child in children:
+        child.close()
+
+
+def test_a_factory_sets_the_agent_up_once_per_episode_and_its_tools_carry_the_ids_it_made(entrypoint_episode):
+    open_episode, log = entrypoint_episode
+    world = open_episode()
+    calls = [world.call("get_next_question", {}) for _ in range(3)]
+
+    assert all(call.ok for call in calls), [call.error for call in calls]
+    # The session the factory started is the one every call's tool used, its state kept between calls.
+    assert [call.result for call in calls] == [{"session_id": "ses-1", "asked": n} for n in (1, 2, 3)]
+    assert log.read_text().splitlines() == ["start_call"]
+
+    again = open_episode().call("get_next_question", {})
+    assert again.ok and again.result == {"session_id": "ses-2", "asked": 1}
+    assert log.read_text().splitlines() == ["start_call", "start_call"]
+
+
+def test_a_factory_can_give_the_userdata_the_entrypoint_hands_its_session(entrypoint_episode):
+    open_episode, _ = entrypoint_episode
+    world = open_episode()
+    first, second = world.call("book", {"slot": "mon-9"}), world.call("book", {"slot": "tue-2"})
+
+    assert first.ok and first.result == "mon-9 UTC 1", first.error
+    assert second.ok and second.result == "tue-2 UTC 2"

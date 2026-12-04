@@ -16,12 +16,14 @@ Three habits throughout, for the same reason:
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import hashlib
 import json
 import logging
 import re
 import sqlite3
+import textwrap
 from collections.abc import Callable
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -359,6 +361,17 @@ def _stores_here(source_root: str, folder: str = "") -> str:
     )
 
 
+def _setup_factory(factory: str) -> bool:
+    """Whether a construct entry's factory is steps ending in `return`, not one expression."""
+    if not factory.strip():
+        return False
+    try:
+        ast.parse(factory.strip(), mode="eval")
+    except SyntaxError:
+        return True
+    return "await" in factory
+
+
 def _binding(
     *, module: str, called: str, style: str, first_arg: str, factory: str
 ) -> str:
@@ -378,8 +391,20 @@ def _binding(
     # settled here rather than by the caller so that a handler stays synchronous, which is what
     # every other part of the world already assumes.
     if style == "method":
-        built = factory or f"{root}()"
         attr = called.split(".", 1)[1] if "." in called else "__call__"
+        if _setup_factory(factory):
+            # Steps an agent's entrypoint takes before its session starts (start a session with its tools service,
+            # build its state), run once per episode by `agent_instance`; the body may await.
+            return (
+                f"{reach}\n"
+                "from fi.alk.harness.world.runtime import agent_instance, call_agent_tool, settled\n\n"
+                "async def _factory():\n"
+                f"{textwrap.indent(factory.strip(), '    ')}\n\n"
+                "def handle(args, db):\n"
+                f"    instance = agent_instance({root}, _factory)\n"
+                f"    return settled(call_agent_tool(instance.{attr}, args, db, state={state}))\n"
+            )
+        built = factory or f"{root}()"
         return (
             f"{reach}\n"
             "from fi.alk.harness.world.runtime import call_agent_tool, settled\n\n"
