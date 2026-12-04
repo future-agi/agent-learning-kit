@@ -543,9 +543,9 @@ def test_a_refused_page_is_kept_whole_and_a_page_s_refused_requests_are_counted(
     assert "http://www.example.com/deals" in [
         one["url"] for one in body["blocked_navigations"]
     ]
-    assert "tracker.example.net" in [
-        one["host"] for one in body["blocked_page_requests"]
-    ]
+    assert any(
+        one["host"] == "tracker.example.net" for one in body["blocked_page_requests"]
+    )
     assert not any(
         one["url"].startswith("http://tracker.") for one in body["blocked_navigations"]
     )
