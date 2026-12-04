@@ -61,9 +61,7 @@ def read_splits(root: Path) -> tuple[str, dict[str, str]] | None:
             f'{SPLITS} must be {{"rule": ..., "splits": {{...}}}}',
         )
     splits = raw["splits"]
-    if bad := sorted(
-        key for key, value in splits.items() if value not in (TRAIN, TEST)
-    ):
+    if bad := sorted(key for key, value in splits.items() if value not in (TRAIN, TEST)):
         raise ReleaseError(
             "suite_splits_invalid", f"{SPLITS}: not train or test: {', '.join(bad)}"
         )
@@ -81,9 +79,7 @@ def _tasks(root: Path, loaded: Sequence[tuple[SuiteScenario, Scenario]]) -> list
         if not catalogue or catalogue.intersection(scenario.sub_goals)
     ]
     if empty := [t for t in tasks if not t.key.strip()]:
-        raise ReleaseError(
-            "suite_scenario_key_empty", f"{len(empty)} blank scenario key(s)"
-        )
+        raise ReleaseError("suite_scenario_key_empty", f"{len(empty)} blank scenario key(s)")
     return tasks
 
 
@@ -106,9 +102,7 @@ def sealed_splits(
     """
     if parent_root is not None:
         carried = (
-            (parent_root / SPLITS).read_bytes()
-            if (parent_root / SPLITS).is_file()
-            else None
+            (parent_root / SPLITS).read_bytes() if (parent_root / SPLITS).is_file() else None
         )
         if (root / SPLITS).is_file() and (root / SPLITS).read_bytes() != carried:
             raise ReleaseError(
@@ -137,9 +131,7 @@ def sealed_splits(
             f"{SPLITS} was decided by rule {rule!r}; this kit applies {RULE!r} and "
             "will not re-decide a split",
         )
-    return dump_splits(
-        {**assigned, **plan(_tasks(root, loaded), assigned, seed=name).splits}
-    )
+    return dump_splits({**assigned, **plan(_tasks(root, loaded), assigned, seed=name).splits})
 
 
 def split_suite(suite_root: str | Path) -> dict[str, str]:
@@ -160,9 +152,7 @@ def split_suite(suite_root: str | Path) -> dict[str, str]:
             "suite_splits_unknown",
             f"a suite sealed before {SPLITS} declares no split; it is decided only at seal time",
         )
-    loaded = [
-        (entry, read_folder(root, Path(entry.path).name)) for entry in release.scenarios
-    ]
+    loaded = [(entry, read_folder(root, Path(entry.path).name)) for entry in release.scenarios]
     tasks = _tasks(root, loaded)
     scored = {task.key for task in tasks}
     return {key: value for key, value in declared[1].items() if key in scored}

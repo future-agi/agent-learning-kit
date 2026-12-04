@@ -163,9 +163,7 @@ def publish(
         "schema_version": SCHEMA,
         "alk_version": version,
         "alk_source_revision": revision,
-        "environments": [
-            seal(world, out, postgres_dsn=postgres_dsn) for world in worlds
-        ],
+        "environments": [seal(world, out, postgres_dsn=postgres_dsn) for world in worlds],
     }
     (out / MANIFEST).write_text(
         json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
@@ -202,10 +200,11 @@ def main(argv: list[str] | None = None) -> int:
         try:
             for world in worlds:
                 print(write_splits(world))
+        except (ValueError, TypeError) as exc:
+            print(json.dumps({"error": "suite_splits_invalid", "detail": str(exc)}), file=sys.stderr)
+            return 1
         except ReleaseError as exc:
-            print(
-                json.dumps({"error": exc.code, "detail": exc.detail}), file=sys.stderr
-            )
+            print(json.dumps({"error": exc.code, "detail": exc.detail}), file=sys.stderr)
             return 1
         return 0
     if args.out is None:
@@ -221,11 +220,7 @@ def main(argv: list[str] | None = None) -> int:
     except ReleaseError as exc:
         print(json.dumps({"error": exc.code, "detail": exc.detail}), file=sys.stderr)
         return 1
-    print(
-        json.dumps(
-            {world["name"]: world["sha256"] for world in manifest["environments"]}
-        )
-    )
+    print(json.dumps({world["name"]: world["sha256"] for world in manifest["environments"]}))
     return 0
 
 

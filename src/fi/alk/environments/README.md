@@ -115,3 +115,14 @@ locking change must be deployed before that pin: installation then runs
 and publishes the lock. It does not generate a different split for each customer.
 Unchanged workspace adoptions inherit this baseline; customized copies use the
 workspace locking flow and cannot claim the official benchmark unchanged.
+
+Scenario renames retire the old key and give the new key a fresh assignment; that can
+move the renamed case from Test to Train. Preserve the key when its identity is unchanged.
+A ready-world rename is a new publication series: explicitly retire the old name in
+`retired_ready_worlds.json` with a reviewed reason, and retain its `suite/splits.json`
+unchanged. Retired names cannot be reused. Base comparison checks the entire catalogue,
+even with `--world`, and refuses missing worlds or removed assignment history.
+
+Release gate: **hold the generated platform pin PR until platform PR #5475 is deployed**.
+State that dependency in the pin PR and verify deployment before merging the pin;
+merging this SDK PR alone does not authorize the pin update.

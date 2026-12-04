@@ -153,3 +153,133 @@ def test_every_published_world_has_a_valid_source_map(world):
     document = splits.check(root, f"{world}_base")
     assert len(document["splits"]) == len(splits.task_list(root))
     assert set(document["splits"].values()) == {"train", "test"}
+
+
+def _git_catalogue(tmp_path):
+    import subprocess
+
+    repo = tmp_path / "repo"
+    root = repo / "src/fi/alk/environments"
+    suite = root / "retail/suite"
+    suite.mkdir(parents=True)
+    (root / "ready.py").write_text('READY_ENVIRONMENTS = ("retail",)\n')
+    document = {
+        "schema_version": splits.SCHEMA,
+        "rule": splits.RULE,
+        "suite": "retail_base",
+        "assignments": {"old": "test"},
+        "splits": {"old": "test"},
+    }
+    (suite / "splits.json").write_text(json.dumps(document))
+    for cmd in [
+        ["git", "init", "-q"],
+        ["git", "add", "."],
+        [
+            "git",
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.test",
+            "commit",
+            "-qm",
+            "base",
+        ],
+    ]:
+        subprocess.run(cmd, cwd=repo, check=True, capture_output=True)
+    return repo, root
+
+
+@pytest.mark.parametrize("worlds", [(), ("retail_v2",)])
+def test_base_check_refuses_removed_or_renamed_worlds(tmp_path, worlds):
+    repo, root = _git_catalogue(tmp_path)
+    with pytest.raises(ValueError, match="without explicit retirement"):
+        splits.check_base(repo, root, "HEAD", worlds)
+
+
+def test_explicit_retirement_keeps_ledger_and_cannot_reuse_name(tmp_path):
+    repo, root = _git_catalogue(tmp_path)
+    (root / "retired_ready_worlds.json").write_text(
+        '{"retail": "Replaced by a separately reviewed benchmark"}'
+    )
+    splits.check_base(repo, root, "HEAD", ())
+    with pytest.raises(ValueError, match="cannot be reused"):
+        splits.check_base(repo, root, "HEAD", ("retail",))
+    (root / "retail/suite/splits.json").unlink()
+    with pytest.raises(ValueError, match="Retain"):
+        splits.check_base(repo, root, "HEAD", ())
+
+
+def test_base_check_catches_changes_outside_selected_world(tmp_path):
+    repo, root = _git_catalogue(tmp_path)
+    file = root / "retail/suite/splits.json"
+    data = json.loads(file.read_text())
+    data["assignments"]["old"] = data["splits"]["old"] = "train"
+    file.write_text(json.dumps(data))
+    with pytest.raises(ValueError, match="cannot be removed or changed"):
+        splits.check_base(repo, root, "HEAD", ("retail", "new_world"))
+
+
+def test_explicit_empty_base_ref_is_an_error():
+    with pytest.raises(SystemExit) as error:
+        splits.main(["--base-ref", ""])
+    assert error.value.code == 2
+
+
+def test_ledger_uses_the_sealers_scorable_tasks(tmp_path):
+    import shutil
+    from fi.alk.environments import retail
+
+    source = Path(retail.__file__).parent / "suite"
+    suite = tmp_path / "suite"
+    shutil.copytree(source, suite)
+    old = splits.check(suite, "retail_base")
+    path = next((suite / "scenarios").glob("*/scenario.json"))
+    scenario = json.loads(path.read_text())
+    key = scenario["scenario_key"]
+    scenario["sub_goals"] = ["not-in-the-catalogue"]
+    path.write_text(json.dumps(scenario))
+    updated = splits.prepare(suite, "retail_base", old)
+    assert key not in updated["splits"]
+    assert updated["assignments"][key] == old["assignments"][key]
+    assert len(updated["splits"]) == len(old["splits"]) - 1
+
+
+def test_write_splits_reports_bad_documents_as_json(monkeypatch, capsys):
+    from fi.alk.environments import ready
+
+    def fail(_world):
+        raise ValueError("broken ledger")
+
+    monkeypatch.setattr(ready, "write_splits", fail)
+    assert ready.main(["--write-splits", "--world", "retail"]) == 1
+    assert json.loads(capsys.readouterr().err) == {
+        "error": "suite_splits_invalid",
+        "detail": "broken ledger",
+    }
+
+
+def test_a_retirement_record_cannot_disappear_in_a_later_revision(tmp_path):
+    import subprocess
+
+    repo, root = _git_catalogue(tmp_path)
+    (root / "ready.py").write_text("READY_ENVIRONMENTS = ()\n")
+    retired = root / "retired_ready_worlds.json"
+    retired.write_text('{"retail": "Retired benchmark"}')
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(
+        [
+            "git",
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.test",
+            "commit",
+            "-qm",
+            "retire",
+        ],
+        cwd=repo,
+        check=True,
+    )
+    retired.write_text("{}")
+    with pytest.raises(ValueError, match="must remain recorded"):
+        splits.check_base(repo, root, "HEAD", ())
