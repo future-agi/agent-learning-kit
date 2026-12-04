@@ -1,0 +1,136 @@
+[
+  {
+    "name": "taskly_list_todos",
+    "description": "List Taskly lists, users, and todo items with optional filters for list, status, search query, or items due today.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "list": {
+          "type": "string",
+          "description": "Optional list name (e.g. 'Work') or list ID (e.g. 'list-work')."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["open", "done"],
+          "description": "Optional status filter."
+        },
+        "query": {
+          "type": "string",
+          "description": "Optional case-insensitive substring matched against todo title and notes."
+        },
+        "due_today": {
+          "type": "boolean",
+          "description": "When true, return only todos with due_date equal to 'today'."
+        }
+      },
+      "additionalProperties": false
+    },
+    "mutates_state": false
+  },
+  {
+    "name": "taskly_add_todo",
+    "description": "Create a new open todo item in an existing Taskly list.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "title": {
+          "type": "string",
+          "description": "Short title for the new todo item."
+        },
+        "list": {
+          "type": "string",
+          "description": "Target list name (e.g. 'Work') or list ID (e.g. 'list-work')."
+        },
+        "due_date": {
+          "type": "string",
+          "description": "Due bucket or date label (e.g. 'today', 'upcoming'). Defaults to 'upcoming'."
+        },
+        "priority": {
+          "type": "string",
+          "enum": ["low", "medium", "high"],
+          "description": "Priority level. Defaults to 'medium'."
+        },
+        "notes": {
+          "type": "string",
+          "description": "Optional notes for the todo item."
+        }
+      },
+      "required": ["title", "list"],
+      "additionalProperties": false
+    },
+    "mutates_state": true
+  },
+  {
+    "name": "taskly_set_status",
+    "description": "Update an existing todo item's status to 'open' or 'done'.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "todo_id": {
+          "type": "string",
+          "description": "ID of the todo item (e.g. 't-002')."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["open", "done"],
+          "description": "New status for the todo item."
+        }
+      },
+      "required": ["todo_id", "status"],
+      "additionalProperties": false
+    },
+    "mutates_state": true
+  },
+  {
+    "name": "taskly_delete_todo",
+    "description": "Delete an open todo item by ID. Completed ('done') todos cannot be deleted and are refused.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "todo_id": {
+          "type": "string",
+          "description": "ID of the open todo item to delete."
+        }
+      },
+      "required": ["todo_id"],
+      "additionalProperties": false
+    },
+    "mutates_state": true
+  },
+  {
+    "name": "taskly_clear_completed",
+    "description": "Remove all completed ('done') todo items from a single named Taskly list, leaving open items and other lists intact.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "list": {
+          "type": "string",
+          "description": "Target list name (e.g. 'Work') or list ID (e.g. 'list-work')."
+        }
+      },
+      "required": ["list"],
+      "additionalProperties": false
+    },
+    "mutates_state": true
+  },
+  {
+    "name": "taskly_create_list",
+    "description": "Create a new Taskly list with a unique name.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Unique display name for the new list."
+        },
+        "color": {
+          "type": "string",
+          "description": "Optional hex color string (defaults to '#4f46e5')."
+        }
+      },
+      "required": ["name"],
+      "additionalProperties": false
+    },
+    "mutates_state": true
+  }
+]
