@@ -6103,6 +6103,47 @@ def test_environment_backed_provider_is_created_exposed_and_destroyed(
     assert lifecycle_calls == ["provision", "destroy"]
 
 
+def test_without_provider_targets_a_provider_backed_world_starts_with_no_provider_lifecycle(
+    tmp_path: Path,
+) -> None:
+    """Path A: the trainer is the agent, so no provider target is created, nor a public URL asked for, nor one destroyed."""
+    lifecycle: list[list[str]] = []
+
+    def lifecycle_run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess:
+        if "provider.py" in argv:
+            lifecycle.append(argv)
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    manifest = _manifest(
+        lambda body: {
+            **body,
+            "metadata": {
+                "provider_lifecycle": {
+                    "type": "vapi",
+                    "scope": "world",
+                    "process": "agent",
+                    "public_capability": "tools",
+                    "provision": {"command": ["python", "provider.py", "provision"]},
+                    "destroy": {"command": ["python", "provider.py", "destroy"]},
+                    "required_secrets": ["VAPI_API_KEY"],
+                }
+            },
+        }
+    )
+    source, bundle_dir = _provision_dirs(tmp_path)
+    (source / "provider.py").write_text("# lifecycle", encoding="utf-8")
+    provider = _sql_spy_provider(secrets_path=tmp_path / "secrets.json", sync_run=lifecycle_run, provider_targets=False)
+
+    runtimes = asyncio.run(
+        provider.provision(
+            manifest, source=source, bundle_dir=bundle_dir, work_directory=tmp_path, instances=1, require_declared_user=False
+        )
+    )
+    assert runtimes[0].state is pr.RuntimeState.READY and "provider_target_id" not in runtimes[0].metadata
+    asyncio.run(provider.close(work_directory=tmp_path))
+    assert lifecycle == []
+
+
 def _vapi_receipt(context: dict[str, Any]) -> str:
     return json.dumps(
         {
@@ -12513,6 +12554,45 @@ def test_a_span_source_note_from_an_earlier_start_is_removed_before_the_process_
 
     assert captured["env"]["HARNESS_TOOL_TRACE"] + ".observing" == str(stale)
     assert not stale.exists()
+
+
+def test_a_path_b_world_points_only_its_agent_at_the_relay_and_no_process_gets_the_trainers_key(
+    tmp_path: Path,
+) -> None:
+    """RL path B: the agent's model settings name its world's relay and a local token, over the agent's own; the
+    world's other processes are untouched, and the trainer's key reaches none of them."""
+    manifest = _manifest(lambda body: {**body, "readiness": []})
+    plan = pr.plan_ports(manifest, instances=1)
+    for name in ("tools-api", "agent"):
+        pr.build_tree_dir(tmp_path, name).mkdir(parents=True)
+    envs: dict[str, dict[str, str]] = {}
+
+    def fake_runner(argv, *, cwd, env, log_path, user=None, group=None):
+        envs[argv[0]] = dict(env)
+        return FakeHandle()
+
+    context = pr.SpawnContext(
+        work_directory=tmp_path,
+        port_plan=plan,
+        credentials=pr.generate_engine_credentials(manifest, token=lambda: "PW"),
+        secret_values={"OPENAI_API_KEY": "customer-key", "FI_POLICY_API_KEY": "sk-trainer-7d1"},
+        secret_purposes={"OPENAI_API_KEY": "target_provider", "FI_POLICY_API_KEY": "policy_endpoint"},
+        policy_endpoint=("https://trainer.example/v1", "sk-trainer-7d1"),
+        runner=fake_runner,
+        sync_run=lambda argv, **kwargs: subprocess.CompletedProcess(argv, 0),
+    )
+    try:
+        pr.spawn_world(manifest, world_index=0, context=context)
+        relay = context.policy_relays[0]
+    finally:
+        for one in context.policy_relays.values():
+            one.close()
+
+    agent = envs["python3"]
+    assert agent["OPENAI_BASE_URL"] == agent["OPENAI_API_BASE"] == relay.url
+    assert agent["OPENAI_API_KEY"] == relay.environment()["OPENAI_API_KEY"] != "customer-key"
+    assert "OPENAI_BASE_URL" not in envs["node"]
+    assert all("sk-trainer-7d1" not in json.dumps(env) for env in envs.values())
 
 
 def test_the_runner_reads_the_door_mark_where_the_routed_agent_writes_it(

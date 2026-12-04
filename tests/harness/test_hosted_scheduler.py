@@ -5755,6 +5755,156 @@ def test_a_door_failure_leaves_the_trial_unmeasured_unless_the_world_committed_a
     assert receipt.status == "failed"
 
 
+def test_a_path_b_receipt_counts_the_model_calls_the_relay_forwarded_for_its_episode(tmp_path: Path) -> None:
+    """The agent's calls go through its world's relay to the trainer during the scenario; the receipt says how many
+    the relay forwarded for that episode, and a scenario whose agent never called says zero."""
+    import http.client
+    import json
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from fi.alk.harness.policy_relay import EPISODE_HEADER, PolicyRelay
+
+    labels: list[str] = []
+
+    class Trainer(BaseHTTPRequestHandler):
+        def log_message(self, *_args: object) -> None:
+            return
+
+        def do_POST(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
+            self.rfile.read(int(self.headers.get("content-length") or 0))
+            labels.append(self.headers[EPISODE_HEADER])
+            self.send_response(200)
+            self.send_header("content-length", "2")
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+    trainer = ThreadingHTTPServer(("127.0.0.1", 0), Trainer)
+    threading.Thread(target=trainer.serve_forever, daemon=True).start()
+    for index in (0, 1):
+        (tmp_path / "worlds" / f"w{index}").mkdir(parents=True)
+    relays = {
+        index: PolicyRelay(
+            f"http://127.0.0.1:{trainer.server_address[1]}/v1",
+            "sk-trainer",
+            hs.simulation_call_file(tmp_path, index),
+            timeout=5,
+        )
+        for index in (0, 1)
+    }
+
+    class Provisioner(FakeProvisioner):
+        def policy_calls(self, episode: str) -> int:
+            return sum(relay.calls(episode) for relay in relays.values())
+
+    def call_model(relay: PolicyRelay) -> None:
+        environment = relay.environment()
+        port = int(environment["OPENAI_BASE_URL"].split(":")[2].split("/")[0])
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        connection.request(
+            "POST",
+            "/v1/chat/completions",
+            body=json.dumps({"messages": []}),
+            headers={"Authorization": f"Bearer {environment['OPENAI_API_KEY']}"},
+        )
+        assert connection.getresponse().status == 200
+        connection.close()
+
+    class Runner:
+        async def run(self, scenario: FakeScenario, runtime: EnvironmentRuntime) -> hs.CallOutcome:
+            for _ in range({"s1": 3, "s2": 0}[scenario.scenario_key]):
+                await asyncio.to_thread(call_model, relays[runtime.world_index])
+            return _call_outcome(calls=(hs.Call(name="x", arguments={}),))
+
+    async def scenario() -> hs.RunResult:
+        outbound = FakeOutbound()
+        pool = hs.WorldPool(
+            Provisioner(2),
+            bundle=object(),
+            source=tmp_path / "source",
+            bundle_dir=tmp_path / "bundle",
+            work_directory=tmp_path,
+            instances=2,
+            outbound=outbound,
+        )
+        await pool.start()
+        scheduler = hs.HostedScheduler(
+            pool=pool, world_factory=FakeWorldFactory(), call_runner=Runner(), outbound=outbound, job_seed=1
+        )
+        scenarios = [
+            FakeScenario(key, f"id-{key}", sub_goals=[FakeSubGoal("g", lambda w, c: None)], call_execution_id=f"call-{key}")
+            for key in ("s1", "s2")
+        ]
+        return await asyncio.wait_for(scheduler.run(scenarios), timeout=10.0)
+
+    try:
+        result = asyncio.run(scenario())
+    finally:
+        for relay in relays.values():
+            relay.close()
+        trainer.shutdown()
+
+    by_key = {receipt.scenario_key: receipt for receipt in result.receipts}
+    assert (by_key["s1"].call.policy_calls, by_key["s2"].call.policy_calls) == (3, 0)
+    assert labels == ["call-s1"] * 3
+
+
+def test_a_retried_scenario_reports_only_its_last_attempts_model_calls() -> None:
+    made = {"calls": 0}
+
+    class Provisioner(FakeProvisioner):
+        def policy_calls(self, episode: str) -> int:
+            return made["calls"]
+
+    class Runner(FakeCallRunner):
+        async def run(self, scenario, runtime):
+            made["calls"] += 2  # each attempt's agent calls the trainer's model twice
+            return await super().run(scenario, runtime)
+
+    attempts = {"n": 0}
+
+    def check(world: Any, calls: Any) -> None:
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            raise WorldUnavailable("world 0 lost its schema")
+
+    async def scenario() -> hs.RunResult:
+        outbound = FakeOutbound()
+        pool, _ = _pool(2, provisioner=Provisioner(2), outbound=outbound)
+        await pool.start()
+        scheduler = hs.HostedScheduler(
+            pool=pool,
+            world_factory=FakeWorldFactory(),
+            call_runner=Runner({"s1": _call_outcome(calls=(hs.Call(name="x", arguments={}),))}),
+            outbound=outbound,
+            job_seed=1,
+        )
+        scenarios = [FakeScenario("s1", "id-1", sub_goals=[FakeSubGoal("g", check)], call_execution_id="c")]
+        return await asyncio.wait_for(scheduler.run(scenarios), timeout=5.0)
+
+    [receipt] = asyncio.run(scenario()).receipts
+    assert (receipt.scenario_attempt, receipt.call.policy_calls) == (2, 2)
+
+
+def test_a_receipt_off_path_b_carries_no_policy_call_count() -> None:
+    async def scenario() -> hs.RunResult:
+        outbound = FakeOutbound()
+        pool, _ = _pool(1, outbound=outbound)
+        await pool.start()
+        scheduler = hs.HostedScheduler(
+            pool=pool,
+            world_factory=FakeWorldFactory(),
+            call_runner=FakeCallRunner({"s1": _call_outcome(calls=(hs.Call(name="x", arguments={}),))}),
+            outbound=outbound,
+            job_seed=1,
+        )
+        scenarios = [FakeScenario("s1", "id-1", sub_goals=[FakeSubGoal("g", lambda w, c: None)], call_execution_id="c")]
+        return await asyncio.wait_for(scheduler.run(scenarios), timeout=5.0)
+
+    [receipt] = asyncio.run(scenario()).receipts
+    assert receipt.call.policy_calls is None
+
+
 def test_a_call_s_text_rehearsal_mode_is_on_its_summary() -> None:
     rehearsed = hs.HostedScheduler._call_summary(
         replace(_call_outcome(), mode="text_rehearsal")

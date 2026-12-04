@@ -315,8 +315,11 @@ def _rebuild(raised: dict[str, Any]) -> Exception:
     names = [str(name) for name in raised.get("mro") or []]
     message = str(raised.get("message") or "")
     if "ToolError" in names:
+        # An agent's own ToolError is matched by name in process, whatever category it carries: so it is here, without
+        # one. Only the world's own ToolError checks its category.
+        category = raised.get("category") if raised.get("own") else None
         try:
-            refusal = ToolError(message, category=raised.get("category"))
+            refusal = ToolError(message, category=category)
         except ValueError as exc:
             # In process the bad category raised inside the handler: a crash, not a refusal.
             return type("ValueError", (HandlerFault,), {})(str(exc))
