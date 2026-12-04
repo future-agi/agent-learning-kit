@@ -341,13 +341,15 @@ def _entries(contract: Any) -> list[dict[str, Any]]:
 
 def service_actions(contract: Any) -> set[str]:
     """The agent's tools its own tools service runs, as world actions: a service entry's route, `/` read as `.`.
-    A route with a path parameter is left to the world's handler."""
+    A route with a path parameter is left to the world's handler, and so is a fronted method the builder's factory
+    builds: what it sends the route (a session id its entrypoint opened) is the agent's, never the caller's."""
     return {
         world_action(route)
         for entry in _entries(contract)
         if entry.get("mode") == "service"
         and (route := str(entry.get("endpoint") or "").strip("/"))
         and "{" not in route
+        and not str(entry.get("factory") or "").strip()
     }
 
 
