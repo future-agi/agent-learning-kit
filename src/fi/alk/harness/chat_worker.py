@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import json
 import logging
 import os
 import socket
 import sys
+import threading
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
@@ -21,7 +24,17 @@ from .call_runner import ArtifactUploader, CallRunnerContext
 from .chat_call_runner import _check_text_usage, handler_child_for
 from .handler_child import HandlerChannel
 from .hosted_scheduler import USER_CANCELED, CallAborted, CallCancelled, CallOutcome, Scenario, World, call_sealed
-from .isolated_process import IsolatedWorkerError, run_json_worker, run_worker, stop_requested
+from .isolated_process import (
+    CHANNEL_FD_ENV,
+    MAX_CHANNEL_MESSAGE_BYTES,
+    IsolatedWorkerError,
+    encode_message,
+    receive_message,
+    run_json_worker,
+    run_worker,
+    send_message,
+    stop_requested,
+)
 from .outbound import ArtifactKind
 from .privilege import IsolationMode, isolation_mode
 from .process_runtime import EnvironmentRuntime, _allowlisted_ambient_env
@@ -61,6 +74,95 @@ _CHAT_ENV = frozenset(
         "ALK_SIMULATOR_FUNDING",
     }
 )
+
+
+_SCENARIO_TURN_SEND_SECONDS = 5.0
+_CHAT_TURN_IPC_TIMEOUT_SECONDS = 5.0
+
+
+def _scenario_turn_server(
+    scenario_turn: Callable[[Mapping[str, Any]], Awaitable[None]] | None,
+    scenario_key: str,
+    loop: asyncio.AbstractEventLoop,
+) -> Callable[[dict[str, Any]], dict[str, Any]] | None:
+    """Spool per-turn payloads announced by the chat worker onto the parent event loop."""
+    if scenario_turn is None:
+        return None
+
+    def serve(request: dict[str, Any]) -> dict[str, Any]:
+        payload = request.get("payload")
+        if request.get("op") != "scenario_turn" or not isinstance(payload, dict):
+            return {}
+        # Pin scenario_key in the parent so a worker cannot emit turns for another trial.
+        bound_payload = {**payload, "scenario_key": scenario_key}
+        sent = asyncio.run_coroutine_threadsafe(scenario_turn(bound_payload), loop)
+        try:
+            sent.result(timeout=_SCENARIO_TURN_SEND_SECONDS)
+        except Exception as exc:  # noqa: BLE001 - best-effort telemetry, never fails the call
+            sent.cancel()
+            logger.warning(
+                "scenario_turn_not_sent scenario=%s: %s",
+                scenario_key,
+                type(exc).__name__,
+            )
+        return {}
+
+    return serve
+
+
+class _ChatTurnAnnouncer:
+    """Forwards `scenario_turn` payloads from an isolated chat worker to its parent."""
+
+    def __init__(
+        self, fd: int, *, timeout_seconds: float = _CHAT_TURN_IPC_TIMEOUT_SECONDS
+    ) -> None:
+        self._channel = socket.socket(fileno=fd)
+        self._channel.settimeout(timeout_seconds)
+        self._lock = threading.Lock()
+        self._broken = False
+
+    def _send_sync(self, payload: Mapping[str, Any]) -> None:
+        with self._lock:
+            if self._broken:
+                return
+            try:
+                send_message(
+                    self._channel,
+                    encode_message({"op": "scenario_turn", "payload": dict(payload)}),
+                )
+                receive_message(self._channel, limit=MAX_CHANNEL_MESSAGE_BYTES)
+            except Exception as exc:  # noqa: BLE001 - best-effort telemetry, never fails the call
+                self._broken = True
+                logger.warning(
+                    "chat_worker_turn_channel_failed: %s", type(exc).__name__
+                )
+
+    async def __call__(self, payload: Mapping[str, Any]) -> None:
+        if self._broken:
+            return
+        loop = asyncio.get_running_loop()
+        answered: asyncio.Future[None] = loop.create_future()
+
+        def settle() -> None:
+            if not answered.done():
+                answered.set_result(None)
+
+        def run() -> None:
+            try:
+                self._send_sync(payload)
+            finally:
+                with contextlib.suppress(RuntimeError):
+                    loop.call_soon_threadsafe(settle)
+
+        threading.Thread(target=run, name="chat-turn-announcer", daemon=True).start()
+        await answered
+
+    def close(self) -> None:
+        self._broken = True
+        with contextlib.suppress(OSError):
+            self._channel.shutdown(socket.SHUT_RDWR)
+        with contextlib.suppress(OSError):
+            self._channel.close()
 
 
 class IsolatedChatCallRunner:
@@ -125,6 +227,11 @@ class IsolatedChatCallRunner:
             raise
         try:
             handler_fd = handlers.sock.fileno() if handlers is not None else None
+            serve = _scenario_turn_server(
+                context.scenario_turn,
+                scenario.scenario_key,
+                asyncio.get_running_loop(),
+            )
             result = await run_json_worker(
                 "fi.alk.harness.chat_worker",
                 {
@@ -152,6 +259,7 @@ class IsolatedChatCallRunner:
                 work_directory=context.work_directory / "chat-workers",
                 stop_requested=context.stop_requested,
                 pass_fds=(handler_fd,) if handler_fd is not None else (),
+                **({"serve": serve} if serve is not None else {}),
             )
         except IsolatedWorkerError:
             if not context.stop_requested():
@@ -290,6 +398,12 @@ async def main() -> None:
     payload = json.load(sys.stdin)
     collector = _ArtifactCollector()
     usage = _UsageCollector()
+    announcer: _ChatTurnAnnouncer | None = None
+    if channel_fd_raw := os.environ.get(CHANNEL_FD_ENV):
+        try:
+            announcer = _ChatTurnAnnouncer(int(channel_fd_raw))
+        except (ValueError, OSError) as exc:
+            logger.warning("chat_worker_turn_channel_unavailable: %s", type(exc).__name__)
     try:
         isolated = payload.get("process_isolation") == IsolationMode.PER_USER.value
         native = (
@@ -322,6 +436,7 @@ async def main() -> None:
             handler_channel=HandlerChannel(socket.socket(fileno=handler_fd))
             if handler_fd is not None
             else None,
+            scenario_turn=announcer,
         )
         runner_type = {
             "retell_chat": RetellChatCallRunner,
@@ -363,6 +478,9 @@ async def main() -> None:
         result = {"error": USER_CANCELED, "error_code": USER_CANCELED}
     except Exception as exc:  # noqa: BLE001 - return a secret-safe worker failure
         result = {"error": type(exc).__name__}
+    finally:
+        if announcer is not None:
+            announcer.close()
     result["usage"] = usage.records
     fd = os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "w") as stream:

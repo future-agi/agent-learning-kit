@@ -31,7 +31,7 @@ import signal
 import sys
 import time
 import uuid
-from collections.abc import Awaitable, Iterable
+from collections.abc import Awaitable, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -2078,6 +2078,25 @@ class OutboundAdapter:
         if sequence is not None:
             await self._flush_through_sequence(sequence)
 
+    async def scenario_turn(self, payload: Mapping[str, Any]) -> None:
+        """Spool a per-turn `scenario_turn` event for periodic (<= 2 s) batched flush.
+
+        Strictly best-effort: telemetry failures are logged and never abort a running trial.
+        """
+        try:
+            await self.emit_event(
+                type_=ob.OutboundEventType.SCENARIO_TURN,
+                stage=HarnessStage.RUNNING,
+                payload=dict(payload),
+                flush=False,
+            )
+        except Exception as exc:  # noqa: BLE001 - best-effort telemetry, never fails a trial
+            logger.warning(
+                "scenario_turn_not_spooled scenario=%s: %s",
+                payload.get("scenario_key") if isinstance(payload, Mapping) else "",
+                type(exc).__name__,
+            )
+
     async def scenario_retried(
         self, *, scenario_key: str, from_world: int, to_world: int, cause: str = ""
     ) -> None:
@@ -3634,6 +3653,8 @@ async def run_job(
             call_connected=lambda scenario_key, provider_call_id: adapter.call_connected(
                 scenario_key=scenario_key, provider_call_id=provider_call_id
             ),
+            scenario_turn=adapter.scenario_turn,
+            monotonic_clock=deps.monotonic_clock,
         )
         call_runner = deps.build_call_runner(adapter, call_runner_context)
         scheduler = HostedScheduler(

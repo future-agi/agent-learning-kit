@@ -509,6 +509,9 @@ class CallRunnerContext:
     # Under per-user isolation, where the conversation's tool calls run: a handler child's
     # socket. None runs them in this process, as with one fixed user.
     handler_channel: "HandlerChannel | None" = None
+    # Best-effort per-turn live telemetry spooled for <= 2 s periodic flush. None sends nothing.
+    scenario_turn: Callable[[Mapping[str, Any]], Awaitable[None]] | None = None
+    monotonic_clock: Callable[[], float] = time.monotonic
 
 
 # --- pre-dial validation -----------------------------------------------------------------------

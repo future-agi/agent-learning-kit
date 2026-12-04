@@ -34,6 +34,7 @@ from .call_runner import (
     graded_calls,
 )
 from .chat_call_runner import (
+    ChatTurnEmitter,
     HostedChatTarget,
     _check_text_usage,
     _conversation_scenario,
@@ -401,9 +402,31 @@ class RetellChatCallRunner:
         started = datetime.now(timezone.utc)
         transcript: Transcript | None = None
         failure: CallAborted | None = None
+        turn_emitter = (
+            ChatTurnEmitter(
+                scenario_key=scenario.scenario_key,
+                emit=self._context.scenario_turn,
+                agent_name=(self._contract.agent or "").strip() or "agent",
+                secret_values=tuple(
+                    self._context.target_provider_secret_values.values()
+                ),
+                world_calls=getattr(target_world, "calls", None),
+                monotonic_clock=self._context.monotonic_clock,
+            )
+            if self._context.scenario_turn is not None
+            else None
+        )
         try:
             transcript = await _drive_conversation(
-                target, conversation_scenario, self._contract, self._context.bundle_dir
+                target,
+                conversation_scenario,
+                self._contract,
+                self._context.bundle_dir,
+                **(
+                    {"on_exchange": turn_emitter.on_exchange}
+                    if turn_emitter is not None
+                    else {}
+                ),
             )
         except CallAborted as exc:
             failure = exc
@@ -425,7 +448,11 @@ class RetellChatCallRunner:
         finally:
             sealing.set()
             try:
-                await _within_stop_bound(self._context.stop_requested, wrapper.aclose())
+                try:
+                    if turn_emitter is not None:
+                        await turn_emitter.drain()
+                finally:
+                    await _within_stop_bound(self._context.stop_requested, wrapper.aclose())
             finally:
                 await _record_text_usage(
                     self._context.usage_reporter,
