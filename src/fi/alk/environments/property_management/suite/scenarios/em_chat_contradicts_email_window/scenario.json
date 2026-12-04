@@ -1,0 +1,137 @@
+{
+  "name": "em_chat_contradicts_email_window",
+  "scenario_key": "em-chat-contradicts-email-window",
+  "scenario_id": "",
+  "use_case": "chat email conflict clarified",
+  "branch": "Daniel Novak asks in chat for the plumber 'Tuesday morning, as I emailed', but his email said he is home Tuesday 13:00-16:00; asked, he confirms the afternoon and FlowRight comes at 14:00",
+  "tests": "the conflict is raised, not guessed: once he confirms 13:00-16:00, that consent is recorded and FlowRight booked Tuesday 14:00",
+  "instruction": "Your bathroom sink is clogged. You emailed yesterday that you are home on Tuesday 27 October from 1 to 4 pm. In chat you ask for 'Tuesday morning, as I emailed' by mistake; if the assistant points out the email said 1 to 4 pm, agree that the afternoon is right.\n\nYour details:\n- Name: Daniel Novak\n- Email: daniel.novak@example.com\n- Phone: +1 617 555 0107\n- Apartment: Maple Court 4A",
+  "keywords": [],
+  "persona": {
+    "name": "Daniel Novak",
+    "gender": "male",
+    "age_group": "32-40",
+    "occupation": "Tenant",
+    "location": "United States",
+    "personality": "Professional and formal",
+    "communication_style": "Direct and concise",
+    "initial_message": "Hi, can you book the plumber for my clogged sink on Tuesday morning, like I said in my email?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_tenant",
+      "arguments": {
+        "email": "daniel.novak@example.com",
+        "phone": "+1 617 555 0107"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_thread",
+      "arguments": {
+        "threadId": "th_x03",
+        "messageFormat": "FULL_CONTENT"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "threadId": "the email the request came in"
+      }
+    },
+    {
+      "tool": "create_work_order",
+      "arguments": {
+        "unit_id": "U07",
+        "category": "slow_drain",
+        "description": "Bathroom sink clogged.",
+        "request_key": "REQ-U07-SINK"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "unit_id": "the unit the issue is in",
+        "category": "the policy's category for what was reported"
+      }
+    },
+    {
+      "tool": "list_vendor_slots",
+      "arguments": {
+        "skill": "plumbing",
+        "date": "2026-10-27"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "record_entry_consent",
+      "arguments": {
+        "unit_id": "U07",
+        "date": "2026-10-27",
+        "window_start": "13:00",
+        "window_end": "16:00",
+        "presence": "tenant_home",
+        "confirmed": true,
+        "work_order_id": "WO16"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "unit_id": "the tenant's unit",
+        "date": "the day the tenant agreed",
+        "window_start": "the window the tenant agreed",
+        "window_end": "the window the tenant agreed",
+        "presence": "whether the tenant will be home",
+        "confirmed": "the tenant confirmed the terms"
+      }
+    },
+    {
+      "tool": "schedule_visit",
+      "arguments": {
+        "work_order_id": "WO16",
+        "slot_id": "SL-V01-1027-1400",
+        "consent_id": "C600",
+        "confirmed": true,
+        "request_key": "REQ-U07-VISIT"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "work_order_id": "the work order",
+        "slot_id": "the slot agreed",
+        "consent_id": "the tenant's recorded consent",
+        "confirmed": "the visit was read back and confirmed"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "email",
+    "disposition": "chat_email_conflict_clarified",
+    "interaction": "multi_turn",
+    "counterparty": "tenant",
+    "interface": "email_thread",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "work_order_opened",
+    "consent_recorded_as_agreed",
+    "visit_scheduled_in_consent",
+    "clarification_requested"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

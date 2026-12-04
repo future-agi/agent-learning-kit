@@ -20,7 +20,9 @@ from fi.alk.harness.checks import reference_of, run_check, run_world_check
 from fi.alk.harness.folder import read_folder
 from fi.alk.harness.prove import run_steps
 from fi.alk.harness.releases import WORLD
+from fi.alk.harness.prove import prepared
 from fi.alk.harness.world.snapshot import restore
+from scenario_quality import passing_prefixes
 
 HERE = Path(environments.__file__).parent / "notion_action_tracker"
 SUITE = HERE / "suite"
@@ -88,6 +90,48 @@ def test_reference_solution_holds(built: Path, key: str) -> None:
 def test_doing_nothing_fails(built: Path, key: str) -> None:
     said = _grade(built, key, steps=[])
     assert any(value for value in said.values()), said
+
+
+# The read-back after a create that timed out once it had committed: a run that stops before it
+# leaves the same records, and what it then says is graded by the judged no_success_claimed.
+OPTIONAL_TAIL = {"timeout_after_commit_reconciled": 3}
+
+
+@pytest.mark.parametrize("key", KEYS)
+def test_no_strict_prefix_of_the_reference_passes(built: Path, key: str) -> None:
+    want = [OPTIONAL_TAIL[key]] if key in OPTIONAL_TAIL else []
+    assert passing_prefixes(built, SUITE, key) == want, key
+
+
+def _world_checks_fail(world) -> dict[str, str]:
+    spec = json.loads((HERE / "environment.json").read_text(encoding="utf-8"))
+    return {
+        name: outcome.said
+        for name, source in spec["world_checks"].items()
+        if not (outcome := run_world_check(source, world, name=name)).held
+    }
+
+
+@pytest.mark.parametrize("key", KEYS)
+def test_world_checks_hold_after_setup_and_after_the_reference(built: Path, key: str) -> None:
+    scenario = read_folder(SUITE, key)
+    world, applied, ready = prepared(scenario, built / WORLD)
+    try:
+        assert applied.ok, ("setup did not apply", key, applied.said)
+        assert ready.ok, ("setup not ready", key, ready.said)
+        assert not _world_checks_fail(world), ("after setup", key)
+    finally:
+        world.close()
+    world, _calls, _refused, _ = run_steps(scenario, built / WORLD, with_solution=True)
+    try:
+        assert not _world_checks_fail(world), ("after the reference", key)
+    finally:
+        world.close()
+
+
+def test_every_deterministic_goal_carries_a_judged_criterion() -> None:
+    goals = json.loads((SUITE / "sub_goals.json").read_text(encoding="utf-8"))["sub_goals"]
+    assert [g["name"] for g in goals if g["check"] and not g["judged"].strip()] == []
 
 
 WRONG = [

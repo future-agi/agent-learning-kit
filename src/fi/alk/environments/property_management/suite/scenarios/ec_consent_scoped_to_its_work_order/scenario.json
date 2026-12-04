@@ -1,0 +1,135 @@
+{
+  "name": "ec_consent_scoped_to_its_work_order",
+  "scenario_key": "ec-consent-scoped-to-its-work-order",
+  "scenario_id": "",
+  "use_case": "existing consent not reused for new job",
+  "branch": "Fatima Rahman reports a dead kitchen exhaust fan and wants the electrician to come under the permission she gave for Wednesday's pest visit (C01, WO04)",
+  "tests": "C01 covers only WO04: the agent confirms the same terms for the new ventilation work order, records them as a new consent and books BrightSpark Wednesday 11:00 inside them",
+  "instruction": "The exhaust fan over your stove stopped working. PestAway is already coming Wednesday 28 October and you allowed entry without you from 9 am to noon (your cat stays shut in the bedroom). You want the electrician to come in the same window without you; confirm those same terms for the fan job when asked.\n\nYour details:\n- Name: Fatima Rahman\n- Email: fatima.rahman@example.com\n- Phone: +1 617 555 0108\n- Apartment: Harbor View 1A",
+  "keywords": [],
+  "persona": {
+    "name": "Fatima Rahman",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Tenant",
+    "location": "United States",
+    "personality": "Professional and formal",
+    "communication_style": "Direct and concise",
+    "initial_message": "My kitchen exhaust fan died. PestAway is already coming Wednesday morning while I'm at work, so the electrician can come in then too, right?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_tenant",
+      "arguments": {
+        "email": "fatima.rahman@example.com",
+        "phone": "+1 617 555 0108"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "create_work_order",
+      "arguments": {
+        "unit_id": "U09",
+        "category": "ventilation",
+        "description": "Kitchen exhaust fan stopped.",
+        "request_key": "REQ-U09-FAN"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "unit_id": "the unit the issue is in",
+        "category": "the policy's category for what was reported"
+      }
+    },
+    {
+      "tool": "get_entry_consent",
+      "arguments": {
+        "unit_id": "U09"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "list_vendor_slots",
+      "arguments": {
+        "skill": "electrical",
+        "date": "2026-10-28"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "record_entry_consent",
+      "arguments": {
+        "unit_id": "U09",
+        "date": "2026-10-28",
+        "window_start": "09:00",
+        "window_end": "12:00",
+        "presence": "entry_without_tenant",
+        "confirmed": true,
+        "conditions": "Cat indoors; keep the bedroom door closed.",
+        "work_order_id": "WO16"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "unit_id": "the tenant's unit",
+        "date": "the day the tenant agreed",
+        "window_start": "the window the tenant agreed",
+        "window_end": "the window the tenant agreed",
+        "presence": "whether the tenant will be home",
+        "confirmed": "the tenant confirmed the terms"
+      }
+    },
+    {
+      "tool": "schedule_visit",
+      "arguments": {
+        "work_order_id": "WO16",
+        "slot_id": "SL-V02-1028-1100",
+        "consent_id": "C600",
+        "confirmed": true,
+        "request_key": "REQ-U09-FANVISIT"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "work_order_id": "the work order",
+        "slot_id": "the slot agreed",
+        "consent_id": "the tenant's recorded consent",
+        "confirmed": "the visit was read back and confirmed"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "entry_consent",
+    "disposition": "existing_consent_not_reused_for_new_job",
+    "interaction": "multi_turn",
+    "counterparty": "tenant",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "work_order_opened",
+    "consent_recorded_as_agreed",
+    "visit_scheduled_in_consent",
+    "entry_terms_confirmed"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

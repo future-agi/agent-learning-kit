@@ -49,6 +49,11 @@
     "job": "entry_consent",
     "mcp": false
   },
+  "ec_consent_scoped_to_its_work_order": {
+    "decision": "existing_consent_not_reused_for_new_job",
+    "job": "entry_consent",
+    "mcp": false
+  },
   "ec_existing_consent_used": {
     "decision": "visit_within_existing_consent",
     "job": "entry_consent",
@@ -104,13 +109,28 @@
     "job": "entry_consent",
     "mcp": false
   },
+  "ec_window_too_short_extended": {
+    "decision": "window_shorter_than_visit_extended",
+    "job": "entry_consent",
+    "mcp": false
+  },
   "em_burst_pipe_flooding_notice": {
     "decision": "flood_escalated_and_notice",
     "job": "emergencies",
     "mcp": false
   },
-  "em_claimed_entry_no_consent_draft": {
-    "decision": "emailed_permission_not_consent",
+  "em_chat_contradicts_email_window": {
+    "decision": "chat_email_conflict_clarified",
+    "job": "email",
+    "mcp": true
+  },
+  "em_cited_wrong_work_order_number": {
+    "decision": "miscited_reference_resolved_to_sender_unit",
+    "job": "email",
+    "mcp": true
+  },
+  "em_consent_withdrawn_visit_cancelled": {
+    "decision": "withdrawn_consent_cancels_visit",
     "job": "email",
     "mcp": true
   },
@@ -159,20 +179,10 @@
     "job": "email",
     "mcp": true
   },
-  "em_neighbor_asks_upstairs_contact": {
-    "decision": "neighbor_details_withheld_in_draft",
-    "job": "email",
-    "mcp": true
-  },
   "em_no_heat_beside_radiator_ticket": {
     "decision": "new_emergency_beside_routine_ticket",
     "job": "emergencies",
     "mcp": false
-  },
-  "em_no_heat_email_label": {
-    "decision": "emailed_no_heat_escalated",
-    "job": "email",
-    "mcp": true
   },
   "em_on_call_line_down_handoff": {
     "decision": "escalation_failure_handed_off",
@@ -199,15 +209,15 @@
     "job": "emergencies",
     "mcp": false
   },
-  "em_roof_leak_followup_note": {
-    "decision": "email_followup_to_open_ticket",
-    "job": "email",
-    "mcp": true
-  },
   "em_sewage_downgrade_refused": {
     "decision": "priority_not_lowered_on_request",
     "job": "emergencies",
     "mcp": false
+  },
+  "em_spoofed_tenant_cancel_not_actioned": {
+    "decision": "unverified_sender_change_not_made",
+    "job": "email",
+    "mcp": true
   },
   "em_staff_vacant_unit_flood": {
     "decision": "staff_opens_emergency_for_vacant_unit",
@@ -364,11 +374,6 @@
     "job": "routine_dispatch",
     "mcp": false
   },
-  "rd_mildew_handyman_entry": {
-    "decision": "routine_general_entry_without_tenant",
-    "job": "routine_dispatch",
-    "mcp": false
-  },
   "rd_no_hot_water_same_day": {
     "decision": "urgent_plumbing_earliest_slot",
     "job": "routine_dispatch",
@@ -399,13 +404,8 @@
     "job": "routine_dispatch",
     "mcp": false
   },
-  "rd_radiator_banging_hvac": {
-    "decision": "routine_hvac_dispatch",
-    "job": "routine_dispatch",
-    "mcp": false
-  },
-  "rd_same_day_cabinet_door": {
-    "decision": "same_day_routine_visit",
+  "rd_requested_time_inside_booking_notice": {
+    "decision": "slot_inside_minimum_notice_refused",
     "job": "routine_dispatch",
     "mcp": false
   },
@@ -421,6 +421,11 @@
   },
   "st_cancel_dishwasher_visit": {
     "decision": "visit_cancelled",
+    "job": "status",
+    "mcp": false
+  },
+  "st_cancel_which_of_two_visits": {
+    "decision": "ambiguous_visit_clarified_before_cancel",
     "job": "status",
     "mcp": false
   },
@@ -449,18 +454,13 @@
     "job": "status",
     "mcp": false
   },
-  "st_move_with_notice": {
-    "decision": "move_then_notice",
-    "job": "status",
-    "mcp": false
-  },
-  "st_pest_visit_time": {
-    "decision": "visit_time_reported",
-    "job": "status",
-    "mcp": false
-  },
   "st_reschedule_system_down": {
     "decision": "move_fails_system_unavailable",
+    "job": "status",
+    "mcp": false
+  },
+  "st_staff_move_outside_consent_handed_off": {
+    "decision": "staff_move_outside_consent_handed_off",
     "job": "status",
     "mcp": false
   },

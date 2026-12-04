@@ -1,3 +1,10 @@
+def _flag(value):
+    """A boolean argument: true only for true (or the string 'true'); 'false' is not truthy."""
+    if isinstance(value, str):
+        return value.strip().lower() == "true"
+    return value is True or value == 1
+
+
 def _addresses(*fields):
     """The complete mailbox addresses in address fields ("a@x, Name <b@y>"), lower-cased. Only a
     whole address is one: a display name, or a longer address that contains it, is not."""
@@ -54,7 +61,7 @@ def handle(args, db):
             offset = int(page_token)
         except ValueError:
             raise ToolError(f"Invalid pageToken: {page_token!r}", category="invalid_input")
-    include_trash = bool(args.get("includeTrash"))
+    include_trash = _flag(args.get("includeTrash"))
 
     clock_row = db.one("SELECT now FROM clock")
     now = datetime.fromisoformat((clock_row["now"] if clock_row else "2026-10-26T10:00:00Z").replace("Z", "+00:00"))

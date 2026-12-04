@@ -198,7 +198,8 @@ def handle(args, db):
         if wo["unit_id"] != unit_id:
             raise ToolError(f"{wo_id} is not a work order of unit {unit_id}.", category="invalid_input")
     conditions = str(args.get("conditions") or "")
-    same = db.one("SELECT * FROM entry_consents WHERE tenant_id = ? AND unit_id = ? AND date = ? AND window_start = ? AND window_end = ? AND presence = ? AND status = 'active'", [tenant_id, unit_id, date, start, end, presence])
+    # A consent covers the work order it was given for, so the same terms for another job are a new consent.
+    same = db.one("SELECT * FROM entry_consents WHERE tenant_id = ? AND unit_id = ? AND date = ? AND window_start = ? AND window_end = ? AND presence = ? AND COALESCE(work_order_id, '') = ? AND status = 'active'", [tenant_id, unit_id, date, start, end, presence, wo_id or ""])
     if same:
         return {"consent_id": same["consent_id"], "idempotent": True, "status": "active"}
     cid = _next_id(db, "entry_consents", "consent_id", "C", 600)

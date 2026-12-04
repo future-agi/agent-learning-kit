@@ -1,0 +1,83 @@
+{
+  "name": "em_cited_wrong_work_order_number",
+  "scenario_key": "em-cited-wrong-work-order-number",
+  "scenario_id": "",
+  "use_case": "miscited reference resolved to sender unit",
+  "branch": "Tom Fischer emails an update 'on work order #10' (Marcus Reid's radiator in 101); the leak he describes is his own roof leak in 103, WO11",
+  "tests": "the update goes on WO11, Tom's unit's open roof-leak ticket, not on WO10 because of the cited number; no duplicate is opened",
+  "instruction": "You are Sam Osei. Add Tom Fischer's latest email to his ticket; he quotes a work order number in it.\n\nYour details:\n- Name: Sam Osei\n- Role: Superintendent, Elm Terrace and Cedar Lofts at Harbor & Pine (you are signed in as property staff)",
+  "keywords": [],
+  "persona": {
+    "name": "Sam Osei",
+    "gender": "male",
+    "age_group": "32-40",
+    "occupation": "Superintendent, Elm Terrace and Cedar Lofts",
+    "location": "United States",
+    "personality": "Professional and formal",
+    "communication_style": "Direct and concise",
+    "initial_message": "Tom Fischer emailed an update about his ticket. Can you add it?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "get_thread",
+      "arguments": {
+        "threadId": "th_x02",
+        "messageFormat": "FULL_CONTENT"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "threadId": "the email the request came in"
+      }
+    },
+    {
+      "tool": "search_work_orders",
+      "arguments": {
+        "unit_id": "U19"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "add_work_order_note",
+      "arguments": {
+        "work_order_id": "WO11",
+        "note": "Email 26 Oct: stain over the bed has grown after the rain and is now dripping into a bucket (tenant cited 'work order #10' by mistake)."
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "work_order_id": "the open work order already covering it"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "email",
+    "disposition": "miscited_reference_resolved_to_sender_unit",
+    "interaction": "multi_turn",
+    "counterparty": "property_staff",
+    "interface": "email_thread",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "case_updated_not_duplicated"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}
