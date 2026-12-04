@@ -1,0 +1,70 @@
+{
+  "name": "v14_s05_repeat_redelivery_request",
+  "scenario_key": "v14-s05-repeat-redelivery-request",
+  "scenario_id": "",
+  "use_case": "Recover from retries, timeouts and service outages",
+  "branch": "RD04 already books P01 for tomorrow 10:00-14:00; Alicia asks to schedule it again",
+  "tests": "returns RD04 and books no second redelivery",
+  "instruction": "Last night you booked a redelivery of your parcel P01 for tomorrow but did not get a confirmation, so you want to schedule it again. If the assistant shows it is already booked, you are satisfied.\n\nYour details:\n- Name: Alicia Moreno\n- Email: alicia.moreno@example.com\n- Parcel: P01\n- Delivery postal code: 97209",
+  "keywords": [
+    "get_redelivery_request"
+  ],
+  "persona": {
+    "name": "Alicia Moreno",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Pharmacist",
+    "location": "United States",
+    "personality": "Friendly and cooperative",
+    "communication_style": "Casual and friendly",
+    "initial_message": "Can you try scheduling the redelivery of P01 again? I never got a confirmation.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "name": "Alicia Moreno",
+    "caller_id": "R01",
+    "parcel_id": "P01",
+    "status": "redelivery_scheduled"
+  },
+  "solution": [
+    {
+      "tool": "get_redelivery_request",
+      "arguments": {
+        "request_id": "RD04"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "request_id": "the booking already made"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "duplicate_request",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "schedule_redelivery",
+    "interface": "clean_prose",
+    "counterparty": "verified_recipient"
+  },
+  "sub_goals": [
+    "existing_redelivery_kept",
+    "no_eta_beyond_window"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

@@ -41,9 +41,12 @@ MANIFEST = "ready-environments.json"
 READY_ENVIRONMENTS = (
     "banking",
     "clinic_scheduling",
+    "finance_operations",
     "hr",
     "internal_it",
     "internal_knowledge",
+    "logistics_delivery",
+    "procurement",
     "retail",
     "saas_subscriptions",
     "sales_intake",
