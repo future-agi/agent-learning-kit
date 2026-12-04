@@ -863,7 +863,7 @@ def test_an_earlier_line_still_unended_when_a_trial_with_no_call_is_read_fails_i
         cr.collect_file_tool_calls(runtime, strict=True)
 
 
-def test_an_earlier_writer_s_tail_ending_on_a_nested_object_with_a_name_is_no_call(
+def test_an_earlier_writer_s_tail_ending_on_a_nested_object_with_a_name_fails_the_capture(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     trace = tmp_path / "agent-tool-calls.jsonl"
@@ -887,7 +887,26 @@ def test_an_earlier_writer_s_tail_ending_on_a_nested_object_with_a_name_is_no_ca
         lines.write(
             '{"name": "Alice"}'
         )  # the earlier writer dies just past the inner object; this trial calls nothing
-    assert cr.collect_file_tool_calls(runtime, strict=True) == ()
+    # Read alone it is a call this trial did not make; dropped, it could be a call this trial did make (below).
+    with pytest.raises(cr.ToolCaptureFailed):
+        cr.collect_file_tool_calls(runtime, strict=True)
+    assert cr.collect_file_tool_calls(runtime) == ()
+
+
+def test_a_trial_s_own_named_record_unended_after_a_dead_writer_fails_the_capture(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # An agent's own writer that records a call with no arguments and no time, read before its newline is written.
+    trace = tmp_path / "agent-tool-calls.jsonl"
+    runtime = _runtime(metadata={"tool_trace_path": str(trace)})
+    trace.write_text(_agent_call(100.0) + _agent_call(101.0)[:30], encoding="utf-8")
+    _kept(monkeypatch, trace)
+    cr._clear_file_tool_calls(runtime)
+    with trace.open("a", encoding="utf-8") as lines:
+        # Run on from the dead writer's line, as the next write lands; read before its own newline.
+        lines.write(json.dumps({"name": "lookup_account", "output": "ok"}))
+    with pytest.raises(cr.ToolCaptureFailed):
+        cr.collect_file_tool_calls(runtime, strict=True)
 
 
 @pytest.mark.parametrize("marked", [True, False])
@@ -1024,34 +1043,24 @@ def test_a_trace_file_recreated_under_the_same_inode_is_read_whole(
     ]
 
 
+@pytest.mark.parametrize("own", [0, 2])
 def test_a_short_trace_file_whose_earlier_line_ends_while_the_trial_starts_is_read_from_the_mark(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, own: int
 ) -> None:
     # The kept file is shorter than one line: an earlier trial's writer has written the line's start only, and ends it
-    # just after the trial measured the file.
+    # just after the trial measured the file. Its end is the earlier trial's: never a cut record of this trial's, so a
+    # trial that called no tool reads as one, not as a capture that failed.
     trace = tmp_path / "agent-tool-calls.jsonl"
     runtime = _runtime(metadata={"tool_trace_path": str(trace)})
     line = _agent_call(100.0)
     trace.write_text(line[:20], encoding="utf-8")
     _kept(monkeypatch, trace)
-    fstat = os.fstat
-    ended = []
-
-    def then_the_line_ends(fd: int) -> os.stat_result:
-        info = fstat(fd)
-        if not ended:
-            ended.append(True)
-            with trace.open("a", encoding="utf-8") as lines:
-                lines.write(line[20:])
-        return info
-
-    monkeypatch.setattr(cr.os, "fstat", then_the_line_ends)
     cr._clear_file_tool_calls(runtime)
-    monkeypatch.setattr(cr.os, "fstat", fstat)
-    _agent_calls(trace, 2, at=200.0)
+    with trace.open("a", encoding="utf-8") as lines:
+        lines.write(line[20:])
+    _agent_calls(trace, own, at=200.0)
     assert [call.at for call in cr.collect_file_tool_calls(runtime, strict=True)] == [
-        200.0,
-        201.0,
+        200.0 + index for index in range(own)
     ]
 
 
