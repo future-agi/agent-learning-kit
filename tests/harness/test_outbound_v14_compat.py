@@ -1432,3 +1432,211 @@ def test_multi_batch_backlog_with_trailing_v14_drops_advances_watermark_across_b
         assert delivered_sequences == [1, 4]
     finally:
         spool.close()
+
+
+@pytest.mark.parametrize(
+    ("status_code", "expected_exception_type", "expected_calls"),
+    [
+        (401, ob.HostedFencedError, 1),
+        (403, ob.HostedFencedError, 1),
+        (404, ob.HostedChannelFailedError, 3),
+    ],
+)
+def test_events_client_scrubs_listen_url_from_fenced_and_channel_failed_exceptions(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    status_code: int,
+    expected_exception_type: type[Exception],
+    expected_calls: int,
+) -> None:
+    call_count = 0
+
+    class EchoingTerminalStatusTransport:
+        def request(
+            self,
+            method: str,
+            url: str,
+            *,
+            headers: dict[str, str],
+            json_body: dict[str, Any] | None = None,
+            data: bytes | Any | None = None,
+            timeout: float = 30.0,
+        ) -> ob.TransportResponse:
+            nonlocal call_count
+            del method, url, headers, json_body, data, timeout
+            call_count += 1
+            return ob.TransportResponse(
+                status_code=status_code,
+                body={
+                    "error": f"channel_reject_{status_code}:{SECRET_LISTEN_URL}",
+                    "message": f"rejected request containing {SECRET_LISTEN_URL}",
+                    "retryable": False,
+                },
+                headers={},
+            )
+
+    capabilities = entrypoint_tests._capabilities()
+    builder = capabilities.event_builder()
+    spool = ob.OutboundSpool(tmp_path / "spool", "events", sequenced=True)
+    channel_state = ob.ChannelState()
+    try:
+        spool.append(
+            builder(
+                event_id="event_monitor_terminal_status",
+                emitted_at=FIXED_EMITTED_AT,
+                stage=HarnessStage.RUNNING,
+                type=ob.OutboundEventType.CALL_MONITOR,
+                payload=_v14_payload_for(ob.OutboundEventType.CALL_MONITOR),
+            )
+        )
+        client = ob.EventsClient(
+            capabilities,
+            spool,
+            EchoingTerminalStatusTransport(),
+            retry_policy=ob.RetryPolicy(max_attempts=5),
+            sleep=lambda _seconds: None,
+            channel_state=channel_state,
+        )
+
+        with caplog.at_level(logging.DEBUG):
+            with pytest.raises(expected_exception_type) as exc_info:
+                client.flush()
+
+        raised_exc = exc_info.value
+        assert call_count == expected_calls
+        assert raised_exc.__cause__ is None
+        assert isinstance(
+            raised_exc, (ob.HostedFencedError, ob.HostedChannelFailedError)
+        )
+        assert raised_exc.error.status_code == status_code
+        _assert_listen_url_absent_from_text(raised_exc.error.code, "exc.error.code")
+        _assert_listen_url_absent_from_text(
+            raised_exc.error.message, "exc.error.message"
+        )
+        _assert_listen_url_absent_from_text(str(raised_exc), "str(exc)")
+        _assert_listen_url_absent_from_text(repr(raised_exc), "repr(exc)")
+        _assert_listen_url_absent_from_text(caplog.text, "caplog")
+        _assert_listen_url_absent_from_disk(tmp_path)
+
+        if expected_exception_type is ob.HostedFencedError:
+            assert spool.pending_since_watermark() == []
+
+        with pytest.raises(expected_exception_type) as latched_info:
+            client.flush()
+        assert call_count == expected_calls
+        assert latched_info.value is raised_exc
+        _assert_listen_url_absent_from_text(
+            str(latched_info.value), "latched str(exc)"
+        )
+    finally:
+        spool.close()
+
+
+@pytest.mark.parametrize(
+    ("status_code", "expect_fenced", "expected_calls"),
+    [
+        (401, True, 1),
+        (403, True, 1),
+        (404, False, 3),
+    ],
+)
+def test_outbound_adapter_scrubs_listen_url_from_latched_fenced_and_channel_failed_logs(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    status_code: int,
+    expect_fenced: bool,
+    expected_calls: int,
+) -> None:
+    call_count = 0
+
+    class EchoingTerminalStatusTransport:
+        def request(
+            self,
+            method: str,
+            url: str,
+            *,
+            headers: dict[str, str],
+            json_body: dict[str, Any] | None = None,
+            data: bytes | Any | None = None,
+            timeout: float = 30.0,
+        ) -> ob.TransportResponse:
+            nonlocal call_count
+            del method, url, headers, json_body, data, timeout
+            call_count += 1
+            return ob.TransportResponse(
+                status_code=status_code,
+                body={
+                    "error": f"channel_reject_{status_code}:{SECRET_LISTEN_URL}",
+                    "message": f"rejected request containing {SECRET_LISTEN_URL}",
+                    "retryable": False,
+                },
+                headers={},
+            )
+
+    capabilities = entrypoint_tests._capabilities()
+    spool = ob.OutboundSpool(tmp_path / "spool", "events", sequenced=True)
+    transport = EchoingTerminalStatusTransport()
+    channel_state = ob.ChannelState()
+    adapter = he.OutboundAdapter(
+        capabilities=capabilities,
+        events_spool=spool,
+        events_client=ob.EventsClient(
+            capabilities,
+            spool,
+            transport,
+            retry_policy=ob.RetryPolicy(max_attempts=5),
+            sleep=lambda _seconds: None,
+            channel_state=channel_state,
+        ),
+        results_client=ob.ResultsClient(
+            capabilities,
+            transport,
+            retry_policy=ob.RetryPolicy(max_attempts=5),
+            sleep=lambda _seconds: None,
+            channel_state=channel_state,
+        ),
+        artifacts_client=ob.ArtifactsClient(
+            capabilities,
+            transport,
+            retry_policy=ob.RetryPolicy(max_attempts=5),
+            sleep=lambda _seconds: None,
+            channel_state=channel_state,
+        ),
+        channel_state=channel_state,
+        clock=lambda: FIXED_EMITTED_AT,
+    )
+
+    async def exercise() -> None:
+        await adapter.call_monitor(
+            scenario_key="s1",
+            provider=ob.CallMonitorProvider.VAPI.value,
+            listen_url=SECRET_LISTEN_URL,
+            expires_at=None,
+        )
+        await adapter.call_connected(scenario_key="s1", provider_call_id="vapi-call-1")
+        await adapter.aflush_events()
+
+    try:
+        with caplog.at_level(logging.DEBUG):
+            asyncio.run(exercise())
+
+        assert call_count == expected_calls
+        assert adapter.is_fenced is expect_fenced
+        if expect_fenced:
+            latched_exc = adapter._fenced_error
+            assert isinstance(latched_exc, ob.HostedFencedError)
+            assert spool.pending_since_watermark() == []
+        else:
+            latched_exc = adapter._channel_failed_error
+            assert isinstance(latched_exc, ob.HostedChannelFailedError)
+
+        assert "outbound channel latched:" in caplog.text
+        _assert_listen_url_absent_from_text(latched_exc.error.code, "latched code")
+        _assert_listen_url_absent_from_text(
+            latched_exc.error.message, "latched message"
+        )
+        _assert_listen_url_absent_from_text(str(latched_exc), "str(latched_exc)")
+        _assert_listen_url_absent_from_text(caplog.text, "caplog")
+        _assert_listen_url_absent_from_disk(tmp_path)
+    finally:
+        spool.close()

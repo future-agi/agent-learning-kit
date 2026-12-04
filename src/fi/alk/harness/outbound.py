@@ -2852,6 +2852,21 @@ def _scrub_capability_urls(value: str, secrets: tuple[str, ...]) -> str:
     return cleaned
 
 
+def _scrub_channel_error(
+    error: ChannelError, secrets: tuple[str, ...]
+) -> ChannelError:
+    if not secrets:
+        return error
+    return ChannelError(
+        outcome=error.outcome,
+        domain=error.domain,
+        code=_scrub_capability_urls(error.code, secrets),
+        message=_scrub_capability_urls(error.message, secrets),
+        retry_after_seconds=error.retry_after_seconds,
+        status_code=error.status_code,
+    )
+
+
 class EventsClient:
     """Delivers `OutboundSpool`-backed Channel 1 events to `endpoints.events`. One `flush()` call
     sends one batch (<= `EVENTS_MAX_BATCH` events, <= `EVENTS_MAX_BATCH_BYTES`) of everything
@@ -2963,8 +2978,15 @@ class EventsClient:
             except (HostedFencedError, HostedChannelFailedError) as exc:
                 if isinstance(exc, HostedFencedError):
                     self._spool.clear_ephemeral()
-                self._channel_state.latch(exc)
-                raise
+                sanitized_exc = (
+                    type(exc)(_scrub_channel_error(exc.error, batch_capability_urls))
+                    if batch_capability_urls
+                    else exc
+                )
+                self._channel_state.latch(sanitized_exc)
+                if sanitized_exc is exc:
+                    raise
+                raise sanitized_exc from None
             # N7: a 413 on the events channel -- reactively halve the batch and try again rather
             # than returning a permanent, non-progressing error for the whole thing. Stops once a
             # single event alone still 413s (defensive; should not happen under EVENT_PAYLOAD_MAX_BYTES).
@@ -3055,16 +3077,7 @@ class EventsClient:
 
         if error is not None or response is None:
             if error is not None and batch_capability_urls:
-                error = ChannelError(
-                    outcome=error.outcome,
-                    domain=error.domain,
-                    code=_scrub_capability_urls(error.code, batch_capability_urls),
-                    message=_scrub_capability_urls(
-                        error.message, batch_capability_urls
-                    ),
-                    retry_after_seconds=error.retry_after_seconds,
-                    status_code=error.status_code,
-                )
+                error = _scrub_channel_error(error, batch_capability_urls)
             return EventsFlushResult(
                 delivered_count=0,
                 acked_through_sequence=None,

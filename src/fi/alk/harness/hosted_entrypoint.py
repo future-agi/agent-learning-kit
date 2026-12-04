@@ -1478,12 +1478,51 @@ class OutboundAdapter:
     def _acknowledged(self, entry: dict[str, Any]) -> bool:
         return entry["artifact_id"].removeprefix("sha256:") in self._uploaded_digests
 
+    def _sanitize_channel_exception(self, exc: Exception) -> Exception:
+        capability_urls = tuple(self._redacted_capability_urls)
+        all_secrets = self._extra_secret_values + capability_urls
+        if isinstance(
+            exc,
+            (
+                ob.HostedFencedError,
+                ob.HostedChannelFailedError,
+                ob.HostedAttemptSupersededError,
+            ),
+        ):
+            code = exc.error.code
+            message = exc.error.message
+            for secret in capability_urls:
+                code = code.replace(secret, "[REDACTED]")
+                message = message.replace(secret, "[REDACTED]")
+            sanitized_code = ob.redact_outbound_text(code, all_secrets)
+            sanitized_message = ob.redact_outbound_text(message, all_secrets)
+            if sanitized_code != exc.error.code or sanitized_message != exc.error.message:
+                return type(exc)(
+                    ob.ChannelError(
+                        outcome=exc.error.outcome,
+                        domain=exc.error.domain,
+                        code=sanitized_code,
+                        message=sanitized_message,
+                        retry_after_seconds=exc.error.retry_after_seconds,
+                        status_code=exc.error.status_code,
+                    )
+                )
+        return exc
+
     def _record_channel_error(self, exc: Exception) -> None:
-        if isinstance(exc, ob.HostedFencedError):
-            self._fenced_error = self._fenced_error or exc
+        sanitized_exc = self._sanitize_channel_exception(exc)
+        if isinstance(sanitized_exc, ob.HostedFencedError):
+            self._fenced_error = self._fenced_error or sanitized_exc
         else:
-            self._channel_failed_error = self._channel_failed_error or exc
-        logger.error("outbound channel latched: %s", exc)
+            self._channel_failed_error = self._channel_failed_error or sanitized_exc
+        capability_urls = tuple(self._redacted_capability_urls)
+        rendered = str(sanitized_exc)
+        for secret in capability_urls:
+            rendered = rendered.replace(secret, "[REDACTED]")
+        rendered = ob.redact_outbound_text(
+            rendered, self._extra_secret_values + capability_urls
+        )
+        logger.error("outbound channel latched: %s", rendered)
 
     def _guarded(self, fn: Callable[[], Any]) -> Any:
         """Runs one outbound client call. Catches `HostedFencedError`/`HostedChannelFailedError`
@@ -1502,8 +1541,12 @@ class OutboundAdapter:
         except (ob.HostedFencedError, ob.HostedChannelFailedError) as exc:
             if isinstance(exc, ob.HostedFencedError):
                 self._spool.clear_ephemeral()
-            self._channel_state.latch(exc)
-            self._record_channel_error(exc)
+            sanitized_exc = self._sanitize_channel_exception(exc)
+            assert isinstance(
+                sanitized_exc, (ob.HostedFencedError, ob.HostedChannelFailedError)
+            )
+            self._channel_state.latch(sanitized_exc)
+            self._record_channel_error(sanitized_exc)
             return None
 
     # -- events -------------------------------------------------------------------------------
