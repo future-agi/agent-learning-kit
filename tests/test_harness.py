@@ -12656,3 +12656,83 @@ def test_platform_link_an_unsafe_execution_link_keeps_the_provision_link():
 
     assert reported.ui_url == provision_link
     assert reported.url == provision_link
+
+
+# --- built-in saas_subscriptions: the billing case a reference pins ----------------------
+
+
+def _saas_subscriptions() -> Path:
+    from fi.alk import environments
+
+    return Path(environments.__file__).parent / "saas_subscriptions"
+
+
+def test_every_built_in_billing_case_scenario_fixes_the_case_its_check_compares():
+    """billing_case_created compares tenant, category and invoice only with what the reference
+    fixes: a scenario whose create_billing_case steps fix none of them passes a case on any
+    invoice the tenant owns, of any category, or with no invoice at all."""
+    found = []
+    for path in sorted((_saas_subscriptions() / "suite" / "scenarios").glob("*/scenario.json")):
+        scenario = json.loads(path.read_text(encoding="utf-8"))
+        if "billing_case_created" not in scenario.get("sub_goals", []):
+            continue
+        found.append(path.parent.name)
+        steps = [step for step in scenario["solution"] if step["tool"] == "create_billing_case"]
+        assert any(
+            {"tenant_id", "category", "invoice_id"} & set(step["arguments"])
+            <= set(step.get("fixed") or {})
+            for step in steps
+        ), f"{path.parent.name}: no create_billing_case step fixes the case it opens"
+    assert "duplicate_billing_case_idempotent_creation" in found
+    assert "slack_waiver_claim_converted_to_billing_case" in found
+
+
+def test_a_built_in_billing_case_scenario_fails_a_case_on_another_invoice_or_category(tmp_path):
+    """The case the caller asked for is the only one that passes: the same tenant's other invoice,
+    another category or no invoice at all is done wrong."""
+    import copy
+    import shutil
+
+    from fi.alk.environments import designed
+    from fi.alk.harness.catalogue import load_catalogue
+    from fi.alk.harness.checks import reference_of, run_check
+    from fi.alk.harness.folder import read_folder
+    from fi.alk.harness.prove import run_steps
+    from fi.alk.harness.releases import WORLD
+
+    here = _saas_subscriptions()
+    designed.build_environment(here, tmp_path / "environment")
+    shutil.copytree(tmp_path / "environment" / WORLD, tmp_path / WORLD)
+    check = load_catalogue(here / "suite").named("billing_case_created").check
+
+    def outcome(scenario, steps=None):
+        world, calls, _refused, _ = run_steps(
+            scenario, tmp_path / WORLD, with_solution=True, steps=steps
+        )
+        try:
+            return run_check(
+                check,
+                world,
+                calls,
+                name="billing_case_created",
+                reference=reference_of(scenario.solution),
+            )
+        finally:
+            world.close()
+
+    for key, other_invoice in (
+        ("duplicate_billing_case_idempotent_creation", "inv_07_prev"),
+        ("slack_waiver_claim_converted_to_billing_case", "inv_06_prev"),
+    ):
+        scenario = read_folder(here / "suite", key)
+        assert scenario is not None, key
+        assert outcome(scenario).held, key
+        for change in ({"invoice_id": other_invoice}, {"category": "dispute"}, {"invoice_id": None}):
+            steps = [copy.deepcopy(step) for step in scenario.solution]
+            for step in steps:
+                if step.tool == "create_billing_case":
+                    step.arguments.update(change)
+                    if step.arguments["invoice_id"] is None:
+                        del step.arguments["invoice_id"]
+            said = outcome(scenario, steps)
+            assert not said.held and said.said.startswith("done wrong"), (key, change, said)

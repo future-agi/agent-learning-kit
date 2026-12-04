@@ -28,6 +28,9 @@ SYNC_PATH = "/tracer/v1/traces"
 LEDGER_ROW_ATTR = "fi.kit.ledger_row"
 SYNC_SPAN_NAME = "agent-learning.ledger-row"
 SYNC_PROJECT_NAME = "agent-learning"
+# Cursor states recorded once the ledger row itself was sent. An auto-mode run
+# recorded as ``trace`` sent only its trace, so `runs sync` still sends the row.
+ROW_SENT_STATES = ("metadata", "metadata+content")
 
 
 def sync_enabled() -> bool:
@@ -126,19 +129,19 @@ def sync_run(
     config = AgentLearningConfig.from_env()
     if not (config.api_key and config.secret_key):
         return {"status": "no_keys", "sent": False}
+    if content and not content_sync_admissible(row):
+        return {
+            "status": "refused",
+            "reason": "capture_contract_missing",
+            "sent": False,
+        }
+    # Both modes send the same metadata row (no content leaves the machine),
+    # so the cursor records "metadata" — what was actually transmitted.
     channel = "metadata"
-    if content:
-        if not content_sync_admissible(row):
-            return {
-                "status": "refused",
-                "reason": "capture_contract_missing",
-                "sent": False,
-            }
-        channel = "metadata+content"
     store = ledger if ledger is not None else RunLedger()
     cursor = store.read_cursor()
     already = cursor["synced"].get(run_id)
-    if already == channel or (already == "metadata+content" and channel == "metadata"):
+    if already in ROW_SENT_STATES:
         return {
             "status": "noop",
             "reason": "already_synced",

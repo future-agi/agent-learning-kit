@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -493,3 +494,98 @@ def test_project_root_discovers_source_tree_and_rejects_unrelated_path(
     assert project_root(module) == root
     with pytest.raises(RuntimeError, match="agent_learning_kit_project_root_not_found"):
         project_root(tmp_path / "unrelated")
+
+
+def _keyed_sync(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> list[dict]:
+    """Keys set, collector reachable, and every emit observed as a success; returns the sent root attributes."""
+    from fi.alk.telemetry import _emit, _sync
+
+    sent: list[dict] = []
+
+    def _emit_stub(**kwargs: object) -> dict:
+        sent.append(dict(kwargs["root_attrs"]))
+        return {"status": "synced", "trace_id": "a" * 32, "reason": None}
+
+    monkeypatch.setenv("AGENT_LEARNING_LEDGER_PATH", str(tmp_path / "ledger"))
+    monkeypatch.setenv("FI_API_KEY", "k")
+    monkeypatch.setenv("FI_SECRET_KEY", "s")
+    monkeypatch.setenv("AGENT_LEARNING_PROJECT_ID", "proj-1")
+    monkeypatch.delenv("AGENT_LEARNING_TELEMETRY", raising=False)
+    monkeypatch.setattr(_sync, "_collector_reachable", lambda base, timeout=3.0: (True, "ok"))
+    monkeypatch.setattr(_emit, "keyed_emit", _emit_stub)
+    return sent
+
+
+def test_content_sync_records_the_metadata_it_sent_and_forget_names_the_account_copy(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from fi.alk import telemetry
+    from fi.alk.cli import main
+    from fi.alk.telemetry import _sync
+
+    sent = _keyed_sync(monkeypatch, tmp_path)
+    ledger = telemetry.RunLedger()
+    row = ledger.append(
+        telemetry.build_ledger_row(
+            {
+                "status": "passed",
+                "summary": {"verdict": "pass"},
+                "manifest": {"name": "content-sync"},
+                "capture": {"redaction": {"API_TOKEN": "mask"}, "reviewed": True},
+            }
+        )
+    )
+    assert _sync.content_sync_admissible(row)
+
+    assert _sync.sync_run(row, ledger=ledger)["channel"] == "metadata"
+    content_ledger = telemetry.RunLedger(tmp_path / "content")
+    result = _sync.sync_run(row, content=True, ledger=content_ledger)
+
+    # --content sends the same metadata row, so the cursor says so.
+    assert sent[0] == sent[1]
+    assert result["status"] == "synced"
+    assert result["channel"] == "metadata"
+    assert content_ledger.read_cursor()["synced"][row["run_id"]] == "metadata"
+    # A content sync of a run already synced as metadata sends nothing again.
+    assert _sync.sync_run(row, content=True, ledger=ledger)["status"] == "noop"
+    assert len(sent) == 2
+
+    capsys.readouterr()
+    assert main(["runs", "forget", row["run_id"][:8], "--content", "--yes"]) == 0
+    assert "synced to your account" in capsys.readouterr().out
+
+
+def test_an_auto_mode_emit_is_recorded_and_forget_names_the_account_copy(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from fi.alk import telemetry
+    from fi.alk.cli import main
+    from fi.alk.telemetry import _run, _sync
+
+    sent = _keyed_sync(monkeypatch, tmp_path)
+    monkeypatch.setenv("AGENT_LEARNING_SYNC", "auto")
+
+    first, second = (
+        _run.emit_run(kind="benchmark", name=name, metrics={"pass_rate": 1.0})
+        for name in ("auto-sync", "auto-queued")
+    )
+
+    assert [first.status, second.status] == ["synced", "synced"] and len(sent) == 2
+    assert all(_sync.LEDGER_ROW_ATTR not in attrs for attrs in sent)
+    synced = telemetry.RunLedger().read_cursor()["synced"]
+    assert [synced[first.run_id], synced[second.run_id]] == ["trace", "trace"]
+
+    # The auto emit sent the trace, not the ledger row: `runs sync` still sends it.
+    assert main(["runs", "sync", first.run_id]) == 0
+    assert main(["runs", "sync", "--queued"]) == 0
+    rows = [json.loads(attrs[_sync.LEDGER_ROW_ATTR]) for attrs in sent[2:]]
+    assert [row["run_id"] for row in rows] == [first.run_id, second.run_id]
+    synced = telemetry.RunLedger().read_cursor()["synced"]
+    assert [synced[first.run_id], synced[second.run_id]] == ["metadata", "metadata"]
+
+    # A run only emitted so far is an account copy too.
+    third = _run.emit_run(kind="benchmark", name="auto-forget")
+    assert telemetry.RunLedger().read_cursor()["synced"][third.run_id] == "trace"
+    capsys.readouterr()
+    assert main(["runs", "forget", third.run_id[:8], "--content", "--yes"]) == 0
+    assert "synced to your account" in capsys.readouterr().out

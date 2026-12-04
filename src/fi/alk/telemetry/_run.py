@@ -15,12 +15,13 @@ example asserts empty stdout). Keys gate the destination, never the capability
 from __future__ import annotations
 
 import sys
+import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Iterator, Mapping
 
 from ..config import AgentLearningConfig
-from ._contract import SYNC_MODE_AUTO, kill_switch_on, ledger_dir, sync_mode
+from ._contract import PHASES, SYNC_MODE_AUTO, kill_switch_on, ledger_dir, sync_mode
 from ._ledger import RunLedger
 from ._row import build_ledger_row
 
@@ -62,6 +63,8 @@ class RunRecorder:
         self.kind = kind
         self.name = name
         self.world = world
+        # One per run, so two runs with equal kind, name and results differ.
+        self.nonce = uuid.uuid4().hex
         self.metrics: dict[str, Any] = {}
         self.children: list[tuple[str, dict[str, Any]]] = []
         self.verdict: str | None = None
@@ -77,15 +80,30 @@ class RunRecorder:
         self.children.append((str(name), dict(attrs)))
 
 
+# A run kind that is not itself a ledger phase, mapped onto the phase it runs.
+_KIND_PHASES = {
+    "bench": "suite",
+    "benchmark": "suite",
+    "code-rsi": "optimize",
+}
+
+
 def _ledger_payload(rec: RunRecorder) -> dict[str, Any]:
-    return {
+    """The run as the ledger row reads it: metrics at the top of ``summary`` (the
+    row keeps top-level numbers as its scores), the kind, name and the run's own
+    nonce in the manifest (its address enters the row's), and the kind's phase.
+    Without them every run with the same verdict got the same ``run_id``; without
+    the nonce, so did two runs with the same kind, name and results."""
+
+    payload: dict[str, Any] = {
         "kind": rec.kind,
-        "summary": {
-            "name": rec.name,
-            "verdict": rec.verdict,
-            "metrics": rec.metrics,
-        },
+        "summary": {**rec.metrics, "name": rec.name, "verdict": rec.verdict},
+        "manifest": {"kind": rec.kind, "name": rec.name, "run": rec.nonce},
     }
+    phase = rec.kind if rec.kind in PHASES else _KIND_PHASES.get(rec.kind)
+    if phase:
+        payload["phase"] = phase
+    return payload
 
 
 def _log_summary(summary: RunSummary) -> None:
@@ -172,6 +190,14 @@ def _finalize(rec: RunRecorder, *, project_name: str | None) -> RunSummary:
     summary.status = emit["status"]
     summary.reason = emit.get("reason")
     if emit["status"] == "synced":
+        # Record the copy that reached the account, so `runs list` shows it and
+        # `runs forget` says it exists. It is the run's trace, not its ledger row,
+        # so `runs sync` still sends the row.
+        try:
+            if summary.run_id:
+                RunLedger().write_cursor(summary.run_id, "trace")
+        except Exception:  # noqa: BLE001 — a cursor write failure must not break the run
+            pass
         summary.trace_id = emit.get("trace_id")
         url = _url.build_dashboard_url(proj, summary.trace_id, config=config)
         summary.dashboard_url = url["url"]

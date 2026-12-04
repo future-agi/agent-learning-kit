@@ -47,7 +47,11 @@
         "actor_id": "U07_ADMIN"
       },
       "environment_arguments": {},
-      "fixed": {}
+      "fixed": {
+        "tenant_id": "caller: T07",
+        "category": "caller: refund",
+        "invoice_id": "caller: inv_07_curr"
+      }
     },
     {
       "tool": "create_billing_case",

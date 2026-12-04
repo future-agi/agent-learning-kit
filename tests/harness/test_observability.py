@@ -1988,3 +1988,44 @@ def test_a_price_or_a_count_with_the_pins_digits_is_kept(declared, text):
     ]
 
     assert out == text
+
+
+# The local run ledger: a run reported with emit_run (bench, run_benchmark, optimize,
+# improve) keeps its kind, name and metrics in its row, so two runs with the same verdict
+# get their own run_id and `agent-learn runs show` finds each one. A re-run with the same
+# kind, name and metrics gets its own run_id too.
+_BENCH = {"kind": "bench", "name": "a", "metrics": {"pass_rate": 0.9}}
+
+
+@pytest.mark.parametrize(
+    "second",
+    [
+        {"kind": "optimize", "name": "b", "metrics": {"pass_rate": 0.1}},
+        {**_BENCH, "name": "b"},
+        {**_BENCH, "metrics": {"pass_rate": 0.1}},
+        {**_BENCH, "kind": "benchmark"},
+        dict(_BENCH),
+    ],
+    ids=["all-differ", "name-differs", "metrics-differ", "kind-differs", "identical"],
+)
+def test_runs_with_the_same_verdict_get_their_own_ledger_rows(
+    tmp_path, monkeypatch, second
+):
+    from fi.alk.cli import main
+    from fi.alk.telemetry import RunLedger, emit_run
+
+    monkeypatch.setenv("AGENT_LEARNING_LEDGER_PATH", str(tmp_path / "ledger"))
+    monkeypatch.setenv("AGENT_LEARNING_SYNC", "local")
+    monkeypatch.delenv("AGENT_LEARNING_TELEMETRY", raising=False)
+    runs = [_BENCH, second]
+
+    ids = [emit_run(verdict="pass", **run).run_id for run in runs]
+
+    assert all(ids) and ids[0] != ids[1]
+    rows = {row["run_id"]: row for row in RunLedger().iter_rows()}
+    phases = {"bench": "suite", "benchmark": "suite", "optimize": "optimize"}
+    for run_id, run in zip(ids, runs):
+        assert rows[run_id]["scores"]["pass_rate"] == run["metrics"]["pass_rate"]
+        assert rows[run_id]["phase"] == phases[run["kind"]]
+        assert main(["runs", "show", run_id]) == 0
+    assert RunLedger().verify()["chain_intact"]
