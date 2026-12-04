@@ -47,6 +47,7 @@ from .bundle import CapabilityProtocol, _reject_secret_values, _safe_relative
 
 BUNDLE_V2_SCHEMA_VERSION = "futureagi.environment-bundle.v2"
 BUNDLE_V2_MANIFEST = "manifest.json"
+SCENARIO_INVARIANT_FAILURES = "scenario_invariant_failures"
 
 
 class BundleV2Error(RuntimeError):

@@ -61,6 +61,7 @@ from .bundle_v2 import (
     Seed,
     Sentinel,
     SourceProcess,
+    SCENARIO_INVARIANT_FAILURES,
     StartedCheck,
     StoreBaseline,
     StoreEntry,
@@ -5983,7 +5984,8 @@ def reseal_scenarios(authoring: str | Path, *, skip: Iterable[str] = (), reviewe
         metadata = {
             key: value
             for key, value in metadata.items()
-            if key not in {"sealed_from", "contract_compiled"}
+            # Runtime holds describe the prior setup, seed and checks, not this reseal.
+            if key not in {"sealed_from", "contract_compiled", SCENARIO_INVARIANT_FAILURES}
         }
         if reviewed_source_pin is not None:
             (staging / PIN_FILE).write_text(

@@ -223,10 +223,19 @@ async def _submitted(world, check: dict, lines: list[str]) -> list:
     return submitted_rows(rows, lines)
 
 
+class SourceInvariantViolation(ValueError):
+    """Rows violated source checks, as distinct from a query failing to execute."""
+
+    def __init__(self, names: list[str], detail: str) -> None:
+        self.names = names
+        super().__init__(detail)
+
+
 async def check_invariants(
     world, checks: list[dict], *, scenario_key: str | None = None
 ) -> None:
     failures: list[str] = []
+    names: list[str] = []
     for check in checks:
         if check.get("scenarios") and scenario_key not in check["scenarios"]:
             continue
@@ -234,6 +243,7 @@ async def check_invariants(
             asyncio.to_thread(world.query, check["violations_sql"]), timeout=15
         )
         if rows:
+            names.append(check["name"])
             failures.append(
                 f"{check['name']!r} failed ({len(rows)} violating rows"
                 f"{_first_rows(rows)}). Query: {check['violations_sql']}. Evidence: "
@@ -243,7 +253,7 @@ async def check_invariants(
         # Report the complete repair set in one pass. Raising on the first violation made the
         # model fix one relationship per runtime attempt, so a valid world with three missing
         # companion relationships exhausted the bounded repair budget deterministically.
-        raise ValueError("Source data invariants failed:\n- " + "\n- ".join(failures))
+        raise SourceInvariantViolation(names, "Source data invariants failed:\n- " + "\n- ".join(failures))
 
 
 def local_services(endpoints) -> dict[str, str]:
