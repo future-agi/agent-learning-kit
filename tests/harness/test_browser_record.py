@@ -2390,6 +2390,8 @@ def _fullest(char: str) -> tuple[dict, list[dict]]:
             f"http://{host(i)}/" + char * 2100,
             document=True,
             main_frame=True,
+            # The longest basis an attempt can name.
+            basis="no_page_script",
         )
     for i in range(browser_record.RECORD_ROWS):
         record.requested(
