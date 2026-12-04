@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import socket
 import subprocess
 import sys
@@ -209,6 +210,65 @@ def test_a_visible_world_leftover_is_stopped_without_containment(sandbox: dict) 
     claim_world_port(PORT, process_name="agent", world_index=0, wait_seconds=1)
 
     assert sandbox["killed_pids"] == [4321]
+
+
+def test_a_leftover_in_the_harness_own_process_group_is_stopped_alone(
+    sandbox: dict, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A leftover that shares the harness's process group is stopped by its pid: the group is the harness's own.
+    own_group = os.getpgrp()
+    killed: list[int] = []
+    monkeypatch.setattr(
+        process_runtime.os,
+        "kill",
+        lambda pid, sig: killed.append(pid) if sig == signal.SIGKILL else None,
+    )
+    record_port_leaf(PORT, None, _Handle(running=True))
+    release_port_leaf(PORT, None)
+    sandbox["holders"][PORT] = [own_group]
+    sandbox["world_pids"].add(own_group)
+
+    with pytest.raises(ProcessRuntimeError):
+        claim_world_port(PORT, process_name="agent", world_index=0, wait_seconds=0.2)
+
+    assert sandbox["killed_pids"] == []
+    assert killed == [own_group]
+
+
+def test_a_world_directory_holder_with_no_record_is_named_and_never_stopped(
+    sandbox: dict, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # A local run of another harness process of the same user: no private runtime directory, so nothing says
+    # the world on the port was let go. Its holder runs from a world directory, and may be that run's live world.
+    monkeypatch.setattr(process_runtime, "_PORT_LEAF_REGISTRY_PARENT", tmp_path / "missing")
+    sandbox["holders"][PORT] = [4545]
+    sandbox["world_pids"].add(4545)
+
+    with pytest.raises(ProcessRuntimeError) as raised:
+        claim_world_port(PORT, process_name="agent", world_index=0, wait_seconds=0.2)
+
+    assert raised.value.code == "spawn_failed"
+    assert "pid 4545 (cmd-4545)" in str(raised.value)
+    assert sandbox["killed_pids"] == []
+
+
+class _UnanswerableHandle:
+    def is_running(self) -> bool:
+        raise OSError("cannot tell")
+
+
+def test_a_world_this_process_started_whose_handle_cannot_answer_is_never_stopped(
+    sandbox: dict, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(process_runtime, "_PORT_LEAF_REGISTRY_PARENT", tmp_path / "missing")
+    record_port_leaf(PORT, None, _UnanswerableHandle())
+    sandbox["holders"][PORT] = [4646]
+    sandbox["world_pids"].add(4646)
+
+    with pytest.raises(ProcessRuntimeError, match="a running world in this sandbox holds it"):
+        claim_world_port(PORT, process_name="agent", world_index=0, wait_seconds=0.2)
+
+    assert sandbox["killed_pids"] == []
 
 
 # --- running worlds are refused, clearly, and never killed ------------------------------------------------

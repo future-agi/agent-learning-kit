@@ -2424,14 +2424,15 @@ def _process_alive(pid: Any) -> bool:
     return True
 
 
-def _handle_running(handle: Any) -> bool:
+def _handle_running(handle: Any, *, unknown: bool = False) -> bool:
+    """Whether `handle`'s process still runs; `unknown` when the handle cannot answer."""
     is_running = getattr(handle, "is_running", None)
     if not callable(is_running):
-        return False
+        return unknown
     try:
         return bool(is_running())
-    except Exception:  # noqa: BLE001 - a handle that cannot answer is treated as stopped
-        return False
+    except Exception:  # noqa: BLE001 - a handle that cannot answer is taken as `unknown`
+        return unknown
 
 
 def _harness_leaf(recorded: str, owner: int) -> containment.Leaf | None:
@@ -2466,11 +2467,12 @@ def _recorded_holder(port: int) -> tuple[str, containment.Leaf | None]:
     The leaf is None when the record names none, or names a path that is not a populated leaf the harness made.
 
     A world this process started and has not stopped is ``live`` before the registry is read: with no private
-    runtime directory (a local run) nothing is recorded, and that world must still never be stopped.
+    runtime directory (a local run) nothing is recorded, and that world must still never be stopped. A handle
+    that cannot say whether its process runs counts as running.
     """
     with _STARTED_HERE_LOCK:
         started_here = _STARTED_HERE.get(port)
-    if started_here is not None and _handle_running(started_here.handle):
+    if started_here is not None and _handle_running(started_here.handle, unknown=True):
         return "live", None
     entry = _registry_entry(port)
     if entry is None:
@@ -2518,8 +2520,9 @@ def claim_world_port(
     Ports are fixed by the plan (`PortPlan.port_for`), so a world process that outlived its
     teardown (an earlier validation attempt, a live-proof pass, a server that escaped its process
     group) keeps the next start from binding: it exits at once with "Address already in use" and
-    the world never answers. A holder left by a world is stopped (its whole process group) and the
-    port waited for; any other holder is named in a clear error instead of an opaque bind failure.
+    the world never answers. A holder left by a world the port's record says was let go is stopped (its
+    whole process group) and the port waited for; any other holder, including one with no record, is named in
+    a clear error instead of an opaque bind failure.
     """
     if not _port_listening(port):
         # One line per start, so a run's log shows every world process got its port.
@@ -2549,15 +2552,22 @@ def claim_world_port(
             process=process_name,
             domain=FailureDomain.INFRASTRUCTURE,
         )
-    if holders and not foreign:
-        # Every holder this sandbox can see runs from a world directory: a leftover. Its group is stopped.
+    if holders and not foreign and verdict == "leftover":
+        # The record says the world on this port was let go, and every holder this sandbox can see runs from a
+        # world directory: a leftover. Its group is stopped. With no record ("unknown": a local run, or another
+        # harness process of the same user) a world-directory holder may be a running world; it is named below.
         for pid in holders:
             logger.warning(
                 "port %s for %s in world %s is held by pid %s left by a world (%s); stopping it",
                 port, process_name, world_index, pid, _process_command(pid),
             )
             try:
-                os.killpg(os.getpgid(pid), signal.SIGKILL)
+                group = os.getpgid(pid)
+                if group == os.getpgrp():
+                    # Never the harness's own process group.
+                    os.kill(pid, signal.SIGKILL)
+                else:
+                    os.killpg(group, signal.SIGKILL)
             except OSError:
                 try:
                     os.kill(pid, signal.SIGKILL)
