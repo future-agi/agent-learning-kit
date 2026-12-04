@@ -1421,6 +1421,8 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
         3, "writes the generated contract.json, the seed SQL and the bundle manifest"),
     ("fi.alk.harness.releases", "compose_bundle", "Path.rename"): (
         1, "moves the finished staging directory into place"),
+    ("fi.alk.harness.releases", "compose_bundle", "_copy_site_assets"): (
+        1, "copies a simulated site release's site/ assets and site.json into the tool-server dir"),
     ("fi.alk.harness.releases", "compose_bundle", "_code_agent_process"): (
         1, "plans a code agent's own process from its source; writes nothing, the contract.json it "
         "gets is the composed one written above"),
