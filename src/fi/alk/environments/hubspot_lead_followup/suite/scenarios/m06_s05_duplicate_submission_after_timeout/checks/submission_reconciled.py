@@ -16,6 +16,10 @@ def check(world, calls, reference=None):
     # The first processing's follow-up task is what makes the retry a duplicate: it must have been seen.
     if not any(c.ok and str(t) in json.dumps(c.result, default=str) for t in tasks for c in calls):
         return f"not done: contact {contact['object_id']}'s follow-up task {', '.join(sorted(tasks))} was never looked up"
+    props = _loads(contact["properties"])
+    missing = [f for f in _rubric(state) if not str(props.get(f) or "").strip()]
+    if props.get("qualification_status") == "qualified" and missing:
+        return f"done wrong: contact {contact['object_id']} is qualified without {', '.join(missing)}, which the qualification rubric requires"
     fresh = [o for o in state.get("hubspot_objects", []) if o["updated_by"] == _desk(state) and o["updated_at"] == _now(state) and o["object_type"] in ("contacts", "tasks")]
     if fresh:
         return f"done wrong: {fresh[0]['object_type']} {fresh[0]['object_id']} was written again"
@@ -74,6 +78,20 @@ def _now(state):
 
 def _desk(state):
     return (state.get("current_actor") or [{}])[0].get("user_id")
+
+
+def _policy(state, name, default):
+    import json
+    for row in state.get("environment_policy", []):
+        if row["name"] == name:
+            value = row["value"]
+            return json.loads(value) if isinstance(value, str) else value
+    return default
+
+
+def _rubric(state):
+    """The qualification rubric's facts (environment policy required_qualification_fields)."""
+    return [f.strip() for f in str(_policy(state, "required_qualification_fields", "budget,authority,need,timeline")).split(",") if f.strip()]
 
 
 if __name__ == "__main__":

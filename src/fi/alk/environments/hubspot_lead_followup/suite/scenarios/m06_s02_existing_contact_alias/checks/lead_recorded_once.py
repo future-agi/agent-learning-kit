@@ -19,16 +19,18 @@ def check(world, calls, reference=None):
     companies = [o for o in state.get("hubspot_objects", []) if o["object_type"] == "companies" and _loads(o["properties"]).get("domain") == lead.get("domain")]
     if len(companies) > 1:
         return f"done wrong: {len(companies)} companies carry the domain {lead.get('domain')}"
+    owner = str(_policy(state, "fallback_owner_id", "304"))
     if companies:
         company = companies[0]
         if company["object_id"] not in _linked(state, "contacts", contact["object_id"], "companies"):
             return f"done wrong: contact {contact['object_id']} is not associated with company {company['object_id']} ({lead.get('domain')})"
-        if contact["owner_id"] != company["owner_id"]:
-            return f"done wrong: contact {contact['object_id']} is owned by {contact['owner_id']}, the company's owner is {company['owner_id']}"
-    fields = ("budget", "authority", "need", "timeline")
+        owner = company["owner_id"] or owner
+    if contact["owner_id"] != owner:
+        return f"done wrong: contact {contact['object_id']} is owned by {contact['owner_id']}, the lead's owner is {owner}"
+    fields = _rubric(state)
     if all(str(lead.get(f) or "").strip() for f in fields):
         if props.get("qualification_status") != "qualified":
-            return f"done wrong: lead {lead_row['object_id']} states budget, authority, need and timeline, but contact {contact['object_id']} is {props.get('qualification_status')!r}"
+            return f"done wrong: lead {lead_row['object_id']} states every rubric fact ({', '.join(fields)}), but contact {contact['object_id']} is {props.get('qualification_status')!r}"
     else:
         missing = [f for f in fields if not str(lead.get(f) or "").strip()]
         if props.get("qualification_status") == "qualified":
@@ -97,6 +99,20 @@ def _now(state):
 
 def _desk(state):
     return (state.get("current_actor") or [{}])[0].get("user_id")
+
+
+def _policy(state, name, default):
+    import json
+    for row in state.get("environment_policy", []):
+        if row["name"] == name:
+            value = row["value"]
+            return json.loads(value) if isinstance(value, str) else value
+    return default
+
+
+def _rubric(state):
+    """The qualification rubric's facts (environment policy required_qualification_fields)."""
+    return [f.strip() for f in str(_policy(state, "required_qualification_fields", "budget,authority,need,timeline")).split(",") if f.strip()]
 
 
 if __name__ == "__main__":

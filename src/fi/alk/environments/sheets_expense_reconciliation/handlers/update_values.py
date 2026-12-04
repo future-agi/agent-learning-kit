@@ -32,6 +32,10 @@ def handle(args, db):
         if not _writable(db, tab, col, "update"):
             raise ToolError(f"{tab['title']}!{_col_letters(col)}{row} is outside the ranges writes are allowed in; nothing was written.", category="policy_blocked")
     cells = _grid(db, tab, r1, 1, r2, tab["column_count"])
+    for row, col, _v in writes:
+        existing = cells.get((row, col))
+        if existing is not None and (existing["kind"] == "formula" or existing["formula"]):
+            raise ToolError(f"{tab['title']}!{_col_letters(col)}{row} holds a formula; a value write never replaces a formula. Nothing was written.", category="policy_blocked")
     key_col = _col_num(tab["key_column"])
     if _policy(db, "write_mode", "approval_gated") == "approval_gated":
         app, approved = _approval(db, args.get("approvalId"), sid, tab["title"])

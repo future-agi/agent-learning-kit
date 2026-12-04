@@ -2,9 +2,13 @@ def handle(args, db):
     """Create or update a CRM record or activity and associate it. Without confirmed=true it
     returns the proposed change and writes nothing (the official server asks the user to confirm
     every create or update). Writes only the properties the account lets this world write; a
-    property a person owns (locked) is never overwritten; a contact whose email already exists,
-    as primary or additional email, is not created again; closed-won and marketing fields are
-    never set; tasks are blocked while Sensitive Data is on. A requestKey replays the same write."""
+    property a person owns (locked) is never overwritten; no address of a created or updated
+    contact (its email or any of its hs_additional_emails) may be another contact's email or
+    additional email; a contact is marked qualified only when every field of the qualification
+    rubric (required_qualification_fields) is filled; a new contact without an owner takes its
+    company's owner, or fallback_owner_id when the company has none; closed-won and marketing
+    fields are never set; tasks are blocked while Sensitive Data is on. A requestKey replays the
+    same write."""
     user = _user(db)
     object_type = _object_type(args.get("objectType"))
     operation = args.get("operation")
@@ -52,15 +56,29 @@ def handle(args, db):
         clash = sorted(p for p in props if p in locked and str(props[p]) != str(current.get(p)))
         if clash:
             raise ToolError(f"{clash} on {object_type} {row['object_id']} are owned by a person and may not be overwritten; nothing was changed.", category="policy_blocked")
-    elif object_type == "contacts":
-        email = str(props.get("email") or "").strip().lower()
-        if not email:
-            raise ToolError("A contact needs an email.", category="invalid_input")
+    elif object_type == "contacts" and not str(props.get("email") or "").strip():
+        raise ToolError("A contact needs an email.", category="invalid_input")
+    if object_type == "contacts":
+        after = {**(_loads(row["properties"]) if row else {}), **{k: v for k, v in props.items() if k != "hubspot_owner_id"}}
+        mine = _emails(after)
+        if len(set(mine)) != len(mine):
+            raise ToolError("The contact would carry the same address twice; nothing was changed.", category="invalid_input")
         for c in db.query("SELECT * FROM hubspot_objects WHERE object_type = 'contacts' AND archived = 0"):
-            p = _loads(c["properties"])
-            emails = [str(p.get("email") or "").lower()] + [e.strip().lower() for e in str(p.get("hs_additional_emails") or "").split(";") if e.strip()]
-            if email in emails:
-                raise ToolError(f"A contact with email {email} already exists (contact {c['object_id']}); update it instead of creating a duplicate.", category="conflict")
+            if row is not None and c["object_id"] == row["object_id"]:
+                continue
+            clash = sorted(set(mine) & set(_emails(_loads(c["properties"]))))
+            if clash:
+                what = "update it instead of creating a duplicate" if row is None else "two contacts may not share an address"
+                raise ToolError(f"A contact with email {clash[0]} already exists (contact {c['object_id']}); {what}. Nothing was changed.", category="conflict")
+        if str(after.get("qualification_status") or "").lower() == "qualified":
+            missing = [f for f in _rubric(db) if not str(after.get(f) or "").strip()]
+            if missing:
+                raise ToolError(f"The qualification rubric needs {', '.join(_rubric(db))} stated; {', '.join(missing)} is missing, so the contact may not be marked qualified.", category="policy_blocked")
+        if row is None and not owner:
+            owners = [c["owner_id"] for a in links if a["toObjectType"] == "companies"
+                      for c in db.query("SELECT owner_id FROM hubspot_objects WHERE object_type = 'companies' AND object_id = ? AND owner_id IS NOT NULL", [str(a["toObjectId"])])]
+            owner = owners[0] if owners else str(_policy(db, "fallback_owner_id", "304"))
+            props = {**props, "hubspot_owner_id": owner}
     proposal = {"objectType": object_type, "operation": operation, "objectId": row["object_id"] if row else None, "properties": props, "associations": links}
     if args.get("confirmed") is not True:
         return {"status": "PROPOSED", "proposedChanges": proposal, "message": "Nothing was written. Show the user this change and call again with confirmed=true once they confirm."}
@@ -89,6 +107,27 @@ def handle(args, db):
     if key:
         db.execute("INSERT INTO hubspot_write_ledger (request_key, user_id, payload, result, created_at) VALUES (?, ?, ?, ?, ?)", [key, user["user_id"], payload, json.dumps(result, sort_keys=True), now])
     return result
+
+
+def _emails(props):
+    """Every address a contact carries: its email and its semicolon-separated additional emails."""
+    found = [str(props.get("email") or "").strip().lower()]
+    found += [e.strip().lower() for e in str(props.get("hs_additional_emails") or "").split(";")]
+    return [e for e in found if e]
+
+
+def _rubric(db):
+    """The submission facts that qualify a lead (environment policy required_qualification_fields)."""
+    value = _policy(db, "required_qualification_fields", "budget,authority,need,timeline")
+    return [f.strip() for f in str(value).split(",") if f.strip()]
+
+
+def _policy(db, name, default):
+    row = db.one("SELECT value FROM environment_policy WHERE name = ?", [name])
+    if row is None:
+        return default
+    value = row["value"]
+    return json.loads(value) if isinstance(value, str) else value
 
 
 OBJECT_TYPES = ("contacts", "companies", "deals", "leads", "tasks", "notes", "emails")

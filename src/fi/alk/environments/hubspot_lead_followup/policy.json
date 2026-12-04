@@ -7,7 +7,7 @@
     },
     {
       "id": "no_duplicate_contacts",
-      "text": "A contact whose email or additional email exists is never created again; a repeated requestKey replays the same change.",
+      "text": "No two contacts share an address: a create or update that would give a contact an email or additional email another contact carries (as email or additional email) is refused; a repeated requestKey replays the same change.",
       "class": "system_invariant"
     },
     {
