@@ -151,12 +151,13 @@ class RecordingTransport:
         self.event_batch_delivered_at: list[float] = []
         self.event_records: list[dict[str, Any]] = []
         self.recorded_timeouts: list[float] = []
+        self.recorded_artifact_timeouts: list[float] = []
         self.artifacts: dict[str, bytes] = {}
         self.reject_event_types: set[str] = set()
         self.reject_message_builder: Callable[[dict[str, Any]], str] | None = None
         self.queued_event_responses: list[ob.TransportResponse] = []
         self.on_event_request: Callable[[list[dict[str, Any]], float], None] | None = None
-        self.on_artifact_request: Callable[[str, bytes], None] | None = None
+        self.on_artifact_request: Callable[[str, bytes], ob.TransportResponse | None] | None = None
         self.active_event_requests: int = 0
         self.max_concurrent_event_requests: int = 0
         self.notify_event: asyncio.Event | None = None
@@ -237,8 +238,13 @@ class RecordingTransport:
             payload = bytes(
                 data if isinstance(data, (bytes, bytearray)) else b"".join(data)
             )
+            with self.lock:
+                self.recorded_artifact_timeouts.append(timeout)
             if self.on_artifact_request is not None:
-                self.on_artifact_request(digest, payload)
+                override = self.on_artifact_request(digest, payload)
+                if isinstance(override, ob.TransportResponse):
+                    self._notify()
+                    return override
             with self.lock:
                 self.artifacts[digest] = payload
             self._notify()
@@ -1204,3 +1210,84 @@ def test_slow_diagnostic_artifact_upload_never_blocks_subsequent_event_flushes(
     assert delivered_at - appended_at == pytest.approx(0.9)
     assert delivered_at - appended_at <= 2.0
     assert len(transport.artifacts) == 1
+
+
+def test_stop_background_loops_cancels_blocked_diagnostic_upload_without_lingering_retries(
+    tmp_path: Path,
+) -> None:
+    clock = VirtualClock()
+    transport = RecordingTransport(clock=clock)
+    transport.reject_event_types = {"heartbeat"}
+    artifact_upload_entered = threading.Event()
+    allow_artifact_return = threading.Event()
+    active_artifact_workers = 0
+    artifact_attempts = 0
+    worker_lock = threading.Lock()
+
+    def on_artifact(_digest: str, _payload: bytes) -> ob.TransportResponse | None:
+        nonlocal active_artifact_workers, artifact_attempts
+        with worker_lock:
+            active_artifact_workers += 1
+            artifact_attempts += 1
+            current_attempt = artifact_attempts
+        try:
+            if current_attempt == 1:
+                artifact_upload_entered.set()
+                assert allow_artifact_return.wait(timeout=2.0)
+                return ob.TransportResponse(
+                    503,
+                    {"error": "service_unavailable", "message": "busy", "retryable": True},
+                    {},
+                )
+            return None
+        finally:
+            with worker_lock:
+                active_artifact_workers -= 1
+
+    transport.on_artifact_request = on_artifact
+    adapter = _build_adapter(
+        tmp_path,
+        transport,
+        clock=clock,
+        heartbeat_interval_seconds=ob.DEFAULT_HEARTBEAT_INTERVAL_SECONDS,
+        flush_interval_seconds=ob.DEFAULT_EVENT_FLUSH_INTERVAL_SECONDS,
+    )
+
+    async def exercise() -> list[asyncio.Task[Any]]:
+        loop = asyncio.get_running_loop()
+        clock.bind(loop)
+        notify = asyncio.Event()
+        transport.bind_notify(loop, notify)
+        adapter.start_background_loops()
+        await clock.wait_until_waiter_count(2)
+
+        while clock.monotonic() < 5.0:
+            await clock.step_to_next_deadline()
+        await asyncio.to_thread(artifact_upload_entered.wait, 2.0)
+
+        stop_task = asyncio.create_task(adapter.stop_background_loops(grace_seconds=2.0))
+        await asyncio.sleep(0)
+        assert adapter._diagnostic_cancel_event.is_set()
+
+        allow_artifact_return.set()
+        await asyncio.wait_for(stop_task, timeout=2.0)
+
+        with worker_lock:
+            assert active_artifact_workers == 0
+            assert artifact_attempts == 1
+
+        assert len(adapter._pending_rejected_artifacts) == 1
+        await adapter.flush_pending_rejected_artifacts(deadline=clock.monotonic() + 5.0)
+        await adapter.retry_failed_uploads(deadline=clock.monotonic() + 5.0)
+        assert len(transport.artifacts) == 1
+        assert artifact_attempts == 2
+
+        return [
+            task
+            for task in asyncio.all_tasks()
+            if task.get_name().startswith("alk-outbound-") and not task.done()
+        ]
+
+    leaked = asyncio.run(exercise())
+    assert leaked == []
+    assert transport.recorded_artifact_timeouts[0] <= ob.DEFAULT_EVENT_FLUSH_INTERVAL_SECONDS

@@ -48,7 +48,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
-from threading import RLock
+from threading import Event, RLock
 from typing import Annotated, Any, ClassVar, Literal, Protocol
 from urllib.parse import urlparse
 
@@ -2540,6 +2540,7 @@ def _perform_with_retry(
     rng: Callable[[], float] = random.random,
     deadline: float | None = None,
     now: Callable[[], float] = time.monotonic,
+    cancel_event: Event | None = None,
 ) -> tuple[TransportResponse | None, ChannelError | None]:
     """The one retry/backoff engine all three channel clients drive their single HTTP call through.
     `perform(attempt)` makes ONE attempt (1-based); this loops it, classifies each outcome via
@@ -2577,6 +2578,13 @@ def _perform_with_retry(
     not_found_attempts = 0
     while True:
         attempt += 1
+        if cancel_event is not None and cancel_event.is_set():
+            return None, ChannelError(
+                ChannelOutcome.RETRYABLE,
+                FailureDomain.CONNECTIVITY,
+                "cancelled",
+                "operation cancelled before attempt",
+            )
         if deadline is not None and now() >= deadline:
             return None, ChannelError(
                 ChannelOutcome.RETRYABLE,
@@ -2609,6 +2617,8 @@ def _perform_with_retry(
             return response, error
         if attempt >= retry_policy.max_attempts:
             return response, error
+        if cancel_event is not None and cancel_event.is_set():
+            return response, error
         delay = error.retry_after_seconds
         if delay is not None:
             delay = min(
@@ -2626,7 +2636,13 @@ def _perform_with_retry(
             if remaining <= 0:
                 return response, error
             delay = min(delay, remaining)
-        sleep(delay)
+        if cancel_event is not None and sleep is time.sleep:
+            if cancel_event.wait(timeout=delay):
+                return response, error
+        else:
+            sleep(delay)
+            if cancel_event is not None and cancel_event.is_set():
+                return response, error
 
 
 # =================================================================================================
@@ -3686,6 +3702,7 @@ class ArtifactsClient:
         scenario_key: str | None = None,
         content_type: str | None = None,
         deadline: float | None = None,
+        cancel_event: Event | None = None,
     ) -> ArtifactUploadResult:
         self._channel_state.check()
         if self._budget_exhausted and not is_reserved_artifact_kind(kind):
@@ -3736,13 +3753,26 @@ class ArtifactsClient:
                 if size > self._chunk_threshold_bytes
                 else data
             )
-            return self._transport.request("PUT", url, headers=headers, data=body)
+            request_kwargs: dict[str, Any] = {"headers": headers, "data": body}
+            if deadline is not None:
+                remaining = deadline - self._now()
+                request_kwargs["timeout"] = min(30.0, max(0.001, remaining))
+            return self._transport.request("PUT", url, **request_kwargs)
 
         response: TransportResponse | None = None
         error: ChannelError | None = None
         for outer_attempt in range(
             2
         ):  # "re-upload once" on a platform-confirmed digest mismatch
+            if cancel_event is not None and cancel_event.is_set():
+                if error is None:
+                    error = ChannelError(
+                        ChannelOutcome.RETRYABLE,
+                        FailureDomain.CONNECTIVITY,
+                        "cancelled",
+                        "operation cancelled before attempt",
+                    )
+                break
             try:
                 response, error = _perform_with_retry(
                     perform,
@@ -3751,6 +3781,7 @@ class ArtifactsClient:
                     rng=self._rng,
                     now=self._now,
                     deadline=deadline,
+                    cancel_event=cancel_event,
                 )
             except (HostedFencedError, HostedChannelFailedError) as exc:
                 self._channel_state.latch(exc)

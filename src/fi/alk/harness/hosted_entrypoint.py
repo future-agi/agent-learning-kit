@@ -35,7 +35,7 @@ from collections.abc import Awaitable, Iterable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from threading import Lock, RLock
+from threading import Event as ThreadEvent, Lock, RLock
 from typing import Any, Callable, Protocol, Sequence
 
 from pydantic import ValidationError
@@ -1324,6 +1324,7 @@ class OutboundAdapter:
         self._background_tasks: list[asyncio.Task[None]] = []
         self._pending_rejected_artifacts: list[bytes] = []
         self._diagnostic_upload_task: asyncio.Task[None] | None = None
+        self._diagnostic_cancel_event = ThreadEvent()
         self._active_scenarios: set[str] = set()
         self._completed_scenarios: set[str] = set()
         self._seen_started_scenarios: set[str] = set()
@@ -1586,6 +1587,7 @@ class OutboundAdapter:
             return
         self._stop_event = asyncio.Event()
         self._flush_requested = asyncio.Event()
+        self._diagnostic_cancel_event.clear()
         self._has_periodic_flush_loop = (
             self._flush_interval_seconds is not None
             and self._flush_interval_seconds > 0
@@ -1609,6 +1611,8 @@ class OutboundAdapter:
             )
 
     def _ensure_diagnostic_upload_task(self) -> None:
+        if self._should_stop_loops() or self._diagnostic_cancel_event.is_set():
+            return
         if (
             self._diagnostic_upload_task is not None
             and not self._diagnostic_upload_task.done()
@@ -1619,23 +1623,44 @@ class OutboundAdapter:
             name="alk-outbound-diagnostics",
         )
 
+    def _diagnostic_upload_deadline(self) -> float:
+        live_deadline = self._live_flush_deadline()
+        best_effort = self.best_effort_deadline()
+        if best_effort is not None:
+            return min(live_deadline, best_effort)
+        return live_deadline
+
     async def _drain_pending_rejected_artifacts_background(self) -> None:
-        while self._pending_rejected_artifacts and not self._should_stop_loops():
+        while (
+            self._pending_rejected_artifacts
+            and not self._should_stop_loops()
+            and not self._diagnostic_cancel_event.is_set()
+        ):
             body = self._pending_rejected_artifacts.pop(0)
+            digest = hashlib.sha256(body).hexdigest()
             try:
                 await self.upload_artifact(
                     body,
                     kind=ob.ArtifactKind.LOG,
-                    deadline=self.best_effort_deadline(),
+                    deadline=self._diagnostic_upload_deadline(),
+                    cancel_event=self._diagnostic_cancel_event,
                 )
             except asyncio.CancelledError:
-                self._pending_rejected_artifacts.insert(0, body)
+                if digest not in self._uploaded_digests:
+                    self._pending_rejected_artifacts.insert(0, body)
                 raise
             except Exception:
                 logger.warning(
                     "outbound rejected-event diagnostic upload failed",
                     exc_info=True,
                 )
+            else:
+                if (
+                    self._diagnostic_cancel_event.is_set()
+                    and digest not in self._uploaded_digests
+                ):
+                    self._pending_rejected_artifacts.insert(0, body)
+                    break
 
     async def flush_pending_rejected_artifacts(
         self, *, deadline: float | None = None
@@ -1644,6 +1669,10 @@ class OutboundAdapter:
             if deadline is not None and self._monotonic_clock() >= deadline:
                 break
             body = self._pending_rejected_artifacts.pop(0)
+            digest = hashlib.sha256(body).hexdigest()
+            if digest in self._uploaded_digests:
+                self._failed_uploads.pop(digest, None)
+                continue
             await self.upload_artifact(
                 body,
                 kind=ob.ArtifactKind.LOG,
@@ -1655,13 +1684,12 @@ class OutboundAdapter:
         self._background_tasks.clear()
         diagnostic_task = self._diagnostic_upload_task
         self._diagnostic_upload_task = None
+        if diagnostic_task is not None:
+            tasks.append(diagnostic_task)
         self._has_periodic_flush_loop = False
+        self._diagnostic_cancel_event.set()
         if self._stop_event is not None:
             self._stop_event.set()
-        if diagnostic_task is not None:
-            if not diagnostic_task.done():
-                diagnostic_task.cancel()
-            await asyncio.gather(diagnostic_task, return_exceptions=True)
         if not tasks:
             return
         done, pending = await asyncio.wait(tasks, timeout=grace_seconds)
@@ -2244,6 +2272,7 @@ class OutboundAdapter:
         kind: ob.ArtifactKind,
         scenario_key: str | None = None,
         deadline: float | None = None,
+        cancel_event: ThreadEvent | None = None,
     ) -> str | None:
         """Returns the `sha256:<64-hex>` id form the wire uses (`CallSummary.transcript_artifact`,
         `ArtifactManifestEntry.artifact_id`) — never the bare hex `ArtifactsClient.upload` itself
@@ -2300,13 +2329,18 @@ class OutboundAdapter:
                     "scenario_key": scenario_key,
                 }
             )
+        upload_kwargs: dict[str, Any] = {
+            "kind": kind,
+            "scenario_key": scenario_key,
+            "deadline": deadline,
+        }
+        if cancel_event is not None:
+            upload_kwargs["cancel_event"] = cancel_event
         result = await asyncio.to_thread(
             self._guarded,
-            lambda: self._artifacts.upload(
-                digest, data, kind=kind, scenario_key=scenario_key, deadline=deadline
-            ),
+            lambda: self._artifacts.upload(digest, data, **upload_kwargs),
         )
-        if result is None or result.error is not None:
+        if result is None or result.error is not None or not getattr(result, "delivered", True):
             code = (
                 result.error.code
                 if result is not None and result.error is not None
@@ -2326,6 +2360,7 @@ class OutboundAdapter:
             self._failed_uploads[digest] = (data, kind, scenario_key)
             return f"sha256:{digest}"
         self._uploaded_digests.add(digest)
+        self._failed_uploads.pop(digest, None)
         return f"sha256:{digest}"
 
     async def retry_failed_uploads(self, digests: set[str] | None = None, *, deadline: float | None = None) -> None:
@@ -2333,6 +2368,9 @@ class OutboundAdapter:
         and never past `deadline` (`time.monotonic()`); one the platform takes is acked, one it still refuses stays
         queued."""
         for digest in [one for one in list(self._failed_uploads) if digests is None or one in digests]:
+            if digest in self._uploaded_digests:
+                self._failed_uploads.pop(digest, None)
+                continue
             queued = self._failed_uploads.get(digest)
             if queued is None:
                 # Another receipt's retry took it meanwhile.
