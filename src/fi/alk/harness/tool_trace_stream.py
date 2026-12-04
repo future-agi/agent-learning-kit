@@ -54,9 +54,7 @@ _MAX_TRACE_LINE_BYTES = 256 * 1024
 _MAX_DB_ROWS_PER_POLL = 200
 _MAX_SEEN_IDS = 4096
 _MAX_CONSECUTIVE_DB_ERRORS = 3
-_DEFAULT_DB_GAP_EXPIRY_SECONDS = 30.0
-_MAX_PENDING_GAP_RANGES = 32
-_MAX_SEEN_DB_ROW_IDS = 16384
+_MAX_EXPLICIT_GAP_CLAUSES = 32
 _SYNTHETIC_CALL_ID_RE = re.compile(r"^(?:call-\d+-\d+|tool-\d+|trace-\d+|db-seq-\d+)$")
 _DB_CONNECT_TIMEOUT_SECONDS = 1
 _DB_STATEMENT_TIMEOUT_MS = 500
@@ -536,9 +534,11 @@ class FileToolTraceTailer:
 class DbToolTraceTailer:
     """O(delta) incremental tailer for the world's Postgres `_alk_tool_trace` table.
 
-    Tracks the high-water `id` cursor plus open gap intervals `(low_exclusive, high_exclusive)` so
-    concurrent transactions that allocate a lower `bigserial` ID and commit after a higher ID are
-    captured without re-scanning already-seen rows or starving forward progress.
+    Tracks the high-water `id` cursor plus sorted disjoint open gap intervals
+    `(low_exclusive, high_exclusive)` without expiring or discarding unresolved gaps for the
+    duration of the trial. When more than `_MAX_EXPLICIT_GAP_CLAUSES` gaps are open at once,
+    gap polling compacts to a single bounded range excluding already-seen IDs while forward
+    polling continues independently without `LIMIT` starvation.
     Strictly best-effort: connection/query failures never fail a trial and never log DSNs.
     """
 
@@ -551,8 +551,6 @@ class DbToolTraceTailer:
         row_reader: Callable[[int], Sequence[Mapping[str, Any]]] | None = None,
         start_after_id: int = 0,
         min_at: float | None = None,
-        monotonic_clock: Callable[[], float] = time.monotonic,
-        gap_expiry_seconds: float = _DEFAULT_DB_GAP_EXPIRY_SECONDS,
     ) -> None:
         self._dsn = (dsn or "").strip() or None
         self._agent_name = agent_name.strip() or "agent"
@@ -560,65 +558,35 @@ class DbToolTraceTailer:
         self._row_reader = row_reader
         self._last_id = max(0, int(start_after_id))
         self._min_at = _finite_float(min_at)
-        self._monotonic_clock = monotonic_clock
-        self._gap_expiry_seconds = max(0.0, float(gap_expiry_seconds))
         self._connection: Any = None
         self._consecutive_errors = 0
         self._disabled = False
         self._seq = 0
         self._seen_status: dict[str, ScenarioTurnToolCallStatus] = {}
-        self._pending_ranges: list[tuple[int, int, float]] = []
+        self._pending_ranges: list[tuple[int, int]] = []
         self._seen_row_ids: set[int] = set()
 
     @property
     def configured(self) -> bool:
         return self._row_reader is not None or self._dsn is not None
 
-    def _now(self) -> float:
-        try:
-            return float(self._monotonic_clock())
-        except Exception:  # noqa: BLE001 - best-effort clock
-            return 0.0
-
-    def _prune_expired_gaps(self, now: float) -> None:
-        if not self._pending_ranges:
-            self._seen_row_ids.clear()
-            return
-        self._pending_ranges = [
-            entry for entry in self._pending_ranges if now < entry[2]
-        ]
-        self._prune_seen_row_ids()
-
     def _prune_seen_row_ids(self) -> None:
         if not self._pending_ranges:
             self._seen_row_ids.clear()
             return
-        active_floor = min(low for low, _, _ in self._pending_ranges)
+        active_floor = self._pending_ranges[0][0]
         if self._seen_row_ids:
             self._seen_row_ids = {
                 row_id for row_id in self._seen_row_ids if row_id > active_floor
             }
-        while len(self._seen_row_ids) > _MAX_SEEN_DB_ROW_IDS and self._pending_ranges:
-            self._pending_ranges.pop(0)
-            if not self._pending_ranges:
-                self._seen_row_ids.clear()
-                return
-            active_floor = min(low for low, _, _ in self._pending_ranges)
-            self._seen_row_ids = {
-                row_id for row_id in self._seen_row_ids if row_id > active_floor
-            }
 
-    def _record_observed_row_id(self, row_id: int, now: float) -> bool:
-        """Mark `row_id` as observed, updating open gap intervals. Returns False if already seen."""
+    def _record_observed_row_id(self, row_id: int) -> bool:
+        """Mark `row_id` as observed, updating sorted open gap intervals. Returns False if already seen."""
         if row_id in self._seen_row_ids:
             return False
         if row_id > self._last_id:
-            if row_id > self._last_id + 1 and self._gap_expiry_seconds > 0:
-                if len(self._pending_ranges) >= _MAX_PENDING_GAP_RANGES:
-                    self._pending_ranges.pop(0)
-                self._pending_ranges.append(
-                    (self._last_id, row_id, now + self._gap_expiry_seconds)
-                )
+            if row_id > self._last_id + 1:
+                self._pending_ranges.append((self._last_id, row_id))
             self._last_id = row_id
             if self._pending_ranges:
                 self._seen_row_ids.add(row_id)
@@ -626,22 +594,21 @@ class DbToolTraceTailer:
 
         # Row ID is <= high-water mark: accept only if it fills an open gap interval.
         matched = False
-        updated_ranges: list[tuple[int, int, float]] = []
-        for low_exclusive, high_exclusive, expires_at in self._pending_ranges:
+        updated_ranges: list[tuple[int, int]] = []
+        for low_exclusive, high_exclusive in self._pending_ranges:
             if low_exclusive < row_id < high_exclusive:
                 matched = True
                 if row_id - low_exclusive > 1:
-                    updated_ranges.append((low_exclusive, row_id, expires_at))
+                    updated_ranges.append((low_exclusive, row_id))
                 if high_exclusive - row_id > 1:
-                    updated_ranges.append((row_id, high_exclusive, expires_at))
+                    updated_ranges.append((row_id, high_exclusive))
             else:
-                updated_ranges.append((low_exclusive, high_exclusive, expires_at))
+                updated_ranges.append((low_exclusive, high_exclusive))
         if not matched:
             return False
-        self._pending_ranges = updated_ranges[-_MAX_PENDING_GAP_RANGES:]
+        self._pending_ranges = updated_ranges
         if self._pending_ranges:
             self._seen_row_ids.add(row_id)
-        self._prune_seen_row_ids()
         return True
 
     def _connect(self) -> Any:
@@ -664,17 +631,36 @@ class DbToolTraceTailer:
         connection = self._connect()
         fetched: list[dict[str, Any]] = []
         if self._pending_ranges:
-            clauses = " OR ".join(
-                "(id > %s AND id < %s)" for _ in self._pending_ranges
-            )
-            gap_params: list[Any] = []
-            for low_exclusive, high_exclusive, _ in self._pending_ranges:
-                gap_params.extend((low_exclusive, high_exclusive))
-            gap_params.append(_MAX_DB_ROWS_PER_POLL)
-            gap_cursor = connection.execute(
-                f'SELECT * FROM public."{_TOOL_TRACE_TABLE}" WHERE {clauses} ORDER BY id ASC LIMIT %s',  # noqa: S608 - fixed identifier and bounded clause count
-                tuple(gap_params),
-            )
+            if len(self._pending_ranges) <= _MAX_EXPLICIT_GAP_CLAUSES:
+                clauses = " OR ".join(
+                    "(id > %s AND id < %s)" for _ in self._pending_ranges
+                )
+                gap_params: list[Any] = []
+                for low_exclusive, high_exclusive in self._pending_ranges:
+                    gap_params.extend((low_exclusive, high_exclusive))
+                gap_params.append(_MAX_DB_ROWS_PER_POLL)
+                gap_cursor = connection.execute(
+                    f'SELECT * FROM public."{_TOOL_TRACE_TABLE}" WHERE {clauses} ORDER BY id ASC LIMIT %s',  # noqa: S608 - fixed identifier and bounded clause count
+                    tuple(gap_params),
+                )
+            else:
+                min_low = self._pending_ranges[0][0]
+                max_high = self._pending_ranges[-1][1]
+                excluded_ids = sorted(
+                    row_id for row_id in self._seen_row_ids if min_low < row_id < max_high
+                )
+                if excluded_ids:
+                    gap_cursor = connection.execute(
+                        f'SELECT * FROM public."{_TOOL_TRACE_TABLE}" '  # noqa: S608 - fixed identifier
+                        "WHERE id > %s AND id < %s AND NOT (id = ANY(%s)) ORDER BY id ASC LIMIT %s",
+                        (min_low, max_high, excluded_ids, _MAX_DB_ROWS_PER_POLL),
+                    )
+                else:
+                    gap_cursor = connection.execute(
+                        f'SELECT * FROM public."{_TOOL_TRACE_TABLE}" '  # noqa: S608 - fixed identifier
+                        "WHERE id > %s AND id < %s ORDER BY id ASC LIMIT %s",
+                        (min_low, max_high, _MAX_DB_ROWS_PER_POLL),
+                    )
             gap_columns = [description[0] for description in gap_cursor.description or []]
             fetched.extend(
                 logged_rows(
@@ -698,7 +684,7 @@ class DbToolTraceTailer:
         assert self._row_reader is not None
         if not self._pending_ranges:
             return list(self._row_reader(self._last_id))
-        lowest_gap_floor = min(low for low, _, _ in self._pending_ranges)
+        lowest_gap_floor = self._pending_ranges[0][0]
         fetched = list(self._row_reader(lowest_gap_floor))
         max_fetched_id = max(
             (
@@ -809,8 +795,6 @@ class DbToolTraceTailer:
     def poll(self) -> list[LiveTraceEvent]:
         if self._disabled or not self.configured:
             return []
-        now = self._now()
-        self._prune_expired_gaps(now)
         try:
             rows = (
                 self._fetch_rows_from_reader()
@@ -841,7 +825,7 @@ class DbToolTraceTailer:
 
         events: list[LiveTraceEvent] = []
         for row_id, row in int_rows:
-            if not self._record_observed_row_id(row_id, now):
+            if not self._record_observed_row_id(row_id):
                 continue
             converted = self._convert_row(row)
             if converted is not None:
@@ -869,7 +853,12 @@ class CompositeToolTraceTailer:
         self._db_lock = threading.Lock()
         self._dedup_lock = threading.Lock()
         self._seen_explicit_status: dict[str, ScenarioTurnToolCallStatus] = {}
-        self._cross_source_fingerprints: dict[tuple[str, int, str, str], TraceSource] = {}
+        self._unmatched_unidentified: dict[
+            TraceSource, dict[tuple[str, int, str, str], int]
+        ] = {source: {} for source in TraceSource}
+        self._unmatched_identified: dict[
+            TraceSource, dict[tuple[str, int, str, str], int]
+        ] = {source: {} for source in TraceSource}
 
     @classmethod
     def from_runtime(
@@ -952,34 +941,80 @@ class CompositeToolTraceTailer:
                 combined.extend(self._deduplicate(db_events))
         return combined
 
+    @staticmethod
+    def _consume_cross_source(
+        buckets: dict[TraceSource, dict[tuple[str, int, str, str], int]],
+        event_source: TraceSource,
+        fingerprint: tuple[str, int, str, str],
+    ) -> bool:
+        for other_source, counts in buckets.items():
+            if other_source is event_source:
+                continue
+            available = counts.get(fingerprint, 0)
+            if available > 0:
+                if available == 1:
+                    del counts[fingerprint]
+                else:
+                    counts[fingerprint] = available - 1
+                return True
+        return False
+
+    @staticmethod
+    def _increment_bucket(
+        buckets: dict[TraceSource, dict[tuple[str, int, str, str], int]],
+        event_source: TraceSource,
+        fingerprint: tuple[str, int, str, str],
+    ) -> None:
+        counts = buckets[event_source]
+        if fingerprint not in counts and len(counts) >= _MAX_SEEN_IDS:
+            oldest = next(iter(counts))
+            del counts[oldest]
+        counts[fingerprint] = counts.get(fingerprint, 0) + 1
+
     def _deduplicate(self, events: list[LiveTraceEvent]) -> list[LiveTraceEvent]:
         if not events:
             return []
         accepted: list[LiveTraceEvent] = []
         for event in events:
-            if event.explicit_id:
+            reliable_id = event.explicit_id and has_reliable_call_id(event.call_id)
+            if reliable_id:
                 previous = self._seen_explicit_status.get(event.call_id)
-                if previous is not None:
-                    if previous is not ScenarioTurnToolCallStatus.PENDING:
-                        continue
-                    if event.status is ScenarioTurnToolCallStatus.PENDING:
-                        continue
-                _record_seen(self._seen_explicit_status, event.call_id, event.status)
+                if is_redundant_tool_status(previous, event.status):
+                    continue
+
+            fingerprint: tuple[str, int, str, str] | None = None
             if event.at > 0 and not event.is_handoff_only:
-                args_text = serialize_preview(event.arguments)
+                args_text = _canonical_args_signature(serialize_preview(event.arguments))
                 fingerprint = (
                     _normalize_name_key(event.name),
                     int(round(event.at * 1000.0)),
                     event.status.value,
                     args_text,
                 )
-                prior_source = self._cross_source_fingerprints.get(fingerprint)
-                if prior_source is not None and prior_source is not event.source:
-                    continue
-                if len(self._cross_source_fingerprints) >= _MAX_SEEN_IDS:
-                    oldest = next(iter(self._cross_source_fingerprints))
-                    del self._cross_source_fingerprints[oldest]
-                self._cross_source_fingerprints[fingerprint] = event.source
+                if reliable_id:
+                    # Distinct reliable explicit IDs are never collapsed against each other;
+                    # only match 1-to-1 against an earlier observation lacking reliable identity.
+                    if self._consume_cross_source(
+                        self._unmatched_unidentified, event.source, fingerprint
+                    ):
+                        continue
+                else:
+                    if self._consume_cross_source(
+                        self._unmatched_unidentified, event.source, fingerprint
+                    ) or self._consume_cross_source(
+                        self._unmatched_identified, event.source, fingerprint
+                    ):
+                        continue
+
+            if reliable_id:
+                _record_seen(self._seen_explicit_status, event.call_id, event.status)
+            if fingerprint is not None:
+                target_buckets = (
+                    self._unmatched_identified
+                    if reliable_id
+                    else self._unmatched_unidentified
+                )
+                self._increment_bucket(target_buckets, event.source, fingerprint)
             accepted.append(event)
         return accepted
 

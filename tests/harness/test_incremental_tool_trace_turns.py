@@ -2095,13 +2095,159 @@ def test_chat_deduplicates_explicit_ids_in_both_arrival_orders_and_preserves_pen
     asyncio.run(_run())
 
 
-def test_db_tailer_catches_out_of_order_lower_id_commits_and_expires_rolled_back_gaps() -> None:
-    """When concurrent Postgres writers allocate ID 1 and commit ID 2 first, polling does not
-    permanently skip ID 1; once ID 1 commits on a later poll it is emitted exactly once without
-    duplicating ID 2, and rolled-back sequence gaps expire cleanly without infinite rescans."""
+def test_composite_tailer_preserves_distinct_explicit_ids_at_same_ms_and_matches_unidentified_one_to_one(
+    tmp_path: Path,
+) -> None:
+    """File `call-a` and DB `call-b` with identical name/args/status rounding to the exact same
+    millisecond must BOTH be preserved (and `call-b` must not be poisoned in `_seen_explicit_status`).
+    Signature fallback applies strictly 1-to-1 when at least one side lacks a reliable explicit ID."""
+    trace = tmp_path / "composite-identity.jsonl"
+    _append_jsonl(
+        trace,
+        {
+            "event_id": "call-a",
+            "name": "lookup_order",
+            "input": {"order_id": "ORD-1"},
+            "output": {"status": "open"},
+            "ok": True,
+            "at": 100.0001,
+            "ended_at": 100.05,
+        },
+    )
+    db_rows: list[dict[str, Any]] = [
+        {
+            "id": 1,
+            "name": "lookup_order",
+            "arguments": {"order_id": "ORD-1"},
+            "result": {"status": "open"},
+            "ok": True,
+            "error": "",
+            "at": 100.0002,  # rounds to same millisecond 100000 as 100.0001!
+            "actor_id": "agent",
+            "outcome": "committed",
+            "tool_call_id": "call-b",
+        }
+    ]
+    tailer = CompositeToolTraceTailer(
+        file_tailer=FileToolTraceTailer(trace, agent_name="Coordinator"),
+        db_tailer=DbToolTraceTailer(
+            agent_name="Coordinator",
+            row_reader=lambda after_id: [r for r in db_rows if r["id"] > after_id],
+        ),
+    )
+
+    first = tailer.poll()
+    assert [(e.call_id, e.source) for e in first] == [
+        ("call-a", TraceSource.FILE),
+        ("call-b", TraceSource.DB),
+    ]
+
+    # Same explicit ID `call-c` upgrading pending (file) -> ok (DB) at same ms passes through;
+    # duplicate terminal `call-c` (ok) is suppressed.
+    _append_jsonl(
+        trace,
+        {
+            "event_id": "call-c",
+            "name": "lookup_order",
+            "input": {"order_id": "ORD-2"},
+            "opened": True,
+            "at": 150.0001,
+        },
+    )
+    db_rows.append(
+        {
+            "id": 2,
+            "name": "lookup_order",
+            "arguments": {"order_id": "ORD-2"},
+            "result": {"status": "shipped"},
+            "ok": True,
+            "error": "",
+            "at": 150.0002,
+            "actor_id": "agent",
+            "outcome": "committed",
+            "tool_call_id": "call-c",
+        }
+    )
+    second = tailer.poll()
+    assert [(e.call_id, e.status) for e in second] == [
+        ("call-c", ScenarioTurnToolCallStatus.PENDING),
+        ("call-c", ScenarioTurnToolCallStatus.OK),
+    ]
+
+    # 1-to-1 unidentified cross-source matching: 2 ID-less file lines + 3 DB rows at same ms ->
+    # first 2 DB rows match the 2 file lines 1-to-1 and are deduplicated, 3rd DB row is preserved!
+    for _ in range(2):
+        _append_jsonl(
+            trace,
+            {
+                "name": "sql_lookup",
+                "arguments": {"id": 42},
+                "output": [{"name": "Alice"}],
+                "is_error": False,
+                "error": None,
+                "at": 200.5,
+            },
+        )
+    for row_id in (3, 4, 5):
+        db_rows.append(
+            {
+                "id": row_id,
+                "name": "sql_lookup",
+                "arguments": {"id": 42},
+                "result": [{"name": "Alice"}],
+                "ok": True,
+                "error": "",
+                "at": 200.5,
+                "actor_id": "agent",
+                "outcome": "committed",
+            }
+        )
+    third = tailer.poll()
+    assert len(third) == 3
+    assert [e.source for e in third] == [TraceSource.FILE, TraceSource.FILE, TraceSource.DB]
+    assert third[2].call_id == "db-5"
+
+    # Reverse arrival order (DB first, then 2 ID-less file lines at same ms):
+    # 1st file line matches DB row 6 1-to-1; 2nd file line is preserved!
+    db_rows.append(
+        {
+            "id": 6,
+            "name": "sql_lookup",
+            "arguments": {"id": 99},
+            "result": [{"name": "Bob"}],
+            "ok": True,
+            "error": "",
+            "at": 300.25,
+            "actor_id": "agent",
+            "outcome": "committed",
+        }
+    )
+    fourth = tailer.poll()
+    assert [e.call_id for e in fourth] == ["db-6"]
+
+    for _ in range(2):
+        _append_jsonl(
+            trace,
+            {
+                "name": "sql_lookup",
+                "arguments": {"id": 99},
+                "output": [{"name": "Bob"}],
+                "is_error": False,
+                "error": None,
+                "at": 300.25,
+            },
+        )
+    fifth = tailer.poll()
+    assert len(fifth) == 1
+    assert fifth[0].source is TraceSource.FILE
+
+
+def test_db_tailer_catches_out_of_order_commits_beyond_30s_and_beyond_32_gaps() -> None:
+    """Unresolved lower-ID gaps must NEVER be dropped by elapsed time (>30s) or range count
+    (>32 open gaps): committing ID 1 after many polls/elapsed time or after even IDs 2..68
+    still emits ID 1 exactly once without re-emitting already-seen rows."""
     visible_rows: dict[int, dict[str, Any]] = {}
     seen_after_ids: list[int] = []
-    clock = _StepClock(100.0)
 
     def make_row(row_id: int, name: str) -> dict[str, Any]:
         return {
@@ -2125,60 +2271,53 @@ def test_db_tailer_catches_out_of_order_lower_id_commits_and_expires_rolled_back
             if row_id > after_id
         ]
 
-    tailer = DbToolTraceTailer(
-        row_reader=reader,
-        agent_name="Coordinator",
-        monotonic_clock=clock,
-        gap_expiry_seconds=30.0,
-    )
-
-    # Poll 1: ID 2 commits while ID 1 is still in-flight.
+    # Part A: Late commit well beyond 30s / many intervening empty polls.
+    tailer_long = DbToolTraceTailer(row_reader=reader, agent_name="Coordinator")
     visible_rows[2] = make_row(2, "second_allocated")
-    batch1 = tailer.poll()
-    assert [event.call_id for event in batch1] == ["tc-2"]
-    assert seen_after_ids == [0]
-
-    # Poll 2: ID 1 commits, and ID 4 commits while ID 3 is still in-flight.
-    clock.advance(1.0)
-    visible_rows[1] = make_row(1, "first_allocated_late_commit")
-    visible_rows[4] = make_row(4, "fourth_allocated")
-    batch2 = tailer.poll()
-    assert [event.call_id for event in batch2] == ["tc-1", "tc-4"]
-
-    # Poll 3: ID 3 commits, closing all open gaps.
-    clock.advance(1.0)
-    visible_rows[3] = make_row(3, "third_allocated_late_commit")
-    batch3 = tailer.poll()
-    assert [event.call_id for event in batch3] == ["tc-3"]
-
-    # Poll 4: With all gaps closed, cursor queries strictly after high-water ID 4!
-    clock.advance(1.0)
+    assert [e.call_id for e in tailer_long.poll()] == ["tc-2"]
+    for _ in range(150):  # simulates >37s at 250ms polling
+        assert tailer_long.poll() == []
+    visible_rows[1] = make_row(1, "late_commit_after_30s")
+    assert [e.call_id for e in tailer_long.poll()] == ["tc-1"]
     seen_after_ids.clear()
-    assert tailer.poll() == []
-    assert seen_after_ids == [4]
+    assert tailer_long.poll() == []
+    assert seen_after_ids == [2]
 
-    # Poll 5: Rolled-back transaction leaves permanent gap at ID 5 while ID 6 commits.
-    visible_rows[6] = make_row(6, "after_rollback")
-    batch5 = tailer.poll()
-    assert [event.call_id for event in batch5] == ["tc-6"]
-
-    # Before gap_expiry_seconds elapses, poll still watches gap (4, 6).
-    clock.advance(10.0)
+    # Part B: >32 simultaneous open gaps (even IDs 2, 4, ..., 68 -> 34 open gaps!).
+    visible_rows.clear()
     seen_after_ids.clear()
-    assert tailer.poll() == []
-    assert seen_after_ids[0] == 4
+    tailer_many = DbToolTraceTailer(row_reader=reader, agent_name="Coordinator")
+    for even_id in range(2, 70, 2):
+        visible_rows[even_id] = make_row(even_id, f"even_{even_id}")
+    even_batch = tailer_many.poll()
+    assert len(even_batch) == 34
+    assert [e.call_id for e in even_batch[:2]] == ["tc-2", "tc-4"]
+    assert even_batch[-1].call_id == "tc-68"
 
-    # Once gap_expiry_seconds passes, rolled-back gap expires and polling resumes from ID 6.
-    clock.advance(25.0)
+    # Now commit ID 1 (the very first gap!) and ID 67 (the 34th gap!): BOTH must be emitted!
+    visible_rows[1] = make_row(1, "odd_1")
+    visible_rows[67] = make_row(67, "odd_67")
+    late_batch = tailer_many.poll()
+    assert [e.call_id for e in late_batch] == ["tc-1", "tc-67"]
+
+    # Commit all remaining odd IDs 3..65 -> all 32 emitted once, zero duplicates, all gaps close!
+    for odd_id in range(3, 67, 2):
+        visible_rows[odd_id] = make_row(odd_id, f"odd_{odd_id}")
+    remaining_batch = tailer_many.poll()
+    assert [e.call_id for e in remaining_batch] == [f"tc-{i}" for i in range(3, 67, 2)]
+
+    # Once every gap has closed, cursor jumps cleanly to high-water 68!
     seen_after_ids.clear()
-    assert tailer.poll() == []
-    assert seen_after_ids == [6]
+    assert tailer_many.poll() == []
+    assert seen_after_ids == [68]
 
 
-def test_db_tailer_sql_fetches_open_gaps_and_forward_rows_without_starvation() -> None:
-    """Exercise the real SQL path (`_fetch_rows_from_db`) with a fake psycopg connection to verify
-    that an open gap triggers a bounded PK gap query plus a separate forward query so >200 new
-    forward rows never starve while an earlier ID is still uncommitted."""
+def test_db_tailer_sql_compacts_over_32_gaps_and_never_starves_forward_rows() -> None:
+    """Exercise the real SQL path (`_fetch_rows_from_db`) with a fake psycopg connection:
+    (1) <=32 open gaps use explicit disjoint `(id > %s AND id < %s)` clauses plus a separate
+        forward query so >200 forward rows never starve;
+    (2) >32 open gaps compact into a single bounded `id > %s AND id < %s AND NOT (id = ANY(%s))`
+        query without dropping any unresolved gap, capturing ID 1 even after 34 gaps + >200 rows."""
     columns = [
         "id",
         "name",
@@ -2220,8 +2359,15 @@ def test_db_tailer_sql_fetches_open_gaps_and_forward_rows_without_starvation() -
         def execute(self, sql: str, params: tuple[Any, ...]) -> _FakeCursor:
             executed_queries.append((sql, params))
             limit = int(params[-1])
+            if "NOT (id = ANY(%s))" in sql:
+                min_low, max_high, excluded = int(params[0]), int(params[1]), set(params[2])
+                matched = [
+                    table_rows[rid]
+                    for rid in sorted(table_rows)
+                    if min_low < rid < max_high and rid not in excluded
+                ][:limit]
+                return _FakeCursor(matched)
             if "id > %s AND id < %s" in sql:
-                # Gap query: pairs of (lo, hi) before limit
                 ranges = [
                     (int(params[i]), int(params[i + 1]))
                     for i in range(0, len(params) - 1, 2)
@@ -2241,49 +2387,55 @@ def test_db_tailer_sql_fetches_open_gaps_and_forward_rows_without_starvation() -
         def close(self) -> None:
             pass
 
-    clock = _StepClock(50.0)
     tailer = DbToolTraceTailer(
         "postgresql://user:pass@localhost/world",
         agent_name="SQL Agent",
-        monotonic_clock=clock,
-        gap_expiry_seconds=30.0,
     )
     tailer._connection = _FakeConnection()
 
-    # Poll 1: ID 2 commits before ID 1 -> single forward query, records open gap (0, 2).
-    insert_row(2)
+    # Poll 1: Even IDs 2, 4, ..., 68 commit -> 34 open gaps (>32!).
+    for even_id in range(2, 70, 2):
+        insert_row(even_id)
     b1 = tailer.poll()
-    assert [e.call_id for e in b1] == ["sql-tc-2"]
-    assert len(executed_queries) == 1
-    assert "id > %s AND id < %s" not in executed_queries[0][0]
+    assert len(b1) == 34
+    assert len(executed_queries) == 1  # initial forward query
 
-    # Poll 2: 220 forward rows (3..222) commit while ID 1 is STILL in-flight!
-    # Forward query must still advance through 3..202 without starvation!
-    for rid in range(3, 223):
+    # Poll 2: 220 contiguous forward rows (69..288) commit while ALL 34 odd gaps 1..67 are still open!
+    # Gap query MUST use compacted `NOT (id = ANY(%s))` (not dropping gap 1), and forward query
+    # MUST advance 69..268 without LIMIT 200 starvation!
+    for rid in range(69, 289):
         insert_row(rid)
     executed_queries.clear()
-    clock.advance(1.0)
     b2 = tailer.poll()
     assert len(executed_queries) == 2
-    assert "id > %s AND id < %s" in executed_queries[0][0]
-    assert executed_queries[0][1][:2] == (0, 2)
-    assert executed_queries[1][1][0] == 2
+    gap_sql, gap_params = executed_queries[0]
+    assert "NOT (id = ANY(%s))" in gap_sql
+    assert gap_params[0] == 0
+    assert gap_params[1] == 68
+    assert gap_params[2] == list(range(2, 68, 2))
+    assert executed_queries[1][1][0] == 68
     assert len(b2) == 200
-    assert b2[0].call_id == "sql-tc-3"
-    assert b2[-1].call_id == "sql-tc-202"
+    assert b2[0].call_id == "sql-tc-69"
+    assert b2[-1].call_id == "sql-tc-268"
 
-    # Poll 3: ID 1 finally commits! Gap query captures ID 1 AND forward query captures 203..222.
+    # Poll 3: ID 1 finally commits (and remaining 269..288 are polled forward)!
     insert_row(1)
     executed_queries.clear()
-    clock.advance(1.0)
     b3 = tailer.poll()
-    assert [e.call_id for e in b3[:2]] == ["sql-tc-1", "sql-tc-203"]
-    assert b3[-1].call_id == "sql-tc-222"
+    assert b3[0].call_id == "sql-tc-1"
+    assert b3[1].call_id == "sql-tc-269"
+    assert b3[-1].call_id == "sql-tc-288"
     assert len(b3) == 21
 
-    # Poll 4: Gap (0, 2) is closed -> back to a single forward query with after_id=222.
+    # Poll 4: Remaining odd gaps 3..67 commit -> all 33 captured, zero duplicates!
+    for odd_id in range(3, 69, 2):
+        insert_row(odd_id)
     executed_queries.clear()
-    clock.advance(1.0)
+    b4 = tailer.poll()
+    assert [e.call_id for e in b4] == [f"sql-tc-{i}" for i in range(3, 69, 2)]
+
+    # Poll 5: All gaps closed -> back to a single forward query starting at high-water 288!
+    executed_queries.clear()
     assert tailer.poll() == []
     assert len(executed_queries) == 1
-    assert executed_queries[0][1][0] == 222
+    assert executed_queries[0][1][0] == 288
