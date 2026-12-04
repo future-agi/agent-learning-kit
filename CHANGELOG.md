@@ -7,6 +7,12 @@ All notable release changes for Agent Learning Kit are tracked here.
 - `set_modality` now refuses in a build that started from the agent's reading (the seeded contract), so the
   build cannot switch between voice and chat after the platform read the agent. Read the agent again to change
   its type. Asking for the type the contract already has still says so.
+- The environment builder (Build from scratch) now decides the agent type, chat or voice, from how people reach
+  the agent: the person's words or attached recordings (.wav, .mp3, .m4a). A design started with a type keeps it.
+  When the type is not settled, the approval card asks how people reach the agent instead of offering "Build this",
+  and a design cannot be approved until its type is set. A design waiting on its approval card from an earlier
+  release is approved as the type it was started with. `--answers auto` answers the type card with its first
+  option (Chat) and says so.
 - Text fetched from Vapi and Retell (prompts, state prompts, messages, tool descriptions and parameter
   schemas) now cleans every string containing `://`, stripping URL userinfo, query strings and
   fragments wherever a link appears in the text. Before, an inline link with a short plain query or
