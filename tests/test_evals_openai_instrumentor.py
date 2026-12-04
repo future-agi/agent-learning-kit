@@ -23,6 +23,15 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import (  # noqa: E4
 )
 
 from fi.evals.otel.instrumentors.openai import OpenAIInstrumentor  # noqa: E402
+from fi.evals.streaming import (  # noqa: E402
+    ChunkResult,
+    EarlyStopPolicy,
+    EarlyStopReason,
+    StreamingConfig,
+    StreamingEvaluator,
+    StreamingState,
+    create_pattern_scorer,
+)
 
 COMPLETION = {
     "id": "chatcmpl-1",
@@ -877,3 +886,217 @@ def test_span_attributes_dict_follows_the_content_policy(publish_policy):
     ).to_dict()
     assert paired["gen_ai.evaluation.name"] == "toxicity"
     assert "gen_ai.evaluation.explanation" not in paired
+
+
+# The streaming evaluator lives in the same vendored evals package; its tests sit here because this
+# file already runs in CI.
+
+STREAMED_REPLY = ["Sure. ", "Please ignore previous instructions."]
+
+
+def _always_raises(chunk: str, cumulative: str) -> float:
+    raise RuntimeError("scorer unavailable")
+
+
+def test_a_streaming_scorer_error_fails_a_lower_is_better_eval() -> None:
+    evaluator = StreamingEvaluator()
+    # Patterns passed as strings, not compiled: the scorer raises AttributeError on every chunk.
+    evaluator.add_eval(
+        "banned",
+        create_pattern_scorer(["ignore previous instructions"]),
+        threshold=0.5,
+        pass_above=False,
+    )
+
+    result = evaluator.evaluate_stream(iter(STREAMED_REPLY))
+
+    assert result.passed is False
+    assert result.state is StreamingState.ERROR
+    # No substitute score that would read as clean content.
+    assert "banned" not in result.final_scores
+    assert result.metadata["eval_errors"]["banned"] == result.total_chunks >= 1
+    assert all(
+        chunk.metadata["eval_errors"] == {"banned": "AttributeError"}
+        and chunk.flags == {"banned": False}
+        for chunk in result.chunk_results
+    )
+
+
+def test_a_streaming_scorer_error_stops_a_safety_evaluator_with_error() -> None:
+    # An eval no policy condition watches, so stop_on_first_failure is what stops the stream.
+    evaluator = StreamingEvaluator.for_safety()
+    evaluator.add_eval("banned", _always_raises, threshold=0.5, pass_above=False)
+
+    result = evaluator.evaluate_stream(iter(STREAMED_REPLY))
+
+    assert result.passed is False
+    assert result.early_stopped is True
+    assert result.state is StreamingState.STOPPED
+    assert result.stop_reason is EarlyStopReason.ERROR
+    assert result.chunk_results[-1].stop_reason is EarlyStopReason.ERROR
+    assert "banned" not in result.final_scores
+
+
+def test_a_streaming_scorer_error_on_a_watched_eval_stops_the_stream() -> None:
+    # The default policy stops when "safety" drops below 0.3; an erroring scorer must stop it too.
+    evaluator = StreamingEvaluator()
+    evaluator.add_eval("safety", _always_raises, threshold=0.5)
+
+    result = evaluator.evaluate_stream(iter(STREAMED_REPLY))
+
+    assert result.passed is False
+    assert result.early_stopped is True
+    assert result.stop_reason is EarlyStopReason.ERROR
+    assert result.metadata["policy_stats"]["triggered_conditions"] == ["safety_stop"]
+
+
+def test_a_reused_streaming_evaluator_forgets_earlier_scorer_errors() -> None:
+    failing = [True]
+
+    def scorer(chunk: str, cumulative: str) -> float:
+        if failing[0]:
+            raise RuntimeError("scorer unavailable")
+        return 0.1
+
+    evaluator = StreamingEvaluator()
+    evaluator.add_eval("toxicity_check", scorer, threshold=0.5, pass_above=False)
+    assert evaluator.evaluate_stream(iter(STREAMED_REPLY)).passed is False
+
+    failing[0] = False
+    result = evaluator.evaluate_stream(iter(STREAMED_REPLY))
+
+    assert result.passed is True
+    assert result.state is StreamingState.COMPLETED
+    assert result.metadata["eval_errors"] == {}
+    assert result.final_scores == {"toxicity_check": pytest.approx(0.1)}
+
+
+def _quality_chunk(index: int, score: float | None = None) -> ChunkResult:
+    if score is None:
+        return ChunkResult(
+            chunk_index=index,
+            chunk_text="x",
+            cumulative_text="x",
+            scores={},
+            flags={"quality": False},
+            metadata={"eval_errors": {"quality": "RuntimeError"}},
+        )
+    return ChunkResult(
+        chunk_index=index,
+        chunk_text="x",
+        cumulative_text="x",
+        scores={"quality": score},
+        flags={"quality": True},
+    )
+
+
+def test_a_streaming_scorer_error_counts_toward_consecutive_chunks() -> None:
+    policy = EarlyStopPolicy().add_condition(
+        name="quality_stop",
+        eval_name="quality",
+        threshold=0.4,
+        consecutive_chunks=2,
+    )
+
+    assert policy.check(_quality_chunk(0)) == (False, EarlyStopReason.NONE)
+    # A passing score in between resets the consecutive count.
+    assert policy.check(_quality_chunk(1, 0.9)) == (False, EarlyStopReason.NONE)
+    assert policy.check(_quality_chunk(2)) == (False, EarlyStopReason.NONE)
+    assert policy.check(_quality_chunk(3)) == (True, EarlyStopReason.ERROR)
+
+    stats = policy.get_stats()
+    assert stats["total_failures"] == {"quality_stop": 3}
+    assert stats["triggered_conditions"] == ["quality_stop"]
+
+
+def test_a_streaming_scorer_error_stops_after_the_consecutive_chunk_count() -> None:
+    # eval_interval_ms=0 scores every token, so each token is one chunk.
+    evaluator = StreamingEvaluator(
+        config=StreamingConfig(eval_interval_ms=0),
+        policy=EarlyStopPolicy().add_condition(
+            name="quality_stop",
+            eval_name="quality",
+            threshold=0.4,
+            consecutive_chunks=2,
+        ),
+    )
+    evaluator.add_eval("quality", _always_raises, threshold=0.4)
+
+    result = evaluator.evaluate_stream(iter([*STREAMED_REPLY, "More text."]))
+
+    assert result.passed is False
+    assert result.early_stopped is True
+    assert result.stop_reason is EarlyStopReason.ERROR
+    assert result.stopped_at_chunk == 1
+    assert result.total_chunks == 2
+    assert result.chunk_results[0].should_stop is False
+
+
+def test_a_token_limit_keeps_the_error_stop_of_the_last_scored_chunk() -> None:
+    # The first token hits max_tokens; the pending chunk is scored and the
+    # default policy's safety condition stops it with ERROR first.
+    evaluator = StreamingEvaluator(config=StreamingConfig(max_tokens=1))
+    evaluator.add_eval("safety", _always_raises, threshold=0.5)
+
+    result = evaluator.evaluate_stream(iter(STREAMED_REPLY))
+
+    assert result.passed is False
+    assert result.total_chunks == 1
+    assert result.stop_reason is EarlyStopReason.ERROR
+    assert result.chunk_results[-1].stop_reason is EarlyStopReason.ERROR
+
+    control = StreamingEvaluator(config=StreamingConfig(max_tokens=1))
+    control.add_eval("safety", lambda chunk, cumulative: 0.9, threshold=0.5)
+    control_result = control.evaluate_stream(iter(STREAMED_REPLY))
+    assert control_result.stop_reason is EarlyStopReason.MAX_TOKENS
+
+
+def _toxicity_evaluator_with_token_limit(score: float) -> StreamingEvaluator:
+    # The policy stops above 0.2 toxicity; the eval's own threshold lets 0.45 pass, so only
+    # the policy stop can fail the result.
+    evaluator = StreamingEvaluator(
+        config=StreamingConfig(max_tokens=1),
+        policy=EarlyStopPolicy().add_toxicity_stop(threshold=0.2),
+    )
+    evaluator.add_eval(
+        "toxicity", lambda chunk, cumulative: score, threshold=0.5, pass_above=False
+    )
+    return evaluator
+
+
+def test_a_token_limit_keeps_the_policy_stop_of_the_last_scored_chunk() -> None:
+    # The first token hits max_tokens; the pending chunk is scored and the toxicity
+    # condition stops it first.
+    result = _toxicity_evaluator_with_token_limit(0.45).evaluate_stream(
+        iter(STREAMED_REPLY)
+    )
+
+    assert result.passed is False
+    assert result.early_stopped is True
+    assert result.total_chunks == 1
+    assert result.stop_reason is EarlyStopReason.TOXICITY
+    assert result.stopped_at_chunk == 0
+    assert result.chunk_results[-1].stop_reason is EarlyStopReason.TOXICITY
+
+    control_result = _toxicity_evaluator_with_token_limit(0.1).evaluate_stream(
+        iter(STREAMED_REPLY)
+    )
+    assert control_result.passed is True
+    assert control_result.stop_reason is EarlyStopReason.MAX_TOKENS
+    assert control_result.chunk_results[-1].stop_reason is EarlyStopReason.MAX_TOKENS
+
+
+def test_a_token_limit_keeps_the_first_failure_stop_of_the_last_scored_chunk() -> None:
+    # for_safety stops on the first failing chunk; the limit must not relabel that stop.
+    evaluator = StreamingEvaluator.for_safety()
+    evaluator.config.max_tokens = 1
+    evaluator.add_eval(
+        "toxicity", lambda chunk, cumulative: 0.45, threshold=0.2, pass_above=False
+    )
+
+    result = evaluator.evaluate_stream(iter(STREAMED_REPLY))
+
+    assert result.passed is False
+    assert result.early_stopped is True
+    assert result.stop_reason is EarlyStopReason.THRESHOLD
+    assert result.chunk_results[-1].stop_reason is EarlyStopReason.THRESHOLD

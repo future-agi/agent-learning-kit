@@ -46,6 +46,20 @@ All notable release changes for Agent Learning Kit are tracked here.
   and a design cannot be approved until its type is set. A design waiting on its approval card from an earlier
   release is approved as the type it was started with. `--answers auto` answers the type card with its first
   option (Chat) and says so.
+- The streaming evaluator (`fi.evals.streaming.StreamingEvaluator`) now fails closed when a scorer raises.
+  Before, the error was stored as a 0.0 score, which a lower-is-better eval (`pass_above=False`, such as
+  toxicity or PII) read as clean content, so `finalize().passed` was `True`. Now an errored chunk keeps no
+  score for that eval (it is left out of `final_scores`), records the exception type in the chunk's
+  `metadata["eval_errors"]`, and `passed` is `False`; the result's `metadata["eval_errors"]` counts errored
+  chunks per eval. An errored eval is absent from that chunk's `ChunkResult.scores`, so `min_score` and
+  `score_by_eval` skip it. A stream that finishes with an error ends in state `ERROR`. An early-stop policy
+  condition that watches an errored eval counts the errored chunk as a failing chunk, and stops the stream
+  with reason `ERROR` once its `consecutive_chunks` count is reached; `stop_on_first_failure` stops it with
+  reason `ERROR` on the first errored chunk. A max-token, max-character or timeout limit no longer replaces
+  a stop that the last scored chunk already set (a policy stop such as `TOXICITY` or `SAFETY`, a
+  `stop_on_first_failure` stop, or `ERROR`). The result keeps that stop reason, and `passed` is decided as
+  for the same stop mid-stream; before, a `TOXICITY` stop on the limit chunk was reported as `MAX_TOKENS`
+  and could pass.
 - Text fetched from Vapi and Retell (prompts, state prompts, messages, tool descriptions and parameter
   schemas) now cleans every string containing `://`, stripping URL userinfo, query strings and
   fragments wherever a link appears in the text. Before, an inline link with a short plain query or
