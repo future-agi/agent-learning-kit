@@ -33,6 +33,7 @@ from .upstream_tau import (
     Tau2Domain,
     TauBenchDomain,
     UpstreamTaskSpec,
+    derive_banking_read_log_allowlist,
     load_tau_bench_upstream_env_class,
     load_upstream_tau2_domain,
     load_upstream_tau2_evaluators,
@@ -316,12 +317,21 @@ def _evaluate_tau2_upstream_official(
     agent_messages: Sequence[str],
     *,
     upstream_max_turns: int,
+    domain: Tau2Domain = "telecom",
+    gold_actions: Sequence[Mapping[str, Any]] | None = None,
 ) -> Literal["pass", "fail"]:
     """Invoke REAL upstream ``tau2.evaluator.{Environment,Action,Communicate}Evaluator.calculate_reward``."""
     if len(trajectory_actions) > upstream_max_turns:
         return "fail"
 
-    env_factory = eval_handles["env_factory"]
+    base_env_factory = eval_handles["env_factory"]
+    if domain == "banking_knowledge":
+        allowlist = derive_banking_read_log_allowlist(gold_actions)
+
+        def env_factory(**kwargs: Any) -> Any:
+            return base_env_factory(read_log_allowlist=allowlist, **kwargs)
+    else:
+        env_factory = base_env_factory
     env_evaluator = eval_handles["EnvironmentEvaluator"]
     action_evaluator = eval_handles["ActionEvaluator"]
     comm_evaluator = eval_handles["CommunicateEvaluator"]
@@ -544,12 +554,16 @@ def run_live_upstream_parity(
         "tau2-bench-telecom",
         "tau2-bench-retail",
         "tau2-bench-airline",
+        "tau2-bench-banking-knowledge",
     ):
-        t2_domain: Tau2Domain = (
-            "telecom"
-            if benchmark_id in ("tau2-bench", "tau2-bench-telecom")
-            else ("retail" if benchmark_id == "tau2-bench-retail" else "airline")
-        )
+        _t2_domain_map: dict[str, Tau2Domain] = {
+            "tau2-bench": "telecom",
+            "tau2-bench-telecom": "telecom",
+            "tau2-bench-retail": "retail",
+            "tau2-bench-airline": "airline",
+            "tau2-bench-banking-knowledge": "banking_knowledge",
+        }
+        t2_domain: Tau2Domain = _t2_domain_map[benchmark_id]
         t2_bundle = load_upstream_tau2_domain(source, t2_domain)
         eval_handles = load_upstream_tau2_evaluators(source, t2_domain)
         task_cls = eval_handles["Task"]
@@ -624,6 +638,8 @@ def run_live_upstream_parity(
                 actions,
                 msgs,
                 upstream_max_turns=upstream_max_turns,
+                domain=t2_domain,
+                gold_actions=task.gold_actions,
             )
             ho_verdict, ho_reason = _eval_tau2_hosted(task, actions, msgs)
             is_match = up_verdict == ho_verdict
@@ -648,6 +664,8 @@ def run_live_upstream_parity(
             (),
             (),
             upstream_max_turns=upstream_max_turns,
+            domain=t2_domain,
+            gold_actions=kf_task.gold_actions,
         )
         kf_ho, kf_reason = _eval_tau2_hosted(kf_task, (), ())
         kf_label = f"{kf_task.task_id}__known_failure"

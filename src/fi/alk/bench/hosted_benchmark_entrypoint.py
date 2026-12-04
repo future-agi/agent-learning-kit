@@ -44,8 +44,13 @@ from .public_benchmarks import (
     PUBLIC_BENCHMARK_SOURCE,
     RL_TRAIN_SPLIT_MESSAGE,
     TEST_ONLY_RL_MESSAGE,
+    VERIFICATION_MODE_BUNDLED_SUITE,
     BenchmarkSpec,
+    _instantiate_self_contained_runner,
+    _is_self_contained_runner_spec,
+    _normalize_runner_parity_result,
     _revisions_match,
+    _runner_source_digest,
     get_public_benchmark,
     load_reference_trajectories,
     verify_benchmark_parity,
@@ -70,6 +75,7 @@ from .upstream_tau import (
     Tau2Domain,
     TauBenchDomain,
     UpstreamTaskSpec,
+    _detect_git_revision,
     compute_tau_bench_expected_db_hash,
     load_upstream_tau2_domain,
     load_upstream_tau_bench_domain,
@@ -92,8 +98,21 @@ REFERENCE_AGENT_NAME = "reference-agent"
 _SHA256_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 _TAU_BENCH_IDS = frozenset({"tau-bench-retail", "tau-bench-airline"})
 _TAU2_BENCH_IDS = frozenset(
-    {"tau2-bench", "tau2-bench-telecom", "tau2-bench-retail", "tau2-bench-airline"}
+    {
+        "tau2-bench",
+        "tau2-bench-telecom",
+        "tau2-bench-retail",
+        "tau2-bench-airline",
+        "tau2-bench-banking-knowledge",
+    }
 )
+_TAU2_DOMAIN_BY_ID: dict[str, Tau2Domain] = {
+    "tau2-bench": "telecom",
+    "tau2-bench-telecom": "telecom",
+    "tau2-bench-retail": "retail",
+    "tau2-bench-airline": "airline",
+    "tau2-bench-banking-knowledge": "banking_knowledge",
+}
 
 
 class BenchmarkEntrypointError(BenchError):
@@ -770,16 +789,554 @@ def _load_domain_bundle(
         )
         return load_upstream_tau_bench_domain(source, domain)
     if spec.id in _TAU2_BENCH_IDS:
-        t2_domain: Tau2Domain = (
-            "telecom"
-            if spec.id in ("tau2-bench", "tau2-bench-telecom")
-            else ("retail" if spec.id == "tau2-bench-retail" else "airline")
-        )
+        t2_domain: Tau2Domain = _TAU2_DOMAIN_BY_ID[spec.id]
         return load_upstream_tau2_domain(source, domain=t2_domain)
     raise BenchmarkEntrypointError(
         "unsupported_upstream_benchmark",
         f"Upstream domain loader is not supported for {spec.id!r}",
     )
+
+
+def _runner_split_counts(runner: Any) -> dict[str, int]:
+    counts = {"train": 0, "validation": 0, "test": 0}
+    for split_name in runner.list_splits():
+        tasks = runner.list_tasks(split=split_name)
+        key = "validation" if split_name == "dev" else split_name
+        if key not in counts:
+            key = "test"
+        counts[key] += len(tasks)
+    return counts
+
+
+def _verify_self_contained_checkout_revision(
+    spec: BenchmarkSpec,
+    upstream_source_path: Any,
+    requested_revision: str,
+    *,
+    allow_revision_mismatch: bool = False,
+) -> None:
+    """When ``upstream_source_path`` is a git checkout, fail closed on revision mismatch."""
+    if not upstream_source_path or allow_revision_mismatch:
+        return
+    root = Path(str(upstream_source_path)).expanduser().resolve()
+    if not root.is_dir() or not (root / ".git").exists():
+        return
+    detected = (_detect_git_revision(root) or "").strip()
+    if (
+        detected
+        and detected != "local-checkout"
+        and not _revisions_match(requested_revision, detected)
+    ):
+        raise BenchmarkEntrypointError(
+            "upstream_revision_mismatch",
+            (
+                f"Resolved upstream checkout for {spec.id} is at revision {detected!r}, "
+                f"which does not match requested pinned revision {requested_revision!r}"
+            ),
+        )
+
+
+def _strip_known_failure_from_env_scenarios(env_files: dict[str, bytes]) -> None:
+    """Remove ``known_failure`` markers from agent-visible ``scenarios/*/scenario.json`` files."""
+    for rel_path in list(env_files.keys()):
+        if not (
+            rel_path.startswith("scenarios/") and rel_path.endswith("/scenario.json")
+        ):
+            continue
+        try:
+            payload = json.loads(env_files[rel_path].decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            continue
+        if isinstance(payload, dict) and "known_failure" in payload:
+            payload.pop("known_failure", None)
+            env_files[rel_path] = _canonical_json_bytes(payload)
+
+
+def _execute_self_contained_parity(
+    spec: BenchmarkSpec,
+    job: Mapping[str, Any],
+    *,
+    requested_revision: str,
+    runtime_config: Mapping[str, Any],
+    upstream_runtime_config: Mapping[str, Any],
+    sample_size: int,
+    repeats: int,
+    allow_revision_mismatch: bool = False,
+) -> dict[str, Any]:
+    spec.revision_info(requested_revision)
+    _verify_self_contained_checkout_revision(
+        spec,
+        job.get("upstream_source_path"),
+        requested_revision,
+        allow_revision_mismatch=allow_revision_mismatch,
+    )
+    pinning = _pinning_metadata(spec, repeats=repeats)
+    runner = _instantiate_self_contained_runner(
+        spec,
+        upstream_revision=requested_revision,
+        upstream_source_path=job.get("upstream_source_path"),
+        pinned_archive_url=job.get("pinned_archive_url"),
+        expected_sha256=job.get("expected_sha256"),
+        runtime_config=runtime_config,
+    )
+    try:
+        raw_parity = runner.run_reference_parity(
+            runtime_config=runtime_config,
+            upstream_runtime_config=upstream_runtime_config,
+            sample_size=sample_size,
+        )
+        norm = _normalize_runner_parity_result(
+            spec,
+            runner,
+            raw_parity,
+            effective_config=runtime_config,
+            upstream_runtime_config=upstream_runtime_config,
+        )
+        loaded_split_counts = _runner_split_counts(runner)
+    finally:
+        runner.close()
+
+    parity_report: dict[str, Any] = {
+        "benchmark_id": spec.id,
+        "upstream_revision": requested_revision,
+        "matched": norm["matched"],
+        "total": norm["total"],
+        "is_matched": norm["is_matched"],
+        "known_failures": norm["known_failures"],
+        "known_failure_task": norm["known_failure_task"],
+        "known_failure_matched": norm["known_failure_matched"],
+        "reference_agent": REFERENCE_AGENT_NAME,
+        "verification_mode": norm["verification_mode"],
+        "source_mode": norm["source_mode"],
+        "world_runtime": norm["world_runtime"],
+        "fixture_digest": norm["fixture_digest"],
+        "loaded_split_counts": loaded_split_counts,
+        "rows": norm["rows"],
+        "mismatch": norm["mismatch"],
+        "determinism": spec.determinism,
+        "deterministic_checks": list(spec.deterministic_checks),
+        "llm_judged_checks": list(spec.llm_judged_checks),
+        "determinism_note": spec.determinism_note,
+        "non_deterministic_pinning": pinning,
+    }
+    return {
+        "schema_version": BENCHMARK_JOB_RESULT_SCHEMA,
+        "status": "completed",
+        "action": "parity",
+        "benchmark_id": spec.id,
+        "upstream_revision": requested_revision,
+        "source_mode": norm["source_mode"],
+        "world_runtime": norm["world_runtime"],
+        "verification_mode": norm["verification_mode"],
+        "source_digest": norm["source_digest"],
+        "loaded_split_counts": loaded_split_counts,
+        "parity_report": parity_report,
+        "failure": None,
+    }
+
+
+def _execute_self_contained_seal(
+    spec: BenchmarkSpec,
+    job: Mapping[str, Any],
+    output_dir: Path,
+    *,
+    requested_revision: str,
+    runtime_config: Mapping[str, Any],
+    repeats: int,
+    raw_parity_summary: Mapping[str, Any],
+    expected_source_digest: Any,
+    allow_revision_mismatch: bool = False,
+) -> dict[str, Any]:
+    spec.revision_info(requested_revision)
+    _verify_self_contained_checkout_revision(
+        spec,
+        job.get("upstream_source_path"),
+        requested_revision,
+        allow_revision_mismatch=allow_revision_mismatch,
+    )
+    runner = _instantiate_self_contained_runner(
+        spec,
+        upstream_revision=requested_revision,
+        upstream_source_path=job.get("upstream_source_path"),
+        pinned_archive_url=job.get("pinned_archive_url"),
+        expected_sha256=job.get("expected_sha256"),
+        runtime_config=runtime_config,
+    )
+    try:
+        verification_mode = str(
+            getattr(runner, "verification_mode", None)
+            or VERIFICATION_MODE_BUNDLED_SUITE
+        )
+        source_mode = str(
+            getattr(runner, "source_mode", None) or VERIFICATION_MODE_BUNDLED_SUITE
+        )
+        world_runtime = str(
+            getattr(runner, "world_runtime", None) or spec.world_runtime or ""
+        )
+        source_digest = _runner_source_digest(runner)
+
+        parity_verification_mode = str(
+            raw_parity_summary.get("verification_mode") or ""
+        ).strip()
+        if parity_verification_mode and parity_verification_mode != verification_mode:
+            raise BenchmarkEntrypointError(
+                "verification_mode_mismatch",
+                (
+                    f"Parity for {spec.id} ran with verification_mode={parity_verification_mode!r}, "
+                    f"but seal resolved verification_mode={verification_mode!r}; "
+                    "refusing to seal mismatched verification modes."
+                ),
+            )
+
+        if expected_source_digest is not None:
+            exp_digest = str(expected_source_digest).strip()
+            if exp_digest and source_digest != exp_digest:
+                raise BenchmarkEntrypointError(
+                    "upstream_source_changed",
+                    (
+                        f"Benchmark source digest drifted between parity verification "
+                        f"({exp_digest}) and seal ({source_digest}); re-run parity first"
+                    ),
+                )
+
+        available_ids = list(runner.available_task_ids())
+        available_set = set(available_ids)
+        raw_selected_ids = job.get("selected_task_ids")
+        requested_selected_ids: list[str] = (
+            [str(t) for t in raw_selected_ids if str(t).strip()]
+            if isinstance(raw_selected_ids, Sequence)
+            and not isinstance(raw_selected_ids, (str, bytes))
+            else []
+        )
+        if requested_selected_ids:
+            unresolved = [t for t in requested_selected_ids if t not in available_set]
+            if unresolved:
+                raise BenchmarkEntrypointError(
+                    "unresolved_benchmark_tasks",
+                    (
+                        f"Selected task IDs could not be resolved against {spec.id}: "
+                        f"{unresolved[:10]}"
+                        + (
+                            f" (+{len(unresolved) - 10} more)"
+                            if len(unresolved) > 10
+                            else ""
+                        )
+                    ),
+                )
+            selected_task_ids = list(dict.fromkeys(requested_selected_ids))
+        else:
+            selected_task_ids = available_ids
+
+        if not selected_task_ids:
+            raise BenchmarkEntrypointError(
+                "empty_task_selection",
+                f"No benchmark tasks selected for {spec.id}",
+            )
+
+        runner_env_files, runner_suite_files = runner.build_sealed_world_files(
+            selected_task_ids=selected_task_ids,
+            upstream_revision=requested_revision,
+        )
+        runner_env_files = dict(runner_env_files)
+        _strip_known_failure_from_env_scenarios(runner_env_files)
+
+        # Fail-closed boundary check: NEVER allow verifier/ or user_simulator/ inside env archive
+        for rel_key in runner_env_files:
+            cleaned_rel = str(rel_key).lstrip("/")
+            if cleaned_rel.startswith(("verifier/", "user_simulator/")):
+                raise BenchmarkEntrypointError(
+                    "verifier_isolation_violation",
+                    f"Refusing to seal held-out path {cleaned_rel!r} into environment_release.tar.gz",
+                )
+
+        loaded_split_counts = _runner_split_counts(runner)
+        all_task_specs: dict[str, Any] = {}
+        for sp in runner.list_splits():
+            for t_spec in runner.list_tasks(split=sp):
+                all_task_specs[t_spec.task_id] = t_spec
+
+        normalized_tools = [
+            norm
+            for norm in (_normalize_tool_entry(item) for item in runner.list_tools())
+            if norm is not None
+        ]
+        tools_doc = normalized_tools or _fallback_benchmark_tools(spec)
+    finally:
+        runner.close()
+
+    release_id = str(job.get("release_id") or "").strip()
+    if not release_id:
+        rev_info = spec.revision_info(requested_revision)
+        release_id = f"{rev_info.release_prefix}-v1"
+    is_subset = bool(job.get("is_subset", False))
+    subset_label_raw = str(job.get("subset_label") or "").strip()
+    subset_label: str | None = (
+        subset_label_raw if (is_subset and subset_label_raw) else None
+    )
+
+    policy_doc: dict[str, Any] = {
+        "rules": [
+            {
+                "id": f"{spec.id}_verifier_contract",
+                "class": "agent_policy",
+                "text": (
+                    f"{spec.name} ({spec.upstream}@{requested_revision}) graded by "
+                    f"{spec.grader_label}."
+                ),
+            }
+        ]
+    }
+
+    scenarios_manifest: list[dict[str, Any]] = []
+    personas: list[dict[str, Any]] = []
+    task_docs: dict[str, list[Any]] = {}
+    split_counter = {"train": 0, "validation": 0, "test": 0}
+    suite_files: dict[str, bytes] = {
+        str(k).lstrip("/"): v for k, v in runner_suite_files.items()
+    }
+    suite_files.setdefault("user_simulator/index.json", b"{}\n")
+
+    tests_summary = (
+        f"Verify {spec.name} task outcome via {spec.grader_label} ({spec.grader_kind})."
+    )
+    scenario_index: dict[str, str] = {}
+
+    for tid in selected_task_ids:
+        slug = safe_task_slug(tid)
+        folder = f"scenarios/{slug}"
+        scenario_rel = f"{folder}/scenario.json"
+        t_spec = all_task_specs.get(tid)
+        raw_split = str(getattr(t_spec, "split", "test") or "test")
+        split_name = "validation" if raw_split == "dev" else raw_split
+        if spec.default_splits.test_only or split_name not in split_counter:
+            split_name = "test"
+        split_counter[split_name] += 1
+
+        prompt_text = str(getattr(t_spec, "prompt", "") or "").strip() or (
+            f"{spec.name} task {tid} ({spec.upstream}@{requested_revision})"
+        )
+        scenarios_manifest.append(
+            {
+                "key": tid,
+                "name": tid,
+                "path": scenario_rel,
+                "folder": folder,
+                "origin": "base",
+                "use_case": spec.domain,
+                "split": split_name,
+            }
+        )
+        scenario_index[tid] = scenario_rel
+        task_docs[tid] = [prompt_text, tests_summary]
+        personas.append(
+            {
+                "scenario_key": tid,
+                "scenario_name": f"{spec.name} · {tid}",
+                "name": spec.name,
+                "situation": prompt_text,
+                "outcome": tests_summary,
+            }
+        )
+        # Preserve agent-safe scenario.json inside suite archive as well
+        if scenario_rel in runner_env_files:
+            suite_files[scenario_rel] = runner_env_files[scenario_rel]
+
+    suite_files["scenarios/index.json"] = _canonical_json_bytes(scenario_index)
+
+    raw_job_splits = job.get("splits")
+    if isinstance(raw_job_splits, Mapping) and "test" in raw_job_splits:
+        train_cnt = int(raw_job_splits.get("train", split_counter["train"]))
+        val_cnt = int(raw_job_splits.get("validation", split_counter["validation"]))
+        test_cnt = int(raw_job_splits.get("test", split_counter["test"]))
+    else:
+        train_cnt = split_counter["train"]
+        val_cnt = split_counter["validation"]
+        test_cnt = split_counter["test"]
+    test_only = bool(
+        job["test_only"]
+        if "test_only" in job and job["test_only"] is not None
+        else (train_cnt == 0)
+    )
+    if spec.default_splits.test_only:
+        test_only = True
+        train_cnt = 0
+    rl_allowed = not test_only
+    splits_doc = {
+        "train": train_cnt,
+        "validation": val_cnt,
+        "test": test_cnt,
+        "test_only": test_only,
+        "rl_allowed": rl_allowed,
+    }
+
+    fixture_digest_val = str(raw_parity_summary.get("fixture_digest") or source_digest)
+    if not _SHA256_DIGEST_RE.match(fixture_digest_val):
+        fixture_digest_val = source_digest
+    parity_summary: dict[str, Any] = {
+        "is_matched": True,
+        "matched": int(raw_parity_summary.get("matched", 0)),
+        "total": int(raw_parity_summary.get("total", 0)),
+        "known_failures": int(raw_parity_summary.get("known_failures", 1)),
+        "known_failure_task": str(
+            raw_parity_summary.get("known_failure_task") or spec.known_failure_task
+        ),
+        "known_failure_matched": True,
+        "verification_mode": str(
+            raw_parity_summary.get("verification_mode") or verification_mode
+        ),
+        "source_mode": source_mode,
+        "world_runtime": world_runtime,
+        "fixture_digest": fixture_digest_val,
+    }
+
+    pinning = _pinning_metadata(spec, repeats=repeats)
+    determinism_meta = {
+        "determinism": spec.determinism,
+        "deterministic_checks": list(spec.deterministic_checks),
+        "llm_judged_checks": list(spec.llm_judged_checks),
+        "determinism_note": spec.determinism_note,
+        "non_deterministic_pinning": pinning,
+    }
+    grader_doc = {
+        "grader_kind": spec.grader_kind,
+        "grader_label": spec.grader_label,
+        "metric_name": spec.metric_name,
+        "repeats": repeats,
+        "runtime_config": dict(runtime_config),
+        **determinism_meta,
+    }
+    upstream_total_tasks = (
+        len(available_ids)
+        if verification_mode == VERIFICATION_MODE_LIVE_WORLD_REPLAY
+        else spec.upstream_total_tasks
+    )
+    benchmark_doc = {
+        "benchmark_id": spec.id,
+        "benchmark_name": spec.name,
+        "release_id": release_id,
+        "category": spec.category,
+        "runner_kind": spec.runner_kind,
+        "upstream": spec.upstream,
+        "upstream_url": spec.upstream_url,
+        "upstream_revision": requested_revision,
+        "upstream_total_tasks": upstream_total_tasks,
+        "license": spec.license,
+        "source_mode": source_mode,
+        "world_runtime": world_runtime,
+        "splits": splits_doc,
+        "test_only": test_only,
+        "rl_allowed": rl_allowed,
+        "rl_message": TEST_ONLY_RL_MESSAGE if test_only else RL_TRAIN_SPLIT_MESSAGE,
+        **grader_doc,
+        "parity": parity_summary,
+    }
+
+    # Preserve runner_env_files (world/* + scenarios/*) intact without mutating checksummed world files!
+    env_files: dict[str, bytes] = {
+        "tools.json": _canonical_json_bytes(tools_doc),
+        "policy.json": _canonical_json_bytes(policy_doc),
+        "grader.json": _canonical_json_bytes(grader_doc),
+        "benchmark.json": _canonical_json_bytes(benchmark_doc),
+        **{
+            str(k).lstrip("/"): v
+            for k, v in runner_env_files.items()
+            if str(k).lstrip("/") != "release.json"
+        },
+    }
+    env_manifest_core: dict[str, Any] = {
+        "schema_version": ENVIRONMENT_RELEASE_SCHEMA,
+        "name": release_id,
+        "source": PUBLIC_BENCHMARK_SOURCE,
+        "source_mode": source_mode,
+        "world_runtime": world_runtime,
+        "is_locked": True,
+        **benchmark_doc,
+        "is_subset": is_subset,
+        "subset_label": subset_label,
+        "metadata": {
+            "public_benchmark": True,
+            "benchmark_id": spec.id,
+            "release_id": release_id,
+            "category": spec.category,
+            "runner_kind": spec.runner_kind,
+            "source_mode": source_mode,
+            "world_runtime": world_runtime,
+        },
+    }
+    env_manifest, env_archive_bytes = build_reproducible_release_tar_gz(
+        "release.json", env_manifest_core, env_files
+    )
+    env_digest = str(env_manifest["digest"])
+
+    proofs_doc = {
+        "parity_proof": {
+            "engine": BENCHMARK_GRADER_PROOF_ENGINE,
+            "verification_mode": parity_summary["verification_mode"],
+            "source_mode": parity_summary["source_mode"],
+            "world_runtime": parity_summary["world_runtime"],
+            "fixture_digest": parity_summary["fixture_digest"],
+            "parity_matched": True,
+            "matched": parity_summary["matched"],
+            "total": parity_summary["total"],
+            "known_failure_task": parity_summary["known_failure_task"],
+            "known_failure_matched": True,
+        }
+    }
+    suite_files["provision.json"] = _canonical_json_bytes({"personas": personas})
+    suite_files["proofs.json"] = _canonical_json_bytes(proofs_doc)
+
+    suite_manifest_core: dict[str, Any] = {
+        "schema_version": SUITE_RELEASE_SCHEMA,
+        "name": f"{release_id}-suite",
+        "environment": {"digest": env_digest},
+        "source": PUBLIC_BENCHMARK_SOURCE,
+        "source_mode": source_mode,
+        "world_runtime": world_runtime,
+        "benchmark_id": spec.id,
+        "release_id": release_id,
+        "upstream_revision": requested_revision,
+        "is_subset": is_subset,
+        "subset_label": subset_label,
+        "scenarios": scenarios_manifest,
+        "policy_profile": {},
+    }
+    suite_manifest, suite_archive_bytes = build_reproducible_release_tar_gz(
+        "suite.json", suite_manifest_core, suite_files
+    )
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    env_archive_name = "environment_release.tar.gz"
+    suite_archive_name = "suite_release.tar.gz"
+    (output_dir / env_archive_name).write_bytes(env_archive_bytes)
+    (output_dir / suite_archive_name).write_bytes(suite_archive_bytes)
+
+    return {
+        "schema_version": BENCHMARK_JOB_RESULT_SCHEMA,
+        "status": "completed",
+        "action": "seal",
+        "benchmark_id": spec.id,
+        "upstream_revision": requested_revision,
+        "source_mode": source_mode,
+        "world_runtime": world_runtime,
+        "verification_mode": verification_mode,
+        "source_digest": source_digest,
+        "loaded_split_counts": loaded_split_counts,
+        "environment_archive": env_archive_name,
+        "suite_archive": suite_archive_name,
+        "environment_manifest": env_manifest,
+        "suite_manifest": suite_manifest,
+        "tools": tools_doc,
+        "policy": policy_doc,
+        "personas": personas,
+        "task_docs": task_docs,
+        "selected_task_ids": selected_task_ids,
+        "splits": splits_doc,
+        "test_only": test_only,
+        "upstream_total_tasks": upstream_total_tasks,
+        "tasks_count": len(selected_task_ids),
+        "parity_summary": parity_summary,
+        "failure": None,
+    }
 
 
 # --- Action: parity ------------------------------------------------------------------
@@ -811,6 +1368,18 @@ def execute_parity_action(job: Mapping[str, Any]) -> dict[str, Any]:
     )
     sample_size = int(job.get("sample_size") or 10)
     allow_revision_mismatch = bool(job.get("allow_revision_mismatch", False))
+
+    if _is_self_contained_runner_spec(spec):
+        return _execute_self_contained_parity(
+            spec,
+            job,
+            requested_revision=requested_revision,
+            runtime_config=runtime_config,
+            upstream_runtime_config=upstream_runtime_config,
+            sample_size=sample_size,
+            repeats=repeats,
+            allow_revision_mismatch=allow_revision_mismatch,
+        )
 
     source = _resolve_benchmark_source(spec.id, job)
     pinning = _pinning_metadata(spec, repeats=repeats)
@@ -1088,6 +1657,19 @@ def execute_seal_action(job: Mapping[str, Any], output_dir: Path) -> dict[str, A
         raise BenchmarkEntrypointError(
             "parity_not_verified",
             "Cannot seal benchmark release without a verified matched parity_summary.",
+        )
+
+    if _is_self_contained_runner_spec(spec):
+        return _execute_self_contained_seal(
+            spec,
+            job,
+            output_dir,
+            requested_revision=requested_revision,
+            runtime_config=runtime_config,
+            repeats=repeats,
+            raw_parity_summary=raw_parity_summary,
+            expected_source_digest=expected_source_digest,
+            allow_revision_mismatch=allow_revision_mismatch,
         )
 
     source = _resolve_benchmark_source(spec.id, job)

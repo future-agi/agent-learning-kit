@@ -1999,6 +1999,7 @@ class HostedScheduler:
         worker_names: dict[str, str] | None = None,
         benchmark_release_path: str | Path | None = None,
         benchmark_suite_path: str | Path | None = None,
+        benchmark_expected_suite_digest: str | None = None,
         benchmark_agent_driver: Callable[..., Any] | None = None,
         benchmark_user_simulator_driver: Callable[..., Any] | None = None,
     ) -> None:
@@ -2013,6 +2014,9 @@ class HostedScheduler:
         )
         self._benchmark_suite_path: Path | None = (
             Path(benchmark_suite_path) if benchmark_suite_path is not None else None
+        )
+        self._benchmark_expected_suite_digest: str | None = (
+            benchmark_expected_suite_digest
         )
         self._benchmark_agent_driver = benchmark_agent_driver
         self._benchmark_user_simulator_driver = benchmark_user_simulator_driver
@@ -2433,6 +2437,7 @@ class HostedScheduler:
             scenario.scenario_key,
             self._benchmark_agent_driver,
             suite_path=self._benchmark_suite_path,
+            expected_suite_digest=self._benchmark_expected_suite_digest,
             user_simulator_driver=self._benchmark_user_simulator_driver,
             require_user_simulator_for_tau2=True,
             expose_http_tool_door=True,
@@ -3345,6 +3350,7 @@ def maybe_dispatch_benchmark_world(
     *,
     suite_archive: str | Path | None = None,
     suite_path: str | Path | None = None,
+    expected_suite_digest: str | None = None,
     max_turns: int | None = None,
     expose_http_tool_door: bool = False,
     nl_judge: Callable[..., Any] | None = None,
@@ -3376,6 +3382,7 @@ def maybe_dispatch_benchmark_world(
         agent_driver,
         suite_archive=suite_archive,
         suite_path=suite_path,
+        expected_suite_digest=expected_suite_digest,
         max_turns=max_turns,
         expose_http_tool_door=expose_http_tool_door,
         nl_judge=nl_judge,

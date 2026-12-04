@@ -25,12 +25,9 @@ import threading
 import urllib.parse
 from collections.abc import Mapping
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from ._errors import BenchError
-
-if TYPE_CHECKING:
-    from .tau_world_runner import Tau2BenchWorldRunner, TauBenchWorldRunner
 
 MAX_REQUEST_BODY_BYTES = 1_048_576  # 1 MiB HTTP request body cap
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
@@ -68,19 +65,29 @@ class AgentWorldFacade:
         "_step_respond_fn",
     )
 
-    def __init__(self, runner: TauBenchWorldRunner | Tau2BenchWorldRunner) -> None:
+    def __init__(self, runner: Any) -> None:
         is_tau2 = hasattr(runner, "list_agent_tools")
-        self._domain = runner.domain
-        self._benchmark_id = runner.benchmark_id
-        self._world_runtime = runner.world_runtime
-        self._wiki = runner.policy if is_tau2 else runner.wiki  # type: ignore[union-attr]
-        self._policy = runner.policy if is_tau2 else runner.wiki  # type: ignore[union-attr]
-        self._rules = () if is_tau2 else runner.rules  # type: ignore[union-attr]
-        self._max_turns = runner._max_turns
+        self._domain = str(getattr(runner, "domain", "") or "")
+        self._benchmark_id = str(getattr(runner, "benchmark_id", "") or "")
+        self._world_runtime = str(getattr(runner, "world_runtime", "") or "")
+        raw_policy = getattr(runner, "policy", None)
+        raw_wiki = getattr(runner, "wiki", None)
+        if is_tau2:
+            self._wiki = str(raw_policy or "")
+            self._policy = str(raw_policy or "")
+            self._rules: tuple[str, ...] = ()
+        else:
+            self._wiki = str(raw_wiki if raw_wiki is not None else (raw_policy or ""))
+            self._policy = str(
+                raw_policy if raw_policy is not None else (raw_wiki or "")
+            )
+            raw_rules = getattr(runner, "rules", ())
+            self._rules = tuple(str(r) for r in (raw_rules or ()))
+        self._max_turns = getattr(runner, "_max_turns", None)
 
         def _list_tools() -> list[dict[str, Any]]:
             if is_tau2:
-                return runner.list_agent_tools()  # type: ignore[union-attr]
+                return runner.list_agent_tools()
             return runner.list_tools()
 
         def _call_tool(
@@ -91,8 +98,12 @@ class AgentWorldFacade:
                 raise BenchError(
                     f"agent facade refuses user-simulator tool {tool_name!r}"
                 )
+            if isinstance(arguments, Mapping) and "requestor" in arguments:
+                raise BenchError(
+                    "agent facade refuses requestor parameter on assistant channel"
+                )
             if is_tau2:
-                return runner.call_agent_tool(tool_name, arguments)  # type: ignore[union-attr]
+                return runner.call_agent_tool(tool_name, arguments)
             return runner.call_tool(tool_name, arguments)
 
         def _record_msg(content: str) -> None:
@@ -160,7 +171,7 @@ class TauWorldToolServer:
 
     def __init__(
         self,
-        runner: TauBenchWorldRunner | Tau2BenchWorldRunner,
+        runner: Any,
         *,
         host: str = "127.0.0.1",
         port: int = 0,
@@ -560,6 +571,14 @@ class TauWorldToolServer:
                     self._send_json(200, {"tools": user_tools})
                     return
                 if parsed.path.startswith("/user/brief/"):
+                    if not hasattr(runner, "user_simulator_brief"):
+                        self._send_json(
+                            400,
+                            {
+                                "error": "user simulator briefs are not supported on this world runtime"
+                            },
+                        )
+                        return
                     task_id = urllib.parse.unquote(parsed.path[len("/user/brief/") :])
                     try:
                         with lock:

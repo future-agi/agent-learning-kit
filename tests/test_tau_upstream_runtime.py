@@ -2131,3 +2131,169 @@ def test_hosted_scheduler_benchmark_world_e2e_happy_and_missing_driver(
     assert len(emitted_wires) == 1
     assert emitted_wires[0]["status"] == "errored"
     assert emitted_wires[0]["failure"]["stage"] == "running"
+
+
+def _local_tau2_extended_checkout() -> Path | None:
+    env_path = _tau2_bench_env_path()
+    if env_path is not None:
+        return env_path
+    parents = Path(__file__).resolve().parents
+    for idx in (2, 3):
+        if idx < len(parents):
+            candidate = parents[idx] / "tau2-bench"
+            if (candidate / "data" / "tau2" / "domains" / "banking_knowledge").is_dir():
+                return candidate.resolve()
+    return None
+
+
+_SKIP_NO_TAU2_EXTENDED = pytest.mark.skipif(
+    _local_tau2_extended_checkout() is None,
+    reason="local tau2-bench checkout (c339866) not present",
+)
+
+
+@_SKIP_NO_TAU2_EXTENDED
+@pytest.mark.parametrize(
+    ("benchmark_id", "domain", "expected_total", "expected_train", "expected_test"),
+    [
+        ("tau2-bench-retail", "retail", 114, 74, 40),
+        ("tau2-bench-airline", "airline", 50, 30, 20),
+        ("tau2-bench-banking-knowledge", "banking_knowledge", 97, 0, 97),
+    ],
+)
+def test_tau2_extended_domains_live_parity_seal_and_trusted_dispatch(
+    tmp_path: Path,
+    benchmark_id: str,
+    domain: str,
+    expected_total: int,
+    expected_train: int,
+    expected_test: int,
+) -> None:
+    """Real upstream τ²-bench retail, airline, and banking_knowledge (grep_only) end-to-end test."""
+    from fi.alk.bench import execute_parity_action, execute_seal_action
+
+    tau2_path = _local_tau2_extended_checkout()
+    assert tau2_path is not None
+    clear_upstream_domain_cache()
+
+    bundle = load_upstream_tau2_domain(tau2_path, domain=domain)  # type: ignore[arg-type]
+    assert bundle.benchmark_id == benchmark_id
+    assert bundle.domain == domain
+    assert len(bundle.tasks) >= expected_total
+    if expected_train > 0:
+        assert bundle.split_counts.get("train", 0) == expected_train
+        assert bundle.split_counts.get("test", 0) == expected_test
+    else:
+        assert len(bundle.base_task_ids) == expected_test
+
+    # 1. Live upstream parity verification against real tau2.evaluator
+    parity_res = execute_parity_action(
+        {
+            "action": "parity",
+            "benchmark_id": benchmark_id,
+            "upstream_source_path": str(tau2_path),
+            "sample_size": 2,
+            "allow_revision_mismatch": True,
+        }
+    )
+    assert parity_res["status"] == "completed"
+    assert parity_res["verification_mode"] == VERIFICATION_MODE_LIVE_WORLD_REPLAY
+    assert parity_res["world_runtime"] == WORLD_RUNTIME_TAU2_BENCH
+    report = parity_res["parity_report"]
+    assert report["is_matched"] is True
+    assert report["known_failure_matched"] is True
+    assert report["matched"] == report["total"] >= 2
+
+    # Pick a task that has concrete gold actions for real tool execution verification
+    sample_task = next(
+        (
+            t
+            for t in bundle.tasks
+            if t.gold_actions
+            and (not bundle.base_task_ids or t.task_id in bundle.base_task_ids)
+        ),
+        bundle.tasks[0],
+    )
+
+    # 2. Seal reproducible environment_release.tar.gz + suite_release.tar.gz
+    seal_dir = tmp_path / f"sealed_{domain}"
+    seal_res = execute_seal_action(
+        {
+            "action": "seal",
+            "benchmark_id": benchmark_id,
+            "upstream_source_path": str(tau2_path),
+            "expected_source_digest": parity_res["source_digest"],
+            "parity_summary": report,
+            "selected_task_ids": [sample_task.task_id],
+            "allow_revision_mismatch": True,
+        },
+        seal_dir,
+    )
+    assert seal_res["status"] == "completed"
+    env_tar = seal_dir / seal_res["environment_archive"]
+    suite_tar = seal_dir / seal_res["suite_archive"]
+    assert env_tar.is_file()
+    assert suite_tar.is_file()
+
+    # Verify strict archive isolation: zero verifier/ files inside environment_release.tar.gz
+    with tarfile.open(env_tar, mode="r:*") as tf:
+        env_names = set(tf.getnames())
+    assert not any(n.startswith("verifier/") for n in env_names)
+    assert "world/manifest_checksums.json" in env_names
+
+    # 3. Boot runner purely from env_tar with load_verifier=False (ZERO checkout needed!)
+    runner = load_benchmark_world_runner(env_tar, load_verifier=False)
+    try:
+        assert isinstance(runner, Tau2BenchWorldRunner)
+        assert runner.domain == domain
+        assert runner.benchmark_id == benchmark_id
+        obs = runner.reset(sample_task.task_id)
+        assert obs["task_id"] == sample_task.task_id
+        assert obs["tools"]
+        with pytest.raises(BenchError, match="not loaded"):
+            runner.expected_ground_truth(sample_task.task_id)
+    finally:
+        runner.close()
+
+    # 4. Run full trusted controller dispatch with real gold tool calls -> trusted verdict
+    gold_actions = list(sample_task.gold_actions)
+    expected_outputs = list(sample_task.expected_outputs)
+    nl_assertions = list(sample_task.nl_assertions)
+
+    def _gold_driver(facade: AgentWorldFacade, obs: dict[str, Any]) -> dict[str, Any]:
+        assert not hasattr(facade, "_runner")
+        for act in gold_actions:
+            if str(act.get("requestor") or "assistant") != "user":
+                facade.call_tool(str(act["name"]), dict(act.get("arguments") or {}))
+        return {"agent_messages": expected_outputs}
+
+    def _user_sim(
+        *,
+        call_user_tool: Any,
+        **_: Any,
+    ) -> None:
+        for act in gold_actions:
+            if str(act.get("requestor") or "assistant") == "user":
+                call_user_tool(str(act["name"]), dict(act.get("arguments") or {}))
+
+    def _stub_nl_judge(nl_assertions: Any, outputs: Any, **_: Any) -> dict[str, bool]:
+        return {str(a): True for a in nl_assertions}
+
+    trial = dispatch_benchmark_world_trial(
+        env_tar,
+        sample_task.task_id,
+        _gold_driver,
+        suite_archive=suite_tar,
+        user_simulator_driver=_user_sim
+        if any(str(a.get("requestor") or "assistant") == "user" for a in gold_actions)
+        else None,
+        nl_judge=_stub_nl_judge if nl_assertions else None,
+    )
+    verdict = trial["benchmark_verdict"]
+    assert verdict is not None
+    assert verdict["grader_kind"] == "tau2_dual_control"
+    assert verdict["benchmark_id"] == benchmark_id
+    assert verdict["errored"] is False
+    assert verdict["grading_status"] == "graded"
+    assert verdict["passed"] is True
+    assert trial["receipt"].status == "passed"
