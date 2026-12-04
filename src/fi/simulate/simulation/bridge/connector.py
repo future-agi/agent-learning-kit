@@ -37,6 +37,10 @@ class ProviderConnector(ABC):
     def call_id(self) -> str | None:
         return None
 
+    @property
+    def listen_url(self) -> str | None:
+        return None
+
     def set_tool_call_listener(
         self, listener: Callable[[dict[str, Any]], None] | None
     ) -> None:

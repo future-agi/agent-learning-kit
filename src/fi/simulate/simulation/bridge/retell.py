@@ -23,6 +23,11 @@ from aiortc.mediastreams import MediaStreamError
 
 from fi.simulate.agent.definition import RetellTargetConfig
 from fi.simulate.agent.definition import RETELL_WEB_CALL_URL
+from fi.simulate.runtime.failures import (
+    notify_provider_throttle,
+    parse_retry_after_seconds,
+    resolve_provider_retry_after_seconds,
+)
 from fi.simulate.simulation.bridge.audio import PCMResampler
 from fi.simulate.simulation.bridge.connector import ConnectorConfig, ProviderConnector
 
@@ -41,10 +46,22 @@ _TIMEOUT_ERRORS = (asyncio.TimeoutError, TimeoutError)
 
 
 class RetellWebCallError(RuntimeError):
-    def __init__(self, code: str, status: int | None = None) -> None:
+    provider = "retell"
+
+    def __init__(
+        self,
+        code: str,
+        status: int | None = None,
+        *,
+        retry_after_s: int | None = None,
+    ) -> None:
         super().__init__(code if status is None else f"{code}:{status}")
         self.code = code
         self.status = status
+        self.retry_after_s = resolve_provider_retry_after_seconds(
+            status=status,
+            retry_after_s=retry_after_s,
+        )
 
     @property
     def retryable(self) -> bool:
@@ -250,9 +267,20 @@ class RetellWebCallConnector(ProviderConnector):
                 json=create,
             ) as response:
                 if response.status != 201:
-                    raise RetellWebCallError(
-                        "retell_webcall_create_failed", response.status
+                    err = RetellWebCallError(
+                        "retell_webcall_create_failed",
+                        response.status,
+                        retry_after_s=parse_retry_after_seconds(
+                            getattr(response, "headers", None)
+                        ),
                     )
+                    if err.retryable:
+                        err._throttle_notified = await notify_provider_throttle(
+                            provider=err.provider,
+                            status=err.status,
+                            retry_after_s=err.retry_after_s,
+                        )
+                    raise err
                 payload = await response.json()
         except _TIMEOUT_ERRORS as exc:
             raise RetellWebCallError("retell_webcall_create_timeout") from exc
@@ -312,9 +340,20 @@ class RetellWebCallConnector(ProviderConnector):
                 json={"identity": "client", "sdp": pc.localDescription.sdp},
             ) as response:
                 if response.status not in (200, 201):
-                    raise RetellWebCallError(
-                        "retell_webcall_session_failed", response.status
+                    err = RetellWebCallError(
+                        "retell_webcall_session_failed",
+                        response.status,
+                        retry_after_s=parse_retry_after_seconds(
+                            getattr(response, "headers", None)
+                        ),
                     )
+                    if err.retryable:
+                        err._throttle_notified = await notify_provider_throttle(
+                            provider=err.provider,
+                            status=err.status,
+                            retry_after_s=err.retry_after_s,
+                        )
+                    raise err
                 answer = await response.json()
         except _TIMEOUT_ERRORS as exc:
             raise RetellWebCallError("retell_webcall_session_timeout") from exc

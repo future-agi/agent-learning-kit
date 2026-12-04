@@ -25,7 +25,22 @@ from .bundle_v2 import EvidenceSeam
 from .call_runner import ArtifactUploader, CallRunnerContext
 from .chat_call_runner import _check_text_usage, handler_child_for
 from .handler_child import HandlerChannel
-from .hosted_scheduler import USER_CANCELED, CallAborted, CallCancelled, CallOutcome, Scenario, World, call_sealed
+from fi.simulate.runtime.failures import PROVIDER_THROTTLE_STATUS_CODES
+
+from .hosted_scheduler import (
+    USER_CANCELED,
+    CallAborted,
+    CallCancelled,
+    CallOutcome,
+    ProviderRateLimitedError,
+    ProviderThrottleCallback,
+    Scenario,
+    World,
+    bind_provider_throttle_callback,
+    call_sealed,
+    current_provider_throttle_callback,
+    notify_provider_throttled,
+)
 from .isolated_process import (
     CHANNEL_FD_ENV,
     MAX_CHANNEL_MESSAGE_BYTES,
@@ -82,6 +97,66 @@ _CHAT_ENV = frozenset(
         "ALK_SIMULATOR_FUNDING",
     }
 )
+
+
+_PROVIDER_THROTTLED_SEND_SECONDS = 10.0
+
+
+def _provider_throttle_server(
+    on_throttled: ProviderThrottleCallback | None,
+    loop: asyncio.AbstractEventLoop,
+) -> Callable[[dict[str, Any]], dict[str, Any]] | None:
+    if on_throttled is None:
+        return None
+
+    def serve(request: dict[str, Any]) -> dict[str, Any]:
+        if request.get("op") != "provider_throttled":
+            return {}
+        provider = request.get("provider")
+        status_code = request.get("status_code")
+        retry_after_s = request.get("retry_after_s")
+        if (
+            not isinstance(provider, str)
+            or not provider.strip()
+            or isinstance(status_code, bool)
+            or status_code not in PROVIDER_THROTTLE_STATUS_CODES
+            or isinstance(retry_after_s, bool)
+            or not isinstance(retry_after_s, int)
+        ):
+            return {}
+        sent = asyncio.run_coroutine_threadsafe(
+            on_throttled(provider.strip().lower(), status_code, retry_after_s),
+            loop,
+        )
+        try:
+            sent.result(timeout=_PROVIDER_THROTTLED_SEND_SECONDS)
+        except Exception as exc:  # noqa: BLE001 - pause stays armed on parent loop
+            logger.warning(
+                "provider_throttled_not_sent provider=%s: %s",
+                provider,
+                type(exc).__name__,
+            )
+        return {}
+
+    return serve
+
+
+def _valid_rate_limit_payload(raw: Any) -> tuple[str, int, int] | None:
+    if not isinstance(raw, dict):
+        return None
+    provider = raw.get("provider")
+    status_code = raw.get("status_code")
+    retry_after_s = raw.get("retry_after_s")
+    if (
+        isinstance(provider, str)
+        and provider.strip()
+        and not isinstance(status_code, bool)
+        and status_code in PROVIDER_THROTTLE_STATUS_CODES
+        and isinstance(retry_after_s, int)
+        and not isinstance(retry_after_s, bool)
+    ):
+        return provider.strip().lower(), status_code, retry_after_s
+    return None
 
 
 _SCENARIO_TURN_DRAIN_SECONDS = 5.0
@@ -500,6 +575,65 @@ class _ChatTurnAnnouncer:
         threading.Thread(target=run, name="chat-turn-announcer", daemon=True).start()
         await answered
 
+    def _send_provider_throttled_sync(
+        self, provider: str, status_code: int, retry_after_s: int
+    ) -> None:
+        with self._lock:
+            if self._broken:
+                return
+            try:
+                encoded = encode_message(
+                    {
+                        "op": "provider_throttled",
+                        "provider": provider,
+                        "status_code": status_code,
+                        "retry_after_s": retry_after_s,
+                    }
+                )
+                send_message(self._channel, encoded)
+                deadline = time.monotonic() + self._timeout_seconds
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return
+                    readable, _, _ = select.select([self._channel], [], [], remaining)
+                    if not readable:
+                        return
+                    reply = receive_message(
+                        self._channel, limit=MAX_CHANNEL_MESSAGE_BYTES
+                    )
+                    if not isinstance(reply.get("seq"), int):
+                        return
+            except Exception as exc:  # noqa: BLE001 - best-effort early signal
+                self._broken = True
+                logger.warning(
+                    "chat_worker_throttle_channel_failed: %s", type(exc).__name__
+                )
+
+    async def send_provider_throttled(
+        self, provider: str, status_code: int, retry_after_s: int
+    ) -> None:
+        if self._broken:
+            return
+        loop = asyncio.get_running_loop()
+        answered: asyncio.Future[None] = loop.create_future()
+
+        def settle() -> None:
+            if not answered.done():
+                answered.set_result(None)
+
+        def run() -> None:
+            try:
+                self._send_provider_throttled_sync(provider, status_code, retry_after_s)
+            finally:
+                with contextlib.suppress(RuntimeError):
+                    loop.call_soon_threadsafe(settle)
+
+        threading.Thread(
+            target=run, name="chat-throttle-announcer", daemon=True
+        ).start()
+        await answered
+
     def close(self) -> None:
         self._broken = True
         with contextlib.suppress(OSError):
@@ -507,6 +641,7 @@ class _ChatTurnAnnouncer:
         with self._lock:
             with contextlib.suppress(OSError):
                 self._channel.close()
+
 
 
 class IsolatedChatCallRunner:
@@ -520,6 +655,11 @@ class IsolatedChatCallRunner:
         self._context = context
         # Each trial runs in a worker of its own, so whether it started from the seed is read here, before its setup.
         self._records = TrialRecords(sealed_seed(context.work_directory))
+
+    @property
+    def provider(self) -> str | None:
+        connector = self._context.job.agent.connector.strip().lower()
+        return "retell" if connector == "retell_chat" else None
 
     async def before_setup(self, runtime: EnvironmentRuntime) -> None:
         """Read the trial's start on its reset world, before the scenario's setup writes."""
@@ -569,17 +709,51 @@ class IsolatedChatCallRunner:
                 if handlers is not None:
                     handlers.close()
             raise
+        early_throttle_signaled = False
+        parent_on_throttled = current_provider_throttle_callback()
+
+        async def forward_worker_throttle(
+            provider: str, status_code: int, retry_after_s: int
+        ) -> None:
+            nonlocal early_throttle_signaled
+            early_throttle_signaled = True
+            assert parent_on_throttled is not None
+            await parent_on_throttled(provider, status_code, retry_after_s)  # type: ignore[arg-type]
+
+        loop = asyncio.get_running_loop()
+        throttle_server = _provider_throttle_server(
+            forward_worker_throttle if parent_on_throttled is not None else None,
+            loop,
+        )
         turn_bridge = (
             _ScenarioTurnBridge(
                 context.scenario_turn,
                 scenario.scenario_key,
-                asyncio.get_running_loop(),
+                loop,
             )
             if context.scenario_turn is not None
             else None
         )
         try:
             handler_fd = handlers.sock.fileno() if handlers is not None else None
+            worker_kwargs: dict[str, Any] = {
+                "environ": environ,
+                "work_directory": context.work_directory / "chat-workers",
+                "stop_requested": context.stop_requested,
+                "pass_fds": (handler_fd,) if handler_fd is not None else (),
+            }
+            if throttle_server is not None and turn_bridge is not None:
+
+                def _combined_serve(request: dict[str, Any]) -> dict[str, Any]:
+                    if request.get("op") == "provider_throttled":
+                        return throttle_server(request)
+                    return turn_bridge.serve(request)
+
+                worker_kwargs["serve"] = _combined_serve
+            elif throttle_server is not None:
+                worker_kwargs["serve"] = throttle_server
+            elif turn_bridge is not None:
+                worker_kwargs["serve"] = turn_bridge.serve
             result = await run_json_worker(
                 "fi.alk.harness.chat_worker",
                 {
@@ -603,11 +777,7 @@ class IsolatedChatCallRunner:
                     "scenario_id": scenario.scenario_id,
                     "start": self._records.start_of(id(runtime)),
                 },
-                environ=environ,
-                work_directory=context.work_directory / "chat-workers",
-                stop_requested=context.stop_requested,
-                pass_fds=(handler_fd,) if handler_fd is not None else (),
-                **({"serve": turn_bridge.serve} if turn_bridge is not None else {}),
+                **worker_kwargs,
             )
         except IsolatedWorkerError:
             if not context.stop_requested():
@@ -622,6 +792,15 @@ class IsolatedChatCallRunner:
                 await turn_bridge.drain()
         # The worker sealed the call: what follows delivers it, and a stop no longer cuts that.
         call_sealed()
+        if "error" in result and not early_throttle_signaled:
+            fallback_rate_limit = _valid_rate_limit_payload(result.get("rate_limit"))
+            if fallback_rate_limit is not None:
+                provider_name, status_code, retry_after_s = fallback_rate_limit
+                await notify_provider_throttled(
+                    provider=provider_name,
+                    status_code=status_code,  # type: ignore[arg-type]
+                    retry_after_s=retry_after_s,
+                )
         await _record_worker_usage(context.usage_reporter, result.get("usage") or [], funding)
         artifact_ids = {}
         artifacts = list(result.get("artifacts", []))
@@ -652,6 +831,16 @@ class IsolatedChatCallRunner:
             # The worker sealed the call the person stopped: what it kept goes with the stop.
             raise CallCancelled(partial=outcome)
         if "error" in result:
+            rate_limit = _valid_rate_limit_payload(result.get("rate_limit"))
+            if rate_limit is not None:
+                provider_name, status_code, retry_after_s = rate_limit
+                raise ProviderRateLimitedError(
+                    f"chat_worker_failed: {result['error']}",
+                    provider=provider_name,
+                    status_code=status_code,  # type: ignore[arg-type]
+                    retry_after_s=retry_after_s,
+                    partial=outcome,
+                )
             raise CallAborted(
                 f"chat_worker_failed: {result['error']}",
                 marker=result.get("error_marker"),
@@ -749,9 +938,13 @@ async def main() -> None:
     collector = _ArtifactCollector()
     usage = _UsageCollector()
     announcer: _ChatTurnAnnouncer | None = None
+    throttle_token = None
     if channel_fd_raw := os.environ.get(CHANNEL_FD_ENV):
         try:
             announcer = _ChatTurnAnnouncer(int(channel_fd_raw))
+            throttle_token = bind_provider_throttle_callback(
+                announcer.send_provider_throttled
+            )
         except (ValueError, OSError) as exc:
             logger.warning("chat_worker_turn_channel_unavailable: %s", type(exc).__name__)
     try:
@@ -817,6 +1010,12 @@ async def main() -> None:
             "error_code": exc.code,
             "error_marker": exc.marker,
         }
+        if isinstance(exc, ProviderRateLimitedError):
+            result["rate_limit"] = {
+                "provider": exc.provider,
+                "status_code": exc.status_code,
+                "retry_after_s": exc.retry_after_s,
+            }
         if exc.partial is not None:
             result["partial"] = asdict(exc.partial)
         if collector.artifacts:
@@ -829,6 +1028,8 @@ async def main() -> None:
     except Exception as exc:  # noqa: BLE001 - return a secret-safe worker failure
         result = {"error": type(exc).__name__}
     finally:
+        if throttle_token is not None:
+            throttle_token.var.reset(throttle_token)
         if announcer is not None:
             announcer.close()
     result["usage"] = usage.records

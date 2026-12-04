@@ -122,6 +122,13 @@ from fi.simulate.runtime import (
     derive_test_case_id,
     new_run_id,
 )
+from fi.simulate.runtime.failures import (
+    MAX_PROVIDER_RETRY_AFTER_SECONDS,
+    PROVIDER_THROTTLE_NOTIFIER,
+    PROVIDER_THROTTLE_STATUS_CODES,
+    parse_retry_after_seconds,
+    resolve_provider_retry_after_seconds,
+)
 from fi.simulate.simulation.engines.base import BaseEngine
 from fi.simulate.simulation.generator import ScenarioGenerator
 from fi.simulate.simulation.models import Persona, Scenario, TestCaseResult, TestReport
@@ -1644,6 +1651,15 @@ async def _without_hold_marker(
             on_unspoken(text)
 
 
+def _connected_call_id(*candidates: object) -> str | None:
+    for candidate in candidates:
+        if isinstance(candidate, str):
+            normalized = candidate.strip()
+            if normalized:
+                return normalized[:255]
+    return None
+
+
 async def _announce_call(provider_call_id: str | None) -> None:
     """Tell the hosting harness the provider's id for the call just placed. Never fails the call."""
     on_call_connected = CALL_CONNECTED.get()
@@ -1657,7 +1673,85 @@ async def _announce_call(provider_call_id: str | None) -> None:
         )
 
 
-def _announce_in_background(provider_call_id: str | None) -> asyncio.Task[None]:
+async def _announce_provider_throttled(
+    outcome: "_CaseOutcome", *, exc: BaseException | None = None
+) -> None:
+    """Tell the hosting harness immediately when a provider returned retryable 429/503."""
+    if exc is not None and getattr(exc, "_throttle_notified", False):
+        return
+    on_throttled = PROVIDER_THROTTLED.get()
+    if on_throttled is None or outcome.failure is None or not outcome.failure.retryable:
+        return
+    details = outcome.failure.details if isinstance(outcome.failure.details, dict) else {}
+    raw_status = details.get("http_status")
+    if isinstance(raw_status, bool) or not isinstance(raw_status, int):
+        return
+    if raw_status not in PROVIDER_THROTTLE_STATUS_CODES:
+        return
+    provider = details.get("provider")
+    if not isinstance(provider, str) or not provider.strip():
+        return
+    retry_after_s = resolve_provider_retry_after_seconds(
+        status=raw_status,
+        retry_after_s=details.get("retry_after_s"),
+    )
+    if retry_after_s is None:
+        return
+    try:
+        await on_throttled(provider.strip().lower(), raw_status, retry_after_s)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "provider throttled callback failed", exc_info=redacted_exc_info(exc)
+        )
+
+
+async def _announce_call_monitor(
+    provider: str | None,
+    listen_url: str | None,
+    expires_at: str | None = None,
+) -> None:
+    """Tell the hosting harness a call's live-listen URL. Never fails the call or logs the URL."""
+    on_call_monitor = CALL_MONITOR.get()
+    if on_call_monitor is None or not provider or not listen_url:
+        return
+    try:
+        await on_call_monitor(provider, listen_url, expires_at)
+    except Exception as exc:  # noqa: BLE001
+        # Capability URL: log only the exception type, never the message or traceback.
+        logger.error(
+            "voice call monitor callback failed: %s",
+            type(exc).__name__,
+        )
+
+
+async def _announce_call_sequence(
+    provider_call_id: str | None,
+    *,
+    monitor_provider: str | None = None,
+    listen_url: str | None = None,
+    expires_at: str | None = None,
+) -> None:
+    await _announce_call(provider_call_id)
+    if monitor_provider and listen_url:
+        await _announce_call_monitor(monitor_provider, listen_url, expires_at)
+
+
+def _announce_in_background(
+    provider_call_id: str | None,
+    *,
+    monitor_provider: str | None = None,
+    listen_url: str | None = None,
+    expires_at: str | None = None,
+) -> asyncio.Task[None]:
+    if monitor_provider and listen_url:
+        return asyncio.create_task(
+            _announce_call_sequence(
+                provider_call_id,
+                monitor_provider=monitor_provider,
+                listen_url=listen_url,
+                expires_at=expires_at,
+            )
+        )
     return asyncio.create_task(_announce_call(provider_call_id))
 
 
@@ -3005,7 +3099,7 @@ class LiveKitEngine(BaseEngine):
                     agent_definition.agent_name or agent_definition.name
                 )
                 try:
-                    await asyncio.wait_for(
+                    dispatch = await asyncio.wait_for(
                         api_client.agent_dispatch.create_dispatch(
                             api.CreateAgentDispatchRequest(
                                 agent_name=dispatch_agent_name,
@@ -3053,7 +3147,20 @@ class LiveKitEngine(BaseEngine):
                     run_id,
                     test_case_id,
                 )
+                announce_task = _announce_in_background(
+                    _connected_call_id(room_name, getattr(dispatch, "id", None))
+                )
             if profile.uses_web_audio_bridge:
+                observed_throttle: list[tuple[str, int, int]] = []
+                parent_throttle = PROVIDER_THROTTLED.get()
+
+                async def _capture_bridge_throttle(
+                    provider: str, status_code: int, retry_after_s: int
+                ) -> None:
+                    observed_throttle.append((provider, status_code, retry_after_s))
+                    if parent_throttle is not None:
+                        await parent_throttle(provider, status_code, retry_after_s)
+
                 try:
                     connector = profile.build_connector(
                         provider_target,
@@ -3073,20 +3180,53 @@ class LiveKitEngine(BaseEngine):
                         identity=bridge_identity or "fagi-provider-bridge",
                         connector=connector,
                     )
-                    await asyncio.wait_for(
-                        audio_bridge.connect(), timeout=connect_timeout
-                    )
+                    throttle_token = PROVIDER_THROTTLED.set(_capture_bridge_throttle)
+                    try:
+                        await asyncio.wait_for(
+                            audio_bridge.connect(), timeout=connect_timeout
+                        )
+                    finally:
+                        PROVIDER_THROTTLED.reset(throttle_token)
                     provider_call_id = audio_bridge.call_id
                     bridge_task = asyncio.create_task(audio_bridge.run())
-                    announce_task = _announce_in_background(provider_call_id)
-                except asyncio.TimeoutError:
-                    outcome = _failure_outcome(
-                        TestCaseStatus.TIMED_OUT,
-                        FailureStage.PREPARING,
-                        "web_bridge_start_timeout",
-                        "Provider web call creation exceeded its deadline",
-                        retryable=True,
+                    monitor_url = (
+                        getattr(audio_bridge, "listen_url", None)
+                        if profile.bridge_provider == "vapi"
+                        else None
                     )
+                    announce_task = _announce_in_background(
+                        provider_call_id,
+                        monitor_provider=(
+                            profile.bridge_provider if monitor_url else None
+                        ),
+                        listen_url=monitor_url,
+                    )
+                except asyncio.TimeoutError:
+                    if observed_throttle:
+                        throttled_provider, throttled_status, throttled_retry_after = (
+                            observed_throttle[-1]
+                        )
+                        outcome = _failure_outcome(
+                            TestCaseStatus.FAILED,
+                            FailureStage.PREPARING,
+                            "web_bridge_start_failed",
+                            "Failed to start the provider web bridge",
+                            retryable=True,
+                            details={
+                                "operation": "web_bridge_start",
+                                "provider": throttled_provider,
+                                "http_status": throttled_status,
+                                "retry_after_s": throttled_retry_after,
+                            },
+                        )
+                    else:
+                        outcome = _failure_outcome(
+                            TestCaseStatus.TIMED_OUT,
+                            FailureStage.PREPARING,
+                            "web_bridge_start_timeout",
+                            "Provider web call creation exceeded its deadline",
+                            retryable=True,
+                        )
                     raise _PreparationFailed
                 except Exception as exc:
                     logger.warning(
@@ -3098,7 +3238,11 @@ class LiveKitEngine(BaseEngine):
                             "transport": transport.kind,
                         },
                     )
-                    outcome = _web_bridge_start_failure(exc)
+                    outcome = _web_bridge_start_failure(
+                        exc, provider=profile.bridge_provider
+                    )
+                    if not observed_throttle:
+                        await _announce_provider_throttled(outcome, exc=exc)
                     raise _PreparationFailed
             if profile.places_outbound_call and api_client is not None:
                 try:
@@ -3110,7 +3254,7 @@ class LiveKitEngine(BaseEngine):
                             "room_name": room_name,
                         },
                     )
-                    await asyncio.wait_for(
+                    sip_call_id = await asyncio.wait_for(
                         _dial_sip_participant(
                             api_client,
                             room,
@@ -3127,6 +3271,9 @@ class LiveKitEngine(BaseEngine):
                             ),
                         ),
                         timeout=sip_answer_timeout,
+                    )
+                    announce_task = _announce_in_background(
+                        _connected_call_id(sip_call_id, room_name)
                     )
                 except asyncio.TimeoutError:
                     outcome = _failure_outcome(
@@ -3204,7 +3351,16 @@ class LiveKitEngine(BaseEngine):
                         call_originator.start(), timeout=connect_timeout
                     )
                     provider_call_id = originated_call.call_id
-                    announce_task = _announce_in_background(provider_call_id)
+                    originated_listen_url = (
+                        getattr(originated_call, "listen_url", None)
+                        if name == "vapi"
+                        else None
+                    )
+                    announce_task = _announce_in_background(
+                        provider_call_id,
+                        monitor_provider="vapi" if originated_listen_url else None,
+                        listen_url=originated_listen_url,
+                    )
                 except asyncio.TimeoutError:
                     outcome = _failure_outcome(
                         TestCaseStatus.TIMED_OUT,
@@ -3223,15 +3379,24 @@ class LiveKitEngine(BaseEngine):
                             "test_case_id": test_case_id,
                         },
                     )
+                    originator_details = _safe_provider_error_details(
+                        exc, operation=f"{name}_call_start"
+                    )
+                    originator_details.setdefault("provider", name)
+                    originator_status = originator_details.get("http_status")
+                    originator_retryable = bool(getattr(exc, "retryable", False)) or (
+                        isinstance(originator_status, int)
+                        and (originator_status == 429 or originator_status >= 500)
+                    )
                     outcome = _failure_outcome(
                         TestCaseStatus.FAILED,
                         FailureStage.PREPARING,
                         f"{name}_call_start_failed",
                         f"Failed to start the {name.capitalize()} call",
-                        details=_safe_provider_error_details(
-                            exc, operation=f"{name}_call_start"
-                        ),
+                        retryable=originator_retryable,
+                        details=originator_details,
                     )
+                    await _announce_provider_throttled(outcome, exc=exc)
                     raise _PreparationFailed
             if (
                 _dispatch_ack_enabled()
@@ -3297,6 +3462,13 @@ class LiveKitEngine(BaseEngine):
                     caller_verification = "unverified"
                 else:
                     caller_verification = "matched"
+            if announce_task is None:
+                connected_id = _connected_call_id(
+                    target.attributes.get("sip.callID") if profile.is_sip else None,
+                    room_name,
+                    target.sid,
+                )
+                announce_task = _announce_in_background(connected_id)
             if caller_barge_in is not None:
                 for participant in room.remote_participants.values():
                     if str(participant.identity) != target.identity:
@@ -4695,6 +4867,12 @@ _STOP_POLL_SECONDS = 0.25
 CALL_CONNECTED: contextvars.ContextVar[Callable[[str], Awaitable[None]] | None] = (
     contextvars.ContextVar("livekit_call_connected", default=None)
 )
+
+PROVIDER_THROTTLED = PROVIDER_THROTTLE_NOTIFIER
+
+CALL_MONITOR: contextvars.ContextVar[
+    Callable[[str, str, str | None], Awaitable[None]] | None
+] = contextvars.ContextVar("livekit_call_monitor", default=None)
 
 SCENARIO_TURN: contextvars.ContextVar[
     Callable[[dict[str, Any]], Awaitable[None]] | None
@@ -6204,16 +6382,25 @@ def _has_natural_terminal_exchange(
     return False
 
 
-def _web_bridge_start_failure(exc: BaseException) -> _CaseOutcome:
+def _web_bridge_start_failure(
+    exc: BaseException, *, provider: str | None = None
+) -> _CaseOutcome:
     """The case outcome when a provider's web bridge doesn't start. A cause the bridge marks
     as passing (a rate limit, media servers at capacity, a timeout) can be retried."""
+    details = _safe_provider_error_details(exc, operation="web_bridge_start")
+    resolved_provider = provider or getattr(exc, "provider", None)
+    if (
+        isinstance(resolved_provider, str)
+        and re.fullmatch(r"[a-z0-9_-]{1,64}", resolved_provider.strip().lower())
+    ):
+        details.setdefault("provider", resolved_provider.strip().lower())
     return _failure_outcome(
         TestCaseStatus.FAILED,
         FailureStage.PREPARING,
         "web_bridge_start_failed",
         "Failed to start the provider web bridge",
         retryable=bool(getattr(exc, "retryable", False)),
-        details=_safe_provider_error_details(exc, operation="web_bridge_start"),
+        details=details,
     )
 
 
@@ -6540,7 +6727,7 @@ async def _dial_sip_participant(
     api_client: api.LiveKitAPI,
     room: rtc.Room,
     request: api.CreateSIPParticipantRequest,
-) -> None:
+) -> str | None:
     """Place an outbound SIP call and return once the callee answers.
 
     ``wait_until_answered`` is deliberately not used: LiveKit servers whose
@@ -6552,12 +6739,16 @@ async def _dial_sip_participant(
     identity = request.participant_identity
     settled = asyncio.Event()
     ended_reason: list[str] = []
+    answered_call_id: list[str] = []
 
     def check_answered(participant) -> None:
         if (
             participant.identity == identity
             and participant.attributes.get("sip.callStatus") == "active"
         ):
+            sip_attr_id = participant.attributes.get("sip.callID")
+            if isinstance(sip_attr_id, str) and sip_attr_id.strip():
+                answered_call_id.append(sip_attr_id.strip())
             settled.set()
 
     def on_attributes_changed(_changed, participant) -> None:
@@ -6578,7 +6769,7 @@ async def _dial_sip_participant(
     for event, listener in listeners:
         room.on(event, listener)
     try:
-        await api_client.sip.create_sip_participant(request)
+        sip_info = await api_client.sip.create_sip_participant(request)
         for participant in list(room.remote_participants.values()):
             check_answered(participant)
         await settled.wait()
@@ -6587,6 +6778,12 @@ async def _dial_sip_participant(
             _remove_room_listener(room, event, listener)
     if ended_reason:
         raise SIPCallEndedError(ended_reason[0])
+    return _connected_call_id(
+        getattr(sip_info, "sip_call_id", None),
+        answered_call_id[0] if answered_call_id else None,
+        getattr(sip_info, "participant_id", None),
+        getattr(sip_info, "room_name", None),
+    )
 
 
 async def _close_agent_session(session: AgentSession, *, timeout: float) -> None:
@@ -6653,7 +6850,7 @@ _LIVEKIT_INBOUND_TRUNK_ENV = "LIVEKIT_INBOUND_TRUNK_ID"
 
 
 def _safe_provider_error_details(
-    exc: Exception, *, operation: str
+    exc: BaseException, *, operation: str
 ) -> dict[str, object]:
     """Extract sanitized error attributes for report failures.
 
@@ -6663,15 +6860,27 @@ def _safe_provider_error_details(
 
     code = getattr(exc, "code", None)
     code_value = getattr(code, "value", code)
-    status = getattr(exc, "status", None) or getattr(exc, "status_code", None)
+    response = getattr(exc, "response", None)
+    status = (
+        getattr(exc, "status", None)
+        or getattr(exc, "status_code", None)
+        or getattr(response, "status_code", None)
+    )
     details: dict[str, object] = {
         "operation": operation,
         "exception_type": type(exc).__name__,
     }
+    provider_name = getattr(exc, "provider", None)
+    if (
+        isinstance(provider_name, str)
+        and re.fullmatch(r"[a-z0-9_-]{1,64}", provider_name.strip().lower())
+    ):
+        details["provider"] = provider_name.strip().lower()
     if isinstance(code_value, (str, int)) and re.fullmatch(
         r"[a-z_]{1,64}|[0-9]{3}", str(code_value)
     ):
         details["provider_code"] = code_value
+    http_status: int | None = None
     if status is not None:
         try:
             http_status = int(status)
@@ -6679,6 +6888,19 @@ def _safe_provider_error_details(
             http_status = None
         if http_status is not None and 100 <= http_status <= 599:
             details["http_status"] = http_status
+    if http_status in PROVIDER_THROTTLE_STATUS_CODES:
+        retry_after_s = getattr(exc, "retry_after_s", None)
+        if retry_after_s is None:
+            retry_after_s = resolve_provider_retry_after_seconds(
+                status=http_status,
+                retry_after_s=parse_retry_after_seconds(
+                    getattr(response, "headers", None)
+                ),
+            )
+        if isinstance(retry_after_s, int) and not isinstance(retry_after_s, bool):
+            details["retry_after_s"] = max(
+                0, min(retry_after_s, MAX_PROVIDER_RETRY_AFTER_SECONDS)
+            )
     metadata = getattr(exc, "metadata", None)
     if isinstance(metadata, dict):
         for key in ("sip_status_code", "sip-code"):
