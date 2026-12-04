@@ -2,7 +2,7 @@
   "name": "st_cancel_with_notice",
   "scenario_key": "st-cancel-with-notice",
   "scenario_id": "",
-  "use_case": "visit cancelled and notice",
+  "use_case": "Report, move and cancel scheduled visits",
   "branch": "Lucy Zhang cancels Thursday's pest visit and wants written confirmation",
   "tests": "VIS03 is cancelled and a visit_cancelled notice queued after it",
   "instruction": "Cancel your Thursday PestAway visit (you are going away) and ask for written confirmation.\n\nYour details:\n- Name: Lucy Zhang\n- Email: lucy.zhang@example.com\n- Phone: +1 617 555 0120\n- Apartment: Elm Terrace 106",
@@ -10,11 +10,11 @@
   "persona": {
     "name": "Lucy Zhang",
     "gender": "female",
-    "age_group": "32-40",
-    "occupation": "Tenant",
-    "location": "United States",
-    "personality": "Professional and formal",
-    "communication_style": "Direct and concise",
+    "age_group": "18-25",
+    "occupation": "University student",
+    "location": "Boston, MA, United States",
+    "personality": "Skeptical and cautious",
+    "communication_style": "Questioning, asks follow-ups",
     "initial_message": "I need to cancel Thursday's pest visit. Can you send me a confirmation?",
     "languages": [
       "English"
@@ -26,7 +26,11 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "tenant_id": "T20",
+    "unit_id": "U22",
+    "visit_id": "VIS03",
+    "work_order_id": "WO13"
   },
   "solution": [
     {

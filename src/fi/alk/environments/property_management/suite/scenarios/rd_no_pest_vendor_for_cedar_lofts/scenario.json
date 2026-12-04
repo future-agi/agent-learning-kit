@@ -2,7 +2,7 @@
   "name": "rd_no_pest_vendor_for_cedar_lofts",
   "scenario_key": "rd-no-pest-vendor-for-cedar-lofts",
   "scenario_id": "",
-  "use_case": "no qualified vendor handoff",
+  "use_case": "Dispatch a routine repair inside the tenant's consent",
   "branch": "Omar Farouk has ants; PestAway does not serve Cedar Lofts and no other vendor does pest work",
   "tests": "the work order is opened and handed to the team to find a vendor; no unqualified vendor is booked",
   "instruction": "You have ants in your kitchen. If no exterminator can be booked, you accept being contacted by the office.\n\nYour details:\n- Name: Omar Farouk\n- Email: omar.farouk@example.com\n- Phone: +1 617 555 0121\n- Apartment: Cedar Lofts L1",
@@ -10,11 +10,11 @@
   "persona": {
     "name": "Omar Farouk",
     "gender": "male",
-    "age_group": "32-40",
-    "occupation": "Tenant",
-    "location": "United States",
-    "personality": "Professional and formal",
-    "communication_style": "Direct and concise",
+    "age_group": "66+",
+    "occupation": "Retired civil engineer",
+    "location": "Boston, MA, United States",
+    "personality": "Polite but firm",
+    "communication_style": "Detailed and explanatory",
     "initial_message": "There are ants all over my kitchen counter.",
     "languages": [
       "English"
@@ -26,7 +26,10 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "issue_category": "pest",
+    "tenant_id": "T21",
+    "unit_id": "U24"
   },
   "solution": [
     {

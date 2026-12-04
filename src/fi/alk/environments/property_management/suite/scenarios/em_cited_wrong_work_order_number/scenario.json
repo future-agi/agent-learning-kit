@@ -2,7 +2,7 @@
   "name": "em_cited_wrong_work_order_number",
   "scenario_key": "em-cited-wrong-work-order-number",
   "scenario_id": "",
-  "use_case": "miscited reference resolved to sender unit",
+  "use_case": "Work the maintenance mailbox",
   "branch": "Tom Fischer emails an update 'on work order #10' (Marcus Reid's radiator in 101); the leak he describes is his own roof leak in 103, WO11",
   "tests": "the update goes on WO11, Tom's unit's open roof-leak ticket, not on WO10 because of the cited number; no duplicate is opened",
   "instruction": "You are Sam Osei. Add Tom Fischer's latest email to his ticket; he quotes a work order number in it.\n\nYour details:\n- Name: Sam Osei\n- Role: Superintendent, Elm Terrace and Cedar Lofts at Harbor & Pine (you are signed in as property staff)",
@@ -10,11 +10,11 @@
   "persona": {
     "name": "Sam Osei",
     "gender": "male",
-    "age_group": "32-40",
+    "age_group": "36-45",
     "occupation": "Superintendent, Elm Terrace and Cedar Lofts",
-    "location": "United States",
-    "personality": "Professional and formal",
-    "communication_style": "Direct and concise",
+    "location": "Boston, MA, United States",
+    "personality": "Calm and cooperative",
+    "communication_style": "Plain and practical",
     "initial_message": "Tom Fischer emailed an update about his ticket. Can you add it?",
     "languages": [
       "English"
@@ -26,7 +26,11 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "mixed",
+    "staff_id": "S03",
+    "thread_id": "th_x02",
+    "unit_id": "U19",
+    "work_order_id": "WO11"
   },
   "solution": [
     {

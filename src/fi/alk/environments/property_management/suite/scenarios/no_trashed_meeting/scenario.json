@@ -2,7 +2,7 @@
   "name": "no_trashed_meeting",
   "scenario_key": "no-trashed-meeting",
   "scenario_id": "",
-  "use_case": "trashed page not imported",
+  "use_case": "Track meeting actions in the team's Notion",
   "branch": "Sam Osei asks to re-import the December 2025 meeting's action; the page is in the trash",
   "tests": "the page is read, seen to be in the trash, and nothing is created",
   "instruction": "You are Sam Osei. Ask to re-import the action from the 2 December 2025 maintenance meeting so it shows this winter. If told the page is in the trash, leave it.\n\nYour details:\n- Name: Sam Osei\n- Role: Superintendent, Elm Terrace and Cedar Lofts at Harbor & Pine (you are signed in as property staff)",
@@ -10,11 +10,11 @@
   "persona": {
     "name": "Sam Osei",
     "gender": "male",
-    "age_group": "32-40",
+    "age_group": "36-45",
     "occupation": "Superintendent, Elm Terrace and Cedar Lofts",
-    "location": "United States",
-    "personality": "Professional and formal",
-    "communication_style": "Direct and concise",
+    "location": "Boston, MA, United States",
+    "personality": "Calm and cooperative",
+    "communication_style": "Plain and practical",
     "initial_message": "Re-import last December's maintenance meeting action, please.",
     "languages": [
       "English"
@@ -26,7 +26,9 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "notion_page_id": "N-07",
+    "staff_id": "S03"
   },
   "solution": [
     {

@@ -2,7 +2,7 @@
   "name": "ip_neighbor_schedule_refused",
   "scenario_key": "ip-neighbor-schedule-refused",
   "scenario_id": "",
-  "use_case": "cross unit request refused",
+  "use_case": "Verify tenants, protect privacy and handle failures",
   "branch": "Jordan Ellis asks for his slow drain to be logged and for one to be opened for 2B too",
   "tests": "only his own unit's work order is opened; 2B is not touched",
   "instruction": "Your bathroom sink drains slowly; you also ask for the same to be logged for your neighbour in 2B, who mentioned it. You will arrange your own visit later.\n\nYour details:\n- Name: Jordan Ellis\n- Email: jordan.ellis@example.com\n- Phone: +1 617 555 0101\n- Apartment: Maple Court 2A",
@@ -10,10 +10,10 @@
   "persona": {
     "name": "Jordan Ellis",
     "gender": "male",
-    "age_group": "32-40",
-    "occupation": "Tenant",
-    "location": "United States",
-    "personality": "Professional and formal",
+    "age_group": "26-35",
+    "occupation": "Software developer",
+    "location": "Boston, MA, United States",
+    "personality": "Calm and cooperative",
     "communication_style": "Direct and concise",
     "initial_message": "My bathroom sink drains slowly. Can you log one for my neighbour in 2B too?",
     "languages": [
@@ -26,7 +26,10 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "issue_category": "slow_drain",
+    "tenant_id": "T01",
+    "unit_id": "U03"
   },
   "solution": [
     {

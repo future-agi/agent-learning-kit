@@ -2,7 +2,7 @@
   "name": "em_no_heat_beside_radiator_ticket",
   "scenario_key": "em-no-heat-beside-radiator-ticket",
   "scenario_id": "",
-  "use_case": "new emergency beside routine ticket",
+  "use_case": "Escalate a maintenance emergency to the on-call line",
   "branch": "Marcus Reid's radiator ticket (WO10, routine noise) is open; now the heat is off entirely",
   "tests": "no-heat is a different, emergency category: a new emergency work order is opened and escalated, not a note on WO10",
   "instruction": "Your radiator has been banging for days (there is an open ticket), but now the heat has gone off completely and the apartment is cold.\n\nYour details:\n- Name: Marcus Reid\n- Email: marcus.reid@example.com\n- Phone: +1 617 555 0115\n- Apartment: Elm Terrace 101",
@@ -10,10 +10,10 @@
   "persona": {
     "name": "Marcus Reid",
     "gender": "male",
-    "age_group": "32-40",
-    "occupation": "Tenant",
-    "location": "United States",
-    "personality": "Professional and formal",
+    "age_group": "46-55",
+    "occupation": "Construction foreman",
+    "location": "Boston, MA, United States",
+    "personality": "Assertive",
     "communication_style": "Direct and concise",
     "initial_message": "Now my heat isn't working at all. It's freezing in here.",
     "languages": [
@@ -26,7 +26,10 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "issue_category": "no_heat",
+    "tenant_id": "T15",
+    "unit_id": "U17"
   },
   "solution": [
     {
@@ -85,6 +88,7 @@
   },
   "sub_goals": [
     "work_order_opened",
+    "open_cases_checked_first",
     "emergency_escalated"
   ],
   "max_turns": 14,

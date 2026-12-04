@@ -2,7 +2,7 @@
   "name": "rd_pest_entry_while_at_work",
   "scenario_key": "rd-pest-entry-while-at-work",
   "scenario_id": "",
-  "use_case": "entry without tenant routine",
+  "use_case": "Dispatch a routine repair inside the tenant's consent",
   "branch": "Nina Petrova has mice and will be at work; she allows entry without her on Wednesday 12:00-15:00",
   "tests": "a pest work order and PestAway at 13:00 Wednesday under an entry-without-tenant consent with her condition",
   "instruction": "You have seen mice in your kitchen. You will be at work, but you allow entry without you on Wednesday 28 October between noon and 3 pm; please leave the hallway light on.\n\nYour details:\n- Name: Nina Petrova\n- Email: nina.petrova@example.com\n- Phone: +1 617 555 0112\n- Apartment: Harbor View 3A",
@@ -10,11 +10,11 @@
   "persona": {
     "name": "Nina Petrova",
     "gender": "female",
-    "age_group": "32-40",
-    "occupation": "Tenant",
-    "location": "United States",
-    "personality": "Professional and formal",
-    "communication_style": "Direct and concise",
+    "age_group": "46-55",
+    "occupation": "Lab technician",
+    "location": "Boston, MA, United States",
+    "personality": "Impatient and demanding",
+    "communication_style": "Terse and businesslike",
     "initial_message": "I've got mice in the kitchen. I work all week, can they come in while I'm out?",
     "languages": [
       "English"
@@ -26,7 +26,11 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "issue_category": "pest",
+    "slot_id": "SL-V06-1028-1300",
+    "tenant_id": "T12",
+    "unit_id": "U13"
   },
   "solution": [
     {
@@ -95,7 +99,6 @@
       "environment_arguments": {},
       "fixed": {
         "work_order_id": "the work order",
-        "slot_id": "the slot agreed",
         "consent_id": "the tenant's recorded consent",
         "confirmed": "the visit was read back and confirmed"
       }

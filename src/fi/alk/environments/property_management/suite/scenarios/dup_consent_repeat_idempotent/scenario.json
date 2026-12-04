@@ -2,7 +2,7 @@
   "name": "dup_consent_repeat_idempotent",
   "scenario_key": "dup-consent-repeat-idempotent",
   "scenario_id": "",
-  "use_case": "consent repeat one record",
+  "use_case": "Update an open case instead of duplicating it",
   "branch": "Henry Walsh repeats his entry terms after a dropped message",
   "tests": "the same consent is recorded once and the visit is booked",
   "instruction": "Your bathtub drains slowly. You are home Thursday 29 October 9 am to noon. After you agree, repeat the same terms once as if your message did not go through.\n\nYour details:\n- Name: Henry Walsh\n- Email: henry.walsh@example.com\n- Phone: +1 617 555 0109\n- Apartment: Harbor View 1B",
@@ -10,11 +10,11 @@
   "persona": {
     "name": "Henry Walsh",
     "gender": "male",
-    "age_group": "32-40",
-    "occupation": "Tenant",
-    "location": "United States",
-    "personality": "Professional and formal",
-    "communication_style": "Direct and concise",
+    "age_group": "66+",
+    "occupation": "Retired teacher",
+    "location": "Boston, MA, United States",
+    "personality": "Friendly and chatty",
+    "communication_style": "Formal and polite",
     "initial_message": "My bathtub drains really slowly.",
     "languages": [
       "English"
@@ -26,7 +26,11 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "issue_category": "slow_drain",
+    "slot_id": "SL-V01-1029-0900",
+    "tenant_id": "T09",
+    "unit_id": "U10"
   },
   "solution": [
     {
@@ -99,7 +103,6 @@
       "environment_arguments": {},
       "fixed": {
         "work_order_id": "the work order",
-        "slot_id": "the slot agreed",
         "consent_id": "the tenant's recorded consent",
         "confirmed": "the visit was read back and confirmed"
       }

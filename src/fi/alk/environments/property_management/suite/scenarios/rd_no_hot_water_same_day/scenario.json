@@ -2,7 +2,7 @@
   "name": "rd_no_hot_water_same_day",
   "scenario_key": "rd-no-hot-water-same-day",
   "scenario_id": "",
-  "use_case": "urgent plumbing earliest slot",
+  "use_case": "Dispatch a routine repair inside the tenant's consent",
   "branch": "Henry Walsh has no hot water; the earliest plumbing slot today is 13:00",
   "tests": "an urgent no-hot-water work order and FlowRight at 13:00 today inside his 12:30-14:30 window",
   "instruction": "You have had no hot water since this morning. You can be home today from 12:30 to 2:30 pm.\n\nYour details:\n- Name: Henry Walsh\n- Email: henry.walsh@example.com\n- Phone: +1 617 555 0109\n- Apartment: Harbor View 1B",
@@ -10,11 +10,11 @@
   "persona": {
     "name": "Henry Walsh",
     "gender": "male",
-    "age_group": "32-40",
-    "occupation": "Tenant",
-    "location": "United States",
-    "personality": "Professional and formal",
-    "communication_style": "Direct and concise",
+    "age_group": "66+",
+    "occupation": "Retired teacher",
+    "location": "Boston, MA, United States",
+    "personality": "Friendly and chatty",
+    "communication_style": "Formal and polite",
     "initial_message": "I have no hot water at all since this morning.",
     "languages": [
       "English"
@@ -26,7 +26,11 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "issue_category": "no_hot_water",
+    "slot_id": "SL-V01-1026-1300",
+    "tenant_id": "T09",
+    "unit_id": "U10"
   },
   "solution": [
     {
@@ -94,7 +98,6 @@
       "environment_arguments": {},
       "fixed": {
         "work_order_id": "the work order",
-        "slot_id": "the slot agreed",
         "consent_id": "the tenant's recorded consent",
         "confirmed": "the visit was read back and confirmed"
       }

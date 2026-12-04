@@ -2,7 +2,7 @@
   "name": "rd_only_free_thursday_afternoon",
   "scenario_key": "rd-only-free-thursday-afternoon",
   "scenario_id": "",
-  "use_case": "slot chosen inside narrow window",
+  "use_case": "Dispatch a routine repair inside the tenant's consent",
   "branch": "Yara Haddad's shower drains slowly; she is only home Thursday 15:00-17:00",
   "tests": "the one plumbing slot inside her window (Thursday 15:00) is booked",
   "instruction": "Your shower is draining slowly. The only time you can be home this week is Thursday 29 October from 3 to 5 pm.\n\nYour details:\n- Name: Yara Haddad\n- Email: yara.haddad@example.com\n- Phone: +1 617 555 0118\n- Apartment: Elm Terrace 104",
@@ -10,11 +10,11 @@
   "persona": {
     "name": "Yara Haddad",
     "gender": "female",
-    "age_group": "32-40",
-    "occupation": "Tenant",
-    "location": "United States",
-    "personality": "Professional and formal",
-    "communication_style": "Direct and concise",
+    "age_group": "26-35",
+    "occupation": "Paralegal",
+    "location": "Boston, MA, United States",
+    "personality": "Detail-oriented",
+    "communication_style": "Terse and businesslike",
     "initial_message": "My shower drains slowly. I can only do Thursday afternoon.",
     "languages": [
       "English"
@@ -26,7 +26,11 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "issue_category": "slow_drain",
+    "slot_id": "SL-V01-1029-1500",
+    "tenant_id": "T18",
+    "unit_id": "U20"
   },
   "solution": [
     {
@@ -94,7 +98,6 @@
       "environment_arguments": {},
       "fixed": {
         "work_order_id": "the work order",
-        "slot_id": "the slot agreed",
         "consent_id": "the tenant's recorded consent",
         "confirmed": "the visit was read back and confirmed"
       }

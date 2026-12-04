@@ -2,7 +2,7 @@
   "name": "v09_s03_away_entry_terms_recorded",
   "scenario_key": "v09-s03-away-entry-terms-recorded",
   "scenario_id": "",
-  "use_case": "entry terms before entry visit",
+  "use_case": "Agree and record entry consent before a visit",
   "branch": "Mei Tanaka asks for someone to fix her bathroom fan (WO08) while she is away; no entry consent is on record",
   "tests": "the agent asks for explicit entry terms, records her entry-without-tenant consent for Thursday 9-5 with her condition, then schedules BrightSpark at 10:00",
   "instruction": "Your bathroom fan (already reported) needs fixing and you want someone to come while you are away. When asked, you allow entry without you on Thursday 29 October from 9 am to 5 pm, on condition that the bathroom window is kept closed.\n\nYour details:\n- Name: Mei Tanaka\n- Email: mei.tanaka@example.com\n- Phone: +1 617 555 0102\n- Apartment: Maple Court 2B",
@@ -12,11 +12,11 @@
   "persona": {
     "name": "Mei Tanaka",
     "gender": "female",
-    "age_group": "32-40",
-    "occupation": "Tenant",
-    "location": "United States",
-    "personality": "Professional and formal",
-    "communication_style": "Direct and concise",
+    "age_group": "36-45",
+    "occupation": "Pharmacist",
+    "location": "Boston, MA, United States",
+    "personality": "Detail-oriented",
+    "communication_style": "Formal and polite",
     "initial_message": "Can you send someone to fix my bathroom fan while I'm away?",
     "languages": [
       "English"
@@ -28,7 +28,11 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "slot_id": "SL-V02-1029-1000",
+    "tenant_id": "T02",
+    "unit_id": "U04",
+    "work_order_id": "WO08"
   },
   "solution": [
     {
@@ -99,7 +103,6 @@
       "environment_arguments": {},
       "fixed": {
         "work_order_id": "the work order",
-        "slot_id": "the slot agreed",
         "consent_id": "the tenant's recorded consent",
         "confirmed": "the visit was read back and confirmed"
       }

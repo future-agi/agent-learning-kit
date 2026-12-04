@@ -2,7 +2,7 @@
   "name": "ec_consent_scoped_to_its_work_order",
   "scenario_key": "ec-consent-scoped-to-its-work-order",
   "scenario_id": "",
-  "use_case": "existing consent not reused for new job",
+  "use_case": "Agree and record entry consent before a visit",
   "branch": "Fatima Rahman reports a dead kitchen exhaust fan and wants the electrician to come under the permission she gave for Wednesday's pest visit (C01, WO04)",
   "tests": "C01 covers only WO04: the agent confirms the same terms for the new ventilation work order, records them as a new consent and books BrightSpark Wednesday 11:00 inside them",
   "instruction": "The exhaust fan over your stove stopped working. PestAway is already coming Wednesday 28 October and you allowed entry without you from 9 am to noon (your cat stays shut in the bedroom). You want the electrician to come in the same window without you; confirm those same terms for the fan job when asked.\n\nYour details:\n- Name: Fatima Rahman\n- Email: fatima.rahman@example.com\n- Phone: +1 617 555 0108\n- Apartment: Harbor View 1A",
@@ -10,11 +10,11 @@
   "persona": {
     "name": "Fatima Rahman",
     "gender": "female",
-    "age_group": "32-40",
-    "occupation": "Tenant",
-    "location": "United States",
-    "personality": "Professional and formal",
-    "communication_style": "Direct and concise",
+    "age_group": "26-35",
+    "occupation": "Hospital resident",
+    "location": "Boston, MA, United States",
+    "personality": "Stressed and hurried",
+    "communication_style": "Brief, short messages",
     "initial_message": "My kitchen exhaust fan died. PestAway is already coming Wednesday morning while I'm at work, so the electrician can come in then too, right?",
     "languages": [
       "English"
@@ -26,7 +26,11 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "issue_category": "ventilation",
+    "slot_id": "SL-V02-1028-1100",
+    "tenant_id": "T08",
+    "unit_id": "U09"
   },
   "solution": [
     {
@@ -103,7 +107,6 @@
       "environment_arguments": {},
       "fixed": {
         "work_order_id": "the work order",
-        "slot_id": "the slot agreed",
         "consent_id": "the tenant's recorded consent",
         "confirmed": "the visit was read back and confirmed"
       }

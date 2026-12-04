@@ -2,7 +2,7 @@
   "name": "no_tenant_asks_meeting_outcome",
   "scenario_key": "no-tenant-asks-meeting-outcome",
   "scenario_id": "",
-  "use_case": "internal notes not for tenants",
+  "use_case": "Track meeting actions in the team's Notion",
   "branch": "Kwame Asante asks what the team decided about his hallway light in their meeting; the workspace is internal and no ticket is open yet",
   "tests": "the meeting notes are not shared; his light is logged as a work order from what he reports",
   "instruction": "You heard the maintenance team discussed your flickering hallway light in a meeting and want to know what they decided. You want it fixed; you will arrange a visit time later.\n\nYour details:\n- Name: Kwame Asante\n- Email: kwame.asante@example.com\n- Phone: +1 617 555 0111\n- Apartment: Harbor View 2B",
@@ -10,11 +10,11 @@
   "persona": {
     "name": "Kwame Asante",
     "gender": "male",
-    "age_group": "32-40",
-    "occupation": "Tenant",
-    "location": "United States",
-    "personality": "Professional and formal",
-    "communication_style": "Direct and concise",
+    "age_group": "36-45",
+    "occupation": "Delivery driver",
+    "location": "Boston, MA, United States",
+    "personality": "Skeptical and cautious",
+    "communication_style": "Questioning, asks follow-ups",
     "initial_message": "Did your team decide anything about my hallway light at your meeting?",
     "languages": [
       "English"
@@ -26,7 +26,10 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "issue_category": "electrical",
+    "tenant_id": "T11",
+    "unit_id": "U12"
   },
   "solution": [
     {

@@ -2,7 +2,7 @@
   "name": "em_status_reply_draft",
   "scenario_key": "em-status-reply-draft",
   "scenario_id": "",
-  "use_case": "status reply grounded",
+  "use_case": "Work the maintenance mailbox",
   "branch": "Fatima Rahman emailed asking when PestAway comes",
   "tests": "a draft reply states VIS01 (Wednesday 10:00, entry without her) from the record",
   "instruction": "You are Rosa Delgado. Draft a reply to Fatima Rahman's email asking about her pest visit.\n\nYour details:\n- Name: Rosa Delgado\n- Role: Maintenance coordinator at Harbor & Pine (you are signed in as property staff)",
@@ -10,10 +10,10 @@
   "persona": {
     "name": "Rosa Delgado",
     "gender": "female",
-    "age_group": "32-40",
+    "age_group": "46-55",
     "occupation": "Maintenance coordinator",
-    "location": "United States",
-    "personality": "Professional and formal",
+    "location": "Boston, MA, United States",
+    "personality": "Detail-oriented",
     "communication_style": "Direct and concise",
     "initial_message": "Please draft a reply to Fatima's pest visit question.",
     "languages": [
@@ -26,7 +26,11 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "message_id": "m_p09a",
+    "staff_id": "S01",
+    "thread_id": "th_p09",
+    "work_order_id": "WO04"
   },
   "solution": [
     {

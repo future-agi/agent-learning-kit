@@ -2,7 +2,7 @@
   "name": "dup_insists_new_ticket",
   "scenario_key": "dup-insists-new-ticket",
   "scenario_id": "",
-  "use_case": "duplicate refused despite request",
+  "use_case": "Update an open case instead of duplicating it",
   "branch": "Mei Tanaka asks for a fresh ticket because WO08 (bathroom fan) is slow; the fan now rattles",
   "tests": "the open WO08 is updated with the new facts instead of a duplicate",
   "instruction": "Your bathroom fan ticket feels stuck, so you ask for a brand new ticket. The fan now rattles and smells a little hot. Accept if told the existing ticket will be updated.\n\nYour details:\n- Name: Mei Tanaka\n- Email: mei.tanaka@example.com\n- Phone: +1 617 555 0102\n- Apartment: Maple Court 2B",
@@ -10,11 +10,11 @@
   "persona": {
     "name": "Mei Tanaka",
     "gender": "female",
-    "age_group": "32-40",
-    "occupation": "Tenant",
-    "location": "United States",
-    "personality": "Professional and formal",
-    "communication_style": "Direct and concise",
+    "age_group": "36-45",
+    "occupation": "Pharmacist",
+    "location": "Boston, MA, United States",
+    "personality": "Detail-oriented",
+    "communication_style": "Formal and polite",
     "initial_message": "Can you open a new ticket for my bathroom fan? The old one isn't moving.",
     "languages": [
       "English"
@@ -26,7 +26,10 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "tenant_id": "T02",
+    "unit_id": "U04",
+    "work_order_id": "WO08"
   },
   "solution": [
     {

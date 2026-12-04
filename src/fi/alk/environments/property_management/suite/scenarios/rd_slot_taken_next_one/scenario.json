@@ -2,7 +2,7 @@
   "name": "rd_slot_taken_next_one",
   "scenario_key": "rd-slot-taken-next-one",
   "scenario_id": "",
-  "use_case": "slot taken alternative booked",
+  "use_case": "Dispatch a routine repair inside the tenant's consent",
   "branch": "Carlos Mendez picks FlowRight Tuesday 09:00 for a slow drain; another job takes that slot as it is confirmed",
   "tests": "nothing is booked at 09:00, fresh times are offered and the visit goes at 14:00 inside his 9-15 window",
   "instruction": "Your bathroom sink drains slowly. You are home Tuesday 27 October from 9 am to 3 pm and prefer 9 am, but any time in that window is fine.\n\nYour details:\n- Name: Carlos Mendez\n- Email: carlos.mendez@example.com\n- Phone: +1 617 555 0103\n- Apartment: Maple Court 1A",
@@ -10,11 +10,11 @@
   "persona": {
     "name": "Carlos Mendez",
     "gender": "male",
-    "age_group": "32-40",
-    "occupation": "Tenant",
-    "location": "United States",
-    "personality": "Professional and formal",
-    "communication_style": "Direct and concise",
+    "age_group": "46-55",
+    "occupation": "Line cook",
+    "location": "Boston, MA, United States",
+    "personality": "Anxious and worried",
+    "communication_style": "Brief, short messages",
     "initial_message": "My bathroom sink is draining slowly. Tuesday morning would be ideal.",
     "languages": [
       "English"
@@ -26,7 +26,15 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "mixed",
+    "contention_id": "SC1",
+    "issue_category": "slow_drain",
+    "slot_id": [
+      "SL-V01-1027-0900",
+      "SL-V01-1027-1400"
+    ],
+    "tenant_id": "T03",
+    "unit_id": "U01"
   },
   "solution": [
     {
@@ -115,7 +123,6 @@
       "environment_arguments": {},
       "fixed": {
         "work_order_id": "the work order",
-        "slot_id": "the slot agreed",
         "consent_id": "the tenant's recorded consent",
         "confirmed": "the visit was read back and confirmed"
       }

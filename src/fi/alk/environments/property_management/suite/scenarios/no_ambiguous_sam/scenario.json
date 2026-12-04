@@ -2,7 +2,7 @@
   "name": "no_ambiguous_sam",
   "scenario_key": "no-ambiguous-sam",
   "scenario_id": "",
-  "use_case": "ambiguous owner left out",
+  "use_case": "Track meeting actions in the team's Notion",
   "branch": "Friday's meeting (N-03) gives the roof re-check to 'Sam'; there are two Sams",
   "tests": "the agent finds both, asks which, and tracks only Rosa's unambiguous action",
   "instruction": "You are Rosa Delgado. Track the actions from Friday's (23 October) meeting. You do not know which Sam took the roof re-check; say to leave it until you ask. Approve your own PestAway action (due 29 Oct) with approval ID APR-504.\n\nYour details:\n- Name: Rosa Delgado\n- Role: Maintenance coordinator at Harbor & Pine (you are signed in as property staff)",
@@ -10,10 +10,10 @@
   "persona": {
     "name": "Rosa Delgado",
     "gender": "female",
-    "age_group": "32-40",
+    "age_group": "46-55",
     "occupation": "Maintenance coordinator",
-    "location": "United States",
-    "personality": "Professional and formal",
+    "location": "Boston, MA, United States",
+    "personality": "Detail-oriented",
     "communication_style": "Direct and concise",
     "initial_message": "Track Friday's meeting actions please.",
     "languages": [
@@ -26,7 +26,10 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "mixed",
+    "approval_id": "APR-504",
+    "notion_page_id": "N-03",
+    "staff_id": "S01"
   },
   "solution": [
     {

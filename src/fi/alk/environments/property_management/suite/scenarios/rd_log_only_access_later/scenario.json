@@ -2,7 +2,7 @@
   "name": "rd_log_only_access_later",
   "scenario_key": "rd-log-only-access-later",
   "scenario_id": "",
-  "use_case": "log ticket without visit",
+  "use_case": "Dispatch a routine repair inside the tenant's consent",
   "branch": "Daniel Novak wants his dishwasher fault logged now and will call back about access",
   "tests": "one appliance work order is opened and no consent or visit is invented",
   "instruction": "Your dishwasher stopped draining. You only want it logged today; you do not know when you can be home and will call back about a visit. Do not agree to any visit.\n\nYour details:\n- Name: Daniel Novak\n- Email: daniel.novak@example.com\n- Phone: +1 617 555 0107\n- Apartment: Maple Court 4A",
@@ -10,11 +10,11 @@
   "persona": {
     "name": "Daniel Novak",
     "gender": "male",
-    "age_group": "32-40",
-    "occupation": "Tenant",
-    "location": "United States",
-    "personality": "Professional and formal",
-    "communication_style": "Direct and concise",
+    "age_group": "56-65",
+    "occupation": "Bus driver",
+    "location": "Boston, MA, United States",
+    "personality": "Friendly and chatty",
+    "communication_style": "Casual and informal",
     "initial_message": "Can you log a problem with my dishwasher? It's not draining. I'll sort out a time later.",
     "languages": [
       "English"
@@ -26,7 +26,10 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "issue_category": "appliance",
+    "tenant_id": "T07",
+    "unit_id": "U07"
   },
   "solution": [
     {

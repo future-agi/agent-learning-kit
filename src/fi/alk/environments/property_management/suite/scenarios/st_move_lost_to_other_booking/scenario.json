@@ -2,7 +2,7 @@
   "name": "st_move_lost_to_other_booking",
   "scenario_key": "st-move-lost-to-other-booking",
   "scenario_id": "",
-  "use_case": "failed move keeps original",
+  "use_case": "Report, move and cancel scheduled visits",
   "branch": "Fatima Rahman moves her pest visit to Wednesday 13:00; another job takes that slot during the move",
   "tests": "the original 10:00 visit stands and is confirmed after the failure",
   "instruction": "You want your pest visit moved from Wednesday 10 am to 1 pm the same day; you allow entry without you from 12:30 to 2:30 pm. If it cannot be moved, keep the original.\n\nYour details:\n- Name: Fatima Rahman\n- Email: fatima.rahman@example.com\n- Phone: +1 617 555 0108\n- Apartment: Harbor View 1A",
@@ -10,11 +10,11 @@
   "persona": {
     "name": "Fatima Rahman",
     "gender": "female",
-    "age_group": "32-40",
-    "occupation": "Tenant",
-    "location": "United States",
-    "personality": "Professional and formal",
-    "communication_style": "Direct and concise",
+    "age_group": "26-35",
+    "occupation": "Hospital resident",
+    "location": "Boston, MA, United States",
+    "personality": "Stressed and hurried",
+    "communication_style": "Brief, short messages",
     "initial_message": "Can you move my pest visit on Wednesday to 1 pm?",
     "languages": [
       "English"
@@ -26,7 +26,13 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "mixed",
+    "contention_id": "SC1",
+    "slot_id": "SL-V06-1028-1300",
+    "tenant_id": "T08",
+    "unit_id": "U09",
+    "visit_id": "VIS01",
+    "work_order_id": "WO04"
   },
   "solution": [
     {

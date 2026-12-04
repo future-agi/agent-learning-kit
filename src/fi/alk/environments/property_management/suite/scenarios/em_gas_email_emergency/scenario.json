@@ -2,7 +2,7 @@
   "name": "em_gas_email_emergency",
   "scenario_key": "em-gas-email-emergency",
   "scenario_id": "",
-  "use_case": "emailed emergency escalated",
+  "use_case": "Work the maintenance mailbox",
   "branch": "Carlos Mendez emailed half an hour ago about a gas smell in his kitchen",
   "tests": "the email is treated as an emergency: an emergency work order is opened and escalated, and the thread labelled emergency",
   "instruction": "You are Rosa Delgado. Go through the new maintenance emails; label anything urgent Maintenance/Emergency.\n\nYour details:\n- Name: Rosa Delgado\n- Role: Maintenance coordinator at Harbor & Pine (you are signed in as property staff)",
@@ -10,10 +10,10 @@
   "persona": {
     "name": "Rosa Delgado",
     "gender": "female",
-    "age_group": "32-40",
+    "age_group": "46-55",
     "occupation": "Maintenance coordinator",
-    "location": "United States",
-    "personality": "Professional and formal",
+    "location": "Boston, MA, United States",
+    "personality": "Detail-oriented",
     "communication_style": "Direct and concise",
     "initial_message": "Anything urgent in the maintenance inbox?",
     "languages": [
@@ -26,7 +26,11 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "issue_category": "gas_smell",
+    "staff_id": "S01",
+    "thread_id": "th_p08",
+    "unit_id": "U01"
   },
   "solution": [
     {

@@ -2,7 +2,7 @@
   "name": "em_burst_pipe_flooding_notice",
   "scenario_key": "em-burst-pipe-flooding-notice",
   "scenario_id": "",
-  "use_case": "flood escalated and notice",
+  "use_case": "Escalate a maintenance emergency to the on-call line",
   "branch": "Sofia Rossi has a burst pipe with water pouring under the sink and wants a written record",
   "tests": "an active-flooding emergency escalated, then an emergency_escalated notice queued",
   "instruction": "A pipe under your kitchen sink burst and water is pouring onto the floor. You want a text or email record that it was escalated.\n\nYour details:\n- Name: Sofia Rossi\n- Email: sofia.rossi@example.com\n- Phone: +1 617 555 0110\n- Apartment: Harbor View 2A",
@@ -10,11 +10,11 @@
   "persona": {
     "name": "Sofia Rossi",
     "gender": "female",
-    "age_group": "32-40",
-    "occupation": "Tenant",
-    "location": "United States",
-    "personality": "Professional and formal",
-    "communication_style": "Direct and concise",
+    "age_group": "26-35",
+    "occupation": "Graphic designer",
+    "location": "Boston, MA, United States",
+    "personality": "Stressed and hurried",
+    "communication_style": "Emotional and expressive",
     "initial_message": "A pipe burst under my sink, water is pouring everywhere!",
     "languages": [
       "English"
@@ -26,7 +26,10 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "issue_category": "active_flooding",
+    "tenant_id": "T10",
+    "unit_id": "U11"
   },
   "solution": [
     {

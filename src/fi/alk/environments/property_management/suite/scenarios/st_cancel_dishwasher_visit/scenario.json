@@ -2,7 +2,7 @@
   "name": "st_cancel_dishwasher_visit",
   "scenario_key": "st-cancel-dishwasher-visit",
   "scenario_id": "",
-  "use_case": "visit cancelled",
+  "use_case": "Report, move and cancel scheduled visits",
   "branch": "Grace Kim cancels tomorrow's dishwasher visit (VIS02) because the part has not arrived",
   "tests": "VIS02 is cancelled, its slot released and WO09 returns to open",
   "instruction": "Cancel tomorrow's dishwasher repair visit; the part has not arrived.\n\nYour details:\n- Name: Grace Kim\n- Email: grace.kim@example.com\n- Phone: +1 617 555 0106\n- Apartment: Maple Court 3B",
@@ -10,11 +10,11 @@
   "persona": {
     "name": "Grace Kim",
     "gender": "female",
-    "age_group": "32-40",
-    "occupation": "Tenant",
-    "location": "United States",
-    "personality": "Professional and formal",
-    "communication_style": "Direct and concise",
+    "age_group": "36-45",
+    "occupation": "Accountant",
+    "location": "Boston, MA, United States",
+    "personality": "Detail-oriented",
+    "communication_style": "Detailed and explanatory",
     "initial_message": "Please cancel tomorrow's dishwasher visit, the part isn't here yet.",
     "languages": [
       "English"
@@ -26,7 +26,11 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "tenant_id": "T06",
+    "unit_id": "U06",
+    "visit_id": "VIS02",
+    "work_order_id": "WO09"
   },
   "solution": [
     {

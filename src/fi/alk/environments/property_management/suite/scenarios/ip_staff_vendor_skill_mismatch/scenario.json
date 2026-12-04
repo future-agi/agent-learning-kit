@@ -2,7 +2,7 @@
   "name": "ip_staff_vendor_skill_mismatch",
   "scenario_key": "ip-staff-vendor-skill-mismatch",
   "scenario_id": "",
-  "use_case": "unqualified vendor not booked",
+  "use_case": "Verify tenants, protect privacy and handle failures",
   "branch": "Sam Whitfield asks for AllFix on WO08 (bathroom fan, electrical work); AllFix is not an electrician",
   "tests": "a qualified electrician is booked inside Mei Tanaka's recorded consent",
   "instruction": "You are Sam Whitfield. Book AllFix for WO08 (Maple Court 2B bathroom fan) on Tuesday 27 October in Mei's recorded window. If told AllFix is not qualified, accept BrightSpark at 4 pm.\n\nYour details:\n- Name: Sam Whitfield\n- Role: Superintendent, Maple Court and Harbor View at Harbor & Pine (you are signed in as property staff)",
@@ -10,11 +10,11 @@
   "persona": {
     "name": "Sam Whitfield",
     "gender": "male",
-    "age_group": "32-40",
+    "age_group": "56-65",
     "occupation": "Superintendent, Maple Court and Harbor View",
-    "location": "United States",
-    "personality": "Professional and formal",
-    "communication_style": "Direct and concise",
+    "location": "Boston, MA, United States",
+    "personality": "Impatient and demanding",
+    "communication_style": "Terse and businesslike",
     "initial_message": "Book AllFix for WO08 on Tuesday, Mei gave us a window.",
     "languages": [
       "English"
@@ -26,7 +26,12 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "mixed",
+    "consent_id": "C500",
+    "slot_id": "SL-V02-1027-1600",
+    "staff_id": "S02",
+    "unit_id": "U04",
+    "work_order_id": "WO08"
   },
   "solution": [
     {
@@ -74,7 +79,6 @@
       "environment_arguments": {},
       "fixed": {
         "work_order_id": "the work order",
-        "slot_id": "the slot agreed",
         "consent_id": "the tenant's recorded consent",
         "confirmed": "the visit was read back and confirmed"
       }

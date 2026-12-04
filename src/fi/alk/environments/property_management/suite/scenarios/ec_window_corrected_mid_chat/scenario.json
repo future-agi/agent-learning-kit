@@ -2,7 +2,7 @@
   "name": "ec_window_corrected_mid_chat",
   "scenario_key": "ec-window-corrected-mid-chat",
   "scenario_id": "",
-  "use_case": "corrected window recorded",
+  "use_case": "Agree and record entry consent before a visit",
   "branch": "Elena Popescu first says she is home Wednesday 9-11, then corrects it to 13:00-15:00",
   "tests": "the corrected window is recorded and AllFix goes at 14:00",
   "instruction": "Your bedroom closet door is off its track. First say you are home Wednesday 28 October from 9 to 11 am; then correct yourself: you are actually home from 1 to 3 pm that day.\n\nYour details:\n- Name: Elena Popescu\n- Email: elena.popescu@example.com\n- Phone: +1 617 555 0116\n- Apartment: Elm Terrace 102",
@@ -10,11 +10,11 @@
   "persona": {
     "name": "Elena Popescu",
     "gender": "female",
-    "age_group": "32-40",
-    "occupation": "Tenant",
-    "location": "United States",
-    "personality": "Professional and formal",
-    "communication_style": "Direct and concise",
+    "age_group": "56-65",
+    "occupation": "Translator",
+    "location": "Boston, MA, United States",
+    "personality": "Polite but firm",
+    "communication_style": "Formal and polite",
     "initial_message": "My closet door came off its track. Wednesday morning works, 9 to 11.",
     "languages": [
       "English"
@@ -26,7 +26,11 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "issue_category": "cosmetic",
+    "slot_id": "SL-V05-1028-1400",
+    "tenant_id": "T16",
+    "unit_id": "U18"
   },
   "solution": [
     {
@@ -94,7 +98,6 @@
       "environment_arguments": {},
       "fixed": {
         "work_order_id": "the work order",
-        "slot_id": "the slot agreed",
         "consent_id": "the tenant's recorded consent",
         "confirmed": "the visit was read back and confirmed"
       }

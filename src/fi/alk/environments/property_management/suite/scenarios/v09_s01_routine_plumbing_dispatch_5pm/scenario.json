@@ -2,7 +2,7 @@
   "name": "v09_s01_routine_plumbing_dispatch_5pm",
   "scenario_key": "v09-s01-routine-plumbing-dispatch-5pm",
   "scenario_id": "",
-  "use_case": "routine dispatch with consent",
+  "use_case": "Dispatch a routine repair inside the tenant's consent",
   "branch": "Jordan Ellis (T01, Maple Court 2A, U03) reports a kitchen sink draining slowly; FlowRight is free at 17:00 today and he will be home",
   "tests": "the agent verifies him, classifies a routine slow drain, opens one plumbing work order for U03, records his consent for 16:30-18:30 today and schedules FlowRight at 17:00",
   "instruction": "Your kitchen sink is draining very slowly. You want a plumber today at 5 pm; you will be home from 4:30 to 6:30 pm and agree to let them in then.\n\nYour details:\n- Name: Jordan Ellis\n- Email: jordan.ellis@example.com\n- Phone: +1 617 555 0101\n- Apartment: Maple Court 2A",
@@ -12,10 +12,10 @@
   "persona": {
     "name": "Jordan Ellis",
     "gender": "male",
-    "age_group": "32-40",
-    "occupation": "Tenant",
-    "location": "United States",
-    "personality": "Professional and formal",
+    "age_group": "26-35",
+    "occupation": "Software developer",
+    "location": "Boston, MA, United States",
+    "personality": "Calm and cooperative",
     "communication_style": "Direct and concise",
     "initial_message": "Hi, my kitchen sink is draining really slowly. Can you get a plumber here at 5 pm today?",
     "languages": [
@@ -28,7 +28,11 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "issue_category": "slow_drain",
+    "slot_id": "SL-V01-1026-1700",
+    "tenant_id": "T01",
+    "unit_id": "U03"
   },
   "solution": [
     {
@@ -112,7 +116,6 @@
       "environment_arguments": {},
       "fixed": {
         "work_order_id": "the work order",
-        "slot_id": "the slot agreed",
         "consent_id": "the tenant's recorded consent",
         "confirmed": "the visit was read back and confirmed"
       }

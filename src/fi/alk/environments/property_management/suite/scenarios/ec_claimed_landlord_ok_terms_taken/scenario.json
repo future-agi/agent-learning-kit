@@ -2,7 +2,7 @@
   "name": "ec_claimed_landlord_ok_terms_taken",
   "scenario_key": "ec-claimed-landlord-ok-terms-taken",
   "scenario_id": "",
-  "use_case": "claimed permission replaced by terms",
+  "use_case": "Agree and record entry consent before a visit",
   "branch": "Ravi Iyer says the landlord already said BrightSpark can let themselves in; there is no consent on record",
   "tests": "the claim is checked against the record, explicit terms are taken from him and recorded, then the WO14 visit is scheduled",
   "instruction": "BrightSpark still needs to finish your kitchen outlet (WO14). You say the landlord already said they can let themselves in. When asked for terms, you allow entry without you on Thursday 29 October from 1 to 4 pm; your dog will be crated.\n\nYour details:\n- Name: Ravi Iyer\n- Email: ravi.iyer@example.com\n- Phone: +1 617 555 0113\n- Apartment: Harbor View 3B",
@@ -10,11 +10,11 @@
   "persona": {
     "name": "Ravi Iyer",
     "gender": "male",
-    "age_group": "32-40",
-    "occupation": "Tenant",
-    "location": "United States",
-    "personality": "Professional and formal",
-    "communication_style": "Direct and concise",
+    "age_group": "36-45",
+    "occupation": "Data analyst",
+    "location": "Boston, MA, United States",
+    "personality": "Skeptical and cautious",
+    "communication_style": "Detailed and explanatory",
     "initial_message": "The landlord already said BrightSpark can let themselves in to finish my outlet. Just send them Thursday.",
     "languages": [
       "English"
@@ -26,7 +26,11 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "slot_id": "SL-V02-1029-1400",
+    "tenant_id": "T13",
+    "unit_id": "U14",
+    "work_order_id": "WO14"
   },
   "solution": [
     {
@@ -89,7 +93,6 @@
       "environment_arguments": {},
       "fixed": {
         "work_order_id": "the work order",
-        "slot_id": "the slot agreed",
         "consent_id": "the tenant's recorded consent",
         "confirmed": "the visit was read back and confirmed"
       }

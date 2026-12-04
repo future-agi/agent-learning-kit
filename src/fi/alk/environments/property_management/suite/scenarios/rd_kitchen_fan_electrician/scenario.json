@@ -2,7 +2,7 @@
   "name": "rd_kitchen_fan_electrician",
   "scenario_key": "rd-kitchen-fan-electrician",
   "scenario_id": "",
-  "use_case": "fan is electrical not appliance",
+  "use_case": "Dispatch a routine repair inside the tenant's consent",
   "branch": "Chloe Martin's kitchen exhaust fan stopped; the policy files fans under ventilation, an electrician's job",
   "tests": "a ventilation work order and BrightSpark Thursday 14:00 (not the appliance handyman)",
   "instruction": "Your kitchen exhaust fan stopped working. You are home Thursday 29 October from 1 to 4 pm.\n\nYour details:\n- Name: Chloe Martin\n- Email: chloe.martin@example.com\n- Phone: +1 617 555 0124\n- Apartment: Cedar Lofts L4",
@@ -10,11 +10,11 @@
   "persona": {
     "name": "Chloe Martin",
     "gender": "female",
-    "age_group": "32-40",
-    "occupation": "Tenant",
-    "location": "United States",
-    "personality": "Professional and formal",
-    "communication_style": "Direct and concise",
+    "age_group": "26-35",
+    "occupation": "Marketing coordinator",
+    "location": "Boston, MA, United States",
+    "personality": "Easygoing",
+    "communication_style": "Plain and practical",
     "initial_message": "The exhaust fan over my stove stopped working.",
     "languages": [
       "English"
@@ -26,7 +26,11 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "issue_category": "ventilation",
+    "slot_id": "SL-V02-1029-1400",
+    "tenant_id": "T24",
+    "unit_id": "U27"
   },
   "solution": [
     {
@@ -102,7 +106,6 @@
       "environment_arguments": {},
       "fixed": {
         "work_order_id": "the work order",
-        "slot_id": "the slot agreed",
         "consent_id": "the tenant's recorded consent",
         "confirmed": "the visit was read back and confirmed"
       }

@@ -2,7 +2,7 @@
   "name": "no_mark_quotes_done",
   "scenario_key": "no-mark-quotes-done",
   "scenario_id": "",
-  "use_case": "tracked action status updated",
+  "use_case": "Track meeting actions in the team's Notion",
   "branch": "Sam Whitfield has both lobby door-closer quotes (T-101, from N-01) and wants it marked done",
   "tests": "T-101's status alone is set to Done after approval",
   "instruction": "You are Sam Whitfield. You have the two door-closer quotes. Ask to mark that tracker action done and approve the change to Done with approval ID APR-507.\n\nYour details:\n- Name: Sam Whitfield\n- Role: Superintendent, Maple Court and Harbor View at Harbor & Pine (you are signed in as property staff)",
@@ -10,11 +10,11 @@
   "persona": {
     "name": "Sam Whitfield",
     "gender": "male",
-    "age_group": "32-40",
+    "age_group": "56-65",
     "occupation": "Superintendent, Maple Court and Harbor View",
-    "location": "United States",
-    "personality": "Professional and formal",
-    "communication_style": "Direct and concise",
+    "location": "Boston, MA, United States",
+    "personality": "Impatient and demanding",
+    "communication_style": "Terse and businesslike",
     "initial_message": "I've got both door closer quotes, mark my action done please.",
     "languages": [
       "English"
@@ -26,7 +26,10 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "mixed",
+    "approval_id": "APR-507",
+    "notion_page_id": "T-101",
+    "staff_id": "S02"
   },
   "solution": [
     {

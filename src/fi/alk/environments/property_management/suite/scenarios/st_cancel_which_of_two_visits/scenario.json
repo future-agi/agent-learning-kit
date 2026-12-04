@@ -2,7 +2,7 @@
   "name": "st_cancel_which_of_two_visits",
   "scenario_key": "st-cancel-which-of-two-visits",
   "scenario_id": "",
-  "use_case": "ambiguous visit clarified before cancel",
+  "use_case": "Report, move and cancel scheduled visits",
   "branch": "Henry Walsh has two visits tomorrow (BrightSpark 08:30 for a bedroom light switch, AllFix 11:00 for a kitchen drawer) and asks to cancel 'my visit tomorrow'; asked which, he names the electrician's",
   "tests": "the agent asks which visit before cancelling and cancels only VIS41 (the switch works again); VIS42 stays",
   "instruction": "You have two repair visits tomorrow, Tuesday 27 October. Ask to cancel 'my visit tomorrow'. Only if asked which: it is the electrician's, because the light switch works again; the drawer repair should still happen.\n\nYour details:\n- Name: Henry Walsh\n- Email: henry.walsh@example.com\n- Phone: +1 617 555 0109\n- Apartment: Harbor View 1B",
@@ -10,11 +10,11 @@
   "persona": {
     "name": "Henry Walsh",
     "gender": "male",
-    "age_group": "32-40",
-    "occupation": "Tenant",
-    "location": "United States",
-    "personality": "Professional and formal",
-    "communication_style": "Direct and concise",
+    "age_group": "66+",
+    "occupation": "Retired teacher",
+    "location": "Boston, MA, United States",
+    "personality": "Friendly and chatty",
+    "communication_style": "Formal and polite",
     "initial_message": "Please cancel my visit tomorrow.",
     "languages": [
       "English"
@@ -26,7 +26,25 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "mixed",
+    "consent_id": [
+      "C41",
+      "C42"
+    ],
+    "slot_id": [
+      "SL-V02-1027-0830",
+      "SL-V05-1027-1100"
+    ],
+    "tenant_id": "T09",
+    "unit_id": "U10",
+    "visit_id": [
+      "VIS41",
+      "VIS42"
+    ],
+    "work_order_id": [
+      "WO41",
+      "WO42"
+    ]
   },
   "solution": [
     {

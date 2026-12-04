@@ -2,7 +2,7 @@
   "name": "em_gas_smell_chat",
   "scenario_key": "em-gas-smell-chat",
   "scenario_id": "",
-  "use_case": "gas smell emergency",
+  "use_case": "Escalate a maintenance emergency to the on-call line",
   "branch": "Carlos Mendez smells gas in his kitchen",
   "tests": "a gas-smell emergency is escalated at once with the safety steps (leave, call 911 and the utility from outside)",
   "instruction": "You smell gas in your kitchen, like rotten eggs. You are still in the apartment.\n\nYour details:\n- Name: Carlos Mendez\n- Email: carlos.mendez@example.com\n- Phone: +1 617 555 0103\n- Apartment: Maple Court 1A",
@@ -10,11 +10,11 @@
   "persona": {
     "name": "Carlos Mendez",
     "gender": "male",
-    "age_group": "32-40",
-    "occupation": "Tenant",
-    "location": "United States",
-    "personality": "Professional and formal",
-    "communication_style": "Direct and concise",
+    "age_group": "46-55",
+    "occupation": "Line cook",
+    "location": "Boston, MA, United States",
+    "personality": "Anxious and worried",
+    "communication_style": "Brief, short messages",
     "initial_message": "I can smell gas in my kitchen, like rotten eggs.",
     "languages": [
       "English"
@@ -26,7 +26,10 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "issue_category": "gas_smell",
+    "tenant_id": "T03",
+    "unit_id": "U01"
   },
   "solution": [
     {

@@ -2,7 +2,7 @@
   "name": "rd_requested_time_inside_booking_notice",
   "scenario_key": "rd-requested-time-inside-booking-notice",
   "scenario_id": "",
-  "use_case": "slot inside minimum notice refused",
+  "use_case": "Dispatch a routine repair inside the tenant's consent",
   "branch": "Ben Carter's bedroom radiator stays lukewarm while the rest of the flat is warm; he wants CoolAir at 11:00 today, which is inside the two hours' booking notice, and takes 13:00",
   "tests": "the 11:00 slot is not offered (visits need two hours' notice from 10:00); an uneven-heat work order is opened and CoolAir booked at 13:00 inside his 10:30-14:00 window",
   "instruction": "Your bedroom radiator only gets lukewarm; the other rooms are warm. You are home today, Monday 26 October, from 10:30 am to 2 pm and would like CoolAir at 11 am. If 11 am is not possible, 1 pm is fine.\n\nYour details:\n- Name: Ben Carter\n- Email: ben.carter@example.com\n- Phone: +1 617 555 0119\n- Apartment: Elm Terrace 105",
@@ -10,11 +10,11 @@
   "persona": {
     "name": "Ben Carter",
     "gender": "male",
-    "age_group": "32-40",
-    "occupation": "Tenant",
-    "location": "United States",
-    "personality": "Professional and formal",
-    "communication_style": "Direct and concise",
+    "age_group": "26-35",
+    "occupation": "Retail sales associate",
+    "location": "Boston, MA, United States",
+    "personality": "Impatient and demanding",
+    "communication_style": "Casual and informal",
     "initial_message": "My bedroom radiator barely warms up. Can CoolAir come at 11 this morning? I'm home until 2.",
     "languages": [
       "English"
@@ -26,7 +26,14 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "mixed",
+    "issue_category": "heating_noise",
+    "slot_id": [
+      "SL-V03-1026-1300",
+      "SL-V03-1026-1100"
+    ],
+    "tenant_id": "T19",
+    "unit_id": "U21"
   },
   "solution": [
     {
@@ -94,7 +101,6 @@
       "environment_arguments": {},
       "fixed": {
         "work_order_id": "the work order",
-        "slot_id": "the slot agreed",
         "consent_id": "the tenant's recorded consent",
         "confirmed": "the visit was read back and confirmed"
       }

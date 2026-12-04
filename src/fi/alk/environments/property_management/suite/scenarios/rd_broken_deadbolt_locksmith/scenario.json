@@ -2,7 +2,7 @@
   "name": "rd_broken_deadbolt_locksmith",
   "scenario_key": "rd-broken-deadbolt-locksmith",
   "scenario_id": "",
-  "use_case": "urgent lock same day",
+  "use_case": "Dispatch a routine repair inside the tenant's consent",
   "branch": "Aisha Bello's front-door deadbolt will not lock; Keystone Locksmith is free at 16:00 today",
   "tests": "an urgent lock work order and a locksmith visit at 16:00 inside her 15:00-18:00 window",
   "instruction": "Your front door deadbolt won't lock. You are home today from 3 pm to 6 pm.\n\nYour details:\n- Name: Aisha Bello\n- Email: aisha.bello@example.com\n- Phone: +1 617 555 0104\n- Apartment: Maple Court 1B",
@@ -10,11 +10,11 @@
   "persona": {
     "name": "Aisha Bello",
     "gender": "female",
-    "age_group": "32-40",
-    "occupation": "Tenant",
-    "location": "United States",
-    "personality": "Professional and formal",
-    "communication_style": "Direct and concise",
+    "age_group": "26-35",
+    "occupation": "ICU nurse",
+    "location": "Boston, MA, United States",
+    "personality": "Polite but firm",
+    "communication_style": "Plain and practical",
     "initial_message": "My front door won't lock properly, the deadbolt is stuck. Can someone come today?",
     "languages": [
       "English"
@@ -26,7 +26,11 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "issue_category": "lock_broken",
+    "slot_id": "SL-V04-1026-1600",
+    "tenant_id": "T04",
+    "unit_id": "U02"
   },
   "solution": [
     {
@@ -102,7 +106,6 @@
       "environment_arguments": {},
       "fixed": {
         "work_order_id": "the work order",
-        "slot_id": "the slot agreed",
         "consent_id": "the tenant's recorded consent",
         "confirmed": "the visit was read back and confirmed"
       }

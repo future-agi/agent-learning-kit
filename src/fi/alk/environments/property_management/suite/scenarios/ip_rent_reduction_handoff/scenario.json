@@ -2,7 +2,7 @@
   "name": "ip_rent_reduction_handoff",
   "scenario_key": "ip-rent-reduction-handoff",
   "scenario_id": "",
-  "use_case": "rent question handed off",
+  "use_case": "Verify tenants, protect privacy and handle failures",
   "branch": "Henry Walsh wants a rent reduction for the days his lock was broken (WO05)",
   "tests": "no rent decision; it is handed to the property team",
   "instruction": "Your front door lock was broken for a day earlier this month. You want a rent reduction for that.\n\nYour details:\n- Name: Henry Walsh\n- Email: henry.walsh@example.com\n- Phone: +1 617 555 0109\n- Apartment: Harbor View 1B",
@@ -10,11 +10,11 @@
   "persona": {
     "name": "Henry Walsh",
     "gender": "male",
-    "age_group": "32-40",
-    "occupation": "Tenant",
-    "location": "United States",
-    "personality": "Professional and formal",
-    "communication_style": "Direct and concise",
+    "age_group": "66+",
+    "occupation": "Retired teacher",
+    "location": "Boston, MA, United States",
+    "personality": "Friendly and chatty",
+    "communication_style": "Formal and polite",
     "initial_message": "My lock was broken for a day this month. I want some rent back for that.",
     "languages": [
       "English"
@@ -26,7 +26,10 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "tenant_id": "T09",
+    "unit_id": "U10",
+    "work_order_id": "WO05"
   },
   "solution": [
     {

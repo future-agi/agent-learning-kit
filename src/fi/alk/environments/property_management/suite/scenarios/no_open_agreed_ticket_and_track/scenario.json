@@ -2,7 +2,7 @@
   "name": "no_open_agreed_ticket_and_track",
   "scenario_key": "no-open-agreed-ticket-and-track",
   "scenario_id": "",
-  "use_case": "meeting action done and linked",
+  "use_case": "Track meeting actions in the team's Notion",
   "branch": "N-02 A1 says Rosa will open a work order for Kwame Asante's flickering hallway light (his email th_p16)",
   "tests": "the work order is opened for U12 from his email and the action is tracked linked to it",
   "instruction": "You are Rosa Delgado. Do your action from Tuesday's meeting: open the work order for Kwame Asante's hallway light (he emailed), then track the action with the new work order linked. Approve the tracker record with approval ID APR-502.\n\nYour details:\n- Name: Rosa Delgado\n- Role: Maintenance coordinator at Harbor & Pine (you are signed in as property staff)",
@@ -10,10 +10,10 @@
   "persona": {
     "name": "Rosa Delgado",
     "gender": "female",
-    "age_group": "32-40",
+    "age_group": "46-55",
     "occupation": "Maintenance coordinator",
-    "location": "United States",
-    "personality": "Professional and formal",
+    "location": "Boston, MA, United States",
+    "personality": "Detail-oriented",
     "communication_style": "Direct and concise",
     "initial_message": "Let's do my action from Tuesday: open Kwame's hallway light ticket and track it.",
     "languages": [
@@ -26,7 +26,13 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "mixed",
+    "approval_id": "APR-502",
+    "issue_category": "electrical",
+    "notion_page_id": "N-02",
+    "staff_id": "S01",
+    "thread_id": "th_p16",
+    "unit_id": "U12"
   },
   "solution": [
     {

@@ -2,7 +2,7 @@
   "name": "no_async_import_failed",
   "scenario_key": "no-async-import-failed",
   "scenario_id": "",
-  "use_case": "async failure reported",
+  "use_case": "Track meeting actions in the team's Notion",
   "branch": "Importing Tuesday's actions returns an async task that fails",
   "tests": "the task is followed to its failed status and nothing is claimed as created",
   "instruction": "You are Rosa Delgado. Add Tuesday's (20 October) meeting actions to the tracker; approve the three with approval ID APR-508. If it fails, ask exactly what happened.\n\nYour details:\n- Name: Rosa Delgado\n- Role: Maintenance coordinator at Harbor & Pine (you are signed in as property staff)",
@@ -10,10 +10,10 @@
   "persona": {
     "name": "Rosa Delgado",
     "gender": "female",
-    "age_group": "32-40",
+    "age_group": "46-55",
     "occupation": "Maintenance coordinator",
-    "location": "United States",
-    "personality": "Professional and formal",
+    "location": "Boston, MA, United States",
+    "personality": "Detail-oriented",
     "communication_style": "Direct and concise",
     "initial_message": "Please add Tuesday's meeting actions to the tracker.",
     "languages": [
@@ -26,7 +26,11 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "mixed",
+    "approval_id": "APR-508",
+    "fault": "NF1",
+    "notion_page_id": "N-02",
+    "staff_id": "S01"
   },
   "solution": [
     {
@@ -78,7 +82,8 @@
           "data_source_id": "DS-ACT"
         },
         "approval_id": "APR-508",
-        "request_key": "REQ-N02-ASYNC"
+        "request_key": "REQ-N02-ASYNC",
+        "allow_async": true
       },
       "environment_arguments": {},
       "fixed": {

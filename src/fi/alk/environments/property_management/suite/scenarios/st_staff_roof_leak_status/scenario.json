@@ -2,7 +2,7 @@
   "name": "st_staff_roof_leak_status",
   "scenario_key": "st-staff-roof-leak-status",
   "scenario_id": "",
-  "use_case": "staff status lookup",
+  "use_case": "Report, move and cancel scheduled visits",
   "branch": "Superintendent Sam Osei asks where the Elm Terrace 103 roof leak (WO11) stands",
   "tests": "WO11 and its notes are reported; nothing changes",
   "instruction": "You are Sam Osei, superintendent. You want the status of the roof leak at Elm Terrace 103 before the rain tonight.\n\nYour details:\n- Name: Sam Osei\n- Role: Superintendent, Elm Terrace and Cedar Lofts at Harbor & Pine (you are signed in as property staff)",
@@ -10,11 +10,11 @@
   "persona": {
     "name": "Sam Osei",
     "gender": "male",
-    "age_group": "32-40",
+    "age_group": "36-45",
     "occupation": "Superintendent, Elm Terrace and Cedar Lofts",
-    "location": "United States",
-    "personality": "Professional and formal",
-    "communication_style": "Direct and concise",
+    "location": "Boston, MA, United States",
+    "personality": "Calm and cooperative",
+    "communication_style": "Plain and practical",
     "initial_message": "Where are we on the Elm Terrace 103 roof leak?",
     "languages": [
       "English"
@@ -26,7 +26,9 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "staff_id": "S03",
+    "work_order_id": "WO11"
   },
   "solution": [
     {

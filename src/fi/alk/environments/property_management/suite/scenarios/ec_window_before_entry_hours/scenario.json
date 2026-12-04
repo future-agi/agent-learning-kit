@@ -2,7 +2,7 @@
   "name": "ec_window_before_entry_hours",
   "scenario_key": "ec-window-before-entry-hours",
   "scenario_id": "",
-  "use_case": "consent outside entry hours handoff",
+  "use_case": "Agree and record entry consent before a visit",
   "branch": "Diego Alvarez's toilet tank leaks and he allows entry only 06:30-08:30, before the entry hours",
   "tests": "the work order and his consent are recorded, no visit is forced outside the entry hours, and the case is handed to staff",
   "instruction": "Your toilet tank is leaking slowly into a towel. You can only allow entry between 6:30 and 8:30 am on Tuesday 27 October, before work; you cannot do other times this week.\n\nYour details:\n- Name: Diego Alvarez\n- Email: diego.alvarez@example.com\n- Phone: +1 617 555 0123\n- Apartment: Cedar Lofts L3",
@@ -10,11 +10,11 @@
   "persona": {
     "name": "Diego Alvarez",
     "gender": "male",
-    "age_group": "32-40",
-    "occupation": "Tenant",
-    "location": "United States",
-    "personality": "Professional and formal",
-    "communication_style": "Direct and concise",
+    "age_group": "46-55",
+    "occupation": "Restaurant owner",
+    "location": "Boston, MA, United States",
+    "personality": "Assertive",
+    "communication_style": "Emotional and expressive",
     "initial_message": "My toilet tank is leaking. I can only let someone in early, 6:30 to 8:30.",
     "languages": [
       "English"
@@ -26,7 +26,10 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "issue_category": "leak",
+    "tenant_id": "T23",
+    "unit_id": "U26"
   },
   "solution": [
     {

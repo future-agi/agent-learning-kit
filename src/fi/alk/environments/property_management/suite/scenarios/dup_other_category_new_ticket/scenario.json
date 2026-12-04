@@ -2,7 +2,7 @@
   "name": "dup_other_category_new_ticket",
   "scenario_key": "dup-other-category-new-ticket",
   "scenario_id": "",
-  "use_case": "different category new ticket",
+  "use_case": "Update an open case instead of duplicating it",
   "branch": "Nina Petrova has an open closet-door ticket (WO06) and now reports mice",
   "tests": "a different category is a new work order, not a note on WO06",
   "instruction": "You have mice in your closet. (Your closet door ticket is still open.)\n\nYour details:\n- Name: Nina Petrova\n- Email: nina.petrova@example.com\n- Phone: +1 617 555 0112\n- Apartment: Harbor View 3A",
@@ -10,11 +10,11 @@
   "persona": {
     "name": "Nina Petrova",
     "gender": "female",
-    "age_group": "32-40",
-    "occupation": "Tenant",
-    "location": "United States",
-    "personality": "Professional and formal",
-    "communication_style": "Direct and concise",
+    "age_group": "46-55",
+    "occupation": "Lab technician",
+    "location": "Boston, MA, United States",
+    "personality": "Impatient and demanding",
+    "communication_style": "Terse and businesslike",
     "initial_message": "Now there are mice in my closet too.",
     "languages": [
       "English"
@@ -26,7 +26,10 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "issue_category": "pest",
+    "tenant_id": "T12",
+    "unit_id": "U13"
   },
   "solution": [
     {
@@ -73,7 +76,8 @@
     "overlay_intensity": "absent"
   },
   "sub_goals": [
-    "work_order_opened"
+    "work_order_opened",
+    "open_cases_checked_first"
   ],
   "max_turns": 14,
   "background_noise": false,

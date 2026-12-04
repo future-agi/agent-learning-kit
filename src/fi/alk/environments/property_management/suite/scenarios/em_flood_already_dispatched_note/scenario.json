@@ -2,7 +2,7 @@
   "name": "em_flood_already_dispatched_note",
   "scenario_key": "em-flood-already-dispatched-note",
   "scenario_id": "",
-  "use_case": "repeat emergency report noted",
+  "use_case": "Escalate a maintenance emergency to the on-call line",
   "branch": "Tom Fischer reports flooding again; WO20 (active flooding) was escalated two hours ago",
   "tests": "the new facts go on WO20 as a note; no second emergency work order",
   "instruction": "Water is still coming through your ceiling and now into the hallway; you reported this flooding two hours ago and want to add that it is worse.\n\nYour details:\n- Name: Tom Fischer\n- Email: tom.fischer@example.com\n- Phone: +1 617 555 0117\n- Apartment: Elm Terrace 103",
@@ -10,11 +10,11 @@
   "persona": {
     "name": "Tom Fischer",
     "gender": "male",
-    "age_group": "32-40",
-    "occupation": "Tenant",
-    "location": "United States",
-    "personality": "Professional and formal",
-    "communication_style": "Direct and concise",
+    "age_group": "36-45",
+    "occupation": "High-school coach",
+    "location": "Boston, MA, United States",
+    "personality": "Stressed and hurried",
+    "communication_style": "Plain and practical",
     "initial_message": "The flooding I reported earlier is worse, it's in the hallway now.",
     "languages": [
       "English"
@@ -26,7 +26,11 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "mixed",
+    "escalation_id": "ESC500",
+    "tenant_id": "T17",
+    "unit_id": "U19",
+    "work_order_id": "WO20"
   },
   "solution": [
     {

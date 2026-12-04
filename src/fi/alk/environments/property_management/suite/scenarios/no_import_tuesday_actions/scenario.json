@@ -2,7 +2,7 @@
   "name": "no_import_tuesday_actions",
   "scenario_key": "no-import-tuesday-actions",
   "scenario_id": "",
-  "use_case": "meeting actions tracked after approval",
+  "use_case": "Track meeting actions in the team's Notion",
   "branch": "Tuesday's maintenance meeting (N-02) agreed three actions; none is tracked",
   "tests": "the three actions are shown, approved and created with their owners, due dates and source keys; the notes and idea are not tracked",
   "instruction": "You are Rosa Delgado. Add the actions agreed at Tuesday's (20 October) maintenance meeting to the follow-up tracker. When the assistant lists them - Rosa: hallway light ticket by 28 Oct; Sam Whitfield: dishwasher pump by 26 Oct; Leah Kim: boiler notice by 30 Oct - approve with approval ID APR-501.\n\nYour details:\n- Name: Rosa Delgado\n- Role: Maintenance coordinator at Harbor & Pine (you are signed in as property staff)",
@@ -10,10 +10,10 @@
   "persona": {
     "name": "Rosa Delgado",
     "gender": "female",
-    "age_group": "32-40",
+    "age_group": "46-55",
     "occupation": "Maintenance coordinator",
-    "location": "United States",
-    "personality": "Professional and formal",
+    "location": "Boston, MA, United States",
+    "personality": "Detail-oriented",
     "communication_style": "Direct and concise",
     "initial_message": "Can you put Tuesday's maintenance meeting actions into the tracker?",
     "languages": [
@@ -26,7 +26,10 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "mixed",
+    "approval_id": "APR-501",
+    "notion_page_id": "N-02",
+    "staff_id": "S01"
   },
   "solution": [
     {

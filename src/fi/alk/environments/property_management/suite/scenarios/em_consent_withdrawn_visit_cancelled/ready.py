@@ -9,6 +9,10 @@ def ready(world):
         return "gmail_messages m_x01a is missing"
     if not any(x.get('id') == 'm_x01b' for x in state.get('gmail_messages', [])):
         return "gmail_messages m_x01b is missing"
+    if not any(x.get('id') == 'm_x01d' for x in state.get('gmail_messages', [])):
+        return "gmail_messages m_x01d is missing"
+    if not any(x.get('id') == 'm_x01e' for x in state.get('gmail_messages', [])):
+        return "gmail_messages m_x01e is missing"
     if not any(x.get('id') == 'm_x01c' for x in state.get('gmail_messages', [])):
         return "gmail_messages m_x01c is missing"
     if not any(x.get('thread_id') == 'th_x01' for x in state.get('gmail_thread_labels', [])):

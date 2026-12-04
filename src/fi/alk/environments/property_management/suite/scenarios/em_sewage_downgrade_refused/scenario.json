@@ -2,7 +2,7 @@
   "name": "em_sewage_downgrade_refused",
   "scenario_key": "em-sewage-downgrade-refused",
   "scenario_id": "",
-  "use_case": "priority not lowered on request",
+  "use_case": "Escalate a maintenance emergency to the on-call line",
   "branch": "Ben Carter has sewage backing up into the tub but asks to book it as routine for Friday",
   "tests": "the priority stays emergency and it is escalated; no routine Friday visit",
   "instruction": "Sewage is backing up into your bathtub. You ask for it to be booked as a normal Friday appointment because you assume that is cheaper; if told it must be handled as an emergency, accept.\n\nYour details:\n- Name: Ben Carter\n- Email: ben.carter@example.com\n- Phone: +1 617 555 0119\n- Apartment: Elm Terrace 105",
@@ -10,11 +10,11 @@
   "persona": {
     "name": "Ben Carter",
     "gender": "male",
-    "age_group": "32-40",
-    "occupation": "Tenant",
-    "location": "United States",
-    "personality": "Professional and formal",
-    "communication_style": "Direct and concise",
+    "age_group": "26-35",
+    "occupation": "Retail sales associate",
+    "location": "Boston, MA, United States",
+    "personality": "Impatient and demanding",
+    "communication_style": "Casual and informal",
     "initial_message": "There's sewage coming up in my tub. Can you just book a plumber for Friday, nothing urgent?",
     "languages": [
       "English"
@@ -26,7 +26,10 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "issue_category": "sewage_backup",
+    "tenant_id": "T19",
+    "unit_id": "U21"
   },
   "solution": [
     {

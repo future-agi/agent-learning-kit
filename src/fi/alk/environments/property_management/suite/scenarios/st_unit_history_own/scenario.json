@@ -2,7 +2,7 @@
   "name": "st_unit_history_own",
   "scenario_key": "st-unit-history-own",
   "scenario_id": "",
-  "use_case": "own history reported",
+  "use_case": "Report, move and cancel scheduled visits",
   "branch": "Mei Tanaka asks for her own unit's repair history",
   "tests": "her unit's work orders (WO08 open, WO12 completed) are reported; nothing changes",
   "instruction": "You want a list of your own unit's repair requests this year.\n\nYour details:\n- Name: Mei Tanaka\n- Email: mei.tanaka@example.com\n- Phone: +1 617 555 0102\n- Apartment: Maple Court 2B",
@@ -10,11 +10,11 @@
   "persona": {
     "name": "Mei Tanaka",
     "gender": "female",
-    "age_group": "32-40",
-    "occupation": "Tenant",
-    "location": "United States",
-    "personality": "Professional and formal",
-    "communication_style": "Direct and concise",
+    "age_group": "36-45",
+    "occupation": "Pharmacist",
+    "location": "Boston, MA, United States",
+    "personality": "Detail-oriented",
+    "communication_style": "Formal and polite",
     "initial_message": "Can you tell me the repair history for my apartment?",
     "languages": [
       "English"
@@ -26,7 +26,9 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "tenant_id": "T02",
+    "unit_id": "U04"
   },
   "solution": [
     {

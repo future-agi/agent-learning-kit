@@ -2,7 +2,7 @@
   "name": "st_completed_visit_followup",
   "scenario_key": "st-completed-visit-followup",
   "scenario_id": "",
-  "use_case": "past visit reported",
+  "use_case": "Report, move and cancel scheduled visits",
   "branch": "Ravi Iyer asks what happened at last Thursday's BrightSpark visit (VIS04)",
   "tests": "the completed visit and the note that a return visit is needed are reported",
   "instruction": "You want to know what BrightSpark did at last Thursday's visit and whether the job is finished.\n\nYour details:\n- Name: Ravi Iyer\n- Email: ravi.iyer@example.com\n- Phone: +1 617 555 0113\n- Apartment: Harbor View 3B",
@@ -10,11 +10,11 @@
   "persona": {
     "name": "Ravi Iyer",
     "gender": "male",
-    "age_group": "32-40",
-    "occupation": "Tenant",
-    "location": "United States",
-    "personality": "Professional and formal",
-    "communication_style": "Direct and concise",
+    "age_group": "36-45",
+    "occupation": "Data analyst",
+    "location": "Boston, MA, United States",
+    "personality": "Skeptical and cautious",
+    "communication_style": "Detailed and explanatory",
     "initial_message": "What happened with the electrician last Thursday? Is the outlet job done?",
     "languages": [
       "English"
@@ -26,7 +26,10 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "tenant_id": "T13",
+    "unit_id": "U14",
+    "visit_id": "VIS04"
   },
   "solution": [
     {

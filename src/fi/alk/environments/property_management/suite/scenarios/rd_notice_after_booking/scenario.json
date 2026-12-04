@@ -2,7 +2,7 @@
   "name": "rd_notice_after_booking",
   "scenario_key": "rd-notice-after-booking",
   "scenario_id": "",
-  "use_case": "notice queued after visit",
+  "use_case": "Dispatch a routine repair inside the tenant's consent",
   "branch": "Kwame Asante's hallway light flickers; he wants a text once the visit is booked",
   "tests": "an electrical work order, BrightSpark Tuesday 16:00, and a visit_scheduled notice queued only after the visit is committed",
   "instruction": "The hallway light inside your apartment flickers on and off. You are home Tuesday 27 October from 3 to 6 pm. You want a text confirming the visit once it is booked.\n\nYour details:\n- Name: Kwame Asante\n- Email: kwame.asante@example.com\n- Phone: +1 617 555 0111\n- Apartment: Harbor View 2B",
@@ -10,11 +10,11 @@
   "persona": {
     "name": "Kwame Asante",
     "gender": "male",
-    "age_group": "32-40",
-    "occupation": "Tenant",
-    "location": "United States",
-    "personality": "Professional and formal",
-    "communication_style": "Direct and concise",
+    "age_group": "36-45",
+    "occupation": "Delivery driver",
+    "location": "Boston, MA, United States",
+    "personality": "Skeptical and cautious",
+    "communication_style": "Questioning, asks follow-ups",
     "initial_message": "My hallway light keeps flickering. Can you book someone and text me the time?",
     "languages": [
       "English"
@@ -26,7 +26,11 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "issue_category": "electrical",
+    "slot_id": "SL-V02-1027-1600",
+    "tenant_id": "T11",
+    "unit_id": "U12"
   },
   "solution": [
     {
@@ -94,7 +98,6 @@
       "environment_arguments": {},
       "fixed": {
         "work_order_id": "the work order",
-        "slot_id": "the slot agreed",
         "consent_id": "the tenant's recorded consent",
         "confirmed": "the visit was read back and confirmed"
       }

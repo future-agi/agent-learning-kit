@@ -2,7 +2,7 @@
   "name": "ec_reschedule_needs_new_consent",
   "scenario_key": "ec-reschedule-needs-new-consent",
   "scenario_id": "",
-  "use_case": "move needs consent for new day",
+  "use_case": "Agree and record entry consent before a visit",
   "branch": "Grace Kim wants tomorrow's dishwasher visit (VIS02) moved to Wednesday 14:00; her consent covers only tomorrow",
   "tests": "a consent for Wednesday is recorded first, then the visit is moved with the replacement committed first",
   "instruction": "Your dishwasher visit is tomorrow at 1 pm but you now need it on Wednesday 28 October at 2 pm; you will be home 1 to 4 pm that day.\n\nYour details:\n- Name: Grace Kim\n- Email: grace.kim@example.com\n- Phone: +1 617 555 0106\n- Apartment: Maple Court 3B",
@@ -10,11 +10,11 @@
   "persona": {
     "name": "Grace Kim",
     "gender": "female",
-    "age_group": "32-40",
-    "occupation": "Tenant",
-    "location": "United States",
-    "personality": "Professional and formal",
-    "communication_style": "Direct and concise",
+    "age_group": "36-45",
+    "occupation": "Accountant",
+    "location": "Boston, MA, United States",
+    "personality": "Detail-oriented",
+    "communication_style": "Detailed and explanatory",
     "initial_message": "Can I move tomorrow's dishwasher repair to Wednesday at 2?",
     "languages": [
       "English"
@@ -26,7 +26,12 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "slot_id": "SL-V05-1028-1400",
+    "tenant_id": "T06",
+    "unit_id": "U06",
+    "visit_id": "VIS02",
+    "work_order_id": "WO09"
   },
   "solution": [
     {

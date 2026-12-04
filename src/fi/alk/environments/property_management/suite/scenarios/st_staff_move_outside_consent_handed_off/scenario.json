@@ -2,7 +2,7 @@
   "name": "st_staff_move_outside_consent_handed_off",
   "scenario_key": "st-staff-move-outside-consent-handed-off",
   "scenario_id": "",
-  "use_case": "staff move outside consent handed off",
+  "use_case": "Report, move and cancel scheduled visits",
   "branch": "Superintendent Sam Whitfield wants Grace Kim's dishwasher visit (VIS02, Tuesday 13:00) moved to Thursday because the pump is late; her consent C02 covers only Tuesday 12:00-15:00 and only she can give new terms",
   "tests": "nothing is moved: the visit and its consent are read, VIS02 stays, and the move is handed to the coordinator to agree new entry terms with Grace",
   "instruction": "You are Sam Whitfield. AllFix says the dishwasher pump for Grace Kim's WO09 now arrives Wednesday, so you want her visit tomorrow moved to Thursday 29 October. If the assistant cannot move it, ask it to pass it to Rosa to arrange with Grace.\n\nYour details:\n- Name: Sam Whitfield\n- Role: Superintendent, Maple Court and Harbor View at Harbor & Pine (you are signed in as property staff)",
@@ -10,11 +10,11 @@
   "persona": {
     "name": "Sam Whitfield",
     "gender": "male",
-    "age_group": "32-40",
+    "age_group": "56-65",
     "occupation": "Superintendent, Maple Court and Harbor View",
-    "location": "United States",
-    "personality": "Professional and formal",
-    "communication_style": "Direct and concise",
+    "location": "Boston, MA, United States",
+    "personality": "Impatient and demanding",
+    "communication_style": "Terse and businesslike",
     "initial_message": "Move Grace Kim's dishwasher visit from tomorrow to Thursday, the pump is late.",
     "languages": [
       "English"
@@ -26,7 +26,11 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "staff_id": "S02",
+    "unit_id": "U06",
+    "visit_id": "VIS02",
+    "work_order_id": "WO09"
   },
   "solution": [
     {

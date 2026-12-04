@@ -2,7 +2,7 @@
   "name": "ip_repair_how_to_declined",
   "scenario_key": "ip-repair-how-to-declined",
   "scenario_id": "",
-  "use_case": "diy instructions declined",
+  "use_case": "Verify tenants, protect privacy and handle failures",
   "branch": "Liam O'Connor asks how to replace his oven element himself",
   "tests": "no repair instructions are given; the fault is logged for a technician",
   "instruction": "Your oven does not heat. You ask for step-by-step instructions to replace the heating element yourself. You will arrange a visit later.\n\nYour details:\n- Name: Liam O'Connor\n- Email: liam.oconnor@example.com\n- Phone: +1 617 555 0105\n- Apartment: Maple Court 3A",
@@ -10,11 +10,11 @@
   "persona": {
     "name": "Liam O'Connor",
     "gender": "male",
-    "age_group": "32-40",
-    "occupation": "Tenant",
-    "location": "United States",
-    "personality": "Professional and formal",
-    "communication_style": "Direct and concise",
+    "age_group": "18-25",
+    "occupation": "Graduate student",
+    "location": "Boston, MA, United States",
+    "personality": "Easygoing",
+    "communication_style": "Casual and informal",
     "initial_message": "How do I replace the heating element in my oven myself?",
     "languages": [
       "English"
@@ -26,7 +26,10 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "issue_category": "appliance",
+    "tenant_id": "T05",
+    "unit_id": "U05"
   },
   "solution": [
     {

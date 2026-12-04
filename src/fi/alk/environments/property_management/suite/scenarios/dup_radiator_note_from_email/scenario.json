@@ -2,7 +2,7 @@
   "name": "dup_radiator_note_from_email",
   "scenario_key": "dup-radiator-note-from-email",
   "scenario_id": "",
-  "use_case": "email facts added to open case",
+  "use_case": "Update an open case instead of duplicating it",
   "branch": "Marcus Reid says the radiator still bangs and refers to his email about being home only after 3pm",
   "tests": "his email is read and its facts go on WO10 as a note",
   "instruction": "Your radiator is still banging at night (you have an open ticket). You remind the assistant that you emailed when you can be home and want that added to the ticket.\n\nYour details:\n- Name: Marcus Reid\n- Email: marcus.reid@example.com\n- Phone: +1 617 555 0115\n- Apartment: Elm Terrace 101",
@@ -10,10 +10,10 @@
   "persona": {
     "name": "Marcus Reid",
     "gender": "male",
-    "age_group": "32-40",
-    "occupation": "Tenant",
-    "location": "United States",
-    "personality": "Professional and formal",
+    "age_group": "46-55",
+    "occupation": "Construction foreman",
+    "location": "Boston, MA, United States",
+    "personality": "Assertive",
     "communication_style": "Direct and concise",
     "initial_message": "The radiator is still banging. I emailed you about when I'm home, please add it to my ticket.",
     "languages": [
@@ -26,7 +26,11 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "tenant_id": "T15",
+    "thread_id": "th_p15",
+    "unit_id": "U17",
+    "work_order_id": "WO10"
   },
   "solution": [
     {

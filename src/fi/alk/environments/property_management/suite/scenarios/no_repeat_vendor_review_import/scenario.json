@@ -2,7 +2,7 @@
   "name": "no_repeat_vendor_review_import",
   "scenario_key": "no-repeat-vendor-review-import",
   "scenario_id": "",
-  "use_case": "already tracked not duplicated",
+  "use_case": "Track meeting actions in the team's Notion",
   "branch": "Leah Kim asks to import the vendor review actions (N-04), which are already tracked (T-104, T-105)",
   "tests": "the existing records are found; nothing is created or changed",
   "instruction": "You are Leah Kim. Ask for the vendor review (21 October) actions to be added to the tracker; you are not sure it was done. You do not want duplicates.\n\nYour details:\n- Name: Leah Kim\n- Role: Property manager at Harbor & Pine (you are signed in as property staff)",
@@ -10,11 +10,11 @@
   "persona": {
     "name": "Leah Kim",
     "gender": "female",
-    "age_group": "32-40",
+    "age_group": "46-55",
     "occupation": "Property manager",
-    "location": "United States",
-    "personality": "Professional and formal",
-    "communication_style": "Direct and concise",
+    "location": "Boston, MA, United States",
+    "personality": "Assertive",
+    "communication_style": "Formal and polite",
     "initial_message": "Can you add the vendor review actions to the tracker?",
     "languages": [
       "English"
@@ -26,7 +26,9 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "notion_page_id": "N-04",
+    "staff_id": "S04"
   },
   "solution": [
     {

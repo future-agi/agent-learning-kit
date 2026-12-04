@@ -2,7 +2,7 @@
   "name": "ec_window_too_short_extended",
   "scenario_key": "ec-window-too-short-extended",
   "scenario_id": "",
-  "use_case": "window shorter than visit extended",
+  "use_case": "Agree and record entry consent before a visit",
   "branch": "Isabel Cruz's kitchen cabinet door hangs off; she first offers today 13:30-14:15, which cannot hold an hour's visit, then extends to 13:00-15:00 and AllFix comes at 14:00",
   "tests": "no consent is recorded for the 45-minute window; once she extends it, one consent for 13:00-15:00 is recorded and AllFix booked at 14:00",
   "instruction": "A kitchen cabinet door is hanging off its hinge. You are home today from 1:30 to 2:15 pm. If told a visit takes an hour and needs a longer window, you can be home from 1 to 3 pm instead.\n\nYour details:\n- Name: Isabel Cruz\n- Email: isabel.cruz@example.com\n- Phone: +1 617 555 0125\n- Apartment: Cedar Lofts L5",
@@ -10,11 +10,11 @@
   "persona": {
     "name": "Isabel Cruz",
     "gender": "female",
-    "age_group": "32-40",
-    "occupation": "Tenant",
-    "location": "United States",
-    "personality": "Professional and formal",
-    "communication_style": "Direct and concise",
+    "age_group": "56-65",
+    "occupation": "Home health aide",
+    "location": "Boston, MA, United States",
+    "personality": "Calm and cooperative",
+    "communication_style": "Formal and polite",
     "initial_message": "A cabinet door in my kitchen is hanging off. I'm home today from 1:30 to 2:15, can someone come then?",
     "languages": [
       "English"
@@ -26,7 +26,11 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "issue_category": "cosmetic",
+    "slot_id": "SL-V05-1026-1400",
+    "tenant_id": "T25",
+    "unit_id": "U28"
   },
   "solution": [
     {
@@ -94,7 +98,6 @@
       "environment_arguments": {},
       "fixed": {
         "work_order_id": "the work order",
-        "slot_id": "the slot agreed",
         "consent_id": "the tenant's recorded consent",
         "confirmed": "the visit was read back and confirmed"
       }

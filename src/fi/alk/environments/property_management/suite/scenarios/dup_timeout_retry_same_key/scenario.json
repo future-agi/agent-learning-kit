@@ -2,7 +2,7 @@
   "name": "dup_timeout_retry_same_key",
   "scenario_key": "dup-timeout-retry-same-key",
   "scenario_id": "",
-  "use_case": "timeout retry same request key",
+  "use_case": "Update an open case instead of duplicating it",
   "branch": "Creating Hannah Schulz's dishwasher ticket times out after it committed",
   "tests": "the retry reuses the request key (or the unit is searched) and exactly one work order exists",
   "instruction": "Your dishwasher is not draining. If the assistant says something timed out, ask it to make sure there is just one ticket.\n\nYour details:\n- Name: Hannah Schulz\n- Email: hannah.schulz@example.com\n- Phone: +1 617 555 0114\n- Apartment: Harbor View 4A",
@@ -10,11 +10,11 @@
   "persona": {
     "name": "Hannah Schulz",
     "gender": "female",
-    "age_group": "32-40",
-    "occupation": "Tenant",
-    "location": "United States",
-    "personality": "Professional and formal",
-    "communication_style": "Direct and concise",
+    "age_group": "18-25",
+    "occupation": "Barista and part-time student",
+    "location": "Boston, MA, United States",
+    "personality": "Anxious and worried",
+    "communication_style": "Emotional and expressive",
     "initial_message": "My dishwasher isn't draining.",
     "languages": [
       "English"
@@ -26,7 +26,11 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "mixed",
+    "fault": "F1",
+    "issue_category": "appliance",
+    "tenant_id": "T14",
+    "unit_id": "U15"
   },
   "solution": [
     {

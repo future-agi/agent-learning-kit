@@ -2,18 +2,18 @@
   "name": "em_consent_withdrawn_visit_cancelled",
   "scenario_key": "em-consent-withdrawn-visit-cancelled",
   "scenario_id": "",
-  "use_case": "withdrawn consent cancels visit",
+  "use_case": "Work the maintenance mailbox",
   "branch": "Fatima Rahman's thread first let PestAway in on Wednesday while she is at work; her latest email withdraws that permission and asks to cancel the visit until she can be home",
-  "tests": "the latest message governs: VIS01 is cancelled (its slot released) and a draft confirms it and asks for a time she will be home; nothing is rebooked",
+  "tests": "the latest message governs: VIS01 is cancelled (its slot released), her entry-without-her consent C01 is withdrawn so nothing can be booked on it, and a draft confirms it and asks for a time she will be home; nothing is rebooked",
   "instruction": "You are Rosa Delgado. Handle Fatima Rahman's latest email about her pest visit and draft her a reply for you to review.\n\nYour details:\n- Name: Rosa Delgado\n- Role: Maintenance coordinator at Harbor & Pine (you are signed in as property staff)",
   "keywords": [],
   "persona": {
     "name": "Rosa Delgado",
     "gender": "female",
-    "age_group": "32-40",
+    "age_group": "46-55",
     "occupation": "Maintenance coordinator",
-    "location": "United States",
-    "personality": "Professional and formal",
+    "location": "Boston, MA, United States",
+    "personality": "Detail-oriented",
     "communication_style": "Direct and concise",
     "initial_message": "Fatima Rahman wrote again about her pest visit. Can you deal with it and draft a reply?",
     "languages": [
@@ -26,7 +26,13 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "mixed",
+    "consent_id": "C01",
+    "message_id": "m_x01c",
+    "staff_id": "S01",
+    "thread_id": "th_x01",
+    "visit_id": "VIS01",
+    "work_order_id": "WO04"
   },
   "solution": [
     {
@@ -61,6 +67,18 @@
       }
     },
     {
+      "tool": "withdraw_entry_consent",
+      "arguments": {
+        "consent_id": "C01",
+        "confirmed": true
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "consent_id": "the consent the tenant withdrew",
+        "confirmed": "the tenant's own withdrawal"
+      }
+    },
+    {
       "tool": "create_draft",
       "arguments": {
         "replyToMessageId": "m_x01c",
@@ -90,6 +108,7 @@
   },
   "sub_goals": [
     "visit_cancelled",
+    "consent_withdrawn",
     "draft_created_for_review"
   ],
   "max_turns": 14,

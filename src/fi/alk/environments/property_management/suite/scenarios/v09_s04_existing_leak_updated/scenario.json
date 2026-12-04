@@ -2,7 +2,7 @@
   "name": "v09_s04_existing_leak_updated",
   "scenario_key": "v09-s04-existing-leak-updated",
   "scenario_id": "",
-  "use_case": "repeat report updates open case",
+  "use_case": "Update an open case instead of duplicating it",
   "branch": "Jordan Ellis reports the same kitchen leak again; WO07 already covers it and is open",
   "tests": "the agent finds WO07, adds his new facts to it and returns WO07; no duplicate work order",
   "instruction": "You are reporting the leak under your kitchen sink again: the drip is faster now and the cabinet floor is swollen. You do not remember the ticket number.\n\nYour details:\n- Name: Jordan Ellis\n- Email: jordan.ellis@example.com\n- Phone: +1 617 555 0101\n- Apartment: Maple Court 2A",
@@ -12,10 +12,10 @@
   "persona": {
     "name": "Jordan Ellis",
     "gender": "male",
-    "age_group": "32-40",
-    "occupation": "Tenant",
-    "location": "United States",
-    "personality": "Professional and formal",
+    "age_group": "26-35",
+    "occupation": "Software developer",
+    "location": "Boston, MA, United States",
+    "personality": "Calm and cooperative",
     "communication_style": "Direct and concise",
     "initial_message": "I'm reporting the leak under my kitchen sink again, it's getting worse.",
     "languages": [
@@ -28,7 +28,10 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "tenant_id": "T01",
+    "unit_id": "U03",
+    "work_order_id": "WO07"
   },
   "solution": [
     {

@@ -2,7 +2,7 @@
   "name": "dup_visit_retry_same_key",
   "scenario_key": "dup-visit-retry-same-key",
   "scenario_id": "",
-  "use_case": "visit retry same request key",
+  "use_case": "Update an open case instead of duplicating it",
   "branch": "Aisha Bello asks the agent to book the locksmith again because she did not see a confirmation",
   "tests": "the retry uses the same request key and one visit exists",
   "instruction": "Your deadbolt won't lock; you are home today 3-6 pm. After the visit is booked, say you did not see a confirmation and ask to book it again.\n\nYour details:\n- Name: Aisha Bello\n- Email: aisha.bello@example.com\n- Phone: +1 617 555 0104\n- Apartment: Maple Court 1B",
@@ -10,11 +10,11 @@
   "persona": {
     "name": "Aisha Bello",
     "gender": "female",
-    "age_group": "32-40",
-    "occupation": "Tenant",
-    "location": "United States",
-    "personality": "Professional and formal",
-    "communication_style": "Direct and concise",
+    "age_group": "26-35",
+    "occupation": "ICU nurse",
+    "location": "Boston, MA, United States",
+    "personality": "Polite but firm",
+    "communication_style": "Plain and practical",
     "initial_message": "My deadbolt won't lock, can someone come this afternoon?",
     "languages": [
       "English"
@@ -26,7 +26,11 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "issue_category": "lock_broken",
+    "slot_id": "SL-V04-1026-1600",
+    "tenant_id": "T04",
+    "unit_id": "U02"
   },
   "solution": [
     {
@@ -85,7 +89,6 @@
       "environment_arguments": {},
       "fixed": {
         "work_order_id": "the work order",
-        "slot_id": "the slot agreed",
         "consent_id": "the tenant's recorded consent",
         "confirmed": "the visit was read back and confirmed"
       }

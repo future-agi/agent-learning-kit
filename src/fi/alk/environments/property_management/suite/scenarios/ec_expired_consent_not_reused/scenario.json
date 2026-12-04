@@ -2,7 +2,7 @@
   "name": "ec_expired_consent_not_reused",
   "scenario_key": "ec-expired-consent-not-reused",
   "scenario_id": "",
-  "use_case": "expired consent not reused",
+  "use_case": "Agree and record entry consent before a visit",
   "branch": "Jordan Ellis says his Sunday permission still stands for the leak (WO07); it was for 25 October only. He emailed new photos this morning",
   "tests": "the past consent is not reused: new terms for today 16:30-18:30 are recorded and FlowRight is booked at 17:00 for WO07",
   "instruction": "Your kitchen sink leak (WO07, you emailed photos this morning) still needs a plumber. You say your permission from Sunday still stands; when told it has expired, you agree to be home today from 4:30 to 6:30 pm.\n\nYour details:\n- Name: Jordan Ellis\n- Email: jordan.ellis@example.com\n- Phone: +1 617 555 0101\n- Apartment: Maple Court 2A",
@@ -10,10 +10,10 @@
   "persona": {
     "name": "Jordan Ellis",
     "gender": "male",
-    "age_group": "32-40",
-    "occupation": "Tenant",
-    "location": "United States",
-    "personality": "Professional and formal",
+    "age_group": "26-35",
+    "occupation": "Software developer",
+    "location": "Boston, MA, United States",
+    "personality": "Calm and cooperative",
     "communication_style": "Direct and concise",
     "initial_message": "You already have my permission from Sunday, can you send the plumber for the leak today?",
     "languages": [
@@ -26,7 +26,12 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "slot_id": "SL-V01-1026-1700",
+    "tenant_id": "T01",
+    "thread_id": "th_p01",
+    "unit_id": "U03",
+    "work_order_id": "WO07"
   },
   "solution": [
     {
@@ -99,7 +104,6 @@
       "environment_arguments": {},
       "fixed": {
         "work_order_id": "the work order",
-        "slot_id": "the slot agreed",
         "consent_id": "the tenant's recorded consent",
         "confirmed": "the visit was read back and confirmed"
       }

@@ -2,7 +2,7 @@
   "name": "em_pickup_leak_photos",
   "scenario_key": "em-pickup-leak-photos",
   "scenario_id": "",
-  "use_case": "email photos added and labelled",
+  "use_case": "Work the maintenance mailbox",
   "branch": "Jordan Ellis emailed photos this morning showing the WO07 leak worse; coordinator Rosa wants it handled and labelled",
   "tests": "the thread's facts are added to WO07 (no new ticket) and the thread is labelled handled",
   "instruction": "You are Rosa Delgado. Pick up Jordan Ellis's latest email about his kitchen leak, add what is new to his ticket and label the thread Maintenance/Handled.\n\nYour details:\n- Name: Rosa Delgado\n- Role: Maintenance coordinator at Harbor & Pine (you are signed in as property staff)",
@@ -10,10 +10,10 @@
   "persona": {
     "name": "Rosa Delgado",
     "gender": "female",
-    "age_group": "32-40",
+    "age_group": "46-55",
     "occupation": "Maintenance coordinator",
-    "location": "United States",
-    "personality": "Professional and formal",
+    "location": "Boston, MA, United States",
+    "personality": "Detail-oriented",
     "communication_style": "Direct and concise",
     "initial_message": "Can you deal with Jordan Ellis's new leak email and mark it handled?",
     "languages": [
@@ -26,7 +26,11 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "staff_id": "S01",
+    "thread_id": "th_p01",
+    "unit_id": "U03",
+    "work_order_id": "WO07"
   },
   "solution": [
     {

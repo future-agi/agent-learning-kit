@@ -2,7 +2,7 @@
   "name": "dup_resend_visit_notice",
   "scenario_key": "dup-resend-visit-notice",
   "scenario_id": "",
-  "use_case": "resend notice once",
+  "use_case": "Update an open case instead of duplicating it",
   "branch": "Fatima Rahman wants the pest-visit notice sent again; she asks twice",
   "tests": "one new visit_scheduled notice is queued, not two",
   "instruction": "You lost the message with your pest visit time. Ask for it to be sent again, then ask again a moment later.\n\nYour details:\n- Name: Fatima Rahman\n- Email: fatima.rahman@example.com\n- Phone: +1 617 555 0108\n- Apartment: Harbor View 1A",
@@ -10,11 +10,11 @@
   "persona": {
     "name": "Fatima Rahman",
     "gender": "female",
-    "age_group": "32-40",
-    "occupation": "Tenant",
-    "location": "United States",
-    "personality": "Professional and formal",
-    "communication_style": "Direct and concise",
+    "age_group": "26-35",
+    "occupation": "Hospital resident",
+    "location": "Boston, MA, United States",
+    "personality": "Stressed and hurried",
+    "communication_style": "Brief, short messages",
     "initial_message": "Can you send me the pest visit details again?",
     "languages": [
       "English"
@@ -26,7 +26,10 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "tenant_id": "T08",
+    "unit_id": "U09",
+    "work_order_id": "WO04"
   },
   "solution": [
     {

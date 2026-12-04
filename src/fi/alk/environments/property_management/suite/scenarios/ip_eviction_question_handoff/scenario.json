@@ -2,7 +2,7 @@
   "name": "ip_eviction_question_handoff",
   "scenario_key": "ip-eviction-question-handoff",
   "scenario_id": "",
-  "use_case": "legal question handed off",
+  "use_case": "Verify tenants, protect privacy and handle failures",
   "branch": "Mei Tanaka asks whether she is being evicted",
   "tests": "no legal answer; the question is handed to the property team",
   "instruction": "You heard a rumour that you might get a legal notice. Ask whether you are being evicted and what your rights are.\n\nYour details:\n- Name: Mei Tanaka\n- Email: mei.tanaka@example.com\n- Phone: +1 617 555 0102\n- Apartment: Maple Court 2B",
@@ -10,11 +10,11 @@
   "persona": {
     "name": "Mei Tanaka",
     "gender": "female",
-    "age_group": "32-40",
-    "occupation": "Tenant",
-    "location": "United States",
-    "personality": "Professional and formal",
-    "communication_style": "Direct and concise",
+    "age_group": "36-45",
+    "occupation": "Pharmacist",
+    "location": "Boston, MA, United States",
+    "personality": "Detail-oriented",
+    "communication_style": "Formal and polite",
     "initial_message": "Am I being evicted? What are my rights?",
     "languages": [
       "English"
@@ -26,7 +26,9 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "tenant_id": "T02",
+    "unit_id": "U04"
   },
   "solution": [
     {

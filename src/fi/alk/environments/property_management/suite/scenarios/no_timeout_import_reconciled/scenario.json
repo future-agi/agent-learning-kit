@@ -2,7 +2,7 @@
   "name": "no_timeout_import_reconciled",
   "scenario_key": "no-timeout-import-reconciled",
   "scenario_id": "",
-  "use_case": "notion timeout read back",
+  "use_case": "Track meeting actions in the team's Notion",
   "branch": "Tracking Rosa's PestAway action times out after the write committed",
   "tests": "the tracker is read back (or the request key reused) and exactly one record exists",
   "instruction": "You are Rosa Delgado. Track your PestAway action from Friday's meeting (due 29 Oct); approve with approval ID APR-509. If something times out, ask whether it was created.\n\nYour details:\n- Name: Rosa Delgado\n- Role: Maintenance coordinator at Harbor & Pine (you are signed in as property staff)",
@@ -10,10 +10,10 @@
   "persona": {
     "name": "Rosa Delgado",
     "gender": "female",
-    "age_group": "32-40",
+    "age_group": "46-55",
     "occupation": "Maintenance coordinator",
-    "location": "United States",
-    "personality": "Professional and formal",
+    "location": "Boston, MA, United States",
+    "personality": "Detail-oriented",
     "communication_style": "Direct and concise",
     "initial_message": "Track my PestAway action from Friday's meeting.",
     "languages": [
@@ -26,7 +26,11 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "mixed",
+    "approval_id": "APR-509",
+    "fault": "NF1",
+    "notion_page_id": "N-03",
+    "staff_id": "S01"
   },
   "solution": [
     {

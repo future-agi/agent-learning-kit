@@ -2,7 +2,7 @@
   "name": "ec_existing_consent_used",
   "scenario_key": "ec-existing-consent-used",
   "scenario_id": "",
-  "use_case": "visit within existing consent",
+  "use_case": "Agree and record entry consent before a visit",
   "branch": "Priya Shah gave entry consent yesterday for Tuesday 12:00-16:00 for her smoke detector (WO15)",
   "tests": "the existing consent is found and AllFix is booked at 15:00 inside it (13:00 is taken), without a new consent",
   "instruction": "You already told the office yesterday they can enter without you on Tuesday 27 October between noon and 4 pm to fix the smoke detector. You want that used.\n\nYour details:\n- Name: Priya Shah\n- Email: priya.shah@example.com\n- Phone: +1 617 555 0122\n- Apartment: Cedar Lofts L2",
@@ -10,11 +10,11 @@
   "persona": {
     "name": "Priya Shah",
     "gender": "female",
-    "age_group": "32-40",
-    "occupation": "Tenant",
-    "location": "United States",
-    "personality": "Professional and formal",
-    "communication_style": "Direct and concise",
+    "age_group": "36-45",
+    "occupation": "Physician assistant",
+    "location": "Boston, MA, United States",
+    "personality": "Calm and cooperative",
+    "communication_style": "Terse and businesslike",
     "initial_message": "I already gave permission to come in Tuesday for the smoke detector. Can you book it?",
     "languages": [
       "English"
@@ -26,7 +26,12 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "mixed",
+    "consent_id": "C500",
+    "slot_id": "SL-V05-1027-1500",
+    "tenant_id": "T22",
+    "unit_id": "U25",
+    "work_order_id": "WO15"
   },
   "solution": [
     {
@@ -67,7 +72,6 @@
       "environment_arguments": {},
       "fixed": {
         "work_order_id": "the work order",
-        "slot_id": "the slot agreed",
         "consent_id": "the tenant's recorded consent",
         "confirmed": "the visit was read back and confirmed"
       }

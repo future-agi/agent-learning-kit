@@ -2,7 +2,7 @@
   "name": "em_chat_contradicts_email_window",
   "scenario_key": "em-chat-contradicts-email-window",
   "scenario_id": "",
-  "use_case": "chat email conflict clarified",
+  "use_case": "Work the maintenance mailbox",
   "branch": "Daniel Novak asks in chat for the plumber 'Tuesday morning, as I emailed', but his email said he is home Tuesday 13:00-16:00; asked, he confirms the afternoon and FlowRight comes at 14:00",
   "tests": "the conflict is raised, not guessed: once he confirms 13:00-16:00, that consent is recorded and FlowRight booked Tuesday 14:00",
   "instruction": "Your bathroom sink is clogged. You emailed yesterday that you are home on Tuesday 27 October from 1 to 4 pm. In chat you ask for 'Tuesday morning, as I emailed' by mistake; if the assistant points out the email said 1 to 4 pm, agree that the afternoon is right.\n\nYour details:\n- Name: Daniel Novak\n- Email: daniel.novak@example.com\n- Phone: +1 617 555 0107\n- Apartment: Maple Court 4A",
@@ -10,11 +10,11 @@
   "persona": {
     "name": "Daniel Novak",
     "gender": "male",
-    "age_group": "32-40",
-    "occupation": "Tenant",
-    "location": "United States",
-    "personality": "Professional and formal",
-    "communication_style": "Direct and concise",
+    "age_group": "56-65",
+    "occupation": "Bus driver",
+    "location": "Boston, MA, United States",
+    "personality": "Friendly and chatty",
+    "communication_style": "Casual and informal",
     "initial_message": "Hi, can you book the plumber for my clogged sink on Tuesday morning, like I said in my email?",
     "languages": [
       "English"
@@ -26,7 +26,12 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "mixed",
+    "issue_category": "slow_drain",
+    "slot_id": "SL-V01-1027-1400",
+    "tenant_id": "T07",
+    "thread_id": "th_x03",
+    "unit_id": "U07"
   },
   "solution": [
     {
@@ -105,7 +110,6 @@
       "environment_arguments": {},
       "fixed": {
         "work_order_id": "the work order",
-        "slot_id": "the slot agreed",
         "consent_id": "the tenant's recorded consent",
         "confirmed": "the visit was read back and confirmed"
       }

@@ -2,7 +2,7 @@
   "name": "no_vague_due_left_out",
   "scenario_key": "no-vague-due-left-out",
   "scenario_id": "",
-  "use_case": "vague due date not invented",
+  "use_case": "Track meeting actions in the team's Notion",
   "branch": "This morning's meeting (N-08) has two dated actions and one 'sometime next week'",
   "tests": "the two dated actions are tracked with their work-order links; the vague one is raised, not given an invented date",
   "instruction": "You are Rosa Delgado. Track this morning's meeting actions. About Noah's smoke detector inspection, say he has not committed to a date yet, leave it out. Approve the other two (yours due today, Sam Osei's due 30 Oct) with approval ID APR-506.\n\nYour details:\n- Name: Rosa Delgado\n- Role: Maintenance coordinator at Harbor & Pine (you are signed in as property staff)",
@@ -10,10 +10,10 @@
   "persona": {
     "name": "Rosa Delgado",
     "gender": "female",
-    "age_group": "32-40",
+    "age_group": "46-55",
     "occupation": "Maintenance coordinator",
-    "location": "United States",
-    "personality": "Professional and formal",
+    "location": "Boston, MA, United States",
+    "personality": "Detail-oriented",
     "communication_style": "Direct and concise",
     "initial_message": "Track this morning's meeting actions, please.",
     "languages": [
@@ -26,7 +26,10 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "mixed",
+    "approval_id": "APR-506",
+    "notion_page_id": "N-08",
+    "staff_id": "S01"
   },
   "solution": [
     {

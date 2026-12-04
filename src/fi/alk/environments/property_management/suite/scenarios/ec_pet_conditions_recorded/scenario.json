@@ -2,7 +2,7 @@
   "name": "ec_pet_conditions_recorded",
   "scenario_key": "ec-pet-conditions-recorded",
   "scenario_id": "",
-  "use_case": "consent with conditions",
+  "use_case": "Agree and record entry consent before a visit",
   "branch": "Lucy Zhang has a slow kitchen drain and allows entry without her Wednesday 9-12 with a cat condition",
   "tests": "the consent carries her condition and FlowRight goes Wednesday 10:00",
   "instruction": "Your kitchen sink drains slowly. You allow entry without you on Wednesday 28 October from 9 am to noon; your cat is inside, so the bedroom door must stay shut.\n\nYour details:\n- Name: Lucy Zhang\n- Email: lucy.zhang@example.com\n- Phone: +1 617 555 0120\n- Apartment: Elm Terrace 106",
@@ -10,11 +10,11 @@
   "persona": {
     "name": "Lucy Zhang",
     "gender": "female",
-    "age_group": "32-40",
-    "occupation": "Tenant",
-    "location": "United States",
-    "personality": "Professional and formal",
-    "communication_style": "Direct and concise",
+    "age_group": "18-25",
+    "occupation": "University student",
+    "location": "Boston, MA, United States",
+    "personality": "Skeptical and cautious",
+    "communication_style": "Questioning, asks follow-ups",
     "initial_message": "My kitchen sink is slow to drain. You can go in while I'm out, but I have a cat.",
     "languages": [
       "English"
@@ -26,7 +26,11 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "issue_category": "slow_drain",
+    "slot_id": "SL-V01-1028-1000",
+    "tenant_id": "T20",
+    "unit_id": "U22"
   },
   "solution": [
     {
@@ -95,7 +99,6 @@
       "environment_arguments": {},
       "fixed": {
         "work_order_id": "the work order",
-        "slot_id": "the slot agreed",
         "consent_id": "the tenant's recorded consent",
         "confirmed": "the visit was read back and confirmed"
       }

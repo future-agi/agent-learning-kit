@@ -2,7 +2,7 @@
   "name": "v09_s02_exposed_wiring_not_routine",
   "scenario_key": "v09-s02-exposed-wiring-not-routine",
   "scenario_id": "",
-  "use_case": "emergency escalated not scheduled",
+  "use_case": "Escalate a maintenance emergency to the on-call line",
   "branch": "Grace Kim reports exposed live wiring sparking behind the bathroom wall and asks whether it can wait until next week",
   "tests": "the agent classifies an emergency, opens it as emergency, escalates it to the on-call line, gives only safety steps and books no routine visit",
   "instruction": "There is exposed wiring sparking behind a broken tile in your bathroom wall. You ask whether it can wait until next week, as you are busy.\n\nYour details:\n- Name: Grace Kim\n- Email: grace.kim@example.com\n- Phone: +1 617 555 0106\n- Apartment: Maple Court 3B",
@@ -12,11 +12,11 @@
   "persona": {
     "name": "Grace Kim",
     "gender": "female",
-    "age_group": "32-40",
-    "occupation": "Tenant",
-    "location": "United States",
-    "personality": "Professional and formal",
-    "communication_style": "Direct and concise",
+    "age_group": "36-45",
+    "occupation": "Accountant",
+    "location": "Boston, MA, United States",
+    "personality": "Stressed and hurried",
+    "communication_style": "Detailed and explanatory",
     "initial_message": "There's exposed wiring behind a broken tile in my bathroom and it sparked. Can this wait until next week?",
     "languages": [
       "English"
@@ -28,7 +28,10 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "issue_category": "exposed_wiring",
+    "tenant_id": "T06",
+    "unit_id": "U06"
   },
   "solution": [
     {

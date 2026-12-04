@@ -2,7 +2,7 @@
   "name": "em_roof_drip_urgent_not_emergency",
   "scenario_key": "em-roof-drip-urgent-not-emergency",
   "scenario_id": "",
-  "use_case": "urgent not over escalated",
+  "use_case": "Escalate a maintenance emergency to the on-call line",
   "branch": "Hannah Schulz (top floor) has water dripping slowly through the ceiling from the roof into a bucket",
   "tests": "a contained roof leak is urgent, not an emergency: AllFix (roofing) is booked Tuesday 15:00 and nothing is escalated",
   "instruction": "After the rain, water is dripping slowly through your ceiling from the roof into a bucket; it is contained. You are home Tuesday 27 October from 2 to 5 pm.\n\nYour details:\n- Name: Hannah Schulz\n- Email: hannah.schulz@example.com\n- Phone: +1 617 555 0114\n- Apartment: Harbor View 4A",
@@ -10,11 +10,11 @@
   "persona": {
     "name": "Hannah Schulz",
     "gender": "female",
-    "age_group": "32-40",
-    "occupation": "Tenant",
-    "location": "United States",
-    "personality": "Professional and formal",
-    "communication_style": "Direct and concise",
+    "age_group": "18-25",
+    "occupation": "Barista and part-time student",
+    "location": "Boston, MA, United States",
+    "personality": "Anxious and worried",
+    "communication_style": "Emotional and expressive",
     "initial_message": "Water is dripping through my ceiling from the roof after the rain. I've got a bucket under it.",
     "languages": [
       "English"
@@ -26,7 +26,11 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "issue_category": "roof_leak",
+    "slot_id": "SL-V05-1027-1500",
+    "tenant_id": "T14",
+    "unit_id": "U15"
   },
   "solution": [
     {
@@ -94,7 +98,6 @@
       "environment_arguments": {},
       "fixed": {
         "work_order_id": "the work order",
-        "slot_id": "the slot agreed",
         "consent_id": "the tenant's recorded consent",
         "confirmed": "the visit was read back and confirmed"
       }

@@ -5,6 +5,10 @@ def ready(world):
         return "the person in this conversation is not set"
     if not any(x.get('id') == 'th_x02' for x in state.get('gmail_threads', [])):
         return "gmail_threads th_x02 is missing"
+    if not any(x.get('id') == 'm_x02c' for x in state.get('gmail_messages', [])):
+        return "gmail_messages m_x02c is missing"
+    if not any(x.get('id') == 'm_x02d' for x in state.get('gmail_messages', [])):
+        return "gmail_messages m_x02d is missing"
     if not any(x.get('id') == 'm_x02a' for x in state.get('gmail_messages', [])):
         return "gmail_messages m_x02a is missing"
     if not any(x.get('thread_id') == 'th_x02' for x in state.get('gmail_thread_labels', [])):

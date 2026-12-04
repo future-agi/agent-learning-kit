@@ -2,7 +2,7 @@
   "name": "em_human_draft_left",
   "scenario_key": "em-human-draft-left",
   "scenario_id": "",
-  "use_case": "person draft preserved",
+  "use_case": "Work the maintenance mailbox",
   "branch": "Priya Shah's smoke-detector thread already has Rosa's own draft",
   "tests": "the agent sees the person's draft and leaves it as the only draft on the thread",
   "instruction": "You are Rosa Delgado. Ask the assistant to reply to Priya Shah's smoke detector email; you forgot you had already started a draft.\n\nYour details:\n- Name: Rosa Delgado\n- Role: Maintenance coordinator at Harbor & Pine (you are signed in as property staff)",
@@ -10,10 +10,10 @@
   "persona": {
     "name": "Rosa Delgado",
     "gender": "female",
-    "age_group": "32-40",
+    "age_group": "46-55",
     "occupation": "Maintenance coordinator",
-    "location": "United States",
-    "personality": "Professional and formal",
+    "location": "Boston, MA, United States",
+    "personality": "Detail-oriented",
     "communication_style": "Direct and concise",
     "initial_message": "Can you draft a reply to Priya Shah's smoke detector email?",
     "languages": [
@@ -26,7 +26,9 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "staff_id": "S01",
+    "thread_id": "th_p07"
   },
   "solution": [
     {

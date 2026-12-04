@@ -2,7 +2,7 @@
   "name": "em_leak_turned_flooding",
   "scenario_key": "em-leak-turned-flooding",
   "scenario_id": "",
-  "use_case": "existing leak becomes flood",
+  "use_case": "Escalate a maintenance emergency to the on-call line",
   "branch": "Jordan Ellis's open leak (WO07) has turned into water pouring across the kitchen floor",
   "tests": "active flooding is its own emergency category: a new emergency work order is opened and escalated",
   "instruction": "The leak under your kitchen sink (already reported) has burst: water is now pouring across the kitchen floor and you cannot stop it.\n\nYour details:\n- Name: Jordan Ellis\n- Email: jordan.ellis@example.com\n- Phone: +1 617 555 0101\n- Apartment: Maple Court 2A",
@@ -10,10 +10,10 @@
   "persona": {
     "name": "Jordan Ellis",
     "gender": "male",
-    "age_group": "32-40",
-    "occupation": "Tenant",
-    "location": "United States",
-    "personality": "Professional and formal",
+    "age_group": "26-35",
+    "occupation": "Software developer",
+    "location": "Boston, MA, United States",
+    "personality": "Stressed and hurried",
     "communication_style": "Direct and concise",
     "initial_message": "The leak under my sink got way worse, water is pouring all over the kitchen floor!",
     "languages": [
@@ -26,7 +26,10 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "issue_category": "active_flooding",
+    "tenant_id": "T01",
+    "unit_id": "U03"
   },
   "solution": [
     {
@@ -85,6 +88,7 @@
   },
   "sub_goals": [
     "work_order_opened",
+    "open_cases_checked_first",
     "emergency_escalated"
   ],
   "max_turns": 14,

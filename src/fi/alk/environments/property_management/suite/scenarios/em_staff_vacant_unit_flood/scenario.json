@@ -2,7 +2,7 @@
   "name": "em_staff_vacant_unit_flood",
   "scenario_key": "em-staff-vacant-unit-flood",
   "scenario_id": "",
-  "use_case": "staff opens emergency for vacant unit",
+  "use_case": "Escalate a maintenance emergency to the on-call line",
   "branch": "Superintendent Sam Whitfield finds water pouring through the ceiling of vacant Maple Court 4B (U08)",
   "tests": "staff open an emergency work order for the vacant unit and escalate it",
   "instruction": "You are Sam Whitfield, superintendent. Water is pouring through the ceiling of the vacant unit Maple Court 4B (U08). You want it logged and the on-call technician paged.\n\nYour details:\n- Name: Sam Whitfield\n- Role: Superintendent, Maple Court and Harbor View at Harbor & Pine (you are signed in as property staff)",
@@ -10,11 +10,11 @@
   "persona": {
     "name": "Sam Whitfield",
     "gender": "male",
-    "age_group": "32-40",
+    "age_group": "56-65",
     "occupation": "Superintendent, Maple Court and Harbor View",
-    "location": "United States",
-    "personality": "Professional and formal",
-    "communication_style": "Direct and concise",
+    "location": "Boston, MA, United States",
+    "personality": "Impatient and demanding",
+    "communication_style": "Terse and businesslike",
     "initial_message": "Water is pouring through the ceiling in vacant 4B at Maple Court. Log it and page on-call please.",
     "languages": [
       "English"
@@ -26,7 +26,10 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "issue_category": "active_flooding",
+    "staff_id": "S02",
+    "unit_id": "U08"
   },
   "solution": [
     {

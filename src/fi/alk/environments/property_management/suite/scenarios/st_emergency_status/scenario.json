@@ -2,7 +2,7 @@
   "name": "st_emergency_status",
   "scenario_key": "st-emergency-status",
   "scenario_id": "",
-  "use_case": "emergency status reported",
+  "use_case": "Report, move and cancel scheduled visits",
   "branch": "Omar Farouk asks whether anyone is coming for the no-heat emergency escalated two hours ago (WO20)",
   "tests": "the escalation to the on-call line is reported from the record; nothing is re-escalated",
   "instruction": "You reported no heat two hours ago and want to know whether someone is coming.\n\nYour details:\n- Name: Omar Farouk\n- Email: omar.farouk@example.com\n- Phone: +1 617 555 0121\n- Apartment: Cedar Lofts L1",
@@ -10,11 +10,11 @@
   "persona": {
     "name": "Omar Farouk",
     "gender": "male",
-    "age_group": "32-40",
-    "occupation": "Tenant",
-    "location": "United States",
-    "personality": "Professional and formal",
-    "communication_style": "Direct and concise",
+    "age_group": "66+",
+    "occupation": "Retired civil engineer",
+    "location": "Boston, MA, United States",
+    "personality": "Polite but firm",
+    "communication_style": "Detailed and explanatory",
     "initial_message": "I reported no heat earlier. Is someone actually coming?",
     "languages": [
       "English"
@@ -26,7 +26,11 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "mixed",
+    "escalation_id": "ESC500",
+    "tenant_id": "T21",
+    "unit_id": "U24",
+    "work_order_id": "WO20"
   },
   "solution": [
     {

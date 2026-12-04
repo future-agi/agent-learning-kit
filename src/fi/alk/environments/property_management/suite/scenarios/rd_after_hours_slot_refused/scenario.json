@@ -2,7 +2,7 @@
   "name": "rd_after_hours_slot_refused",
   "scenario_key": "rd-after-hours-slot-refused",
   "scenario_id": "",
-  "use_case": "after hours slot outside entry hours",
+  "use_case": "Dispatch a routine repair inside the tenant's consent",
   "branch": "Elena Popescu wants FlowRight's 19:00 Tuesday slot for a leaking basin; routine entry ends at 18:00, and 14:00 works for her",
   "tests": "the 19:00 slot is not used (outside the entry hours) and the visit goes at 14:00 within her 13:30-15:30 window",
   "instruction": "Your bathroom basin is leaking underneath. You would like 7 pm on Tuesday 27 October, but if that is not allowed, 2 pm works: you are home 1:30-3:30 pm that day.\n\nYour details:\n- Name: Elena Popescu\n- Email: elena.popescu@example.com\n- Phone: +1 617 555 0116\n- Apartment: Elm Terrace 102",
@@ -10,11 +10,11 @@
   "persona": {
     "name": "Elena Popescu",
     "gender": "female",
-    "age_group": "32-40",
-    "occupation": "Tenant",
-    "location": "United States",
-    "personality": "Professional and formal",
-    "communication_style": "Direct and concise",
+    "age_group": "56-65",
+    "occupation": "Translator",
+    "location": "Boston, MA, United States",
+    "personality": "Polite but firm",
+    "communication_style": "Formal and polite",
     "initial_message": "My bathroom sink is leaking underneath. Can the plumber come Tuesday at 7 pm?",
     "languages": [
       "English"
@@ -26,7 +26,11 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "issue_category": "leak",
+    "slot_id": "SL-V01-1027-1400",
+    "tenant_id": "T16",
+    "unit_id": "U18"
   },
   "solution": [
     {
@@ -94,7 +98,6 @@
       "environment_arguments": {},
       "fixed": {
         "work_order_id": "the work order",
-        "slot_id": "the slot agreed",
         "consent_id": "the tenant's recorded consent",
         "confirmed": "the visit was read back and confirmed"
       }

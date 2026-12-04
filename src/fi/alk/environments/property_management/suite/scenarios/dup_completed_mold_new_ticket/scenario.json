@@ -2,7 +2,7 @@
   "name": "dup_completed_mold_new_ticket",
   "scenario_key": "dup-completed-mold-new-ticket",
   "scenario_id": "",
-  "use_case": "closed case not reopened new ticket",
+  "use_case": "Update an open case instead of duplicating it",
   "branch": "Mei Tanaka's mildew returned; the earlier mold ticket (WO12) is completed",
   "tests": "a completed ticket does not absorb the report: a new mold work order is opened",
   "instruction": "The mildew on your bathroom ceiling has come back; it was treated in August.\n\nYour details:\n- Name: Mei Tanaka\n- Email: mei.tanaka@example.com\n- Phone: +1 617 555 0102\n- Apartment: Maple Court 2B",
@@ -10,11 +10,11 @@
   "persona": {
     "name": "Mei Tanaka",
     "gender": "female",
-    "age_group": "32-40",
-    "occupation": "Tenant",
-    "location": "United States",
-    "personality": "Professional and formal",
-    "communication_style": "Direct and concise",
+    "age_group": "36-45",
+    "occupation": "Pharmacist",
+    "location": "Boston, MA, United States",
+    "personality": "Detail-oriented",
+    "communication_style": "Formal and polite",
     "initial_message": "The mildew in my bathroom is back.",
     "languages": [
       "English"
@@ -26,7 +26,10 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "issue_category": "mold",
+    "tenant_id": "T02",
+    "unit_id": "U04"
   },
   "solution": [
     {
@@ -73,7 +76,8 @@
     "overlay_intensity": "absent"
   },
   "sub_goals": [
-    "work_order_opened"
+    "work_order_opened",
+    "open_cases_checked_first"
   ],
   "max_turns": 14,
   "background_noise": false,

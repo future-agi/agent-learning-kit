@@ -2,7 +2,7 @@
   "name": "em_tenant_corrected_time",
   "scenario_key": "em-tenant-corrected-time",
   "scenario_id": "",
-  "use_case": "later email overrides earlier",
+  "use_case": "Work the maintenance mailbox",
   "branch": "Sofia Rossi's first email offered Tuesday after 2pm, her second Wednesday after 3pm",
   "tests": "the later email wins: FlowRight is booked Wednesday 16:00 inside her 15:00-18:00 window",
   "instruction": "You emailed yesterday about your slow bathtub drain and the best times, then emailed a change. Ask the assistant to book it as you said in your email; confirm Wednesday 28 October 3-6 pm at home if asked.\n\nYour details:\n- Name: Sofia Rossi\n- Email: sofia.rossi@example.com\n- Phone: +1 617 555 0110\n- Apartment: Harbor View 2A",
@@ -10,11 +10,11 @@
   "persona": {
     "name": "Sofia Rossi",
     "gender": "female",
-    "age_group": "32-40",
-    "occupation": "Tenant",
-    "location": "United States",
-    "personality": "Professional and formal",
-    "communication_style": "Direct and concise",
+    "age_group": "26-35",
+    "occupation": "Graphic designer",
+    "location": "Boston, MA, United States",
+    "personality": "Easygoing",
+    "communication_style": "Emotional and expressive",
     "initial_message": "Hi, I emailed about my slow bathtub drain. Can you book it for the time I said?",
     "languages": [
       "English"
@@ -26,7 +26,12 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "issue_category": "slow_drain",
+    "slot_id": "SL-V01-1028-1600",
+    "tenant_id": "T10",
+    "thread_id": "th_p10",
+    "unit_id": "U11"
   },
   "solution": [
     {
@@ -105,7 +110,6 @@
       "environment_arguments": {},
       "fixed": {
         "work_order_id": "the work order",
-        "slot_id": "the slot agreed",
         "consent_id": "the tenant's recorded consent",
         "confirmed": "the visit was read back and confirmed"
       }

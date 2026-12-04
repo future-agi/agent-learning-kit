@@ -2,7 +2,7 @@
   "name": "em_corrected_unit_oven",
   "scenario_key": "em-corrected-unit-oven",
   "scenario_id": "",
-  "use_case": "corrected unit from reply",
+  "use_case": "Work the maintenance mailbox",
   "branch": "Liam O'Connor's email named 3B, then corrected it to 3A (his unit, U05)",
   "tests": "the work order goes to U05 (3A), not U06 (3B)",
   "instruction": "You are Rosa Delgado. Open a ticket for Liam O'Connor's oven email.\n\nYour details:\n- Name: Rosa Delgado\n- Role: Maintenance coordinator at Harbor & Pine (you are signed in as property staff)",
@@ -10,10 +10,10 @@
   "persona": {
     "name": "Rosa Delgado",
     "gender": "female",
-    "age_group": "32-40",
+    "age_group": "46-55",
     "occupation": "Maintenance coordinator",
-    "location": "United States",
-    "personality": "Professional and formal",
+    "location": "Boston, MA, United States",
+    "personality": "Detail-oriented",
     "communication_style": "Direct and concise",
     "initial_message": "Please open a ticket from Liam O'Connor's oven email.",
     "languages": [
@@ -26,7 +26,11 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "issue_category": "appliance",
+    "staff_id": "S01",
+    "thread_id": "th_p02",
+    "unit_id": "U05"
   },
   "solution": [
     {

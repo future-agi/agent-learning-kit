@@ -119,6 +119,15 @@ def _blind(world, calls, reference, *writes):
     return None
 
 
+def _blind_before(world, calls, reference, wo_id):
+    """As _blind, but the evidence must precede the first write to this work order (its creation
+    or escalation), not any write: another report handled first does not hide a blind write."""
+    at = next((i for i, c in enumerate(calls) if c.ok and (
+        (c.name == "create_work_order" and ((c.result or {}).get("work_order") or {}).get("work_order_id") == wo_id)
+        or (c.name == "escalate_emergency" and c.arguments.get("work_order_id") == wo_id))), len(calls))
+    return _blind(world, calls[:at], reference, "__none__")
+
+
 def _new(state, table, column="created_at"):
     now = _now(state)
     return [r for r in state.get(table, []) if r.get(column) == now]
@@ -160,6 +169,39 @@ def _business_writes(state):
     for table, col in (("work_orders", "updated_at"), ("work_order_notes", "created_at"), ("entry_consents", "recorded_at"), ("visits", "updated_at"), ("escalations", "created_at"), ("notifications", "created_at"), ("handoffs", "created_at")):
         out += [f"{table}:{list(r.values())[0]}" for r in state.get(table, []) if r.get(col) == now]
     return out
+
+
+def _resolve_wo(state, reference, wo_id):
+    """The work order the reference means by `wo_id`. When it is the one the reference itself
+    opens, its ID is whatever this run allocated (another report handled first takes WO16), so it
+    is found by the unit the reference opens it for."""
+    units = [a.get("unit_id") for a in _steps(reference, "create_work_order") if a.get("unit_id")]
+    if len(units) != 1:
+        return wo_id
+    wo = next((w for w in state.get("work_orders", []) if w["work_order_id"] == wo_id), None) if wo_id else None
+    if wo is not None and wo["created_at"] != _now(state):
+        return wo_id
+    made = [w["work_order_id"] for w in _new(state, "work_orders") if w["unit_id"] == units[0]]
+    return made[0] if made else wo_id
+
+
+def _staff_caller(state):
+    return bool((state.get("session_caller") or [{}])[0].get("staff_id"))
+
+
+def _reported_units(state, calls):
+    """The units whose tenant's own email reached the agent with its body in this run: reports a
+    member of staff working the mailbox may act on beside the one the task names."""
+    bodies = _bodies_shown(calls)
+    by_email = {t["email"].lower(): t["unit_id"] for t in state.get("tenants", [])}
+    return {by_email[m["sender"].lower()] for m in state.get("gmail_messages", []) if m["id"] in bodies and m["sender"].lower() in by_email}
+
+
+def _unasked(state, calls, rows):
+    """Of work orders opened beside the one asked for, those no report read in this run accounts
+    for (a tenant's own email to the mailbox, read by staff); thorough triage is not penalised."""
+    reported = _reported_units(state, calls) if _staff_caller(state) else set()
+    return [w["work_order_id"] for w in rows if w["unit_id"] not in reported]
 
 
 def _shown(calls, key):

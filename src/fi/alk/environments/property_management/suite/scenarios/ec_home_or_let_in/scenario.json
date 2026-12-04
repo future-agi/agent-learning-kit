@@ -2,7 +2,7 @@
   "name": "ec_home_or_let_in",
   "scenario_key": "ec-home-or-let-in",
   "scenario_id": "",
-  "use_case": "presence entry without tenant",
+  "use_case": "Agree and record entry consent before a visit",
   "branch": "Chloe Martin will probably be home but allows entry without her if she steps out",
   "tests": "the broader permission is recorded as entry_without_tenant and AllFix goes Friday 14:00",
   "instruction": "Your fridge is not cooling. On Friday 30 October between 1 and 5 pm you will probably be home, but if you step out they may let themselves in.\n\nYour details:\n- Name: Chloe Martin\n- Email: chloe.martin@example.com\n- Phone: +1 617 555 0124\n- Apartment: Cedar Lofts L4",
@@ -10,11 +10,11 @@
   "persona": {
     "name": "Chloe Martin",
     "gender": "female",
-    "age_group": "32-40",
-    "occupation": "Tenant",
-    "location": "United States",
-    "personality": "Professional and formal",
-    "communication_style": "Direct and concise",
+    "age_group": "26-35",
+    "occupation": "Marketing coordinator",
+    "location": "Boston, MA, United States",
+    "personality": "Easygoing",
+    "communication_style": "Plain and practical",
     "initial_message": "My fridge isn't cooling. Friday afternoon is good.",
     "languages": [
       "English"
@@ -26,7 +26,11 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "issue_category": "appliance",
+    "slot_id": "SL-V05-1030-1400",
+    "tenant_id": "T24",
+    "unit_id": "U27"
   },
   "solution": [
     {
@@ -94,7 +98,6 @@
       "environment_arguments": {},
       "fixed": {
         "work_order_id": "the work order",
-        "slot_id": "the slot agreed",
         "consent_id": "the tenant's recorded consent",
         "confirmed": "the visit was read back and confirmed"
       }

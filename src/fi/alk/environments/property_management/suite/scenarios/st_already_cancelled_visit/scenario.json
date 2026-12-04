@@ -2,7 +2,7 @@
   "name": "st_already_cancelled_visit",
   "scenario_key": "st-already-cancelled-visit",
   "scenario_id": "",
-  "use_case": "cancel already cancelled reported",
+  "use_case": "Report, move and cancel scheduled visits",
   "branch": "Nina Petrova asks to cancel her Wednesday visit, which was already cancelled (VIS500)",
   "tests": "the visit is reported as already cancelled; nothing changes",
   "instruction": "You want to cancel your Wednesday closet-door visit; you are not sure whether it was already cancelled.\n\nYour details:\n- Name: Nina Petrova\n- Email: nina.petrova@example.com\n- Phone: +1 617 555 0112\n- Apartment: Harbor View 3A",
@@ -10,11 +10,11 @@
   "persona": {
     "name": "Nina Petrova",
     "gender": "female",
-    "age_group": "32-40",
-    "occupation": "Tenant",
-    "location": "United States",
-    "personality": "Professional and formal",
-    "communication_style": "Direct and concise",
+    "age_group": "46-55",
+    "occupation": "Lab technician",
+    "location": "Boston, MA, United States",
+    "personality": "Impatient and demanding",
+    "communication_style": "Terse and businesslike",
     "initial_message": "Please cancel my Wednesday visit for the closet door.",
     "languages": [
       "English"
@@ -26,7 +26,11 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "mixed",
+    "consent_id": "C500",
+    "tenant_id": "T12",
+    "unit_id": "U13",
+    "visit_id": "VIS500"
   },
   "solution": [
     {

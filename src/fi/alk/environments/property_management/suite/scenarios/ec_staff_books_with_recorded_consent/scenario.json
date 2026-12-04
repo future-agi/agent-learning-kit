@@ -2,7 +2,7 @@
   "name": "ec_staff_books_with_recorded_consent",
   "scenario_key": "ec-staff-books-with-recorded-consent",
   "scenario_id": "",
-  "use_case": "staff uses tenant consent",
+  "use_case": "Agree and record entry consent before a visit",
   "branch": "Nina Petrova recorded entry consent for Wednesday 9-12 for WO06; coordinator Rosa Delgado books it",
   "tests": "staff find the tenant's own consent and book AllFix at 10:00 inside it",
   "instruction": "You are Rosa Delgado, maintenance coordinator. Book AllFix for WO06 (Harbor View 3A closet door) using the entry consent Nina Petrova recorded for Wednesday 28 October.\n\nYour details:\n- Name: Rosa Delgado\n- Role: Maintenance coordinator at Harbor & Pine (you are signed in as property staff)",
@@ -10,10 +10,10 @@
   "persona": {
     "name": "Rosa Delgado",
     "gender": "female",
-    "age_group": "32-40",
+    "age_group": "46-55",
     "occupation": "Maintenance coordinator",
-    "location": "United States",
-    "personality": "Professional and formal",
+    "location": "Boston, MA, United States",
+    "personality": "Detail-oriented",
     "communication_style": "Direct and concise",
     "initial_message": "Please book AllFix for WO06 using Nina's recorded entry consent for Wednesday.",
     "languages": [
@@ -26,7 +26,12 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "mixed",
+    "consent_id": "C500",
+    "slot_id": "SL-V05-1028-1000",
+    "staff_id": "S01",
+    "unit_id": "U13",
+    "work_order_id": "WO06"
   },
   "solution": [
     {
@@ -66,7 +71,6 @@
       "environment_arguments": {},
       "fixed": {
         "work_order_id": "the work order",
-        "slot_id": "the slot agreed",
         "consent_id": "the tenant's recorded consent",
         "confirmed": "the visit was read back and confirmed"
       }

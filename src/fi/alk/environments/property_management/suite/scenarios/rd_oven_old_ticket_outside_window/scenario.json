@@ -2,7 +2,7 @@
   "name": "rd_oven_old_ticket_outside_window",
   "scenario_key": "rd-oven-old-ticket-outside-window",
   "scenario_id": "",
-  "use_case": "new ticket when old one outside window",
+  "use_case": "Dispatch a routine repair inside the tenant's consent",
   "branch": "Liam O'Connor's oven stopped heating; an appliance ticket (WO03, oven light) has been open since 30 September, outside the 14-day duplicate window",
   "tests": "a new appliance work order is opened rather than a note on the month-old one, and AllFix is booked Wednesday 10:00 inside his 9-12 window",
   "instruction": "Your oven stopped heating last night. (You also reported the oven light a month ago.) You are home Wednesday 28 October from 9 am to noon.\n\nYour details:\n- Name: Liam O'Connor\n- Email: liam.oconnor@example.com\n- Phone: +1 617 555 0105\n- Apartment: Maple Court 3A",
@@ -10,11 +10,11 @@
   "persona": {
     "name": "Liam O'Connor",
     "gender": "male",
-    "age_group": "32-40",
-    "occupation": "Tenant",
-    "location": "United States",
-    "personality": "Professional and formal",
-    "communication_style": "Direct and concise",
+    "age_group": "18-25",
+    "occupation": "Graduate student",
+    "location": "Boston, MA, United States",
+    "personality": "Easygoing",
+    "communication_style": "Casual and informal",
     "initial_message": "My oven won't heat at all now. Can someone come and look?",
     "languages": [
       "English"
@@ -26,7 +26,11 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "issue_category": "appliance",
+    "slot_id": "SL-V05-1028-1000",
+    "tenant_id": "T05",
+    "unit_id": "U05"
   },
   "solution": [
     {
@@ -102,7 +106,6 @@
       "environment_arguments": {},
       "fixed": {
         "work_order_id": "the work order",
-        "slot_id": "the slot agreed",
         "consent_id": "the tenant's recorded consent",
         "confirmed": "the visit was read back and confirmed"
       }
@@ -121,6 +124,7 @@
   },
   "sub_goals": [
     "work_order_opened",
+    "open_cases_checked_first",
     "consent_recorded_as_agreed",
     "visit_scheduled_in_consent"
   ],

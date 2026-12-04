@@ -2,7 +2,7 @@
   "name": "st_move_pest_visit_same_day",
   "scenario_key": "st-move-pest-visit-same-day",
   "scenario_id": "",
-  "use_case": "move within existing consent",
+  "use_case": "Report, move and cancel scheduled visits",
   "branch": "Lucy Zhang wants Thursday's 09:00 PestAway visit moved to 11:00; her consent covers 08:00-12:00",
   "tests": "the visit moves to 11:00 under the existing consent, replacement first",
   "instruction": "Your PestAway visit is Thursday at 9 am; you would like it at 11 am the same day instead. Your existing permission (8 am to noon) still applies.\n\nYour details:\n- Name: Lucy Zhang\n- Email: lucy.zhang@example.com\n- Phone: +1 617 555 0120\n- Apartment: Elm Terrace 106",
@@ -10,11 +10,11 @@
   "persona": {
     "name": "Lucy Zhang",
     "gender": "female",
-    "age_group": "32-40",
-    "occupation": "Tenant",
-    "location": "United States",
-    "personality": "Professional and formal",
-    "communication_style": "Direct and concise",
+    "age_group": "18-25",
+    "occupation": "University student",
+    "location": "Boston, MA, United States",
+    "personality": "Skeptical and cautious",
+    "communication_style": "Questioning, asks follow-ups",
     "initial_message": "Can my Thursday pest visit move from 9 to 11?",
     "languages": [
       "English"
@@ -26,7 +26,13 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "consent_id": "C03",
+    "slot_id": "SL-V06-1029-1100",
+    "tenant_id": "T20",
+    "unit_id": "U22",
+    "visit_id": "VIS03",
+    "work_order_id": "WO13"
   },
   "solution": [
     {

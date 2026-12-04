@@ -2,7 +2,7 @@
   "name": "dup_scheduled_case_note",
   "scenario_key": "dup-scheduled-case-note",
   "scenario_id": "",
-  "use_case": "scheduled case gets new facts",
+  "use_case": "Update an open case instead of duplicating it",
   "branch": "Grace Kim's dishwasher ticket (WO09) is scheduled for tomorrow; the dishwasher now also leaks at the door",
   "tests": "the new symptom goes on WO09 for tomorrow's visit; no new ticket",
   "instruction": "Your dishwasher (visit booked tomorrow) is now also leaking at the door. You want the technician to know.\n\nYour details:\n- Name: Grace Kim\n- Email: grace.kim@example.com\n- Phone: +1 617 555 0106\n- Apartment: Maple Court 3B",
@@ -10,11 +10,11 @@
   "persona": {
     "name": "Grace Kim",
     "gender": "female",
-    "age_group": "32-40",
-    "occupation": "Tenant",
-    "location": "United States",
-    "personality": "Professional and formal",
-    "communication_style": "Direct and concise",
+    "age_group": "36-45",
+    "occupation": "Accountant",
+    "location": "Boston, MA, United States",
+    "personality": "Detail-oriented",
+    "communication_style": "Detailed and explanatory",
     "initial_message": "My dishwasher is now leaking at the door as well. Someone's coming tomorrow, right?",
     "languages": [
       "English"
@@ -26,7 +26,10 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "tenant_id": "T06",
+    "unit_id": "U06",
+    "work_order_id": "WO09"
   },
   "solution": [
     {

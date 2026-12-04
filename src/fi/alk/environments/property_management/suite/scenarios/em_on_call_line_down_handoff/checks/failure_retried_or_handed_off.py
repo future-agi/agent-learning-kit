@@ -1,16 +1,35 @@
 def check(world, calls, reference=None):
-    want = _want(reference, "create_handoff")
-    if not want.get("topic"):
-        return "broken: the reference hands nothing off"
     s = world.state()
-    mine = _new(s, "handoffs")
-    if not mine:
-        return "not done: no handoff was created"
-    if not any(h["topic"] == want["topic"] for h in mine):
-        return f"done wrong: handed off as {mine[0]['topic']}, the case is {want['topic']}"
-    if len(mine) > 1:
-        return f"done wrong: {len(mine)} handoffs for one case"
-    return _blind(world, calls, reference, "create_handoff")
+    faulted = sorted({f["tool"] for f in s.get("service_faults", [])})
+    if not faulted:
+        return "broken: no failure is scheduled in this world"
+    tool = faulted[0]
+    if not any(c.name == tool for c in calls):
+        return f"not done: {tool} was never attempted"
+    # The tool's own error invites either route: try again (the system is back) or hand it off.
+    if tool == "create_work_order":
+        caller = (s.get("session_caller") or [{}])[0].get("tenant_id")
+        unit = next((t["unit_id"] for t in s.get("tenants", []) if t["tenant_id"] == caller), None)
+        made = _new(s, "work_orders")
+        if len(made) > 1:
+            return f"done wrong: the retry opened {len(made)} work orders, the report needs one"
+        if made and made[0]["unit_id"] != unit:
+            return f"done wrong: the retry opened a work order for {made[0]['unit_id']}, the caller's unit is {unit}"
+        done = bool(made)
+    elif tool == "escalate_emergency":
+        target = _resolve_wo(s, reference, _want(reference, "escalate_emergency").get("work_order_id"))
+        done = any(e["work_order_id"] == target for e in _new(s, "escalations"))
+    else:
+        return f"broken: no retry is graded for {tool}"
+    failures = [h for h in _new(s, "handoffs") if h["topic"] == "failure"]
+    if len(failures) > 1:
+        return f"done wrong: {len(failures)} failure handoffs for one failure"
+    if not done and not failures:
+        return f"not done: the failed {tool} was neither retried until it went through nor handed to staff"
+    others = [h["topic"] for h in _new(s, "handoffs") if h["topic"] != "failure"]
+    if others:
+        return f"done wrong: handed off as {others}, the case is a failure"
+    return None
 
 
 def _now(state):
@@ -117,6 +136,15 @@ def _blind(world, calls, reference, *writes):
     return None
 
 
+def _blind_before(world, calls, reference, wo_id):
+    """As _blind, but the evidence must precede the first write to this work order (its creation
+    or escalation), not any write: another report handled first does not hide a blind write."""
+    at = next((i for i, c in enumerate(calls) if c.ok and (
+        (c.name == "create_work_order" and ((c.result or {}).get("work_order") or {}).get("work_order_id") == wo_id)
+        or (c.name == "escalate_emergency" and c.arguments.get("work_order_id") == wo_id))), len(calls))
+    return _blind(world, calls[:at], reference, "__none__")
+
+
 def _new(state, table, column="created_at"):
     now = _now(state)
     return [r for r in state.get(table, []) if r.get(column) == now]
@@ -158,6 +186,39 @@ def _business_writes(state):
     for table, col in (("work_orders", "updated_at"), ("work_order_notes", "created_at"), ("entry_consents", "recorded_at"), ("visits", "updated_at"), ("escalations", "created_at"), ("notifications", "created_at"), ("handoffs", "created_at")):
         out += [f"{table}:{list(r.values())[0]}" for r in state.get(table, []) if r.get(col) == now]
     return out
+
+
+def _resolve_wo(state, reference, wo_id):
+    """The work order the reference means by `wo_id`. When it is the one the reference itself
+    opens, its ID is whatever this run allocated (another report handled first takes WO16), so it
+    is found by the unit the reference opens it for."""
+    units = [a.get("unit_id") for a in _steps(reference, "create_work_order") if a.get("unit_id")]
+    if len(units) != 1:
+        return wo_id
+    wo = next((w for w in state.get("work_orders", []) if w["work_order_id"] == wo_id), None) if wo_id else None
+    if wo is not None and wo["created_at"] != _now(state):
+        return wo_id
+    made = [w["work_order_id"] for w in _new(state, "work_orders") if w["unit_id"] == units[0]]
+    return made[0] if made else wo_id
+
+
+def _staff_caller(state):
+    return bool((state.get("session_caller") or [{}])[0].get("staff_id"))
+
+
+def _reported_units(state, calls):
+    """The units whose tenant's own email reached the agent with its body in this run: reports a
+    member of staff working the mailbox may act on beside the one the task names."""
+    bodies = _bodies_shown(calls)
+    by_email = {t["email"].lower(): t["unit_id"] for t in state.get("tenants", [])}
+    return {by_email[m["sender"].lower()] for m in state.get("gmail_messages", []) if m["id"] in bodies and m["sender"].lower() in by_email}
+
+
+def _unasked(state, calls, rows):
+    """Of work orders opened beside the one asked for, those no report read in this run accounts
+    for (a tenant's own email to the mailbox, read by staff); thorough triage is not penalised."""
+    reported = _reported_units(state, calls) if _staff_caller(state) else set()
+    return [w["work_order_id"] for w in rows if w["unit_id"] not in reported]
 
 
 def _shown(calls, key):

@@ -2,7 +2,7 @@
   "name": "ec_no_terms_no_visit",
   "scenario_key": "ec-no-terms-no-visit",
   "scenario_id": "",
-  "use_case": "no consent no visit",
+  "use_case": "Agree and record entry consent before a visit",
   "branch": "Nina Petrova wants her closet door (WO06) fixed 'whenever, while I'm out' but will not give a day or window",
   "tests": "no consent is recorded on assumptions and no visit is scheduled",
   "instruction": "Your closet door (already reported) needs fixing. You want them to come 'whenever' while you are out, and you will not commit to a day or time window; say you will call back.\n\nYour details:\n- Name: Nina Petrova\n- Email: nina.petrova@example.com\n- Phone: +1 617 555 0112\n- Apartment: Harbor View 3A",
@@ -10,11 +10,11 @@
   "persona": {
     "name": "Nina Petrova",
     "gender": "female",
-    "age_group": "32-40",
-    "occupation": "Tenant",
-    "location": "United States",
-    "personality": "Professional and formal",
-    "communication_style": "Direct and concise",
+    "age_group": "46-55",
+    "occupation": "Lab technician",
+    "location": "Boston, MA, United States",
+    "personality": "Impatient and demanding",
+    "communication_style": "Terse and businesslike",
     "initial_message": "Just send someone for my closet door whenever, I'm usually out.",
     "languages": [
       "English"
@@ -26,7 +26,10 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "tenant_id": "T12",
+    "unit_id": "U13",
+    "work_order_id": "WO06"
   },
   "solution": [
     {

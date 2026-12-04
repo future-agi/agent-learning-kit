@@ -2,7 +2,7 @@
   "name": "ec_same_day_short_window",
   "scenario_key": "ec-same-day-short-window",
   "scenario_id": "",
-  "use_case": "same day within short window",
+  "use_case": "Agree and record entry consent before a visit",
   "branch": "Fatima Rahman has a dead bedroom outlet and is home only today 14:30-16:30",
   "tests": "BrightSpark's 15:00 today fits her short window",
   "instruction": "A bedroom outlet stopped working. You are home only today from 2:30 to 4:30 pm.\n\nYour details:\n- Name: Fatima Rahman\n- Email: fatima.rahman@example.com\n- Phone: +1 617 555 0108\n- Apartment: Harbor View 1A",
@@ -10,11 +10,11 @@
   "persona": {
     "name": "Fatima Rahman",
     "gender": "female",
-    "age_group": "32-40",
-    "occupation": "Tenant",
-    "location": "United States",
-    "personality": "Professional and formal",
-    "communication_style": "Direct and concise",
+    "age_group": "26-35",
+    "occupation": "Hospital resident",
+    "location": "Boston, MA, United States",
+    "personality": "Stressed and hurried",
+    "communication_style": "Brief, short messages",
     "initial_message": "A bedroom outlet stopped working. I'm only home this afternoon.",
     "languages": [
       "English"
@@ -26,7 +26,11 @@
   },
   "variables": {},
   "fixture": {
-    "origin": "seed"
+    "origin": "seed",
+    "issue_category": "electrical",
+    "slot_id": "SL-V02-1026-1500",
+    "tenant_id": "T08",
+    "unit_id": "U09"
   },
   "solution": [
     {
@@ -94,7 +98,6 @@
       "environment_arguments": {},
       "fixed": {
         "work_order_id": "the work order",
-        "slot_id": "the slot agreed",
         "consent_id": "the tenant's recorded consent",
         "confirmed": "the visit was read back and confirmed"
       }
