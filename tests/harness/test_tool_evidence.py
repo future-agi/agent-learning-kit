@@ -1905,18 +1905,26 @@ def test_the_note_reader_knows_each_framework_and_state_the_hook_writes() -> Non
     # framework by the module and its state by a word, so a new spelling can't slip past this test.
     import ast
 
-    source = (Path(call_runner.__file__).parent / "simulation_mark_bootstrap.py").read_text(encoding="utf-8")
+    source = (
+        Path(call_runner.__file__).parent / "simulation_mark_bootstrap.py"
+    ).read_text(encoding="utf-8")
     tree = ast.parse(source)
     [table] = [
-        node.value for node in tree.body
-        if isinstance(node, ast.Assign) and any(getattr(t, "id", "") == "_INSTRUMENTORS" for t in node.targets)
+        node.value
+        for node in tree.body
+        if isinstance(node, ast.Assign)
+        and any(getattr(t, "id", "") == "_INSTRUMENTORS" for t in node.targets)
     ]
     assert {
         key.value: value.elts[0].value for key, value in zip(table.keys, table.values)
     } == call_runner._OBSERVED_FRAMEWORKS
+    # Google ADK's hand-over notes under a key of its own (test_google_adk_results.py holds its states).
     calls = [
-        node for node in ast.walk(tree)
-        if isinstance(node, ast.Call) and getattr(node.func, "id", "") == "_observing"
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and getattr(node.func, "id", "") == "_observing"
+        and ast.unparse(node.args[0]) != "_ADK_TOOL_CALLS"
     ]
     assert calls
     for call in calls:
