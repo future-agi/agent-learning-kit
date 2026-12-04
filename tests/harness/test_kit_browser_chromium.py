@@ -608,8 +608,8 @@ def test_real_chromium_opens_taskly_simulated_site_commits_writes_and_blocks_dir
 
     # External host was logged as egress_blocked via browser; app.taskly.test was NEVER logged as egress_blocked.
     blocked_hosts = [row["arguments"]["host"] for row in log.rows()]
-    assert "www.example.com" in blocked_hosts
-    assert "app.taskly.test" not in blocked_hosts
+    assert blocked_hosts.count("www.example.com") >= 1
+    assert blocked_hosts.count("app.taskly.test") == 0
     assert {row["arguments"]["via"] for row in log.rows()} == {"browser"}
 
     # Action trace recorded reads, 1 committed write, 1 world-rule refusal, and 1 direct-access refusal.
