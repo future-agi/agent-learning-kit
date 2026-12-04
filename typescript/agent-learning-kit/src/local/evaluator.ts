@@ -99,9 +99,34 @@ function captureRequests(evaluations: EvaluationRequest[]): EvaluationRequest[] 
     }
 }
 
+// Fixed diagnostics a judge returns instead of a verdict. Their zero score is
+// not a measurement, so they are reported as errors.
+const JUDGE_ERROR_CODES: readonly string[] = ['JUDGE_INPUT_INVALID', 'JUDGE_REQUEST_FAILED', 'JUDGE_RESULT_INVALID', 'NO_EVIDENCE'];
+
+// Fixed diagnostics a local metric returns instead of a verdict (the same
+// codes the AutoEval pipeline treats as incomplete). Reported as errors.
+const METRIC_ERROR_CODES: readonly string[] = [
+    'NO_EVIDENCE', 'INVALID_SECURITY_PATTERN', 'METRIC_CONFIG_INVALID', 'METRIC_RESULT_INVALID',
+    'SCHEMA_MISSING', 'SCHEMA_UNSUPPORTED', 'JUDGE_RESULT_INVALID', 'JUDGE_REQUEST_FAILED'
+];
+
+/**
+ * Batch verdict in the cloud result's shape: no rows, a row without output or
+ * any error is incomplete; otherwise any row marked `failure` fails the batch.
+ */
+function batchVerdict(rows: (EvalResult | null)[], errored: boolean): Pick<BatchRunResult, 'status' | 'reasonCode'> {
+    const incomplete = errored || rows.length === 0 ||
+        rows.some(row => !row || row.output === null || row.output === undefined);
+    const failed = rows.some(row => row?.failure === true);
+    return {
+        status: incomplete ? 'incomplete' : failed ? 'failed' : 'completed',
+        reasonCode: incomplete ? 'EVALUATION_INCOMPLETE' : failed ? 'EVALUATION_FAILED' : 'EVALUATION_COMPLETED'
+    };
+}
+
 function evaluationFailure(metricName: string, code: string): LocalEvaluationResult {
     return {
-        results: { eval_results: [] },
+        results: { eval_results: [], status: 'incomplete', reasonCode: 'EVALUATION_INCOMPLETE' },
         executedLocally: [],
         executedCloud: [],
         errors: [{ metric: typeof metricName === 'string' ? metricName : '', error: code }]
@@ -158,12 +183,20 @@ export class LocalEvaluator {
 
             try {
                 const result = runMetric(metricName, response, { ...config, ...input });
+                if (METRIC_ERROR_CODES.includes(result.reason)) {
+                    // A metric diagnostic is an error row, never a zero-score verdict.
+                    errors.push({ metric: metricName, error: result.reason });
+                    evalResults.push({ name: metricName, output: null, reason: result.reason, runtime: 0, failure: true });
+                    continue;
+                }
                 evalResults.push({
                     name: metricName,
                     output: result.score,
                     reason: result.reason,
                     runtime: 0,
-                    output_type: 'score'
+                    output_type: 'score',
+                    // Carry the metric's own verdict, not only its score.
+                    failure: result.passed !== true
                 });
             } catch {
                 errors.push({ metric: metricName, error: 'METRIC_EXECUTION_FAILED' });
@@ -171,13 +204,14 @@ export class LocalEvaluator {
                     name: metricName,
                     output: null,
                     reason: 'METRIC_EXECUTION_FAILED',
-                    runtime: 0
+                    runtime: 0,
+                    failure: true
                 });
             }
         }
 
         return {
-            results: { eval_results: evalResults },
+            results: { eval_results: evalResults, ...batchVerdict(evalResults, errors.length > 0) },
             executedLocally: [metricName],
             executedCloud: [],
             errors
@@ -196,6 +230,7 @@ export class LocalEvaluator {
         const allResults: (EvalResult | null)[] = [];
         const executedLocally: string[] = [];
         const errors: Array<{ metric: string; error: string }> = [];
+        let subIncomplete = false;
 
         for (const evaluation of evaluations) {
             const result = this.evaluate(
@@ -207,10 +242,12 @@ export class LocalEvaluator {
             allResults.push(...result.results.eval_results);
             executedLocally.push(...result.executedLocally);
             errors.push(...result.errors);
+            // An incomplete sub-result (e.g. no input rows) keeps the batch incomplete.
+            if (result.results.status === 'incomplete') subIncomplete = true;
         }
 
         return {
-            results: { eval_results: allResults },
+            results: { eval_results: allResults, ...batchVerdict(allResults, errors.length > 0 || subIncomplete) },
             executedLocally: [...new Set(executedLocally)],
             executedCloud: [],
             errors
@@ -318,8 +355,9 @@ export class HybridEvaluator {
                     name: template,
                     output: null,
                     reason: 'METRIC_NOT_LOCAL',
-                    runtime: 0
-                }))},
+                    runtime: 0,
+                    failure: true
+                })), status: 'incomplete', reasonCode: 'EVALUATION_INCOMPLETE' },
                 executedLocally: [],
                 executedCloud: [],
                 errors: [{ metric: template, error: 'METRIC_NOT_LOCAL' }]
@@ -358,13 +396,20 @@ export class HybridEvaluator {
             const context = input.context || undefined;
 
             try {
-                const result = await this.localLLM.judge(query, response, criteria, context);
+                const { score, passed, reason } = await this.localLLM.judge(query, response, criteria, context);
+                if (JUDGE_ERROR_CODES.includes(reason)) {
+                    // A judge diagnostic is an error row, never a zero-score verdict.
+                    errors.push({ metric: template, error: reason });
+                    evalResults.push({ name: template, output: null, reason, runtime: 0, failure: true });
+                    continue;
+                }
                 evalResults.push({
                     name: template,
-                    output: result.score,
-                    reason: result.reason,
+                    output: score,
+                    reason,
                     runtime: 0,
-                    output_type: 'score'
+                    output_type: 'score',
+                    failure: passed !== true
                 });
             } catch {
                 errors.push({ metric: template, error: 'METRIC_EXECUTION_FAILED' });
@@ -372,13 +417,14 @@ export class HybridEvaluator {
                     name: template,
                     output: null,
                     reason: 'METRIC_EXECUTION_FAILED',
-                    runtime: 0
+                    runtime: 0,
+                    failure: true
                 });
             }
         }
 
         return {
-            results: { eval_results: evalResults },
+            results: { eval_results: evalResults, ...batchVerdict(evalResults, errors.length > 0) },
             executedLocally: [template],
             executedCloud: [],
             errors
@@ -416,11 +462,23 @@ export class HybridEvaluator {
                 { modelName: config.model || 'gpt-4o' }
             );
 
+            // A result that is not an object carries no verdict.
+            if (!result || typeof result !== 'object' || Array.isArray(result)) {
+                return evaluationFailure(template, 'EVALUATION_INCOMPLETE');
+            }
+            // The cloud result carries its own verdict; an incomplete one is an
+            // error. Without a status, derive the verdict (status and
+            // reasonCode) from its rows; rows that are not a list are incomplete.
+            const rows: unknown = result.eval_results;
+            const results = result.status !== undefined ? result
+                : { ...result, ...batchVerdict(Array.isArray(rows) ? rows as (EvalResult | null)[] : [], false) };
+            const status = results.status;
+            const incomplete = status !== 'completed' && status !== 'failed';
             return {
-                results: result,
+                results,
                 executedLocally: [],
                 executedCloud: [template],
-                errors: []
+                errors: incomplete ? [{ metric: template, error: 'EVALUATION_INCOMPLETE' }] : []
             };
         } catch {
             return evaluationFailure(template, 'METRIC_EXECUTION_FAILED');
