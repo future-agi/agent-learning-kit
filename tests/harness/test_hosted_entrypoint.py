@@ -3087,7 +3087,9 @@ def test_traces_artifact_level_refuses_recording_upload_end_to_end() -> None:
     asyncio.run(scenario())
 
 
-def test_a_hosted_run_at_traces_sends_no_screenshot_and_says_its_level_is_why(tmp_path) -> None:
+def test_a_hosted_run_at_traces_sends_no_screenshot_and_says_its_level_is_why(
+    tmp_path,
+) -> None:
     from fi.alk.harness import browser_record
 
     shots = tmp_path / "w0-shots"
@@ -3101,10 +3103,14 @@ def test_a_hosted_run_at_traces_sends_no_screenshot_and_says_its_level_is_why(tm
             def __init__(self, adapter: he.OutboundAdapter) -> None:
                 self._adapter = adapter
 
-            async def run(self, scenario: FakeScenario, runtime: EnvironmentRuntime) -> CallOutcome:
+            async def run(
+                self, scenario: FakeScenario, runtime: EnvironmentRuntime
+            ) -> CallOutcome:
                 del runtime
                 transcript_id = await self._adapter.upload_artifact(
-                    b"transcript-bytes", kind=ob.ArtifactKind.TRANSCRIPT, scenario_key=scenario.scenario_key
+                    b"transcript-bytes",
+                    kind=ob.ArtifactKind.TRANSCRIPT,
+                    scenario_key=scenario.scenario_key,
                 )
                 _, notices = await browser_record.upload_screenshots(
                     self._adapter, scenario.scenario_key, evidence, shots
@@ -3112,7 +3118,17 @@ def test_a_hosted_run_at_traces_sends_no_screenshot_and_says_its_level_is_why(tm
                 said.extend(notices)
                 now = _rfc3339(datetime.now(timezone.utc))
                 return CallOutcome(
-                    calls=(Call(name="tool", arguments={}, result="ok", ok=True, error="", refused=False, at=0.0),),
+                    calls=(
+                        Call(
+                            name="tool",
+                            arguments={},
+                            result="ok",
+                            ok=True,
+                            error="",
+                            refused=False,
+                            at=0.0,
+                        ),
+                    ),
                     turns=1,
                     started_at=now,
                     ended_at=now,
@@ -3126,8 +3142,15 @@ def test_a_hosted_run_at_traces_sends_no_screenshot_and_says_its_level_is_why(tm
             instances=1,
             artifacts=HarnessArtifactPolicy(level=ArtifactLevel.TRACES),
         )
-        harness.deps.build_call_runner = lambda adapter, context: ShootingCallRunner(adapter)
-        assert await he.run_job(harness.job_path, harness.source, harness.output, deps=harness.deps) == he.EXIT_OK
+        harness.deps.build_call_runner = lambda adapter, context: ShootingCallRunner(
+            adapter
+        )
+        assert (
+            await he.run_job(
+                harness.job_path, harness.source, harness.output, deps=harness.deps
+            )
+            == he.EXIT_OK
+        )
         # Nothing was offered to the platform: no refusal was logged for a screenshot.
         assert not any(
             "kind=screenshot" in r["payload"]["message"]

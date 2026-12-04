@@ -2725,11 +2725,25 @@ def test_a_chat_trial_s_browser_screenshots_are_uploaded_after_its_transcript(
             if asked.exists():
                 record.write_text(
                     json.dumps(
-                        {"complete": True, "rows": [{"kind": "click", "target": "button Buy"},
-                                                    {"kind": "typing", "target": "textbox Search", "text": "red"}],
-                         "blocked_navigations": [{"url": "http://www.example.com/deals", "at": 1.0}],
-                         "blocked_page_requests": [{"host": "fonts.example.com", "count": 4}],
-                         "screenshots": [{"file": "shot-001-end.jpg"}], "sealed": asked.read_text()}
+                        {
+                            "complete": True,
+                            "rows": [
+                                {"kind": "click", "target": "button Buy"},
+                                {
+                                    "kind": "typing",
+                                    "target": "textbox Search",
+                                    "text": "red",
+                                },
+                            ],
+                            "blocked_navigations": [
+                                {"url": "http://www.example.com/deals", "at": 1.0}
+                            ],
+                            "blocked_page_requests": [
+                                {"host": "fonts.example.com", "count": 4}
+                            ],
+                            "screenshots": [{"file": "shot-001-end.jpg"}],
+                            "sealed": asked.read_text(),
+                        }
                     )
                 )
                 return
@@ -2743,10 +2757,18 @@ def test_a_chat_trial_s_browser_screenshots_are_uploaded_after_its_transcript(
         state=RuntimeState.READY,
         endpoints={
             "target_http": RuntimeEndpoint(
-                capability="target_http", protocol="http", address="http://localhost:18080"
+                capability="target_http",
+                protocol="http",
+                address="http://localhost:18080",
             )
         },
-        metadata={"browser": {"state": "started", "state_path": str(state), "record_path": str(record)}},
+        metadata={
+            "browser": {
+                "state": "started",
+                "state_path": str(state),
+                "record_path": str(record),
+            }
+        },
     )
     adapter = Kinds()
     from fi.alk.harness.call_runner import TrialRecords
@@ -2755,14 +2777,24 @@ def test_a_chat_trial_s_browser_screenshots_are_uploaded_after_its_transcript(
     # The door's log as the proxy writes it: one refused row for each of the browser's requests off the list. The
     # agent's blocked list is built from it, never from the world's records, which carry only the tables' changes.
     def refused(host: str, method: str) -> dict[str, Any]:
-        return {"actor_id": "agent", "outcome": "refused", "refusal_code": EGRESS_BLOCKED,
-                "arguments": {"host": host, "method": method, "via": "browser"}}
+        return {
+            "actor_id": "agent",
+            "outcome": "refused",
+            "refusal_code": EGRESS_BLOCKED,
+            "arguments": {"host": host, "method": method, "via": "browser"},
+        }
 
-    log = [refused("www.example.com", "GET")] * 3 + [refused("fonts.example.com", "CONNECT")] * 4
+    log = [refused("www.example.com", "GET")] * 3 + [
+        refused("fonts.example.com", "CONNECT")
+    ] * 4
     monkeypatch.setattr(chat, "_trial_log", lambda *_args, **_kwargs: list(log))
     monkeypatch.setattr(
-        TrialRecords, "end",
-        lambda self, *_args, **_kwargs: {"records": {"changes": [], "skipped": [], "truncated": 0}, "start": None},
+        TrialRecords,
+        "end",
+        lambda self, *_args, **_kwargs: {
+            "records": {"changes": [], "skipped": [], "truncated": 0},
+            "start": None,
+        },
     )
     outcome = asyncio.run(
         chat.HostedChatCallRunner(adapter, _context(tmp_path)).run(
@@ -2779,7 +2811,12 @@ def test_a_chat_trial_s_browser_screenshots_are_uploaded_after_its_transcript(
     [agent] = json.loads(adapter.bodies["transcript"])["world_actors"]["state_changes"]
     assert agent["blocked"] == [
         {"host": "www.example.com", "via": "browser", "what": "navigation", "count": 1},
-        {"host": "fonts.example.com", "via": "browser", "what": "page_request", "count": 4},
+        {
+            "host": "fonts.example.com",
+            "via": "browser",
+            "what": "page_request",
+            "count": 4,
+        },
     ]
 
 
@@ -2828,7 +2865,9 @@ def test_a_browser_trial_with_no_door_keeps_a_world_state_file_saying_the_world_
         state=RuntimeState.READY,
         endpoints={
             "target_http": RuntimeEndpoint(
-                capability="target_http", protocol="http", address="http://localhost:18080"
+                capability="target_http",
+                protocol="http",
+                address="http://localhost:18080",
             )
         },
         metadata={
@@ -2853,16 +2892,29 @@ def test_a_browser_trial_with_no_door_keeps_a_world_state_file_saying_the_world_
     )
     [(_, end)] = [one for one in adapter.stored if one[0] == "world_state"]
     body = json.loads(end)
-    assert (body["schema"], body["browser"]) == (BROWSER_STATE_SCHEMA, {"state": "not_used"})
+    assert (body["schema"], body["browser"]) == (
+        BROWSER_STATE_SCHEMA,
+        {"state": "not_used"},
+    )
     if include_tools:
         # A door stood but the world's end could not be read: the file holds the door's log and says only the tables
         # are missing, never that the world was not recorded.
-        assert (body["why"], body["not_held"], body["action_log"]) == ("world_end_unreadable", ["tables"], [])
+        assert (body["why"], body["not_held"], body["action_log"]) == (
+            "world_end_unreadable",
+            ["tables"],
+            [],
+        )
         assert "recorded" not in body and "tables" not in body
     else:
-        assert (body["recorded"], body["why"], body["not_held"]) == (False, "no_world_door", ["tables", "action_log"])
+        assert (body["recorded"], body["why"], body["not_held"]) == (
+            False,
+            "no_world_door",
+            ["tables", "action_log"],
+        )
         assert "action_log" not in body and "tables" not in body
-    assert body["blocked"] == [{"host": "www.example.com", "method": "GET", "via": "browser", "count": 1}]
+    assert body["blocked"] == [
+        {"host": "www.example.com", "method": "GET", "via": "browser", "count": 1}
+    ]
     [(_, transcript)] = [one for one in adapter.stored if one[0] == "transcript"]
     world = json.loads(transcript)["world_actors"]
     # World changes names the file and keeps counts only, never rows; with no door it still says the agent's tools
@@ -2876,7 +2928,13 @@ def test_a_browser_trial_with_no_door_keeps_a_world_state_file_saying_the_world_
 
 
 def _browser_trial(
-    tmp_path: Path, monkeypatch: Any, adapter: Any, *, kit_file: bool, end_readable: bool, include_tools: bool = True
+    tmp_path: Path,
+    monkeypatch: Any,
+    adapter: Any,
+    *,
+    kit_file: bool,
+    end_readable: bool,
+    include_tools: bool = True,
 ) -> None:
     """A chat trial of a world whose browser the agent never attached to, with one page it was refused. With
     ``kit_file`` the refusal is in the kit-owned file, as a world with the kit's in-process door writes it; without,
@@ -2903,7 +2961,9 @@ def _browser_trial(
     state = tmp_path / "w0.json"
     state.write_text(json.dumps({"attached": 0}), encoding="utf-8")
     browser: dict[str, Any] = {
-        "state": "started", "state_path": str(state), "record_path": str(tmp_path / "w0-record.json")
+        "state": "started",
+        "state_path": str(state),
+        "record_path": str(tmp_path / "w0-record.json"),
     }
     if kit_file:
         blocked_log = BlockedFileLog(tmp_path / "w0-blocked.jsonl")
@@ -2913,9 +2973,11 @@ def _browser_trial(
         browser["blocked_log_path"] = str(blocked_log.path)
     if end_readable:
         monkeypatch.setattr(
-            TrialRecords, "end",
+            TrialRecords,
+            "end",
             lambda self, *_args, **_kwargs: {
-                "records": {"changes": [], "skipped": [], "truncated": 0}, "start": None,
+                "records": {"changes": [], "skipped": [], "truncated": 0},
+                "start": None,
                 END_STATE_KEY: SimpleNamespace(tables={}, skipped=[]),
             },
         )
@@ -2926,7 +2988,9 @@ def _browser_trial(
         state=RuntimeState.READY,
         endpoints={
             "target_http": RuntimeEndpoint(
-                capability="target_http", protocol="http", address="http://localhost:18080"
+                capability="target_http",
+                protocol="http",
+                address="http://localhost:18080",
             )
         },
         metadata={"browser": browser},
@@ -2962,7 +3026,9 @@ class _Stored(_Adapter):
         return json.loads(transcript)["world_actors"]
 
 
-def test_the_in_process_door_s_sealed_record_holds_the_browser_s_refusals(tmp_path: Path, monkeypatch: Any) -> None:
+def test_the_in_process_door_s_sealed_record_holds_the_browser_s_refusals(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
     # The kit's in-process door sends the browser's refusals to the kit-owned file, never its own log: the sealed
     # record's agent list is built from the same source as the file, so the run page shows them.
     adapter = _Stored()
@@ -2970,7 +3036,9 @@ def test_the_in_process_door_s_sealed_record_holds_the_browser_s_refusals(tmp_pa
     world = adapter.world()
     assert world["door"] is True
     [agent] = [one for one in world["state_changes"] if one.get("who") == "agent"]
-    assert agent["blocked"] == [{"host": "www.example.com", "method": "GET", "via": "browser", "count": 1}]
+    assert agent["blocked"] == [
+        {"host": "www.example.com", "method": "GET", "via": "browser", "count": 1}
+    ]
 
 
 def test_a_door_log_that_cannot_be_read_leaves_the_browser_s_refusals_unreadable_never_empty(
@@ -2978,7 +3046,9 @@ def test_a_door_log_that_cannot_be_read_leaves_the_browser_s_refusals_unreadable
 ) -> None:
     # The world's table alone holds the browser proxy's refusals: when it cannot be read, the list says so.
     monkeypatch.setattr(
-        chat, "_readable_trial_log", lambda _door, _since=0.0, *, proxied=False: None if proxied else []
+        chat,
+        "_readable_trial_log",
+        lambda _door, _since=0.0, *, proxied=False: None if proxied else [],
     )
     adapter = _Stored()
     _browser_trial(tmp_path, monkeypatch, adapter, kit_file=False, end_readable=True)
@@ -2986,7 +3056,9 @@ def test_a_door_log_that_cannot_be_read_leaves_the_browser_s_refusals_unreadable
     body = json.loads(end)
     assert body.get("blocked_unreadable") is True and "blocked" not in body
     # The sealed record says so too: the run page reads a door trial's refusals from it.
-    [agent] = [one for one in adapter.world()["state_changes"] if one.get("who") == "agent"]
+    [agent] = [
+        one for one in adapter.world()["state_changes"] if one.get("who") == "agent"
+    ]
     assert agent["browser_blocked_unreadable"] is True
 
 

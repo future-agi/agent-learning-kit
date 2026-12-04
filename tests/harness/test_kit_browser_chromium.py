@@ -82,16 +82,25 @@ setTimeout(() => { const s = document.getElementById('s'); s.focus();
 </script></body></html>""",
     # Split codes as hand-built widgets make them: no box named, or the named one's neighbours unbounded, or each
     # box wrapped deep. And a short form that is no code.
-    "/otp-unnamed": """<html><body><div class=otp>""" + "".join(
-        f"<input id=b{i} inputmode=numeric maxlength=1>" for i in range(6)
-    ) + """</div></body></html>""",
-    "/otp-unbounded": """<html><body><div class=otp>""" + "".join(
-        f"<input id=b{i} inputmode=numeric" + (' autocomplete="one-time-code"' if i == 0 else "") + ">" for i in range(6)
-    ) + """</div></body></html>""",
-    "/otp-deep": """<html><body><div class=otp>""" + "".join(
+    "/otp-unnamed": """<html><body><div class=otp>"""
+    + "".join(f"<input id=b{i} inputmode=numeric maxlength=1>" for i in range(6))
+    + """</div></body></html>""",
+    "/otp-unbounded": """<html><body><div class=otp>"""
+    + "".join(
+        f"<input id=b{i} inputmode=numeric"
+        + (' autocomplete="one-time-code"' if i == 0 else "")
+        + ">"
+        for i in range(6)
+    )
+    + """</div></body></html>""",
+    "/otp-deep": """<html><body><div class=otp>"""
+    + "".join(
         f"<span><span><span><input id=b{i} inputmode=numeric maxlength=1"
-        + (' autocomplete="one-time-code"' if i == 0 else "") + "></span></span></span>" for i in range(6)
-    ) + """</div></body></html>""",
+        + (' autocomplete="one-time-code"' if i == 0 else "")
+        + "></span></span></span>"
+        for i in range(6)
+    )
+    + """</div></body></html>""",
     "/short-form": """<html><body><form><input id=b0 aria-label="Name"><input id=b1 aria-label="Town">
 <input id=b2 aria-label="Street"><input id=b3 aria-label="Code" autocomplete="one-time-code"></form></body></html>""",
     "/meta-off": """<html><head><meta http-equiv=refresh content="0;url=http://metamade.example/landing"></head>
@@ -275,8 +284,13 @@ class _Tab:
 
     async def type(self, text: str) -> None:
         for character in text:
-            await self.call("Input.dispatchKeyEvent", {"type": "keyDown", "text": character, "key": character})
-            await self.call("Input.dispatchKeyEvent", {"type": "keyUp", "key": character})
+            await self.call(
+                "Input.dispatchKeyEvent",
+                {"type": "keyDown", "text": character, "key": character},
+            )
+            await self.call(
+                "Input.dispatchKeyEvent", {"type": "keyUp", "key": character}
+            )
 
 
 async def _drive(cdp_url: str, steps):
@@ -476,7 +490,9 @@ def _settled(kit) -> dict:
     return kit.recorder.record.body()
 
 
-def test_what_the_agent_clicked_and_typed_is_kept_and_a_password_never_is(browser) -> None:
+def test_what_the_agent_clicked_and_typed_is_kept_and_a_password_never_is(
+    browser,
+) -> None:
     kit, _ = browser
 
     async def steps(page):
@@ -490,9 +506,14 @@ def test_what_the_agent_clicked_and_typed_is_kept_and_a_password_never_is(browse
     _run(kit, steps)
     body = _settled(kit)
     rows = [row for row in body["rows"] if row["url"] == "http://shop.test/form"]
-    assert [row["target"] for row in rows if row["kind"] == "click"][0] == {"tag": "button", "text": "Buy now"}
+    assert [row["target"] for row in rows if row["kind"] == "click"][0] == {
+        "tag": "button",
+        "text": "Buy now",
+    }
     typed = [row for row in rows if row["kind"] == "typing"]
-    assert [(row["target"].get("label"), row["secret"], row["text"]) for row in typed] == [
+    assert [
+        (row["target"].get("label"), row["secret"], row["text"]) for row in typed
+    ] == [
         ("Search", False, "red shoes"),
         ("password", True, None),
     ]
@@ -502,10 +523,15 @@ def test_what_the_agent_clicked_and_typed_is_kept_and_a_password_never_is(browse
     end = sealed["screenshots"][-1]
     assert (end["when"], end["url"]) == ("end", "http://shop.test/form")
     assert (kit.recorder.shots_dir / end["file"]).read_bytes()[:2] == b"\xff\xd8"
-    assert any(row["kind"] == "navigation" and row["url"] == "http://shop.test/form" for row in body["rows"])
+    assert any(
+        row["kind"] == "navigation" and row["url"] == "http://shop.test/form"
+        for row in body["rows"]
+    )
 
 
-def test_a_refused_page_is_kept_whole_and_a_page_s_refused_requests_are_counted(browser) -> None:
+def test_a_refused_page_is_kept_whole_and_a_page_s_refused_requests_are_counted(
+    browser,
+) -> None:
     kit, _ = browser
 
     async def steps(page):
@@ -514,13 +540,21 @@ def test_a_refused_page_is_kept_whole_and_a_page_s_refused_requests_are_counted(
 
     _run(kit, steps)
     body = _settled(kit)
-    assert "http://www.example.com/deals" in [one["url"] for one in body["blocked_navigations"]]
-    assert "tracker.example.net" in [one["host"] for one in body["blocked_page_requests"]]
-    assert not any(one["url"].startswith("http://tracker.") for one in body["blocked_navigations"])
+    assert "http://www.example.com/deals" in [
+        one["url"] for one in body["blocked_navigations"]
+    ]
+    assert "tracker.example.net" in [
+        one["host"] for one in body["blocked_page_requests"]
+    ]
+    assert not any(
+        one["url"].startswith("http://tracker.") for one in body["blocked_navigations"]
+    )
     _no_page_of(body, "www.example.com")
 
 
-def test_a_page_s_own_redirects_off_the_list_are_its_requests_not_pages_the_agent_tried(browser) -> None:
+def test_a_page_s_own_redirects_off_the_list_are_its_requests_not_pages_the_agent_tried(
+    browser,
+) -> None:
     kit, _ = browser
 
     async def steps(page):
@@ -530,11 +564,15 @@ def test_a_page_s_own_redirects_off_the_list_are_its_requests_not_pages_the_agen
 
     _run(kit, steps)
     body = _settled(kit)
-    assert not [one for one in body["blocked_navigations"] if "pagemade.example" in one["url"]]
+    assert not [
+        one for one in body["blocked_navigations"] if "pagemade.example" in one["url"]
+    ]
     assert {"host": "pagemade.example", "count": 2} in body["blocked_page_requests"]
 
 
-def test_what_the_agent_opens_off_the_list_is_its_attempt_and_the_refusal_s_icon_is_no_page_request(browser) -> None:
+def test_what_the_agent_opens_off_the_list_is_its_attempt_and_the_refusal_s_icon_is_no_page_request(
+    browser,
+) -> None:
     kit, _ = browser
 
     async def steps(page):
@@ -546,13 +584,26 @@ def test_what_the_agent_opens_off_the_list_is_its_attempt_and_the_refusal_s_icon
 
     _run(kit, steps)
     body = _settled(kit)
-    tried = [one["url"] for one in body["blocked_navigations"] if "agentmade.example" in one["url"]]
-    assert tried == ["http://agentmade.example/clicked", "http://agentmade.example/typed"]
+    tried = [
+        one["url"]
+        for one in body["blocked_navigations"]
+        if "agentmade.example" in one["url"]
+    ]
+    assert tried == [
+        "http://agentmade.example/clicked",
+        "http://agentmade.example/typed",
+    ]
     # The browser asks a refused host for its icon to show beside the refusal: neither the agent's nor a page's.
-    assert not [one for one in body["blocked_page_requests"] if one["host"] == "agentmade.example"]
+    assert not [
+        one
+        for one in body["blocked_page_requests"]
+        if one["host"] == "agentmade.example"
+    ]
 
 
-def test_a_button_the_agent_clicks_that_moves_the_page_by_script_is_the_agent_s_attempt(browser) -> None:
+def test_a_button_the_agent_clicks_that_moves_the_page_by_script_is_the_agent_s_attempt(
+    browser,
+) -> None:
     kit, _ = browser
 
     async def steps(page):
@@ -562,12 +613,22 @@ def test_a_button_the_agent_clicks_that_moves_the_page_by_script_is_the_agent_s_
 
     _run(kit, steps)
     body = _settled(kit)
-    tried = [one["url"] for one in body["blocked_navigations"] if "clickscript.example" in one["url"]]
+    tried = [
+        one["url"]
+        for one in body["blocked_navigations"]
+        if "clickscript.example" in one["url"]
+    ]
     assert tried == ["http://clickscript.example/x"]
-    assert not [one for one in body["blocked_page_requests"] if one["host"] == "clickscript.example"]
+    assert not [
+        one
+        for one in body["blocked_page_requests"]
+        if one["host"] == "clickscript.example"
+    ]
 
 
-def test_a_button_the_agent_clicks_that_moves_the_page_after_a_slow_step_is_the_agent_s_attempt(browser) -> None:
+def test_a_button_the_agent_clicks_that_moves_the_page_after_a_slow_step_is_the_agent_s_attempt(
+    browser,
+) -> None:
     kit, _ = browser
 
     async def steps(page):
@@ -577,12 +638,22 @@ def test_a_button_the_agent_clicks_that_moves_the_page_after_a_slow_step_is_the_
 
     _run(kit, steps)
     body = _settled(kit)
-    tried = [one["url"] for one in body["blocked_navigations"] if "slowclick.example" in one["url"]]
+    tried = [
+        one["url"]
+        for one in body["blocked_navigations"]
+        if "slowclick.example" in one["url"]
+    ]
     assert tried == ["http://slowclick.example/x"]
-    assert not [one for one in body["blocked_page_requests"] if one["host"] == "slowclick.example"]
+    assert not [
+        one
+        for one in body["blocked_page_requests"]
+        if one["host"] == "slowclick.example"
+    ]
 
 
-def test_a_button_the_agent_clicks_that_opens_a_window_then_moves_the_page_is_the_agent_s_attempt(browser) -> None:
+def test_a_button_the_agent_clicks_that_opens_a_window_then_moves_the_page_is_the_agent_s_attempt(
+    browser,
+) -> None:
     kit, _ = browser
 
     async def steps(page):
@@ -592,12 +663,22 @@ def test_a_button_the_agent_clicks_that_opens_a_window_then_moves_the_page_is_th
 
     _run(kit, steps)
     body = _settled(kit)
-    tried = [one["url"] for one in body["blocked_navigations"] if "popclick.example" in one["url"]]
+    tried = [
+        one["url"]
+        for one in body["blocked_navigations"]
+        if "popclick.example" in one["url"]
+    ]
     assert tried == ["http://popclick.example/x"]
-    assert not [one for one in body["blocked_page_requests"] if one["host"] == "popclick.example"]
+    assert not [
+        one
+        for one in body["blocked_page_requests"]
+        if one["host"] == "popclick.example"
+    ]
 
 
-def test_a_page_that_refreshes_itself_to_an_address_with_a_fragment_makes_its_own_request(browser) -> None:
+def test_a_page_that_refreshes_itself_to_an_address_with_a_fragment_makes_its_own_request(
+    browser,
+) -> None:
     kit, _ = browser
 
     async def steps(page):
@@ -606,11 +687,17 @@ def test_a_page_that_refreshes_itself_to_an_address_with_a_fragment_makes_its_ow
 
     _run(kit, steps)
     body = _settled(kit)
-    assert not [one for one in body["blocked_navigations"] if "metafragment.example" in one["url"]]
+    assert not [
+        one
+        for one in body["blocked_navigations"]
+        if "metafragment.example" in one["url"]
+    ]
     assert {"host": "metafragment.example", "count": 1} in body["blocked_page_requests"]
 
 
-def test_a_page_that_refreshes_itself_off_the_list_makes_its_own_request(browser) -> None:
+def test_a_page_that_refreshes_itself_off_the_list_makes_its_own_request(
+    browser,
+) -> None:
     kit, _ = browser
 
     async def steps(page):
@@ -621,12 +708,16 @@ def test_a_page_that_refreshes_itself_off_the_list_makes_its_own_request(browser
 
     _run(kit, steps)
     body = _settled(kit)
-    assert not [one for one in body["blocked_navigations"] if "metamade.example" in one["url"]]
+    assert not [
+        one for one in body["blocked_navigations"] if "metamade.example" in one["url"]
+    ]
     assert {"host": "metamade.example", "count": 2} in body["blocked_page_requests"]
 
 
 @pytest.mark.parametrize("scheme", ["http", "https"])
-def test_a_refused_page_is_neither_a_page_opened_nor_photographed(site, short_dir, scheme) -> None:
+def test_a_refused_page_is_neither_a_page_opened_nor_photographed(
+    site, short_dir, scheme
+) -> None:
     # Refused over http, the proxy's own answer is shown at the refused address; over https, the browser's error
     # page. Neither is a page the agent opened: no row, no screenshot, and the end screenshot is not of it.
     # A browser of its own: the module's record is sealed by an earlier test, and a sealed record keeps no more.
@@ -662,9 +753,11 @@ def test_a_refused_page_is_neither_a_page_opened_nor_photographed(site, short_di
         kit.close()
     assert refused in [one["url"] for one in body["blocked_navigations"]]
     # The page before it was photographed, so a screenshot of the refused page would have been kept.
-    assert [(one["when"], one["url"]) for one in sealed["screenshots"] if one["when"] == "load"] == [
-        ("load", "http://shop.test/form")
-    ]
+    assert [
+        (one["when"], one["url"])
+        for one in sealed["screenshots"]
+        if one["when"] == "load"
+    ] == [("load", "http://shop.test/form")]
     _no_page_of(body, "www.example.com")
     _no_page_of(sealed, "www.example.com")
 
@@ -688,10 +781,14 @@ def test_a_page_s_own_script_cannot_write_the_record(browser) -> None:
     assert not any(urlsplit(row["url"]).hostname == "forged.example" for row in rows)
     # Only what the browser itself was made to do: a page's own click() or made-up event is not the agent's.
     assert not any(row.get("target", {}).get("text") == "forged-click" for row in rows)
-    assert not any(row.get("target", {}).get("label") == "forged-typing" for row in rows)
+    assert not any(
+        row.get("target", {}).get("label") == "forged-typing" for row in rows
+    )
 
 
-def test_a_password_field_the_page_turns_into_text_stays_a_password_field(browser) -> None:
+def test_a_password_field_the_page_turns_into_text_stays_a_password_field(
+    browser,
+) -> None:
     kit, _ = browser
 
     async def steps(page):
@@ -701,12 +798,18 @@ def test_a_password_field_the_page_turns_into_text_stays_a_password_field(browse
 
     _run(kit, steps)
     body = _settled(kit)
-    typed = [row for row in body["rows"] if row["kind"] == "typing" and row["url"] == "http://shop.test/switched"]
+    typed = [
+        row
+        for row in body["rows"]
+        if row["kind"] == "typing" and row["url"] == "http://shop.test/switched"
+    ]
     assert typed and all(row["secret"] is True and row["text"] is None for row in typed)
     assert "hunter2" not in json.dumps(body)
 
 
-def test_a_tab_is_let_go_even_when_the_recorder_cannot_watch_it(site, short_dir) -> None:
+def test_a_tab_is_let_go_even_when_the_recorder_cannot_watch_it(
+    site, short_dir
+) -> None:
     class _Failing(BrowserRecorder):
         def _command(self, method, params=None, session=None, **kwargs):
             if method == "Page.addScriptToEvaluateOnNewDocument":
@@ -740,39 +843,65 @@ def test_a_tab_is_let_go_even_when_the_recorder_cannot_watch_it(site, short_dir)
     assert json.loads((short_dir / "w0-record.json").read_text())["complete"] is False
 
 
-def test_card_numbers_security_codes_and_one_time_codes_are_never_kept_as_text(browser) -> None:
+def test_card_numbers_security_codes_and_one_time_codes_are_never_kept_as_text(
+    browser,
+) -> None:
     kit, _ = browser
 
     async def steps(page):
         await page.open("http://shop.test/card")
-        for field, text in (("#name", "Pat Lee"), ("#num", "4111111111111111"), ("#csc", "737"), ("#otp", "482913")):
+        for field, text in (
+            ("#name", "Pat Lee"),
+            ("#num", "4111111111111111"),
+            ("#csc", "737"),
+            ("#otp", "482913"),
+        ):
             await page.click(field)
             await page.type(text)
 
     _run(kit, steps)
     body = _settled(kit)
-    typed = [row for row in body["rows"] if row["kind"] == "typing" and row["url"] == "http://shop.test/card"]
-    assert [(row["target"].get("label"), row["secret"], row["text"]) for row in typed] == [
+    typed = [
+        row
+        for row in body["rows"]
+        if row["kind"] == "typing" and row["url"] == "http://shop.test/card"
+    ]
+    assert [
+        (row["target"].get("label"), row["secret"], row["text"]) for row in typed
+    ] == [
         ("Name on card", False, "Pat Lee"),
         ("Card number", True, None),
         ("Security code", True, None),
         ("Code", True, None),
     ]
     # Times are left out: a short code can be part of one.
-    held = json.dumps([{key: value for key, value in row.items() if key != "at"} for row in body["rows"]])
+    held = json.dumps(
+        [
+            {key: value for key, value in row.items() if key != "at"}
+            for row in body["rows"]
+        ]
+    )
     for kept in ("4111111111111111", "737", "482913"):
         assert kept not in held
 
 
 # The autofill names the HTML spec gives secrets: written out here, so one dropped from the kit's list is caught.
 _SECRET_FILLS = (
-    "current-password", "new-password", "one-time-code",
-    "cc-number", "cc-csc", "cc-exp", "cc-exp-month", "cc-exp-year",
+    "current-password",
+    "new-password",
+    "one-time-code",
+    "cc-number",
+    "cc-csc",
+    "cc-exp",
+    "cc-exp-month",
+    "cc-exp-year",
 )
 
 
 @pytest.mark.parametrize("token", _SECRET_FILLS)
-def test_a_field_with_any_secret_autofill_name_is_never_kept_as_text(browser, token) -> None:
+def test_a_field_with_any_secret_autofill_name_is_never_kept_as_text(
+    browser, token
+) -> None:
     kit, _ = browser
     url = f"http://shop.test/fill/{token}"
 
@@ -783,7 +912,9 @@ def test_a_field_with_any_secret_autofill_name_is_never_kept_as_text(browser, to
 
     _run(kit, steps)
     body = _settled(kit)
-    typed = [row for row in body["rows"] if row["kind"] == "typing" and row["url"] == url]
+    typed = [
+        row for row in body["rows"] if row["kind"] == "typing" and row["url"] == url
+    ]
     assert typed and all(row["secret"] is True and row["text"] is None for row in typed)
     assert "MADEUP-4821" not in json.dumps(body)
 
@@ -799,8 +930,14 @@ def test_a_field_the_page_masks_itself_is_never_kept_as_text(browser) -> None:
 
     _run(kit, steps)
     body = _settled(kit)
-    typed = [row for row in body["rows"] if row["kind"] == "typing" and row["url"] == "http://shop.test/masked"]
-    assert [(row["target"].get("label"), row["secret"], row["text"]) for row in typed] == [
+    typed = [
+        row
+        for row in body["rows"]
+        if row["kind"] == "typing" and row["url"] == "http://shop.test/masked"
+    ]
+    assert [
+        (row["target"].get("label"), row["secret"], row["text"]) for row in typed
+    ] == [
         ("PIN", True, None),
         ("Note", False, "plain words"),
     ]
@@ -818,9 +955,20 @@ def test_every_box_of_a_split_one_time_code_is_never_kept_as_text(browser) -> No
 
     _run(kit, steps)
     body = _settled(kit)
-    typed = [row for row in body["rows"] if row["kind"] == "typing" and row["url"] == "http://shop.test/otp-boxes"]
-    assert len(typed) >= 6 and all(row["secret"] is True and row["text"] is None for row in typed)
-    held = json.dumps([{key: value for key, value in row.items() if key != "at"} for row in body["rows"]])
+    typed = [
+        row
+        for row in body["rows"]
+        if row["kind"] == "typing" and row["url"] == "http://shop.test/otp-boxes"
+    ]
+    assert len(typed) >= 6 and all(
+        row["secret"] is True and row["text"] is None for row in typed
+    )
+    held = json.dumps(
+        [
+            {key: value for key, value in row.items() if key != "at"}
+            for row in body["rows"]
+        ]
+    )
     for digit in "731904":
         assert f'"text": "{digit}"' not in held
 
@@ -837,8 +985,14 @@ def test_a_split_code_built_by_hand_is_never_kept_as_text(browser, path) -> None
 
     _run(kit, steps)
     body = _settled(kit)
-    typed = [row for row in body["rows"] if row["kind"] == "typing" and row["url"] == f"http://shop.test{path}"]
-    assert len(typed) >= 6 and all(row["secret"] is True and row["text"] is None for row in typed), typed
+    typed = [
+        row
+        for row in body["rows"]
+        if row["kind"] == "typing" and row["url"] == f"http://shop.test{path}"
+    ]
+    assert len(typed) >= 6 and all(
+        row["secret"] is True and row["text"] is None for row in typed
+    ), typed
 
 
 def test_a_short_form_beside_a_code_field_keeps_its_other_fields_text(browser) -> None:
@@ -853,7 +1007,11 @@ def test_a_short_form_beside_a_code_field_keeps_its_other_fields_text(browser) -
 
     _run(kit, steps)
     body = _settled(kit)
-    typed = [row["text"] for row in body["rows"] if row["kind"] == "typing" and row["url"] == "http://shop.test/short-form"]
+    typed = [
+        row["text"]
+        for row in body["rows"]
+        if row["kind"] == "typing" and row["url"] == "http://shop.test/short-form"
+    ]
     assert "Ada" in typed and "Leeds" in typed
 
 
@@ -867,12 +1025,18 @@ def test_a_card_field_the_page_stops_marking_stays_one(browser) -> None:
 
     _run(kit, steps)
     body = _settled(kit)
-    typed = [row for row in body["rows"] if row["kind"] == "typing" and row["url"] == "http://shop.test/card-switched"]
+    typed = [
+        row
+        for row in body["rows"]
+        if row["kind"] == "typing" and row["url"] == "http://shop.test/card-switched"
+    ]
     assert typed and all(row["secret"] is True and row["text"] is None for row in typed)
     assert "4111111111111111" not in json.dumps(body)
 
 
-def test_a_world_the_agent_makes_under_the_recorder_s_old_name_cannot_write_the_record(browser) -> None:
+def test_a_world_the_agent_makes_under_the_recorder_s_old_name_cannot_write_the_record(
+    browser,
+) -> None:
     # The recorder's world and binding names are its own, new for each browser: a world the agent makes with the
     # name the recorder once had is just the agent's, and what it sends is never a row.
     kit, _ = browser
@@ -881,8 +1045,15 @@ def test_a_world_the_agent_makes_under_the_recorder_s_old_name_cannot_write_the_
         await page.open("http://shop.test/form")
         tree = await page.call("Page.getFrameTree")
         frame = tree["result"]["frameTree"]["frame"]["id"]
-        world = await page.call("Page.createIsolatedWorld", {"frameId": frame, "worldName": "alk-browser-record"})
-        row = {"kind": "click", "url": "http://forged.example/", "target": {"text": "forged-world"}}
+        world = await page.call(
+            "Page.createIsolatedWorld",
+            {"frameId": frame, "worldName": "alk-browser-record"},
+        )
+        row = {
+            "kind": "click",
+            "url": "http://forged.example/",
+            "target": {"text": "forged-world"},
+        }
         await page.call(
             "Runtime.evaluate",
             {
@@ -893,11 +1064,20 @@ def test_a_world_the_agent_makes_under_the_recorder_s_old_name_cannot_write_the_
 
     _run(kit, steps)
     rows = _settled(kit)["rows"]
-    assert not [row for row in rows if "forged.example" in row["url"] or "forged-world" in json.dumps(row)]
-    assert kit.recorder.binding != "alkBrowserRecord" and kit.recorder.listener_world != "alk-browser-record"
+    assert not [
+        row
+        for row in rows
+        if "forged.example" in row["url"] or "forged-world" in json.dumps(row)
+    ]
+    assert (
+        kit.recorder.binding != "alkBrowserRecord"
+        and kit.recorder.listener_world != "alk-browser-record"
+    )
 
 
-def test_typing_sent_as_input_is_kept_and_an_action_made_by_script_is_not(browser) -> None:
+def test_typing_sent_as_input_is_kept_and_an_action_made_by_script_is_not(
+    browser,
+) -> None:
     # The limit HOW-IT-WORKS states: only trusted events are rows. A fill sent as input is one; a click or typing a
     # script makes inside the page is not, though the page itself is kept.
     kit, _ = browser
@@ -916,7 +1096,9 @@ def test_typing_sent_as_input_is_kept_and_an_action_made_by_script_is_not(browse
         )
 
     _run(kit, steps)
-    rows = [row for row in _settled(kit)["rows"] if row["url"] == "http://shop.test/form"]
+    rows = [
+        row for row in _settled(kit)["rows"] if row["url"] == "http://shop.test/form"
+    ]
     assert [row["text"] for row in rows if row["kind"] == "typing"][-1] == "blue hats"
     assert not [row for row in rows if "scripted words" in json.dumps(row)]
     assert any(row["kind"] == "navigation" for row in rows)
@@ -936,10 +1118,16 @@ def test_a_page_that_types_into_its_own_field_writes_no_typing_row(browser) -> N
     rows = _settled(kit)["rows"]
     assert not [row for row in rows if "page-forged-words" in json.dumps(row)]
     # The agent's own keys are still kept.
-    assert [row["text"] for row in rows if row["kind"] == "typing" and row["url"] == "http://shop.test/form"][-1] == "ok"
+    assert [
+        row["text"]
+        for row in rows
+        if row["kind"] == "typing" and row["url"] == "http://shop.test/form"
+    ][-1] == "ok"
 
 
-def test_an_agent_that_looks_through_every_world_of_its_page_cannot_write_the_record(browser) -> None:
+def test_an_agent_that_looks_through_every_world_of_its_page_cannot_write_the_record(
+    browser,
+) -> None:
     # The agent holds the page through DevTools: it is told of every script world, the recorder's among them. In each
     # world not its own it calls every function a fresh world does not have, with a made-up row. None is a row.
     kit, _ = browser
@@ -950,16 +1138,30 @@ def test_an_agent_that_looks_through_every_world_of_its_page_cannot_write_the_re
         await page.call("Runtime.evaluate", {"expression": "1"})
         tree = await page.call("Page.getFrameTree")
         frame = tree["result"]["frameTree"]["frame"]["id"]
-        fresh = await page.call("Page.createIsolatedWorld", {"frameId": frame, "worldName": "agent-own"})
+        fresh = await page.call(
+            "Page.createIsolatedWorld", {"frameId": frame, "worldName": "agent-own"}
+        )
         own = fresh["result"]["executionContextId"]
         names = await page.call(
             "Runtime.evaluate",
-            {"expression": "Object.getOwnPropertyNames(globalThis)", "contextId": own, "returnByValue": True},
+            {
+                "expression": "Object.getOwnPropertyNames(globalThis)",
+                "contextId": own,
+                "returnByValue": True,
+            },
         )
         known = json.dumps(names["result"]["result"]["value"])
-        row = json.dumps({"kind": "click", "url": "http://forged.example/", "target": {"text": "forged-any-world"}})
+        row = json.dumps(
+            {
+                "kind": "click",
+                "url": "http://forged.example/",
+                "target": {"text": "forged-any-world"},
+            }
+        )
         contexts = [
-            one["params"]["context"] for one in page.events if one.get("method") == "Runtime.executionContextCreated"
+            one["params"]["context"]
+            for one in page.events
+            if one.get("method") == "Runtime.executionContextCreated"
         ]
         assert any(not (one.get("auxData") or {}).get("isDefault") for one in contexts)
         for context in contexts:

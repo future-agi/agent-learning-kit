@@ -43,7 +43,9 @@ class CdpSocket:
         parts = urlsplit(url)
         if parts.scheme != "ws" or not parts.hostname or not parts.port:
             raise ConnectionError(f"not a local DevTools address: {url}")
-        connection = socket.create_connection((parts.hostname, parts.port), timeout=timeout)
+        connection = socket.create_connection(
+            (parts.hostname, parts.port), timeout=timeout
+        )
         try:
             key = base64.b64encode(os.urandom(16)).decode()
             connection.sendall(
@@ -57,13 +59,17 @@ class CdpSocket:
             head = client._until(b"\r\n\r\n")
             lines = head.decode("latin-1").split("\r\n")
             if " 101 " not in lines[0] + " ":
-                raise ConnectionError(f"the browser refused the DevTools connection: {lines[0]}")
+                raise ConnectionError(
+                    f"the browser refused the DevTools connection: {lines[0]}"
+                )
             answers = {
                 name.strip().lower(): value.strip()
                 for name, _, value in (line.partition(":") for line in lines[1:])
             }
             if answers.get("sec-websocket-accept") != accept_key(key):
-                raise ConnectionError("the DevTools connection answered with the wrong key")
+                raise ConnectionError(
+                    "the DevTools connection answered with the wrong key"
+                )
             connection.settimeout(None)
             return client
         except BaseException:
@@ -105,7 +111,9 @@ class CdpSocket:
                 raise ConnectionError("the browser closed the DevTools connection")
             if opcode == 9:
                 with self._sending:
-                    self._connection.sendall(struct.pack("!BB", 0x8A, 0x80) + os.urandom(4))
+                    self._connection.sendall(
+                        struct.pack("!BB", 0x8A, 0x80) + os.urandom(4)
+                    )
                 continue
             if opcode == 10:
                 continue

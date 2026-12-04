@@ -23,7 +23,9 @@ def _refused(log, host: str) -> None:
         proxy.close()
 
 
-def test_a_world_with_no_door_keeps_the_browser_s_refusals_in_a_kit_file_cut_at_each_trial(tmp_path) -> None:
+def test_a_world_with_no_door_keeps_the_browser_s_refusals_in_a_kit_file_cut_at_each_trial(
+    tmp_path,
+) -> None:
     log = BlockedFileLog(tmp_path / "w0-blocked.jsonl")
     _refused(log, "www.example.com")
     _refused(log, "www.example.com")
@@ -39,7 +41,10 @@ def test_a_blocked_file_is_capped_and_says_so(tmp_path) -> None:
     for host in ["a.example.com", "b.example.com", "c.example.com"]:
         _refused(log, host)
     found = blocked_from_file(tmp_path / "w0-blocked.jsonl")
-    assert [one["host"] for one in found if "host" in one] == ["a.example.com", "b.example.com"]
+    assert [one["host"] for one in found if "host" in one] == [
+        "a.example.com",
+        "b.example.com",
+    ]
     assert {"truncated": True} in found
 
 
@@ -59,7 +64,9 @@ def test_a_blocked_log_holds_no_more_in_memory_than_in_its_file(tmp_path) -> Non
     assert len(log.rows()) <= 2
 
 
-def test_a_blocked_file_that_could_not_be_cut_is_unreadable_never_the_last_trial_s(tmp_path, monkeypatch) -> None:
+def test_a_blocked_file_that_could_not_be_cut_is_unreadable_never_the_last_trial_s(
+    tmp_path, monkeypatch
+) -> None:
     path = tmp_path / "w0-blocked.jsonl"
     log = BlockedFileLog(path)
     _refused(log, "last.example.com")
@@ -75,7 +82,12 @@ def test_a_blocked_file_that_could_not_be_cut_is_unreadable_never_the_last_trial
 def test_a_blocked_file_one_byte_past_its_limit_reads_as_unreadable_even_cut_at_a_line_end(
     tmp_path, monkeypatch
 ) -> None:
-    line = json.dumps({"arguments": {"host": "a.example.com", "method": "GET", "via": "browser"}}) + "\n"
+    line = (
+        json.dumps(
+            {"arguments": {"host": "a.example.com", "method": "GET", "via": "browser"}}
+        )
+        + "\n"
+    )
     big = tmp_path / "w0-blocked.jsonl"
     big.write_text(line * 3)
     # Every line whole, and one byte more than any file the kit writes.
@@ -85,7 +97,9 @@ def test_a_blocked_file_one_byte_past_its_limit_reads_as_unreadable_even_cut_at_
     assert blocked_from_file(big) is not None
 
 
-def test_a_kit_file_larger_than_its_limit_is_never_read_whole(tmp_path, monkeypatch) -> None:
+def test_a_kit_file_larger_than_its_limit_is_never_read_whole(
+    tmp_path, monkeypatch
+) -> None:
     monkeypatch.setattr(browser_blocked_log, "KIT_FILE_BYTES", 64)
     asked: list[int] = []
     path_open = Path.open
@@ -110,7 +124,9 @@ def test_a_kit_file_larger_than_its_limit_is_never_read_whole(tmp_path, monkeypa
 
     monkeypatch.setattr(Path, "open", counted_open)
     big = tmp_path / "w0-blocked.jsonl"
-    big.write_text(json.dumps({"arguments": {"host": "a.example.com"}, "pad": "x" * 100}) + "\n")
+    big.write_text(
+        json.dumps({"arguments": {"host": "a.example.com"}, "pad": "x" * 100}) + "\n"
+    )
     assert blocked_from_file(big) is None
     record = tmp_path / "w0-record.json"
     record.write_text(json.dumps({"complete": True, "rows": [], "pad": "x" * 100}))

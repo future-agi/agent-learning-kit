@@ -59,18 +59,29 @@ class BlockedFileLog(MemoryLog):
                 write_text(self.path, "")
             except OSError:
                 # Last start's rows must never be read as this one's: with no file the trial reads them unreadable.
-                logger.warning("browser record: the blocked log %s could not be cut", self.path)
+                logger.warning(
+                    "browser record: the blocked log %s could not be cut", self.path
+                )
                 try:
                     self.path.unlink(missing_ok=True)
                 except OSError:
-                    logger.warning("browser record: the blocked log %s could not be removed either", self.path)
+                    logger.warning(
+                        "browser record: the blocked log %s could not be removed either",
+                        self.path,
+                    )
         with self._lock:
             self._rows.clear()
 
     def write(self, row: dict[str, Any]) -> None:
-        arguments = row.get("arguments") if isinstance(row.get("arguments"), dict) else {}
+        arguments = (
+            row.get("arguments") if isinstance(row.get("arguments"), dict) else {}
+        )
         kept = {
-            **{key: row[key] for key in ("actor_id", "outcome", "refusal_code", "method") if key in row},
+            **{
+                key: row[key]
+                for key in ("actor_id", "outcome", "refusal_code", "method")
+                if key in row
+            },
             "arguments": {
                 key: redact_outbound_text(str(arguments[key]))[:253]
                 for key in ("host", "method", "via")
@@ -89,7 +100,9 @@ class BlockedFileLog(MemoryLog):
                 with self.path.open("a", encoding="utf-8") as handle:
                     handle.write(json.dumps(line, default=str) + "\n")
             except OSError:
-                logger.warning("browser record: the blocked log %s could not be written", self.path)
+                logger.warning(
+                    "browser record: the blocked log %s could not be written", self.path
+                )
 
 
 def blocked_from_file(path: Path) -> list[dict[str, Any]] | None:
@@ -106,5 +119,12 @@ def blocked_from_file(path: Path) -> list[dict[str, Any]] | None:
         return None
     truncated = any(row.get("truncated") is True for row in rows)
     changes = trial_state_changes([row for row in rows if "truncated" not in row], {})
-    blocked = next((list(entry.get("blocked") or []) for entry in changes if entry.get("who") == "agent"), [])
+    blocked = next(
+        (
+            list(entry.get("blocked") or [])
+            for entry in changes
+            if entry.get("who") == "agent"
+        ),
+        [],
+    )
     return blocked + ([{"truncated": True}] if truncated else [])

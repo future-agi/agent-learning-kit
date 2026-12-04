@@ -20,8 +20,22 @@ from .bundle_v2 import EvidenceSeam
 from .call_runner import ArtifactUploader, CallRunnerContext
 from .chat_call_runner import _check_text_usage, handler_child_for
 from .handler_child import HandlerChannel
-from .hosted_scheduler import USER_CANCELED, CallAborted, CallCancelled, CallOutcome, Scenario, World, call_sealed
-from .isolated_process import MAX_RESULT_BYTES, IsolatedWorkerError, run_json_worker, run_worker, stop_requested
+from .hosted_scheduler import (
+    USER_CANCELED,
+    CallAborted,
+    CallCancelled,
+    CallOutcome,
+    Scenario,
+    World,
+    call_sealed,
+)
+from .isolated_process import (
+    MAX_RESULT_BYTES,
+    IsolatedWorkerError,
+    run_json_worker,
+    run_worker,
+    stop_requested,
+)
 from .outbound import ArtifactKind
 from .privilege import IsolationMode, isolation_mode
 from .process_runtime import EnvironmentRuntime, _allowlisted_ambient_env
@@ -88,7 +102,11 @@ class IsolatedChatCallRunner:
         *,
         world: World | None = None,
     ) -> CallOutcome:
-        from .browser_record import level_keeps_no_screenshots_notice, not_kept_notice, screenshots_kept
+        from .browser_record import (
+            level_keeps_no_screenshots_notice,
+            not_kept_notice,
+            screenshots_kept,
+        )
 
         context = self._context
         environ = _allowlisted_ambient_env(dict(os.environ))
@@ -186,10 +204,14 @@ class IsolatedChatCallRunner:
                 # A screenshot that could not be stored never fails the trial: it is said below.
                 try:
                     artifact_ids[artifact["id"]] = await self._adapter.upload_artifact(
-                        data, kind=ArtifactKind.SCREENSHOT, scenario_key=scenario.scenario_key
+                        data,
+                        kind=ArtifactKind.SCREENSHOT,
+                        scenario_key=scenario.scenario_key,
                     )
                 except Exception as exc:  # noqa: BLE001
-                    logger.warning("a browser screenshot was not stored: %s", type(exc).__name__)
+                    logger.warning(
+                        "a browser screenshot was not stored: %s", type(exc).__name__
+                    )
                     artifact_ids[artifact["id"]] = None
                 continue
             artifact_ids[artifact["id"]] = await self._adapter.upload_artifact(
@@ -203,10 +225,17 @@ class IsolatedChatCallRunner:
             raw_outcome["calls"] = tuple(Call(**call) for call in raw_outcome["calls"])
             # A recording not kept has no id: never named in the outcome, and a lost screenshot is said.
             lost = sum(
-                1 for one in artifacts if one["kind"] == ArtifactKind.SCREENSHOT.value and not artifact_ids.get(one["id"])
+                1
+                for one in artifacts
+                if one["kind"] == ArtifactKind.SCREENSHOT.value
+                and not artifact_ids.get(one["id"])
             )
             if lost:
-                said = not_kept_notice(lost) if shots_kept else level_keeps_no_screenshots_notice(lost)
+                said = (
+                    not_kept_notice(lost)
+                    if shots_kept
+                    else level_keeps_no_screenshots_notice(lost)
+                )
                 raw_outcome["notices"] = (*(raw_outcome.get("notices") or ()), said)
             raw_outcome["recording_artifacts"] = tuple(
                 artifact_ids[item]
@@ -240,7 +269,11 @@ def _with_stored_end_state(data: bytes, artifact_ids: dict[str, Any]) -> bytes:
     except ValueError:
         return data
     world = document.get("world_actors") if isinstance(document, dict) else None
-    keys = [key for key in ("end_state_artifact", BROWSER_STATE_KEY) if isinstance(world, dict) and key in world]
+    keys = [
+        key
+        for key in ("end_state_artifact", BROWSER_STATE_KEY)
+        if isinstance(world, dict) and key in world
+    ]
     if not keys:
         return data
     for key in keys:
@@ -308,7 +341,10 @@ class _ArtifactCollector:
         encoded = base64.b64encode(data).decode("ascii")
         # The worker's result is one file with a size limit. A screenshot that would take it past three quarters of
         # that, leaving room for the outcome, is not kept rather than failing the trial; its runner says so.
-        if kind is ArtifactKind.SCREENSHOT and self._carried + len(encoded) > MAX_RESULT_BYTES * 3 // 4:
+        if (
+            kind is ArtifactKind.SCREENSHOT
+            and self._carried + len(encoded) > MAX_RESULT_BYTES * 3 // 4
+        ):
             return None
         self._carried += len(encoded)
         identifier = str(len(self.artifacts))
@@ -318,7 +354,9 @@ class _ArtifactCollector:
 
 def _collector_for(payload: dict[str, Any]) -> _ArtifactCollector:
     """The worker's collector, keeping screenshots unless the parent said the run's level keeps none."""
-    return _ArtifactCollector(screenshots_kept=payload.get("screenshots_kept") is not False)
+    return _ArtifactCollector(
+        screenshots_kept=payload.get("screenshots_kept") is not False
+    )
 
 
 async def main() -> None:

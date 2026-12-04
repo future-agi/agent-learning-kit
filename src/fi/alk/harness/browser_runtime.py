@@ -106,14 +106,20 @@ def world_browser_environment(
     if browser is None:
         from .browser_blocked_log import BlockedFileLog
 
-        database = next((one for one in endpoints.values() if one.protocol == "postgres"), None)
+        database = next(
+            (one for one in endpoints.values() if one.protocol == "postgres"), None
+        )
         door = any(name in endpoints for name in ("world_door", "tool_proxy"))
         # With a door and a database the door's log is the one source of refusals, read by the trial as the agent's
         # other calls are; with no door a trial never reads that log, so the refusals go to a kit-owned file.
         log: Any = (
             PostgresLog(database.address)
             if door and database is not None
-            else BlockedFileLog(context.work_directory / "browser-state" / f"w{world_index}-blocked.jsonl")
+            else BlockedFileLog(
+                context.work_directory
+                / "browser-state"
+                / f"w{world_index}-blocked.jsonl"
+            )
         )
         make = context.browser_factory or kit_browser_factory(context)
         try:

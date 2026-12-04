@@ -686,9 +686,9 @@ def browser_used(state_path: Any) -> bool:
     if not isinstance(state, dict):
         return False
     attached = state.get("attached", 0)
-    return (isinstance(attached, int) and not isinstance(attached, bool) and attached > 0) or state.get(
-        "requested"
-    ) is True
+    return (
+        isinstance(attached, int) and not isinstance(attached, bool) and attached > 0
+    ) or state.get("requested") is True
 
 
 def browser_notices(runtime: Any) -> list[dict[str, Any]]:

@@ -34,7 +34,14 @@ from .call_runner import (
 )
 from .contract import AgentContract
 from .privilege import IsolationMode, isolation_mode
-from .hosted_scheduler import WORKER_LIMITS_NOT_ENFORCED, CallAborted, CallCancelled, CallOutcome, Scenario, World
+from .hosted_scheduler import (
+    WORKER_LIMITS_NOT_ENFORCED,
+    CallAborted,
+    CallCancelled,
+    CallOutcome,
+    Scenario,
+    World,
+)
 from .browser_record import (
     BROWSER_STATE_KEY,
     WORLD_END_UNREADABLE,
@@ -1434,16 +1441,24 @@ class HostedChatCallRunner:
         )
 
         if door_sees_tools:
-            from .call_runner import END_STATE_KEY, upload_end_state, worker_channels_held
+            from .call_runner import (
+                END_STATE_KEY,
+                upload_end_state,
+                worker_channels_held,
+            )
 
-            sealed = await asyncio.to_thread(self._records.end, id(runtime), records_dsn)
+            sealed = await asyncio.to_thread(
+                self._records.end, id(runtime), records_dsn
+            )
             door_log = _trial_log(door, trial_started)
             # The browser's refusals come from one place only: the door's log where its database keeps them, else the
             # kit-owned file the browser was given. Only the world's table holds the browser proxy's rows, so a table
             # that cannot be read leaves the list unreadable, never empty.
             refused = (
                 await asyncio.to_thread(
-                    browser_blocked, runtime, _readable_trial_log(door, trial_started, proxied=True)
+                    browser_blocked,
+                    runtime,
+                    _readable_trial_log(door, trial_started, proxied=True),
                 )
                 if browser is not None
                 else None
@@ -1451,15 +1466,24 @@ class HostedChatCallRunner:
             # Decided before the upload: an upload the platform refused is not a world whose end could not be read.
             end_readable = sealed.get(END_STATE_KEY) is not None
             kept = await upload_end_state(
-                self._adapter, scenario.scenario_key, sealed, door_log,
-                browser=browser_file_body(browser, refused, adapter=self._adapter) if browser is not None else None,
+                self._adapter,
+                scenario.scenario_key,
+                sealed,
+                door_log,
+                browser=browser_file_body(browser, refused, adapter=self._adapter)
+                if browser is not None
+                else None,
             )
             browser_kept = None
             if browser is not None and not end_readable:
                 # The world's end could not be read: the browser's record is still kept, in a file saying so, under a
                 # name of its own, so no reader of the world's end state takes a file without tables for it.
                 browser_kept = await upload_browser_state(
-                    self._adapter, scenario.scenario_key, browser, refused, why=WORLD_END_UNREADABLE,
+                    self._adapter,
+                    scenario.scenario_key,
+                    browser,
+                    refused,
+                    why=WORLD_END_UNREADABLE,
                     action_log=door_log,
                 )
             # `door` says a door stood for these counts, so a reader never takes a record from before it for one.
@@ -1468,13 +1492,19 @@ class HostedChatCallRunner:
                 **sealed,
                 "door": True,
                 # The positive evidence a platform needs before it says a worker was held on its channel.
-                **({"worker_channels": True} if worker_channels_held(self._context.bundle_dir) else {}),
+                **(
+                    {"worker_channels": True}
+                    if worker_channels_held(self._context.bundle_dir)
+                    else {}
+                ),
                 **({"end_state_artifact": kept} if kept else {}),
                 **({BROWSER_STATE_KEY: browser_kept} if browser_kept else {}),
                 # Counts only: the browser's rows are in the world_state file.
                 **({"browser": browser_counts(browser)} if browser is not None else {}),
             }
-            if browser is not None and isinstance(world_record.get("state_changes"), list):
+            if browser is not None and isinstance(
+                world_record.get("state_changes"), list
+            ):
                 # The browser's refusals in the agent's blocked list, which the door's log gives, split into its
                 # navigations and its pages' requests and counted; the addresses are in the world_state file.
                 world_record["state_changes"] = sealed_browser_blocked(
@@ -1487,16 +1517,23 @@ class HostedChatCallRunner:
                 # A world with the kit's browser still keeps a world_state file: the browser's record and refusals,
                 # saying the world itself was not recorded. The sealed record names it and keeps its counts only.
                 blocked = await asyncio.to_thread(browser_blocked_from_runtime, runtime)
-                kept = await upload_browser_state(self._adapter, scenario.scenario_key, browser, blocked)
+                kept = await upload_browser_state(
+                    self._adapter, scenario.scenario_key, browser, blocked
+                )
                 world_record.update(
-                    {**({BROWSER_STATE_KEY: kept} if kept else {}), "browser": browser_counts(browser)}
+                    {
+                        **({BROWSER_STATE_KEY: kept} if kept else {}),
+                        "browser": browser_counts(browser),
+                    }
                 )
         unenforced: list[dict[str, str]] = []
         stopped_notices: list[dict[str, Any]] = []
         if proxied:
             # Off the loop: the seal may wait on a worker's stop under way, and other calls share this loop.
             stops = await asyncio.to_thread(read_worker_stops, runtime, trial_started)
-            stopped = [one for one in stops or [] if one.get("reason") == "deadline_passed"]
+            stopped = [
+                one for one in stops or [] if one.get("reason") == "deadline_passed"
+            ]
             if stopped:
                 # Workers whose own process the harness ended past their deadline.
                 world_record["stopped_workers"] = stopped

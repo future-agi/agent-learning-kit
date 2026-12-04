@@ -36,7 +36,9 @@ class _Server:
             )
             connection.sendall(
                 b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
-                b"Sec-WebSocket-Accept: " + accept_key(key.decode()).encode() + b"\r\n\r\n"
+                b"Sec-WebSocket-Accept: "
+                + accept_key(key.decode()).encode()
+                + b"\r\n\r\n"
             )
             self.script(connection, self)
 
@@ -70,10 +72,16 @@ def test_the_client_masks_what_it_sends_and_reads_a_message_sent_in_pieces() -> 
     def script(connection, _server):
         seen.append(_read_client_frame(connection))
         message = json.dumps({"id": 1, "result": {"big": "x" * 70000}}).encode()
-        connection.sendall(_frame(message[:10], fin=False) + _frame(b"", opcode=9) + _frame(message[10:], opcode=0))
+        connection.sendall(
+            _frame(message[:10], fin=False)
+            + _frame(b"", opcode=9)
+            + _frame(message[10:], opcode=0)
+        )
 
     server = _Server(script)
-    client = CdpSocket.connect(f"ws://127.0.0.1:{server.port}/devtools/browser/x", timeout=5)
+    client = CdpSocket.connect(
+        f"ws://127.0.0.1:{server.port}/devtools/browser/x", timeout=5
+    )
     try:
         client.send({"id": 1, "method": "Browser.getVersion"})
         answer = client.receive()
@@ -90,7 +98,9 @@ def test_a_message_over_the_cap_is_refused_not_read_into_memory() -> None:
         connection.sendall(bytes([0x81, 127]) + struct.pack("!Q", 1 << 40))
 
     server = _Server(script)
-    client = CdpSocket.connect(f"ws://127.0.0.1:{server.port}/devtools/browser/x", timeout=5)
+    client = CdpSocket.connect(
+        f"ws://127.0.0.1:{server.port}/devtools/browser/x", timeout=5
+    )
     try:
         with pytest.raises(FrameTooLarge):
             client.receive()
@@ -131,7 +141,9 @@ def test_a_closed_connection_ends_the_read() -> None:
         connection.sendall(_frame(b"\x03\xe8", opcode=8))
 
     server = _Server(script)
-    client = CdpSocket.connect(f"ws://127.0.0.1:{server.port}/devtools/browser/x", timeout=5)
+    client = CdpSocket.connect(
+        f"ws://127.0.0.1:{server.port}/devtools/browser/x", timeout=5
+    )
     try:
         with pytest.raises(ConnectionError):
             client.receive()

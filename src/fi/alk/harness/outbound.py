@@ -3034,7 +3034,10 @@ class ArtifactBudgetTracker:
         if tier == 2:
             remaining -= self._recording_headroom_bytes
         if kind is ArtifactKind.SCREENSHOT:
-            remaining = min(remaining, int(self._max_bytes * SCREENSHOT_SHARE) - self._screenshot_bytes)
+            remaining = min(
+                remaining,
+                int(self._max_bytes * SCREENSHOT_SHARE) - self._screenshot_bytes,
+            )
         return size <= remaining
 
     def record(self, kind: ArtifactKind, size: int, *, digest: str) -> None:

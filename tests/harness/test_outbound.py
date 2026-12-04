@@ -2007,7 +2007,9 @@ def test_artifact_budget_tracker_reserves_recording_headroom_from_trace_and_othe
     assert tracker.would_admit(ArtifactKind.RECORDING_COMBINED, 100, digest="d3")
 
 
-def test_screenshots_take_no_more_than_their_share_and_a_later_trace_still_fits() -> None:
+def test_screenshots_take_no_more_than_their_share_and_a_later_trace_still_fits() -> (
+    None
+):
     # Many browser trials photograph their pages until nothing is left: their screenshots stop at their share of the
     # job's budget, so a trace of half the budget uploaded after all of them is still taken.
     tracker = ArtifactBudgetTracker(max_artifact_bytes=100)
@@ -3994,7 +3996,12 @@ def test_a_browser_screenshot_is_sent_as_a_jpeg() -> None:
     platform = _platform()
     client = ArtifactsClient(_capabilities(), platform, sleep=lambda s: None)
     data = b"\xff\xd8\xff\xe0 screenshot bytes"
-    client.upload(hashlib.sha256(data).hexdigest(), data, kind=ArtifactKind.SCREENSHOT, scenario_key="k1")
+    client.upload(
+        hashlib.sha256(data).hexdigest(),
+        data,
+        kind=ArtifactKind.SCREENSHOT,
+        scenario_key="k1",
+    )
     assert platform.received_headers[-1]["Content-Type"] == "image/jpeg"
     assert platform.received_headers[-1]["X-Artifact-Kind"] == "screenshot"
 

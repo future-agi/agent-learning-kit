@@ -39,7 +39,9 @@ async def main(address: str, workspace: str) -> int:
         await repl.close()
         await browser.stop()
     print(json.dumps({key: result.get(key) for key in ("output", "error")}))
-    return 0 if not result.get("error") and "done" in (result.get("output") or "") else 1
+    return (
+        0 if not result.get("error") and "done" in (result.get("output") or "") else 1
+    )
 
 
 if __name__ == "__main__":

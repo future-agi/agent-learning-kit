@@ -952,14 +952,23 @@ def test_the_transcript_names_the_browser_s_file_by_the_id_it_was_stored_under()
 
     from fi.alk.harness.chat_worker import _with_stored_end_state
 
-    transcript = _json.dumps({"messages": [], "world_actors": {"browser_state_artifact": "0"}}).encode()
-    stored = _json.loads(_with_stored_end_state(transcript, {"0": "sha256:" + "b" * 64}))
+    transcript = _json.dumps(
+        {"messages": [], "world_actors": {"browser_state_artifact": "0"}}
+    ).encode()
+    stored = _json.loads(
+        _with_stored_end_state(transcript, {"0": "sha256:" + "b" * 64})
+    )
     assert stored["world_actors"]["browser_state_artifact"] == "sha256:" + "b" * 64
-    assert "browser_state_artifact" not in _json.loads(_with_stored_end_state(transcript, {}))["world_actors"]
+    assert (
+        "browser_state_artifact"
+        not in _json.loads(_with_stored_end_state(transcript, {}))["world_actors"]
+    )
 
 
 @pytest.mark.parametrize("raises", [False, True])
-def test_a_screenshot_the_platform_did_not_keep_is_said_and_never_named(tmp_path, monkeypatch, raises):
+def test_a_screenshot_the_platform_did_not_keep_is_said_and_never_named(
+    tmp_path, monkeypatch, raises
+):
     context = _context(tmp_path)
 
     class Refuses:
@@ -977,23 +986,42 @@ def test_a_screenshot_the_platform_did_not_keep_is_said_and_never_named(tmp_path
     async def worker(module, payload, **_kwargs):
         return {
             "outcome": {
-                "calls": [], "turns": 1, "started_at": None, "ended_at": None, "duration_ms": 1,
-                "transcript_artifact": "0", "recording_artifacts": [],
+                "calls": [],
+                "turns": 1,
+                "started_at": None,
+                "ended_at": None,
+                "duration_ms": 1,
+                "transcript_artifact": "0",
+                "recording_artifacts": [],
             },
             "artifacts": [
-                {"id": "0", "kind": "transcript", "data": base64.b64encode(b"t").decode()},
-                {"id": "1", "kind": "screenshot", "data": base64.b64encode(b"jpeg").decode()},
+                {
+                    "id": "0",
+                    "kind": "transcript",
+                    "data": base64.b64encode(b"t").decode(),
+                },
+                {
+                    "id": "1",
+                    "kind": "screenshot",
+                    "data": base64.b64encode(b"jpeg").decode(),
+                },
             ],
         }
 
     monkeypatch.setattr(chat_worker, "run_json_worker", worker)
     adapter = Refuses()
     runtime = EnvironmentRuntime(
-        runtime_id="runtime-0", world_index=0, bundle_digest="sha256:" + "a" * 64, state=RuntimeState.READY
+        runtime_id="runtime-0",
+        world_index=0,
+        bundle_digest="sha256:" + "a" * 64,
+        state=RuntimeState.READY,
     )
     outcome = asyncio.run(
         chat_worker.IsolatedChatCallRunner(adapter, context).run(
-            SimpleNamespace(scenario_key="one", source_scenario_key="one", scenario_id="id"), runtime
+            SimpleNamespace(
+                scenario_key="one", source_scenario_key="one", scenario_id="id"
+            ),
+            runtime,
         )
     )
     assert adapter.kinds == ["transcript", "screenshot"]
@@ -1001,7 +1029,9 @@ def test_a_screenshot_the_platform_did_not_keep_is_said_and_never_named(tmp_path
     assert [one["code"] for one in outcome.notices] == ["screenshots_not_kept"]
 
 
-def test_a_screenshot_the_run_s_level_keeps_none_of_is_not_sent_and_says_the_level(tmp_path, monkeypatch):
+def test_a_screenshot_the_run_s_level_keeps_none_of_is_not_sent_and_says_the_level(
+    tmp_path, monkeypatch
+):
     context = _context(tmp_path)
 
     class NoShots:
@@ -1021,23 +1051,42 @@ def test_a_screenshot_the_run_s_level_keeps_none_of_is_not_sent_and_says_the_lev
         sent.append(payload)
         return {
             "outcome": {
-                "calls": [], "turns": 1, "started_at": None, "ended_at": None, "duration_ms": 1,
-                "transcript_artifact": "0", "recording_artifacts": [],
+                "calls": [],
+                "turns": 1,
+                "started_at": None,
+                "ended_at": None,
+                "duration_ms": 1,
+                "transcript_artifact": "0",
+                "recording_artifacts": [],
             },
             "artifacts": [
-                {"id": "0", "kind": "transcript", "data": base64.b64encode(b"t").decode()},
-                {"id": "1", "kind": "screenshot", "data": base64.b64encode(b"jpeg").decode()},
+                {
+                    "id": "0",
+                    "kind": "transcript",
+                    "data": base64.b64encode(b"t").decode(),
+                },
+                {
+                    "id": "1",
+                    "kind": "screenshot",
+                    "data": base64.b64encode(b"jpeg").decode(),
+                },
             ],
         }
 
     monkeypatch.setattr(chat_worker, "run_json_worker", worker)
     adapter = NoShots()
     runtime = EnvironmentRuntime(
-        runtime_id="runtime-0", world_index=0, bundle_digest="sha256:" + "a" * 64, state=RuntimeState.READY
+        runtime_id="runtime-0",
+        world_index=0,
+        bundle_digest="sha256:" + "a" * 64,
+        state=RuntimeState.READY,
     )
     outcome = asyncio.run(
         chat_worker.IsolatedChatCallRunner(adapter, context).run(
-            SimpleNamespace(scenario_key="one", source_scenario_key="one", scenario_id="id"), runtime
+            SimpleNamespace(
+                scenario_key="one", source_scenario_key="one", scenario_id="id"
+            ),
+            runtime,
         )
     )
     assert adapter.kinds == ["transcript"]
@@ -1049,12 +1098,31 @@ def test_a_screenshot_the_run_s_level_keeps_none_of_is_not_sent_and_says_the_lev
 def test_the_worker_keeps_no_screenshot_where_the_run_s_level_keeps_none():
     from fi.alk.harness.outbound import ArtifactKind
 
-    assert chat_worker._ArtifactCollector(screenshots_kept=False).keeps_artifact(ArtifactKind.SCREENSHOT) is False
-    assert chat_worker._ArtifactCollector(screenshots_kept=False).keeps_artifact(ArtifactKind.TRANSCRIPT) is True
-    assert chat_worker._ArtifactCollector().keeps_artifact(ArtifactKind.SCREENSHOT) is True
+    assert (
+        chat_worker._ArtifactCollector(screenshots_kept=False).keeps_artifact(
+            ArtifactKind.SCREENSHOT
+        )
+        is False
+    )
+    assert (
+        chat_worker._ArtifactCollector(screenshots_kept=False).keeps_artifact(
+            ArtifactKind.TRANSCRIPT
+        )
+        is True
+    )
+    assert (
+        chat_worker._ArtifactCollector().keeps_artifact(ArtifactKind.SCREENSHOT) is True
+    )
     # The worker builds its collector from what the parent sent: no word keeps them, only False keeps none.
-    assert chat_worker._collector_for({"screenshots_kept": False}).keeps_artifact(ArtifactKind.SCREENSHOT) is False
-    assert chat_worker._collector_for({}).keeps_artifact(ArtifactKind.SCREENSHOT) is True
+    assert (
+        chat_worker._collector_for({"screenshots_kept": False}).keeps_artifact(
+            ArtifactKind.SCREENSHOT
+        )
+        is False
+    )
+    assert (
+        chat_worker._collector_for({}).keeps_artifact(ArtifactKind.SCREENSHOT) is True
+    )
 
 
 def test_the_worker_keeps_screenshots_within_what_its_result_can_carry(monkeypatch):
@@ -1067,7 +1135,9 @@ def test_the_worker_keeps_screenshots_within_what_its_result_can_carry(monkeypat
     async def run():
         assert await collector.upload_artifact(b"t" * 100, kind=kinds.TRANSCRIPT) == "0"
         assert await collector.upload_artifact(b"j" * 100, kind=kinds.SCREENSHOT) == "1"
-        assert await collector.upload_artifact(b"j" * 100, kind=kinds.SCREENSHOT) is None
+        assert (
+            await collector.upload_artifact(b"j" * 100, kind=kinds.SCREENSHOT) is None
+        )
 
     asyncio.run(run())
     assert [one["kind"] for one in collector.artifacts] == ["transcript", "screenshot"]
@@ -1082,15 +1152,26 @@ def test_ci_s_kit_tests_installs_the_stores_driver_the_chat_worker_imports() -> 
     import yaml
 
     root = Path(__file__).resolve().parents[2]
-    jobs = yaml.safe_load((root / ".github" / "workflows" / "sdk-smoke.yml").read_text(encoding="utf-8"))["jobs"]
-    running = [one for one in jobs.values() if "tests/harness/test_chat_worker.py" in json.dumps(one)]
+    jobs = yaml.safe_load(
+        (root / ".github" / "workflows" / "sdk-smoke.yml").read_text(encoding="utf-8")
+    )["jobs"]
+    running = [
+        one
+        for one in jobs.values()
+        if "tests/harness/test_chat_worker.py" in json.dumps(one)
+    ]
     assert running
     for job in running:
         rows = job["strategy"]["matrix"]["dependencies"]
-        installs = [step for step in job["steps"] if "pip install" in str(step.get("run", ""))]
+        installs = [
+            step for step in job["steps"] if "pip install" in str(step.get("run", ""))
+        ]
         for row in rows:
             mine = [
-                str(step["run"]) for step in installs
+                str(step["run"])
+                for step in installs
                 if step.get("if") in (None, f"matrix.dependencies == '{row}'")
             ]
-            assert any(re.search(r"'\.\[[^\]]*harness-stores[^\]]*\]'", run) for run in mine), (row, mine)
+            assert any(
+                re.search(r"'\.\[[^\]]*harness-stores[^\]]*\]'", run) for run in mine
+            ), (row, mine)

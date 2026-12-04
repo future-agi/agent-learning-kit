@@ -61,8 +61,14 @@ _TARGET_FIELDS = ("tag", "role", "label", "text")
 # Autofill names of fields whose text is never kept (https://html.spec.whatwg.org/#autofill-field).
 SECRET_AUTOFILL = frozenset(
     {
-        "current-password", "new-password", "one-time-code",
-        "cc-number", "cc-csc", "cc-exp", "cc-exp-month", "cc-exp-year",
+        "current-password",
+        "new-password",
+        "one-time-code",
+        "cc-number",
+        "cc-csc",
+        "cc-exp",
+        "cc-exp-month",
+        "cc-exp-year",
     }
 )
 
@@ -200,7 +206,11 @@ LISTENER = r"""
 
 def listener_for(binding: str) -> str:
     """The page's listener, sending its rows through ``binding``."""
-    return LISTENER % {"binding": binding, "text": _TEXT, "fill": json.dumps(sorted(SECRET_AUTOFILL))}
+    return LISTENER % {
+        "binding": binding,
+        "text": _TEXT,
+        "fill": json.dumps(sorted(SECRET_AUTOFILL)),
+    }
 
 
 def _clean(text: Any, limit: int = _TEXT, secret_values: tuple[str, ...] = ()) -> str:
@@ -236,7 +246,9 @@ class BrowserRecord:
         self.sites = tuple(sites)
         self.cap = cap
         # The job's declared secrets: masked in everything the record holds, wherever a page let one be typed.
-        self._secrets = tuple(one for one in secret_values if isinstance(one, str) and one)
+        self._secrets = tuple(
+            one for one in secret_values if isinstance(one, str) and one
+        )
         self.clock = clock
         self._lock = threading.Lock()
         self._rows: list[dict[str, Any]] = []
@@ -252,7 +264,9 @@ class BrowserRecord:
         self._shots_capped = False
         self._shots_sealed = False
 
-    def keep_shot(self, when: str, size: int, *, shots: int, shot_bytes: int) -> tuple[bool, list[str]]:
+    def keep_shot(
+        self, when: str, size: int, *, shots: int, shot_bytes: int
+    ) -> tuple[bool, list[str]]:
         """Whether a screenshot of ``size`` bytes is kept, and the files of earlier ones it displaces. A page's is
         kept while one place stays free for the end's. The end's is kept, displacing the latest pages' to stay within
         the count and the bytes, unless it is larger than all of them together may be or the record is already sealed."""
@@ -271,7 +285,9 @@ class BrowserRecord:
                 self._shots_capped = True
                 return False, []
             dropped: list[str] = []
-            while self._shots and (len(self._shots) >= shots or used + size > shot_bytes):
+            while self._shots and (
+                len(self._shots) >= shots or used + size > shot_bytes
+            ):
                 gone = self._shots.pop()
                 used -= gone["bytes"]
                 dropped.append(gone["file"])
@@ -296,14 +312,28 @@ class BrowserRecord:
             self._shots_sealed = True
 
     def photographed(
-        self, tab: str, *, when: str, url: str, file: str, size: int, artifact_id: str | None = None
+        self,
+        tab: str,
+        *,
+        when: str,
+        url: str,
+        file: str,
+        size: int,
+        artifact_id: str | None = None,
     ) -> None:
         """A screenshot kept. ``artifact_id`` is the id the platform stores it under, so a row and its stored
         screenshot can be matched."""
         with self._lock:
             self._shots.append(
-                {"file": file, "when": when, "url": self._kept(url, 2048), "tab": self._tab(tab), "at": self.clock(),
-                 "bytes": size, **({"artifact_id": artifact_id} if artifact_id else {})}
+                {
+                    "file": file,
+                    "when": when,
+                    "url": self._kept(url, 2048),
+                    "tab": self._tab(tab),
+                    "at": self.clock(),
+                    "bytes": size,
+                    **({"artifact_id": artifact_id} if artifact_id else {}),
+                }
             )
 
     def allowed(self, url: str) -> bool:
@@ -329,7 +359,13 @@ class BrowserRecord:
             self._add({"kind": "navigation", "url": self._kept(url, 2048)}, tab)
 
     def requested(
-        self, tab: str, url: str, *, document: bool, main_frame: bool, by_page: bool = False
+        self,
+        tab: str,
+        url: str,
+        *,
+        document: bool,
+        main_frame: bool,
+        by_page: bool = False,
     ) -> None:
         """A request the browser made; kept only when its host is off the list, the rule its proxy keeps. A page
         that moves itself off the list (a redirect, or its script) made that request, not the agent: it is counted
@@ -339,7 +375,11 @@ class BrowserRecord:
             return
         host = _host(url)
         with self._lock:
-            if not document and urlsplit(url).path == "/favicon.ico" and host in self._refused_hosts.get(tab, ()):
+            if (
+                not document
+                and urlsplit(url).path == "/favicon.ico"
+                and host in self._refused_hosts.get(tab, ())
+            ):
                 return
             if document and main_frame:
                 # Its refusal page is shown in the tab, whoever asked for it.
@@ -362,7 +402,9 @@ class BrowserRecord:
                 self._truncated = True
                 return
             self._last_refused[place] = now
-            self._navigations.append({"url": self._kept(url, 2048), "at": now, "tab": self._tab(tab)})
+            self._navigations.append(
+                {"url": self._kept(url, 2048), "at": now, "tab": self._tab(tab)}
+            )
 
     def acted(self, tab: str, payload: str) -> None:
         """A click or typing the page's listener saw. Anything else the page sends is dropped."""
@@ -370,19 +412,29 @@ class BrowserRecord:
             raw = json.loads(payload)
         except (TypeError, ValueError):
             return
-        if not isinstance(raw, dict) or raw.get("kind") not in _ACTIONS or not isinstance(raw.get("url"), str):
+        if (
+            not isinstance(raw, dict)
+            or raw.get("kind") not in _ACTIONS
+            or not isinstance(raw.get("url"), str)
+        ):
             return
         target = raw.get("target") if isinstance(raw.get("target"), dict) else {}
         row: dict[str, Any] = {
             "kind": raw["kind"],
             "url": self._kept(raw["url"], 2048),
-            "target": {key: self._kept(target[key], 80) for key in _TARGET_FIELDS if target.get(key)},
+            "target": {
+                key: self._kept(target[key], 80)
+                for key in _TARGET_FIELDS
+                if target.get(key)
+            },
         }
         if raw["kind"] == "typing":
             secret = raw.get("secret") is True
             row["secret"] = secret
             text = raw.get("text")
-            row["text"] = None if secret or not isinstance(text, str) else self._kept(text)
+            row["text"] = (
+                None if secret or not isinstance(text, str) else self._kept(text)
+            )
         with self._lock:
             last = self._rows[-1] if self._rows else None
             if (
@@ -409,7 +461,8 @@ class BrowserRecord:
                 "rows": [dict(row) for row in self._rows],
                 "blocked_navigations": [dict(one) for one in self._navigations],
                 "blocked_page_requests": [
-                    {"host": host, "count": count} for host, count in sorted(self._page_requests.items())
+                    {"host": host, "count": count}
+                    for host, count in sorted(self._page_requests.items())
                 ],
                 "screenshots": [dict(one) for one in self._shots],
                 "screenshots_capped": self._shots_capped,
@@ -469,7 +522,9 @@ class BrowserRecorder:
         self._acted_on: set[str] = set()
         self._connect = connect
         self._clock = clock
-        self.record = BrowserRecord(self.sites, clock=clock, secret_values=self._secrets)
+        self.record = BrowserRecord(
+            self.sites, clock=clock, secret_values=self._secrets
+        )
         self._socket: CdpSocket | None = None
         self._socket_lock = threading.Lock()
         self._ids = 0
@@ -494,7 +549,9 @@ class BrowserRecorder:
         """Start a new record and attach to the browser on ``port``: a browser that knows no client yet."""
         self.detach()
         self._name()
-        self.record = BrowserRecord(self.sites, clock=self._clock, secret_values=self._secrets)
+        self.record = BrowserRecord(
+            self.sites, clock=self._clock, secret_values=self._secrets
+        )
         self._tabs = {}
         self._urls = {}
         self._refreshes = {}
@@ -506,22 +563,34 @@ class BrowserRecorder:
                 shutil.rmtree(self.shots_dir)
             self.shots_dir.mkdir(parents=True)
         except OSError:
-            logger.warning("browser record: the screenshots folder %s could not be made new", self.shots_dir)
+            logger.warning(
+                "browser record: the screenshots folder %s could not be made new",
+                self.shots_dir,
+            )
         # On disk at once: a trial that reads it before any seal never sees the last trial's rows.
         self.write()
         try:
             opener = urllib_request.build_opener(urllib_request.ProxyHandler({}))
-            with opener.open(f"http://127.0.0.1:{port}/json/version", timeout=10) as answer:
+            with opener.open(
+                f"http://127.0.0.1:{port}/json/version", timeout=10
+            ) as answer:
                 address = json.loads(answer.read())["webSocketDebuggerUrl"]
             connected = self._connect(address)
             with self._socket_lock:
                 self._socket = connected
             self._command(
-                "Target.setAutoAttach", {"autoAttach": True, "waitForDebuggerOnStart": True, "flatten": True}
+                "Target.setAutoAttach",
+                {"autoAttach": True, "waitForDebuggerOnStart": True, "flatten": True},
             )
         except Exception as exc:  # noqa: BLE001 - the record says it is incomplete; the trial goes on
-            self.record.broken(f"the recorder could not attach to the browser ({type(exc).__name__})")
-            logger.warning("browser record: could not attach to the browser on port %s", port, exc_info=True)
+            self.record.broken(
+                f"the recorder could not attach to the browser ({type(exc).__name__})"
+            )
+            logger.warning(
+                "browser record: could not attach to the browser on port %s",
+                port,
+                exc_info=True,
+            )
             self._drop()
             self.write()
             return
@@ -571,7 +640,9 @@ class BrowserRecorder:
                 then_seal()
 
             try:
-                self._command("Page.captureScreenshot", dict(_SHOT), session, then=answered)
+                self._command(
+                    "Page.captureScreenshot", dict(_SHOT), session, then=answered
+                )
             except Exception:  # noqa: BLE001 - no end screenshot; the seal still answers
                 then_seal()
 
@@ -588,7 +659,8 @@ class BrowserRecorder:
             (
                 session
                 for session in reversed(list(self._urls))
-                if self._tabs.get(session, ("", ""))[1] and self.record.opened(self._urls[session])
+                if self._tabs.get(session, ("", ""))[1]
+                and self.record.opened(self._urls[session])
             ),
             None,
         )
@@ -608,7 +680,9 @@ class BrowserRecorder:
         try:
             _write_json(self.record_path, {**self.record.body(), **extra})
         except OSError:
-            logger.warning("browser record: could not be written to %s", self.record_path)
+            logger.warning(
+                "browser record: could not be written to %s", self.record_path
+            )
 
     def _drop(self, only: CdpSocket | None = None) -> bool:
         """Close the current connection, or only ``only`` if it is still the current one; whether one was closed."""
@@ -633,7 +707,11 @@ class BrowserRecorder:
             raise ConnectionError("the recorder is not attached")
         with self._ids_lock:
             self._ids += 1
-            message: dict[str, Any] = {"id": self._ids, "method": method, "params": params or {}}
+            message: dict[str, Any] = {
+                "id": self._ids,
+                "method": method,
+                "params": params or {},
+            }
             if then is not None:
                 self._waiting[self._ids] = then
         if session is not None:
@@ -653,12 +731,21 @@ class BrowserRecorder:
                 try:
                     self.handle(message)
                 except Exception as exc:  # noqa: BLE001 - one event handled badly never ends the record
-                    self.record.broken(f"an event from the browser was not handled ({type(exc).__name__})")
-                    logger.warning("browser record: an event from the browser was not handled", exc_info=True)
+                    self.record.broken(
+                        f"an event from the browser was not handled ({type(exc).__name__})"
+                    )
+                    logger.warning(
+                        "browser record: an event from the browser was not handled",
+                        exc_info=True,
+                    )
         except Exception as exc:  # noqa: BLE001 - the end of the connection, wanted or not
             if not self._leaving and connection is self._socket:
-                self.record.broken(f"the browser's DevTools connection ended ({type(exc).__name__})")
-                logger.warning("browser record: the DevTools connection ended", exc_info=True)
+                self.record.broken(
+                    f"the browser's DevTools connection ended ({type(exc).__name__})"
+                )
+                logger.warning(
+                    "browser record: the DevTools connection ended", exc_info=True
+                )
         finally:
             # A connection no longer read is closed: the browser holds each new tab for the recorder while it is
             # connected, and lets them go when it is not.
@@ -676,7 +763,10 @@ class BrowserRecorder:
                 try:
                     then(message)
                 except Exception:  # noqa: BLE001 - one answer handled badly never ends the record
-                    logger.warning("browser record: an answer from the browser was not handled", exc_info=True)
+                    logger.warning(
+                        "browser record: an answer from the browser was not handled",
+                        exc_info=True,
+                    )
             return
         method = message.get("method")
         params = message.get("params") or {}
@@ -689,12 +779,18 @@ class BrowserRecorder:
             self._tabs.pop(gone, None)
             self._urls.pop(gone, None)
             self._refreshes.pop(gone, None)
-            for token in [token for token, one in self._shots_pending.items() if one == gone]:
+            for token in [
+                token for token, one in self._shots_pending.items() if one == gone
+            ]:
                 del self._shots_pending[token]
         elif method == "Page.frameNavigated":
             frame = params.get("frame") or {}
             tab = self._tabs.get(session or "")
-            if tab is not None and not frame.get("parentId") and frame.get("id") == tab[1]:
+            if (
+                tab is not None
+                and not frame.get("parentId")
+                and frame.get("id") == tab[1]
+            ):
                 url = str(frame.get("url") or "")
                 # A new page in the tab: nothing done on it yet.
                 self._acted_on.discard(tab[0])
@@ -704,11 +800,18 @@ class BrowserRecorder:
                 self.record.navigated(tab[0], url)
         elif method == "Page.loadEventFired":
             tab = self._tabs.get(session or "")
-            if tab is not None and tab[1] and self.record.opened(self._urls.get(session or "", "")):
+            if (
+                tab is not None
+                and tab[1]
+                and self.record.opened(self._urls.get(session or "", ""))
+            ):
                 url = self._urls[session or ""]
                 # One place stays free for the end's: a page past the others' places is not photographed at all.
                 # A place is a page screenshot kept or one still being taken.
-                if self.record.shots_kept() + len(self._shots_pending) + 1 >= self._shot_limits["shots"]:
+                if (
+                    self.record.shots_kept() + len(self._shots_pending) + 1
+                    >= self._shot_limits["shots"]
+                ):
                     self.record.cap_shots()
                     return
                 token = object()
@@ -719,7 +822,9 @@ class BrowserRecorder:
                     self._photographed(answer, "load", session, url)
 
                 try:
-                    self._command("Page.captureScreenshot", dict(_SHOT), session, then=answered)
+                    self._command(
+                        "Page.captureScreenshot", dict(_SHOT), session, then=answered
+                    )
                 except BaseException:
                     self._shots_pending.pop(token, None)
                     raise
@@ -731,11 +836,17 @@ class BrowserRecorder:
                 and params.get("reason") in _PAGE_REFRESHES
             ):
                 # The browser names the address with its fragment, and requests it without.
-                self._refreshes.setdefault(session or "", set()).add(urldefrag(str(params.get("url") or "")).url)
+                self._refreshes.setdefault(session or "", set()).add(
+                    urldefrag(str(params.get("url") or "")).url
+                )
         elif method == "Network.requestWillBeSent":
             tab = self._tabs.get(session or "")
             if tab is not None:
-                initiator = params.get("initiator") if isinstance(params.get("initiator"), dict) else {}
+                initiator = (
+                    params.get("initiator")
+                    if isinstance(params.get("initiator"), dict)
+                    else {}
+                )
                 url = str((params.get("request") or {}).get("url") or "")
                 document = params.get("type") == "Document"
                 main_frame = params.get("frameId") == tab[1]
@@ -767,10 +878,14 @@ class BrowserRecorder:
                 self._acted_on.add(tab[0])
                 self.record.acted(tab[0], str(params.get("payload") or ""))
 
-    def _photographed(self, answer: dict[str, Any], when: str, session: str | None, url: str) -> None:
+    def _photographed(
+        self, answer: dict[str, Any], when: str, session: str | None, url: str
+    ) -> None:
         """Keep a screenshot the browser took, within the trial's cap. One it could not take is skipped."""
         try:
-            data = base64.b64decode(str((answer.get("result") or {}).get("data") or ""), validate=True)
+            data = base64.b64decode(
+                str((answer.get("result") or {}).get("data") or ""), validate=True
+            )
         except ValueError:
             data = b""
         if not data:
@@ -786,11 +901,18 @@ class BrowserRecorder:
         try:
             (self.shots_dir / name).write_bytes(data)
         except OSError:
-            logger.warning("browser record: a screenshot could not be written to %s", self.shots_dir)
+            logger.warning(
+                "browser record: a screenshot could not be written to %s",
+                self.shots_dir,
+            )
             return
         tab = self._tabs.get(session or "")
         self.record.photographed(
-            tab[0] if tab else "", when=when, url=url, file=name, size=len(data),
+            tab[0] if tab else "",
+            when=when,
+            url=url,
+            file=name,
+            size=len(data),
             artifact_id="sha256:" + hashlib.sha256(data).hexdigest(),
         )
 
@@ -813,16 +935,32 @@ class BrowserRecorder:
                 ("Network.enable", {}),
                 # The binding's calls are Runtime events.
                 ("Runtime.enable", {}),
-                ("Runtime.addBinding", {"name": self.binding, "executionContextName": self.listener_world}),
+                (
+                    "Runtime.addBinding",
+                    {"name": self.binding, "executionContextName": self.listener_world},
+                ),
                 (
                     "Page.addScriptToEvaluateOnNewDocument",
-                    {"source": self.listener, "worldName": self.listener_world, "runImmediately": True},
+                    {
+                        "source": self.listener,
+                        "worldName": self.listener_world,
+                        "runImmediately": True,
+                    },
                 ),
-                ("Target.setAutoAttach", {"autoAttach": True, "waitForDebuggerOnStart": True, "flatten": True}),
+                (
+                    "Target.setAutoAttach",
+                    {
+                        "autoAttach": True,
+                        "waitForDebuggerOnStart": True,
+                        "flatten": True,
+                    },
+                ),
             ):
                 self._command(method, command, session)
         except Exception as exc:  # noqa: BLE001 - the tab is let go below whatever happened
-            self.record.broken(f"the recorder could not watch a tab ({type(exc).__name__})")
+            self.record.broken(
+                f"the recorder could not watch a tab ({type(exc).__name__})"
+            )
         finally:
             if params.get("waitingForDebugger"):
                 try:
@@ -843,7 +981,9 @@ def sealed_record(record_path: Path, *, timeout: float = 5.0) -> dict[str, Any] 
     try:
         write_text(seal_request_path(record_path), nonce)
     except OSError:
-        logger.warning("browser record: the seal could not be asked for at %s", record_path)
+        logger.warning(
+            "browser record: the seal could not be asked for at %s", record_path
+        )
     deadline = time.monotonic() + timeout
     body: Any = None
     while True:
@@ -865,7 +1005,9 @@ def sealed_record(record_path: Path, *, timeout: float = 5.0) -> dict[str, Any] 
     return body
 
 
-def split_blocked(blocked: list[dict[str, Any]], record: dict[str, Any] | None) -> list[dict[str, Any]]:
+def split_blocked(
+    blocked: list[dict[str, Any]], record: dict[str, Any] | None
+) -> list[dict[str, Any]]:
     """The trial's blocked list with the browser's refusals split in two: each page the agent tried to open, whole,
     and the requests pages made, counted for each host. For a host the record saw, its count stands in for the
     proxy's, which counts each of the browser's own retries. The proxy is the record of what was refused, so a host it
@@ -882,19 +1024,40 @@ def split_blocked(blocked: list[dict[str, Any]], record: dict[str, Any] | None) 
         if isinstance(one, dict) and one.get("host")
     }
     kept = [one for one in blocked if one.get("via") != "browser"]
-    browser_hosts = [str(one.get("host") or "") for one in blocked if one.get("via") == "browser"]
+    browser_hosts = [
+        str(one.get("host") or "") for one in blocked if one.get("via") == "browser"
+    ]
     seen: set[str] = set()
     for host in [*browser_hosts, *navigations, *requests]:
         if host in seen:
             continue
         seen.add(host)
         if host not in navigations and host not in requests:
-            kept.extend(one for one in blocked if one.get("via") == "browser" and one.get("host") == host)
+            kept.extend(
+                one
+                for one in blocked
+                if one.get("via") == "browser" and one.get("host") == host
+            )
             continue
         for one in navigations.get(host, []):
-            kept.append({"host": host, "via": "browser", "what": "navigation", "url": one["url"], "at": one.get("at")})
+            kept.append(
+                {
+                    "host": host,
+                    "via": "browser",
+                    "what": "navigation",
+                    "url": one["url"],
+                    "at": one.get("at"),
+                }
+            )
         if host in requests:
-            kept.append({"host": host, "via": "browser", "what": "page_request", "count": requests[host]})
+            kept.append(
+                {
+                    "host": host,
+                    "via": "browser",
+                    "what": "page_request",
+                    "count": requests[host],
+                }
+            )
     return kept
 
 
@@ -903,7 +1066,9 @@ _NOT_GIVEN: Any = object()
 
 
 def sealed_browser_blocked(
-    state_changes: Any, record: dict[str, Any] | None, refused: list[dict[str, Any]] | None = _NOT_GIVEN
+    state_changes: Any,
+    record: dict[str, Any] | None,
+    refused: list[dict[str, Any]] | None = _NOT_GIVEN,
 ) -> Any:
     """The trial's sealed changes with the agent's browser refusals split as the record tells them apart, counted
     for each host and kind: the sealed record carries counts, and every address stays in the world_state file. With
@@ -925,12 +1090,16 @@ def sealed_browser_blocked(
         blocked = entry.get("blocked")
         said: dict[str, Any] = {}
         if given:
-            blocked = [one for one in blocked or [] if one.get("via") != "browser"] + browser_rows
+            blocked = [
+                one for one in blocked or [] if one.get("via") != "browser"
+            ] + browser_rows
             if refused is None:
                 said["browser_blocked_unreadable"] = True
             elif capped:
                 said["browser_blocked_truncated"] = True
-        if not isinstance(blocked, list) or (not blocked and "blocked" not in entry and not said):
+        if not isinstance(blocked, list) or (
+            not blocked and "blocked" not in entry and not said
+        ):
             sealed.append(entry)
             continue
         if refused is None:
@@ -943,11 +1112,23 @@ def sealed_browser_blocked(
                 counted.append(one)
                 continue
             same = next(
-                (had for had in counted if had.get("what") == "navigation" and had.get("host") == one.get("host")),
+                (
+                    had
+                    for had in counted
+                    if had.get("what") == "navigation"
+                    and had.get("host") == one.get("host")
+                ),
                 None,
             )
             if same is None:
-                counted.append({"host": one["host"], "via": "browser", "what": "navigation", "count": 1})
+                counted.append(
+                    {
+                        "host": one["host"],
+                        "via": "browser",
+                        "what": "navigation",
+                        "count": 1,
+                    }
+                )
             else:
                 same["count"] += 1
         sealed.append({**entry, "blocked": counted, **said})
@@ -969,11 +1150,17 @@ def browser_evidence(runtime: Any, *, timeout: float = 5.0) -> dict[str, Any] | 
         return {"state": str(browser.get("state") or "unknown")}
     if not browser_used(browser.get("state_path")):
         return {"state": "not_used"}
-    record = sealed_record(Path(str(browser.get("record_path") or "")), timeout=timeout) if browser.get(
-        "record_path"
-    ) else None
+    record = (
+        sealed_record(Path(str(browser.get("record_path") or "")), timeout=timeout)
+        if browser.get("record_path")
+        else None
+    )
     if record is None:
-        return {"state": "used", "complete": False, "why_incomplete": "the browser record could not be read"}
+        return {
+            "state": "used",
+            "complete": False,
+            "why_incomplete": "the browser record could not be read",
+        }
     return {"state": "used", **record}
 
 
@@ -1009,7 +1196,9 @@ async def upload_screenshots(
             lost += 1
             continue
         try:
-            stored = await adapter.upload_artifact(data, kind=ArtifactKind.SCREENSHOT, scenario_key=scenario_key)
+            stored = await adapter.upload_artifact(
+                data, kind=ArtifactKind.SCREENSHOT, scenario_key=scenario_key
+            )
         except Exception:  # noqa: BLE001 - a lost screenshot never fails the trial
             stored = None
         if stored:
@@ -1083,7 +1272,11 @@ def shots_dir_for(record_path: Path) -> Path:
 def browser_shots_dir(runtime: Any) -> Path:
     browser = (getattr(runtime, "metadata", None) or {}).get("browser")
     record_path = browser.get("record_path") if isinstance(browser, dict) else None
-    return shots_dir_for(Path(str(record_path))) if record_path else Path("/nonexistent-browser-shots")
+    return (
+        shots_dir_for(Path(str(record_path)))
+        if record_path
+        else Path("/nonexistent-browser-shots")
+    )
 
 
 BROWSER_STATE_SCHEMA = "futureagi.browser-world-state.v1"
@@ -1103,7 +1296,9 @@ def browser_counts(evidence: dict[str, Any]) -> dict[str, Any]:
             counts[key] = len(evidence.get(key) or [])
     if "blocked_page_requests" in evidence:
         counts["blocked_page_requests"] = sum(
-            int(one.get("count") or 0) for one in evidence.get("blocked_page_requests") or [] if isinstance(one, dict)
+            int(one.get("count") or 0)
+            for one in evidence.get("blocked_page_requests") or []
+            if isinstance(one, dict)
         )
     if evidence.get("truncated"):
         counts["truncated"] = True
@@ -1129,7 +1324,10 @@ def _level_typing(evidence: dict[str, Any], adapter: Any) -> dict[str, Any]:
     if typed_text_kept(adapter) or not isinstance(rows, list):
         return dict(evidence)
     kept = [
-        {**row, "text": None} if isinstance(row, dict) and row.get("kind") == "typing" else row for row in rows
+        {**row, "text": None}
+        if isinstance(row, dict) and row.get("kind") == "typing"
+        else row
+        for row in rows
     ]
     return {**evidence, "rows": kept, "typed_text": TYPED_TEXT_NOT_KEPT_AT_LEVEL}
 
@@ -1167,7 +1365,12 @@ async def upload_browser_state(
         if action_log is None
         else {"not_held": ["tables"], "action_log": [dict(row) for row in action_log]}
     )
-    body = {"schema": BROWSER_STATE_SCHEMA, "why": why, **held, **browser_file_body(evidence, blocked, adapter=adapter)}
+    body = {
+        "schema": BROWSER_STATE_SCHEMA,
+        "why": why,
+        **held,
+        **browser_file_body(evidence, blocked, adapter=adapter),
+    }
     try:
         return await adapter.upload_artifact(
             json.dumps(body, sort_keys=True, default=str).encode("utf-8"),
@@ -1184,7 +1387,12 @@ def trial_blocked(log: list[dict[str, Any]]) -> list[dict[str, Any]]:
     from .call_runner import trial_state_changes
 
     return next(
-        (list(entry.get("blocked") or []) for entry in trial_state_changes(log, {}) if entry.get("who") == "agent"), []
+        (
+            list(entry.get("blocked") or [])
+            for entry in trial_state_changes(log, {})
+            if entry.get("who") == "agent"
+        ),
+        [],
     )
 
 
@@ -1196,7 +1404,9 @@ def browser_blocked_from_runtime(runtime: Any) -> list[dict[str, Any]] | None:
     return blocked_from_file(Path(str(path))) if path else None
 
 
-def browser_blocked(runtime: Any, door_log: list[dict[str, Any]] | None) -> list[dict[str, Any]] | None:
+def browser_blocked(
+    runtime: Any, door_log: list[dict[str, Any]] | None
+) -> list[dict[str, Any]] | None:
     """The browser's refusals from the one place the world sent them: the kit-owned file when the browser was given
     one, else the door's log. None when neither can be read."""
     browser = (getattr(runtime, "metadata", None) or {}).get("browser")

@@ -47,7 +47,10 @@ def test_pages_clicks_and_typing_are_kept_in_order_with_their_times() -> None:
     clock.now += 1
     record.acted("tab-1", _action("click", target={"tag": "button", "text": "Buy now"}))
     clock.now += 1
-    record.acted("tab-1", _action("typing", target={"tag": "input", "label": "Search"}, text="red shoes"))
+    record.acted(
+        "tab-1",
+        _action("typing", target={"tag": "input", "label": "Search"}, text="red shoes"),
+    )
     body = record.body()
     assert [(row["kind"], row["at"]) for row in body["rows"]] == [
         ("navigation", 1000.0),
@@ -63,7 +66,10 @@ def test_typing_into_one_field_is_one_row_holding_what_it_came_to() -> None:
     record, clock = _record()
     for text in ["r", "re", "red"]:
         clock.now += 1
-        record.acted("tab-1", _action("typing", target={"tag": "input", "label": "Search"}, text=text))
+        record.acted(
+            "tab-1",
+            _action("typing", target={"tag": "input", "label": "Search"}, text=text),
+        )
     [row] = record.body()["rows"]
     assert (row["text"], row["at"]) == ("red", 1003.0)
 
@@ -73,19 +79,36 @@ def test_text_typed_into_a_password_field_is_never_kept(tmp_path) -> None:
     record, _ = _record()
     record.acted(
         "tab-1",
-        _action("typing", target={"tag": "input", "label": "password"}, secret=True, text="hunter2"),
+        _action(
+            "typing",
+            target={"tag": "input", "label": "password"},
+            secret=True,
+            text="hunter2",
+        ),
     )
     [row] = record.body()["rows"]
     assert row["text"] is None and row["secret"] is True
     assert "hunter2" not in json.dumps(record.body())
 
 
-def test_each_recorder_s_world_and_binding_are_its_own_and_its_listener_calls_its_own(tmp_path) -> None:
-    one = browser_record.BrowserRecorder(["shop.test"], tmp_path / "w0-record.json", connect=_refuse_connect)
-    two = browser_record.BrowserRecorder(["shop.test"], tmp_path / "w1-record.json", connect=_refuse_connect)
+def test_each_recorder_s_world_and_binding_are_its_own_and_its_listener_calls_its_own(
+    tmp_path,
+) -> None:
+    one = browser_record.BrowserRecorder(
+        ["shop.test"], tmp_path / "w0-record.json", connect=_refuse_connect
+    )
+    two = browser_record.BrowserRecorder(
+        ["shop.test"], tmp_path / "w1-record.json", connect=_refuse_connect
+    )
     try:
-        assert len({one.binding, two.binding}) == 2 and len({one.listener_world, two.listener_world}) == 2
-        assert f"globalThis.{one.binding}" in one.listener and two.binding not in one.listener
+        assert (
+            len({one.binding, two.binding}) == 2
+            and len({one.listener_world, two.listener_world}) == 2
+        )
+        assert (
+            f"globalThis.{one.binding}" in one.listener
+            and two.binding not in one.listener
+        )
         # New at each attach, so a later browser on the same world has names its agent never saw.
         before = (one.binding, one.listener_world)
         one.attach(1)
@@ -96,7 +119,9 @@ def test_each_recorder_s_world_and_binding_are_its_own_and_its_listener_calls_it
         two.close()
 
 
-def test_a_declared_secret_typed_into_a_plain_field_is_masked_wherever_the_record_holds_it() -> None:
+def test_a_declared_secret_typed_into_a_plain_field_is_masked_wherever_the_record_holds_it() -> (
+    None
+):
     # A field the page does not mark as a password can still take one of the job's own secrets: the record never
     # holds it, in the text, the field's description or the page's address, and typing it in pieces changes nothing.
     secret = "tok-4f9a1c7e2b"
@@ -121,15 +146,22 @@ def test_a_declared_secret_typed_into_a_plain_field_is_masked_wherever_the_recor
     assert [row["text"] for row in typed] == ["my key is ***"]
 
 
-def test_the_recorder_s_records_mask_the_job_s_secrets_after_every_attach(tmp_path) -> None:
+def test_the_recorder_s_records_mask_the_job_s_secrets_after_every_attach(
+    tmp_path,
+) -> None:
     secret = "tok-4f9a1c7e2b"
     recorder = browser_record.BrowserRecorder(
-        ["shop.test"], tmp_path / "w0-record.json", secret_values=(secret,), connect=_refuse_connect
+        ["shop.test"],
+        tmp_path / "w0-record.json",
+        secret_values=(secret,),
+        connect=_refuse_connect,
     )
     try:
         for _ in range(2):
             recorder.attach(1)
-            recorder.record.acted("tab-1", _action("typing", target={"tag": "input"}, text=secret))
+            recorder.record.acted(
+                "tab-1", _action("typing", target={"tag": "input"}, text=secret)
+            )
             assert secret not in json.dumps(recorder.record.body())
     finally:
         recorder.close()
@@ -139,7 +171,11 @@ def test_what_a_row_holds_passes_the_kit_s_cleaner() -> None:
     record, _ = _record()
     record.acted(
         "tab-1",
-        _action("typing", target={"tag": "textarea"}, text="see https://bob:hunter22@shop.test/a?token=abc"),
+        _action(
+            "typing",
+            target={"tag": "textarea"},
+            text="see https://bob:hunter22@shop.test/a?token=abc",
+        ),
     )
     [row] = record.body()["rows"]
     assert "hunter22" not in row["text"] and "token=abc" not in row["text"]
@@ -147,7 +183,12 @@ def test_what_a_row_holds_passes_the_kit_s_cleaner() -> None:
 
 @pytest.mark.parametrize(
     "payload",
-    ["not json", json.dumps(["click"]), json.dumps({"kind": "scroll"}), json.dumps({"kind": "click", "url": 7})],
+    [
+        "not json",
+        json.dumps(["click"]),
+        json.dumps({"kind": "scroll"}),
+        json.dumps({"kind": "click", "url": 7}),
+    ],
 )
 def test_a_row_the_page_made_up_is_dropped(payload) -> None:
     record, _ = _record()
@@ -168,9 +209,13 @@ def test_a_record_that_reaches_its_cap_says_so() -> None:
 
 def test_a_page_the_agent_tried_to_open_off_the_list_is_kept_whole_each_time() -> None:
     record, clock = _record()
-    record.requested("tab-1", "http://www.example.com/deals", document=True, main_frame=True)
+    record.requested(
+        "tab-1", "http://www.example.com/deals", document=True, main_frame=True
+    )
     clock.now += 10
-    record.requested("tab-1", "http://www.example.com/deals", document=True, main_frame=True)
+    record.requested(
+        "tab-1", "http://www.example.com/deals", document=True, main_frame=True
+    )
     body = record.body()
     assert [one["url"] for one in body["blocked_navigations"]] == [
         "http://www.example.com/deals",
@@ -181,16 +226,34 @@ def test_a_page_the_agent_tried_to_open_off_the_list_is_kept_whole_each_time() -
 
 def test_one_attempt_that_chrome_tries_over_https_first_is_one_attempt() -> None:
     record, clock = _record()
-    for url in ["http://www.example.com/", "https://www.example.com/", "http://www.example.com/"]:
+    for url in [
+        "http://www.example.com/",
+        "https://www.example.com/",
+        "http://www.example.com/",
+    ]:
         record.requested("tab-1", url, document=True, main_frame=True)
         clock.now += 0.2
     assert len(record.body()["blocked_navigations"]) == 1
 
 
-def test_a_page_that_moves_itself_off_the_list_made_that_request_not_the_agent() -> None:
+def test_a_page_that_moves_itself_off_the_list_made_that_request_not_the_agent() -> (
+    None
+):
     record, _ = _record()
-    record.requested("tab-1", "http://www.example.com/after-redirect", document=True, main_frame=True, by_page=True)
-    record.requested("tab-1", "http://www.example.com/landing", document=True, main_frame=True, by_page=True)
+    record.requested(
+        "tab-1",
+        "http://www.example.com/after-redirect",
+        document=True,
+        main_frame=True,
+        by_page=True,
+    )
+    record.requested(
+        "tab-1",
+        "http://www.example.com/landing",
+        document=True,
+        main_frame=True,
+        by_page=True,
+    )
     body = record.body()
     assert body["blocked_navigations"] == []
     assert body["blocked_page_requests"] == [{"host": "www.example.com", "count": 2}]
@@ -198,22 +261,38 @@ def test_a_page_that_moves_itself_off_the_list_made_that_request_not_the_agent()
 
 def test_the_icon_the_browser_asks_a_refused_host_for_is_no_request_at_all() -> None:
     record, _ = _record()
-    record.requested("tab-1", "http://www.example.com/deals", document=True, main_frame=True)
-    record.requested("tab-1", "http://www.example.com/favicon.ico", document=False, main_frame=True)
+    record.requested(
+        "tab-1", "http://www.example.com/deals", document=True, main_frame=True
+    )
+    record.requested(
+        "tab-1", "http://www.example.com/favicon.ico", document=False, main_frame=True
+    )
     # Another tab never showed that refusal, and another file from the host is a page's request.
-    record.requested("tab-2", "http://www.example.com/favicon.ico", document=False, main_frame=True)
-    record.requested("tab-1", "http://www.example.com/app.js", document=False, main_frame=True)
+    record.requested(
+        "tab-2", "http://www.example.com/favicon.ico", document=False, main_frame=True
+    )
+    record.requested(
+        "tab-1", "http://www.example.com/app.js", document=False, main_frame=True
+    )
     body = record.body()
-    assert [one["url"] for one in body["blocked_navigations"]] == ["http://www.example.com/deals"]
+    assert [one["url"] for one in body["blocked_navigations"]] == [
+        "http://www.example.com/deals"
+    ]
     assert body["blocked_page_requests"] == [{"host": "www.example.com", "count": 2}]
 
 
 def test_requests_a_page_made_off_the_list_are_counted_by_host() -> None:
     record, _ = _record()
-    for url in ["http://tracker.example.net/a.gif", "http://tracker.example.net/b.js", "https://cdn.example.org/x.css"]:
+    for url in [
+        "http://tracker.example.net/a.gif",
+        "http://tracker.example.net/b.js",
+        "https://cdn.example.org/x.css",
+    ]:
         record.requested("tab-1", url, document=False, main_frame=False)
     # A frame inside the page is the page's request, not a page the agent opened.
-    record.requested("tab-1", "http://ads.example.net/frame", document=True, main_frame=False)
+    record.requested(
+        "tab-1", "http://ads.example.net/frame", document=True, main_frame=False
+    )
     assert record.body()["blocked_page_requests"] == [
         {"host": "ads.example.net", "count": 1},
         {"host": "cdn.example.org", "count": 1},
@@ -222,10 +301,14 @@ def test_requests_a_page_made_off_the_list_are_counted_by_host() -> None:
     assert record.body()["blocked_navigations"] == []
 
 
-def test_a_page_retried_every_second_is_one_attempt_each_two_seconds_never_one_for_the_trial() -> None:
+def test_a_page_retried_every_second_is_one_attempt_each_two_seconds_never_one_for_the_trial() -> (
+    None
+):
     record, clock = _record()
     for _ in range(5):
-        record.requested("tab-1", "http://www.example.com/", document=True, main_frame=True)
+        record.requested(
+            "tab-1", "http://www.example.com/", document=True, main_frame=True
+        )
         clock.now += 1
     assert len(record.body()["blocked_navigations"]) == 3
 
@@ -237,13 +320,24 @@ def test_the_same_page_tried_in_two_tabs_at_once_is_two_attempts() -> None:
     assert [one["tab"] for one in record.body()["blocked_navigations"]] == [1, 2]
 
 
-def test_hosts_a_page_asked_for_are_capped_and_what_the_record_holds_stays_within_it() -> None:
+def test_hosts_a_page_asked_for_are_capped_and_what_the_record_holds_stays_within_it() -> (
+    None
+):
     record, clock = _record(cap=3)
     for index in range(10):
-        record.requested("tab-1", f"http://h{index}.example.net/x.js", document=False, main_frame=False)
-        record.requested("tab-1", f"http://www.example.com/{index}", document=True, main_frame=True)
+        record.requested(
+            "tab-1",
+            f"http://h{index}.example.net/x.js",
+            document=False,
+            main_frame=False,
+        )
+        record.requested(
+            "tab-1", f"http://www.example.com/{index}", document=True, main_frame=True
+        )
         clock.now += 5
-    record.requested("tab-1", "http://h0.example.net/y.js", document=False, main_frame=False)
+    record.requested(
+        "tab-1", "http://h0.example.net/y.js", document=False, main_frame=False
+    )
     body = record.body()
     assert body["blocked_page_requests"] == [
         {"host": "h0.example.net", "count": 2},
@@ -254,7 +348,9 @@ def test_hosts_a_page_asked_for_are_capped_and_what_the_record_holds_stays_withi
     assert len(record._last_refused) <= 3
 
 
-def test_requests_to_the_sites_are_not_blocked_and_a_refused_page_is_no_navigation() -> None:
+def test_requests_to_the_sites_are_not_blocked_and_a_refused_page_is_no_navigation() -> (
+    None
+):
     record, _ = _record()
     record.requested("tab-1", "http://shop.test/cart", document=True, main_frame=True)
     record.requested("tab-1", "http://www.example.com/", document=True, main_frame=True)
@@ -263,7 +359,9 @@ def test_requests_to_the_sites_are_not_blocked_and_a_refused_page_is_no_navigati
     record.navigated("tab-1", "about:blank")
     body = record.body()
     assert body["rows"] == []
-    assert [one["url"] for one in body["blocked_navigations"]] == ["http://www.example.com/"]
+    assert [one["url"] for one in body["blocked_navigations"]] == [
+        "http://www.example.com/"
+    ]
 
 
 def test_loopback_is_never_one_of_the_sites() -> None:
@@ -276,8 +374,12 @@ def test_a_site_is_read_as_the_browser_s_proxy_reads_it() -> None:
     # A name is that host only; a wildcard is every host under it, not the name itself. The record keeps
     # the proxy's rule, so what the proxy refused is what the record shows as blocked.
     record = BrowserRecord(["shop.test", "*.pay.test"], clock=_Clock())
-    record.requested("tab-1", "http://img.shop.test/a.png", document=False, main_frame=False)
-    record.requested("tab-1", "http://a.b.pay.test/x.js", document=False, main_frame=False)
+    record.requested(
+        "tab-1", "http://img.shop.test/a.png", document=False, main_frame=False
+    )
+    record.requested(
+        "tab-1", "http://a.b.pay.test/x.js", document=False, main_frame=False
+    )
     record.requested("tab-1", "http://pay.test/", document=True, main_frame=True)
     body = record.body()
     assert body["blocked_page_requests"] == [{"host": "img.shop.test", "count": 1}]
@@ -303,10 +405,14 @@ def test_tabs_are_numbered_in_the_order_they_were_first_seen() -> None:
 # The recorder's connection (the WebSocket client itself is tested in test_devtools_socket.py)
 
 
-def test_a_reader_that_ends_closes_only_its_own_connection_never_a_newer_one(tmp_path) -> None:
+def test_a_reader_that_ends_closes_only_its_own_connection_never_a_newer_one(
+    tmp_path,
+) -> None:
     # The window between an ended reader's check and its close cannot be hit on demand; the close itself is given
     # the connection it may close.
-    recorder = browser_record.BrowserRecorder(["shop.test"], tmp_path / "w0-record.json")
+    recorder = browser_record.BrowserRecorder(
+        ["shop.test"], tmp_path / "w0-record.json"
+    )
     old, new = _FakeCdp(), _FakeCdp()
     recorder._socket = new
     try:
@@ -340,7 +446,10 @@ class _FakeCdp:
                 answer = (
                     {"id": message["id"], "error": {"message": "no"}}
                     if self.fail_shots
-                    else {"id": message["id"], "result": {"data": base64.b64encode(self.shot).decode()}}
+                    else {
+                        "id": message["id"],
+                        "result": {"data": base64.b64encode(self.shot).decode()},
+                    }
                 )
             else:
                 answer = {"id": message["id"], "result": {}}
@@ -379,7 +488,9 @@ def devtools_port():
             return
 
         def do_GET(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
-            content = json.dumps({"webSocketDebuggerUrl": "ws://127.0.0.1:1/devtools/browser/x"}).encode()
+            content = json.dumps(
+                {"webSocketDebuggerUrl": "ws://127.0.0.1:1/devtools/browser/x"}
+            ).encode()
             self.send_response(200)
             self.send_header("content-length", str(len(content)))
             self.end_headers()
@@ -396,13 +507,21 @@ def devtools_port():
 def _attached(page: str = "T1") -> dict:
     return {
         "method": "Target.attachedToTarget",
-        "params": {"sessionId": "S1", "targetInfo": {"type": "page", "targetId": page}, "waitingForDebugger": True},
+        "params": {
+            "sessionId": "S1",
+            "targetInfo": {"type": "page", "targetId": page},
+            "waitingForDebugger": True,
+        },
     }
 
 
-def test_a_sealed_record_holds_every_event_the_browser_sent_before_the_seal(tmp_path, devtools_port) -> None:
+def test_a_sealed_record_holds_every_event_the_browser_sent_before_the_seal(
+    tmp_path, devtools_port
+) -> None:
     fake = _FakeCdp()
-    recorder = browser_record.BrowserRecorder(["shop.test"], tmp_path / "w0-record.json", connect=lambda url: fake)
+    recorder = browser_record.BrowserRecorder(
+        ["shop.test"], tmp_path / "w0-record.json", connect=lambda url: fake
+    )
     recorder.attach(devtools_port)
     try:
         fake.queue(_attached())
@@ -420,34 +539,53 @@ def test_a_sealed_record_holds_every_event_the_browser_sent_before_the_seal(tmp_
     assert body["complete"] is True
     # A held tab is let go after its listener is set up.
     methods = [one["method"] for one in fake.sent]
-    assert methods.index("Runtime.runIfWaitingForDebugger") > methods.index("Page.addScriptToEvaluateOnNewDocument")
+    assert methods.index("Runtime.runIfWaitingForDebugger") > methods.index(
+        "Page.addScriptToEvaluateOnNewDocument"
+    )
 
 
 def test_a_record_not_sealed_in_time_is_read_as_incomplete(tmp_path) -> None:
     path = tmp_path / "w0-record.json"
-    path.write_text(json.dumps({"complete": True, "truncated": False, "rows": [], "blocked_navigations": []}))
+    path.write_text(
+        json.dumps(
+            {
+                "complete": True,
+                "truncated": False,
+                "rows": [],
+                "blocked_navigations": [],
+            }
+        )
+    )
     body = browser_record.sealed_record(path, timeout=0.2)
     assert body["complete"] is False
     assert "not sealed" in body["why_incomplete"]
 
 
 def test_no_record_at_all_is_none(tmp_path) -> None:
-    assert browser_record.sealed_record(tmp_path / "w0-record.json", timeout=0.2) is None
+    assert (
+        browser_record.sealed_record(tmp_path / "w0-record.json", timeout=0.2) is None
+    )
 
 
-def test_a_connection_that_ends_while_the_browser_runs_leaves_an_incomplete_record(tmp_path, devtools_port) -> None:
+def test_a_connection_that_ends_while_the_browser_runs_leaves_an_incomplete_record(
+    tmp_path, devtools_port
+) -> None:
     fake = _FakeCdp()
-    recorder = browser_record.BrowserRecorder(["shop.test"], tmp_path / "w0-record.json", connect=lambda url: fake)
+    recorder = browser_record.BrowserRecorder(
+        ["shop.test"], tmp_path / "w0-record.json", connect=lambda url: fake
+    )
     recorder.attach(devtools_port)
     try:
         fake.close()
         deadline = __import__("time").monotonic() + 5
-        while recorder.record.body()["complete"] and __import__("time").monotonic() < deadline:
+        while (
+            recorder.record.body()["complete"]
+            and __import__("time").monotonic() < deadline
+        ):
             __import__("time").sleep(0.02)
     finally:
         recorder.close()
     assert json.loads((tmp_path / "w0-record.json").read_text())["complete"] is False
-
 
 
 def _until(done, seconds: float = 5.0) -> None:
@@ -456,10 +594,14 @@ def _until(done, seconds: float = 5.0) -> None:
         __import__("time").sleep(0.02)
 
 
-def test_a_connection_whose_message_cannot_be_read_is_closed_so_no_tab_stays_held(tmp_path, devtools_port) -> None:
+def test_a_connection_whose_message_cannot_be_read_is_closed_so_no_tab_stays_held(
+    tmp_path, devtools_port
+) -> None:
     # The browser holds each new tab for the recorder while it is connected: one it has stopped reading must be let go.
     fake = _FakeCdp()
-    recorder = browser_record.BrowserRecorder(["shop.test"], tmp_path / "w0-record.json", connect=lambda url: fake)
+    recorder = browser_record.BrowserRecorder(
+        ["shop.test"], tmp_path / "w0-record.json", connect=lambda url: fake
+    )
     recorder.attach(devtools_port)
     try:
         fake.queue(FrameTooLarge("a DevTools message over the limit"))
@@ -470,15 +612,29 @@ def test_a_connection_whose_message_cannot_be_read_is_closed_so_no_tab_stays_hel
     assert json.loads((tmp_path / "w0-record.json").read_text())["complete"] is False
 
 
-def test_an_event_the_recorder_cannot_handle_is_said_and_the_record_goes_on(tmp_path, devtools_port) -> None:
+def test_an_event_the_recorder_cannot_handle_is_said_and_the_record_goes_on(
+    tmp_path, devtools_port
+) -> None:
     fake = _FakeCdp()
-    recorder = browser_record.BrowserRecorder(["shop.test"], tmp_path / "w0-record.json", connect=lambda url: fake)
+    recorder = browser_record.BrowserRecorder(
+        ["shop.test"], tmp_path / "w0-record.json", connect=lambda url: fake
+    )
     recorder.attach(devtools_port)
     try:
         fake.queue(_attached())
-        fake.queue({"method": "Page.frameNavigated", "sessionId": "S1", "params": {"frame": "not a frame"}})
         fake.queue(
-            {"method": "Page.frameNavigated", "sessionId": "S1", "params": {"frame": {"id": "T1", "url": "http://shop.test/"}}}
+            {
+                "method": "Page.frameNavigated",
+                "sessionId": "S1",
+                "params": {"frame": "not a frame"},
+            }
+        )
+        fake.queue(
+            {
+                "method": "Page.frameNavigated",
+                "sessionId": "S1",
+                "params": {"frame": {"id": "T1", "url": "http://shop.test/"}},
+            }
         )
         body = browser_record.sealed_record(tmp_path / "w0-record.json", timeout=5)
     finally:
@@ -487,13 +643,16 @@ def test_an_event_the_recorder_cannot_handle_is_said_and_the_record_goes_on(tmp_
     assert body["complete"] is False
 
 
-
 # Screenshots
 
 
 def _loaded(url: str) -> list[dict]:
     return [
-        {"method": "Page.frameNavigated", "sessionId": "S1", "params": {"frame": {"id": "T1", "url": url}}},
+        {
+            "method": "Page.frameNavigated",
+            "sessionId": "S1",
+            "params": {"frame": {"id": "T1", "url": url}},
+        },
         {"method": "Page.loadEventFired", "sessionId": "S1", "params": {}},
     ]
 
@@ -508,7 +667,9 @@ def _recording(tmp_path, devtools_port, **kwargs):
     return fake, recorder
 
 
-def test_no_page_is_photographed_once_the_pages_screenshots_are_full(tmp_path, devtools_port) -> None:
+def test_no_page_is_photographed_once_the_pages_screenshots_are_full(
+    tmp_path, devtools_port
+) -> None:
     fake, recorder = _recording(tmp_path, devtools_port, shots=2)
     try:
         for index in range(4):
@@ -527,7 +688,12 @@ def test_a_closed_tab_is_never_photographed_at_the_end(tmp_path, devtools_port) 
     try:
         for message in _loaded("http://shop.test/"):
             fake.queue(message)
-        fake.queue({"method": "Target.detachedFromTarget", "params": {"sessionId": "S1", "targetId": "T1"}})
+        fake.queue(
+            {
+                "method": "Target.detachedFromTarget",
+                "params": {"sessionId": "S1", "targetId": "T1"},
+            }
+        )
         body = browser_record.sealed_record(tmp_path / "w0-record.json", timeout=5)
     finally:
         recorder.close()
@@ -536,7 +702,9 @@ def test_a_closed_tab_is_never_photographed_at_the_end(tmp_path, devtools_port) 
     assert recorder._tabs == {} and recorder._urls == {}
 
 
-def test_with_the_last_tab_closed_the_end_is_photographed_on_a_tab_still_open(tmp_path, devtools_port) -> None:
+def test_with_the_last_tab_closed_the_end_is_photographed_on_a_tab_still_open(
+    tmp_path, devtools_port
+) -> None:
     fake, recorder = _recording(tmp_path, devtools_port)
     try:
         for message in _loaded("http://shop.test/"):
@@ -544,11 +712,26 @@ def test_with_the_last_tab_closed_the_end_is_photographed_on_a_tab_still_open(tm
         fake.queue(
             {
                 "method": "Target.attachedToTarget",
-                "params": {"sessionId": "S2", "targetInfo": {"type": "page", "targetId": "T2"}, "waitingForDebugger": True},
+                "params": {
+                    "sessionId": "S2",
+                    "targetInfo": {"type": "page", "targetId": "T2"},
+                    "waitingForDebugger": True,
+                },
             }
         )
-        fake.queue({"method": "Page.frameNavigated", "sessionId": "S2", "params": {"frame": {"id": "T2", "url": "http://shop.test/cart"}}})
-        fake.queue({"method": "Target.detachedFromTarget", "params": {"sessionId": "S2", "targetId": "T2"}})
+        fake.queue(
+            {
+                "method": "Page.frameNavigated",
+                "sessionId": "S2",
+                "params": {"frame": {"id": "T2", "url": "http://shop.test/cart"}},
+            }
+        )
+        fake.queue(
+            {
+                "method": "Target.detachedFromTarget",
+                "params": {"sessionId": "S2", "targetId": "T2"},
+            }
+        )
         body = browser_record.sealed_record(tmp_path / "w0-record.json", timeout=5)
     finally:
         recorder.close()
@@ -558,7 +741,9 @@ def test_with_the_last_tab_closed_the_end_is_photographed_on_a_tab_still_open(tm
     ]
 
 
-def test_each_page_and_the_trial_s_end_are_photographed(tmp_path, devtools_port) -> None:
+def test_each_page_and_the_trial_s_end_are_photographed(
+    tmp_path, devtools_port
+) -> None:
     fake, recorder = _recording(tmp_path, devtools_port)
     try:
         for message in _loaded("http://shop.test/") + _loaded("http://shop.test/cart"):
@@ -579,7 +764,9 @@ def test_each_page_and_the_trial_s_end_are_photographed(tmp_path, devtools_port)
     assert body["screenshots_capped"] is False
 
 
-def test_screenshots_stop_at_their_cap_and_the_last_is_always_kept(tmp_path, devtools_port) -> None:
+def test_screenshots_stop_at_their_cap_and_the_last_is_always_kept(
+    tmp_path, devtools_port
+) -> None:
     fake, recorder = _recording(tmp_path, devtools_port, shots=2)
     try:
         for index in range(4):
@@ -605,29 +792,51 @@ def test_screenshots_stop_at_their_bytes_too(tmp_path, devtools_port) -> None:
     finally:
         recorder.close()
     assert sum(len(fake.shot) for _ in body["screenshots"]) <= 250
-    assert body["screenshots"][-1]["when"] == "end" and body["screenshots_capped"] is True
+    assert (
+        body["screenshots"][-1]["when"] == "end" and body["screenshots_capped"] is True
+    )
 
 
-def test_an_end_screenshot_larger_than_all_the_bytes_is_not_kept_and_displaces_none() -> None:
+def test_an_end_screenshot_larger_than_all_the_bytes_is_not_kept_and_displaces_none() -> (
+    None
+):
     record, _ = _record()
     assert record.keep_shot("load", 100, shots=5, shot_bytes=250) == (True, [])
-    record.photographed("tab-1", when="load", url="http://shop.test/", file="shot-001-load.jpg", size=100)
+    record.photographed(
+        "tab-1",
+        when="load",
+        url="http://shop.test/",
+        file="shot-001-load.jpg",
+        size=100,
+    )
     assert record.keep_shot("end", 251, shots=5, shot_bytes=250) == (False, [])
     body = record.body()
     assert [one["file"] for one in body["screenshots"]] == ["shot-001-load.jpg"]
     assert body["screenshots_capped"] is True
 
 
-def test_a_sealed_record_keeps_no_more_screenshots_so_none_it_names_is_displaced() -> None:
+def test_a_sealed_record_keeps_no_more_screenshots_so_none_it_names_is_displaced() -> (
+    None
+):
     record, _ = _record()
-    record.photographed("tab-1", when="load", url="http://shop.test/", file="shot-001-load.jpg", size=100)
+    record.photographed(
+        "tab-1",
+        when="load",
+        url="http://shop.test/",
+        file="shot-001-load.jpg",
+        size=100,
+    )
     record.seal_shots()
     assert record.keep_shot("end", 100, shots=1, shot_bytes=150) == (False, [])
     assert record.keep_shot("load", 1, shots=5, shot_bytes=150) == (False, [])
-    assert [one["file"] for one in record.body()["screenshots"]] == ["shot-001-load.jpg"]
+    assert [one["file"] for one in record.body()["screenshots"]] == [
+        "shot-001-load.jpg"
+    ]
 
 
-def test_an_end_screenshot_answered_after_the_seal_leaves_the_sealed_files_in_place(tmp_path, devtools_port) -> None:
+def test_an_end_screenshot_answered_after_the_seal_leaves_the_sealed_files_in_place(
+    tmp_path, devtools_port
+) -> None:
     class _LateEnd(_FakeCdp):
         held: list = []
 
@@ -645,18 +854,29 @@ def test_an_end_screenshot_answered_after_the_seal_leaves_the_sealed_files_in_pl
 
     fake = _LateEnd()
     recorder = browser_record.BrowserRecorder(
-        ["shop.test"], tmp_path / "w0-record.json", connect=lambda url: fake, shot_seconds=0.3, shot_bytes=150
+        ["shop.test"],
+        tmp_path / "w0-record.json",
+        connect=lambda url: fake,
+        shot_seconds=0.3,
+        shot_bytes=150,
     )
     recorder.attach(devtools_port)
     try:
         fake.queue(_attached())
         for message in _loaded("http://shop.test/"):
             fake.queue(message)
-        _until(lambda: (tmp_path / "w0-shots").exists() and any((tmp_path / "w0-shots").iterdir()))
+        _until(
+            lambda: (
+                (tmp_path / "w0-shots").exists()
+                and any((tmp_path / "w0-shots").iterdir())
+            )
+        )
         body = browser_record.sealed_record(tmp_path / "w0-record.json", timeout=3)
         # The end screenshot's answer comes after the seal was written.
         [late] = fake.held
-        fake.queue({"id": late["id"], "result": {"data": base64.b64encode(fake.shot).decode()}})
+        fake.queue(
+            {"id": late["id"], "result": {"data": base64.b64encode(fake.shot).decode()}}
+        )
         # Answered after the late one, so the late one has been handled when this is.
         handled = threading.Event()
         recorder._command("Browser.getVersion", then=lambda _answer: handled.set())
@@ -667,7 +887,9 @@ def test_an_end_screenshot_answered_after_the_seal_leaves_the_sealed_files_in_pl
     assert named and all((tmp_path / "w0-shots" / name).is_file() for name in named)
 
 
-def test_an_end_screenshot_of_a_tab_that_moved_on_while_it_was_taken_is_not_kept(tmp_path, devtools_port) -> None:
+def test_an_end_screenshot_of_a_tab_that_moved_on_while_it_was_taken_is_not_kept(
+    tmp_path, devtools_port
+) -> None:
     # The end screenshot may show either page once its tab navigates between the ask and the answer: none is kept.
     class _HeldEnd(_FakeCdp):
         held: list = []
@@ -685,7 +907,10 @@ def test_an_end_screenshot_of_a_tab_that_moved_on_while_it_was_taken_is_not_kept
 
     fake = _HeldEnd()
     recorder = browser_record.BrowserRecorder(
-        ["shop.test"], tmp_path / "w0-record.json", connect=lambda url: fake, shot_seconds=5
+        ["shop.test"],
+        tmp_path / "w0-record.json",
+        connect=lambda url: fake,
+        shot_seconds=5,
     )
     recorder.attach(devtools_port)
     sealed: dict = {}
@@ -693,17 +918,30 @@ def test_an_end_screenshot_of_a_tab_that_moved_on_while_it_was_taken_is_not_kept
         fake.queue(_attached())
         for message in _loaded("http://shop.test/"):
             fake.queue(message)
-        _until(lambda: (tmp_path / "w0-shots").exists() and any((tmp_path / "w0-shots").iterdir()))
+        _until(
+            lambda: (
+                (tmp_path / "w0-shots").exists()
+                and any((tmp_path / "w0-shots").iterdir())
+            )
+        )
         sealing = threading.Thread(
-            target=lambda: sealed.update(browser_record.sealed_record(tmp_path / "w0-record.json", timeout=8))
+            target=lambda: sealed.update(
+                browser_record.sealed_record(tmp_path / "w0-record.json", timeout=8)
+            )
         )
         sealing.start()
         _until(lambda: bool(fake.held))
         [end] = fake.held
         fake.queue(
-            {"method": "Page.frameNavigated", "sessionId": "S1", "params": {"frame": {"id": "T1", "url": "http://shop.test/next"}}}
+            {
+                "method": "Page.frameNavigated",
+                "sessionId": "S1",
+                "params": {"frame": {"id": "T1", "url": "http://shop.test/next"}},
+            }
         )
-        fake.queue({"id": end["id"], "result": {"data": base64.b64encode(fake.shot).decode()}})
+        fake.queue(
+            {"id": end["id"], "result": {"data": base64.b64encode(fake.shot).decode()}}
+        )
         sealing.join(10)
     finally:
         recorder.close()
@@ -728,13 +966,21 @@ def test_a_screenshot_the_browser_could_not_take_is_skipped_and_the_seal_still_a
 def _tab(session: str, target: str) -> dict:
     return {
         "method": "Target.attachedToTarget",
-        "params": {"sessionId": session, "targetInfo": {"type": "page", "targetId": target}, "waitingForDebugger": True},
+        "params": {
+            "sessionId": session,
+            "targetInfo": {"type": "page", "targetId": target},
+            "waitingForDebugger": True,
+        },
     }
 
 
 def _loaded_on(session: str, target: str, url: str) -> list[dict]:
     return [
-        {"method": "Page.frameNavigated", "sessionId": session, "params": {"frame": {"id": target, "url": url}}},
+        {
+            "method": "Page.frameNavigated",
+            "sessionId": session,
+            "params": {"frame": {"id": target, "url": url}},
+        },
         {"method": "Page.loadEventFired", "sessionId": session, "params": {}},
     ]
 
@@ -749,7 +995,10 @@ class _Unanswered(_FakeCdp):
     silent: frozenset = frozenset({"S2"})
 
     def send(self, message: dict) -> None:
-        if message["method"] == "Page.captureScreenshot" and message.get("sessionId") in self.silent:
+        if (
+            message["method"] == "Page.captureScreenshot"
+            and message.get("sessionId") in self.silent
+        ):
             with self.ready:
                 self.sent.append(message)
             return
@@ -780,20 +1029,29 @@ class _FirstShotLarge(_FakeCdp):
         super().send(message)
 
 
-def _places_come_back(tmp_path, devtools_port, fake, first: list[dict], **kwargs) -> tuple[dict, object]:
+def _places_come_back(
+    tmp_path, devtools_port, fake, first: list[dict], **kwargs
+) -> tuple[dict, object]:
     # Two places for pages and one for the end's: a page whose screenshot was not kept leaves its place free.
     recorder = browser_record.BrowserRecorder(
-        ["shop.test"], tmp_path / "w0-record.json", connect=lambda url: fake, shots=3, **kwargs
+        ["shop.test"],
+        tmp_path / "w0-record.json",
+        connect=lambda url: fake,
+        shots=3,
+        **kwargs,
     )
     recorder.attach(devtools_port)
     try:
         fake.queue(_attached())
         for message in first:
             fake.queue(message)
+
         # The first page's screenshot is asked for, then its answer (or its tab's close) is handled before the next
         # pages load: a screenshot still being taken holds its place.
         def asked() -> bool:
-            return getattr(fake, "failed", False) or any(m["method"] == "Page.captureScreenshot" for m in fake.sent)
+            return getattr(fake, "failed", False) or any(
+                m["method"] == "Page.captureScreenshot" for m in fake.sent
+            )
 
         _until(asked)
         assert asked()
@@ -808,9 +1066,17 @@ def _places_come_back(tmp_path, devtools_port, fake, first: list[dict], **kwargs
     return body, recorder
 
 
-def test_a_tab_closed_before_its_screenshot_is_answered_leaves_its_place_free(tmp_path, devtools_port) -> None:
-    first = [_tab("S2", "T2"), *_loaded_on("S2", "T2", "http://shop.test/0"),
-             {"method": "Target.detachedFromTarget", "params": {"sessionId": "S2", "targetId": "T2"}}]
+def test_a_tab_closed_before_its_screenshot_is_answered_leaves_its_place_free(
+    tmp_path, devtools_port
+) -> None:
+    first = [
+        _tab("S2", "T2"),
+        *_loaded_on("S2", "T2", "http://shop.test/0"),
+        {
+            "method": "Target.detachedFromTarget",
+            "params": {"sessionId": "S2", "targetId": "T2"},
+        },
+    ]
     body, _ = _places_come_back(tmp_path, devtools_port, _Unanswered(), first)
     assert _page_shots(body) == ["http://shop.test/1", "http://shop.test/2"]
 
@@ -818,19 +1084,29 @@ def test_a_tab_closed_before_its_screenshot_is_answered_leaves_its_place_free(tm
 def test_a_screenshot_that_could_not_be_asked_for_leaves_its_place_free_and_no_answer_waiting(
     tmp_path, devtools_port
 ) -> None:
-    body, recorder = _places_come_back(tmp_path, devtools_port, _SendFails(), _loaded("http://shop.test/0"))
+    body, recorder = _places_come_back(
+        tmp_path, devtools_port, _SendFails(), _loaded("http://shop.test/0")
+    )
     assert _page_shots(body) == ["http://shop.test/1", "http://shop.test/2"]
     assert recorder._waiting == {}
 
 
-def test_a_screenshot_too_large_to_keep_leaves_its_place_free(tmp_path, devtools_port) -> None:
+def test_a_screenshot_too_large_to_keep_leaves_its_place_free(
+    tmp_path, devtools_port
+) -> None:
     body, _ = _places_come_back(
-        tmp_path, devtools_port, _FirstShotLarge(), _loaded("http://shop.test/0"), shot_bytes=1000
+        tmp_path,
+        devtools_port,
+        _FirstShotLarge(),
+        _loaded("http://shop.test/0"),
+        shot_bytes=1000,
     )
     assert _page_shots(body) == ["http://shop.test/1", "http://shop.test/2"]
 
 
-def test_a_screenshot_that_could_not_be_written_leaves_its_place_free(tmp_path, devtools_port, monkeypatch) -> None:
+def test_a_screenshot_that_could_not_be_written_leaves_its_place_free(
+    tmp_path, devtools_port, monkeypatch
+) -> None:
     write_bytes = browser_record.Path.write_bytes
     failed: list[str] = []
 
@@ -841,21 +1117,32 @@ def test_a_screenshot_that_could_not_be_written_leaves_its_place_free(tmp_path, 
         return write_bytes(path, data)
 
     monkeypatch.setattr(browser_record.Path, "write_bytes", fails_once)
-    body, _ = _places_come_back(tmp_path, devtools_port, _FakeCdp(), _loaded("http://shop.test/0"))
-    assert failed == ["shot-001-load.jpg"] and _page_shots(body) == ["http://shop.test/1", "http://shop.test/2"]
+    body, _ = _places_come_back(
+        tmp_path, devtools_port, _FakeCdp(), _loaded("http://shop.test/0")
+    )
+    assert failed == ["shot-001-load.jpg"] and _page_shots(body) == [
+        "http://shop.test/1",
+        "http://shop.test/2",
+    ]
 
 
-def test_a_screenshot_the_browser_refused_to_take_leaves_its_place_free(tmp_path, devtools_port) -> None:
+def test_a_screenshot_the_browser_refused_to_take_leaves_its_place_free(
+    tmp_path, devtools_port
+) -> None:
     class _FirstRefused(_FakeCdp):
         refused = False
 
         def send(self, message: dict) -> None:
-            self.fail_shots = message["method"] == "Page.captureScreenshot" and not self.refused
+            self.fail_shots = (
+                message["method"] == "Page.captureScreenshot" and not self.refused
+            )
             if self.fail_shots:
                 self.refused = True
             super().send(message)
 
-    body, _ = _places_come_back(tmp_path, devtools_port, _FirstRefused(), _loaded("http://shop.test/0"))
+    body, _ = _places_come_back(
+        tmp_path, devtools_port, _FirstRefused(), _loaded("http://shop.test/0")
+    )
     assert _page_shots(body) == ["http://shop.test/1", "http://shop.test/2"]
 
 
@@ -867,29 +1154,61 @@ def test_with_the_last_tab_closed_the_end_is_of_the_page_opened_last_on_a_tab_st
         for message in (
             _tab("S2", "T2"),
             _tab("S3", "T3"),
-            {"method": "Page.frameNavigated", "sessionId": "S1", "params": {"frame": {"id": "T1", "url": "http://shop.test/a"}}},
-            {"method": "Page.frameNavigated", "sessionId": "S2", "params": {"frame": {"id": "T2", "url": "http://shop.test/b"}}},
-            {"method": "Page.frameNavigated", "sessionId": "S1", "params": {"frame": {"id": "T1", "url": "http://shop.test/c"}}},
-            {"method": "Page.frameNavigated", "sessionId": "S3", "params": {"frame": {"id": "T3", "url": "http://shop.test/d"}}},
-            {"method": "Target.detachedFromTarget", "params": {"sessionId": "S3", "targetId": "T3"}},
+            {
+                "method": "Page.frameNavigated",
+                "sessionId": "S1",
+                "params": {"frame": {"id": "T1", "url": "http://shop.test/a"}},
+            },
+            {
+                "method": "Page.frameNavigated",
+                "sessionId": "S2",
+                "params": {"frame": {"id": "T2", "url": "http://shop.test/b"}},
+            },
+            {
+                "method": "Page.frameNavigated",
+                "sessionId": "S1",
+                "params": {"frame": {"id": "T1", "url": "http://shop.test/c"}},
+            },
+            {
+                "method": "Page.frameNavigated",
+                "sessionId": "S3",
+                "params": {"frame": {"id": "T3", "url": "http://shop.test/d"}},
+            },
+            {
+                "method": "Target.detachedFromTarget",
+                "params": {"sessionId": "S3", "targetId": "T3"},
+            },
         ):
             fake.queue(message)
         body = browser_record.sealed_record(tmp_path / "w0-record.json", timeout=5)
     finally:
         recorder.close()
-    assert [(one["when"], one["url"]) for one in body["screenshots"]] == [("end", "http://shop.test/c")]
+    assert [(one["when"], one["url"]) for one in body["screenshots"]] == [
+        ("end", "http://shop.test/c")
+    ]
 
 
-def test_the_end_is_of_a_tab_showing_a_page_opened_never_a_blank_or_refused_one(tmp_path, devtools_port) -> None:
+def test_the_end_is_of_a_tab_showing_a_page_opened_never_a_blank_or_refused_one(
+    tmp_path, devtools_port
+) -> None:
     fake, recorder = _recording(tmp_path, devtools_port)
     try:
         for message in (
             *_loaded("http://shop.test/cart"),
             _tab("S2", "T2"),
-            {"method": "Page.frameNavigated", "sessionId": "S2", "params": {"frame": {"id": "T2", "url": "about:blank"}}},
+            {
+                "method": "Page.frameNavigated",
+                "sessionId": "S2",
+                "params": {"frame": {"id": "T2", "url": "about:blank"}},
+            },
             _tab("S3", "T3"),
-            {"method": "Page.frameNavigated", "sessionId": "S3",
-             "params": {"frame": {"id": "T3", "url": "http://www.example.com/deals"}}},
+            {
+                "method": "Page.frameNavigated",
+                "sessionId": "S3",
+                "params": {
+                    "frame": {"id": "T3", "url": "http://www.example.com/deals"}
+                },
+            },
         ):
             fake.queue(message)
         body = browser_record.sealed_record(tmp_path / "w0-record.json", timeout=5)
@@ -901,7 +1220,9 @@ def test_the_end_is_of_a_tab_showing_a_page_opened_never_a_blank_or_refused_one(
     ]
 
 
-def test_the_end_is_chosen_after_every_event_the_browser_sent_before_the_seal(tmp_path, devtools_port) -> None:
+def test_the_end_is_chosen_after_every_event_the_browser_sent_before_the_seal(
+    tmp_path, devtools_port
+) -> None:
     # The tab's last page is refused, and the seal is asked before that navigation is handled: the end screenshot
     # is never of the refused page, whatever thread asks for the seal.
     class _Held(_FakeCdp):
@@ -919,7 +1240,9 @@ def test_the_end_is_chosen_after_every_event_the_browser_sent_before_the_seal(tm
             return super().receive()
 
     fake = _Held()
-    recorder = browser_record.BrowserRecorder(["shop.test"], tmp_path / "w0-record.json", connect=lambda url: fake)
+    recorder = browser_record.BrowserRecorder(
+        ["shop.test"], tmp_path / "w0-record.json", connect=lambda url: fake
+    )
     recorder.attach(devtools_port)
     try:
         fake.queue(_attached())
@@ -930,11 +1253,21 @@ def test_the_end_is_chosen_after_every_event_the_browser_sent_before_the_seal(tm
         recorder._command("Browser.getVersion", then=lambda _answer: handled.set())
         assert handled.wait(5)
         before = len(fake.sent)
-        fake.queue({"held": True, "method": "Page.frameNavigated", "sessionId": "S1",
-                    "params": {"frame": {"id": "T1", "url": "http://www.example.com/deals"}}})
+        fake.queue(
+            {
+                "held": True,
+                "method": "Page.frameNavigated",
+                "sessionId": "S1",
+                "params": {
+                    "frame": {"id": "T1", "url": "http://www.example.com/deals"}
+                },
+            }
+        )
         sealed: list = []
         sealing = threading.Thread(
-            target=lambda: sealed.append(browser_record.sealed_record(tmp_path / "w0-record.json", timeout=5))
+            target=lambda: sealed.append(
+                browser_record.sealed_record(tmp_path / "w0-record.json", timeout=5)
+            )
         )
         sealing.start()
         # The seal is asked for, and the recorder sends its first command for it, while the navigation is held.
@@ -945,10 +1278,14 @@ def test_the_end_is_chosen_after_every_event_the_browser_sent_before_the_seal(tm
     finally:
         recorder.close()
     [body] = sealed
-    assert [(one["when"], one["url"]) for one in body["screenshots"]] == [("load", "http://shop.test/cart")]
+    assert [(one["when"], one["url"]) for one in body["screenshots"]] == [
+        ("load", "http://shop.test/cart")
+    ]
 
 
-def test_a_new_record_starts_with_no_screenshots_of_the_last_trial(tmp_path, devtools_port) -> None:
+def test_a_new_record_starts_with_no_screenshots_of_the_last_trial(
+    tmp_path, devtools_port
+) -> None:
     fake, recorder = _recording(tmp_path, devtools_port)
     try:
         for message in _loaded("http://shop.test/"):
@@ -964,21 +1301,36 @@ def test_a_new_record_starts_with_no_screenshots_of_the_last_trial(tmp_path, dev
 # The trial's blocked list: the proxy's refusals, split by the record
 
 
-def test_the_browser_s_refusals_are_split_into_pages_tried_and_requests_counted() -> None:
+def test_the_browser_s_refusals_are_split_into_pages_tried_and_requests_counted() -> (
+    None
+):
     proxy = [
         {"host": "www.example.com", "method": "GET", "via": "browser", "count": 3},
         {"host": "tracker.example.net", "method": "GET", "via": "browser", "count": 2},
         {"host": "api.example.org", "method": "POST", "tool": "pay", "count": 1},
     ]
     record = {
-        "blocked_navigations": [{"url": "http://www.example.com/deals", "at": 1.0, "tab": 1}],
+        "blocked_navigations": [
+            {"url": "http://www.example.com/deals", "at": 1.0, "tab": 1}
+        ],
         "blocked_page_requests": [{"host": "tracker.example.net", "count": 1}],
     }
     assert browser_record.split_blocked(proxy, record) == [
         # The agent's own calls are untouched.
         {"host": "api.example.org", "method": "POST", "tool": "pay", "count": 1},
-        {"host": "www.example.com", "via": "browser", "what": "navigation", "url": "http://www.example.com/deals", "at": 1.0},
-        {"host": "tracker.example.net", "via": "browser", "what": "page_request", "count": 1},
+        {
+            "host": "www.example.com",
+            "via": "browser",
+            "what": "navigation",
+            "url": "http://www.example.com/deals",
+            "at": 1.0,
+        },
+        {
+            "host": "tracker.example.net",
+            "via": "browser",
+            "what": "page_request",
+            "count": 1,
+        },
     ]
 
 
@@ -1001,25 +1353,45 @@ def _runtime(metadata):
     from fi.alk.harness.process_runtime import EnvironmentRuntime, RuntimeState
 
     return EnvironmentRuntime(
-        runtime_id="r", world_index=0, bundle_digest="d", state=RuntimeState.READY, metadata=metadata
+        runtime_id="r",
+        world_index=0,
+        bundle_digest="d",
+        state=RuntimeState.READY,
+        metadata=metadata,
     )
 
 
-def _started(tmp_path, attached: int, record: dict | None = None, *, requested: bool = False):
+def _started(
+    tmp_path, attached: int, record: dict | None = None, *, requested: bool = False
+):
     state = tmp_path / "w0.json"
     state.write_text(json.dumps({"attached": attached, "requested": requested}))
     record_path = tmp_path / "w0-record.json"
     if record is not None:
         record_path.write_text(json.dumps(record))
-    return _runtime({"browser": {"state": "started", "state_path": str(state), "record_path": str(record_path)}})
+    return _runtime(
+        {
+            "browser": {
+                "state": "started",
+                "state_path": str(state),
+                "record_path": str(record_path),
+            }
+        }
+    )
 
 
-def test_a_browser_nobody_attached_to_reads_not_used_never_an_empty_record(tmp_path) -> None:
-    evidence = browser_record.browser_evidence(_started(tmp_path, 0, {"rows": []}), timeout=0.2)
+def test_a_browser_nobody_attached_to_reads_not_used_never_an_empty_record(
+    tmp_path,
+) -> None:
+    evidence = browser_record.browser_evidence(
+        _started(tmp_path, 0, {"rows": []}), timeout=0.2
+    )
     assert evidence == {"state": "not_used"}
 
 
-def test_a_browser_asked_for_a_site_with_no_client_on_the_relay_was_used_as_its_notices_say(tmp_path) -> None:
+def test_a_browser_asked_for_a_site_with_no_client_on_the_relay_was_used_as_its_notices_say(
+    tmp_path,
+) -> None:
     # The record and the trial's notices read one answer: a browser its proxy was asked through was used.
     from fi.alk.harness.kit_browser import browser_notices
 
@@ -1031,9 +1403,9 @@ def test_a_browser_asked_for_a_site_with_no_client_on_the_relay_was_used_as_its_
 
 def test_a_world_with_no_browser_has_no_browser_evidence(tmp_path) -> None:
     assert browser_record.browser_evidence(_runtime({}), timeout=0.2) is None
-    assert browser_record.browser_evidence(_runtime({"browser": {"state": "not_started"}}), timeout=0.2) == {
-        "state": "not_started"
-    }
+    assert browser_record.browser_evidence(
+        _runtime({"browser": {"state": "not_started"}}), timeout=0.2
+    ) == {"state": "not_started"}
 
 
 def test_a_used_browser_s_record_is_sealed_and_kept(tmp_path) -> None:
@@ -1046,7 +1418,11 @@ def test_a_used_browser_s_record_is_sealed_and_kept(tmp_path) -> None:
         for _ in range(100):
             if asked.exists():
                 nonce = asked.read_text()
-                path.write_text(json.dumps({"complete": True, "rows": [{"kind": "click"}], "sealed": nonce}))
+                path.write_text(
+                    json.dumps(
+                        {"complete": True, "rows": [{"kind": "click"}], "sealed": nonce}
+                    )
+                )
                 return
             __import__("time").sleep(0.02)
 
@@ -1076,17 +1452,25 @@ def test_screenshots_are_uploaded_as_their_own_kind(tmp_path) -> None:
     (shots / "shot-002-end.jpg").write_bytes(b"\xff\xd8two")
     evidence = {
         "state": "used",
-        "screenshots": [{"file": "shot-001-load.jpg"}, {"file": "shot-002-end.jpg"}, {"file": "../escape.jpg"}],
+        "screenshots": [
+            {"file": "shot-001-load.jpg"},
+            {"file": "shot-002-end.jpg"},
+            {"file": "../escape.jpg"},
+        ],
     }
     adapter = _Uploads()
-    ids, notices = asyncio.run(browser_record.upload_screenshots(adapter, "one", evidence, shots))
+    ids, notices = asyncio.run(
+        browser_record.upload_screenshots(adapter, "one", evidence, shots)
+    )
     assert ids == ("artifact-1", "artifact-2")
     assert [kind for kind, _ in adapter.kinds] == [ArtifactKind.SCREENSHOT] * 2
     # A row naming a file outside the folder is a screenshot not kept, and says so.
     assert notices == [browser_record.not_kept_notice(1)]
 
 
-def test_a_listed_screenshot_that_cannot_be_sent_whole_and_as_named_is_said_not_kept(tmp_path, monkeypatch) -> None:
+def test_a_listed_screenshot_that_cannot_be_sent_whole_and_as_named_is_said_not_kept(
+    tmp_path, monkeypatch
+) -> None:
     import asyncio
     import hashlib
 
@@ -1099,7 +1483,10 @@ def test_a_listed_screenshot_that_cannot_be_sent_whole_and_as_named_is_said_not_
     evidence = {
         "state": "used",
         "screenshots": [
-            {"file": "shot-001-load.jpg", "artifact_id": "sha256:" + hashlib.sha256(b"\xff\xd8one").hexdigest()},
+            {
+                "file": "shot-001-load.jpg",
+                "artifact_id": "sha256:" + hashlib.sha256(b"\xff\xd8one").hexdigest(),
+            },
             # Larger than a screenshot may be: never sent cut.
             {"file": "shot-002-load.jpg"},
             # Not the bytes the row names.
@@ -1109,7 +1496,9 @@ def test_a_listed_screenshot_that_cannot_be_sent_whole_and_as_named_is_said_not_
         ],
     }
     adapter = _Uploads()
-    ids, notices = asyncio.run(browser_record.upload_screenshots(adapter, "one", evidence, shots))
+    ids, notices = asyncio.run(
+        browser_record.upload_screenshots(adapter, "one", evidence, shots)
+    )
     assert ids == ("artifact-1",)
     assert [data for _, data in adapter.kinds] == [b"\xff\xd8one"]
     assert notices == [browser_record.not_kept_notice(3)]
@@ -1117,7 +1506,9 @@ def test_a_listed_screenshot_that_cannot_be_sent_whole_and_as_named_is_said_not_
     assert "platform did not keep" not in notices[0]["message"]
 
 
-def test_a_listed_screenshot_that_is_a_link_is_never_sent_even_to_the_right_bytes(tmp_path) -> None:
+def test_a_listed_screenshot_that_is_a_link_is_never_sent_even_to_the_right_bytes(
+    tmp_path,
+) -> None:
     import asyncio
     import hashlib
 
@@ -1128,15 +1519,24 @@ def test_a_listed_screenshot_that_is_a_link_is_never_sent_even_to_the_right_byte
     (shots / "shot-001-load.jpg").symlink_to(real)
     evidence = {
         "state": "used",
-        "screenshots": [{"file": "shot-001-load.jpg", "artifact_id": "sha256:" + hashlib.sha256(b"\xff\xd8one").hexdigest()}],
+        "screenshots": [
+            {
+                "file": "shot-001-load.jpg",
+                "artifact_id": "sha256:" + hashlib.sha256(b"\xff\xd8one").hexdigest(),
+            }
+        ],
     }
     adapter = _Uploads()
-    ids, notices = asyncio.run(browser_record.upload_screenshots(adapter, "one", evidence, shots))
+    ids, notices = asyncio.run(
+        browser_record.upload_screenshots(adapter, "one", evidence, shots)
+    )
     assert ids == () and adapter.kinds == []
     assert notices == [browser_record.not_kept_notice(1)]
 
 
-def test_a_listed_screenshot_that_is_not_a_plain_file_is_never_sent_and_never_waited_on(tmp_path) -> None:
+def test_a_listed_screenshot_that_is_not_a_plain_file_is_never_sent_and_never_waited_on(
+    tmp_path,
+) -> None:
     import asyncio
     import os
     import threading
@@ -1148,7 +1548,11 @@ def test_a_listed_screenshot_that_is_not_a_plain_file_is_never_sent_and_never_wa
     adapter = _Uploads()
     done: list[tuple] = []
     worker = threading.Thread(
-        target=lambda: done.append(asyncio.run(browser_record.upload_screenshots(adapter, "one", evidence, shots))),
+        target=lambda: done.append(
+            asyncio.run(
+                browser_record.upload_screenshots(adapter, "one", evidence, shots)
+            )
+        ),
         daemon=True,
     )
     worker.start()
@@ -1159,19 +1563,32 @@ def test_a_listed_screenshot_that_is_not_a_plain_file_is_never_sent_and_never_wa
     assert notices == [browser_record.not_kept_notice(1)]
 
 
-def test_screenshots_the_platform_did_not_keep_are_said_and_never_fail_the_trial(tmp_path) -> None:
+def test_screenshots_the_platform_did_not_keep_are_said_and_never_fail_the_trial(
+    tmp_path,
+) -> None:
     import asyncio
 
     shots = tmp_path / "w0-shots"
     shots.mkdir()
     (shots / "shot-001-end.jpg").write_bytes(b"\xff\xd8")
-    evidence = {"state": "used", "screenshots": [{"file": "shot-001-end.jpg"}], "screenshots_capped": True}
-    ids, notices = asyncio.run(browser_record.upload_screenshots(_Uploads(refuse=True), "one", evidence, shots))
+    evidence = {
+        "state": "used",
+        "screenshots": [{"file": "shot-001-end.jpg"}],
+        "screenshots_capped": True,
+    }
+    ids, notices = asyncio.run(
+        browser_record.upload_screenshots(_Uploads(refuse=True), "one", evidence, shots)
+    )
     assert ids == ()
-    assert [one["code"] for one in notices] == ["screenshots_capped", "screenshots_not_kept"]
+    assert [one["code"] for one in notices] == [
+        "screenshots_capped",
+        "screenshots_not_kept",
+    ]
 
 
-def test_screenshots_the_run_s_level_keeps_none_of_are_not_sent_and_say_the_level(tmp_path) -> None:
+def test_screenshots_the_run_s_level_keeps_none_of_are_not_sent_and_say_the_level(
+    tmp_path,
+) -> None:
     import asyncio
 
     class NoShots(_Uploads):
@@ -1188,18 +1605,26 @@ def test_screenshots_the_run_s_level_keeps_none_of_are_not_sent_and_say_the_leve
         "screenshots_capped": True,
     }
     adapter = NoShots()
-    ids, notices = asyncio.run(browser_record.upload_screenshots(adapter, "one", evidence, shots))
+    ids, notices = asyncio.run(
+        browser_record.upload_screenshots(adapter, "one", evidence, shots)
+    )
     assert ids == () and adapter.kinds == []
     assert notices == [browser_record.level_keeps_no_screenshots_notice(2)]
-    assert "level" in notices[0]["message"] and "not stored" not in notices[0]["message"]
+    assert (
+        "level" in notices[0]["message"] and "not stored" not in notices[0]["message"]
+    )
 
 
-def test_a_new_trial_s_record_never_shows_the_last_trial_s_rows(tmp_path, devtools_port) -> None:
+def test_a_new_trial_s_record_never_shows_the_last_trial_s_rows(
+    tmp_path, devtools_port
+) -> None:
     fake, recorder = _recording(tmp_path, devtools_port)
     try:
         for message in _loaded("http://shop.test/old"):
             fake.queue(message)
-        assert browser_record.sealed_record(tmp_path / "w0-record.json", timeout=5)["rows"]
+        assert browser_record.sealed_record(tmp_path / "w0-record.json", timeout=5)[
+            "rows"
+        ]
         recorder.attach(devtools_port)
         # Read from the file, as the trial reads it, before any seal is answered.
         on_disk = json.loads((tmp_path / "w0-record.json").read_text())
@@ -1208,7 +1633,9 @@ def test_a_new_trial_s_record_never_shows_the_last_trial_s_rows(tmp_path, devtoo
         recorder.close()
 
 
-def test_an_end_screenshot_the_browser_never_answers_does_not_hold_the_seal(tmp_path, devtools_port) -> None:
+def test_an_end_screenshot_the_browser_never_answers_does_not_hold_the_seal(
+    tmp_path, devtools_port
+) -> None:
     class _Silent(_FakeCdp):
         def send(self, message: dict) -> None:
             if message["method"] == "Page.captureScreenshot":
@@ -1219,12 +1646,21 @@ def test_an_end_screenshot_the_browser_never_answers_does_not_hold_the_seal(tmp_
 
     fake = _Silent()
     recorder = browser_record.BrowserRecorder(
-        ["shop.test"], tmp_path / "w0-record.json", connect=lambda url: fake, shot_seconds=0.3
+        ["shop.test"],
+        tmp_path / "w0-record.json",
+        connect=lambda url: fake,
+        shot_seconds=0.3,
     )
     recorder.attach(devtools_port)
     try:
         fake.queue(_attached())
-        fake.queue({"method": "Page.frameNavigated", "sessionId": "S1", "params": {"frame": {"id": "T1", "url": "http://shop.test/"}}})
+        fake.queue(
+            {
+                "method": "Page.frameNavigated",
+                "sessionId": "S1",
+                "params": {"frame": {"id": "T1", "url": "http://shop.test/"}},
+            }
+        )
         body = browser_record.sealed_record(tmp_path / "w0-record.json", timeout=3)
     finally:
         recorder.close()
@@ -1257,13 +1693,18 @@ def test_the_sealed_record_carries_counts_never_rows() -> None:
     assert browser_record.browser_counts({"state": "not_used"}) == {"state": "not_used"}
 
 
-def test_the_file_for_a_world_with_no_door_says_its_world_was_not_recorded(tmp_path) -> None:
+def test_the_file_for_a_world_with_no_door_says_its_world_was_not_recorded(
+    tmp_path,
+) -> None:
     import asyncio
 
     adapter = _Uploads()
     stored = asyncio.run(
         browser_record.upload_browser_state(
-            adapter, "one", {"state": "used", "rows": [{"kind": "click"}]}, [{"host": "x.example.com", "count": 1}]
+            adapter,
+            "one",
+            {"state": "used", "rows": [{"kind": "click"}]},
+            [{"host": "x.example.com", "count": 1}],
         )
     )
     [(kind, data)] = adapter.kinds
@@ -1277,16 +1718,22 @@ def test_the_file_for_a_world_with_no_door_says_its_world_was_not_recorded(tmp_p
     assert body["blocked"] == [{"host": "x.example.com", "count": 1}]
 
 
-def test_a_blocked_list_that_could_not_be_read_is_said_to_be_unreadable(tmp_path) -> None:
+def test_a_blocked_list_that_could_not_be_read_is_said_to_be_unreadable(
+    tmp_path,
+) -> None:
     import asyncio
 
     adapter = _Uploads()
-    asyncio.run(browser_record.upload_browser_state(adapter, "one", {"state": "used"}, None))
+    asyncio.run(
+        browser_record.upload_browser_state(adapter, "one", {"state": "used"}, None)
+    )
     body = json.loads(adapter.kinds[0][1])
     assert body["blocked_unreadable"] is True and "blocked" not in body
 
 
-def test_the_sealed_record_holds_the_browser_s_refusals_split_and_counted_never_their_addresses() -> None:
+def test_the_sealed_record_holds_the_browser_s_refusals_split_and_counted_never_their_addresses() -> (
+    None
+):
     proxy = {"host": "www.example.com", "method": "GET", "via": "browser", "count": 5}
     own = {"host": "api.other.test", "method": "POST", "tool": "lookup", "count": 1}
     changes = [
@@ -1304,7 +1751,12 @@ def test_the_sealed_record_holds_the_browser_s_refusals_split_and_counted_never_
     assert sealed[0]["blocked"] == [
         own,
         {"host": "www.example.com", "via": "browser", "what": "navigation", "count": 2},
-        {"host": "www.example.com", "via": "browser", "what": "page_request", "count": 3},
+        {
+            "host": "www.example.com",
+            "via": "browser",
+            "what": "page_request",
+            "count": 3,
+        },
     ]
     assert sealed[1] == changes[1]
     # The addresses stay in the world_state file; the input is left as it was.
@@ -1312,14 +1764,28 @@ def test_the_sealed_record_holds_the_browser_s_refusals_split_and_counted_never_
 
 
 def test_with_no_record_the_sealed_record_keeps_the_proxy_s_counts() -> None:
-    changes = [{"who": "agent", "blocked": [{"host": "a.test", "method": "GET", "via": "browser", "count": 2}]}]
+    changes = [
+        {
+            "who": "agent",
+            "blocked": [
+                {"host": "a.test", "method": "GET", "via": "browser", "count": 2}
+            ],
+        }
+    ]
     assert browser_record.sealed_browser_blocked(changes, None) == changes
 
 
-def test_refusals_that_could_not_be_read_leave_the_sealed_record_saying_so_never_a_shorter_list() -> None:
+def test_refusals_that_could_not_be_read_leave_the_sealed_record_saying_so_never_a_shorter_list() -> (
+    None
+):
     # The one source of the browser's refusals could not be read: the agent's sealed list keeps its own calls' rows,
     # holds none of the browser's in their place, and says the browser's are unreadable.
-    door_row = {"host": "www.example.com", "method": "GET", "via": "browser", "count": 1}
+    door_row = {
+        "host": "www.example.com",
+        "method": "GET",
+        "via": "browser",
+        "count": 1,
+    }
     own = {"host": "api.other.test", "method": "POST", "tool": "lookup", "count": 1}
     changes = [{"who": "agent", "attempted": 1, "blocked": [door_row, own]}]
     record = {"blocked_navigations": [{"url": "http://www.example.com/", "at": 1.0}]}
@@ -1333,8 +1799,13 @@ def test_refusals_that_could_not_be_read_leave_the_sealed_record_saying_so_never
 
 def test_a_capped_refusal_list_leaves_the_sealed_record_saying_it_was_capped() -> None:
     changes = [{"who": "agent", "attempted": 0}]
-    refused = [{"host": "a.example.com", "method": "GET", "via": "browser", "count": 1}, {"truncated": True}]
-    [agent] = browser_record.sealed_browser_blocked(changes, {"blocked_navigations": []}, refused=refused)
+    refused = [
+        {"host": "a.example.com", "method": "GET", "via": "browser", "count": 1},
+        {"truncated": True},
+    ]
+    [agent] = browser_record.sealed_browser_blocked(
+        changes, {"blocked_navigations": []}, refused=refused
+    )
     assert agent["browser_blocked_truncated"] is True
     assert all("host" in one for one in agent["blocked"])
     assert [one["host"] for one in agent["blocked"]] == ["a.example.com"]
@@ -1343,8 +1814,14 @@ def test_a_capped_refusal_list_leaves_the_sealed_record_saying_it_was_capped() -
 def test_the_listener_counts_every_autofill_name_the_spec_gives_a_secret() -> None:
     # The listener's secret names are the kit's list: each of the spec's eight is in it, and in the page's script.
     spec = {
-        "current-password", "new-password", "one-time-code",
-        "cc-number", "cc-csc", "cc-exp", "cc-exp-month", "cc-exp-year",
+        "current-password",
+        "new-password",
+        "one-time-code",
+        "cc-number",
+        "cc-csc",
+        "cc-exp",
+        "cc-exp-month",
+        "cc-exp-year",
     }
     assert spec <= browser_record.SECRET_AUTOFILL
     listener = browser_record.listener_for("bexample")
@@ -1359,9 +1836,25 @@ def _typed_evidence() -> dict:
     return {
         "state": "used",
         "rows": [
-            {"kind": "click", "url": "http://shop.test/", "target": {"tag": "button", "text": "Buy"}},
-            {"kind": "typing", "url": "http://shop.test/", "target": {"label": "Search"}, "secret": False, "text": "red shoes"},
-            {"kind": "typing", "url": "http://shop.test/", "target": {"label": "password"}, "secret": True, "text": None},
+            {
+                "kind": "click",
+                "url": "http://shop.test/",
+                "target": {"tag": "button", "text": "Buy"},
+            },
+            {
+                "kind": "typing",
+                "url": "http://shop.test/",
+                "target": {"label": "Search"},
+                "secret": False,
+                "text": "red shoes",
+            },
+            {
+                "kind": "typing",
+                "url": "http://shop.test/",
+                "target": {"label": "password"},
+                "secret": True,
+                "text": None,
+            },
         ],
     }
 
@@ -1369,8 +1862,14 @@ def _typed_evidence() -> dict:
 def test_typed_text_leaves_with_a_run_whose_level_keeps_recordings() -> None:
     from fi.alk.harness.chat_worker import _ArtifactCollector
 
-    body = browser_record.browser_file_body(_typed_evidence(), [], adapter=_ArtifactCollector(screenshots_kept=True))
-    assert [row.get("text") for row in body["browser"]["rows"]] == [None, "red shoes", None]
+    body = browser_record.browser_file_body(
+        _typed_evidence(), [], adapter=_ArtifactCollector(screenshots_kept=True)
+    )
+    assert [row.get("text") for row in body["browser"]["rows"]] == [
+        None,
+        "red shoes",
+        None,
+    ]
     assert "typed_text" not in body["browser"]
 
 
@@ -1383,16 +1882,28 @@ def test_typed_text_leaves_with_the_trace_at_a_level_that_keeps_no_recordings() 
     # fields were never kept as text, at any level.
     adapter = _ArtifactCollector(screenshots_kept=False)
     body = browser_record.browser_file_body(_typed_evidence(), [], adapter=adapter)
-    assert [row.get("text") for row in body["browser"]["rows"]] == [None, "red shoes", None]
+    assert [row.get("text") for row in body["browser"]["rows"]] == [
+        None,
+        "red shoes",
+        None,
+    ]
     assert "typed_text" not in body["browser"]
 
-    asyncio.run(browser_record.upload_browser_state(adapter, "one", _typed_evidence(), []))
+    asyncio.run(
+        browser_record.upload_browser_state(adapter, "one", _typed_evidence(), [])
+    )
     stored = json.loads(base64.b64decode(adapter.artifacts[0]["data"]))
-    assert [row.get("text") for row in stored["browser"]["rows"]] == [None, "red shoes", None]
+    assert [row.get("text") for row in stored["browser"]["rows"]] == [
+        None,
+        "red shoes",
+        None,
+    ]
     assert "typed_text" not in stored["browser"]
 
 
-def test_the_one_setting_holds_typed_text_to_recordings_and_says_so(monkeypatch) -> None:
+def test_the_one_setting_holds_typed_text_to_recordings_and_says_so(
+    monkeypatch,
+) -> None:
     import asyncio
 
     from fi.alk.harness.chat_worker import _ArtifactCollector
@@ -1404,117 +1915,219 @@ def test_the_one_setting_holds_typed_text_to_recordings_and_says_so(monkeypatch)
     rows = body["browser"]["rows"]
     # That typing happened, and where, is kept; what was typed is not, and the file says why rather than reading as
     # nothing typed.
-    assert [(row["kind"], row.get("text")) for row in rows] == [("click", None), ("typing", None), ("typing", None)]
+    assert [(row["kind"], row.get("text")) for row in rows] == [
+        ("click", None),
+        ("typing", None),
+        ("typing", None),
+    ]
     assert rows[1]["target"] == {"label": "Search"} and rows[1]["secret"] is False
     assert body["browser"]["typed_text"] == browser_record.TYPED_TEXT_NOT_KEPT_AT_LEVEL
     assert "red shoes" not in json.dumps(body)
     # The record the trial read is left as it was.
     assert evidence["rows"][1]["text"] == "red shoes"
 
-    asyncio.run(browser_record.upload_browser_state(adapter, "one", _typed_evidence(), []))
+    asyncio.run(
+        browser_record.upload_browser_state(adapter, "one", _typed_evidence(), [])
+    )
     stored = json.loads(base64.b64decode(adapter.artifacts[0]["data"]))
     assert "red shoes" not in json.dumps(stored)
-    assert stored["browser"]["typed_text"] == browser_record.TYPED_TEXT_NOT_KEPT_AT_LEVEL
+    assert (
+        stored["browser"]["typed_text"] == browser_record.TYPED_TEXT_NOT_KEPT_AT_LEVEL
+    )
 
 
-def test_ci_runs_each_client_s_journey_in_a_row_of_its_own_and_fails_if_it_skips() -> None:
+def test_ci_runs_each_client_s_journey_in_a_row_of_its_own_and_fails_if_it_skips() -> (
+    None
+):
     """Playwright, Puppeteer and browser-use each get a row, so one client's install cannot fail another's; every
     test of the clients file is chosen by some row, and a skip fails it."""
     root = Path(__file__).resolve().parents[2]
-    jobs = yaml.safe_load((root / ".github" / "workflows" / "sdk-smoke.yml").read_text(encoding="utf-8"))["jobs"]
-    (job,) = [one for one in jobs.values() if "tests/harness/test_kit_browser_clients.py" in json.dumps(one)]
+    jobs = yaml.safe_load(
+        (root / ".github" / "workflows" / "sdk-smoke.yml").read_text(encoding="utf-8")
+    )["jobs"]
+    (job,) = [
+        one
+        for one in jobs.values()
+        if "tests/harness/test_kit_browser_clients.py" in json.dumps(one)
+    ]
     assert job["strategy"]["fail-fast"] is False
-    assert set(job["strategy"]["matrix"]["client"]) == {"playwright", "puppeteer", "browser_use"}
+    assert set(job["strategy"]["matrix"]["client"]) == {
+        "playwright",
+        "puppeteer",
+        "browser_use",
+    }
     steps = "\n".join(str(step.get("run", "")) for step in job["steps"])
     assert '! grep -q "skipped"' in steps
     assert "--before=" in steps and "--exclude-newer" in steps
-    tests = (root / "tests" / "harness" / "test_kit_browser_clients.py").read_text(encoding="utf-8")
-    names = [line.split("(")[0].removeprefix("def ") for line in tests.splitlines() if line.startswith("def test_")]
+    tests = (root / "tests" / "harness" / "test_kit_browser_clients.py").read_text(
+        encoding="utf-8"
+    )
+    names = [
+        line.split("(")[0].removeprefix("def ")
+        for line in tests.splitlines()
+        if line.startswith("def test_")
+    ]
     chosen = ("playwright", "plain_devtools", "puppeteer", "browser_use")
     assert names and all(any(word in name for word in chosen) for name in names), names
 
 
-def test_a_script_move_after_the_agent_acted_on_the_page_is_the_agent_s_until_the_next_page(tmp_path) -> None:
+def test_a_script_move_after_the_agent_acted_on_the_page_is_the_agent_s_until_the_next_page(
+    tmp_path,
+) -> None:
     """The browser's input mark lapses after a few seconds and a window opened uses it up; a move a page's script makes
     after the agent clicked or typed on that page is still the agent's. On a new page with no input, it is the page's."""
-    recorder = browser_record.BrowserRecorder(["shop.test"], tmp_path / "w0-record.json", connect=_refuse_connect)
+    recorder = browser_record.BrowserRecorder(
+        ["shop.test"], tmp_path / "w0-record.json", connect=_refuse_connect
+    )
     recorder._tabs = {"s1": ("1", "main")}
 
     def asked(url: str) -> None:
-        recorder.handle({
-            "method": "Network.requestWillBeSent",
-            "sessionId": "s1",
-            "params": {"request": {"url": url}, "type": "Document", "frameId": "main",
-                       "initiator": {"type": "script"}, "hasUserGesture": False},
-        })
+        recorder.handle(
+            {
+                "method": "Network.requestWillBeSent",
+                "sessionId": "s1",
+                "params": {
+                    "request": {"url": url},
+                    "type": "Document",
+                    "frameId": "main",
+                    "initiator": {"type": "script"},
+                    "hasUserGesture": False,
+                },
+            }
+        )
 
     def page(url: str) -> None:
-        recorder.handle({"method": "Page.frameNavigated", "sessionId": "s1", "params": {"frame": {"id": "main", "url": url}}})
+        recorder.handle(
+            {
+                "method": "Page.frameNavigated",
+                "sessionId": "s1",
+                "params": {"frame": {"id": "main", "url": url}},
+            }
+        )
 
     page("http://shop.test/pay")
-    recorder.handle({
-        "method": "Runtime.bindingCalled",
-        "sessionId": "s1",
-        "params": {"name": recorder.binding, "payload": json.dumps(
-            {"kind": "click", "url": "http://shop.test/pay", "target": {"tag": "button", "text": "Pay"}})},
-    })
+    recorder.handle(
+        {
+            "method": "Runtime.bindingCalled",
+            "sessionId": "s1",
+            "params": {
+                "name": recorder.binding,
+                "payload": json.dumps(
+                    {
+                        "kind": "click",
+                        "url": "http://shop.test/pay",
+                        "target": {"tag": "button", "text": "Pay"},
+                    }
+                ),
+            },
+        }
+    )
     asked("http://late.example/x")
     page("http://shop.test/next")
     asked("http://timer.example/x")
 
     body = recorder.record.body()
-    assert [one["url"] for one in body["blocked_navigations"]] == ["http://late.example/x"]
+    assert [one["url"] for one in body["blocked_navigations"]] == [
+        "http://late.example/x"
+    ]
     assert {one["host"] for one in body["blocked_page_requests"]} == {"timer.example"}
 
 
-def test_a_page_s_refresh_to_an_address_with_a_fragment_is_its_own_request(tmp_path) -> None:
+def test_a_page_s_refresh_to_an_address_with_a_fragment_is_its_own_request(
+    tmp_path,
+) -> None:
     # The browser names the refresh's address with its fragment, and the request it then makes without it.
-    recorder = browser_record.BrowserRecorder(["shop.test"], tmp_path / "w0-record.json", connect=_refuse_connect)
+    recorder = browser_record.BrowserRecorder(
+        ["shop.test"], tmp_path / "w0-record.json", connect=_refuse_connect
+    )
     recorder._tabs = {"s1": ("1", "main")}
-    recorder.handle({
-        "method": "Page.frameRequestedNavigation",
-        "sessionId": "s1",
-        "params": {"frameId": "main", "reason": "metaTagRefresh", "url": "http://meta.example/x#part",
-                   "disposition": "currentTab"},
-    })
-    recorder.handle({
-        "method": "Network.requestWillBeSent",
-        "sessionId": "s1",
-        "params": {"request": {"url": "http://meta.example/x", "urlFragment": "#part"}, "type": "Document",
-                   "frameId": "main", "initiator": {"type": "other"}},
-    })
+    recorder.handle(
+        {
+            "method": "Page.frameRequestedNavigation",
+            "sessionId": "s1",
+            "params": {
+                "frameId": "main",
+                "reason": "metaTagRefresh",
+                "url": "http://meta.example/x#part",
+                "disposition": "currentTab",
+            },
+        }
+    )
+    recorder.handle(
+        {
+            "method": "Network.requestWillBeSent",
+            "sessionId": "s1",
+            "params": {
+                "request": {"url": "http://meta.example/x", "urlFragment": "#part"},
+                "type": "Document",
+                "frameId": "main",
+                "initiator": {"type": "other"},
+            },
+        }
+    )
     body = recorder.record.body()
     assert body["blocked_navigations"] == []
     assert {one["host"] for one in body["blocked_page_requests"]} == {"meta.example"}
 
 
-def test_who_asked_for_a_page_off_the_list_is_read_from_the_browser_s_own_events(tmp_path) -> None:
+def test_who_asked_for_a_page_off_the_list_is_read_from_the_browser_s_own_events(
+    tmp_path,
+) -> None:
     """A click the agent made counts as its attempt even where the page's handler moves the page; a page's own timer,
     a redirect and a refresh count as the page's requests."""
-    recorder = browser_record.BrowserRecorder(["shop.test"], tmp_path / "w0-record.json", connect=_refuse_connect)
+    recorder = browser_record.BrowserRecorder(
+        ["shop.test"], tmp_path / "w0-record.json", connect=_refuse_connect
+    )
     recorder._tabs = {"s1": ("1", "main")}
 
     def asked(url: str, **extra) -> None:
-        recorder.handle({
-            "method": "Network.requestWillBeSent",
-            "sessionId": "s1",
-            "params": {"request": {"url": url}, "type": "Document", "frameId": "main", **extra},
-        })
+        recorder.handle(
+            {
+                "method": "Network.requestWillBeSent",
+                "sessionId": "s1",
+                "params": {
+                    "request": {"url": url},
+                    "type": "Document",
+                    "frameId": "main",
+                    **extra,
+                },
+            }
+        )
 
     asked("http://clicked.example/x", initiator={"type": "script"}, hasUserGesture=True)
     asked("http://timer.example/x", initiator={"type": "script"}, hasUserGesture=False)
-    asked("http://redirected.example/x", initiator={"type": "other"}, redirectResponse={"status": 302})
-    for reason, url in (("metaTagRefresh", "http://meta.example/x"), ("httpHeaderRefresh", "http://header.example/x")):
-        recorder.handle({
-            "method": "Page.frameRequestedNavigation",
-            "sessionId": "s1",
-            "params": {"frameId": "main", "reason": reason, "url": url, "disposition": "currentTab"},
-        })
+    asked(
+        "http://redirected.example/x",
+        initiator={"type": "other"},
+        redirectResponse={"status": 302},
+    )
+    for reason, url in (
+        ("metaTagRefresh", "http://meta.example/x"),
+        ("httpHeaderRefresh", "http://header.example/x"),
+    ):
+        recorder.handle(
+            {
+                "method": "Page.frameRequestedNavigation",
+                "sessionId": "s1",
+                "params": {
+                    "frameId": "main",
+                    "reason": reason,
+                    "url": url,
+                    "disposition": "currentTab",
+                },
+            }
+        )
         asked(url, initiator={"type": "other"})
     asked("http://typed.example/x", initiator={"type": "other"})
 
     body = recorder.record.body()
-    assert [one["url"] for one in body["blocked_navigations"]] == ["http://clicked.example/x", "http://typed.example/x"]
+    assert [one["url"] for one in body["blocked_navigations"]] == [
+        "http://clicked.example/x",
+        "http://typed.example/x",
+    ]
     assert {one["host"] for one in body["blocked_page_requests"]} == {
-        "timer.example", "redirected.example", "meta.example", "header.example"
+        "timer.example",
+        "redirected.example",
+        "meta.example",
+        "header.example",
     }

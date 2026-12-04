@@ -340,7 +340,9 @@ def test_each_trial_of_a_run_starts_from_the_seed_and_its_setup_s_key_never_bloc
             connection.execute(f'DROP DATABASE IF EXISTS "{template}"')
 
 
-def test_a_browser_world_s_end_state_holds_its_record_and_its_refusals_split_never_as_calls(monkeypatch):
+def test_a_browser_world_s_end_state_holds_its_record_and_its_refusals_split_never_as_calls(
+    monkeypatch,
+):
     import asyncio
     import json
 
@@ -348,7 +350,12 @@ def test_a_browser_world_s_end_state_holds_its_record_and_its_refusals_split_nev
     from fi.alk.harness.browser_record import browser_file_body, trial_blocked
     from fi.alk.harness.call_runner import trial_state_changes, upload_end_state
 
-    taken = iter([from_rows(_orders({"id": 1, "status": "paid"})), from_rows(_orders({"id": 1, "status": "paid"}))])
+    taken = iter(
+        [
+            from_rows(_orders({"id": 1, "status": "paid"})),
+            from_rows(_orders({"id": 1, "status": "paid"})),
+        ]
+    )
     monkeypatch.setattr(ws, "snapshot", lambda dsn, **_: next(taken))
     records = TrialRecords()
     records.start("w0", "dsn")
@@ -361,7 +368,9 @@ def test_a_browser_world_s_end_state_holds_its_record_and_its_refusals_split_nev
             return "art-1"
 
     refused = {
-        "outcome": "refused", "refusal_code": "egress_blocked", "actor_id": "agent",
+        "outcome": "refused",
+        "refusal_code": "egress_blocked",
+        "actor_id": "agent",
         "arguments": {"host": "www.example.com", "method": "GET", "via": "browser"},
     }
     log = [refused, dict(refused)]
@@ -374,7 +383,11 @@ def test_a_browser_world_s_end_state_holds_its_record_and_its_refusals_split_nev
     adapter = _Adapter()
     asyncio.run(
         upload_end_state(
-            adapter, "k1", sealed, log, browser=browser_file_body(browser, trial_blocked(log), adapter=adapter)
+            adapter,
+            "k1",
+            sealed,
+            log,
+            browser=browser_file_body(browser, trial_blocked(log), adapter=adapter),
         )
     )
     [body] = uploads
@@ -383,6 +396,12 @@ def test_a_browser_world_s_end_state_holds_its_record_and_its_refusals_split_nev
     assert (agent["attempted"], agent["committed"]) == (0, 0)
     assert body["browser"]["rows"] == browser["rows"]
     assert body["blocked"] == [
-        {"host": "www.example.com", "via": "browser", "what": "navigation", "url": "http://www.example.com/deals", "at": 1.0}
+        {
+            "host": "www.example.com",
+            "via": "browser",
+            "what": "navigation",
+            "url": "http://www.example.com/deals",
+            "at": 1.0,
+        }
     ]
     assert body["tables"]["orders"] == [{"id": 1, "status": "paid"}]

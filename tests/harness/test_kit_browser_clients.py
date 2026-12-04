@@ -24,7 +24,9 @@ from fi.alk.harness.world_door import MemoryLog
 
 from test_kit_browser_chromium import BINARY, _launch, _run, _stop, site  # noqa: F401 - site is a fixture
 
-pytestmark = pytest.mark.skipif(BINARY is None, reason="no Chromium: set ALK_CHROMIUM or put alk-chromium on PATH")
+pytestmark = pytest.mark.skipif(
+    BINARY is None, reason="no Chromium: set ALK_CHROMIUM or put alk-chromium on PATH"
+)
 
 DRIVERS = Path(__file__).resolve().parent / "fixtures" / "kit_browser_clients"
 JOURNEY = "http://shop.test/journey"
@@ -66,14 +68,26 @@ def _the_journey_is_in_the_sealed_record(kit) -> None:
     rows = sealed["rows"]
     pages = {row["url"] for row in rows if row["kind"] == "navigation"}
     assert {JOURNEY, "http://shop.test/popped"} <= pages, pages
-    clicks = [row["target"] for row in rows if row["kind"] == "click" and row["url"] == JOURNEY]
+    clicks = [
+        row["target"]
+        for row in rows
+        if row["kind"] == "click" and row["url"] == JOURNEY
+    ]
     assert {"tag": "button", "text": "Buy now"} in clicks, clicks
-    typed = [(row["target"].get("label"), row["text"]) for row in rows if row["kind"] == "typing"]
+    typed = [
+        (row["target"].get("label"), row["text"])
+        for row in rows
+        if row["kind"] == "typing"
+    ]
     assert ("Search", "red shoes") in typed, typed
-    assert OFF_THE_LIST in [one["url"] for one in sealed["blocked_navigations"]], sealed["blocked_navigations"]
+    assert OFF_THE_LIST in [one["url"] for one in sealed["blocked_navigations"]], (
+        sealed["blocked_navigations"]
+    )
 
 
-def test_the_journey_over_plain_devtools_is_in_the_record_as_each_client_s_must_be(kit) -> None:
+def test_the_journey_over_plain_devtools_is_in_the_record_as_each_client_s_must_be(
+    kit,
+) -> None:
     """The control: the same journey sent as raw DevTools calls, which hold no tab, so a client's failure below is
     the client's and not the journey's."""
 
@@ -90,13 +104,19 @@ def test_the_journey_over_plain_devtools_is_in_the_record_as_each_client_s_must_
     _the_journey_is_in_the_sealed_record(kit)
 
 
-def test_playwright_connect_over_cdp_runs_the_journey_and_the_record_holds_it(kit) -> None:
+def test_playwright_connect_over_cdp_runs_the_journey_and_the_record_holds_it(
+    kit,
+) -> None:
     playwright = pytest.importorskip("playwright.async_api")
 
     async def journey() -> None:
         async with playwright.async_playwright() as driver:
-            browser = await driver.chromium.connect_over_cdp(kit.relay.url, timeout=30_000)
-            context = browser.contexts[0] if browser.contexts else await browser.new_context()
+            browser = await driver.chromium.connect_over_cdp(
+                kit.relay.url, timeout=30_000
+            )
+            context = (
+                browser.contexts[0] if browser.contexts else await browser.new_context()
+            )
             page = await context.new_page()
             page.set_default_timeout(30_000)
             await page.goto(JOURNEY)
@@ -118,7 +138,9 @@ def test_playwright_connect_over_cdp_runs_the_journey_and_the_record_holds_it(ki
 
 
 def _driven(argv: list[str], env: dict[str, str]) -> None:
-    done = subprocess.run(argv, env={**os.environ, **env}, capture_output=True, text=True, timeout=180)
+    done = subprocess.run(
+        argv, env={**os.environ, **env}, capture_output=True, text=True, timeout=180
+    )
     assert done.returncode == 0, (done.stdout[-4000:], done.stderr[-4000:])
 
 
@@ -126,20 +148,37 @@ def test_puppeteer_connect_runs_the_journey_and_the_record_holds_it(kit) -> None
     prefix = os.environ.get("ALK_PUPPETEER_PREFIX")
     node = shutil.which("node")
     if not prefix or node is None:
-        pytest.skip("no Puppeteer: set ALK_PUPPETEER_PREFIX to the folder puppeteer-core is installed in")
-    _driven([node, str(DRIVERS / "puppeteer_drive.mjs"), kit.relay.url], {"ALK_PUPPETEER_PREFIX": prefix})
+        pytest.skip(
+            "no Puppeteer: set ALK_PUPPETEER_PREFIX to the folder puppeteer-core is installed in"
+        )
+    _driven(
+        [node, str(DRIVERS / "puppeteer_drive.mjs"), kit.relay.url],
+        {"ALK_PUPPETEER_PREFIX": prefix},
+    )
     _the_journey_is_in_the_sealed_record(kit)
 
 
 def test_browser_use_runs_the_journey_and_the_record_holds_it(kit, tmp_path) -> None:
     python = os.environ.get("ALK_BROWSER_USE_PYTHON")
     if not python:
-        pytest.skip("no browser-use: set ALK_BROWSER_USE_PYTHON to the Python it is installed in")
+        pytest.skip(
+            "no browser-use: set ALK_BROWSER_USE_PYTHON to the Python it is installed in"
+        )
     workspace = tmp_path / "browser-use"
     workspace.mkdir()
     _driven(
-        [python, "-I", str(DRIVERS / "browser_use_drive.py"), kit.relay.url, str(workspace)],
+        [
+            python,
+            "-I",
+            str(DRIVERS / "browser_use_drive.py"),
+            kit.relay.url,
+            str(workspace),
+        ],
         # No telemetry, no logging setup, nothing read from a model: the cell is written here.
-        {"ANONYMIZED_TELEMETRY": "false", "BH_TELEMETRY": "0", "BROWSER_USE_SETUP_LOGGING": "false"},
+        {
+            "ANONYMIZED_TELEMETRY": "false",
+            "BH_TELEMETRY": "0",
+            "BROWSER_USE_SETUP_LOGGING": "false",
+        },
     )
     _the_journey_is_in_the_sealed_record(kit)

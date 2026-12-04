@@ -1784,7 +1784,9 @@ class OutboundAdapter:
 
     def keeps_artifact(self, kind: ob.ArtifactKind) -> bool:
         """Whether the run's artifact level keeps this kind at all; an upload of one it does not is refused."""
-        return kind not in _ARTIFACT_LEVEL_FORBIDDEN_KINDS.get(self._artifacts_policy.level, frozenset())
+        return kind not in _ARTIFACT_LEVEL_FORBIDDEN_KINDS.get(
+            self._artifacts_policy.level, frozenset()
+        )
 
     async def upload_artifact(
         self,
