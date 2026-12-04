@@ -462,3 +462,135 @@ def test_a_legacy_sealed_binding_with_inline_credential_and_plain_query_links_st
         spec, context=retell_context, api_key="key", request=request
     )
     assert receipt.target.id == "cloned-agent"
+
+
+@pytest.mark.parametrize(
+    ("live_state_prompt", "legacy_state_prompt", "opposite_state_prompt"),
+    [
+        (
+            "https://acme.example/kb?x=1 lists the policy.",
+            "https://acme.example/kb lists the policy.",
+            "https://acme.example/kb?x=1 lists the policy.",
+        ),
+        (
+            "Post to https://bot:pw@hooks.example/call after intake.",
+            "Post to https://hooks.example/call after intake.",
+            "Post to https://bot:pw@hooks.example/call after intake.",
+        ),
+        (
+            "Check https://hooks.example/call?token=abc after intake.",
+            "Check https://hooks.example/call after intake.",
+            "Check https://hooks.example/call?token=abc after intake.",
+        ),
+        (
+            "Check https://hooks.example/call?page=1&sig=abc after intake.",
+            "Check https://hooks.example/call after intake.",
+            "Check https://hooks.example/call?page=1&sig=abc after intake.",
+        ),
+        (
+            "Check https://hooks.example/call?ref=1234567890123456 after intake.",
+            "Check https://hooks.example/call after intake.",
+            "Check https://hooks.example/call?ref=1234567890123456 after intake.",
+        ),
+        (
+            "Check https://hooks.example/call#1234567890123456 after intake.",
+            "Check https://hooks.example/call after intake.",
+            "Check https://hooks.example/call#1234567890123456 after intake.",
+        ),
+        (
+            "Check https://hooks.example/call?ref=123456789012345 after intake.",
+            "Check https://hooks.example/call?ref=123456789012345 after intake.",
+            "Check https://hooks.example/call after intake.",
+        ),
+        (
+            "See https://acme.example/kb?page=2 after intake.",
+            "See https://acme.example/kb?page=2 after intake.",
+            "See https://acme.example/kb after intake.",
+        ),
+        (
+            "See https://acme.example/kb after intake.",
+            "See https://acme.example/kb after intake.",
+            None,
+        ),
+    ],
+    ids=[
+        "starts-with-link",
+        "user-part",
+        "secret-query-name",
+        "signed-query-name",
+        "long-query-value",
+        "long-bare-fragment",
+        "max-plain-query-value-kept",
+        "short-plain-query-left-as-written",
+        "plain-link-left-as-written",
+    ],
+)
+def test_a_legacy_sealed_binding_pins_every_branch_of_the_old_link_rule(
+    live_state_prompt, legacy_state_prompt, opposite_state_prompt
+):
+    # general_prompt keeps ?x=1 in the hand-written old profile so the primary digest never
+    # matches and clone_provider_target always evaluates state_prompt through the frozen old rule.
+    legacy_profile = {
+        **_legacy_retell_profile_with_inline_links(),
+        "states": [{"name": "intake", "state_prompt": legacy_state_prompt}],
+    }
+    legacy_digest = provider_profile_digest(legacy_profile)
+    inspect_request, _ = _retell_with_inline_links(state_prompt=live_state_prompt)
+    new_digest = provider_profile_digest(
+        inspect_provider_target(
+            "retell",
+            source_target_id="source-agent",
+            api_key="key",
+            request=inspect_request,
+        )
+    )
+    assert legacy_digest != new_digest
+
+    retell_context = ProviderContext(
+        attempt_id="attempt-1",
+        world_id="0",
+        provider="retell",
+        public_base_url="https://world.example",
+        event_url="https://world.example/provider/events",
+        tool_base_url="https://world.example/provider/tools",
+        provider_resource_prefix="alk-attempt-1-w0",
+        idempotency_key="attempt-1:0:retell",
+        expires_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+    )
+    spec = ProviderImportSpec(
+        type="retell",
+        source_target_id="source-agent",
+        public_capability="tools",
+        environment_tools=[],
+        profile_digest=legacy_digest,
+    )
+    request, _ = _retell_with_inline_links(state_prompt=live_state_prompt)
+    receipt = clone_provider_target(
+        spec, context=retell_context, api_key="key", request=request
+    )
+    assert receipt.target.id == "cloned-agent"
+
+    if opposite_state_prompt is not None:
+        opposite_profile = {
+            **_legacy_retell_profile_with_inline_links(),
+            "states": [{"name": "intake", "state_prompt": opposite_state_prompt}],
+        }
+        opposite_spec = ProviderImportSpec(
+            type="retell",
+            source_target_id="source-agent",
+            public_capability="tools",
+            environment_tools=[],
+            profile_digest=provider_profile_digest(opposite_profile),
+        )
+        refused_request, refused_calls = _retell_with_inline_links(
+            state_prompt=live_state_prompt
+        )
+        with pytest.raises(ProviderImportError) as raised:
+            clone_provider_target(
+                opposite_spec,
+                context=retell_context,
+                api_key="key",
+                request=refused_request,
+            )
+        assert str(raised.value).startswith("provider_configuration_changed")
+        assert not [call for call in refused_calls if call[0] != "GET"]

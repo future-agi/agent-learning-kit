@@ -200,6 +200,7 @@ def _safe_schemas(
     return safe
 
 
+# Frozen: changing this rule breaks every binding sealed before all inline links were cleaned.
 def _holds_credential_url(value: str) -> bool:
     """Pre-change inline-link check, kept only so drift checks accept older sealed bindings."""
     for token in value.split():
@@ -217,6 +218,7 @@ def _holds_credential_url(value: str) -> bool:
     return False
 
 
+# Frozen: changing this rule breaks every binding sealed before all inline links were cleaned.
 def _rewritten_as_url(value: str) -> bool:
     """Pre-change standalone-link check, kept only so drift checks accept older sealed bindings."""
     if "://" not in value:
