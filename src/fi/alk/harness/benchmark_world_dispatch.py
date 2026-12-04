@@ -244,12 +244,23 @@ def _invoke_agent_driver(
 def _extract_agent_messages(driver_result: Any) -> list[str]:
     if driver_result is None:
         return []
-    if isinstance(driver_result, CallOutcome):
-        return [str(m) for m in (driver_result.messages or ())]
-    if hasattr(driver_result, "messages") and not isinstance(driver_result, Mapping):
+    if isinstance(driver_result, CallOutcome) or (
+        hasattr(driver_result, "messages") and not isinstance(driver_result, Mapping)
+    ):
         raw_msgs = getattr(driver_result, "messages", None)
         if isinstance(raw_msgs, Sequence) and not isinstance(raw_msgs, (str, bytes)):
-            return [str(m) for m in raw_msgs]
+            out: list[str] = []
+            for m in raw_msgs:
+                if isinstance(m, Mapping):
+                    role = str(m.get("role") or "").lower()
+                    if role and role not in ("assistant", "agent"):
+                        continue
+                    if "content" in m and m["content"] is not None:
+                        out.append(str(m["content"]))
+                else:
+                    out.append(str(m))
+            return out
+        return []
     if isinstance(driver_result, str):
         return [driver_result]
     if isinstance(driver_result, Mapping):
@@ -259,10 +270,14 @@ def _extract_agent_messages(driver_result: Any) -> list[str]:
             or driver_result.get("messages")
         )
         if isinstance(msgs, Sequence) and not isinstance(msgs, (str, bytes)):
-            out: list[str] = []
+            out = []
             for m in msgs:
-                if isinstance(m, Mapping) and "content" in m:
-                    out.append(str(m["content"]))
+                if isinstance(m, Mapping):
+                    role = str(m.get("role") or "").lower()
+                    if role and role not in ("assistant", "agent"):
+                        continue
+                    if "content" in m and m["content"] is not None:
+                        out.append(str(m["content"]))
                 else:
                     out.append(str(m))
             return out
@@ -350,13 +365,23 @@ def build_hosted_benchmark_agent_driver(
             state=RuntimeState.READY,
             endpoints=endpoints,
             metadata={
-                "world_runtime": observation.get("world_runtime"),
-                "domain": observation.get("domain"),
+                "world_runtime": observation.get("world_runtime")
+                or getattr(facade, "world_runtime", None),
+                "domain": observation.get("domain") or getattr(facade, "domain", None),
                 "max_turns": observation.get("max_turns"),
                 "agent_instructions": agent_instructions,
             },
         )
-        target_scenario = scenario_obj if scenario_obj is not None else observation
+        if scenario_obj is not None:
+            target_scenario: Any = scenario_obj
+        else:
+            from types import SimpleNamespace
+
+            target_scenario = SimpleNamespace(
+                scenario_key=task_id,
+                source_scenario_key=task_id,
+                name=task_id,
+            )
         res = run_fn(target_scenario, runtime)
         if inspect.isawaitable(res):
             return asyncio.run(res)

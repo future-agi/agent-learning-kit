@@ -1869,3 +1869,302 @@ def test_compose_benchmark_bundle_refuses_code_agent_without_per_user_isolation(
             output=tmp_path / "composed_out",
             source=src_dir,
         )
+
+
+def test_hosted_agent_call_runner_runs_composed_benchmark_trial_to_graded_verdict(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Real HostedAgentCallRunner + McpAgent over HTTP MCP against TauWorldToolServer produces a graded verdict."""
+    from types import SimpleNamespace
+
+    from fi.alk.bench.hosted_benchmark_entrypoint import (
+        execute_parity_action,
+        execute_seal_action,
+    )
+    from fi.alk.harness import hosted_agent
+    from fi.alk.harness.benchmark_world_dispatch import (
+        build_hosted_benchmark_agent_driver,
+        dispatch_benchmark_world_trial,
+    )
+    from fi.alk.harness.call_runner import CallRunnerContext
+    from fi.alk.harness.hosted_agent import AgentSpec, HostedAgentCallRunner
+    from fi.alk.harness.job import HarnessJob
+    from fi.alk.harness.releases import (
+        AgentBindingV1,
+        RunManifestV1,
+        compose_bundle,
+        object_digest,
+    )
+    from fi.alk.harness.run.conversation import Exchange, Transcript
+
+    checkout = _build_synthetic_tau_airline_checkout(tmp_path / "tau_checkout")
+    monkeypatch.setenv(ENV_TAU_BENCH_PATH, str(checkout))
+    clear_upstream_domain_cache()
+
+    parity_res = execute_parity_action(
+        {
+            "schema_version": BENCHMARK_JOB_SCHEMA,
+            "action": "parity",
+            "benchmark_id": "tau-bench-airline",
+            "upstream_revision": "59a200c",
+            "runtime_config": {"max_turns": 30},
+        }
+    )
+    assert parity_res["parity_report"]["is_matched"] is True
+
+    seal_out = tmp_path / "seal_out"
+    task_id = "airline_test_0"
+    seal_res = execute_seal_action(
+        {
+            "schema_version": BENCHMARK_JOB_SCHEMA,
+            "action": "seal",
+            "benchmark_id": "tau-bench-airline",
+            "upstream_revision": "59a200c",
+            "release_id": "tau-airline-hosted-test",
+            "selected_task_ids": [task_id],
+            "repeats": 1,
+            "runtime_config": {"max_turns": 30},
+            "parity_summary": parity_res["parity_report"],
+            "expected_source_digest": parity_res["source_digest"],
+        },
+        seal_out,
+    )
+    env_digest = seal_res["environment_manifest"]["digest"]
+    suite_digest = seal_res["suite_manifest"]["digest"]
+
+    from fi.alk.harness.releases import RELEASES_SUITE, environment_directory
+
+    releases_root = tmp_path / "releases"
+    env_dir = environment_directory(releases_root, env_digest)
+    suite_dir = releases_root / RELEASES_SUITE
+    env_dir.mkdir(parents=True)
+    suite_dir.mkdir(parents=True)
+    with tarfile.open(seal_out / seal_res["environment_archive"], "r:gz") as tf:
+        tf.extractall(env_dir, filter="data")
+    with tarfile.open(seal_out / seal_res["suite_archive"], "r:gz") as tf:
+        tf.extractall(suite_dir, filter="data")
+
+    agent_cfg = {
+        "name": "hosted-airline-agent",
+        "instructions": "Cancel customer airline reservations when requested.",
+        "model": "vertex_ai/gemini-3.7-flash",
+    }
+    agent_spec = AgentSpec.from_config(agent_cfg)
+    agent_ref = {
+        "agent_definition_id": "def-hosted-1",
+        "agent_version_id": "ver-hosted-1",
+        "configuration_digest": "sha256:" + ("a" * 64),
+        "connector": "hosted_agent",
+        "agent_config_digest": "sha256:" + ("b" * 64),
+        "provider_target_id": "hosted-airline-agent",
+        "provider_digest": agent_spec.digest(),
+    }
+    binding_model = AgentBindingV1.model_validate(
+        {
+            "schema_version": "futureagi.agent-binding.v1",
+            "digest": "sha256:" + ("0" * 64),
+            "agent": agent_ref,
+            "environment": {"digest": env_digest},
+            "mode": "canonical",
+        }
+    )
+    binding_model = binding_model.model_copy(
+        update={"digest": object_digest(binding_model)}
+    )
+    manifest_model = RunManifestV1.model_validate(
+        {
+            "schema_version": "futureagi.run-manifest.v1",
+            "digest": "sha256:" + ("0" * 64),
+            "environment": [{"digest": env_digest, "name": "tau_airline"}],
+            "suite": {"digest": suite_digest},
+            "binding": {"digest": binding_model.digest},
+            "binding_proof": None,
+            "agent": agent_ref,
+            "selection": {"scenario_keys": [task_id], "trials": 1},
+            "simulator": {"llm": {"provider": "openai", "model": "gpt-4.1-mini"}},
+            "scorer": {"alk_version": "test"},
+            "runtime": {
+                "provider": "e2b",
+                "image_name": "alk",
+                "image_digest": "sha256:" + ("1" * 64),
+            },
+        }
+    )
+    manifest_model = manifest_model.model_copy(
+        update={"digest": object_digest(manifest_model)}
+    )
+    binding_path = tmp_path / "binding.json"
+    binding_path.write_text(
+        json.dumps(binding_model.model_dump(mode="json")), encoding="utf-8"
+    )
+    manifest_path = tmp_path / "run_manifest.json"
+    manifest_path.write_text(
+        json.dumps(manifest_model.model_dump(mode="json")), encoding="utf-8"
+    )
+    job_model = HarnessJob.model_validate(
+        {
+            "job_id": "00000000-0000-0000-0000-000000000501",
+            "run_id": "00000000-0000-0000-0000-000000000502",
+            "execution": "hosted",
+            "source": {"kind": "provider"},
+            "runtime": {"isolation": "dedicated_vm"},
+            "agent": {"connector": "hosted_agent", "config": agent_cfg},
+        }
+    )
+    job_path = tmp_path / "job.json"
+    job_path.write_text(json.dumps(job_model.model_dump(mode="json")), encoding="utf-8")
+
+    bundle_dir = tmp_path / "composed_bundle"
+    compose_bundle(
+        releases_root,
+        binding_path=binding_path,
+        manifest_path=manifest_path,
+        job_path=job_path,
+        output=bundle_dir,
+    )
+
+    # Confirm agent-visible scenario.json still omits instruction
+    agent_sc = json.loads(
+        (bundle_dir / "scenarios" / task_id / "scenario.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert "instruction" not in agent_sc
+
+    # Stub OpenAI completions client: turn 1 invokes cancel_reservation via real MCP; turn 2 confirms
+    class _FakeToolCall:
+        def __init__(self, call_id: str, name: str, arguments: str) -> None:
+            self.id = call_id
+            self.type = "function"
+            self.function = SimpleNamespace(name=name, arguments=arguments)
+
+    class _FakeMessage:
+        def __init__(
+            self, content: str | None, tool_calls: list[_FakeToolCall] | None = None
+        ) -> None:
+            self.role = "assistant"
+            self.content = content
+            self.tool_calls = tool_calls
+
+        def model_dump(self, **_kwargs: Any) -> dict[str, Any]:
+            return {
+                "role": "assistant",
+                "content": self.content or "",
+                "tool_calls": [
+                    {
+                        "id": tc.id,
+                        "type": "function",
+                        "function": {
+                            "name": tc.function.name,
+                            "arguments": tc.function.arguments,
+                        },
+                    }
+                    for tc in (self.tool_calls or [])
+                ],
+            }
+
+    class _StubOpenAIClient:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.seen_tool_names: list[str] = []
+            self.chat = SimpleNamespace(
+                completions=SimpleNamespace(create=self._create)
+            )
+
+        async def _create(
+            self,
+            *,
+            model: str,
+            messages: list[dict[str, Any]],
+            tools: list[dict[str, Any]],
+        ) -> Any:
+            del model, messages
+            self.calls += 1
+            self.seen_tool_names = [t["function"]["name"] for t in tools]
+            if self.calls == 1:
+                msg = _FakeMessage(
+                    None,
+                    [
+                        _FakeToolCall(
+                            "call_1",
+                            "cancel_reservation",
+                            json.dumps({"reservation_id": "RES001"}),
+                        )
+                    ],
+                )
+            else:
+                msg = _FakeMessage("Reservation RES001 has been cancelled.")
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=msg)],
+                usage=SimpleNamespace(prompt_tokens=20, completion_tokens=10),
+            )
+
+    stub_client = _StubOpenAIClient()
+    seen_instructions: list[str] = []
+
+    async def _stub_converse(
+        agent: Any, scenario: Any, _contract: Any, **_kwargs: Any
+    ) -> Transcript:
+        seen_instructions.append(scenario.instruction)
+        await agent.open()
+        try:
+            reply = await agent.say(scenario.instruction)
+        finally:
+            await agent.close()
+        return Transcript(
+            exchanges=[
+                Exchange("customer", scenario.instruction),
+                Exchange("agent", reply),
+            ]
+        )
+
+    class _Adapter:
+        async def upload_artifact(self, data: bytes, **_kwargs: Any) -> str:
+            assert data
+            return "artifact-transcript-1"
+
+    class _Usage:
+        def record(self, **_kwargs: Any) -> None:
+            return None
+
+    monkeypatch.setattr(hosted_agent, "_client", lambda: stub_client)
+    monkeypatch.setattr(hosted_agent, "converse", _stub_converse)
+    monkeypatch.setattr(hosted_agent, "simulator_funding", lambda: None)
+
+    ctx = CallRunnerContext(
+        job=job_model,
+        bundle_dir=bundle_dir,
+        work_directory=tmp_path / "work",
+        evidence_seam=None,
+        target_provider_secret_values={},
+        attempt_number=1,
+        usage_reporter=_Usage(),
+    )
+    hosted_runner = HostedAgentCallRunner(_Adapter(), ctx)  # type: ignore[arg-type]
+    driver = build_hosted_benchmark_agent_driver(
+        hosted_runner,
+        scenarios=[SimpleNamespace(scenario_key=task_id, source_scenario_key=task_id)],
+        bundle_digest=env_digest,
+    )
+
+    result = dispatch_benchmark_world_trial(
+        seal_out / "environment_release.tar.gz",
+        task_id,
+        driver,
+        suite_path=seal_out / "suite_release.tar.gz",
+        expose_http_tool_door=True,
+        scenario_id="00000000-0000-0000-0000-000000000503",
+    )
+
+    receipt = result["receipt"]
+    assert not result.get("errored"), (result.get("error"), receipt.failure)
+    assert seen_instructions and "RES001" in seen_instructions[0]
+    assert "cancel_reservation" in stub_client.seen_tool_names
+    verdict = receipt.benchmark_verdict
+    assert receipt.status == "passed"
+    assert verdict is not None
+    assert verdict["passed"] is True
+    assert verdict["errored"] is False
+    assert verdict["grading_status"] == "graded"
+    assert verdict["db_hash_match"] is True
+    assert verdict["outputs_matched"] is True
