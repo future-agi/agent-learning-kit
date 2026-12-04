@@ -26,6 +26,9 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from .credentials import tree_imports
+from .python_source import parsed, running_nodes
+
 MCP_CONFIG_FILE = ".mcp.json"
 # The process environment that carries the plan from compose to spawn (`process_runtime`), and the world endpoint's
 # address the stand-in calls. Neither reaches the agent: spawn takes both off before the agent starts.
@@ -96,25 +99,6 @@ def server_modules(entry: Mapping[str, Any]) -> set[str]:
 _SKIPPED_FOLDERS = {"__pycache__", "node_modules", "site-packages", "venv"}
 
 
-def _is_type_checking(test: ast.expr) -> bool:
-    """Whether an `if` test is `TYPE_CHECKING` or `typing.TYPE_CHECKING`, whose body never runs."""
-    return (isinstance(test, ast.Name) and test.id == "TYPE_CHECKING") or (
-        isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING"
-    )
-
-
-def _run_nodes(tree: ast.AST) -> Iterable[ast.AST]:
-    """The nodes of `tree` that can run: everything but the body of an `if TYPE_CHECKING:`."""
-    stack: list[ast.AST] = [tree]
-    while stack:
-        node = stack.pop()
-        yield node
-        if isinstance(node, ast.If) and _is_type_checking(node.test):
-            stack.extend(node.orelse)
-            continue
-        stack.extend(ast.iter_child_nodes(node))
-
-
 def _literal(node: ast.expr | None) -> str | None:
     return node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else None
 
@@ -135,31 +119,35 @@ def _absolute(name: str, level: int, package: str | None) -> str | None:
 # Calls that import a module named by their first argument, and the keyword naming the package a relative name is
 # read from.
 _IMPORT_CALLS = {"import_module": "package", "__import__": None}
-# Calls that load a file or module compose can't name from the source.
-_FILE_LOADERS = {"spec_from_file_location", "load_source", "run_path", "run_module"}
+# Calls that load a file or module compose can't name from the source, or run code it can't read.
+_FILE_LOADERS = {
+    "spec_from_file_location", "load_source", "run_path", "run_module",
+    "find_spec", "module_from_spec", "exec_module", "exec", "eval",
+}
 
 
 def _loaded_names(tree: ast.AST, packages: Sequence[str | None]) -> tuple[set[str], bool]:
     """The modules a file's code imports, each relative import read from each of `packages` (the file's package
     as named from each folder it is found in), and whether it also imports a module compose can't name (a name
-    computed at run time, or a file loaded by path)."""
+    computed at run time, a file loaded by path, code run from a string). Import statements are read by the same
+    parser the credential walk uses (`credentials.tree_imports`); only the calls are read here."""
     names: set[str] = set()
+    for level, name in tree_imports(tree, running_only=True):
+        if name.endswith(".*"):
+            name = name[:-2]
+        for package in packages:
+            absolute = _absolute(name, level, package)
+            if absolute is not None:
+                names.add(absolute)
     computed = False
-    for node in _run_nodes(tree):
-        if isinstance(node, ast.Import):
-            names.update(alias.name for alias in node.names)
-        elif isinstance(node, ast.ImportFrom):
-            for package in packages:
-                base = _absolute(node.module or "", node.level, package)
-                if base is None:
-                    continue
-                names.add(base)
-                names.update(f"{base}.{alias.name}" for alias in node.names if alias.name != "*")
-        elif isinstance(node, ast.Call):
+    for node in running_nodes(tree):
+        if isinstance(node, ast.Call):
             func = node.func
             called = func.attr if isinstance(func, ast.Attribute) else func.id if isinstance(func, ast.Name) else ""
             if called in _FILE_LOADERS:
                 computed = True
+            if called == "getattr" and len(node.args) > 1 and _literal(node.args[1]) in _IMPORT_CALLS:
+                computed = True  # `getattr(importlib, "import_module")(...)`: the name it loads is not read here
             if called not in _IMPORT_CALLS:
                 continue
             name = _literal(node.args[0]) if node.args else None
@@ -192,20 +180,22 @@ def _packages_of(path: Path, bases: Sequence[Path]) -> list[str | None]:
     return packages or [None]
 
 
-def imported_by_agent(folder: Path, module: str) -> bool:
+def server_module_loaded_by_agent(folder: Path, module: str) -> bool:
     """Whether a Python file in `folder`, other than `module`'s own, loads `module`: an absolute or relative
     import of it, of something in it, or of it from its package, or an `importlib.import_module` or `__import__`
     of it with a literal name. Imports under `if TYPE_CHECKING:` never run and don't count. Where compose can't
-    tell (a module name computed at run time, a file loaded by path, a file it can't read or parse), it says
-    yes, so the door stays in front of the module's tools and the module's settings stay asked for."""
+    tell (a module name computed at run time, a file loaded by path, code run from a string, a file it can't read
+    or parse), it says yes, so the door stays in front of the module's tools and the module's settings stay asked
+    for. Every `.py` under the folder counts, tests and scripts included, and hidden folders too (`.agent/`), as
+    for the settings scan; version control, dependency and cache folders don't."""
     bases = [folder, folder / "src"]
-    own = set().union(*(_module_files(base, module) for base in bases))
+    own = set().union(*(_server_module_files(base, module) for base in bases))
 
     def loads(name: str) -> bool:
         return name == module or name.startswith(f"{module}.")
 
     for path in folder.rglob("*.py"):
-        if any(part.startswith(".") or part in _SKIPPED_FOLDERS for part in path.relative_to(folder).parts[:-1]):
+        if any(part in _NOT_SOURCE_FOLDERS for part in path.relative_to(folder).parts[:-1]):
             continue
         resolved = path.resolve()
         if resolved in own:
@@ -213,8 +203,10 @@ def imported_by_agent(folder: Path, module: str) -> bool:
         try:
             if path.stat().st_size > _LARGEST_SOURCE_FILE:
                 return True
-            tree = ast.parse(path.read_text(encoding="utf-8"))
-        except (OSError, SyntaxError, UnicodeDecodeError, ValueError):
+            tree = parsed(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError):
+            return True
+        if tree is None:
             return True
         names, computed = _loaded_names(tree, _packages_of(path, bases))
         if computed or any(loads(name) for name in names):
@@ -266,7 +258,7 @@ def _names_in(path: Path, names: set[str]) -> set[str]:
     return {name for name in names if re.search(rf"(?<![A-Za-z0-9_]){re.escape(name)}(?![A-Za-z0-9_])", decoded)}
 
 
-def _module_files(folder: Path, module: str) -> set[Path]:
+def _server_module_files(folder: Path, module: str) -> set[Path]:
     """The files a server's module runs from: `tools/bank.py`, or a package's `__init__.py` and `__main__.py`."""
     base = folder / Path(*module.split("."))
     return {
@@ -311,8 +303,8 @@ def server_only_environment(folder: Path, names: Iterable[str], *, root: Path | 
         if isinstance(environment, Mapping):
             read |= wanted & {str(key) for key in environment}
         for module in server_modules(entry):
-            if not imported_by_agent(folder, module):
-                servers |= _module_files(folder, module)
+            if not server_module_loaded_by_agent(folder, module):
+                servers |= _server_module_files(folder, module)
     for server in servers:
         read |= _names_in(server, wanted)
     if not read:
@@ -379,7 +371,7 @@ def plan_stdio_servers(
                 servers[owner][tool] = tool
                 # The agent may also import the server's module and call the tool in its own
                 # process; then the door stays in front of it there too.
-                if not imported_by_agent(folder, module):
+                if not server_module_loaded_by_agent(folder, module):
                     moved.add(tool)
             continue
         if len(entries) == 1 and len(stdio) == 1:
