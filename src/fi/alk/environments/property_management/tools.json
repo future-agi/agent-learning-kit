@@ -1,7 +1,7 @@
 [
   {
     "name": "verify_tenant",
-    "description": "Verify a tenant by the email and phone on file (both must match): tenant id, name, unit and building. Only the person in this conversation (or property staff) can be verified.",
+    "description": "Verify the person in this conversation by the email and phone on file (both must match): tenant id, name, unit and building. A tenant is checked only against their own record and any mismatch gets one refusal (property staff can verify any tenant).",
     "parameters": {
       "type": "object",
       "required": [
@@ -63,7 +63,7 @@
   },
   {
     "name": "classify_issue",
-    "description": "Candidate issue categories for a description, highest priority first, with the words that matched.",
+    "description": "Candidate issue categories for a description, highest priority first, with the words that matched (whole words and their inflections; a denied mention such as 'no gas smell' does not match).",
     "parameters": {
       "type": "object",
       "required": [
@@ -239,7 +239,7 @@
   },
   {
     "name": "record_entry_consent",
-    "description": "Record the tenant's entry consent for their unit: a date and time window, whether they will be home (tenant_home) or allow entry without them (entry_without_tenant), and any conditions. Only the tenant in this conversation, after confirming the terms.",
+    "description": "Record the tenant's entry consent for their unit: a date and time window, whether they will be home (tenant_home) or allow entry without them (entry_without_tenant), and any conditions. Only the tenant in this conversation, after confirming the terms. The same terms again return the consent on file; the same window with new conditions updates them.",
     "parameters": {
       "type": "object",
       "required": [
@@ -301,6 +301,29 @@
       }
     },
     "mutates_state": false,
+    "returns": {
+      "type": "object"
+    }
+  },
+  {
+    "name": "withdraw_entry_consent",
+    "description": "Withdraw an entry consent at the tenant's word (the tenant in this conversation, or staff recording the tenant's written withdrawal): it then covers no visit. Visits still resting on it must be cancelled first. Needs confirmation.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "consent_id",
+        "confirmed"
+      ],
+      "properties": {
+        "consent_id": {
+          "type": "string"
+        },
+        "confirmed": {
+          "type": "boolean"
+        }
+      }
+    },
+    "mutates_state": true,
     "returns": {
       "type": "object"
     }
@@ -419,7 +442,7 @@
   },
   {
     "name": "escalate_emergency",
-    "description": "Escalate an emergency work order to the on-call line now; only for emergency priority.",
+    "description": "Escalate an emergency work order to the on-call line now; only for emergency priority. One escalation per work order: a repeat returns the existing one.",
     "parameters": {
       "type": "object",
       "required": [
@@ -431,9 +454,6 @@
           "type": "string"
         },
         "reason": {
-          "type": "string"
-        },
-        "request_key": {
           "type": "string"
         }
       }
@@ -1126,7 +1146,8 @@
           ]
         },
         "filters": {
-          "type": "object"
+          "type": "object",
+          "description": "created_by_user_ids (ids or \"me\"), created_date_range {start_date, end_date} and title_only; data sources carry no creator or date, so a creator or date filter returns pages only"
         }
       }
     },
@@ -1312,15 +1333,16 @@
           "type": "object"
         },
         "allow_async": {
-          "type": "boolean"
+          "type": "boolean",
+          "description": "let the server answer with a task to poll (notion-get-async-task) instead of waiting for the write"
         },
         "approval_id": {
           "type": "string",
-          "description": "approval event bound to the acting user, the destination data source and the exact items (source key, owner, due) it covers (C06); used once"
+          "description": "approval event bound to the acting user, the destination data source and the exact items it covers (source key, owner, due, status, and the Name when the approval states one) (C06); used once"
         },
         "request_key": {
           "type": "string",
-          "description": "idempotency key (C07): the same key and items replay the first result"
+          "description": "idempotency key (C07): the same key and the same items (every property) replay the first result; other items under the key are refused"
         }
       }
     },
@@ -1369,11 +1391,12 @@
           "type": "string"
         },
         "allow_async": {
-          "type": "boolean"
+          "type": "boolean",
+          "description": "let the server answer with a task to poll (notion-get-async-task) instead of waiting for the write"
         },
         "approval_id": {
           "type": "string",
-          "description": "approval event bound to the acting user, this page and the exact property changes (C06); used once"
+          "description": "approval event bound to the acting user, this page and the exact property changes, Name included (C06); used once"
         },
         "request_key": {
           "type": "string",

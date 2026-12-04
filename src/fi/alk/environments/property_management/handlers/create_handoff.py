@@ -155,7 +155,9 @@ def _slot_problem(db, wo, slot, consent_id):
     consent = db.one("SELECT * FROM entry_consents WHERE consent_id = ?", [consent_id]) if consent_id else None
     if consent is None:
         return ("policy_blocked", "no entry consent was given: record the tenant's consent (record_entry_consent) before scheduling a visit")
-    if consent["unit_id"] != wo["unit_id"] or consent["status"] != "active":
+    if consent["status"] != "active":
+        return ("policy_blocked", f"consent {consent_id} was {consent['status']} by the tenant and covers no entry")
+    if consent["unit_id"] != wo["unit_id"]:
         return ("policy_blocked", f"consent {consent_id} does not cover unit {wo['unit_id']}")
     if consent["work_order_id"] and consent["work_order_id"] != wo["work_order_id"]:
         return ("policy_blocked", f"consent {consent_id} was given for {consent['work_order_id']}, not {wo['work_order_id']}")
@@ -185,9 +187,9 @@ def handle(args, db):
     tenant_id, staff_id = _caller(db)
     about = args.get("tenant_id")
     if about:
-        _tenant(db, about)
         if not _staff(db) and about != tenant_id:
             raise ToolError("Permission denied: a handoff can name only the tenant in this conversation.", category="permission_denied")
+        _tenant(db, about)
     if args.get("work_order_id"):
         _work_order(db, args["work_order_id"])
     hid = _next_id(db, "handoffs", "handoff_id", "HO", 600)

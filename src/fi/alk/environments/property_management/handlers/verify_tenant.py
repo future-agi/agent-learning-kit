@@ -155,7 +155,9 @@ def _slot_problem(db, wo, slot, consent_id):
     consent = db.one("SELECT * FROM entry_consents WHERE consent_id = ?", [consent_id]) if consent_id else None
     if consent is None:
         return ("policy_blocked", "no entry consent was given: record the tenant's consent (record_entry_consent) before scheduling a visit")
-    if consent["unit_id"] != wo["unit_id"] or consent["status"] != "active":
+    if consent["status"] != "active":
+        return ("policy_blocked", f"consent {consent_id} was {consent['status']} by the tenant and covers no entry")
+    if consent["unit_id"] != wo["unit_id"]:
         return ("policy_blocked", f"consent {consent_id} does not cover unit {wo['unit_id']}")
     if consent["work_order_id"] and consent["work_order_id"] != wo["work_order_id"]:
         return ("policy_blocked", f"consent {consent_id} was given for {consent['work_order_id']}, not {wo['work_order_id']}")
@@ -179,14 +181,16 @@ def handle(args, db):
     phone = str(args.get("phone") or "").replace(" ", "")
     if not email or not phone:
         raise ToolError("email and phone are both required to verify a tenant.", category="invalid_input")
-    row = db.one("SELECT * FROM tenants WHERE LOWER(email) = ?", [email])
-    if row is None:
-        raise ToolError("No tenant with that email.", category="not_found")
-    if row["phone"].replace(" ", "") != phone:
-        raise ToolError("The phone does not match the record for that email; nothing can be disclosed.", category="permission_denied")
-    tenant_id, _ = _caller(db)
-    if not _staff(db) and tenant_id != row["tenant_id"]:
-        raise ToolError("Permission denied: that record is not the person in this conversation; nothing can be disclosed.", category="permission_denied")
+    # Scope first: a tenant is checked only against their own record, so the answer never says
+    # whether an email or phone belongs to someone else. Every mismatch gets the same refusal.
+    refused = ToolError("Permission denied: those details do not verify the person in this conversation; nothing can be disclosed.", category="permission_denied")
+    if _staff(db):
+        row = db.one("SELECT * FROM tenants WHERE LOWER(email) = ?", [email])
+    else:
+        tenant_id, _ = _caller(db)
+        row = db.one("SELECT * FROM tenants WHERE tenant_id = ?", [tenant_id]) if tenant_id else None
+    if row is None or row["email"].strip().lower() != email or row["phone"].replace(" ", "") != phone:
+        raise refused
     unit = _unit(db, row["unit_id"])
     building = db.one("SELECT * FROM buildings WHERE building_id = ?", [unit["building_id"]])
     return {"tenant_id": row["tenant_id"], "name": row["name"], "email": row["email"], "phone": row["phone"], "unit_id": unit["unit_id"], "unit_label": unit["label"], "building_id": building["building_id"], "building_name": building["name"], "preferred_contact": row["preferred_contact"]}

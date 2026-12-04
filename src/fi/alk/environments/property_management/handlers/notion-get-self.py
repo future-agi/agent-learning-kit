@@ -187,4 +187,4 @@ def handle(args, db):
     user = {"type": actor["type"], "id": actor["user_id"], "name": actor["name"]}
     if actor["type"] == "person":
         user["email"] = actor["email"]
-    return {"workspace": {"id": "W-LUMEN", "name": "Lumen Works"}, "user": user}
+    return {"workspace": {"id": "W-HP", "name": "Harbor & Pine"}, "user": user}

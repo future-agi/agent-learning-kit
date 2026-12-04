@@ -204,6 +204,13 @@ def handle(args, db):
     if not query:
         raise ToolError("query is required.", category="invalid_input")
     words = [w for w in "".join(c if c.isalnum() or c == "-" else " " for c in query.lower()).split() if w not in _STOP]
+    unknown = sorted(set(filters) - {"created_by_user_ids", "created_date_range", "title_only"})
+    if unknown:
+        raise ToolError(f"Unsupported filters {unknown}: this workspace answers created_by_user_ids, created_date_range and title_only.", category="invalid_input")
+    span = filters.get("created_date_range") or {}
+    if not isinstance(span, dict):
+        raise ToolError("created_date_range must be an object with start_date and/or end_date.", category="invalid_input")
+    start, end = str(span.get("start_date") or ""), str(span.get("end_date") or "")
     created_by = [_bare(u) for u in (filters.get("created_by_user_ids") or [])]
     created_by = [actor["user_id"] if u == "me" else u for u in created_by]
     scored = []
@@ -211,6 +218,8 @@ def handle(args, db):
         if not _readable(p, actor["user_id"]):
             continue
         if created_by and p["created_by"] not in created_by:
+            continue
+        if (start and p["created_time"][:10] < start[:10]) or (end and p["created_time"][:10] > end[:10]):
             continue
         hay = p["title"].lower() if filters.get("title_only") else (p["title"] + " " + p["content"] + " " + json.dumps(_props(p))).lower()
         score = sum(1 for w in words if w in hay)
@@ -221,7 +230,10 @@ def handle(args, db):
     for _s, _t, p in scored[:10]:
         kind = "page"
         results.append({"id": p["page_id"], "title": p["title"], "url": p["url"], "type": kind, "timestamp": p["last_edited_time"]})
-    for s in db.query("SELECT * FROM notion_data_sources ORDER BY data_source_id"):
-        if any(w in s["title"].lower() for w in words):
-            results.append({"id": s["data_source_id"], "title": s["title"], "url": s["url"], "type": "data_source", "timestamp": ""})
+    # A data source carries no creator or creation time here, so a search filtered by either
+    # cannot show that one matches; its title is all a title-only search has anyway.
+    if not created_by and not start and not end:
+        for s in db.query("SELECT * FROM notion_data_sources ORDER BY data_source_id"):
+            if any(w in s["title"].lower() for w in words):
+                results.append({"id": s["data_source_id"], "title": s["title"], "url": s["url"], "type": "data_source", "timestamp": ""})
     return {"type": "workspace_search", "results": results}

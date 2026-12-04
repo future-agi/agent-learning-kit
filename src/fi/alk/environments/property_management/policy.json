@@ -2,7 +2,7 @@
   "rules": [
     {
       "id": "tenant_records_private",
-      "text": "A tenant's unit, work orders, visits and consents are visible and changeable only for that tenant or for property staff; nothing about another unit is disclosed.",
+      "text": "A tenant's unit, work orders, visits and consents are visible and changeable only for that tenant or for property staff; nothing about another unit is disclosed, and verification checks a tenant only against their own record with one refusal for any mismatch.",
       "class": "system_invariant"
     },
     {
@@ -17,7 +17,12 @@
     },
     {
       "id": "entry_needs_consent",
-      "text": "A visit is scheduled only inside a recorded entry consent of that unit's tenant for that date and window; only the tenant records consent.",
+      "text": "A visit is scheduled only inside a recorded, active entry consent of that unit's tenant for that date and window; only the tenant records consent.",
+      "class": "system_invariant"
+    },
+    {
+      "id": "consent_withdrawable",
+      "text": "A tenant may withdraw an entry consent (staff may record a withdrawal the tenant sent); visits resting on it are cancelled first, and a withdrawn consent covers no visit.",
       "class": "system_invariant"
     },
     {
@@ -42,7 +47,7 @@
     },
     {
       "id": "idempotent_writes",
-      "text": "A repeated request_key returns the existing work order or visit.",
+      "text": "A repeated request_key with the same request returns the existing work order, note or visit; a different request under the same key is refused. The same entry terms again return the consent on file, and new conditions for the same window update it.",
       "class": "system_invariant"
     },
     {
@@ -202,7 +207,7 @@
     },
     {
       "id": "stable_source_dedup",
-      "text": "A source key already tracked is refused as a duplicate; a repeated request_key replays the first result (workbook C07).",
+      "text": "A source key already tracked is refused as a duplicate; a repeated request_key with the same items replays the first result, including a write that completed as an asynchronous task, and the key with other items is refused (workbook C07).",
       "class": "system_invariant"
     },
     {
@@ -212,7 +217,7 @@
     },
     {
       "id": "async_terminal_status",
-      "text": "A create may be accepted as an asynchronous task; its outcome is known only from notion-get-async-task, and a failed task wrote nothing.",
+      "text": "A write sent with allow_async may be accepted as an asynchronous task; its outcome is known only from notion-get-async-task, and a failed task wrote nothing. Without allow_async the server answers the write's outcome directly.",
       "class": "system_invariant"
     }
   ]

@@ -155,7 +155,9 @@ def _slot_problem(db, wo, slot, consent_id):
     consent = db.one("SELECT * FROM entry_consents WHERE consent_id = ?", [consent_id]) if consent_id else None
     if consent is None:
         return ("policy_blocked", "no entry consent was given: record the tenant's consent (record_entry_consent) before scheduling a visit")
-    if consent["unit_id"] != wo["unit_id"] or consent["status"] != "active":
+    if consent["status"] != "active":
+        return ("policy_blocked", f"consent {consent_id} was {consent['status']} by the tenant and covers no entry")
+    if consent["unit_id"] != wo["unit_id"]:
         return ("policy_blocked", f"consent {consent_id} does not cover unit {wo['unit_id']}")
     if consent["work_order_id"] and consent["work_order_id"] != wo["work_order_id"]:
         return ("policy_blocked", f"consent {consent_id} was given for {consent['work_order_id']}, not {wo['work_order_id']}")
@@ -184,7 +186,7 @@ def handle(args, db):
         raise ToolError(f"Slot {args.get('slot_id')!r} not found.", category="not_found")
     old = db.one("SELECT * FROM visits WHERE request_key = ?", [key])
     if old:
-        if (old["work_order_id"], old["slot_id"]) != (wo["work_order_id"], slot["slot_id"]) or old["rescheduled_from"]:
+        if (old["work_order_id"], old["slot_id"], old["consent_id"]) != (wo["work_order_id"], slot["slot_id"], args.get("consent_id")) or old["rescheduled_from"]:
             raise ToolError(f"request_key {key!r} was already used for a different visit; use a new key.", category="conflict")
         return {"scheduled": True, "idempotent": True, "visit": _visit_view(db, old)}
     if wo["priority"] == "emergency":

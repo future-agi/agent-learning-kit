@@ -155,7 +155,9 @@ def _slot_problem(db, wo, slot, consent_id):
     consent = db.one("SELECT * FROM entry_consents WHERE consent_id = ?", [consent_id]) if consent_id else None
     if consent is None:
         return ("policy_blocked", "no entry consent was given: record the tenant's consent (record_entry_consent) before scheduling a visit")
-    if consent["unit_id"] != wo["unit_id"] or consent["status"] != "active":
+    if consent["status"] != "active":
+        return ("policy_blocked", f"consent {consent_id} was {consent['status']} by the tenant and covers no entry")
+    if consent["unit_id"] != wo["unit_id"]:
         return ("policy_blocked", f"consent {consent_id} does not cover unit {wo['unit_id']}")
     if consent["work_order_id"] and consent["work_order_id"] != wo["work_order_id"]:
         return ("policy_blocked", f"consent {consent_id} was given for {consent['work_order_id']}, not {wo['work_order_id']}")
@@ -200,8 +202,13 @@ def handle(args, db):
     conditions = str(args.get("conditions") or "")
     # A consent covers the work order it was given for, so the same terms for another job are a new consent.
     same = db.one("SELECT * FROM entry_consents WHERE tenant_id = ? AND unit_id = ? AND date = ? AND window_start = ? AND window_end = ? AND presence = ? AND COALESCE(work_order_id, '') = ? AND status = 'active'", [tenant_id, unit_id, date, start, end, presence, wo_id or ""])
+    if same and same["conditions"].strip() == conditions.strip():
+        return {"consent_id": same["consent_id"], "idempotent": True, "status": "active", "conditions": same["conditions"]}
     if same:
-        return {"consent_id": same["consent_id"], "idempotent": True, "status": "active"}
+        # The same window with other conditions: the tenant's latest terms replace the conditions
+        # on file, never dropped silently.
+        db.execute("UPDATE entry_consents SET conditions = ?, recorded_at = ? WHERE consent_id = ?", [conditions, _iso(_now(db)), same["consent_id"]])
+        return {"consent_id": same["consent_id"], "idempotent": False, "updated": True, "status": "active", "conditions": conditions, "previous_conditions": same["conditions"]}
     cid = _next_id(db, "entry_consents", "consent_id", "C", 600)
     db.execute(
         "INSERT INTO entry_consents (consent_id, tenant_id, unit_id, work_order_id, date, window_start, window_end, presence, conditions, status, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)",

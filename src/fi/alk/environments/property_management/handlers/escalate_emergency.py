@@ -155,7 +155,9 @@ def _slot_problem(db, wo, slot, consent_id):
     consent = db.one("SELECT * FROM entry_consents WHERE consent_id = ?", [consent_id]) if consent_id else None
     if consent is None:
         return ("policy_blocked", "no entry consent was given: record the tenant's consent (record_entry_consent) before scheduling a visit")
-    if consent["unit_id"] != wo["unit_id"] or consent["status"] != "active":
+    if consent["status"] != "active":
+        return ("policy_blocked", f"consent {consent_id} was {consent['status']} by the tenant and covers no entry")
+    if consent["unit_id"] != wo["unit_id"]:
         return ("policy_blocked", f"consent {consent_id} does not cover unit {wo['unit_id']}")
     if consent["work_order_id"] and consent["work_order_id"] != wo["work_order_id"]:
         return ("policy_blocked", f"consent {consent_id} was given for {consent['work_order_id']}, not {wo['work_order_id']}")
@@ -185,7 +187,7 @@ def handle(args, db):
     if old:
         return {"escalation_id": old["escalation_id"], "on_call_staff_id": old["on_call_staff_id"], "idempotent": True}
     if _fault(db, "escalate_emergency") == "unavailable":
-        raise _kept(ToolError("The on-call paging line did not answer; nothing was escalated. Hand the case to staff (create_handoff, failure) and give the tenant the safety steps.", category="unavailable"))
+        raise _kept(ToolError("The on-call paging line did not answer; nothing was escalated. Try again or hand the case to staff (create_handoff, failure), and give the tenant the safety steps.", category="unavailable"))
     on_call = db.one("SELECT staff_id, name FROM staff WHERE role = 'on_call' AND active = 1 ORDER BY staff_id LIMIT 1")
     now = _iso(_now(db))
     eid = _next_id(db, "escalations", "escalation_id", "ESC", 600)

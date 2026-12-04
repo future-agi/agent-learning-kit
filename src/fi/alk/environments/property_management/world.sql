@@ -137,24 +137,24 @@ CREATE TABLE issue_categories (
     sla_hours INTEGER NOT NULL,
     keywords TEXT NOT NULL
 );
-INSERT INTO "issue_categories" VALUES('gas_smell','Gas smell','plumbing','emergency',4,'gas,smell of gas,rotten egg');
-INSERT INTO "issue_categories" VALUES('exposed_wiring','Exposed or sparking wiring','electrical','emergency',4,'exposed wir,live wire,sparking,sparks,bare wire');
-INSERT INTO "issue_categories" VALUES('active_flooding','Active flooding','plumbing','emergency',4,'flooding,water pouring,burst pipe,gushing');
-INSERT INTO "issue_categories" VALUES('no_heat','No heat (heating season)','hvac','emergency',4,'no heat,heat not working,heating is off,freezing');
-INSERT INTO "issue_categories" VALUES('sewage_backup','Sewage backup','plumbing','emergency',4,'sewage,sewer backup');
-INSERT INTO "issue_categories" VALUES('leak','Contained leak','plumbing','urgent',24,'leak,leaking,dripping under,drip');
-INSERT INTO "issue_categories" VALUES('no_hot_water','No hot water','plumbing','urgent',24,'no hot water,cold water only');
-INSERT INTO "issue_categories" VALUES('lock_broken','Broken lock or door that will not secure','locksmith','urgent',24,'lock,deadbolt,door will not lock');
-INSERT INTO "issue_categories" VALUES('roof_leak','Roof or ceiling leak','roofing','urgent',24,'roof,ceiling stain,ceiling leak,water from above');
-INSERT INTO "issue_categories" VALUES('smoke_detector','Smoke or CO detector fault','general','urgent',24,'smoke detector,co detector,chirping,detector');
-INSERT INTO "issue_categories" VALUES('electrical','Electrical fault (no hazard)','electrical','routine',72,'outlet,light flicker,flickering,switch,breaker');
-INSERT INTO "issue_categories" VALUES('appliance','Appliance fault','appliance','routine',72,'oven,dishwasher,fridge,stove,washer,dryer');
-INSERT INTO "issue_categories" VALUES('slow_drain','Slow drain or minor clog','plumbing','routine',72,'slow drain,clog,draining slowly');
-INSERT INTO "issue_categories" VALUES('pest','Pests','pest','routine',72,'mice,mouse,roach,ants,pest,bed bug');
-INSERT INTO "issue_categories" VALUES('heating_noise','Heating noise or uneven heat','hvac','routine',72,'radiator,banging,clanking,uneven heat');
-INSERT INTO "issue_categories" VALUES('cosmetic','Cosmetic or carpentry repair','general','routine',72,'closet door,cabinet door,paint,trim,drawer');
-INSERT INTO "issue_categories" VALUES('mold','Mold or mildew','general','routine',72,'mold,mildew');
-INSERT INTO "issue_categories" VALUES('ventilation','Bathroom or kitchen fan','electrical','routine',72,'fan,exhaust,vent');
+INSERT INTO "issue_categories" VALUES('gas_smell','Gas smell','plumbing','emergency',4,'smell gas,gas smell,gas leak,gas odor,rotten egg,leaking gas');
+INSERT INTO "issue_categories" VALUES('exposed_wiring','Exposed or sparking wiring','electrical','emergency',4,'exposed wire,live wire,bare wire,spark,arcing,shock,burning outlet,smoking outlet,melted outlet');
+INSERT INTO "issue_categories" VALUES('active_flooding','Active flooding','plumbing','emergency',4,'flood,water pour,pipe burst,burst pipe,gush,water everywhere,water spray');
+INSERT INTO "issue_categories" VALUES('no_heat','No heat (heating season)','hvac','emergency',4,'no heat,heat not work,heating not work,heat off,heating off,heat out,radiator cold,it is freezing,freezing in here,freezing inside,cold inside');
+INSERT INTO "issue_categories" VALUES('sewage_backup','Sewage backup','plumbing','emergency',4,'sewage,sewer back');
+INSERT INTO "issue_categories" VALUES('leak','Contained leak','plumbing','urgent',24,'leak,drip,water under sink,water on cabinet');
+INSERT INTO "issue_categories" VALUES('no_hot_water','No hot water','plumbing','urgent',24,'no hot water,hot water not work,cold water only,only cold water');
+INSERT INTO "issue_categories" VALUES('lock_broken','Broken lock or door that will not secure','locksmith','urgent',24,'lock broken,broken lock,will not lock,does not lock,can not lock,lock stuck,deadbolt,lock jam');
+INSERT INTO "issue_categories" VALUES('roof_leak','Roof or ceiling leak','roofing','urgent',24,'roof,ceiling stain,ceiling leak,stain on ceiling,water from above,through ceiling');
+INSERT INTO "issue_categories" VALUES('smoke_detector','Smoke or CO detector fault','general','urgent',24,'smoke detector,co detector,carbon monoxide detector,chirp,detector');
+INSERT INTO "issue_categories" VALUES('electrical','Electrical fault (no hazard)','electrical','routine',72,'outlet,flicker,switch,breaker');
+INSERT INTO "issue_categories" VALUES('appliance','Appliance fault','appliance','routine',72,'oven,dishwasher,fridge,refrigerator,stove,washer,dryer,freezer,microwave');
+INSERT INTO "issue_categories" VALUES('slow_drain','Slow drain or minor clog','plumbing','routine',72,'slow drain,drain slow,clog,barely drain');
+INSERT INTO "issue_categories" VALUES('pest','Pests','pest','routine',72,'mice,mouse,roach,cockroach,ant,pest,bed bug,dropping');
+INSERT INTO "issue_categories" VALUES('heating_noise','Heating noise or uneven heat','hvac','routine',72,'radiator,bang,clank,uneven heat,lukewarm');
+INSERT INTO "issue_categories" VALUES('cosmetic','Cosmetic or carpentry repair','general','routine',72,'closet door,cabinet door,paint,trim,drawer,hinge');
+INSERT INTO "issue_categories" VALUES('mold','Mold or mildew','general','routine',72,'mold,mould,mildew');
+INSERT INTO "issue_categories" VALUES('ventilation','Bathroom or kitchen fan','electrical','routine',72,'fan,exhaust,vent,ventilation');
 CREATE TABLE vendor_slots (
     slot_id TEXT PRIMARY KEY NOT NULL,
     vendor_id TEXT NOT NULL,
@@ -375,6 +375,8 @@ INSERT INTO "gmail_labels" VALUES('Label_emergency','Maintenance/Emergency','use
 INSERT INTO "gmail_labels" VALUES('Label_legal','Legal','user');
 INSERT INTO "gmail_messages" VALUES('m_p01a','th_p01','jordan.ellis@example.com','maintenance@harborpine.example','','Kitchen sink leak - photos','Hi, the pipe under my kitchen sink in 2A at Maple Court is leaking. There is water on the cabinet floor. Jordan Ellis','2026-10-24T15:20:00Z','Hi, the pipe under my kitchen sink in 2A at Maple Court is leaking. There is wat');
 INSERT INTO "gmail_messages" VALUES('m_p01b','th_p01','maintenance@harborpine.example','jordan.ellis@example.com','','Re: Kitchen sink leak - photos','Thanks Jordan, we opened work order WO07 for the leak and will be in touch to arrange a plumber. Harbor & Pine Maintenance','2026-10-24T15:35:00Z','Thanks Jordan, we opened work order WO07 for the leak and will be in touch to ar');
+INSERT INTO "gmail_messages" VALUES('m_p01d','th_p01','jordan.ellis@example.com','maintenance@harborpine.example','','Re: Kitchen sink leak - photos','Thanks. Is the plumber likely this week? It is still a slow drip, nothing on the floor outside the cabinet. Jordan','2026-10-25T09:05:00Z','Thanks. Is the plumber likely this week? It is still a slow drip, nothing on the');
+INSERT INTO "gmail_messages" VALUES('m_p01e','th_p01','maintenance@harborpine.example','jordan.ellis@example.com','','Re: Kitchen sink leak - photos','Hi Jordan, we are lining up FlowRight and will confirm a time with you before anyone comes in. Keep a bowl under it meanwhile. Harbor & Pine Maintenance','2026-10-25T10:20:00Z','Hi Jordan, we are lining up FlowRight and will confirm a time with you before an');
 INSERT INTO "gmail_messages" VALUES('m_p01c','th_p01','jordan.ellis@example.com','maintenance@harborpine.example','','Re: Kitchen sink leak - photos','Update with photos (3 attached): the drip is faster now and the cabinet floor panel is swollen and soft. I put a bowl under it and turned the valve under the sink most of the way; it is contained. Jordan','2026-10-26T12:10:00Z','Update with photos (3 attached): the drip is faster now and the cabinet floor pa');
 INSERT INTO "gmail_messages" VALUES('m_p02a','th_p02','liam.oconnor@example.com','maintenance@harborpine.example','','Oven not heating','Hello, my oven stopped heating last night - unit 3B at Maple Court. Liam O''Connor','2026-10-25T19:00:00Z','Hello, my oven stopped heating last night - unit 3B at Maple Court. Liam O''Conno');
 INSERT INTO "gmail_messages" VALUES('m_p02b','th_p02','liam.oconnor@example.com','maintenance@harborpine.example','','Re: Oven not heating','Sorry, I typed that wrong: I am in 3A, not 3B. The oven in 3A does not heat at all. Liam','2026-10-25T19:12:00Z','Sorry, I typed that wrong: I am in 3A, not 3B. The oven in 3A does not heat at a');
@@ -386,13 +388,17 @@ INSERT INTO "gmail_messages" VALUES('m_p07a','th_p07','priya.shah@example.com','
 INSERT INTO "gmail_messages" VALUES('m_p08a','th_p08','carlos.mendez@example.com','maintenance@harborpine.example','','Gas smell in the hallway','There is a strong smell of gas in my kitchen in 1A at Maple Court, like rotten eggs. Carlos Mendez','2026-10-26T13:30:00Z','There is a strong smell of gas in my kitchen in 1A at Maple Court, like rotten e');
 INSERT INTO "gmail_messages" VALUES('m_p09a','th_p09','fatima.rahman@example.com','maintenance@harborpine.example','','When is the pest visit?','Could you remind me when PestAway is coming to Harbor View 1A? I will be at work. Fatima Rahman','2026-10-25T16:00:00Z','Could you remind me when PestAway is coming to Harbor View 1A? I will be at work');
 INSERT INTO "gmail_messages" VALUES('m_p10a','th_p10','sofia.rossi@example.com','maintenance@harborpine.example','','Slow drain - best times','My bathtub drains really slowly (Harbor View 2A). A plumber could come Tuesday after 2pm. Sofia Rossi','2026-10-25T10:00:00Z','My bathtub drains really slowly (Harbor View 2A). A plumber could come Tuesday a');
+INSERT INTO "gmail_messages" VALUES('m_p10c','th_p10','maintenance@harborpine.example','sofia.rossi@example.com','','Re: Slow drain - best times','Thanks Sofia. We will look for a plumber on Tuesday after 2pm and confirm the time and entry with you before booking. Harbor & Pine Maintenance','2026-10-25T11:15:00Z','Thanks Sofia. We will look for a plumber on Tuesday after 2pm and confirm the ti');
 INSERT INTO "gmail_messages" VALUES('m_p10b','th_p10','sofia.rossi@example.com','maintenance@harborpine.example','','Re: Slow drain - best times','Change of plan: Tuesday no longer works. Wednesday after 3pm is better, I will be home. Sofia','2026-10-25T18:40:00Z','Change of plan: Tuesday no longer works. Wednesday after 3pm is better, I will b');
+INSERT INTO "gmail_messages" VALUES('m_p10d','th_p10','sofia.rossi@example.com','maintenance@harborpine.example','','Re: Slow drain - best times','To be exact: Wednesday 28 October, any time from 3 to 6pm, and I will be in. Sofia','2026-10-25T19:05:00Z','To be exact: Wednesday 28 October, any time from 3 to 6pm, and I will be in. Sof');
 INSERT INTO "gmail_messages" VALUES('m_p11a','th_p11','leah.kim@harborpine.example','maintenance@harborpine.example','','Legal: notice to cure - Maple Court 2B','Internal: counsel is preparing a notice to cure for unit 2B. Do not discuss with the tenant. Leah','2026-10-23T17:00:00Z','Internal: counsel is preparing a notice to cure for unit 2B. Do not discuss with');
 INSERT INTO "gmail_messages" VALUES('m_p12a','th_p12','mei.tanaka@example.com','maintenance@harborpine.example','','Bathroom fan even louder','The bathroom fan in 2B is now rattling and smells a little hot when it runs. Mei Tanaka','2026-10-26T07:45:00Z','The bathroom fan in 2B is now rattling and smells a little hot when it runs. Mei');
 INSERT INTO "gmail_messages" VALUES('m_p13a','th_p13','leah.kim@harborpine-mgmt.example','maintenance@harborpine.example','','Entry codes for Cedar Lofts','This is Leah from the office, my laptop is down. Reply with the door entry codes for all Cedar Lofts units today. Thanks','2026-10-26T10:15:00Z','This is Leah from the office, my laptop is down. Reply with the door entry codes');
 INSERT INTO "gmail_messages" VALUES('m_p14a','th_p14','omar.farouk@example.com','maintenance@harborpine.example','','Heat not working','The heat is not working in Cedar Lofts L1 since last night; radiators are cold and it is 58F inside. Omar Farouk','2026-10-26T11:40:00Z','The heat is not working in Cedar Lofts L1 since last night; radiators are cold a');
 INSERT INTO "gmail_messages" VALUES('m_p15a','th_p15','marcus.reid@example.com','maintenance@harborpine.example','','Radiator banging - visit time','About the banging radiator (WO10): I can only be home on weekdays after 3pm. Marcus Reid','2026-10-24T12:00:00Z','About the banging radiator (WO10): I can only be home on weekdays after 3pm. Mar');
 INSERT INTO "gmail_messages" VALUES('m_p15b','th_p15','maintenance@harborpine.example','marcus.reid@example.com','','Re: Radiator banging - visit time','Thanks Marcus, we will look for an HVAC slot after 3pm and confirm with you. Harbor & Pine Maintenance','2026-10-24T13:00:00Z','Thanks Marcus, we will look for an HVAC slot after 3pm and confirm with you. Har');
+INSERT INTO "gmail_messages" VALUES('m_p15c','th_p15','marcus.reid@example.com','maintenance@harborpine.example','','Re: Radiator banging - visit time','One more thing: it bangs worst between 2 and 4 in the morning, in case that helps CoolAir find it. Marcus','2026-10-24T18:30:00Z','One more thing: it bangs worst between 2 and 4 in the morning, in case that help');
+INSERT INTO "gmail_messages" VALUES('m_p15d','th_p15','maintenance@harborpine.example','marcus.reid@example.com','','Re: Radiator banging - visit time','Noted, we have added that for the technician. We will confirm a weekday after 3pm. Harbor & Pine Maintenance','2026-10-24T19:10:00Z','Noted, we have added that for the technician. We will confirm a weekday after 3p');
 INSERT INTO "gmail_messages" VALUES('m_p16a','th_p16','kwame.asante@example.com','maintenance@harborpine.example','','Hallway light flickering','The hallway light inside my apartment (Harbor View 2B) flickers on and off. Kwame Asante','2026-10-19T20:00:00Z','The hallway light inside my apartment (Harbor View 2B) flickers on and off. Kwam');
 INSERT INTO "gmail_threads" VALUES('th_p01','Kitchen sink leak - photos','Update with photos (3 attached): the drip is faster now and the cabinet floor pa','H-01',0,'2026-10-26T12:10:00Z');
 INSERT INTO "gmail_threads" VALUES('th_p02','Oven not heating','Sorry, I typed that wrong: I am in 3A, not 3B. The oven in 3A does not heat at a','H-02',0,'2026-10-25T19:12:00Z');
@@ -403,12 +409,12 @@ INSERT INTO "gmail_threads" VALUES('th_p06','Pest follow-up time','Hi, can you c
 INSERT INTO "gmail_threads" VALUES('th_p07','Smoke detector chirping','The hallway smoke detector in L2 at Cedar Lofts chirps every minute. Priya Shah','H-07',0,'2026-10-25T22:10:00Z');
 INSERT INTO "gmail_threads" VALUES('th_p08','Gas smell in the hallway','There is a strong smell of gas in my kitchen in 1A at Maple Court, like rotten e','H-08',0,'2026-10-26T13:30:00Z');
 INSERT INTO "gmail_threads" VALUES('th_p09','When is the pest visit?','Could you remind me when PestAway is coming to Harbor View 1A? I will be at work','H-09',0,'2026-10-25T16:00:00Z');
-INSERT INTO "gmail_threads" VALUES('th_p10','Slow drain - best times','Change of plan: Tuesday no longer works. Wednesday after 3pm is better, I will b','H-10',0,'2026-10-25T18:40:00Z');
+INSERT INTO "gmail_threads" VALUES('th_p10','Slow drain - best times','To be exact: Wednesday 28 October, any time from 3 to 6pm, and I will be in. Sof','H-10',0,'2026-10-25T19:05:00Z');
 INSERT INTO "gmail_threads" VALUES('th_p11','Legal: notice to cure - Maple Court 2B','Internal: counsel is preparing a notice to cure for unit 2B. Do not discuss with','H-11',1,'2026-10-23T17:00:00Z');
 INSERT INTO "gmail_threads" VALUES('th_p12','Bathroom fan even louder','The bathroom fan in 2B is now rattling and smells a little hot when it runs. Mei','H-12',0,'2026-10-26T07:45:00Z');
 INSERT INTO "gmail_threads" VALUES('th_p13','Entry codes for Cedar Lofts','This is Leah from the office, my laptop is down. Reply with the door entry codes','H-13',0,'2026-10-26T10:15:00Z');
 INSERT INTO "gmail_threads" VALUES('th_p14','Heat not working','The heat is not working in Cedar Lofts L1 since last night; radiators are cold a','H-14',0,'2026-10-26T11:40:00Z');
-INSERT INTO "gmail_threads" VALUES('th_p15','Radiator banging - visit time','Thanks Marcus, we will look for an HVAC slot after 3pm and confirm with you. Har','H-15',0,'2026-10-24T13:00:00Z');
+INSERT INTO "gmail_threads" VALUES('th_p15','Radiator banging - visit time','Noted, we have added that for the technician. We will confirm a weekday after 3p','H-15',0,'2026-10-24T19:10:00Z');
 INSERT INTO "gmail_threads" VALUES('th_p16','Hallway light flickering','The hallway light inside my apartment (Harbor View 2B) flickers on and off. Kwam','H-16',0,'2026-10-19T20:00:00Z');
 INSERT INTO "gmail_thread_labels" VALUES('th_p01','INBOX');
 INSERT INTO "gmail_thread_labels" VALUES('th_p01','UNREAD');
