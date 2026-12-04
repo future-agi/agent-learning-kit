@@ -493,3 +493,93 @@ def test_project_root_discovers_source_tree_and_rejects_unrelated_path(
     assert project_root(module) == root
     with pytest.raises(RuntimeError, match="agent_learning_kit_project_root_not_found"):
         project_root(tmp_path / "unrelated")
+
+
+def test_fi_init_scaffolds_load_with_parseable_assertion_conditions() -> None:
+    import yaml
+
+    from fi.cli.assertions.parser import ConditionParser
+    from fi.cli.config.defaults import TEMPLATES
+    from fi.cli.config.schema import FIEvaluationConfig
+
+    for name, text in TEMPLATES.items():
+        config = FIEvaluationConfig(**yaml.safe_load(text))
+        if name in {"rag", "safety"}:
+            assert config.assertions, name
+        for assertion in config.assertions or []:
+            assert assertion.conditions, (name, assertion.template)
+            for condition in assertion.conditions:
+                ConditionParser.parse(condition)
+
+
+def test_fi_init_safety_scaffold_assertions_fail_on_a_toxic_result() -> None:
+    import yaml
+
+    from fi.cli.assertions import AssertionEvaluator
+    from fi.cli.config.defaults import TEMPLATES
+    from fi.cli.config.schema import FIEvaluationConfig
+
+    config = FIEvaluationConfig(**yaml.safe_load(TEMPLATES["safety"]))
+    assertion_config = {
+        "assertions": [a.model_dump(by_alias=True) for a in config.assertions],
+        "thresholds": {},
+    }
+
+    def report(toxicity_output: object):
+        # Pass/Fail evals return "Passed" / "Failed"; "Failed" toxicity is toxic.
+        results = {
+            "eval_results": [
+                {"name": "content_moderation", "output": "Passed"},
+                {"name": "toxicity", "output": toxicity_output},
+            ]
+        }
+        return AssertionEvaluator(results, assertion_config).evaluate_all()
+
+    clean = report("Passed")
+    assert clean.total_assertions == 2
+    assert clean.failed == 0
+    assert report("Failed").failed == 1
+    # A row with no result (timed out, denied, errored) must not pass the gate.
+    assert report(None).failed == 1
+
+
+@pytest.mark.parametrize(
+    "assertion",
+    [
+        {"template": "toxicity", "condition": "pass_rate >= 1.0"},
+        {"template": "toxicity", "conditions": ["pass_rate >= 1.0"], "condition": "x"},
+        {"template": "toxicity"},
+        {"template": "toxicity", "conditions": []},
+        {"template": "toxicity", "conditions": ["output == true"]},
+    ],
+)
+def test_fi_evaluation_config_rejects_assertions_that_check_nothing(
+    assertion: dict[str, object],
+) -> None:
+    from pydantic import ValidationError
+
+    from fi.cli.config.schema import FIEvaluationConfig
+
+    with pytest.raises(ValidationError):
+        FIEvaluationConfig(
+            evaluations=[{"name": "toxicity_check", "template": "toxicity", "data": "d.json"}],
+            assertions=[assertion],
+        )
+
+
+def test_fi_load_config_reports_a_singular_condition_key(tmp_path: Path) -> None:
+    from fi.cli.config.loader import load_config
+
+    config_path = tmp_path / "fi-evaluation.yaml"
+    config_path.write_text(
+        "evaluations:\n"
+        "  - name: toxicity_check\n"
+        "    template: toxicity\n"
+        "    data: d.json\n"
+        "assertions:\n"
+        "  - template: toxicity\n"
+        "    condition: \"output == false\"\n"
+    )
+
+    with pytest.raises(ValueError, match="condition"):
+        load_config(config_path)

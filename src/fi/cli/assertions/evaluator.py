@@ -90,6 +90,12 @@ class AssertionEvaluator:
 
         # Extract scores/outputs
         outputs = [r.get('output') for r in eval_results]
+        # Pass/Fail evals return the strings "Passed" / "Failed"
+        outputs = [
+            {"passed": True, "failed": False}.get(o.strip().lower(), o)
+            if isinstance(o, str) else o
+            for o in outputs
+        ]
         runtimes = [r.get('runtime', 0) for r in eval_results if r.get('runtime')]
 
         # Calculate boolean pass/fail

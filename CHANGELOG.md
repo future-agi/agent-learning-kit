@@ -72,6 +72,14 @@ All notable release changes for Agent Learning Kit are tracked here.
   A local LLM judge error (`HybridEvaluator`) and an input a metric rejects now give no score (`output`
   `None`, the reason kept) instead of 0.0; for a rejected input this also holds for direct callers of a
   metric's `evaluate()` and of `fi.evals.evaluate()` (`score` and `passed` are `None`).
+- The `rag` and `safety` configs written by `fi init --template` now check their assertions: they used a
+  `condition:` key that was silently dropped, so `fi run` checked nothing and exited 0. They now use
+  `conditions:` with supported metrics. `fi-evaluation.yaml` assertions now reject unknown keys and need at
+  least one condition, and `fi validate` and `fi run` report a condition that does not parse as a configuration
+  error. Existing configs with `condition:` now fail to load; rename the key to `conditions:` (a list) and use a
+  metric such as `pass_rate >= 1.0`. Assertion metrics (`pass_rate`, `passed_count`, `failed_count` and the
+  `thresholds` shortcuts) now count `"Passed"` / `"Failed"` eval outputs as pass and fail; before, these
+  outputs never counted as a pass.
 - Text fetched from Vapi and Retell (prompts, state prompts, messages, tool descriptions and parameter
   schemas) now cleans every string containing `://`, stripping URL userinfo, query strings and
   fragments wherever a link appears in the text. Before, an inline link with a short plain query or
