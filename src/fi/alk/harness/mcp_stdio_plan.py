@@ -96,28 +96,129 @@ def server_modules(entry: Mapping[str, Any]) -> set[str]:
 _SKIPPED_FOLDERS = {"__pycache__", "node_modules", "site-packages", "venv"}
 
 
+def _is_type_checking(test: ast.expr) -> bool:
+    """Whether an `if` test is `TYPE_CHECKING` or `typing.TYPE_CHECKING`, whose body never runs."""
+    return (isinstance(test, ast.Name) and test.id == "TYPE_CHECKING") or (
+        isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING"
+    )
+
+
+def _run_nodes(tree: ast.AST) -> Iterable[ast.AST]:
+    """The nodes of `tree` that can run: everything but the body of an `if TYPE_CHECKING:`."""
+    stack: list[ast.AST] = [tree]
+    while stack:
+        node = stack.pop()
+        yield node
+        if isinstance(node, ast.If) and _is_type_checking(node.test):
+            stack.extend(node.orelse)
+            continue
+        stack.extend(ast.iter_child_nodes(node))
+
+
+def _literal(node: ast.expr | None) -> str | None:
+    return node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else None
+
+
+def _absolute(name: str, level: int, package: str | None) -> str | None:
+    """The absolute module a relative import names from `package`; None when it climbs above it."""
+    if level == 0:
+        return name
+    if package is None:
+        return None
+    parts = package.split(".") if package else []
+    if level - 1 > len(parts):
+        return None
+    base = parts[: len(parts) - (level - 1)]
+    return ".".join([*base, name] if name else base) or None
+
+
+# Calls that import a module named by their first argument, and the keyword naming the package a relative name is
+# read from.
+_IMPORT_CALLS = {"import_module": "package", "__import__": None}
+# Calls that load a file or module compose can't name from the source.
+_FILE_LOADERS = {"spec_from_file_location", "load_source", "run_path", "run_module"}
+
+
+def _loaded_names(tree: ast.AST, packages: Sequence[str | None]) -> tuple[set[str], bool]:
+    """The modules a file's code imports, each relative import read from each of `packages` (the file's package
+    as named from each folder it is found in), and whether it also imports a module compose can't name (a name
+    computed at run time, or a file loaded by path)."""
+    names: set[str] = set()
+    computed = False
+    for node in _run_nodes(tree):
+        if isinstance(node, ast.Import):
+            names.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            for package in packages:
+                base = _absolute(node.module or "", node.level, package)
+                if base is None:
+                    continue
+                names.add(base)
+                names.update(f"{base}.{alias.name}" for alias in node.names if alias.name != "*")
+        elif isinstance(node, ast.Call):
+            func = node.func
+            called = func.attr if isinstance(func, ast.Attribute) else func.id if isinstance(func, ast.Name) else ""
+            if called in _FILE_LOADERS:
+                computed = True
+            if called not in _IMPORT_CALLS:
+                continue
+            name = _literal(node.args[0]) if node.args else None
+            keyword = _IMPORT_CALLS[called]
+            anchor: ast.expr | None = node.args[1] if called == "import_module" and len(node.args) > 1 else None
+            anchor = next((item.value for item in node.keywords if keyword and item.arg == keyword), anchor)
+            if name is None or (anchor is not None and _literal(anchor) is None):
+                computed = True
+                continue
+            level = len(name) - len(name.lstrip("."))
+            absolute = _absolute(name[level:], level, _literal(anchor)) if level else name
+            if absolute is None:
+                computed = True
+            else:
+                names.add(absolute)
+    return names, computed
+
+
+def _packages_of(path: Path, bases: Sequence[Path]) -> list[str | None]:
+    """The package `path` is in, as named from each of `bases` it is below ("" at a base's top)."""
+    packages: list[str | None] = []
+    for base in bases:
+        try:
+            parts = path.relative_to(base).parts
+        except ValueError:
+            continue
+        folders = parts[:-1]
+        if all(part.isidentifier() for part in folders):
+            packages.append(".".join(folders))
+    return packages or [None]
+
+
 def imported_by_agent(folder: Path, module: str) -> bool:
-    """Whether a Python file in `folder`, other than `module`'s own, imports `module`."""
-    own = (folder / Path(*module.split("."))).with_suffix(".py").resolve()
-    parent, _, leaf = module.rpartition(".")
+    """Whether a Python file in `folder`, other than `module`'s own, loads `module`: an absolute or relative
+    import of it, of something in it, or of it from its package, or an `importlib.import_module` or `__import__`
+    of it with a literal name. Imports under `if TYPE_CHECKING:` never run and don't count. Where compose can't
+    tell (a module name computed at run time, a file loaded by path, a file it can't read or parse), it says
+    yes, so the door stays in front of the module's tools and the module's settings stay asked for."""
+    bases = [folder, folder / "src"]
+    own = set().union(*(_module_files(base, module) for base in bases))
+
+    def loads(name: str) -> bool:
+        return name == module or name.startswith(f"{module}.")
+
     for path in folder.rglob("*.py"):
         if any(part.startswith(".") or part in _SKIPPED_FOLDERS for part in path.relative_to(folder).parts[:-1]):
             continue
-        if path.resolve() == own:
+        resolved = path.resolve()
+        if resolved in own:
             continue
         try:
+            if path.stat().st_size > _LARGEST_SOURCE_FILE:
+                return True
             tree = ast.parse(path.read_text(encoding="utf-8"))
         except (OSError, SyntaxError, UnicodeDecodeError, ValueError):
-            continue
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                if any(alias.name == module or alias.name.startswith(f"{module}.") for alias in node.names):
-                    return True
-            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
-                if node.module == module or node.module.startswith(f"{module}."):
-                    return True
-                if parent and node.module == parent and any(alias.name == leaf for alias in node.names):
-                    return True
+            return True
+        names, computed = _loaded_names(tree, _packages_of(path, bases))
+        if computed or any(loads(name) for name in names):
+            return True
     return False
 
 

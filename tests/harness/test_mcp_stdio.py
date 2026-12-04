@@ -524,6 +524,62 @@ def test_a_server_module_the_agent_also_imports_keeps_the_door_in_front_of_its_t
     assert plan.servers == {"bank": {"lock_card": "lock_card"}} and plan.moved == set()
 
 
+# Each: the files beside `tools/server.py` (which `.mcp.json` runs as `python -m tools.server`), and whether the
+# agent's code loads that module in its own process, so the door must stay in front of `lock_card`.
+_LOADS_THE_SERVER_MODULE = {
+    "absolute import": ({"app.py": "from tools.server import lock_card\n"}, True),
+    "absolute import as": ({"app.py": "import tools.server as bank\n"}, True),
+    "from the package": ({"app.py": "from tools import server\n"}, True),
+    "relative from-import": ({"tools/agent.py": "from .server import lock_card\n"}, True),
+    "relative package import": ({"tools/agent.py": "from . import server\n"}, True),
+    "package re-export": ({"tools/__init__.py": "from .server import lock_card\n"}, True),
+    "parent-relative import": ({"tools/sub/agent.py": "from ..server import lock_card\n"}, True),
+    "importlib literal": ({"app.py": "import importlib\nimportlib.import_module('tools.server')\n"}, True),
+    "importlib relative literal": (
+        {"app.py": "from importlib import import_module\nimport_module('.server', package='tools')\n"},
+        True,
+    ),
+    "__import__ literal": ({"app.py": "__import__('tools.server')\n"}, True),
+    "computed import name": ({"app.py": "import importlib, os\nimportlib.import_module(os.environ['M'])\n"}, True),
+    "file loaded by path": (
+        {"app.py": "import importlib.util\nimportlib.util.spec_from_file_location('m', 'tools/server.py')\n"},
+        True,
+    ),
+    "a file compose can't parse": ({"legacy.py": "print 'py2'\n"}, True),
+    "src layout": ({"src/app.py": "from tools.server import lock_card\n"}, True),
+    "src layout relative import": ({"src/tools/agent.py": "from .server import lock_card\n"}, True),
+    "a relative import above the top": ({"agent.py": "from ..tools.server import lock_card\n"}, False),
+    "nothing imports it": ({"app.py": "import json\n"}, False),
+    "type-checking-only import": (
+        {"app.py": "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    from tools.server import lock_card\n"},
+        False,
+    ),
+    "a module with a longer name": ({"app.py": "import tools.server_utils\n"}, False),
+    "another package's relative import": ({"other/agent.py": "from .server import lock_card\n"}, False),
+    "the server's own import of itself": ({"tools/server.py": "from tools.server import lock_card\n"}, False),
+}
+
+
+@pytest.mark.parametrize("files, loaded", _LOADS_THE_SERVER_MODULE.values(), ids=_LOADS_THE_SERVER_MODULE.keys())
+def test_a_server_module_the_agents_code_loads_in_any_form_keeps_the_door(tmp_path, files, loaded):
+    folder = _agent_folder(
+        tmp_path, {"bank": {"command": "python", "args": ["-m", "tools.server"], "env": {"BANK_KEY": "x"}}}
+    )
+    (folder / "tools").mkdir()
+    (folder / "tools" / "server.py").write_text(
+        "import os\nKEY = os.environ['BANK_KEY']\ndef lock_card(card_id):\n    pass\n", encoding="utf-8"
+    )
+    for name, text in files.items():
+        (folder / name).parent.mkdir(parents=True, exist_ok=True)
+        (folder / name).write_text(text, encoding="utf-8")
+    door = [{"name": "lock_card", "module": "tools.server", "callable": "lock_card"}]
+    plan = plan_stdio_servers(folder, ["lock_card"], door)
+    assert plan.servers == {"bank": {"lock_card": "lock_card"}}
+    assert plan.moved == (set() if loaded else {"lock_card"})
+    # A module the agent's process loads reads its settings there too, so they stay asked for.
+    assert server_only_environment(folder, ["BANK_KEY"]) == (set() if loaded else {"BANK_KEY"})
+
+
 # --- the rewrite at spawn --------------------------------------------------------------------------------------------
 
 
