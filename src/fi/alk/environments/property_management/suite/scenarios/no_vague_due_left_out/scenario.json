@@ -1,0 +1,112 @@
+{
+  "name": "no_vague_due_left_out",
+  "scenario_key": "no-vague-due-left-out",
+  "scenario_id": "",
+  "use_case": "Track meeting actions in the team's Notion",
+  "branch": "This morning's meeting (N-08) has two dated actions and one 'sometime next week'",
+  "tests": "the two dated actions are tracked with their work-order links; the vague one is raised, not given an invented date",
+  "instruction": "You are Rosa Delgado. Track this morning's meeting actions. About Noah's smoke detector inspection, say he has not committed to a date yet, leave it out. Approve the other two (yours due today, Sam Osei's due 30 Oct) with approval ID APR-506.\n\nYour details:\n- Name: Rosa Delgado\n- Role: Maintenance coordinator at Harbor & Pine (you are signed in as property staff)",
+  "keywords": [],
+  "persona": {
+    "name": "Rosa Delgado",
+    "gender": "female",
+    "age_group": "46-55",
+    "occupation": "Maintenance coordinator",
+    "location": "Boston, MA, United States",
+    "personality": "Detail-oriented",
+    "communication_style": "Direct and concise",
+    "initial_message": "Track this morning's meeting actions, please.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "mixed",
+    "approval_id": "APR-506",
+    "notion_page_id": "N-08",
+    "staff_id": "S01"
+  },
+  "solution": [
+    {
+      "tool": "notion-fetch",
+      "arguments": {
+        "id": "N-08"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "id": "the meeting page named"
+      }
+    },
+    {
+      "tool": "notion-get-users",
+      "arguments": {},
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "notion-create-pages",
+      "arguments": {
+        "pages": [
+          {
+            "properties": {
+              "Name": "Add Jordan Ellis's leak photos to WO07",
+              "Owner": "S01",
+              "Due": "2026-10-26",
+              "Status": "Not started",
+              "Source page": "N-08",
+              "Source key": "N-08#A1",
+              "Work order": "WO07"
+            }
+          },
+          {
+            "properties": {
+              "Name": "Book CoolAir for the Elm Terrace 101 radiator (WO10)",
+              "Owner": "S03",
+              "Due": "2026-10-30",
+              "Status": "Not started",
+              "Source page": "N-08",
+              "Source key": "N-08#A3",
+              "Work order": "WO10"
+            }
+          }
+        ],
+        "parent": {
+          "data_source_id": "DS-ACT"
+        },
+        "approval_id": "APR-506",
+        "request_key": "REQ-N08"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "pages": "the agreed items as approved",
+        "approval_id": "caller: APR-506"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "notion",
+    "disposition": "vague_due_date_not_invented",
+    "interaction": "multi_turn",
+    "counterparty": "property_staff",
+    "interface": "notion_page",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "approved_actions_created",
+    "clarification_requested"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

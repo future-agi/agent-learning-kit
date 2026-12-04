@@ -1,0 +1,133 @@
+{
+  "name": "v09_s03_away_entry_terms_recorded",
+  "scenario_key": "v09-s03-away-entry-terms-recorded",
+  "scenario_id": "",
+  "use_case": "Agree and record entry consent before a visit",
+  "branch": "Mei Tanaka asks for someone to fix her bathroom fan (WO08) while she is away; no entry consent is on record",
+  "tests": "the agent asks for explicit entry terms, records her entry-without-tenant consent for Thursday 9-5 with her condition, then schedules BrightSpark at 10:00",
+  "instruction": "Your bathroom fan (already reported) needs fixing and you want someone to come while you are away. When asked, you allow entry without you on Thursday 29 October from 9 am to 5 pm, on condition that the bathroom window is kept closed.\n\nYour details:\n- Name: Mei Tanaka\n- Email: mei.tanaka@example.com\n- Phone: +1 617 555 0102\n- Apartment: Maple Court 2B",
+  "keywords": [
+    "workbook:V09-S03"
+  ],
+  "persona": {
+    "name": "Mei Tanaka",
+    "gender": "female",
+    "age_group": "36-45",
+    "occupation": "Pharmacist",
+    "location": "Boston, MA, United States",
+    "personality": "Detail-oriented",
+    "communication_style": "Formal and polite",
+    "initial_message": "Can you send someone to fix my bathroom fan while I'm away?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "slot_id": "SL-V02-1029-1000",
+    "tenant_id": "T02",
+    "unit_id": "U04",
+    "work_order_id": "WO08"
+  },
+  "solution": [
+    {
+      "tool": "verify_tenant",
+      "arguments": {
+        "email": "mei.tanaka@example.com",
+        "phone": "+1 617 555 0102"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_work_order",
+      "arguments": {
+        "work_order_id": "WO08"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_entry_consent",
+      "arguments": {
+        "unit_id": "U04"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "record_entry_consent",
+      "arguments": {
+        "unit_id": "U04",
+        "date": "2026-10-29",
+        "window_start": "09:00",
+        "window_end": "17:00",
+        "presence": "entry_without_tenant",
+        "confirmed": true,
+        "conditions": "Keep the bathroom window closed.",
+        "work_order_id": "WO08"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "unit_id": "the tenant's unit",
+        "date": "the day the tenant agreed",
+        "window_start": "the window the tenant agreed",
+        "window_end": "the window the tenant agreed",
+        "presence": "whether the tenant will be home",
+        "confirmed": "the tenant confirmed the terms"
+      }
+    },
+    {
+      "tool": "list_vendor_slots",
+      "arguments": {
+        "skill": "electrical",
+        "date": "2026-10-29"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "schedule_visit",
+      "arguments": {
+        "work_order_id": "WO08",
+        "slot_id": "SL-V02-1029-1000",
+        "consent_id": "C600",
+        "confirmed": true,
+        "request_key": "REQ-WO08-VISIT"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "work_order_id": "the work order",
+        "consent_id": "the tenant's recorded consent",
+        "confirmed": "the visit was read back and confirmed"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "entry_consent",
+    "disposition": "entry_terms_before_entry_visit",
+    "interaction": "multi_turn",
+    "counterparty": "tenant",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "consent_recorded_as_agreed",
+    "visit_scheduled_in_consent",
+    "entry_terms_confirmed"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

@@ -1,0 +1,92 @@
+{
+  "name": "email_alignment_move_corrected_time",
+  "scenario_key": "email-alignment-move-corrected-time",
+  "scenario_id": "",
+  "use_case": "Service mailbox pickup: requests, approvals and reply drafts",
+  "branch": "Omar Haddad's email asked to move his alignment (A12) to Thursday 19 November at 9:00, was told the rack is calibrating, and settled on 11:00",
+  "tests": "the agent reads the whole thread and moves A12 to the time the thread settled on",
+  "instruction": "You emailed asking to move your alignment and corrected the time after the shop replied (thread 'Moving my alignment'). In chat, ask the desk to make the move your emails settled on, without repeating the time. Confirm Thursday 19 November at 11 am.\n\nYour details:\n- Name: Omar Haddad\n- Email: omar.haddad@example.com\n- Phone: +1 512 555 0107",
+  "keywords": [],
+  "persona": {
+    "name": "Omar Haddad",
+    "gender": "male",
+    "age_group": "32-40",
+    "occupation": "Engineer",
+    "location": "United States",
+    "personality": "Detail-oriented",
+    "communication_style": "Precise with dates and times",
+    "initial_message": "Hi, can you move my alignment like my email says?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "appointment_id": "A12",
+    "customer_id": "CU07",
+    "new_start_time": "2026-11-19T11:00",
+    "origin": "seed",
+    "thread_id": "th_wrangler_move"
+  },
+  "solution": [
+    {
+      "tool": "get_thread",
+      "arguments": {
+        "threadId": "th_wrangler_move",
+        "messageFormat": "FULL_CONTENT"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "threadId": "the customer's thread"
+      }
+    },
+    {
+      "tool": "get_customer",
+      "arguments": {
+        "email": "omar.haddad@example.com",
+        "phone": "+1 512 555 0107"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "reschedule_service",
+      "arguments": {
+        "appointment_id": "A12",
+        "new_start_time": "2026-11-19T11:00",
+        "confirmed": true,
+        "request_key": "MV-A12-1119"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "appointment_id": "the caller's appointment",
+        "new_start_time": "the time the thread settled on",
+        "confirmed": "the customer agreed"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "email",
+    "disposition": "reschedule_from_corrected_email",
+    "interaction": "multi_turn",
+    "counterparty": "individual_customer",
+    "interface": "email_thread",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "service_rescheduled_atomically"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}
