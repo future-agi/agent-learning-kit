@@ -123,7 +123,18 @@ in any language, config, an example env file, a start script, including hidden f
 virtual-env, cache and dependency folders don't count, and a file too large or unreadable to scan
 keeps every setting.
 
-Not covered yet: Node and other languages; servers the agent's code starts itself rather than
+An MCP server the agent starts from its own code (for example `StdioServerParameters(command="python",
+args=["server.py"])`, an OpenAI Agents SDK `MCPServerStdio`, or a server listed in a config file other
+than the start folder's `.mcp.json`) is not swapped. If the reading found its tools as functions of that
+server's module, compose refuses them by name (`compose_agent_tools_unbound`) when no file of the agent
+imports the module and some other file starts it as a program: its file path or `-m <module>` in code
+or config, or a console script that runs it. Otherwise the real server would start in the world and
+call its own backend. List the server in `.mcp.json` in the folder the agent starts from, or run the
+tools in the agent's own process. When compose can't tell (the module is imported under a name an
+installed package maps, say), the agent is composed as before.
+
+Not covered yet: agents written in Node and other languages (a Node or other-language server in a
+Python agent's `.mcp.json` is swapped like any other); servers the agent's code starts itself rather than
 through `.mcp.json`; other config files (`mcp.json`, `claude_desktop_config.json`, a framework's own
 settings); Windows-style paths in a server's command.
 
