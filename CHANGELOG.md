@@ -56,6 +56,10 @@ All notable release changes for Agent Learning Kit are tracked here.
   link keep running without re-adapting because the pre-run drift check also accepts fingerprints
   from the previous cleaning rule (rolling back to an older kit still refuses bindings newly adapted
   after this change).
+- A Postgres seed or migration from `pg_dump` whose `COPY ... FROM stdin` rows hold an apostrophe (a name like
+  O'Brien) now builds as dumped. The rows were read as SQL, so the `ALTER TABLE ... DISABLE/ENABLE TRIGGER ALL`
+  and `OWNER TO` lines after them were run as written instead of being switched to replica mode or left out: the
+  build failed on a table with a foreign key, or the world could be sealed with a table's triggers turned off.
 - A run reported to the platform now links to its connected agent, `/dashboard/agents/connected/{id}/overview`
   (a page added in platform v1.53.0, so a self-hosted platform before v1.53.0 shows a missing page there),
   instead of the old simulation view (`/dashboard/simulate/test/...`), which is being retired. A platform `ui_url`

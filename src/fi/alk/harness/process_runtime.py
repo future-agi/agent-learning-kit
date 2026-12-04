@@ -51,7 +51,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
-from typing import Any, Callable, Mapping, Protocol, Sequence
+from typing import Any, Callable, Iterator, Mapping, Protocol, Sequence
 from urllib.parse import quote as urlquote, urlsplit
 
 from pydantic import BaseModel, Field, JsonValue, PrivateAttr, ValidationError
@@ -5191,10 +5191,32 @@ def _sql_state_after(line: str, state: str | None) -> str | None:
             state = f"/*{depth}" if depth else None
 
 
+# pg_dump's one-line `COPY ... FROM stdin;`: its rows follow, up to a `\.` line, and are data, never SQL.
+_COPY_FROM_STDIN = re.compile(r"^\s*COPY\b[^;]*\bFROM\s+STDIN\b[^;]*;", re.IGNORECASE)
+
+
+def _lines_outside_sql(lines: list[str]) -> Iterator[tuple[str, bool]]:
+    """Each line, and whether it starts outside any string, comment, dollar-quoted body or COPY ... FROM stdin data.
+    The data runs to its `\\.` line and leaves the lexer where the COPY left it, as `bundle_sql.bundle_statements`
+    reads it, so a lone apostrophe in a row (O'Brien) hides nothing after it."""
+    state: str | None = None
+    copying = False
+    for line in lines:
+        if copying:
+            yield line, False
+            copying = line not in ("\\.\n", "\\.")
+            continue
+        yield line, state is None
+        if state is None and _COPY_FROM_STDIN.match(line):
+            copying = True
+        else:
+            state = _sql_state_after(line, state)
+
+
 def _without_ownership(file: Path) -> tuple[Path, int]:
     """A migration file without the dump's ownership and extension-comment statements, and how many it left out; the
-    file itself when it has none. Only a line that starts outside any string, comment or dollar-quoted body is
-    considered."""
+    file itself when it has none. Only a line that starts outside any string, comment, dollar-quoted body or COPY
+    data is considered."""
     if file.suffix.lower() != ".sql":
         return file, 0
     try:
@@ -5202,15 +5224,13 @@ def _without_ownership(file: Path) -> tuple[Path, int]:
     except (OSError, UnicodeDecodeError):
         return file, 0
     kept: list[str] = []
-    state: str | None = None
     skipped = 0
-    for line in lines:
-        if state is None and _OWNERSHIP_ONLY.match(line):
+    for line, outside in _lines_outside_sql(lines):
+        if outside and _OWNERSHIP_ONLY.match(line):
             skipped += 1
             kept.append("-- left out by the harness (ownership): " + line.strip() + "\n")
             continue
         kept.append(line)
-        state = _sql_state_after(line, state)
     if not skipped:
         return file, 0
     descriptor, name = tempfile.mkstemp(prefix="migration-", suffix=".sql")
@@ -5237,17 +5257,15 @@ def _without_trigger_toggles(file: Path) -> tuple[Path, int]:
     except (OSError, UnicodeDecodeError):
         return file, 0
     kept: list[str] = []
-    state: str | None = None
     changed = 0
-    for line in lines:
-        toggle = _TRIGGER_TOGGLE.match(line) if state is None else None
+    for line, outside in _lines_outside_sql(lines):
+        toggle = _TRIGGER_TOGGLE.match(line) if outside else None
         if toggle:
             changed += 1
             mode = "replica" if toggle.group(1) == "DISABLE" else "DEFAULT"
             kept.append(f"SET session_replication_role = {mode};  -- was: {line.strip()}\n")
             continue
         kept.append(line)
-        state = _sql_state_after(line, state)
     if not changed:
         return file, 0
     descriptor, name = tempfile.mkstemp(prefix="seed-", suffix=".sql")
