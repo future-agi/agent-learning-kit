@@ -4,6 +4,7 @@ Provides the core AutoEvalPipeline class for creating and running
 evaluation pipelines from natural language descriptions or templates.
 """
 
+import inspect
 import logging
 import time
 from typing import Dict, Any, List, Optional, Type, Union
@@ -60,10 +61,13 @@ def _get_eval_class(name: str) -> Optional[Type]:
 
 
 def _scanner_classes() -> Dict[str, Type]:
-    """The scanners a configuration may name: the exported scanner classes, then registered ones.
+    """The scanners a configuration may name: the exported scanner classes and scanner
+    factories (such as ``PIIScanner``), then registered ones.
 
-    Only real scanner classes count, never another attribute of the scanners package
-    (a submodule such as ``jailbreak`` or a helper such as ``create_default_pipeline``).
+    Only names ending in ``Scanner`` that are scanner classes or plain functions count,
+    never another attribute of the scanners package (a submodule such as ``jailbreak`` or
+    a helper such as ``create_default_pipeline``). What a factory returns is checked when
+    the pipeline is built.
     """
     classes: Dict[str, Type] = {}
     try:
@@ -72,12 +76,8 @@ def _scanner_classes() -> Dict[str, Type]:
 
         for name in getattr(scanner_module, "__all__", ()):
             obj = getattr(scanner_module, name, None)
-            if (
-                name.endswith("Scanner")
-                and isinstance(obj, type)
-                and issubclass(obj, BaseScanner)
-                and obj is not BaseScanner
-            ):
+            is_class = isinstance(obj, type) and issubclass(obj, BaseScanner) and obj is not BaseScanner
+            if name.endswith("Scanner") and (is_class or inspect.isfunction(obj)):
                 classes[name] = obj
     except ImportError:
         pass
@@ -362,6 +362,10 @@ class AutoEvalPipeline:
 
             try:
                 instance = scanner_class(**scanner_config.params)
+                from fi.evals.guardrails.scanners.base import BaseScanner
+
+                if not isinstance(instance, BaseScanner):
+                    raise TypeError(f"{scanner_config.name} did not return a scanner")
                 # Set threshold and action if the scanner supports them
                 if hasattr(instance, "threshold"):
                     instance.threshold = scanner_config.threshold

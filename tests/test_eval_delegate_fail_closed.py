@@ -802,16 +802,38 @@ def test_a_refused_row_after_a_completed_row_still_blocks(server, status):
     assert _cat(result, "toxicity") == REFUSED
 
 
-def test_every_advertised_scanner_name_resolves_to_a_scanner_class():
+def test_every_advertised_scanner_name_builds_a_scanner():
     from fi.evals.autoeval.pipeline import _get_scanner_class, _scanner_names
     from fi.evals.guardrails.scanners.base import BaseScanner
 
     names = _scanner_names()
-    assert "JailbreakScanner" in names and "EvalDelegateScanner" in names
+    for expected in ("JailbreakScanner", "EvalDelegateScanner", "PIIScanner", "ToxicityScanner", "BiasScanner"):
+        assert expected in names, expected
     assert "ScannerPipeline" not in names and "create_default_pipeline" not in names
-    for name in names:
-        cls = _get_scanner_class(name)
-        assert isinstance(cls, type) and issubclass(cls, BaseScanner), name
+    for name in ("PIIScanner", "ToxicityScanner", "BiasScanner", "SafetyScanner", "ContentModerationScanner"):
+        assert isinstance(_get_scanner_class(name)(), BaseScanner), name
+
+
+def test_every_built_in_template_and_recommended_scanner_builds():
+    # The shipped templates and the recommender name scanners (including the factory
+    # aliases such as PIIScanner); each must build, not fail as unknown.
+    from fi.evals.autoeval import AutoEvalPipeline
+    from fi.evals.autoeval.config import AutoEvalConfig, ScannerConfig
+    from fi.evals.autoeval.recommender import SCANNER_MAPPINGS
+    from fi.evals.autoeval.templates import TEMPLATES
+
+    for name, template in TEMPLATES.items():
+        pipeline = AutoEvalPipeline.from_config(template)
+        pipeline._build_scanner_pipeline()
+        enabled = [s for s in template.scanners if s.enabled]
+        assert len(pipeline._scanner_instances) == len(enabled), name
+
+    for key, scanner_name in SCANNER_MAPPINGS.items():
+        pipeline = AutoEvalPipeline.from_config(
+            AutoEvalConfig(name="recommended", scanners=[ScannerConfig(name=scanner_name, action="block")])
+        )
+        pipeline._build_scanner_pipeline()
+        assert len(pipeline._scanner_instances) == 1, key
 
 
 @pytest.mark.parametrize(
@@ -829,3 +851,24 @@ def test_add_refuses_what_it_cannot_use(item):
     with pytest.raises(TypeError, match="add\\(\\) takes"):
         pipeline.add(item)
     assert pipeline.config.scanners == []
+
+
+@pytest.mark.parametrize("bad", [{"name": None}, {"runtime": None}], ids=["null_name", "null_runtime"])
+def test_a_malformed_completed_row_does_not_turn_a_refusal_into_an_error(server, bad):
+    # A completed row that does not parse must not make the refused batch an error,
+    # which fail_open would pass.
+    completed = {"name": "toxicity", "reason": "finished", "runtime": 10, "output": "Passed", **bad}
+    server["status"], server["body"] = 429, {
+        "status": False,
+        "code": "rate_limited",
+        "message": "quota hit",
+        "completed_results": [completed],
+        "failed_index": 1,
+    }
+    scanner = _scanner(fail_open=True, action=ScannerAction.FLAG)
+
+    result = scanner.scan(CONTENT)
+
+    assert not result.passed
+    assert result.action == ScannerAction.BLOCK
+    assert _cat(result, "toxicity") == REFUSED

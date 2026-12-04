@@ -377,16 +377,31 @@ class Evaluator(APIKeyAuth):
                         )
                     )
                 except EvaluationBatchDenied as denial:
-                    # Keep the items that already ran; mark the rest as refused.
-                    all_results.extend(
-                        EvalResponseHandler.convert_to_batch_results(
-                            {"result": [{"evaluations": denial.completed_results}]}
-                        ).eval_results
-                    )
+                    # Keep the items that already ran; mark the rest as refused. A completed
+                    # row that does not parse is refused too, so the refusal never becomes
+                    # an error, and the server's index cannot ask for more rows than the batch.
+                    size = _batch_size(inputs)
+                    completed = []
+                    for row in denial.completed_results[:size]:
+                        try:
+                            completed.extend(
+                                EvalResponseHandler.convert_to_batch_results(
+                                    {"result": [{"evaluations": [row]}]}
+                                ).eval_results
+                            )
+                        except Exception:
+                            completed.append(
+                                EvalResult(
+                                    name=eval_name, output=None, reason=str(denial), runtime=0,
+                                    status_code=denial.status_code,
+                                )
+                            )
+                    all_results.extend(completed)
                     failed_index = denial.failed_index
                     if failed_index is None:
                         failed_index = len(denial.completed_results)
-                    refused = max(_batch_size(inputs) - failed_index, 1)
+                    failed_index = min(max(failed_index, 0), size)
+                    refused = max(size - failed_index, 1)
                     logging.getLogger(__name__).error(
                         f"Evaluation refused for {refused} item(s) from index "
                         f"{failed_index}: {denial}"
