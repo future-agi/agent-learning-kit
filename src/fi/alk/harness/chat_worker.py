@@ -20,7 +20,18 @@ from .bundle_v2 import EvidenceSeam
 from .call_runner import ArtifactUploader, CallRunnerContext
 from .chat_call_runner import _check_text_usage, handler_child_for
 from .handler_child import HandlerChannel
-from .hosted_scheduler import USER_CANCELED, CallAborted, CallCancelled, CallOutcome, Scenario, World, call_sealed
+from fi.simulate.runtime.failures import PROVIDER_THROTTLE_STATUS_CODES
+
+from .hosted_scheduler import (
+    USER_CANCELED,
+    CallAborted,
+    CallCancelled,
+    CallOutcome,
+    ProviderRateLimitedError,
+    Scenario,
+    World,
+    call_sealed,
+)
 from .isolated_process import IsolatedWorkerError, run_json_worker, run_worker, stop_requested
 from .outbound import ArtifactKind
 from .privilege import IsolationMode, isolation_mode
@@ -74,6 +85,11 @@ class IsolatedChatCallRunner:
         self._context = context
         # Each trial runs in a worker of its own, so whether it started from the seed is read here, before its setup.
         self._records = TrialRecords(sealed_seed(context.work_directory))
+
+    @property
+    def provider(self) -> str | None:
+        connector = self._context.job.agent.connector.strip().lower()
+        return "retell" if connector == "retell_chat" else None
 
     async def before_setup(self, runtime: EnvironmentRuntime) -> None:
         """Read the trial's start on its reset world, before the scenario's setup writes."""
@@ -194,6 +210,21 @@ class IsolatedChatCallRunner:
             # The worker sealed the call the person stopped: what it kept goes with the stop.
             raise CallCancelled(partial=outcome)
         if "error" in result:
+            rate_limit = result.get("rate_limit")
+            if (
+                isinstance(rate_limit, dict)
+                and isinstance(rate_limit.get("provider"), str)
+                and rate_limit.get("status_code") in PROVIDER_THROTTLE_STATUS_CODES
+                and isinstance(rate_limit.get("retry_after_s"), int)
+                and not isinstance(rate_limit.get("retry_after_s"), bool)
+            ):
+                raise ProviderRateLimitedError(
+                    f"chat_worker_failed: {result['error']}",
+                    provider=rate_limit["provider"],
+                    status_code=rate_limit["status_code"],
+                    retry_after_s=rate_limit["retry_after_s"],
+                    partial=outcome,
+                )
             raise CallAborted(
                 f"chat_worker_failed: {result['error']}",
                 marker=result.get("error_marker"),
@@ -352,6 +383,12 @@ async def main() -> None:
             "error_code": exc.code,
             "error_marker": exc.marker,
         }
+        if isinstance(exc, ProviderRateLimitedError):
+            result["rate_limit"] = {
+                "provider": exc.provider,
+                "status_code": exc.status_code,
+                "retry_after_s": exc.retry_after_s,
+            }
         if exc.partial is not None:
             result["partial"] = asdict(exc.partial)
         if collector.artifacts:

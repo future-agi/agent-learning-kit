@@ -121,6 +121,12 @@ from fi.simulate.runtime import (
     derive_test_case_id,
     new_run_id,
 )
+from fi.simulate.runtime.failures import (
+    MAX_PROVIDER_RETRY_AFTER_SECONDS,
+    PROVIDER_THROTTLE_STATUS_CODES,
+    parse_retry_after_seconds,
+    resolve_provider_retry_after_seconds,
+)
 from fi.simulate.simulation.engines.base import BaseEngine
 from fi.simulate.simulation.generator import ScenarioGenerator
 from fi.simulate.simulation.models import Persona, Scenario, TestCaseResult, TestReport
@@ -2560,7 +2566,9 @@ class LiveKitEngine(BaseEngine):
                             "transport": transport.kind,
                         },
                     )
-                    outcome = _web_bridge_start_failure(exc)
+                    outcome = _web_bridge_start_failure(
+                        exc, provider=profile.bridge_provider
+                    )
                     raise _PreparationFailed
             if profile.places_outbound_call and api_client is not None:
                 try:
@@ -2685,14 +2693,22 @@ class LiveKitEngine(BaseEngine):
                             "test_case_id": test_case_id,
                         },
                     )
+                    originator_details = _safe_provider_error_details(
+                        exc, operation=f"{name}_call_start"
+                    )
+                    originator_details.setdefault("provider", name)
+                    originator_status = originator_details.get("http_status")
+                    originator_retryable = bool(getattr(exc, "retryable", False)) or (
+                        isinstance(originator_status, int)
+                        and (originator_status == 429 or originator_status >= 500)
+                    )
                     outcome = _failure_outcome(
                         TestCaseStatus.FAILED,
                         FailureStage.PREPARING,
                         f"{name}_call_start_failed",
                         f"Failed to start the {name.capitalize()} call",
-                        details=_safe_provider_error_details(
-                            exc, operation=f"{name}_call_start"
-                        ),
+                        retryable=originator_retryable,
+                        details=originator_details,
                     )
                     raise _PreparationFailed
             if (
@@ -5586,16 +5602,25 @@ def _has_natural_terminal_exchange(
     return False
 
 
-def _web_bridge_start_failure(exc: BaseException) -> _CaseOutcome:
+def _web_bridge_start_failure(
+    exc: BaseException, *, provider: str | None = None
+) -> _CaseOutcome:
     """The case outcome when a provider's web bridge doesn't start. A cause the bridge marks
     as passing (a rate limit, media servers at capacity, a timeout) can be retried."""
+    details = _safe_provider_error_details(exc, operation="web_bridge_start")
+    resolved_provider = provider or getattr(exc, "provider", None)
+    if (
+        isinstance(resolved_provider, str)
+        and re.fullmatch(r"[a-z0-9_-]{1,64}", resolved_provider.strip().lower())
+    ):
+        details.setdefault("provider", resolved_provider.strip().lower())
     return _failure_outcome(
         TestCaseStatus.FAILED,
         FailureStage.PREPARING,
         "web_bridge_start_failed",
         "Failed to start the provider web bridge",
         retryable=bool(getattr(exc, "retryable", False)),
-        details=_safe_provider_error_details(exc, operation="web_bridge_start"),
+        details=details,
     )
 
 
@@ -6035,7 +6060,7 @@ _LIVEKIT_INBOUND_TRUNK_ENV = "LIVEKIT_INBOUND_TRUNK_ID"
 
 
 def _safe_provider_error_details(
-    exc: Exception, *, operation: str
+    exc: BaseException, *, operation: str
 ) -> dict[str, object]:
     """Extract sanitized error attributes for report failures.
 
@@ -6045,15 +6070,27 @@ def _safe_provider_error_details(
 
     code = getattr(exc, "code", None)
     code_value = getattr(code, "value", code)
-    status = getattr(exc, "status", None) or getattr(exc, "status_code", None)
+    response = getattr(exc, "response", None)
+    status = (
+        getattr(exc, "status", None)
+        or getattr(exc, "status_code", None)
+        or getattr(response, "status_code", None)
+    )
     details: dict[str, object] = {
         "operation": operation,
         "exception_type": type(exc).__name__,
     }
+    provider_name = getattr(exc, "provider", None)
+    if (
+        isinstance(provider_name, str)
+        and re.fullmatch(r"[a-z0-9_-]{1,64}", provider_name.strip().lower())
+    ):
+        details["provider"] = provider_name.strip().lower()
     if isinstance(code_value, (str, int)) and re.fullmatch(
         r"[a-z_]{1,64}|[0-9]{3}", str(code_value)
     ):
         details["provider_code"] = code_value
+    http_status: int | None = None
     if status is not None:
         try:
             http_status = int(status)
@@ -6061,6 +6098,19 @@ def _safe_provider_error_details(
             http_status = None
         if http_status is not None and 100 <= http_status <= 599:
             details["http_status"] = http_status
+    if http_status in PROVIDER_THROTTLE_STATUS_CODES:
+        retry_after_s = getattr(exc, "retry_after_s", None)
+        if retry_after_s is None:
+            retry_after_s = resolve_provider_retry_after_seconds(
+                status=http_status,
+                retry_after_s=parse_retry_after_seconds(
+                    getattr(response, "headers", None)
+                ),
+            )
+        if isinstance(retry_after_s, int) and not isinstance(retry_after_s, bool):
+            details["retry_after_s"] = max(
+                0, min(retry_after_s, MAX_PROVIDER_RETRY_AFTER_SECONDS)
+            )
     metadata = getattr(exc, "metadata", None)
     if isinstance(metadata, dict):
         for key in ("sip_status_code", "sip-code"):

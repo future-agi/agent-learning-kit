@@ -45,10 +45,13 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Mapping, Protocol, Sequence
+from typing import Any, Awaitable, Callable, Literal, Mapping, Protocol, Sequence
+
+from fi.simulate.runtime.failures import MAX_PROVIDER_RETRY_AFTER_SECONDS
 
 from . import observability
 from .job import FailureDomain, HarnessStage
+from .provider_pause import ProviderPauseGate, SleepCallback, ThrottleStatusCode
 from .checks import check_reads, reference_of, takes_reference
 from .joint_judge import OFF_SCRIPT
 from .judge import INCONCLUSIVE, NOT_APPLICABLE, UNMEASURED, verdict_named
@@ -350,6 +353,34 @@ class CallCancelled(CallAborted):
         super().__init__(message, partial=partial, code=USER_CANCELED)
 
 
+PROVIDER_RATE_LIMITED = "provider_rate_limited"
+
+
+class ProviderRateLimitedError(CallAborted):
+    """A provider returned retryable HTTP 429 or 503; new call dispatch pauses for Retry-After."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        provider: str,
+        status_code: ThrottleStatusCode,
+        retry_after_s: int,
+        partial: CallOutcome | None = None,
+    ) -> None:
+        super().__init__(
+            message,
+            partial=partial,
+            marker=PROVIDER_RATE_LIMITED,
+            code=PROVIDER_RATE_LIMITED,
+        )
+        self.provider = provider
+        self.status_code: ThrottleStatusCode = status_code
+        self.retry_after_s = max(
+            0, min(int(retry_after_s), MAX_PROVIDER_RETRY_AFTER_SECONDS)
+        )
+
+
 class CallRunner(Protocol):
     async def run(
         self,
@@ -472,6 +503,17 @@ class OutboundPort(Protocol):
 
     async def world_unhealthy(self, *, world_index: int, cause: str) -> None: ...
 
+    async def provider_paused(
+        self,
+        *,
+        provider: str,
+        status_code: Literal[429, 503],
+        retry_after_s: int,
+        queued: int,
+    ) -> None: ...
+
+    async def provider_resumed(self, *, provider: str) -> None: ...
+
     async def log(self, *, level: str, message: str) -> None: ...
 
     async def receipt(self, receipt: ResultReceipt) -> None: ...
@@ -526,6 +568,7 @@ _CODE_DOMAIN: dict[str, FailureDomain] = {
     "user_canceled": FailureDomain.PLATFORM_SYNC,
     "usage_exhausted": FailureDomain.PLATFORM_SYNC,
     "usage_check_failed": FailureDomain.PLATFORM_SYNC,
+    "provider_rate_limited": FailureDomain.CONNECTIVITY,
     "world_pool_exhausted": FailureDomain.INFRASTRUCTURE,
 }
 _RETRYABLE_CODES = frozenset(
@@ -551,6 +594,8 @@ def _call_aborted_code(exc: "CallAborted") -> str:
     marker = getattr(exc, "marker", None)
     if marker == "voice_dispatch_unacknowledged":
         return "voice_dispatch_unacknowledged"
+    if marker == PROVIDER_RATE_LIMITED:
+        return PROVIDER_RATE_LIMITED
     return exc.code
 
 
@@ -639,6 +684,7 @@ def _is_retryable(code: str) -> bool:
     return _domain_for(code) in (
         FailureDomain.ENVIRONMENT,
         FailureDomain.INFRASTRUCTURE,
+        FailureDomain.CONNECTIVITY,
     ) or (code in _RETRYABLE_CODES)
 
 
@@ -1862,6 +1908,9 @@ class HostedScheduler:
         joint_judge: JointJudgeFn | None = None,
         worker_processes: dict[str, str] | None = None,
         worker_names: dict[str, str] | None = None,
+        monotonic_clock: Callable[[], float] | None = None,
+        pause_sleep: SleepCallback | None = None,
+        cancel_poll_seconds: float = _CANCEL_POLL_SECONDS,
     ) -> None:
         self._pool = pool
         # Each declared worker's name as its framework spells it in spans, {worker id: name}.
@@ -1889,6 +1938,16 @@ class HostedScheduler:
         # Each in-flight call's sealed mark: a sealed call is delivering what it kept, and a stop leaves it to finish.
         self._sealed: dict[int, asyncio.Event] = {}
         self._stopped_at: float | None = None
+        self._monotonic_clock = monotonic_clock
+        self._pause_sleep = pause_sleep
+        self._cancel_poll_seconds = cancel_poll_seconds
+        self._pause_gate: ProviderPauseGate | None = None
+        self._pending_scenarios: set[int] = set()
+
+    def notify_cancel(self) -> None:
+        """Wake any active provider pause immediately when cancellation is requested."""
+        if self._pause_gate is not None:
+            self._pause_gate.abort()
 
     async def _stop_workers_past_deadline(self, runtime: EnvironmentRuntime) -> None:
         """While one call runs: end the own process of each worker whose deadline in this trial has passed, once, and
@@ -1928,7 +1987,8 @@ class HostedScheduler:
     async def _watch_for_stop(self) -> None:
         """One watcher per job: on the first stop, cut every call in flight once, so each runner seals its own."""
         while not self._cancel_requested():
-            await asyncio.sleep(_CANCEL_POLL_SECONDS)
+            await asyncio.sleep(self._cancel_poll_seconds)
+        self.notify_cancel()
         in_flight = list(self._in_flight.values())
         if in_flight and getattr(self._call_runner, "stops_at_turn_boundary", False):
             # A runner that hangs up at the next turn boundary gets the seal bound to end its calls on its own.
@@ -2013,9 +2073,76 @@ class HostedScheduler:
             return {}, ""
         return {goal.name: decided[goal.name] for goal in goals if goal.name in decided}, off_script
 
+    def _provider_name(self) -> str | None:
+        provider = getattr(self._call_runner, "provider", None)
+        if isinstance(provider, str) and provider.strip():
+            return provider.strip().lower()
+        return None
+
+    def _should_stop_run(self, abort_holder: list[ReceiptFailure | None]) -> bool:
+        return (
+            abort_holder[0] is not None
+            or self._pool.fenced is not None
+            or self._cancel_requested()
+        )
+
+    def _is_provider_paused(self) -> bool:
+        if self._pause_gate is None:
+            return False
+        return self._pause_gate.is_paused(self._provider_name())
+
+    async def _wait_for_provider_pause(
+        self, abort_holder: list[ReceiptFailure | None]
+    ) -> bool:
+        if self._should_stop_run(abort_holder):
+            return False
+        if self._pause_gate is None:
+            return True
+        return await self._pause_gate.wait_if_paused(self._provider_name())
+
+    async def _emit_provider_paused(
+        self,
+        provider: str,
+        status_code: ThrottleStatusCode,
+        retry_after_s: int,
+        queued: int,
+    ) -> None:
+        emit_fn = getattr(self._outbound, "provider_paused", None)
+        if emit_fn is None:
+            return
+        await self._emit(
+            emit_fn(
+                provider=provider,
+                status_code=status_code,
+                retry_after_s=retry_after_s,
+                queued=queued,
+            ),
+            what="provider_paused",
+        )
+
+    async def _emit_provider_resumed(self, provider: str) -> None:
+        emit_fn = getattr(self._outbound, "provider_resumed", None)
+        if emit_fn is None:
+            return
+        await self._emit(
+            emit_fn(provider=provider),
+            what="provider_resumed",
+        )
+
     async def run(self, scenarios: Sequence[Scenario]) -> RunResult:
         results: list[ResultReceipt | None] = [None] * len(scenarios)
         abort_holder: list[ReceiptFailure | None] = [None]
+        self._pending_scenarios = set(range(len(scenarios)))
+        self._pause_gate = ProviderPauseGate(
+            on_paused=self._emit_provider_paused,
+            on_resumed=self._emit_provider_resumed,
+            should_stop=lambda: self._should_stop_run(abort_holder),
+            fatal_errors=_FATAL_OUTBOUND,
+            on_fatal=self._pool.mark_fenced,
+            monotonic_clock=self._monotonic_clock,
+            sleep=self._pause_sleep,
+            cancel_poll_seconds=self._cancel_poll_seconds,
+        )
 
         # R1: a dedicated executor for scenario phase threads — never the loop's default
         # executor, which the provider's own `to_thread` calls (process_runtime.py) also use, and
@@ -2036,53 +2163,57 @@ class HostedScheduler:
         try:
 
             async def worker(index: int, scenario: Scenario) -> None:
-                # `self._pool.fenced` is the same stop-path as `abort_holder`/`cancel_requested`
-                # -- once any outbound call has hit a 401/403 or an exhausted channel, no further
-                # scenario may even start.
-                if (
-                    abort_holder[0] is not None
-                    or self._pool.fenced is not None
-                    or self._cancel_requested()
-                ):
-                    return
-                context = _ScenarioContext()
                 try:
-                    with observability.scenario(
-                        str(getattr(scenario, "key", "") or index), index
-                    ) as span:
-                        results[index] = await self._run_scenario(
-                            scenario, index, abort_holder=abort_holder, context=context
-                        )
-                        _record_scenario(span, results[index], context)
-                except NoWorldsAvailable as exc:
-                    candidate = _abort_from_no_worlds(exc)
-                    current = abort_holder[0]
-                    if current is None or (
-                        current.domain == FailureDomain.INFRASTRUCTURE.value
-                        and candidate.domain
-                        in {
-                            FailureDomain.ENVIRONMENT.value,
-                            FailureDomain.AGENT.value,
-                        }
+                    # `self._pool.fenced` is the same stop-path as `abort_holder`/`cancel_requested`
+                    # -- once any outbound call has hit a 401/403 or an exhausted channel, no further
+                    # scenario may even start.
+                    if (
+                        abort_holder[0] is not None
+                        or self._pool.fenced is not None
+                        or self._cancel_requested()
                     ):
-                        abort_holder[0] = candidate
-                except _FATAL_OUTBOUND:
-                    # Already latched onto `self._pool.fenced` by whichever `_emit`/`_log` call
-                    # raised it -- no receipt for a scenario the platform already superseded.
-                    pass
-                except asyncio.CancelledError:
-                    raise
-                except BaseException as exc:  # noqa: BLE001
-                    # B3: the scheduler's own machinery crashing must not suppress every other
-                    # scenario's receipt — `gather(return_exceptions=True)` below is the second
-                    # half of that guarantee.
-                    results[index] = await self._driver_crashed_receipt(
-                        scenario,
-                        exc,
-                        world_index=context.world_index,
-                        scenario_attempt=context.attempt,
-                        call=context.call,
-                    )
+                        return
+                    context = _ScenarioContext()
+                    try:
+                        with observability.scenario(
+                            str(getattr(scenario, "key", "") or index), index
+                        ) as span:
+                            results[index] = await self._run_scenario(
+                                scenario, index, abort_holder=abort_holder, context=context
+                            )
+                            _record_scenario(span, results[index], context)
+                    except NoWorldsAvailable as exc:
+                        candidate = _abort_from_no_worlds(exc)
+                        current = abort_holder[0]
+                        if current is None or (
+                            current.domain == FailureDomain.INFRASTRUCTURE.value
+                            and candidate.domain
+                            in {
+                                FailureDomain.ENVIRONMENT.value,
+                                FailureDomain.AGENT.value,
+                            }
+                        ):
+                            abort_holder[0] = candidate
+                        self.notify_cancel()
+                    except _FATAL_OUTBOUND:
+                        # Already latched onto `self._pool.fenced` by whichever `_emit`/`_log` call
+                        # raised it -- no receipt for a scenario the platform already superseded.
+                        self.notify_cancel()
+                    except asyncio.CancelledError:
+                        raise
+                    except BaseException as exc:  # noqa: BLE001
+                        # B3: the scheduler's own machinery crashing must not suppress every other
+                        # scenario's receipt — `gather(return_exceptions=True)` below is the second
+                        # half of that guarantee.
+                        results[index] = await self._driver_crashed_receipt(
+                            scenario,
+                            exc,
+                            world_index=context.world_index,
+                            scenario_attempt=context.attempt,
+                            call=context.call,
+                        )
+                finally:
+                    self._pending_scenarios.discard(index)
 
             tasks = [asyncio.create_task(worker(i, s)) for i, s in enumerate(scenarios)]
             watcher = asyncio.create_task(self._watch_for_stop())
@@ -2111,6 +2242,10 @@ class HostedScheduler:
                 fenced=self._pool.fenced,
             )
         finally:
+            if self._pause_gate is not None:
+                await self._pause_gate.close()
+                self._pause_gate = None
+            self._pending_scenarios.clear()
             # R1: never block `run()` on abandoned threads — `shutdown(wait=True)` would hang
             # this coroutine exactly like the bug this fixes. Queued-but-unstarted work is
             # cancelled; already-running (leaked) threads are the contract's own accepted,
@@ -2211,15 +2346,35 @@ class HostedScheduler:
         self, *, exclude: frozenset[int], abort_holder: list[ReceiptFailure | None]
     ) -> tuple[int, EnvironmentRuntime] | None:
         def _abandon() -> bool:
-            # A scenario already queued in `lease()` must also abandon once fenced -- the
-            # worker-top check alone only stops scenarios that had not started yet.
+            # A scenario already queued in `lease()` must also abandon once fenced or paused --
+            # waking on pause lets it yield to the pause gate without wasting a world reset.
             return (
                 abort_holder[0] is not None
                 or self._pool.fenced is not None
                 or self._cancel_requested()
+                or self._is_provider_paused()
             )
 
         return await self._pool.lease(exclude=exclude, abandon=_abandon)
+
+    async def _acquire_world(
+        self, *, exclude: frozenset[int], abort_holder: list[ReceiptFailure | None]
+    ) -> tuple[int, EnvironmentRuntime] | None:
+        while True:
+            if not await self._wait_for_provider_pause(abort_holder):
+                return None
+            leased = await self._lease_or_abandon(
+                exclude=exclude, abort_holder=abort_holder
+            )
+            if leased is None:
+                if self._is_provider_paused() and not self._should_stop_run(abort_holder):
+                    continue
+                return None
+            world_index, runtime = leased
+            if self._is_provider_paused() and not self._should_stop_run(abort_holder):
+                await self._pool.release(world_index)
+                continue
+            return world_index, runtime
 
     async def _run_scenario(
         self,
@@ -2236,7 +2391,7 @@ class HostedScheduler:
         if pre_leased is not None:
             world_index, runtime = pre_leased
         else:
-            leased = await self._lease_or_abandon(
+            leased = await self._acquire_world(
                 exclude=tried, abort_holder=abort_holder
             )
             if leased is None:
@@ -2316,16 +2471,34 @@ class HostedScheduler:
                 else:
                     outcome = await self._execute(
                         scenario,
+                        scenario_index,
                         world,
                         runtime,
                         world_index,
                         attempt=attempt,
+                        abort_holder=abort_holder,
                         context=context,
                     )
             finally:
                 _remove_call_file(call_file)
 
             if isinstance(outcome, _Retry):
+                if attempt < 2:
+                    self._pending_scenarios.add(scenario_index)
+                else:
+                    self._pending_scenarios.discard(scenario_index)
+                if (
+                    outcome.rate_limit is not None
+                    and self._pause_gate is not None
+                    and self._pending_scenarios
+                    and not self._should_stop_run(abort_holder)
+                ):
+                    await self._pause_gate.trigger_pause(
+                        provider=outcome.rate_limit.provider,
+                        status_code=outcome.rate_limit.status_code,
+                        retry_after_s=outcome.rate_limit.retry_after_s,
+                        queued=len(self._pending_scenarios),
+                    )
                 # R6: `mark_unhealthy()` itself emits `world_unhealthy` now (every demotion path
                 # goes through it) — no separate emit needed here.
                 if outcome.mark_unhealthy:
@@ -2367,10 +2540,11 @@ class HostedScheduler:
                 if self._pool.effective_size == 1:
                     retry_exclude = frozenset()
                 try:
-                    next_leased = await self._lease_or_abandon(
+                    next_leased = await self._acquire_world(
                         exclude=retry_exclude, abort_holder=abort_holder
                     )
                 except NoWorldsAvailable as exc:
+                    self._pending_scenarios.discard(scenario_index)
                     # M8: this scenario already ran and produced a real attempt-1 failure — losing
                     # it to skipped-synthesis just because the retry lease found nothing would
                     # report "never ran" for a scenario that manifestly did.
@@ -2391,10 +2565,13 @@ class HostedScheduler:
                     return await self._emit_pending_retry_receipt(scenario, pending)
 
                 if next_leased is None:
+                    self._pending_scenarios.discard(scenario_index)
+                    if self._pool.fenced is not None:
+                        return None
                     # R3: same defect as the branch above, reached via cancel/abort instead of
                     # pool exhaustion. Preserve the attempt's concrete failure when pool repair
                     # failed first and installed a generic infrastructure abort.
-                    if pending.outcome.failure is not None:
+                    if not self._cancel_requested() and pending.outcome.failure is not None:
                         abort_holder[0] = pending.outcome.failure
                     return await self._emit_pending_retry_receipt(scenario, pending)
                 next_index, next_runtime = next_leased
@@ -2449,11 +2626,13 @@ class HostedScheduler:
     async def _execute(
         self,
         scenario: Scenario,
+        scenario_index: int,
         world: World,
         runtime: EnvironmentRuntime,
         world_index: int,
         *,
         attempt: int,
+        abort_holder: list[ReceiptFailure | None],
         context: "_ScenarioContext",
     ) -> "ResultReceipt | _Retry":
         async def audit_log(**value):
@@ -2531,6 +2710,29 @@ class HostedScheduler:
                 sub_goals=_unjudged(scenario.sub_goals),
             )
 
+        if not await self._wait_for_provider_pause(abort_holder):
+            if self._pool.fenced is not None:
+                raise self._pool.fenced
+            if self._cancel_requested():
+                return self._fault(
+                    scenario,
+                    world_index,
+                    attempt,
+                    _failure(USER_CANCELED, USER_CANCELED_MESSAGE),
+                    sub_goals=_unjudged(scenario.sub_goals),
+                    call=None,
+                    retry=False,
+                )
+            if abort_holder[0] is not None:
+                return self._fault(
+                    scenario,
+                    world_index,
+                    attempt,
+                    abort_holder[0],
+                    sub_goals=_unjudged(scenario.sub_goals),
+                    call=None,
+                    retry=False,
+                )
         if self._cancel_requested():
             # Stopped before this call started: nothing ran, nothing to seal.
             return self._fault(
@@ -2542,6 +2744,7 @@ class HostedScheduler:
                 call=None,
                 retry=False,
             )
+        self._pending_scenarios.discard(scenario_index)
         # Its own task, so a stop cuts the call and not the scenario's sealing below.
         sealed = asyncio.Event()
         call_task = asyncio.create_task(_run_call(self._call_runner, scenario, runtime, world, sealed))
@@ -2572,6 +2775,19 @@ class HostedScheduler:
                 sub_goals=_unjudged(scenario.sub_goals),
                 call=None,
                 mark_unhealthy=True,
+            )
+        except ProviderRateLimitedError as exc:
+            call = self._call_summary(exc.partial)
+            return _Retry(
+                _failure(PROVIDER_RATE_LIMITED, str(exc)),
+                sub_goals=_unjudged(scenario.sub_goals),
+                call=call,
+                mark_unhealthy=False,
+                rate_limit=_ProviderRateLimit(
+                    provider=exc.provider,
+                    status_code=exc.status_code,
+                    retry_after_s=exc.retry_after_s,
+                ),
             )
         except CallAborted as exc:
             call = self._call_summary(exc.partial)
@@ -3093,6 +3309,13 @@ class HostedScheduler:
 
 
 @dataclass(frozen=True)
+class _ProviderRateLimit:
+    provider: str
+    status_code: ThrottleStatusCode
+    retry_after_s: int
+
+
+@dataclass(frozen=True)
 class _Retry:
     failure: ReceiptFailure
     sub_goals: tuple[SubGoalResult, ...]
@@ -3100,10 +3323,12 @@ class _Retry:
     mark_unhealthy: bool
     # A note on the trial beside its fault (an actor that never reached the agent).
     reason: str | None = None
+    rate_limit: _ProviderRateLimit | None = None
 
 
 __all__ = [
     "CHECK_TIMEOUT_SECONDS",
+    "PROVIDER_RATE_LIMITED",
     "READY_TIMEOUT_SECONDS",
     "SETUP_TIMEOUT_SECONDS",
     "Call",
@@ -3115,6 +3340,7 @@ __all__ = [
     "HostedScheduler",
     "NoWorldsAvailable",
     "OutboundPort",
+    "ProviderRateLimitedError",
     "ReadOnlyWorld",
     "ReceiptFailure",
     "ResultReceipt",

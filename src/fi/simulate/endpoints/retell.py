@@ -24,6 +24,10 @@ import httpx
 from fi.simulate.realtime.events import RealtimeEvent
 from fi.simulate.realtime.media import AudioFrame
 from fi.simulate.runtime.capabilities import EndpointCapabilities
+from fi.simulate.runtime.failures import (
+    parse_retry_after_seconds,
+    resolve_provider_retry_after_seconds,
+)
 
 from .base import (
     AgentEndpointManifest,
@@ -212,13 +216,32 @@ class RetellCallOriginator:
             raise ValueError("retell_originator_already_started")
         self._start_attempted = True
         # Non-2xx raises retell.APIStatusError (a subclass covers each HTTP
-        # status); we let it propagate, same failure surface as before.
-        response = await self._client.call.create_phone_call(
-            from_number=self._from_number,
-            to_number=self._destination,
-            override_agent_id=self._agent_id,
-            metadata={"futureagi_call_id": self._call_marker},
-        )
+        # status); annotate throttle metadata in place and re-raise the SDK error.
+        try:
+            response = await self._client.call.create_phone_call(
+                from_number=self._from_number,
+                to_number=self._destination,
+                override_agent_id=self._agent_id,
+                metadata={"futureagi_call_id": self._call_marker},
+            )
+        except self._sdk.APIStatusError as exc:
+            status_code = getattr(exc, "status_code", None)
+            headers = getattr(getattr(exc, "response", None), "headers", None)
+            setattr(exc, "provider", "retell")
+            setattr(
+                exc,
+                "retryable",
+                isinstance(status_code, int) and (status_code == 429 or status_code >= 500),
+            )
+            setattr(
+                exc,
+                "retry_after_s",
+                resolve_provider_retry_after_seconds(
+                    status=status_code if isinstance(status_code, int) else None,
+                    retry_after_s=parse_retry_after_seconds(headers),
+                ),
+            )
+            raise
         # A 2xx without a JSON content-type is passed through by the SDK as
         # raw text (or NoneType for a 204), not the typed PhoneCallResponse
         # model, so `.call_id` would raise AttributeError; getattr keeps the

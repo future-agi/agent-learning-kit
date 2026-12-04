@@ -2096,6 +2096,32 @@ class OutboundAdapter:
             },
         )
 
+    async def provider_paused(
+        self,
+        *,
+        provider: str,
+        status_code: int,
+        retry_after_s: int,
+        queued: int,
+    ) -> None:
+        await self.emit_event(
+            stage=HarnessStage.RUNNING,
+            type_=ob.OutboundEventType.PROVIDER_PAUSED,
+            payload={
+                "provider": provider,
+                "status_code": status_code,
+                "retry_after_s": retry_after_s,
+                "queued": queued,
+            },
+        )
+
+    async def provider_resumed(self, *, provider: str) -> None:
+        await self.emit_event(
+            stage=HarnessStage.RUNNING,
+            type_=ob.OutboundEventType.PROVIDER_RESUMED,
+            payload={"provider": provider},
+        )
+
     async def world_unhealthy(self, *, world_index: int, cause: str) -> None:
         # world_unhealthy.cause <=200 (WorldUnhealthyPayload hard-rejects over that, so this must
         # truncate BEFORE `_aemit_event`, not rely on the builder's own redaction, which runs

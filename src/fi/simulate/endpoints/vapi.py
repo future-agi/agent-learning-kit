@@ -25,6 +25,10 @@ import httpx
 from fi.simulate.realtime.events import RealtimeEvent
 from fi.simulate.realtime.media import AudioFrame
 from fi.simulate.runtime.capabilities import EndpointCapabilities
+from fi.simulate.runtime.failures import (
+    parse_retry_after_seconds,
+    resolve_provider_retry_after_seconds,
+)
 
 from .base import (
     AgentEndpointManifest,
@@ -38,6 +42,29 @@ from .base import (
 
 class VapiOriginatorConfigError(ValueError):
     pass
+
+
+class VapiOriginatorStatusError(httpx.HTTPStatusError):
+    provider = "vapi"
+
+    def __init__(self, exc: httpx.HTTPStatusError) -> None:
+        super().__init__(str(exc), request=exc.request, response=exc.response)
+        self.status = exc.response.status_code
+        self.retry_after_s = resolve_provider_retry_after_seconds(
+            status=self.status,
+            retry_after_s=parse_retry_after_seconds(exc.response.headers),
+        )
+
+    @property
+    def retryable(self) -> bool:
+        return self.status == 429 or self.status >= 500
+
+
+def _raise_vapi_status(response: httpx.Response) -> None:
+    try:
+        response.raise_for_status()
+    except httpx.HTTPStatusError as exc:
+        raise VapiOriginatorStatusError(exc) from exc
 
 
 @dataclass(frozen=True)
@@ -110,7 +137,7 @@ class VapiCallOriginator:
             headers=self._headers,
             follow_redirects=False,
         )
-        assistant_response.raise_for_status()
+        _raise_vapi_status(assistant_response)
         assistant = assistant_response.json()
         if not isinstance(assistant, dict):
             raise VapiOriginatorConfigError("vapi_assistant_response_invalid")
@@ -129,7 +156,7 @@ class VapiCallOriginator:
             headers=self._headers,
             follow_redirects=False,
         )
-        phone_response.raise_for_status()
+        _raise_vapi_status(phone_response)
         self._creation_attempted = True
         response = await self._client.post(
             "/call",
@@ -148,7 +175,7 @@ class VapiCallOriginator:
             },
             follow_redirects=False,
         )
-        response.raise_for_status()
+        _raise_vapi_status(response)
         payload = response.json()
         call_id = payload.get("id") if isinstance(payload, dict) else None
         if not isinstance(call_id, str) or not call_id.strip():

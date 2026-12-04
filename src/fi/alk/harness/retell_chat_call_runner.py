@@ -47,7 +47,21 @@ from .chat_call_runner import (
     _within_stop_bound,
 )
 from .contract import AgentContract
-from .hosted_scheduler import CallAborted, CallCancelled, CallOutcome, Scenario, World
+from fi.simulate.runtime.failures import (
+    PROVIDER_THROTTLE_STATUS_CODES,
+    parse_retry_after_seconds,
+    resolve_provider_retry_after_seconds,
+)
+
+from .hosted_scheduler import (
+    PROVIDER_RATE_LIMITED,
+    CallAborted,
+    CallCancelled,
+    CallOutcome,
+    ProviderRateLimitedError,
+    Scenario,
+    World,
+)
 from .run.conversation import Transcript
 from .outbound import ArtifactKind, format_rfc3339_millis
 from .process_runtime import EnvironmentRuntime
@@ -58,6 +72,41 @@ logger = logging.getLogger(__name__)
 
 class RetellChatError(RuntimeError):
     """A bounded, credential-safe Retell Chat API error."""
+
+    provider = "retell"
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status: int | None = None,
+        retry_after_s: int | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.status = status
+        self.retry_after_s = resolve_provider_retry_after_seconds(
+            status=status,
+            retry_after_s=retry_after_s,
+        )
+
+    @property
+    def retryable(self) -> bool:
+        return self.status is not None and (self.status == 429 or self.status >= 500)
+
+
+def _find_retell_rate_limit(exc: BaseException) -> RetellChatError | None:
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if (
+            isinstance(current, RetellChatError)
+            and current.retryable
+            and current.status in PROVIDER_THROTTLE_STATUS_CODES
+        ):
+            return current
+        current = current.__cause__ or current.__context__
+    return None
 
 
 class RetellChatEnded(Exception):
@@ -190,7 +239,9 @@ class RetellChatWrapper(AgentWrapper):
                 raise RetellChatEnded from exc
             raise RetellChatError(
                 f"retell_chat_api_error: {method} returned HTTP {exc.code}"
-                + (f": {detail}" if detail else "")
+                + (f": {detail}" if detail else ""),
+                status=exc.code,
+                retry_after_s=parse_retry_after_seconds(exc.headers),
             ) from exc
         except (urllib.error.URLError, TimeoutError) as exc:
             raise RetellChatError(
@@ -323,6 +374,10 @@ class RetellChatCallRunner:
             else None
         )
 
+    @property
+    def provider(self) -> str:
+        return "retell"
+
     async def run(
         self,
         scenario: Scenario,
@@ -414,9 +469,24 @@ class RetellChatCallRunner:
             # The person stopped the run: seal what the call kept below, then raise.
             failure, transcript = _stopped_call(exc)
         except Exception as exc:
-            wrapped = CallAborted(
-                f"retell_chat_target_failed: {type(exc).__name__}: {exc}"
-            )
+            rate_limit_exc = _find_retell_rate_limit(exc)
+            if rate_limit_exc is not None and rate_limit_exc.status in PROVIDER_THROTTLE_STATUS_CODES:
+                retry_after_s = resolve_provider_retry_after_seconds(
+                    status=rate_limit_exc.status,
+                    retry_after_s=rate_limit_exc.retry_after_s,
+                )
+                assert retry_after_s is not None
+                wrapped: CallAborted = ProviderRateLimitedError(
+                    f"{PROVIDER_RATE_LIMITED}: retell returned HTTP {rate_limit_exc.status} "
+                    f"(retry_after_s={retry_after_s}): {rate_limit_exc}",
+                    provider="retell",
+                    status_code=rate_limit_exc.status,  # type: ignore[arg-type]
+                    retry_after_s=retry_after_s,
+                )
+            else:
+                wrapped = CallAborted(
+                    f"retell_chat_target_failed: {type(exc).__name__}: {exc}"
+                )
             partial = getattr(exc, "partial_transcript", None)
             if partial is not None:
                 setattr(wrapped, "partial_transcript", partial)

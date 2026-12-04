@@ -121,7 +121,21 @@ from .call_actor import (
     speaking_entries,
     logged_action,
 )
-from .hosted_scheduler import WORKER_LIMITS_NOT_ENFORCED, CallAborted, CallCancelled, CallOutcome, call_sealed
+from fi.simulate.runtime.failures import (
+    PROVIDER_THROTTLE_STATUS_CODES,
+    SimulationFailure,
+    resolve_provider_retry_after_seconds,
+)
+
+from .hosted_scheduler import (
+    PROVIDER_RATE_LIMITED,
+    WORKER_LIMITS_NOT_ENFORCED,
+    CallAborted,
+    CallCancelled,
+    CallOutcome,
+    ProviderRateLimitedError,
+    call_sealed,
+)
 from .hosted_scheduler import Scenario as HostedScenario
 from .job import ExecutionMode, FailureDomain, HarnessJob, ProviderExecutionMode, job_actors_switch
 from .isolated_process import run_json_worker
@@ -332,6 +346,64 @@ def _call_ending_facts(case: Any) -> list[str]:
 # string-matched from `failure.message`). Kept as a literal — the engine module that owns it
 # requires the optional `livekit` dependency this runner must import without.
 _VOICE_DISPATCH_UNACKNOWLEDGED = "voice_dispatch_unacknowledged"
+_RATE_LIMITED_PROVIDERS = frozenset({"vapi", "retell"})
+
+
+def _resolve_rate_limit_provider(
+    failure: SimulationFailure,
+    details: Mapping[str, Any],
+    default_provider: str | None,
+) -> str | None:
+    explicit = details.get("provider")
+    if isinstance(explicit, str) and explicit.strip():
+        return explicit.strip().lower()
+    if (
+        isinstance(failure.provider, str)
+        and failure.provider.strip()
+        and failure.provider.strip().lower() != "livekit"
+    ):
+        return failure.provider.strip().lower()
+    for field_name in ("provider_code", "exception_type", "operation"):
+        raw = str(details.get(field_name) or "").strip().lower()
+        for provider_name in ("vapi", "retell"):
+            if raw.startswith(provider_name):
+                return provider_name
+    code = str(failure.code or "").strip().lower()
+    for provider_name in ("vapi", "retell"):
+        if code.startswith(provider_name):
+            return provider_name
+    if default_provider in _RATE_LIMITED_PROVIDERS:
+        return default_provider
+    return None
+
+
+def _provider_rate_limit_from_failure(
+    failure: SimulationFailure | None,
+    *,
+    default_provider: str | None = None,
+) -> tuple[str, int, int] | None:
+    if failure is None or not failure.retryable:
+        return None
+    details = failure.details if isinstance(failure.details, Mapping) else {}
+    raw_status = details.get("http_status")
+    if isinstance(raw_status, bool) or raw_status is None:
+        return None
+    try:
+        status_code = int(raw_status)
+    except (TypeError, ValueError):
+        return None
+    if status_code not in PROVIDER_THROTTLE_STATUS_CODES:
+        return None
+    provider = _resolve_rate_limit_provider(failure, details, default_provider)
+    if not provider:
+        return None
+    retry_after_s = resolve_provider_retry_after_seconds(
+        status=status_code,
+        retry_after_s=details.get("retry_after_s"),
+    )
+    if retry_after_s is None:
+        return None
+    return provider, status_code, retry_after_s
 
 
 # --- collaborator seams (named, injectable test boundaries) -----------------------------------
@@ -4550,6 +4622,9 @@ class CallRunnerImpl:
         connector = _resolve_connector(
             context.job, context.target_provider_secret_values
         )
+        self._provider: str | None = (
+            connector if connector in _RATE_LIMITED_PROVIDERS else None
+        )
         target_aliases = [
             VAPI_API_KEY_ALIAS,
             VAPI_PUBLIC_API_KEY_ALIAS,
@@ -4629,6 +4704,10 @@ class CallRunnerImpl:
         )
         self._scenario_room_counts: dict[str, int] = {}
         self._closed = False
+
+    @property
+    def provider(self) -> str | None:
+        return self._provider
 
     async def before_setup(self, runtime: EnvironmentRuntime) -> None:
         """Read the trial's start on its reset world, before the scenario's setup writes."""
@@ -5531,8 +5610,9 @@ class CallRunnerImpl:
                     key: value
                     for key, value in (case.failure.details or {}).items()
                     if key in {
-                        "operation", "exception_type", "provider_code", "http_status",
-                        "sip_status_code", "stop_reason", "turn_count", "minimum_turn_count",
+                        "operation", "exception_type", "provider", "provider_code", "http_status",
+                        "retry_after_s", "sip_status_code", "stop_reason", "turn_count",
+                        "minimum_turn_count",
                     }
                 }
                 logger.warning(
@@ -5555,6 +5635,23 @@ class CallRunnerImpl:
             if facts:
                 # Both facts reach the receipt; the precedence that chose the code is unchanged.
                 reason = f"{reason}; " + "; ".join(facts)
+            rate_limited = _provider_rate_limit_from_failure(
+                case.failure, default_provider=self._provider
+            )
+            if rate_limited is not None:
+                provider_name, status_code, retry_after_s = rate_limited
+                await record_voice_usage(
+                    outcome="failed",
+                    failure_domain=failure_domain_for_code(PROVIDER_RATE_LIMITED),
+                )
+                raise ProviderRateLimitedError(
+                    f"provider_rate_limited: {provider_name} returned HTTP {status_code} "
+                    f"(retry_after_s={retry_after_s}): {reason}",
+                    provider=provider_name,
+                    status_code=status_code,  # type: ignore[arg-type]
+                    retry_after_s=retry_after_s,
+                    partial=base,
+                )
             attributed = _attributed_stall(case)
             if attributed is not None:
                 code, reason = attributed
