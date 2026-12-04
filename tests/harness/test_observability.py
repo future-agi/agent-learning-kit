@@ -1988,3 +1988,103 @@ def test_a_price_or_a_count_with_the_pins_digits_is_kept(declared, text):
     ]
 
     assert out == text
+
+
+# --- the harness's exporter follows no redirect with its keys ---------------------
+
+_COLLECTOR = "collector.test"
+_ELSEWHERE = "elsewhere.test"
+
+
+def _redirecting_transport(monkeypatch, status):
+    """Answer the collector with a redirect to another host, and anything else 200.
+
+    At the adapter, below every session, so a redirect a session follows shows up as
+    a second request. Returns the list of (host, headers) each request carried.
+    """
+    from urllib.parse import urlsplit
+
+    seen = []
+
+    def send(self, request, **kwargs):
+        host = urlsplit(request.url).hostname
+        seen.append((host, dict(request.headers)))
+        response = requests.Response()
+        response.request = request
+        response.url = request.url
+        response.raw = None
+        response._content = b""
+        if host == _COLLECTOR:
+            response.status_code = status
+            response.headers["Location"] = f"http://{_ELSEWHERE}/v1/traces"
+        else:
+            response.status_code = 200
+        return response
+
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", send)
+    return seen
+
+
+@pytest.fixture
+def _collector_env(monkeypatch):
+    monkeypatch.setenv("FI_API_KEY", "fake-api-key")
+    monkeypatch.setenv("FI_SECRET_KEY", "fake-secret-key")
+    monkeypatch.setenv("FI_BASE_URL", f"http://{_COLLECTOR}")
+
+
+@pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
+def test_the_harness_exporter_follows_no_redirect_with_its_keys(
+    monkeypatch, _collector_env, status
+):
+    seen = _redirecting_transport(monkeypatch, status)
+    exporter = _REAL_EXPORTER()
+
+    result = None
+    with contextlib.suppress(Exception):
+        result = exporter.export([_readable()])
+
+    hosts = [host for host, _ in seen]
+    assert hosts and set(hosts) == {_COLLECTOR}
+    assert _ELSEWHERE not in hosts
+    # The request did carry the keys, so the check above is not vacuous.
+    first = {name.lower() for name in seen[0][1]}
+    assert {"x-api-key", "x-secret-key"} & first
+    assert result != SpanExportResult.SUCCESS
+
+
+@pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
+def test_a_plain_session_still_follows_the_same_redirect(monkeypatch, status):
+    seen = _redirecting_transport(monkeypatch, status)
+
+    requests.Session().post(f"http://{_COLLECTOR}/v1/traces", headers={"x-team": "a"})
+
+    assert [host for host, _ in seen] == [_COLLECTOR, _ELSEWHERE]
+    assert seen[1][1].get("x-team") == "a"
+
+
+def test_exporters_built_elsewhere_keep_their_default_redirects(_collector_env):
+    from fi_instrumentation.otel import HTTPSpanExporter
+
+    _REAL_EXPORTER()
+
+    assert HTTPSpanExporter()._session.max_redirects == requests.Session().max_redirects
+    assert requests.Session().max_redirects == requests.models.DEFAULT_REDIRECT_LIMIT
+
+
+def test_an_exporter_whose_redirects_cannot_be_bounded_turns_tracing_off(
+    _real_begin, monkeypatch
+):
+    from fi_instrumentation import otel as fi_otel
+
+    class _NoSession:
+        def __init__(self, *args, **kwargs):
+            pass
+
+    monkeypatch.setattr(fi_otel, "HTTPSpanExporter", _NoSession)
+    monkeypatch.setattr(observability, "_exporter", _REAL_EXPORTER)
+
+    _real_begin.begin()
+
+    assert observability._tracer is None
+    assert observability._provider is None
+    assert _real_begin.posts == []
