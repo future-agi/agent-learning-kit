@@ -24,6 +24,7 @@ from pydantic import model_validator
 
 from ..providers.agent import _redact_text
 from .request_binding import SECRET_HEADER
+from .provider_tools import VAPI_BUILTIN_NAMES as _VAPI_BUILTIN_NAMES
 from .provider_lifecycle import (
     ProviderCleanupReceipt,
     ProviderContext,
@@ -544,7 +545,6 @@ class ToolAdmission(BaseModel):
 
 
 _VAPI_KEPT = frozenset({"endCall", "dtmf", "voicemail", "query"})
-_VAPI_BUILTIN_NAMES = {"transferCall": "transfer_call", "sms": "send_sms"}
 # Typed tools that may carry a `function` block but still act outside the call.
 _VAPI_NEVER_REPLACED = frozenset(
     {"handoff", "mcp", "code", "bash", "computer", "textEditor"}
