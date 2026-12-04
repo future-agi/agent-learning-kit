@@ -33,6 +33,8 @@ _RUN_LOCK = "ADK_TELEMETRY_IGNORE_RUN_CONFIG"
 _LOCKED = frozenset({"1", "true"})
 # The tracing package's hiding settings, each for its own direction; it hides only on "true".
 _HIDE = {"arguments": "FI_HIDE_INPUTS", "result": "FI_HIDE_OUTPUTS"}
+# Every setting `customer_said_no` can name: what the kit's reader may repeat when content was hidden.
+HIDING_SETTINGS = frozenset({ADK_SWITCH, OTEL_SETTING, RUN_SETTING, *_HIDE.values()})
 
 
 def binds(function: Any) -> bool:
