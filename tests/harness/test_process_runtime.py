@@ -11001,6 +11001,7 @@ def test_mark_hook_written_with_its_module_first_on_pythonpath_for_every_exporti
             "/customer/lib",
         ]
         assert sorted(path.name for path in world.iterdir()) == [
+            "google_adk_tool_calls.py",
             "simulation_mark_bootstrap.py",
             "simulation_mark_node.cjs",
             "simulation_measure.py",
@@ -11012,6 +11013,9 @@ def test_mark_hook_written_with_its_module_first_on_pythonpath_for_every_exporti
         ).read_bytes() == _MARK_HOOK.read_bytes()
         assert (world / "simulation_measure.py").read_bytes() == (
             _MARK_HOOK.with_name("simulation_measure.py").read_bytes()
+        )
+        assert (world / "google_adk_tool_calls.py").read_bytes() == (
+            _MARK_HOOK.with_name("google_adk_tool_calls.py").read_bytes()
         )
         for written in world.iterdir():
             assert stat.S_IMODE(written.stat().st_mode) == 0o444
@@ -11510,6 +11514,7 @@ def test_small_mark_hook_says_so_when_the_mark_module_is_broken(
     captured = _spawn(tmp_path, process, _EXPORT)
     world = captured["world_dir"]
     assert sorted(path.name for path in world.iterdir()) == [
+        "google_adk_tool_calls.py",
         "simulation_mark_bootstrap.py",
         "simulation_mark_node.cjs",
         "simulation_measure.py",

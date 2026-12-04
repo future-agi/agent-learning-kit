@@ -772,6 +772,8 @@ def test_hook_module_imports_only_the_standard_library_and_uses_python_39_syntax
         "opentelemetry.sdk.trace",
         "opentelemetry.sdk.trace.export",
         "opentelemetry.exporter.otlp.proto.http.trace_exporter",
+        # Imported only where Google ADK, which imports it itself, hands a tool call to its telemetry.
+        "opentelemetry.trace",
         # Imported only inside a process that has just imported the OpenAI Agents SDK.
         "agents.tracing",
     }
@@ -785,6 +787,30 @@ def test_hook_module_imports_only_the_standard_library_and_uses_python_39_syntax
         for name in top_level
         if name and name.startswith(("opentelemetry", "agents"))
     }
+
+
+def test_adk_tool_call_module_imports_only_the_standard_library_and_uses_python_39_syntax() -> (
+    None
+):
+    """It sits beside the hook in the customer's interpreter, under the same constraints."""
+    tree = ast.parse(
+        (_HARNESS / "google_adk_tool_calls.py").read_text(encoding="utf-8"),
+        feature_version=(3, 9),
+    )
+    imported = {
+        alias.name
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Import)
+        for alias in node.names
+    } | {
+        node.module or ""
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ImportFrom) and node.level == 0
+    }
+    assert not any(
+        isinstance(node, ast.ImportFrom) and node.level for node in ast.walk(tree)
+    )
+    assert imported == {"__future__", "collections.abc", "inspect", "json", "typing"}
 
 
 def test_worker_event_module_imports_only_the_standard_library_and_uses_python_39_syntax() -> (
