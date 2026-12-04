@@ -105,7 +105,7 @@ def _retell_runtime() -> EnvironmentRuntime:
         world_index=0,
         bundle_digest="sha256:" + "b" * 64,
         state=RuntimeState.READY,
-        metadata={"provider_target_id": "agent_retell_1"},
+        metadata={"provider_target_id": "agent_retell_clone_1"},
         endpoints={},
     )
 

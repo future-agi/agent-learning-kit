@@ -331,7 +331,10 @@ class HostedAgentCallRunner:
     ) -> CallOutcome:
         endpoint = runtime.endpoints.get(WORLD_MCP_CAPABILITY)
         world_db = _find_postgres_endpoint(runtime)
-        if endpoint is None or world_db is None:
+        is_benchmark_world = bool((runtime.metadata or {}).get("world_runtime")) or (
+            "world_door" in runtime.endpoints
+        )
+        if endpoint is None or (world_db is None and not is_benchmark_world):
             raise CallAborted(
                 "hosted_agent_world_unavailable: world_mcp or world_db endpoint is absent",
                 code="world_unavailable",
@@ -346,8 +349,12 @@ class HostedAgentCallRunner:
                 source_key,
             )
         )
+        mcp_url = endpoint.address.rstrip("/")
+        if not mcp_url.endswith(MCP_PATH):
+            mcp_url = mcp_url + MCP_PATH
         funding = simulator_funding()
-        _clear_tool_trace_calls(world_db.address)
+        if world_db is not None:
+            _clear_tool_trace_calls(world_db.address)
         started = datetime.now(timezone.utc)
         transcript: Transcript | None = None
         failure: CallAborted | None = None
@@ -362,7 +369,7 @@ class HostedAgentCallRunner:
         )
         agent = McpAgent(
             self._spec,
-            endpoint.address.rstrip("/") + MCP_PATH,
+            mcp_url,
             _client(),
             on_tool_call=(
                 turn_emitter.record_mcp_tool_call if turn_emitter is not None else None
@@ -413,7 +420,11 @@ class HostedAgentCallRunner:
                     agent_tokens=agent.tokens,
                 )
         ended = datetime.now(timezone.utc)
-        trace = _read_tool_trace(runtime)
+        trace = (
+            ()
+            if (world_db is None and is_benchmark_world)
+            else _read_tool_trace(runtime)
+        )
         calls = trace or ()
         transcript.calls = list(calls)
         transcript_id = await self._adapter.upload_artifact(

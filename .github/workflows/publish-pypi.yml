@@ -17,19 +17,26 @@ on:
       - .github/workflows/publish-pypi.yml
       - scripts/e2b-template.py
       - scripts/bump_deployment_values.py
+      - scripts/check_split_parity.py
       - Dockerfile.hosted
       - .dockerignore
       - hosted-snapshot/**
       - pyproject.toml
       - src/**
       - tests/harness/test_ready_environments.py
+      - tests/harness/test_ready_splits.py
+      - tests/harness/test_suite_splits.py
+      - tests/fixtures/split_cases.json
+      - tests/test_splits.py
 
 permissions:
   contents: read
 
 env:
   PYPI_PROJECT: agent-learning-kit
-  UV_VERSION: "0.12.9"
+  # Keep in step with the uv that writes uv.lock (lock format revision 5), so
+  # a re-lock here never downgrades the format.
+  UV_VERSION: "0.13.9"
 
 jobs:
   validate:
@@ -444,17 +451,31 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4 # v10.1.0
         with:
           version: ${{ env.UV_VERSION }}
       - name: Seal a ready environment on PostgreSQL, twice, as a release would
         env:
           ALK_RELEASE_POSTGRES_DSN: postgresql://postgres:postgres@localhost:5432/postgres
+          READY_SPLIT_BASE: ${{ github.event.pull_request.base.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          uv run --frozen --python 3.12 --extra harness-stores \
+            python -m fi.alk.environments.splits --base-ref "$READY_SPLIT_BASE"
+          uv run --frozen --python 3.12 --extra harness-stores --with pytest \
+            pytest -q -rs tests/harness/test_ready_environments.py tests/harness/test_ready_split_ledger.py | tee pytest.out
+          ! grep -q "SKIPPED" pytest.out
+      # Each ready suite's committed suite/splits.json is what sealing it writes, and a re-seal with
+      # new scenarios moves no split (regenerate: python -m fi.alk.environments.ready --write-splits).
+      - name: Check the ready suites' splits
         shell: bash
         run: |
           set -euo pipefail
           uv run --frozen --python 3.12 --extra harness-stores --with pytest \
-            pytest -q -rs tests/harness/test_ready_environments.py | tee pytest.out
+            pytest -q -rs tests/test_splits.py tests/harness/test_suite_splits.py \
+            tests/harness/test_ready_splits.py | tee pytest.out
           ! grep -q "SKIPPED" pytest.out
 
   ready-environments-version:

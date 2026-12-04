@@ -117,6 +117,17 @@ def _no_controller_mark_left_behind():
         del os.environ[name]
 
 
+@pytest.fixture(autouse=True)
+def _no_hosted_dispatch_ack_left_behind():
+    had = "FI_HOSTED_DISPATCH_ACK" in os.environ
+    prior = os.environ.get("FI_HOSTED_DISPATCH_ACK")
+    yield
+    if had:
+        os.environ["FI_HOSTED_DISPATCH_ACK"] = prior  # type: ignore[assignment]
+    else:
+        os.environ.pop("FI_HOSTED_DISPATCH_ACK", None)
+
+
 @pytest.fixture
 def chown_path():
     """Where a fake ``chown`` call lands; ``user_files.own_tree`` passes a name in a descriptor."""

@@ -161,6 +161,14 @@ def test_only_a_ready_environment_is_sealed(tmp_path):
     assert refused.value.code == "ready_environment_unknown"
 
 
+@pytest.mark.parametrize("world", ["appointment_booking", "nowhere"])
+def test_only_a_ready_environment_has_its_splits_written(world):
+    with pytest.raises(ReleaseError) as refused:
+        ready.write_splits(world)
+
+    assert refused.value.code == "ready_environment_unknown"
+
+
 def test_the_command_line_refuses_an_unknown_world(tmp_path, capsys):
     with pytest.raises(SystemExit):
         ready.main(["--out", str(tmp_path), "--world", "nowhere"])
@@ -191,6 +199,7 @@ def test_a_published_world_is_what_the_list_names(tmp_path):
         release = json.load(archive.extractfile("environment/release.json"))
         suite = json.load(archive.extractfile("suite/suite.json"))
         proofs = json.load(archive.extractfile("suite/proofs.json"))
+        splits = json.load(archive.extractfile("suite/splits.json"))
         parts = {member.name.split("/", 1)[0] for member in archive.getmembers()}
     assert parts == {"environment", "suite"}
     assert (release["digest"], suite["digest"]) == (
@@ -200,6 +209,12 @@ def test_a_published_world_is_what_the_list_names(tmp_path):
     assert suite["environment"]["digest"] == release["digest"]
     assert release["metadata"]["catalogue"]["title"]
     assert proofs["runtime"]["engine"] == "postgres"
+    assert (
+        entry["split_schema"] == splits["schema_version"] == "futureagi.ready-splits.v1"
+    )
+    assert set(splits["splits"]) == {entry["key"] for entry in suite["scenarios"]}
+    assert list(splits["splits"].values()).count("test") >= 4
+    assert any(file["path"] == "splits.json" for file in suite["files"])
 
     # The same source packs to the same archive, so an unchanged world is not registered again.
     again = ready.publish(

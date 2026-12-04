@@ -2789,6 +2789,147 @@ def test_bundle_preserves_container_shape_from_descriptive_contract(
     assert '"ticker": "NVDA"' in compiled_world
 
 
+def test_bundle_maps_structured_dict_and_list_data_schema_to_jsonb(
+    tmp_path: Path,
+) -> None:
+    authoring = _authoring(tmp_path)
+    (authoring / "contract.json").write_text(
+        json.dumps(
+            {
+                "modality": "chat",
+                "data_schema": {
+                    "phones": {
+                        "product_id": "string",
+                        "selling_price": "integer",
+                        "offers": {
+                            "auto_coupon": "integer",
+                            "bank_offers": "array[object]",
+                            "flipkart_pay_later": "boolean",
+                        },
+                        "insights": {
+                            "rating": "number",
+                            "pros": "array[string]",
+                        },
+                        "tags": ["string"],
+                        "display_name": {"type": "string", "nullable": False},
+                        "in_stock": {"type": "boolean"},
+                        "status": ["open", "closed"],
+                    },
+                    "tickets_empty": {
+                        "id": "string",
+                        "status": ["open", "closed"],
+                        "labels": ["string"],
+                        "metadata": {"priority": "integer"},
+                    },
+                    "tickets_null": {
+                        "id": "string",
+                        "status": ["open", "closed"],
+                        "labels": ["string"],
+                        "metadata": {"priority": "integer"},
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    offers_json = json.dumps(
+        {"auto_coupon": 500, "bank_offers": [], "flipkart_pay_later": True}
+    )
+    insights_json = json.dumps({"rating": 4.4, "pros": ["battery"]})
+    tags_json = json.dumps(["5g", "featured"])
+    database = sqlite3.connect(authoring / "world.sqlite")
+    try:
+        database.execute(
+            "CREATE TABLE phones ("
+            "product_id TEXT PRIMARY KEY NOT NULL, "
+            "selling_price INTEGER NOT NULL, "
+            "offers JSON NOT NULL, "
+            "insights JSON NOT NULL, "
+            "tags JSON NOT NULL, "
+            "display_name TEXT NOT NULL, "
+            "in_stock INTEGER NOT NULL, "
+            "status TEXT NOT NULL)"
+        )
+        database.execute(
+            "INSERT INTO phones VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "MOTO01",
+                22999,
+                offers_json,
+                insights_json,
+                tags_json,
+                "Alice",
+                1,
+                "open",
+            ),
+        )
+        database.execute(
+            "CREATE TABLE tickets_empty ("
+            "id TEXT PRIMARY KEY NOT NULL, "
+            "status TEXT, "
+            "labels JSON, "
+            "metadata TEXT)"
+        )
+        database.execute(
+            "CREATE TABLE tickets_null ("
+            "id TEXT PRIMARY KEY NOT NULL, "
+            "status TEXT, "
+            "labels JSON, "
+            "metadata TEXT)"
+        )
+        database.execute(
+            "INSERT INTO tickets_null VALUES (?, ?, ?, ?)",
+            ("T1", None, None, None),
+        )
+        database.commit()
+    finally:
+        database.close()
+
+    contract = json.loads((authoring / "contract.json").read_text(encoding="utf-8"))
+    compiled_world = _sqlite_sql(
+        authoring / "world.sqlite",
+        contract_declarations=_contract_column_declarations(contract),
+    )
+
+    assert '"selling_price" bigint NOT NULL' in compiled_world
+    assert '"offers" jsonb NOT NULL' in compiled_world
+    assert '"insights" jsonb NOT NULL' in compiled_world
+    assert '"tags" jsonb NOT NULL' in compiled_world
+    assert '"display_name" text NOT NULL' in compiled_world
+    assert '"in_stock" boolean NOT NULL' in compiled_world
+    assert '"status" text NOT NULL' in compiled_world
+    # Rows must emit structured JSON values directly (not double-encoded strings)
+    # and scalar descriptor / enum columns must keep their scalar SQL values.
+    assert (
+        '\'{"auto_coupon": 500, "bank_offers": [], "flipkart_pay_later": true}\''
+        in compiled_world
+    )
+    assert '\'{"pros": ["battery"], "rating": 4.4}\'' in compiled_world
+    assert '\'["5g", "featured"]\'' in compiled_world
+    assert "'Alice', TRUE, 'open');" in compiled_world
+    # Empty and all-NULL tables: list declarations on TEXT stay text (enum values),
+    # while JSON-declared list columns and nested dict schemas compile to jsonb.
+    assert (
+        'CREATE TABLE IF NOT EXISTS "tickets_empty" '
+        '("id" text PRIMARY KEY, "status" text, "labels" jsonb, "metadata" jsonb);'
+        in compiled_world
+    )
+    assert (
+        'CREATE TABLE IF NOT EXISTS "tickets_null" '
+        '("id" text PRIMARY KEY, "status" text, "labels" jsonb, "metadata" jsonb);'
+        in compiled_world
+    )
+
+
+def test_sqlite_value_rejects_invalid_json_with_bundle_author_error() -> None:
+    from fi.alk.harness.bundle_author_v2 import _sqlite_value
+
+    with pytest.raises(
+        BundleAuthorError, match="sqlite_json_value_invalid.*phones.offers"
+    ):
+        _sqlite_value("not-json", "jsonb", column_ref="phones.offers")
+
+
 def test_adopted_source_schema_applies_defaults_for_authored_nulls(
     tmp_path: Path,
 ) -> None:
@@ -4197,6 +4338,102 @@ def test_declared_langgraph_graph_compiles_without_agent_script(tmp_path: Path) 
     assert "ThreadingHTTPServer" in agent.run_command[-1]
     sealed_contract = json.loads((output / "contract.json").read_text())
     assert sealed_contract["runtime"]["interface"]["kind"] == "callable"
+
+
+def _graph_plan(
+    tmp_path: Path,
+    *,
+    modality: str = "chat",
+    runtime: dict | None = None,
+    kind: str = "callable",
+    agent="",
+):
+    source = tmp_path / "graph"
+    source.mkdir()
+    (source / "graph.py").write_text("graph = object()\n", encoding="utf-8")
+    (source / "requirements.txt").write_text(
+        "langgraph\ncrewai==1.15.33\n", encoding="utf-8"
+    )
+    (source / "langgraph.json").write_text(
+        json.dumps({"graphs": {"Example": "./graph.py:graph"}}), encoding="utf-8"
+    )
+    if agent:
+        (source / "agent.py").write_text(agent, encoding="utf-8")
+    return resolve_environment_plan(
+        source,
+        _job(connector="auto"),
+        contract_runtime=runtime or {"language": "python"},
+        contract_interface_kind=kind,
+        contract_modality=modality,
+    )
+
+
+def test_a_graph_agent_with_no_command_has_its_spans_switched_on_once(
+    tmp_path: Path,
+) -> None:
+    plan = _graph_plan(tmp_path)
+    control = _control(plan)
+
+    assert "ALK_LANGGRAPH_ENTRYPOINT" in control.environment
+    assert {
+        k: control.environment.get(k) for k in _CALLBACK_SPAN_ENVIRONMENT
+    } == _CALLBACK_SPAN_ENVIRONMENT
+    assert control.build_commands.count(framework_instrumentation_command()) == 1
+    assert control.build_commands[-1] == framework_instrumentation_command()
+    # The observer that writes calls of its own stays off, and the tracer keeps what it watched.
+    assert "ALK_CREWAI_TOOL_TRACE" not in control.environment
+    assert not _observed_by_frameworks(plan.processes)
+
+
+def test_a_graph_bundle_tells_the_reader_to_join_its_spans_as_a_callback_bundle_s(
+    tmp_path: Path,
+) -> None:
+    from types import SimpleNamespace
+
+    from fi.alk.harness import call_runner
+    from fi.alk.harness.process_runtime import ProcessRuntimeProvider
+
+    plan = _graph_plan(tmp_path)
+    provider = object.__new__(ProcessRuntimeProvider)
+    provider._manifest = SimpleNamespace(
+        processes=list(plan.processes),
+        runtime=SimpleNamespace(control_service=plan.control_service),
+    )
+    provider._context = SimpleNamespace(
+        work_directory=tmp_path, dispatch_id="", job_id="job-1"
+    )
+
+    assert (
+        provider._control_metadata(0)["tool_spans_join"]
+        == call_runner.SPANS_INTO_AN_EMPTY_LIST
+    )
+
+
+def test_a_voice_graph_agent_gets_no_span_switch(tmp_path: Path) -> None:
+    plan = _graph_plan(tmp_path, modality="voice", agent="print('x')\n")
+
+    assert all(
+        "ALK_TOOL_SPANS_JOIN" not in (getattr(p, "environment", None) or {})
+        for p in plan.processes
+    )
+
+
+def test_a_graph_folder_s_agent_with_a_command_keeps_kit_devs_reading(
+    tmp_path: Path,
+) -> None:
+    plan = _graph_plan(
+        tmp_path,
+        kind="command",
+        agent="print('x')\n",
+        runtime={
+            "language": "python",
+            "execution": "native",
+            "command": ["python", "agent.py"],
+        },
+    )
+
+    assert "ALK_LANGGRAPH_ENTRYPOINT" not in _control(plan).environment
+    assert "ALK_TOOL_SPANS_JOIN" not in _control(plan).environment
 
 
 def test_langgraph_graph_outside_source_is_rejected(tmp_path: Path) -> None:

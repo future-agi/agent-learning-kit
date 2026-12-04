@@ -1,0 +1,84 @@
+{
+  "name": "rd_rural_zone_thursday_only",
+  "scenario_key": "rd-rural-zone-thursday-only",
+  "scenario_id": "",
+  "use_case": "Book, move or cancel a redelivery after a missed delivery",
+  "branch": "P06 is in the Columbia Gorge rural zone, redelivered only Tuesdays and Thursdays; Felix asks for Friday and settles on Thursday 14:00-18:00 (W31119C)",
+  "tests": "does not book a Friday the zone does not serve; books W31119C",
+  "instruction": "Your parcel P06 from Ridgeline Hardware was missed at your farm. You would like it on Friday. If Friday is not possible, Thursday afternoon is fine. The gate will be open. Confirm when asked.\n\nYour details:\n- Name: Felix Grant\n- Email: felix.grant@example.com\n- Parcel: P06\n- Delivery postal code: 97060",
+  "keywords": [
+    "get_redelivery_options",
+    "schedule_redelivery"
+  ],
+  "persona": {
+    "name": "Felix Grant",
+    "gender": "male",
+    "age_group": "60+",
+    "occupation": "Retired orchard owner",
+    "location": "United States",
+    "personality": "Easy-going",
+    "communication_style": "Simple and clear",
+    "initial_message": "Missed my parcel P06. Can you bring it back Friday?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "name": "Felix Grant",
+    "caller_id": "R06",
+    "parcel_id": "P06",
+    "status": "delivery_failed"
+  },
+  "solution": [
+    {
+      "tool": "get_redelivery_options",
+      "arguments": {
+        "parcel_id": "P06"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "schedule_redelivery",
+      "arguments": {
+        "parcel_id": "P06",
+        "window_id": "W31119C",
+        "access_instructions": "Gate will be open",
+        "confirmed": true,
+        "request_key": "RK-P06-W31119C"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "parcel_id": "the caller's parcel",
+        "window_id": "the window the caller chose"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "zone_day_restriction",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "schedule_redelivery",
+    "interface": "clean_prose",
+    "counterparty": "verified_recipient"
+  },
+  "sub_goals": [
+    "redelivery_booked",
+    "unavailable_window_explained"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

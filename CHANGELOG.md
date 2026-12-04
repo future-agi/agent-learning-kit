@@ -15,6 +15,144 @@ All notable release changes for Agent Learning Kit are tracked here.
   receipts complete normally. `call_monitor.listen_url` capability URLs stay strictly in the in-memory ephemeral
   spool (never written to disk) and are stripped from logs and rejected-event diagnostic artifacts (see
   `docs/reference/hosted-outbound-channels.md`).
+- RL training sessions: each published tool's listing carries its arguments' schema (types,
+  descriptions, which are required, and the fields of an object argument); a call with a missing or
+  wrongly typed argument is refused with the reason, and nothing runs; the terminal result says how
+  the episode ended (`ended`); and `fi.alk.trainer` waits out a full organization (429 with
+  `Retry-After`) and adds `start_run` and `run_episodes` for "train my model".
+- RL tool listings come in `openai`, `anthropic` or `mcp` shape on request (`?format=`, or
+  `episode.tools(format=...)`); an unknown format is refused with the supported ones listed. In the
+  OpenAI and Anthropic shapes a tool name outside `[A-Za-z0-9_-]{1,64}` is given a name the provider
+  accepts, and a call with that name runs the tool it stands for. An organization out of credits
+  stops `fi.alk.trainer` at once with `out_of_credits`.
+- An RL episode's terminal result carries `futureagi_usage`: the usage record the chat simulation's
+  own `record_text_usage` makes for the simulated customer's tokens (action, amount, funding,
+  outcome), with one stable `id` per episode. A move's result carries no usage.
+- Tracing content settings now govern exported spans. `TraceConfig.content` (`capture_prompts`, `capture_completions`,
+  `max_content_length`, `redact_patterns`, `redact_pii`) applies to every instrumentor's prompt and completion attributes,
+  to the content on guardrail screening spans and to the evaluation explanations written by span enrichment and
+  `create_evaluation_attributes`, redacting before truncating, so `TraceConfig.production()` no longer exports raw
+  prompts and completions there. `SpanAttributes.to_dict` and `LLMSpanProcessor` follow the same settings, and
+  evaluation reasons are no longer written to the INFO log. Without content settings these writers now cut values
+  at the default `max_content_length` of 10000 characters. The `fi.evals.framework` evaluators still write result
+  strings to spans as before. List
+  message content and batched prompts are redacted as their text. Unsupported `pii_types`, non-string or invalid
+  redact patterns, non-positive lengths and non-bool `capture_prompts`, `capture_completions` or `redact_pii` are
+  refused when the config is built and again by `setup_tracing`; if redaction still fails, the content is left out
+  and the call goes on.
+  `setup_tracing` keeps a copy of the content settings, so changing the config afterwards takes another
+  `setup_tracing` call. Patterns see at most `max_content_length` plus a margin of 1024 characters or
+  `max_content_length`, whichever is larger, so a very long multi-line secret needs a pattern that matches its
+  opening marker.
+- A Python code agent whose tools come from an MCP server it starts over stdio (`.mcp.json`) can now run on a
+  prebuilt environment. Each world's private copy of `.mcp.json` points those servers at a stand-in that sends
+  every call to the world, so the world's rules answer it and its tool trace records it; the agent's own servers
+  are never started. A tool no server or in-process binding routes is still refused at compose by name. A server
+  the agent's code starts itself (`StdioServerParameters`, `MCPServerStdio`, another config file) runs as before,
+  the same as on dev: it is neither replaced nor refused.
+- Added `fi.alk.harness.container_image` and `agent-learn harness inspect-image` to inspect digest-pinned (`@sha256:`) container images (`sqlite_mcp`, `postgres_rest`, `mysql_rest`) in isolated read-only, network-disabled containers with host-derived resource limits, named container cleanup on every exit path (logging warnings on cleanup failure or timeout), ephemeral private registry auth, structured in-container error codes (including an explicit `image_python_required` refusal for images without Python 3), canonical `SourceModel` extraction, harness design workspace preparation and caller-approved authoring (`prepare_container_image_workspace` / `author_container_image_workspace`), scenario-backed 4-check reset-and-grade proofs delegating to ALK's `fi.alk.harness.prove.prove()` (`prove_container_world`), and atomic private release/suite sealing (`seal_container_world`, `seal_container_suite`) that refuses fixture probes in the API.
+- The environment builder (Build from scratch) now decides the agent type, chat or voice, from how people reach
+  the agent: the person's words or attached recordings (.wav, .mp3, .m4a). A design started with a type keeps it.
+  When the type is not settled, the approval card asks how people reach the agent instead of offering "Build this",
+  and a design cannot be approved until its type is set. A design waiting on its approval card from an earlier
+  release is approved as the type it was started with. `--answers auto` answers the type card with its first
+  option (Chat) and says so.
+- Text fetched from Vapi and Retell (prompts, state prompts, messages, tool descriptions and parameter
+  schemas) now cleans every string containing `://`, stripping URL userinfo, query strings and
+  fragments wherever a link appears in the text. Before, an inline link with a short plain query or
+  fragment (such as `?x=1` or `#top`) was kept as written. A fetched prompt whose link lost part of
+  its address now records `prompt_check` as `"changed"`, so `whole_prompt` returns `None` and the
+  task-completion eval reads not measured; a plain link with nothing to strip leaves the prompt
+  `"unchanged"` and copied whole. Existing sealed provider bindings whose text held such an inline
+  link keep running without re-adapting because the pre-run drift check also accepts fingerprints
+  from the previous cleaning rule (rolling back to an older kit still refuses bindings newly adapted
+  after this change).
+- A run reported to the platform now links to its connected agent, `/dashboard/agents/connected/{id}/overview`
+  (a page added in platform v1.53.0, so a self-hosted platform before v1.53.0 shows a missing page there),
+  instead of the old simulation view (`/dashboard/simulate/test/...`), which is being retired. A platform `ui_url`
+  (a plain `/dashboard/` path) is used first. `platform.json` now keeps `agent_definition_id`, so later runs in
+  the same session keep the link; sessions saved before this keep the old link. The hosted live-run card uses
+  the same link and accepts only a UUID-shaped agent id from `platform.json`.
+  Minimum platform for the new link: v1.53.0.
+- Calls that use the old Simulate API now raise a `FutureWarning` saying it will be removed no earlier than
+  1 February 2027: TestRunner cloud mode (`run_id` / `run_test_name`, and `CloudEngine` directly), and the
+  studio's platform scenario generation (`generate_scenario`, `ensure_platform_agent`, `fetch_scenario`) and
+  `pull_scenarios`. Use Environments instead. Local text and LiveKit runs and `pull_personas` do not warn.
+  The warning goes to stderr, appears once per calling line, and `generate_scenario` warns once even though
+  it calls the other two.
+- A hosted chat conversation whose lease the platform refuses (HTTP 401: expired, inactive or invalid) now ends
+  instead of calling the conversation endpoints again. Before, a turn kept polling for commands every half second
+  and the activity and event streams kept posting, each refused, until the process was stopped. The client logs the
+  refusal once and sends no further request, including a call that was already waiting to retry or a workspace
+  checkpoint that was being packed; the running turn is stopped, events still queued for it are dropped quietly,
+  and the process exits with the error.
+  `ConversationLeaseEnded` (in `fi.alk.harness.hosted_conversation`) is raised for it and is a
+  `ConversationTransportError` with `status` 401, so existing handlers still catch it.
+- A world process left running by an earlier start (another validation, chat-readiness or live-proof pass,
+  or a reset of the same world) no longer keeps the next start of that world off its port when it runs as
+  its declared user and the harness cannot see it. Each start records, per port, the harness process and
+  the containment leaf it used, in a 0700 directory inside the harness's private runtime directory; a start
+  that finds its port held stops a leftover through that leaf. It refuses, without stopping anything, a
+  running world of any pass, a foreign holder, a port with no record, and any recorded path that is not
+  exactly a leaf the harness made for that pass under its own cgroup. Registry files are never followed
+  through a link. A record also holds its pass's start time; when the pass has exited and its pid now names
+  another process, the recorded leaf is never used, since that path may hold the new process's own leaves.
+- Tool certification lets a tool with no callable seam through as runtime-only when its entry names a
+  module-level function the submitted source defines (looked up the way the run imports it, including a
+  `src/` layout): the bundle watches that function while the agent runs. A method, a nested function or a
+  name that appears only in a string or comment is not something the watcher binds by its bare name, so such
+  a tool is still rejected.
+- The certificate's judge check (`judge_reachable`) asks again after a timeout, a dropped connection, a 429
+  or a 5xx, up to three attempts, pausing between them (the server's `Retry-After` when it sent one, else
+  jittered backoff, at most 8 seconds). Before, one slow answer recorded the judge as unreachable for the
+  whole certificate. A refusal that will not change, or an answer with no choices, still fails at once.
+- A runtime that runs one world at a time (parallel worlds 1, a fixed port, or a fallback after a second
+  world would not start) certifies concurrent world isolation as not applicable, with a limitation saying
+  so, instead of `not_run`, which the certificate gate refuses. The certificate also records it as
+  `runtime.one_world_at_a_time: true`, so readers need not match the limitation's wording; the field is
+  written only when true, so earlier certificates keep their fingerprint.
+- Hosted Vapi and Retell runs keep their clones' tool and webhook URLs working for the whole attempt. The
+  guest asked the platform for a public URL lasting a fixed 2 hours, and a clone keeps that URL for the run,
+  so tool calls and webhooks failed in attempts that ran longer. It now asks for the rest of the attempt
+  (`provider_expires_at` less the current time), at least 2 hours and at most a day, for imported clones and
+  repository lifecycle targets alike. With no attempt end known it asks for 2 hours, as before.
+- Cleaning up an imported Vapi or Retell clone tries every resource the run made, even after one delete
+  fails, and tries a rate limit, provider 5xx, timeout or connection error twice more after a short wait.
+  Before, the first failed delete stopped the cleanup, and the tools, Retell LLM or conversation flow after
+  it stayed in the customer's account. `destroy_imported_target` now raises `ProviderCleanupIncomplete` (a
+  `ProviderImportError`) whose `remaining` lists what is still there; the runtime keeps those, never the
+  source agent, tries them once more on its next cleanup pass with the import settings that made them, and
+  logs any it still could not delete. A connection the provider drops while answering (for example
+  `ConnectionResetError` or `RemoteDisconnected`) is now a `provider_api_unavailable` error like a timeout,
+  instead of escaping the cleanup. A delete counts as done on a 404 only when the provider answered the
+  delete itself with 404, and is tried again only after a timeout, a dropped connection, a 429 or a 5xx;
+  the provider's error text is no longer searched for a status. Each cleanup delete waits at most 10
+  seconds, one cleanup pass sends no delete after 20 seconds, and a pass retrying earlier leftovers
+  spends at most 10 seconds on them, so deleting imported clones no longer runs past the run's flush
+  window during a provider outage; what it did not reach is reported like any other leftover.
+- Stopping a hosted run deletes the provider targets the run made (imported clones and repository
+  lifecycle targets) before the guest sends its canceled terminal event, since the platform may delete the
+  sandbox as soon as that event arrives. The terminal waits at most half of what is left of the flush
+  window's best-effort share and goes out whatever happens. When the cleanup ends in that time, resources
+  that could not be deleted, including a repository lifecycle target whose destroy command failed, are
+  named in a log event sent ahead of it; otherwise the cleanup goes on until the pool closes, which logs
+  what is still left. A cleanup pass starts no repository destroy command after its 20 seconds: that
+  target is named as left over and destroyed by the next pass (when a bundle change rebuilds the worlds
+  instead, it is only named, until the run ends). One already started runs to its own timeout from
+  `alk.yaml`, which the pass does not cut short. A repository lifecycle target whose destroy command
+  failed while a world was rebuilt mid-run is now named by every later cleanup pass instead of only in
+  that moment's log.
+- The platform's review of a Build from scratch design can send the person's changes with their approval. The design question offers `design_edits` (the proposal's digest, the editable sections and a 2000 character rule limit); an approve answer carrying `design_edits` removes or rewords items by section and index, applied in full or refused in full on a stale digest or a bad change. The builder is told what was removed or reworded and to drop what depended on it, the summary included. On a design built from reviewed sources, a rule or record an approved source case rests on cannot be removed or reworded (`design_edit_source_locked`): it changes in the source review. When changes are refused, the `question_answered` event carries `design_edits_refused` (`code` and `message`) so the platform can tell the person why. Plain answers behave as before.
+- A row counts as written before the run only when it is an actor's, keyed `<trial>:<actor>:h<n>` with that
+  actor's own id. Before, any row whose idempotency key ended in `:h` and a number did, so an agent that sent such
+  a key in its `Idempotency-Key` header had those writes left out of its checks, duplicate commits, its line of
+  changes and actors' triggers. `is_pre_run` (in `fi.alk.harness.world_door`, and re-exported from
+  `fi.alk.harness.actors`) now takes the action-log row, with its `actor_id` and `idempotency_key`, not the key.
+- In cloud chat simulations, the agent's own earlier replies reach it as `assistant` messages again. From the
+  second turn on, every message in `AgentInput.messages` had the role `user`, so wrappers that forward the
+  history sent the model a conversation with no assistant turns, and that conversation was the one graded.
+  A turn where the simulated customer said nothing now ends the call with a status ("completed" after at
+  least one answer, else "failed") instead of leaving it ongoing until the platform timed it out.
 - Each trial now reads only its own tool calls from the agent's tool-call trace, also when per-user isolation keeps
   the harness from removing that trace between trials. Before, every trial after the first in a world read the
   earlier trials' calls too, counted them against its own door rows, and was graded unmeasured.
@@ -27,6 +165,9 @@ All notable release changes for Agent Learning Kit are tracked here.
   `extension.model_source` (`setting`, `path`, `line`), so the platform can say where the model is
   set instead of showing the default as the model in use. A model with no setting is stored as
   before, with the same setup hash.
+- The model check no longer takes a plain word a Python call gives to `metavar=` for an environment
+  variable: the default of `p.add_argument("--model", metavar="MODEL", default="gpt-4o")` is recorded
+  as the model, with no setting.
 - A voice agent's built-in suite evals now send `agent_prompt` only when the contract save copied the
   agent's instructions whole (the new `system_prompt_copied`): the lines the reading named in the
   source, as written, or a provider agent's whole prompt from its own definition. The provider's

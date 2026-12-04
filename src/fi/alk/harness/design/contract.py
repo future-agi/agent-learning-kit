@@ -64,7 +64,7 @@ def design_contract(workspace: Path, design: Design) -> AgentContract:
     return AgentContract(
         agent=design.name,
         one_liner=proposal.one_liner if proposal else "",
-        modality=design.modality,
+        modality=design.modality or "chat",  # shortcut: also built before approval sets it; chat until then
         conversational=True,
         hard_constraints=rules,
         tools=[_spec(tool) for tool in tools],

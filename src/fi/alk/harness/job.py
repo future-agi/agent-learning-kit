@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from enum import Enum
+import ipaddress
 import json
 import logging
 import os
@@ -16,6 +17,7 @@ import re
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Iterable, Protocol
+from urllib.parse import urlsplit
 
 from pydantic import (
     BaseModel,
@@ -375,6 +377,34 @@ ACTORS_SWITCH_ENV = "ALK_ACTORS_SWITCH"
 HOSTED_JOB_PATH = Path("/work/job.json")
 
 
+class PolicyEndpoint(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid", frozen=True)
+
+    base_url: str = Field(min_length=1)
+
+    @field_validator("base_url")
+    @classmethod
+    def _public_https(cls, value: str) -> str:
+        """The trainer's key travels to this URL, so only https, and never a literal non-public address.
+
+        The real control is Platform's: it refuses an endpoint whose host resolves to a loopback, private or
+        link-local address (the cloud metadata service among them) before the job exists (future-agi
+        `simulate/services/rl_runs.py`, `_policy`). This checks the shape only, so a host name passes here.
+        """
+        target = urlsplit(value)
+        if target.scheme != "https" or not target.hostname:
+            raise ValueError("policy_endpoint_not_https: the policy endpoint must be an absolute https URL")
+        try:
+            address = ipaddress.ip_address(target.hostname)
+        except ValueError:
+            return value  # a host name: Platform checked where it resolves
+        if not address.is_global:
+            raise ValueError(
+                "policy_endpoint_not_public: the policy endpoint must not be a loopback, private or link-local address"
+            )
+        return value
+
+
 class HarnessJobMetadata(BaseModel):
     """The entries of `HarnessJob.metadata` the SDK reads by name, typed.
 
@@ -391,6 +421,9 @@ class HarnessJobMetadata(BaseModel):
     # The hosts a controlled run lets the agent reach; absent when the platform does not control its egress.
     egress_allowed_hosts: list[str] | None = None
     actors: ActorsSwitch | None = None
+    # RL path B: the outside trainer's model endpoint the agent's model calls go to; its key rides `secrets.json`
+    # under the `policy_endpoint` purpose. Absent on every other run.
+    policy_endpoint: PolicyEndpoint | None = None
 
 
 def actors_switch(metadata: Mapping[str, Any] | None, *, hosted: bool) -> ActorsSwitch | None:
@@ -652,7 +685,7 @@ class HarnessJob(BaseModel):
                 expected_manager = (
                     "platform-config"
                     if reference.purpose
-                    in {"simulator_provider", "observability_export"}
+                    in {"simulator_provider", "observability_export", "policy_endpoint"}
                     else "platform-vault"
                 )
                 if reference.manager != expected_manager:
@@ -661,6 +694,7 @@ class HarnessJob(BaseModel):
                     "target_provider",
                     "simulator_provider",
                     "observability_export",
+                    "policy_endpoint",
                 }:
                     raise ValueError(f"hosted_secret_purpose_invalid: {alias}")
             if self.security.allow_privileged:

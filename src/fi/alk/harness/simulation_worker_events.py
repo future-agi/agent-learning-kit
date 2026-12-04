@@ -341,6 +341,9 @@ class _ToolSpans:
         self._opened_hand_offs = collections.OrderedDict()
         # Spans that ended, so a parent never seen can be told from one that already closed.
         self._closed = collections.OrderedDict()
+        # CrewAI's spans inside another framework's span of the same tool, known when they started: the outer may end
+        # first.
+        self._nested_spans = set()
         self._appended = False
         self._lost_marked = False
         # Spans start and end on the process's own threads.
@@ -356,10 +359,13 @@ class _ToolSpans:
                 evicted = next(iter(self._live))
                 self._live.pop(evicted)
                 self._closed[evicted] = None
+                self._nested_spans.discard(evicted)
             self._live[context.span_id] = (
                 span,
                 parent.span_id if parent is not None else None,
             )
+            if self._is_nested(span):
+                self._nested_spans.add(context.span_id)
             above = self._live.get(parent.span_id) if parent is not None else None
             if above is not None and parent.span_id not in self._opened_hand_offs:
                 # Its attributes are set just after it starts, so a self-handing run is known by its first span.
@@ -445,6 +451,7 @@ class _ToolSpans:
             "delegated_to": name[:256],
             "opened": True,
         }
+        self._nested(record, handing, tool_id)
         _payload(record, "arguments", handing, _TOOL_ARGUMENT_KEYS, "input_omitted")
         holder = self._above(tool_id, ("AGENT",))
         if holder is not None:
@@ -560,6 +567,24 @@ class _ToolSpans:
                 return None
             parent = above[1]
         return None
+
+    def _is_nested(self, span) -> bool:
+        """Whether a CrewAI span is inside another framework's span of the same tool, through CrewAI's spans of it. A
+        tracer named after CrewAI is no other framework's."""
+        outer = span
+        while _scope(outer).get("scope") == CREWAI_SCOPE:
+            outer = self._above(outer.get_span_context().span_id, ("TOOL",))
+            if outer is None or not _same_tool(outer, span):
+                return False
+        return (
+            outer is not span and "crewai" not in _scope(outer).get("scope", "").lower()
+        )
+
+    def _nested(self, record, span, span_id) -> None:
+        """Say on every line of CrewAI's whether it is inside another framework's span of the same tool: one that is is
+        written as before, and the reader reads a reply that has one, or a line that does not say, as before too."""
+        if record.get("scope") == CREWAI_SCOPE:
+            record["nested"] = span_id in self._nested_spans or self._is_nested(span)
 
     def _root(self, span_id):
         """The run with no parent that ``span_id`` sits in, if it is still open."""
@@ -836,6 +861,7 @@ class _ToolSpans:
             ):
                 one.pop(span_id, None)
             self._jobs.discard(span_id)
+            self._nested_spans.discard(span_id)
             self._live.pop(span_id, None)
 
     def _forget_cleared_call(self) -> None:
@@ -943,6 +969,7 @@ class _ToolSpans:
             "parent_span_id": parent_span_id,
             "relationship": relationship,
         }
+        self._nested(record, span, span_id)
         _payload(record, "arguments", span, _TOOL_ARGUMENT_KEYS, "input_omitted")
         _payload(record, "output", span, _TOOL_RESULT_KEYS, "output_omitted")
         worker = (

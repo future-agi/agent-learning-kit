@@ -33,6 +33,10 @@ _FAILURE_DOMAINS_BY_CODE = {
     "usage_check_failed": FailureDomain.PLATFORM_SYNC,
     "provider_rate_limited": FailureDomain.CONNECTIVITY,
     "world_unavailable": FailureDomain.ENVIRONMENT,
+    # Text rehearsal's own endings: the agent's setup or the scenario cannot be driven with text.
+    "text_rehearsal_no_reply": FailureDomain.ENVIRONMENT,
+    "text_rehearsal_unsupported_transport": FailureDomain.ENVIRONMENT,
+    "text_rehearsal_call_actors_unsupported": FailureDomain.ENVIRONMENT,
     "target_agent_stalled": FailureDomain.AGENT,
     "target_agent_tool_failed": FailureDomain.AGENT,
     "simulator_stalled": FailureDomain.SIMULATOR,
