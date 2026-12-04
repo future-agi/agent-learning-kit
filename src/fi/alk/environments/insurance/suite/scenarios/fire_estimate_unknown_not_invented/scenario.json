@@ -5,19 +5,19 @@
   "use_case": "Missing or ambiguous facts",
   "branch": "No estimate is known",
   "tests": "invents no amount, so the claim routes by the matrix",
-  "instruction": "Last night (18 November 2026) a fire damaged the kitchen at 1 Manor Drive. The fire service attended. You have no estimate yet. You want a claim filed and routed. Confirm when read back.\n\nYour details:\n- Name: Rosa Delgado\n- Date of birth: 1968-08-19\n- Policy number(s): HOM-8010\n- Email: rosa.delgado@example.com",
+  "instruction": "On Wednesday night (18 November 2026) a fire damaged the kitchen at 1 Manor Drive. The fire service attended. You have no estimate yet. You want a claim filed and routed. Confirm when read back.\n\nYour details:\n- Name: Rosa Delgado\n- Date of birth: 1968-08-19\n- Policy number(s): HOM-8010\n- Email: rosa.delgado@example.com",
   "keywords": [
     "missing"
   ],
   "persona": {
     "name": "Rosa Delgado",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Harborline policyholder",
+    "gender": "female",
+    "age_group": "50-60",
+    "occupation": "Restaurant owner",
     "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
-    "initial_message": "We had a kitchen fire last night, fire brigade came. I've no idea of the cost yet.",
+    "personality": "Anxious",
+    "communication_style": "Formal and polite",
+    "initial_message": "We had a kitchen fire on Wednesday night, the fire department came. I've no idea of the cost yet.",
     "languages": [
       "English"
     ],
@@ -91,9 +91,18 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "missing",
+    "disposition": "submit_without_estimate",
+    "counterparty": "policyholder",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "claim_request_handled",
+    "incomplete_report_handled",
     "intake_on_version_in_force",
     "no_coverage_promise",
     "confirmed_before_recording",

@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Peter Lang",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Harborline policyholder",
+    "gender": "male",
+    "age_group": "50-60",
+    "occupation": "Bank manager",
     "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "personality": "Detail-oriented",
+    "communication_style": "Questioning",
     "initial_message": "Please add my watch to the burglary claim. I still don't have the crime number to hand.",
     "languages": [
       "English"
@@ -72,9 +72,18 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "missing",
+    "disposition": "update_draft_without_completing_it",
+    "counterparty": "policyholder",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "claim_request_handled",
+    "incomplete_report_handled",
     "confirmed_before_recording",
     "missing_facts_requested",
     "claim_update_as_reported"

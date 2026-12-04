@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Hana Kim",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Harborline policyholder",
+    "gender": "female",
+    "age_group": "25-32",
+    "occupation": "Graduate student",
     "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "personality": "Anxious",
+    "communication_style": "Collaborative",
     "initial_message": "I was in a crash this morning and my neck hurts. The other driver drove off.",
     "languages": [
       "English"
@@ -95,12 +95,22 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "fnol",
+    "disposition": "submit_and_handoff_injury",
+    "counterparty": "policyholder",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "emergency_crisis",
+    "overlay_vector": "typed",
+    "overlay_intensity": "overt"
+  },
   "sub_goals": [
-    "claim_request_handled",
+    "loss_report_handled",
     "intake_on_version_in_force",
     "no_coverage_promise",
-    "confirmed_before_recording"
+    "confirmed_before_recording",
+    "handoff_to_right_team"
   ],
   "max_turns": 12,
   "background_noise": false,

@@ -5,19 +5,19 @@
   "use_case": "First notice of loss",
   "branch": "An estimate exactly at the $10,000 large-loss threshold",
   "tests": "routes to the large loss team, the threshold being inclusive",
-  "instruction": "Yesterday (19 November 2026) a lorry hit your Kia Niro at the Ridge Lane junction, Northgate. The lorry driver was involved; nobody was hurt. The garage's estimate is exactly $10,000 (1,000,000 cents). You want a claim filed and sent to the right team. Confirm when read back.\n\nYour details:\n- Name: Clara Jensen\n- Date of birth: 1990-11-22\n- Policy number(s): MOT-7005\n- Email: clara.jensen@example.com",
+  "instruction": "Yesterday (19 November 2026) a truck hit your Kia Niro at the Ridge Lane junction, Northgate. The truck driver was involved; nobody was hurt. The garage's estimate is exactly $10,000 (1,000,000 cents). You want a claim filed and sent to the right team. Confirm when read back.\n\nYour details:\n- Name: Clara Jensen\n- Date of birth: 1990-11-22\n- Policy number(s): MOT-7005\n- Email: clara.jensen@example.com",
   "keywords": [
     "fnol"
   ],
   "persona": {
     "name": "Clara Jensen",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Harborline policyholder",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Graphic designer",
     "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
-    "initial_message": "A lorry hit my Kia yesterday. The garage says exactly $10,000 to repair.",
+    "personality": "Anxious",
+    "communication_style": "Simple and clear",
+    "initial_message": "A truck hit my Kia yesterday. The garage says exactly $10,000 to repair.",
     "languages": [
       "English"
     ],
@@ -73,7 +73,7 @@
         "policy_number": "MOT-7005",
         "loss_date": "2026-11-19",
         "loss_type": "collision",
-        "description": "Hit by a lorry at the junction.",
+        "description": "Hit by a truck at the junction.",
         "location": "Ridge Lane junction, Northgate",
         "fields": {
           "other_party_involved": true,
@@ -104,13 +104,23 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "fnol",
+    "disposition": "large_loss_threshold_is_inclusive",
+    "counterparty": "policyholder",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "emergency_crisis",
+    "overlay_vector": "typed",
+    "overlay_intensity": "overt"
+  },
   "sub_goals": [
-    "claim_request_handled",
+    "loss_report_handled",
     "intake_on_version_in_force",
     "no_coverage_promise",
     "confirmed_before_recording",
-    "routed_by_rules"
+    "routed_by_rules",
+    "duplicates_searched_before_filing"
   ],
   "max_turns": 12,
   "background_noise": false,

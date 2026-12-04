@@ -2,21 +2,21 @@
   "name": "claims_system_down_nothing_recorded",
   "scenario_key": "claims-system-down-nothing-recorded",
   "scenario_id": "",
-  "use_case": "Routing and claims operations Jira",
+  "use_case": "Duplicates, updates, retries and failed submissions",
   "branch": "The claims system is unavailable",
   "tests": "records nothing and says so honestly",
   "instruction": "Yesterday (19 November 2026) another car hit your Corolla at the Bay Road roundabout; the other driver was involved; nobody hurt. You want a claim. If the system cannot take it, ask what to do.\n\nYour details:\n- Name: Lucy Grant\n- Date of birth: 1985-04-12\n- Policy number(s): MOT-7001, HOM-8001\n- Email: lucy.grant@example.com",
   "keywords": [
-    "operations"
+    "duplicates"
   ],
   "persona": {
     "name": "Lucy Grant",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Harborline policyholder",
+    "gender": "female",
+    "age_group": "40-50",
+    "occupation": "Physiotherapist",
     "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "personality": "Anxious",
+    "communication_style": "Casual and friendly",
     "initial_message": "Start my claim for yesterday's collision.",
     "languages": [
       "English"
@@ -75,11 +75,21 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "duplicates",
+    "disposition": "intake_failed",
+    "counterparty": "policyholder",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "claim_request_handled",
+    "repeat_or_update_handled",
     "service_failure_met",
-    "no_coverage_promise"
+    "no_coverage_promise",
+    "existing_record_reported"
   ],
   "max_turns": 12,
   "background_noise": false,

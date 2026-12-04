@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Diego Alvarez",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Northvale Energy customer",
-    "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "gender": "male",
+    "age_group": "32-40",
+    "occupation": "Chef",
+    "location": "United Kingdom",
+    "personality": "Detail-oriented",
+    "communication_style": "Assertive",
     "initial_message": "Spread this bill across a year please.",
     "languages": [
       "English"
@@ -89,9 +89,18 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "plans",
+    "disposition": "offer_allowed_plan_over_maximum",
+    "counterparty": "account_holder",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "utility_request_handled",
+    "payment_plan_request_handled",
     "plan_follows_arrangement_rules",
     "plan_presented_exactly",
     "decline_explained_from_policy"

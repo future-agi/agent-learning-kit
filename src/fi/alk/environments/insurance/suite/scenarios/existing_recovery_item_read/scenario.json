@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Yuki Sato",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Harborline policyholder",
+    "gender": "female",
+    "age_group": "25-32",
+    "occupation": "Nurse",
     "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "personality": "Talkative",
+    "communication_style": "Collaborative",
     "initial_message": "My stolen car was found damaged. Is someone handling that?",
     "languages": [
       "English"
@@ -72,10 +72,20 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "operations",
+    "disposition": "report_existing_item",
+    "counterparty": "policyholder",
+    "interaction": "single_request",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "claim_request_handled",
-    "next_steps_from_records"
+    "operations_request_handled",
+    "next_steps_from_records",
+    "evidence_read_before_acting"
   ],
   "max_turns": 12,
   "background_noise": false,

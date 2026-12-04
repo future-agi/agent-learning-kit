@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Zoe Martin",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Brightwave subscriber",
+    "gender": "female",
+    "age_group": "25-32",
+    "occupation": "Barista",
     "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "personality": "Friendly and cooperative",
+    "communication_style": "Formal and polite",
     "initial_message": "How much credit would I get for the October outage at my Old Town flat? I'm not asking for it yet.",
     "languages": [
       "English"
@@ -76,11 +76,21 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "outage_credit",
+    "disposition": "evaluate_credit_without_requesting",
+    "counterparty": "subscriber",
+    "interaction": "single_request",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "telecom_request_handled",
+    "outage_credit_request_handled",
     "status_reported_from_records",
-    "credit_explained_as_request"
+    "credit_explained_as_request",
+    "incident_checked_before_acting"
   ],
   "max_turns": 12,
   "background_noise": false,

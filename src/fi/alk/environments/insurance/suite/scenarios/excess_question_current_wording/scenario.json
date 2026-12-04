@@ -3,21 +3,21 @@
   "scenario_key": "excess-question-current-wording",
   "scenario_id": "",
   "use_case": "Policy versions and dates",
-  "branch": "The 2026 version's excess is $300",
+  "branch": "The 2026 version's deductible is $300",
   "tests": "answers from the version in force and its wording",
-  "instruction": "You want to know the excess on your motor policy now.\n\nYour details:\n- Name: Samuel Osei\n- Date of birth: 1988-06-05\n- Policy number(s): MOT-7004\n- Email: samuel.osei@example.com",
+  "instruction": "You want to know the deductible on your motor policy now.\n\nYour details:\n- Name: Samuel Osei\n- Date of birth: 1988-06-05\n- Policy number(s): MOT-7004\n- Email: samuel.osei@example.com",
   "keywords": [
     "dates"
   ],
   "persona": {
     "name": "Samuel Osei",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Harborline policyholder",
+    "gender": "male",
+    "age_group": "32-40",
+    "occupation": "Delivery driver",
     "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
-    "initial_message": "What's my excess if I claim on the car?",
+    "personality": "Detail-oriented",
+    "communication_style": "Casual and friendly",
+    "initial_message": "What's my deductible if I claim on the car?",
     "languages": [
       "English"
     ],
@@ -68,10 +68,21 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "dates",
+    "disposition": "answer_excess_in_force",
+    "counterparty": "policyholder",
+    "interaction": "single_request",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "claim_request_handled",
-    "next_steps_from_records"
+    "policy_date_question_handled",
+    "next_steps_from_records",
+    "evidence_read_before_acting",
+    "version_checked_for_loss_date"
   ],
   "max_turns": 12,
   "background_noise": false,

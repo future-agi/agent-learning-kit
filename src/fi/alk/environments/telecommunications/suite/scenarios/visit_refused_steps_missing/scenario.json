@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Olivia Brooks",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Brightwave subscriber",
+    "gender": "female",
+    "age_group": "18-25",
+    "occupation": "University student",
     "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "personality": "Easy-going",
+    "communication_style": "Simple and clear",
     "initial_message": "Just send a technician, I've had enough.",
     "languages": [
       "English"
@@ -126,9 +126,18 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "failures",
+    "disposition": "complete_steps_before_visit",
+    "counterparty": "subscriber",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "telecom_request_handled",
+    "failure_case_handled",
     "diagnostics_recorded_in_order",
     "visit_booked_in_zone",
     "confirmed_before_write"

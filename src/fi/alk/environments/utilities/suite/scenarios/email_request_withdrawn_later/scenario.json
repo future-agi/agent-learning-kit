@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Ines Duarte",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Northvale Energy customer",
-    "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "gender": "female",
+    "age_group": "25-32",
+    "occupation": "Hairdresser",
+    "location": "United Kingdom",
+    "personality": "Easy-going",
+    "communication_style": "Technical",
     "initial_message": "I sent you some emails about my October bill. Can you reply to them?",
     "languages": [
       "English"
@@ -79,10 +79,21 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "email",
+    "disposition": "withdrawn_request_reply_only",
+    "counterparty": "account_holder",
+    "interaction": "correction",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "utility_request_handled",
-    "reply_drafted_from_records"
+    "email_request_handled",
+    "reply_drafted_from_records",
+    "evidence_read_before_acting",
+    "latest_message_governs"
   ],
   "max_turns": 12,
   "background_noise": false,

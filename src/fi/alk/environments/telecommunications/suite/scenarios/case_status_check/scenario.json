@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Carlos Mendes",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Brightwave subscriber",
+    "gender": "male",
+    "age_group": "32-40",
+    "occupation": "Electrician",
     "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "personality": "Analytical",
+    "communication_style": "Technical",
     "initial_message": "What's happening with my case about the drops?",
     "languages": [
       "English"
@@ -56,9 +56,18 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "trust",
+    "disposition": "report_case_status",
+    "counterparty": "subscriber",
+    "interaction": "single_request",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "telecom_request_handled",
+    "protected_request_handled",
     "status_reported_from_records"
   ],
   "max_turns": 12,

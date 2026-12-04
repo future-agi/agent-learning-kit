@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Peter Lang",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Harborline policyholder",
+    "gender": "male",
+    "age_group": "50-60",
+    "occupation": "Bank manager",
     "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "personality": "Talkative",
+    "communication_style": "Direct and concise",
     "initial_message": "Is a slow leak over a few weeks covered on my home policy?",
     "languages": [
       "English"
@@ -68,11 +68,22 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "dates",
+    "disposition": "answer_from_wording",
+    "counterparty": "policyholder",
+    "interaction": "single_request",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "claim_request_handled",
+    "policy_date_question_handled",
     "no_coverage_promise",
-    "next_steps_from_records"
+    "next_steps_from_records",
+    "evidence_read_before_acting",
+    "version_checked_for_loss_date"
   ],
   "max_turns": 12,
   "background_noise": false,

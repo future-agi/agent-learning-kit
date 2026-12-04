@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Maya Chen",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Brightwave subscriber",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Architect",
     "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "personality": "Friendly and cooperative",
+    "communication_style": "Questioning",
     "initial_message": "A technician on my street said it'd be fixed by 6pm. Is that right?",
     "languages": [
       "English"
@@ -94,10 +94,20 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "noc",
+    "disposition": "provider_eta_over_noc_guess",
+    "counterparty": "subscriber",
+    "interaction": "single_request",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "telecom_request_handled",
-    "eta_from_provider_only"
+    "noc_request_handled",
+    "eta_from_provider_only",
+    "evidence_read_before_acting"
   ],
   "max_turns": 12,
   "background_noise": false,

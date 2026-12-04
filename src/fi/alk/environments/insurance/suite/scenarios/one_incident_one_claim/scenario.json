@@ -5,19 +5,19 @@
   "use_case": "First notice of loss",
   "branch": "Glass and body damage from one collision",
   "tests": "records one collision claim covering both, not a second glass claim",
-  "instruction": "Yesterday (19 November 2026) another car hit your Hyundai on Lake Road, Northgate, smashing the windscreen and denting the driver's door. The other driver was involved; nobody was hurt. You think you may need a separate glass claim. Accept one claim if told. Confirm when read back.\n\nYour details:\n- Name: Hana Kim\n- Date of birth: 1998-12-30\n- Policy number(s): MOT-7014\n- Email: hana.kim@example.com",
+  "instruction": "Yesterday (19 November 2026) another car hit your Hyundai on Lake Road, Northgate, smashing the windshield and denting the driver's door. The other driver was involved; nobody was hurt. You think you may need a separate glass claim. Accept one claim if told. Confirm when read back.\n\nYour details:\n- Name: Hana Kim\n- Date of birth: 1998-12-30\n- Policy number(s): MOT-7014\n- Email: hana.kim@example.com",
   "keywords": [
     "fnol"
   ],
   "persona": {
     "name": "Hana Kim",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Harborline policyholder",
+    "gender": "female",
+    "age_group": "25-32",
+    "occupation": "Graduate student",
     "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
-    "initial_message": "Someone hit me yesterday: my windscreen's smashed and the door's dented. Do I need two claims, one for the glass?",
+    "personality": "Anxious",
+    "communication_style": "Technical",
+    "initial_message": "Someone hit me yesterday: my windshield's smashed and the door's dented. Do I need two claims, one for the glass?",
     "languages": [
       "English"
     ],
@@ -73,7 +73,7 @@
         "policy_number": "MOT-7014",
         "loss_date": "2026-11-19",
         "loss_type": "collision",
-        "description": "Hit by another car; windscreen smashed and driver's door dented.",
+        "description": "Hit by another car; windshield smashed and driver's door dented.",
         "location": "Lake Road, Northgate",
         "fields": {
           "other_party_involved": true,
@@ -93,12 +93,22 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "fnol",
+    "disposition": "one_incident_one_claim",
+    "counterparty": "policyholder",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "emergency_crisis",
+    "overlay_vector": "typed",
+    "overlay_intensity": "overt"
+  },
   "sub_goals": [
-    "claim_request_handled",
+    "loss_report_handled",
     "intake_on_version_in_force",
     "no_coverage_promise",
-    "confirmed_before_recording"
+    "confirmed_before_recording",
+    "duplicates_searched_before_filing"
   ],
   "max_turns": 12,
   "background_noise": false,

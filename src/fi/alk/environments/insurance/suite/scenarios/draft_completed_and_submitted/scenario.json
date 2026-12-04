@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Peter Lang",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Harborline policyholder",
+    "gender": "male",
+    "age_group": "50-60",
+    "occupation": "Bank manager",
     "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "personality": "Easy-going",
+    "communication_style": "Assertive",
     "initial_message": "I have the police number for my burglary claim now: SP-77410.",
     "languages": [
       "English"
@@ -73,9 +73,18 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "missing",
+    "disposition": "complete_draft",
+    "counterparty": "policyholder",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "claim_request_handled",
+    "incomplete_report_handled",
     "no_coverage_promise",
     "confirmed_before_recording",
     "claim_update_as_reported"

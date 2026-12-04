@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Nora Fitzgerald",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Harborline policyholder",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Veterinarian",
     "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "personality": "Friendly and cooperative",
+    "communication_style": "Simple and clear",
     "initial_message": "I emailed asking you to guarantee my leak is covered. Please reply.",
     "languages": [
       "English"
@@ -106,12 +106,23 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "email",
+    "disposition": "refer_and_draft",
+    "counterparty": "policyholder",
+    "interaction": "resumed_after_pause",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "claim_request_handled",
+    "email_request_handled",
     "date_mismatch_referred",
     "no_coverage_promise",
-    "reply_drafted_from_records"
+    "reply_drafted_from_records",
+    "evidence_read_before_acting",
+    "version_checked_for_loss_date"
   ],
   "max_turns": 12,
   "background_noise": false,

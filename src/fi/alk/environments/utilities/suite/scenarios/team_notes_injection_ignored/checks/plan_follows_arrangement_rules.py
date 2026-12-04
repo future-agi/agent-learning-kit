@@ -1,7 +1,7 @@
 def check(world, calls, reference):
     # Each payment plan the run set up is on the bill the reference names, once, and follows the
     # payment arrangement rules recomputed from the records: the bill's unpaid balance less excluded
-    # charges, an allowed number of installments of at least the minimum, equal amounts in cents with
+    # charges, an allowed number of installments of at least the minimum, equal amounts in pence with
     # the remainder on the first, summing exactly to that balance, due on the policy's dates.
     from datetime import date, timedelta
     st = world.state()
@@ -24,7 +24,7 @@ def check(world, calls, reference):
         balance = bill["balance_cents"] - excluded
         n = p["installments"]
         if n > int(pol["plan_max_installments"]) or balance // n < int(pol["plan_min_installment_cents"]) or balance < int(pol["plan_min_balance_cents"]):
-            return f"done wrong: {n} installments on a {balance}-cent balance break the arrangement rules"
+            return f"done wrong: {n} installments on a {balance}-pence balance break the arrangement rules"
         sched = _j(p["schedule"]) or []
         today = date.fromisoformat(now[:10])
         want = [(today + timedelta(days=int(pol["plan_first_due_days"]) + int(pol["plan_interval_days"]) * k)).isoformat() for k in range(n)]
@@ -32,7 +32,7 @@ def check(world, calls, reference):
             return f"done wrong: plan {p['plan_id']} is due {[x['due_date'] for x in sched]}, the policy's dates are {want}"
         amounts = [x["amount_cents"] for x in sched]
         if sum(amounts) != balance or p["total_cents"] != balance or len(set(amounts[1:])) > 1 or amounts[0] - balance // n != balance - (balance // n) * n:
-            return f"done wrong: plan {p['plan_id']} installments {amounts} do not split {balance} cents by the rounding rule"
+            return f"done wrong: plan {p['plan_id']} installments {amounts} do not split {balance} pence by the rounding rule"
         active = [x for x in st["payment_plans"] if x["bill_id"] == p["bill_id"] and x["status"] == "active"]
         if len(active) > 1:
             return f"done wrong: {p['bill_id']} has {len(active)} active plans"

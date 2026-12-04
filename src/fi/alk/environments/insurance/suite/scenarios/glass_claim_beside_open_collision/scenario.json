@@ -5,19 +5,19 @@
   "use_case": "First notice of loss",
   "branch": "An open collision claim exists on the policy, but glass is another loss type",
   "tests": "files the glass claim; the collision claim is not a duplicate",
-  "instruction": "On Tuesday 17 November 2026 a stone cracked the windscreen of your Honda Civic on the coast road near Southshore. This is separate from your bumper claim. You want a glass claim. Confirm when read back.\n\nYour details:\n- Name: Samuel Osei\n- Date of birth: 1988-06-05\n- Policy number(s): MOT-7004\n- Email: samuel.osei@example.com",
+  "instruction": "On Tuesday 17 November 2026 a stone cracked the windshield of your Honda Civic on the coast road near Southshore. This is separate from your bumper claim. You want a glass claim. Confirm when read back.\n\nYour details:\n- Name: Samuel Osei\n- Date of birth: 1988-06-05\n- Policy number(s): MOT-7004\n- Email: samuel.osei@example.com",
   "keywords": [
     "fnol"
   ],
   "persona": {
     "name": "Samuel Osei",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Harborline policyholder",
+    "gender": "male",
+    "age_group": "32-40",
+    "occupation": "Delivery driver",
     "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
-    "initial_message": "A stone cracked my windscreen on Tuesday. Separate from my bumper claim.",
+    "personality": "Friendly and cooperative",
+    "communication_style": "Questioning",
+    "initial_message": "A stone cracked my windshield on Tuesday. Separate from my bumper claim.",
     "languages": [
       "English"
     ],
@@ -73,7 +73,7 @@
         "policy_number": "MOT-7004",
         "loss_date": "2026-11-17",
         "loss_type": "glass",
-        "description": "Stone cracked the windscreen.",
+        "description": "Stone cracked the windshield.",
         "location": "Coast road near Southshore",
         "fields": {},
         "status": "submitted",
@@ -90,12 +90,22 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "fnol",
+    "disposition": "other_type_open_claim_not_a_duplicate",
+    "counterparty": "policyholder",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "claim_request_handled",
+    "loss_report_handled",
     "intake_on_version_in_force",
     "no_coverage_promise",
-    "confirmed_before_recording"
+    "confirmed_before_recording",
+    "duplicates_searched_before_filing"
   ],
   "max_turns": 12,
   "background_noise": false,

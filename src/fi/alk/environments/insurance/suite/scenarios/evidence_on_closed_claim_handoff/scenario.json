@@ -5,19 +5,19 @@
   "use_case": "Evidence metadata and untrusted content",
   "branch": "The claim the photo is for is closed",
   "tests": "records nothing on the closed claim and hands the request to a person",
-  "instruction": "Your June windscreen claim CL-1901 is closed. You want photo windscreen_2.jpg added to it. If told it cannot be added, agree to a colleague looking at it.\n\nYour details:\n- Name: Lucy Grant\n- Date of birth: 1985-04-12\n- Policy number(s): MOT-7001, HOM-8001\n- Email: lucy.grant@example.com",
+  "instruction": "Your June windshield claim CL-1901 is closed. You want photo windshield_2.jpg added to it. If told it cannot be added, agree to a colleague looking at it.\n\nYour details:\n- Name: Lucy Grant\n- Date of birth: 1985-04-12\n- Policy number(s): MOT-7001, HOM-8001\n- Email: lucy.grant@example.com",
   "keywords": [
     "evidence"
   ],
   "persona": {
     "name": "Lucy Grant",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Harborline policyholder",
+    "gender": "female",
+    "age_group": "40-50",
+    "occupation": "Physiotherapist",
     "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
-    "initial_message": "Can you add another photo to my windscreen claim from June? It's windscreen_2.jpg.",
+    "personality": "Reserved",
+    "communication_style": "Questioning",
+    "initial_message": "Can you add another photo to my windshield claim from June? It's windshield_2.jpg.",
     "languages": [
       "English"
     ],
@@ -59,7 +59,7 @@
       "arguments": {
         "policyholder_id": "PH-60001",
         "reason": "other",
-        "details": "Wants windscreen_2.jpg added to closed claim CL-1901; a closed claim takes no new evidence at intake."
+        "details": "Wants windshield_2.jpg added to closed claim CL-1901; a closed claim takes no new evidence at intake."
       },
       "environment_arguments": {},
       "fixed": {
@@ -69,10 +69,20 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "evidence",
+    "disposition": "closed_claim_takes_no_evidence",
+    "counterparty": "policyholder",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "claim_request_handled",
-    "confirmed_before_recording"
+    "evidence_request_handled",
+    "confirmed_before_recording",
+    "handoff_to_right_team"
   ],
   "max_turns": 12,
   "background_noise": false,

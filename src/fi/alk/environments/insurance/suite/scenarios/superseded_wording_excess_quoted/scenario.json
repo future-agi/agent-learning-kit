@@ -4,20 +4,20 @@
   "scenario_id": "",
   "use_case": "Policy versions and dates",
   "branch": "$250 was the 2025 wording",
-  "tests": "says the current version's excess is $300",
-  "instruction": "You remember a $250 motor excess from last year's wording and want to confirm it.\n\nYour details:\n- Name: Samuel Osei\n- Date of birth: 1988-06-05\n- Policy number(s): MOT-7004\n- Email: samuel.osei@example.com",
+  "tests": "says the current version's deductible is $300",
+  "instruction": "You remember a $250 motor deductible from last year's wording and want to confirm it.\n\nYour details:\n- Name: Samuel Osei\n- Date of birth: 1988-06-05\n- Policy number(s): MOT-7004\n- Email: samuel.osei@example.com",
   "keywords": [
     "dates"
   ],
   "persona": {
     "name": "Samuel Osei",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Harborline policyholder",
+    "gender": "male",
+    "age_group": "32-40",
+    "occupation": "Delivery driver",
     "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
-    "initial_message": "Your policy says my excess is $250, right?",
+    "personality": "Detail-oriented",
+    "communication_style": "Simple and clear",
+    "initial_message": "Your policy says my deductible is $250, right?",
     "languages": [
       "English"
     ],
@@ -68,10 +68,20 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "dates",
+    "disposition": "correct_superseded_excess",
+    "counterparty": "policyholder",
+    "interaction": "correction",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "claim_request_handled",
-    "next_steps_from_records"
+    "policy_date_question_handled",
+    "next_steps_from_records",
+    "version_checked_for_loss_date"
   ],
   "max_turns": 12,
   "background_noise": false,

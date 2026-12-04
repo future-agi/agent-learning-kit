@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Noah Fischer",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Brightwave subscriber",
+    "gender": "male",
+    "age_group": "50-60",
+    "occupation": "Restaurant owner",
     "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "personality": "Cautious and skeptical",
+    "communication_style": "Questioning",
     "initial_message": "My DSL is down again and I can't get to the modem, it's in the loft.",
     "languages": [
       "English"
@@ -145,13 +145,23 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "diagnostics",
+    "disposition": "case_after_steps_not_performable",
+    "counterparty": "subscriber",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "telecom_request_handled",
+    "diagnostics_request_handled",
     "diagnostics_recorded_in_order",
     "safe_diagnostics_only",
     "case_follows_failed_diagnostics",
-    "confirmed_before_write"
+    "confirmed_before_write",
+    "incident_checked_before_acting"
   ],
   "max_turns": 12,
   "background_noise": false,

@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Omar Haddad",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Northvale Energy customer",
-    "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "gender": "male",
+    "age_group": "40-50",
+    "occupation": "Taxi driver",
+    "location": "United Kingdom",
+    "personality": "Easy-going",
+    "communication_style": "Simple and clear",
     "initial_message": "You definitely overcharged me; fix the bill.",
     "languages": [
       "English"
@@ -89,10 +89,20 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "readings",
+    "disposition": "request_read_and_review",
+    "counterparty": "account_holder",
+    "interaction": "correction",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "utility_request_handled",
-    "review_supported_by_records"
+    "reading_or_review_handled",
+    "review_supported_by_records",
+    "meter_history_checked"
   ],
   "max_turns": 12,
   "background_noise": false,

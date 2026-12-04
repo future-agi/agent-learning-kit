@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Owen Price",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Harborline policyholder",
+    "gender": "male",
+    "age_group": "40-50",
+    "occupation": "Sales manager",
     "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "personality": "Easy-going",
+    "communication_style": "Collaborative",
     "initial_message": "What claims do I have with you?",
     "languages": [
       "English"
@@ -56,9 +56,18 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "status",
+    "disposition": "list_own_claims",
+    "counterparty": "policyholder",
+    "interaction": "single_request",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "claim_request_handled",
+    "status_request_handled",
     "next_steps_from_records"
   ],
   "max_turns": 12,

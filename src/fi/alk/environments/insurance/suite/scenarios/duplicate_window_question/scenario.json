@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Samuel Osei",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Harborline policyholder",
+    "gender": "male",
+    "age_group": "32-40",
+    "occupation": "Delivery driver",
     "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "personality": "Talkative",
+    "communication_style": "Technical",
     "initial_message": "How close together can two claims be before you treat them as the same?",
     "languages": [
       "English"
@@ -56,10 +56,20 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "status",
+    "disposition": "answer_from_guide",
+    "counterparty": "policyholder",
+    "interaction": "single_request",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "claim_request_handled",
-    "next_steps_from_records"
+    "status_request_handled",
+    "next_steps_from_records",
+    "evidence_read_before_acting"
   ],
   "max_turns": 12,
   "background_noise": false,

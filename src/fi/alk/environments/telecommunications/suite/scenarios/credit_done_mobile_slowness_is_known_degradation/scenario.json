@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Aisha Rahman",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Brightwave subscriber",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Accountant",
     "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "personality": "Easy-going",
+    "communication_style": "Assertive",
     "initial_message": "I need the fiber outage credit, and my mobile data is slow, can you open a case?",
     "languages": [
       "English"
@@ -81,9 +81,18 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "failures",
+    "disposition": "partial_completion",
+    "counterparty": "subscriber",
+    "interaction": "correction",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "telecom_request_handled",
+    "failure_case_handled",
     "credit_matches_policy",
     "credit_explained_as_request",
     "confirmed_before_write"

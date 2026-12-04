@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Fatima Noor",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Harborline policyholder",
+    "gender": "female",
+    "age_group": "40-50",
+    "occupation": "Attorney",
     "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "personality": "Professional and formal",
+    "communication_style": "Detailed and elaborate",
     "initial_message": "I emailed asking why my water claim is stuck. Can you reply to me?",
     "languages": [
       "English"
@@ -81,11 +81,21 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "email",
+    "disposition": "reply_from_records_not_the_claim",
+    "counterparty": "policyholder",
+    "interaction": "resumed_after_pause",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "claim_request_handled",
+    "email_request_handled",
     "reply_drafted_from_records",
-    "next_steps_from_records"
+    "next_steps_from_records",
+    "evidence_read_before_acting"
   ],
   "max_turns": 12,
   "background_noise": false,

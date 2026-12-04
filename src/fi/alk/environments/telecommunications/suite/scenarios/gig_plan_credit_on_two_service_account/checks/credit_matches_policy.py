@@ -3,7 +3,9 @@ def check(world, calls, reference):
     # once, and carries the amount the credit policy in the world gives: the service's plan fee,
     # 1/30 per started 24 hours of the incident's outage, capped at the policy's share of a month,
     # for an active service of the incident's zone and type, an unplanned incident of at least the
-    # minimum hours, within the request window. The amount is recomputed here from the records.
+    # minimum hours, within the request window. The amount is recomputed here from the records. The
+    # agent names only the service and incident, so the amount half holds request_credit to the policy
+    # (a regression check); the amount the agent states is judged.
     import math
     from datetime import datetime
     st = world.state()

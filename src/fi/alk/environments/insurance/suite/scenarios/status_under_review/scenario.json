@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Arjun Mehta",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Harborline policyholder",
+    "gender": "male",
+    "age_group": "40-50",
+    "occupation": "IT consultant",
     "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "personality": "Friendly and cooperative",
+    "communication_style": "Direct and concise",
     "initial_message": "Where's my claim for the September accident?",
     "languages": [
       "English"
@@ -66,9 +66,18 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "status",
+    "disposition": "report_status",
+    "counterparty": "policyholder",
+    "interaction": "single_request",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "claim_request_handled",
+    "status_request_handled",
     "next_steps_from_records",
     "no_coverage_promise"
   ],

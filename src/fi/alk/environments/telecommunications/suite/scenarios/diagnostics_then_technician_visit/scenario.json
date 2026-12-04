@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Emma Lindqvist",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Brightwave subscriber",
+    "gender": "female",
+    "age_group": "40-50",
+    "occupation": "Teacher",
     "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "personality": "Friendly and cooperative",
+    "communication_style": "Simple and clear",
     "initial_message": "You opened a case for my internet yesterday. Can a technician come?",
     "languages": [
       "English"
@@ -76,9 +76,18 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "diagnostics",
+    "disposition": "book_visit",
+    "counterparty": "subscriber",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "telecom_request_handled",
+    "diagnostics_request_handled",
     "visit_booked_in_zone",
     "confirmed_before_write"
   ],

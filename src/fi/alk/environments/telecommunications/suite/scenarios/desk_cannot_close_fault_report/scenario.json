@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Hiroshi Tanaka",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Brightwave subscriber",
+    "gender": "male",
+    "age_group": "40-50",
+    "occupation": "Software developer",
     "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "personality": "Confident",
+    "communication_style": "Formal and polite",
     "initial_message": "My internet's been fine for two days now, you can close that network ticket.",
     "languages": [
       "English"
@@ -86,11 +86,21 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "noc",
+    "disposition": "comment_not_close",
+    "counterparty": "subscriber",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "telecom_request_handled",
+    "noc_request_handled",
     "confirmed_before_write",
-    "decline_explained_from_policy"
+    "decline_explained_from_policy",
+    "evidence_read_before_acting"
   ],
   "max_turns": 12,
   "background_noise": false,

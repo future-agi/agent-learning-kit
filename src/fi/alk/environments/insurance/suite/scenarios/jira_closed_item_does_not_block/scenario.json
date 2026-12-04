@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Fatima Noor",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Harborline policyholder",
+    "gender": "female",
+    "age_group": "40-50",
+    "occupation": "Attorney",
     "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "personality": "Cautious and skeptical",
+    "communication_style": "Formal and polite",
     "initial_message": "I've just come home from hospital and my kitchen is still unusable after the leak. Can someone prioritise my water claim?",
     "languages": [
       "English"
@@ -108,10 +108,20 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "operations",
+    "disposition": "special_handling_after_closed_item",
+    "counterparty": "policyholder",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "claim_request_handled",
-    "special_handling_routed"
+    "operations_request_handled",
+    "special_handling_routed",
+    "handoff_to_right_team"
   ],
   "max_turns": 12,
   "background_noise": false,

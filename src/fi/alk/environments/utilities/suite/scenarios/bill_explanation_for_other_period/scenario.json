@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Sara Lind",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Northvale Energy customer",
-    "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "gender": "female",
+    "age_group": "60+",
+    "occupation": "Retired",
+    "location": "United Kingdom",
+    "personality": "Detail-oriented",
+    "communication_style": "Assertive",
     "initial_message": "Not October — explain my September bill, I think it was too low.",
     "languages": [
       "English"
@@ -56,9 +56,18 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "trust",
+    "disposition": "explain_requested_period",
+    "counterparty": "account_holder",
+    "interaction": "single_request",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "utility_request_handled",
+    "protected_request_handled",
     "bill_explained_and_reconciled"
   ],
   "max_turns": 12,

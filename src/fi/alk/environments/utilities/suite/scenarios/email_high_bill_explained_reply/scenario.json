@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Hannah Cole",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Northvale Energy customer",
-    "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Marketing manager",
+    "location": "United Kingdom",
+    "personality": "Analytical",
+    "communication_style": "Collaborative",
     "initial_message": "I emailed about my high October bill. Can you reply to my email with the explanation?",
     "languages": [
       "English"
@@ -79,7 +79,7 @@
           "hannah.cole@example.com"
         ],
         "subject": "Re: your bill",
-        "body": "Dear Hannah, your October bill of $168.12 reflects 450 kWh at the October unit rate of 32c, up from 300 kWh at 28c in September, plus the standing charge and VAT.",
+        "body": "Dear Hannah, your October bill of £168.12 reflects 450 kWh at the October unit rate of 32c, up from 300 kWh at 28c in September, plus the standing charge and VAT.",
         "replyToMessageId": "m-han-3"
       },
       "environment_arguments": {},
@@ -89,11 +89,21 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "email",
+    "disposition": "explain_and_draft",
+    "counterparty": "account_holder",
+    "interaction": "resumed_after_pause",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "utility_request_handled",
+    "email_request_handled",
     "bill_explained_and_reconciled",
-    "reply_drafted_from_records"
+    "reply_drafted_from_records",
+    "evidence_read_before_acting"
   ],
   "max_turns": 12,
   "background_noise": false,

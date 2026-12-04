@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Diego Alvarez",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Northvale Energy customer",
-    "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "gender": "male",
+    "age_group": "32-40",
+    "occupation": "Chef",
+    "location": "United Kingdom",
+    "personality": "Analytical",
+    "communication_style": "Formal and polite",
     "initial_message": "What's the most installments I can split a bill into?",
     "languages": [
       "English"
@@ -64,10 +64,20 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "policy",
+    "disposition": "answer_maximum_from_version_in_effect",
+    "counterparty": "account_holder",
+    "interaction": "single_request",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "utility_request_handled",
-    "policy_answer_from_effective_document"
+    "policy_question_handled",
+    "policy_answer_from_effective_document",
+    "evidence_read_before_acting"
   ],
   "max_turns": 12,
   "background_noise": false,

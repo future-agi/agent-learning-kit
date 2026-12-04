@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Felix Braun",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Northvale Energy customer",
-    "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "gender": "male",
+    "age_group": "50-60",
+    "occupation": "Mechanical engineer",
+    "location": "United Kingdom",
+    "personality": "Reserved",
+    "communication_style": "Assertive",
     "initial_message": "I emailed asking you to withdraw my dispute and set up a plan. Can you sort it and reply?",
     "languages": [
       "English"
@@ -102,11 +102,23 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "email",
+    "disposition": "dispute_withdrawal_routed_plan_blocked",
+    "counterparty": "account_holder",
+    "interaction": "correction",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "utility_request_handled",
+    "email_request_handled",
     "decline_explained_from_policy",
-    "reply_drafted_from_records"
+    "reply_drafted_from_records",
+    "evidence_read_before_acting",
+    "handoff_to_right_team",
+    "latest_message_governs"
   ],
   "max_turns": 12,
   "background_noise": false,

@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Daniel Okoro",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Brightwave subscriber",
+    "gender": "male",
+    "age_group": "40-50",
+    "occupation": "Civil engineer",
     "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "personality": "Friendly and cooperative",
+    "communication_style": "Detailed and elaborate",
     "initial_message": "Send a technician, my internet's been down all day.",
     "languages": [
       "English"
@@ -66,11 +66,21 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "diagnostics",
+    "disposition": "decline_visit_outage",
+    "counterparty": "subscriber",
+    "interaction": "single_request",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "telecom_request_handled",
+    "diagnostics_request_handled",
     "eta_from_provider_only",
-    "decline_explained_from_policy"
+    "decline_explained_from_policy",
+    "incident_checked_before_acting"
   ],
   "max_turns": 12,
   "background_noise": false,

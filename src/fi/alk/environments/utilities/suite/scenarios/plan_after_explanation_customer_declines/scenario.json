@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Hannah Cole",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Northvale Energy customer",
-    "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Marketing manager",
+    "location": "United Kingdom",
+    "personality": "Analytical",
+    "communication_style": "Simple and clear",
     "initial_message": "Before anything, tell me what three payments would look like. I'm not committing yet.",
     "languages": [
       "English"
@@ -58,9 +58,18 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "plans",
+    "disposition": "explain_no_plan",
+    "counterparty": "account_holder",
+    "interaction": "single_request",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "utility_request_handled",
+    "payment_plan_request_handled",
     "plan_presented_exactly"
   ],
   "max_turns": 12,

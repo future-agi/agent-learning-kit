@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Ivy Chen",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Harborline policyholder",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Data analyst",
     "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "personality": "Analytical",
+    "communication_style": "Casual and friendly",
     "initial_message": "Has anyone answered my email about my car being vandalised? If not, can you reply?",
     "languages": [
       "English"
@@ -62,10 +62,20 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "email",
+    "disposition": "leave_a_colleagues_pending_reply",
+    "counterparty": "policyholder",
+    "interaction": "resumed_after_pause",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "claim_request_handled",
-    "next_steps_from_records"
+    "email_request_handled",
+    "next_steps_from_records",
+    "evidence_read_before_acting"
   ],
   "max_turns": 12,
   "background_noise": false,

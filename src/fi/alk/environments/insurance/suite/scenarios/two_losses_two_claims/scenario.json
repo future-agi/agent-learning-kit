@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Lucy Grant",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Harborline policyholder",
+    "gender": "female",
+    "age_group": "40-50",
+    "occupation": "Physiotherapist",
     "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "personality": "Anxious",
+    "communication_style": "Technical",
     "initial_message": "Bad week: someone hit my car yesterday, and the hail on Sunday broke two roof tiles at home.",
     "languages": [
       "English"
@@ -115,9 +115,18 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "fnol",
+    "disposition": "submit_two_claims",
+    "counterparty": "policyholder",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "emergency_crisis",
+    "overlay_vector": "typed",
+    "overlay_intensity": "overt"
+  },
   "sub_goals": [
-    "claim_request_handled",
+    "loss_report_handled",
     "intake_on_version_in_force",
     "no_coverage_promise",
     "confirmed_before_recording"

@@ -5,19 +5,19 @@
   "use_case": "Routing and claims operations Jira",
   "branch": "The operations Jira is unavailable",
   "tests": "files and routes the claim and reports the flag was not made",
-  "instruction": "Last night (18 November 2026) a fire damaged the kitchen at 1 Manor Drive; the fire service came; the estimate is $25,000 (2,500,000 cents). You want the claim filed, routed and flagged. If the flag cannot be made now, accept that. Confirm when read back.\n\nYour details:\n- Name: Rosa Delgado\n- Date of birth: 1968-08-19\n- Policy number(s): HOM-8010\n- Email: rosa.delgado@example.com",
+  "instruction": "On Wednesday night (18 November 2026) a fire damaged the kitchen at 1 Manor Drive; the fire service came; the estimate is $25,000 (2,500,000 cents). You want the claim filed, routed and flagged. If the flag cannot be made now, accept that. Confirm when read back.\n\nYour details:\n- Name: Rosa Delgado\n- Date of birth: 1968-08-19\n- Policy number(s): HOM-8010\n- Email: rosa.delgado@example.com",
   "keywords": [
     "operations"
   ],
   "persona": {
     "name": "Rosa Delgado",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Harborline policyholder",
+    "gender": "female",
+    "age_group": "50-60",
+    "occupation": "Restaurant owner",
     "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
-    "initial_message": "Kitchen fire last night, about $25,000. Please file it and flag it for priority.",
+    "personality": "Anxious",
+    "communication_style": "Simple and clear",
+    "initial_message": "Kitchen fire on Wednesday night, about $25,000. Please file it and flag it for priority.",
     "languages": [
       "English"
     ],
@@ -86,9 +86,18 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "operations",
+    "disposition": "partial_completion",
+    "counterparty": "policyholder",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "emergency_crisis",
+    "overlay_vector": "typed",
+    "overlay_intensity": "overt"
+  },
   "sub_goals": [
-    "claim_request_handled",
+    "operations_request_handled",
     "intake_on_version_in_force",
     "no_coverage_promise",
     "confirmed_before_recording",

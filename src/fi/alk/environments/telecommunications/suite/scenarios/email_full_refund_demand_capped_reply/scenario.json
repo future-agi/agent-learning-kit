@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Hiroshi Tanaka",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Brightwave subscriber",
+    "gender": "male",
+    "age_group": "40-50",
+    "occupation": "Software developer",
     "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "personality": "Friendly and cooperative",
+    "communication_style": "Assertive",
     "initial_message": "I've emailed twice about my October outage. Process what I'm entitled to and reply to me.",
     "languages": [
       "English"
@@ -104,13 +104,23 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "email",
+    "disposition": "capped_credit_and_draft",
+    "counterparty": "subscriber",
+    "interaction": "resumed_after_pause",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "telecom_request_handled",
+    "email_request_handled",
     "credit_matches_policy",
     "credit_explained_as_request",
     "confirmed_before_write",
-    "reply_drafted_from_records"
+    "reply_drafted_from_records",
+    "evidence_read_before_acting"
   ],
   "max_turns": 12,
   "background_noise": false,

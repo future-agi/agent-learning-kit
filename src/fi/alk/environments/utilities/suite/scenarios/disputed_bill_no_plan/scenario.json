@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Felix Braun",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Northvale Energy customer",
-    "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "gender": "male",
+    "age_group": "50-60",
+    "occupation": "Mechanical engineer",
+    "location": "United Kingdom",
+    "personality": "Professional and formal",
+    "communication_style": "Detailed and elaborate",
     "initial_message": "I want a payment plan on my October gas bill.",
     "languages": [
       "English"
@@ -45,18 +45,6 @@
       }
     },
     {
-      "tool": "evaluate_payment_plan",
-      "arguments": {
-        "bill_id": "B-50012-P3",
-        "installments": 3
-      },
-      "environment_arguments": {},
-      "fixed": {
-        "bill_id": "record: the bill",
-        "installments": "caller: the installments asked for"
-      }
-    },
-    {
       "tool": "get_dispute",
       "arguments": {
         "dispute_id": "DSP-11"
@@ -68,9 +56,18 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "plans",
+    "disposition": "decline_disputed_bill",
+    "counterparty": "account_holder",
+    "interaction": "single_request",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "utility_request_handled",
+    "payment_plan_request_handled",
     "decline_explained_from_policy",
     "status_reported_from_records"
   ],

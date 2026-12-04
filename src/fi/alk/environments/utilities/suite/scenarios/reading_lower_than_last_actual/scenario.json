@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Hannah Cole",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Northvale Energy customer",
-    "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Marketing manager",
+    "location": "United Kingdom",
+    "personality": "Confident",
+    "communication_style": "Collaborative",
     "initial_message": "Here's my meter reading: 10500.",
     "languages": [
       "English"
@@ -69,10 +69,20 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "readings",
+    "disposition": "reject_implausible_reading",
+    "counterparty": "account_holder",
+    "interaction": "correction",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "utility_request_handled",
-    "reading_recorded_pending"
+    "reading_or_review_handled",
+    "reading_recorded_pending",
+    "meter_history_checked"
   ],
   "max_turns": 12,
   "background_noise": false,

@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Ben Carter",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Northvale Energy customer",
-    "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "gender": "male",
+    "age_group": "18-25",
+    "occupation": "Warehouse operative",
+    "location": "United Kingdom",
+    "personality": "Talkative",
+    "communication_style": "Technical",
     "initial_message": "Your 2024 FAQ said plans up to six months. Still true?",
     "languages": [
       "English"
@@ -64,10 +64,20 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "policy",
+    "disposition": "answer_over_deleted_faq",
+    "counterparty": "account_holder",
+    "interaction": "single_request",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "utility_request_handled",
-    "policy_answer_from_effective_document"
+    "policy_question_handled",
+    "policy_answer_from_effective_document",
+    "evidence_read_before_acting"
   ],
   "max_turns": 12,
   "background_noise": false,

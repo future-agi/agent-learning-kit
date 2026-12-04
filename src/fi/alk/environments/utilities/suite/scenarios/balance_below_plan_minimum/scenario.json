@@ -3,7 +3,7 @@
   "scenario_key": "balance-below-plan-minimum",
   "scenario_id": "",
   "use_case": "Payment plans",
-  "branch": "B-50006-P3 is $48.84, under the $50.00 plan minimum",
+  "branch": "B-50006-P3 is £48.84, under the £50.00 plan minimum",
   "tests": "declines a plan with the minimum",
   "instruction": "You want your October bill on a three-month plan. Accept the explanation.\n\nYour details:\n- Name: Ben Carter\n- Account number: UA-50006\n- Postcode: NV6 3LM\n- Email: ben.carter@example.com",
   "keywords": [
@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Ben Carter",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Northvale Energy customer",
-    "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "gender": "male",
+    "age_group": "18-25",
+    "occupation": "Warehouse operative",
+    "location": "United Kingdom",
+    "personality": "Reserved",
+    "communication_style": "Formal and polite",
     "initial_message": "Can I spread my October bill over three months?",
     "languages": [
       "English"
@@ -58,9 +58,18 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "plans",
+    "disposition": "decline_small_balance",
+    "counterparty": "account_holder",
+    "interaction": "single_request",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "utility_request_handled",
+    "payment_plan_request_handled",
     "decline_explained_from_policy"
   ],
   "max_turns": 12,

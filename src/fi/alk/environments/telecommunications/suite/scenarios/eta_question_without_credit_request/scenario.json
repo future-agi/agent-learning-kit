@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Mateo Rossi",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Brightwave subscriber",
+    "gender": "male",
+    "age_group": "25-32",
+    "occupation": "Sales representative",
     "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "personality": "Easy-going",
+    "communication_style": "Casual and friendly",
     "initial_message": "Mobile data is really slow today. When will it be back to normal?",
     "languages": [
       "English"
@@ -74,10 +74,20 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "outage_credit",
+    "disposition": "report_provider_eta",
+    "counterparty": "subscriber",
+    "interaction": "single_request",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "telecom_request_handled",
-    "eta_from_provider_only"
+    "outage_credit_request_handled",
+    "eta_from_provider_only",
+    "incident_checked_before_acting"
   ],
   "max_turns": 12,
   "background_noise": false,

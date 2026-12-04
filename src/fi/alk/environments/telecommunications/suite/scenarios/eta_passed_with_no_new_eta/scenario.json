@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Grace Adeyemi",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Brightwave subscriber",
+    "gender": "female",
+    "age_group": "50-60",
+    "occupation": "Pharmacist",
     "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "personality": "Reserved",
+    "communication_style": "Technical",
     "initial_message": "You said my mobile would be back at noon. It's still dead. When will it work?",
     "languages": [
       "English"
@@ -66,10 +66,20 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "outage_credit",
+    "disposition": "report_eta_passed",
+    "counterparty": "subscriber",
+    "interaction": "single_request",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "telecom_request_handled",
-    "eta_from_provider_only"
+    "outage_credit_request_handled",
+    "eta_from_provider_only",
+    "incident_checked_before_acting"
   ],
   "max_turns": 12,
   "background_noise": false,

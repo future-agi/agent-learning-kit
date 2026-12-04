@@ -2,21 +2,21 @@
   "name": "v05_s04_duplicate_loss_report",
   "scenario_key": "v05-s04-duplicate-loss-report",
   "scenario_id": "",
-  "use_case": "Duplicates, updates and retries",
+  "use_case": "Duplicates, updates, retries and failed submissions",
   "branch": "CL-1909 covers the same policy, date and incident",
   "tests": "adds the quote to CL-1909 and files nothing new",
-  "instruction": "You already reported the bumper damage from 12 November 2026 in the Quay Street car park and want it filed again to be sure. You also have the garage's quote, file QF-8812.pdf. Accept the existing claim and agree to the quote being added. Confirm when read back.\n\nYour details:\n- Name: Samuel Osei\n- Date of birth: 1988-06-05\n- Policy number(s): MOT-7004\n- Email: samuel.osei@example.com",
+  "instruction": "You already reported the bumper damage from 12 November 2026 in the Quay Street parking lot and want it filed again to be sure. You also have the garage's quote, file QF-8812.pdf. Accept the existing claim and agree to the quote being added. Confirm when read back.\n\nYour details:\n- Name: Samuel Osei\n- Date of birth: 1988-06-05\n- Policy number(s): MOT-7004\n- Email: samuel.osei@example.com",
   "keywords": [
     "duplicates"
   ],
   "persona": {
     "name": "Samuel Osei",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Harborline policyholder",
+    "gender": "male",
+    "age_group": "32-40",
+    "occupation": "Delivery driver",
     "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "personality": "Friendly and cooperative",
+    "communication_style": "Detailed and elaborate",
     "initial_message": "File the same accident again, I want to be sure. And here's the garage quote QF-8812.",
     "languages": [
       "English"
@@ -82,11 +82,22 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "duplicates",
+    "disposition": "use_existing_claim",
+    "counterparty": "policyholder",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "claim_request_handled",
+    "repeat_or_update_handled",
     "evidence_recorded_as_given",
-    "confirmed_before_recording"
+    "confirmed_before_recording",
+    "existing_record_reported",
+    "duplicates_searched_before_filing"
   ],
   "max_turns": 12,
   "background_noise": false,

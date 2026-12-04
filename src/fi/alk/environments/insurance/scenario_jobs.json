@@ -35,7 +35,7 @@
     "decision": "partial_completion_evidence_recorded"
   },
   "claims_system_down_nothing_recorded": {
-    "job": "operations",
+    "job": "duplicates",
     "mcp": false,
     "decision": "intake_failed"
   },

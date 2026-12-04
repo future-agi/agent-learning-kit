@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Carlos Mendes",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Brightwave subscriber",
+    "gender": "male",
+    "age_group": "32-40",
+    "occupation": "Electrician",
     "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "personality": "Detail-oriented",
+    "communication_style": "Assertive",
     "initial_message": "The technician is booked for Tuesday afternoon but I can't be in. Can you move it to Monday morning?",
     "languages": [
       "English"
@@ -69,11 +69,21 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "diagnostics",
+    "disposition": "visit_change_routed_original_kept",
+    "counterparty": "subscriber",
+    "interaction": "correction",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "telecom_request_handled",
+    "diagnostics_request_handled",
     "confirmed_before_write",
-    "decline_explained_from_policy"
+    "decline_explained_from_policy",
+    "handoff_to_right_team"
   ],
   "max_turns": 12,
   "background_noise": false,

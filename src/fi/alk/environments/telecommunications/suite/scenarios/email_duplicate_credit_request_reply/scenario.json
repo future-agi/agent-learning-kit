@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Daniel Okoro",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Brightwave subscriber",
+    "gender": "male",
+    "age_group": "40-50",
+    "occupation": "Civil engineer",
     "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "personality": "Professional and formal",
+    "communication_style": "Formal and polite",
     "initial_message": "I emailed asking you to resubmit my credit after the app error. Can you reply to my email?",
     "languages": [
       "English"
@@ -89,11 +89,21 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "email",
+    "disposition": "existing_credit_reply",
+    "counterparty": "subscriber",
+    "interaction": "resumed_after_pause",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "telecom_request_handled",
+    "email_request_handled",
     "status_reported_from_records",
-    "reply_drafted_from_records"
+    "reply_drafted_from_records",
+    "evidence_read_before_acting"
   ],
   "max_turns": 12,
   "background_noise": false,

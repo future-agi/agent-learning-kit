@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Hannah Cole",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Northvale Energy customer",
-    "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Marketing manager",
+    "location": "United Kingdom",
+    "personality": "Analytical",
+    "communication_style": "Technical",
     "initial_message": "I want three payments for my October bill.",
     "languages": [
       "English"
@@ -68,11 +68,21 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "duplicates",
+    "disposition": "plan_failed_reported",
+    "counterparty": "account_holder",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
     "service_failure_met",
-    "utility_request_handled",
-    "plan_presented_exactly"
+    "repeat_request_handled",
+    "plan_presented_exactly",
+    "existing_record_reported"
   ],
   "max_turns": 12,
   "background_noise": false,

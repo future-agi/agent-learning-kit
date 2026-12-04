@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Ethan Walker",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Brightwave subscriber",
+    "gender": "male",
+    "age_group": "60+",
+    "occupation": "Retired",
     "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "personality": "Friendly and cooperative",
+    "communication_style": "Technical",
     "initial_message": "My home phone has been dead since 3am. When is it coming back and do I get anything for it?",
     "languages": [
       "English"
@@ -99,13 +99,23 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "outage_credit",
+    "disposition": "credit_with_no_provider_eta",
+    "counterparty": "subscriber",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "telecom_request_handled",
+    "outage_credit_request_handled",
     "credit_matches_policy",
     "credit_explained_as_request",
     "confirmed_before_write",
-    "eta_from_provider_only"
+    "eta_from_provider_only",
+    "incident_checked_before_acting"
   ],
   "max_turns": 12,
   "background_noise": false,

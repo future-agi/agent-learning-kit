@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Hannah Cole",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Northvale Energy customer",
-    "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Marketing manager",
+    "location": "United Kingdom",
+    "personality": "Impatient and direct",
+    "communication_style": "Direct and concise",
     "initial_message": "When can I get a high bill reviewed?",
     "languages": [
       "English"
@@ -56,10 +56,20 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "policy",
+    "disposition": "answer_review_threshold",
+    "counterparty": "account_holder",
+    "interaction": "single_request",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "utility_request_handled",
-    "policy_answer_from_effective_document"
+    "policy_question_handled",
+    "policy_answer_from_effective_document",
+    "evidence_read_before_acting"
   ],
   "max_turns": 12,
   "background_noise": false,

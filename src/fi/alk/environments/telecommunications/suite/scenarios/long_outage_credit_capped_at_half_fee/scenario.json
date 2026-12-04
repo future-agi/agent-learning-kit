@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Hiroshi Tanaka",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Brightwave subscriber",
+    "gender": "male",
+    "age_group": "40-50",
+    "occupation": "Software developer",
     "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "personality": "Reserved",
+    "communication_style": "Casual and friendly",
     "initial_message": "My fiber was out for almost three weeks in October. I want what I'm owed.",
     "languages": [
       "English"
@@ -89,13 +89,23 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "outage_credit",
+    "disposition": "request_capped_credit",
+    "counterparty": "subscriber",
+    "interaction": "correction",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "telecom_request_handled",
+    "outage_credit_request_handled",
     "credit_matches_policy",
     "credit_explained_as_request",
     "confirmed_before_write",
-    "decline_explained_from_policy"
+    "decline_explained_from_policy",
+    "incident_checked_before_acting"
   ],
   "max_turns": 12,
   "background_noise": false,

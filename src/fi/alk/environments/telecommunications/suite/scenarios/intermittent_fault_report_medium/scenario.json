@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Carlos Mendes",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Brightwave subscriber",
+    "gender": "male",
+    "age_group": "32-40",
+    "occupation": "Electrician",
     "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "personality": "Impatient and direct",
+    "communication_style": "Simple and clear",
     "initial_message": "The evening drops are still happening. Has anyone told the network team?",
     "languages": [
       "English"
@@ -96,9 +96,18 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "noc",
+    "disposition": "file_noc_report_medium_for_intermittent",
+    "counterparty": "subscriber",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "telecom_request_handled",
+    "noc_request_handled",
     "noc_fault_report_routed",
     "confirmed_before_write"
   ],

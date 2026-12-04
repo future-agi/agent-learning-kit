@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Fatima Noor",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Harborline policyholder",
+    "gender": "female",
+    "age_group": "40-50",
+    "occupation": "Attorney",
     "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "personality": "Confident",
+    "communication_style": "Direct and concise",
     "initial_message": "What else do you need for my water claim?",
     "languages": [
       "English"
@@ -56,9 +56,18 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "status",
+    "disposition": "report_outstanding",
+    "counterparty": "policyholder",
+    "interaction": "single_request",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "claim_request_handled",
+    "status_request_handled",
     "next_steps_from_records"
   ],
   "max_turns": 12,

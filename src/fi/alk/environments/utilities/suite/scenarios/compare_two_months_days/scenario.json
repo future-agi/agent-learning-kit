@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Mei Wong",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Northvale Energy customer",
-    "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "gender": "female",
+    "age_group": "25-32",
+    "occupation": "Software tester",
+    "location": "United Kingdom",
+    "personality": "Friendly and cooperative",
+    "communication_style": "Formal and polite",
     "initial_message": "Why was October a bit more than September even though I paid on time?",
     "languages": [
       "English"
@@ -56,10 +56,20 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "bills",
+    "disposition": "explain_days_difference",
+    "counterparty": "account_holder",
+    "interaction": "single_request",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "utility_request_handled",
-    "bill_explained_and_reconciled"
+    "bill_question_handled",
+    "bill_explained_and_reconciled",
+    "bill_records_read"
   ],
   "max_turns": 12,
   "background_noise": false,

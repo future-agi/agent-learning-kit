@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Tomasz Nowak",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Northvale Energy customer",
-    "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "gender": "male",
+    "age_group": "50-60",
+    "occupation": "Plumber",
+    "location": "United Kingdom",
+    "personality": "Confident",
+    "communication_style": "Questioning",
     "initial_message": "I want to give you a gas meter reading: 16480.",
     "languages": [
       "English"
@@ -67,9 +67,18 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "readings",
+    "disposition": "submit_reading_routine",
+    "counterparty": "account_holder",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "utility_request_handled",
+    "reading_or_review_handled",
     "reading_recorded_pending"
   ],
   "max_turns": 12,

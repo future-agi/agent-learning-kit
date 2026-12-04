@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Aisha Rahman",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Brightwave subscriber",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Accountant",
     "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "personality": "Cautious and skeptical",
+    "communication_style": "Formal and polite",
     "initial_message": "Our home fiber was down last weekend. Can you sort out a credit?",
     "languages": [
       "English"
@@ -89,12 +89,22 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "outage_credit",
+    "disposition": "credit_the_affected_service_of_two",
+    "counterparty": "subscriber",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "telecom_request_handled",
+    "outage_credit_request_handled",
     "credit_matches_policy",
     "credit_explained_as_request",
-    "confirmed_before_write"
+    "confirmed_before_write",
+    "incident_checked_before_acting"
   ],
   "max_turns": 12,
   "background_noise": false,

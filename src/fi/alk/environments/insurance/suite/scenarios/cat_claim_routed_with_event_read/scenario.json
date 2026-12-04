@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Mateus Silva",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Harborline policyholder",
+    "gender": "male",
+    "age_group": "50-60",
+    "occupation": "Fisherman",
     "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "personality": "Detail-oriented",
+    "communication_style": "Assertive",
     "initial_message": "Is my hail claim going to the right people? It was the big storm.",
     "languages": [
       "English"
@@ -83,10 +83,20 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "operations",
+    "disposition": "route_cat",
+    "counterparty": "policyholder",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "claim_request_handled",
-    "routed_by_rules"
+    "operations_request_handled",
+    "routed_by_rules",
+    "evidence_read_before_acting"
   ],
   "max_turns": 12,
   "background_noise": false,

@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Priya Nair",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Brightwave subscriber",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Dental hygienist",
     "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "personality": "Impatient and direct",
+    "communication_style": "Technical",
     "initial_message": "There's an outage in Riverside, right? I want a credit for my internet.",
     "languages": [
       "English"
@@ -76,9 +76,18 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "policy",
+    "disposition": "decline_suspended_service",
+    "counterparty": "subscriber",
+    "interaction": "single_request",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "telecom_request_handled",
+    "credit_policy_question_handled",
     "decline_explained_from_policy",
     "status_reported_from_records"
   ],

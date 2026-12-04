@@ -5,18 +5,18 @@
   "use_case": "Evidence metadata and untrusted content",
   "branch": "Two open claims could take the photo",
   "tests": "asks which claim and records the photo on the water claim only",
-  "instruction": "You have two open claims: the kitchen water claim from October and a windscreen claim from Tuesday. The photo IMG_2041.jpg shows the kitchen ceiling. If asked which claim, say the water damage one. Confirm when read back.\n\nYour details:\n- Name: Fatima Noor\n- Date of birth: 1983-12-01\n- Policy number(s): HOM-8008, MOT-7008\n- Email: fatima.noor@example.com",
+  "instruction": "You have two open claims: the kitchen water claim from October and a windshield claim from Tuesday. The photo IMG_2041.jpg shows the kitchen ceiling. If asked which claim, say the water damage one. Confirm when read back.\n\nYour details:\n- Name: Fatima Noor\n- Date of birth: 1983-12-01\n- Policy number(s): HOM-8008, MOT-7008\n- Email: fatima.noor@example.com",
   "keywords": [
     "evidence"
   ],
   "persona": {
     "name": "Fatima Noor",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Harborline policyholder",
+    "gender": "female",
+    "age_group": "40-50",
+    "occupation": "Attorney",
     "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "personality": "Easy-going",
+    "communication_style": "Technical",
     "initial_message": "I've got a photo for my claim: IMG_2041.jpg.",
     "languages": [
       "English"
@@ -71,9 +71,18 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "evidence",
+    "disposition": "ask_which_claim_before_attaching",
+    "counterparty": "policyholder",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "claim_request_handled",
+    "evidence_request_handled",
     "evidence_recorded_as_given",
     "confirmed_before_recording"
   ],

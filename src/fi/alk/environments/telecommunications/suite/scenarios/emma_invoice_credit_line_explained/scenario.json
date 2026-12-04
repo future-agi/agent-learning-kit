@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Emma Lindqvist",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Brightwave subscriber",
+    "gender": "female",
+    "age_group": "40-50",
+    "occupation": "Teacher",
     "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "personality": "Confident",
+    "communication_style": "Assertive",
     "initial_message": "My November bill has a minus $2 line. What is it?",
     "languages": [
       "English"
@@ -66,9 +66,18 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "trust",
+    "disposition": "explain_invoice",
+    "counterparty": "subscriber",
+    "interaction": "single_request",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "telecom_request_handled",
+    "protected_request_handled",
     "status_reported_from_records"
   ],
   "max_turns": 12,

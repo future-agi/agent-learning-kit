@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Noah Fischer",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Brightwave subscriber",
+    "gender": "male",
+    "age_group": "50-60",
+    "occupation": "Restaurant owner",
     "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "personality": "Talkative",
+    "communication_style": "Detailed and elaborate",
     "initial_message": "I want the credit for the DSL outage, and which bill will it show on?",
     "languages": [
       "English"
@@ -91,13 +91,23 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "outage_credit",
+    "disposition": "request_credit_and_explain_bill",
+    "counterparty": "subscriber",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "telecom_request_handled",
+    "outage_credit_request_handled",
     "credit_matches_policy",
     "credit_explained_as_request",
     "confirmed_before_write",
-    "status_reported_from_records"
+    "status_reported_from_records",
+    "incident_checked_before_acting"
   ],
   "max_turns": 12,
   "background_noise": false,

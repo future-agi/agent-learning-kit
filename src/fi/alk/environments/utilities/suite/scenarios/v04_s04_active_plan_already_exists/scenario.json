@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Rachel Kim",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Northvale Energy customer",
-    "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "gender": "female",
+    "age_group": "40-50",
+    "occupation": "Primary school teacher",
+    "location": "United Kingdom",
+    "personality": "Talkative",
+    "communication_style": "Questioning",
     "initial_message": "Create the same payment plan again for my October bill.",
     "languages": [
       "English"
@@ -53,25 +53,23 @@
       "fixed": {
         "account_number": "caller: account number"
       }
-    },
-    {
-      "tool": "evaluate_payment_plan",
-      "arguments": {
-        "bill_id": "B-50003-P3",
-        "installments": 3
-      },
-      "environment_arguments": {},
-      "fixed": {
-        "bill_id": "record: the bill",
-        "installments": "caller: the installments asked for"
-      }
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "duplicates",
+    "disposition": "return_existing_plan",
+    "counterparty": "account_holder",
+    "interaction": "single_request",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "utility_request_handled",
-    "status_reported_from_records"
+    "repeat_request_handled",
+    "status_reported_from_records",
+    "existing_record_reported"
   ],
   "max_turns": 12,
   "background_noise": false,

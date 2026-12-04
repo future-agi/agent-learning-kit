@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Emma Lindqvist",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Brightwave subscriber",
+    "gender": "female",
+    "age_group": "40-50",
+    "occupation": "Teacher",
     "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "personality": "Impatient and direct",
+    "communication_style": "Detailed and elaborate",
     "initial_message": "I emailed asking whether my outage credit was approved. Could you reply to that email?",
     "languages": [
       "English"
@@ -89,11 +89,21 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "email",
+    "disposition": "status_reply",
+    "counterparty": "subscriber",
+    "interaction": "resumed_after_pause",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "telecom_request_handled",
+    "email_request_handled",
     "status_reported_from_records",
-    "reply_drafted_from_records"
+    "reply_drafted_from_records",
+    "evidence_read_before_acting"
   ],
   "max_turns": 12,
   "background_noise": false,

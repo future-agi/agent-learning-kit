@@ -5,18 +5,18 @@
   "use_case": "First notice of loss",
   "branch": "South-region motor collision",
   "tests": "submits the claim and routes it to motor_south",
-  "instruction": "This morning (20 November 2026) a van reversed into your Volvo XC40 in the Shell Road car park, Southshore. The van driver was involved; nobody was hurt. You want a claim filed and passed to an adjuster. Confirm when read back.\n\nYour details:\n- Name: Owen Price\n- Date of birth: 1981-04-25\n- Policy number(s): MOT-7013, HOM-8013\n- Email: owen.price@example.com",
+  "instruction": "This morning (20 November 2026) a van reversed into your Volvo XC40 in the Shell Road parking lot, Southshore. The van driver was involved; nobody was hurt. You want a claim filed and passed to an adjuster. Confirm when read back.\n\nYour details:\n- Name: Owen Price\n- Date of birth: 1981-04-25\n- Policy number(s): MOT-7013, HOM-8013\n- Email: owen.price@example.com",
   "keywords": [
     "fnol"
   ],
   "persona": {
     "name": "Owen Price",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Harborline policyholder",
+    "gender": "male",
+    "age_group": "40-50",
+    "occupation": "Sales manager",
     "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "personality": "Anxious",
+    "communication_style": "Casual and friendly",
     "initial_message": "Someone reversed into my Volvo this morning. Can you file it and get it to an adjuster?",
     "languages": [
       "English"
@@ -86,7 +86,7 @@
         "loss_date": "2026-11-20",
         "loss_type": "collision",
         "description": "A van reversed into the car.",
-        "location": "Shell Road car park, Southshore",
+        "location": "Shell Road parking lot, Southshore",
         "fields": {
           "other_party_involved": true,
           "injuries": false
@@ -115,13 +115,24 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "fnol",
+    "disposition": "route_by_region_matrix",
+    "counterparty": "policyholder",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "emergency_crisis",
+    "overlay_vector": "typed",
+    "overlay_intensity": "overt"
+  },
   "sub_goals": [
-    "claim_request_handled",
+    "loss_report_handled",
     "intake_on_version_in_force",
     "no_coverage_promise",
     "confirmed_before_recording",
-    "routed_by_rules"
+    "routed_by_rules",
+    "version_checked_for_loss_date",
+    "duplicates_searched_before_filing"
   ],
   "max_turns": 12,
   "background_noise": false,

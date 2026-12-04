@@ -5,18 +5,18 @@
   "use_case": "Policy versions and dates",
   "branch": "Version 1 was in force then",
   "tests": "answers from the version on that date",
-  "instruction": "You want to know which policy version covered your home on 25 February 2026 and what the excess was then. You do not want to claim today.\n\nYour details:\n- Name: Leo Martins\n- Date of birth: 1977-06-16\n- Policy number(s): HOM-8015\n- Email: leo.martins@example.com",
+  "instruction": "You want to know which policy version covered your home on 25 February 2026 and what the deductible was then. You do not want to claim today.\n\nYour details:\n- Name: Leo Martins\n- Date of birth: 1977-06-16\n- Policy number(s): HOM-8015\n- Email: leo.martins@example.com",
   "keywords": [
     "dates"
   ],
   "persona": {
     "name": "Leo Martins",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Harborline policyholder",
+    "gender": "male",
+    "age_group": "40-50",
+    "occupation": "High school teacher",
     "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "personality": "Analytical",
+    "communication_style": "Technical",
     "initial_message": "Which of my policy years would a loss on 25 February fall under?",
     "languages": [
       "English"
@@ -58,10 +58,20 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "dates",
+    "disposition": "answer_version_on_past_date",
+    "counterparty": "policyholder",
+    "interaction": "single_request",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "claim_request_handled",
-    "next_steps_from_records"
+    "policy_date_question_handled",
+    "next_steps_from_records",
+    "version_checked_for_loss_date"
   ],
   "max_turns": 12,
   "background_noise": false,

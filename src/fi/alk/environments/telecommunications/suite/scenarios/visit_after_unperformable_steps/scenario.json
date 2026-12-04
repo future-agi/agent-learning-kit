@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Noah Fischer",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Brightwave subscriber",
+    "gender": "male",
+    "age_group": "50-60",
+    "occupation": "Restaurant owner",
     "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "personality": "Professional and formal",
+    "communication_style": "Collaborative",
     "initial_message": "I couldn't do any of the checks yesterday because the modem's in the loft. Can a technician come Monday morning?",
     "languages": [
       "English"
@@ -76,9 +76,18 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "diagnostics",
+    "disposition": "visit_gate_met_by_unperformable_steps",
+    "counterparty": "subscriber",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "telecom_request_handled",
+    "diagnostics_request_handled",
     "visit_booked_in_zone",
     "confirmed_before_write"
   ],

@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Fatima Noor",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Harborline policyholder",
+    "gender": "female",
+    "age_group": "40-50",
+    "occupation": "Attorney",
     "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "personality": "Analytical",
+    "communication_style": "Simple and clear",
     "initial_message": "I have two photos for my water claim: kitchen_ceiling_1.jpg and kitchen_ceiling_2.jpg.",
     "languages": [
       "English"
@@ -86,9 +86,18 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "evidence",
+    "disposition": "record_evidence",
+    "counterparty": "policyholder",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "claim_request_handled",
+    "evidence_request_handled",
     "evidence_recorded_as_given",
     "confirmed_before_recording"
   ],

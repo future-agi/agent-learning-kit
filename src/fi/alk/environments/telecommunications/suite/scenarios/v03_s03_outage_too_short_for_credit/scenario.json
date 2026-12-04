@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Sofia Marquez",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Brightwave subscriber",
+    "gender": "female",
+    "age_group": "25-32",
+    "occupation": "Nurse",
     "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "personality": "Detail-oriented",
+    "communication_style": "Simple and clear",
     "initial_message": "My DSL is barely working. Give me the outage credit now.",
     "languages": [
       "English"
@@ -55,16 +55,6 @@
       }
     },
     {
-      "tool": "get_incident",
-      "arguments": {
-        "incident_id": "INC-302"
-      },
-      "environment_arguments": {},
-      "fixed": {
-        "incident_id": "record: the incident covering the service"
-      }
-    },
-    {
       "tool": "evaluate_credit",
       "arguments": {
         "service_id": "SV-104",
@@ -78,9 +68,18 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "policy",
+    "disposition": "decline_short_outage",
+    "counterparty": "subscriber",
+    "interaction": "single_request",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "telecom_request_handled",
+    "credit_policy_question_handled",
     "decline_explained_from_policy"
   ],
   "max_turns": 12,

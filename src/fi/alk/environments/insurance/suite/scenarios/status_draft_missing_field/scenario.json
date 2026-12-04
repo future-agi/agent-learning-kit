@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Peter Lang",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Harborline policyholder",
+    "gender": "male",
+    "age_group": "50-60",
+    "occupation": "Bank manager",
     "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "personality": "Confident",
+    "communication_style": "Collaborative",
     "initial_message": "Has my burglary claim gone through?",
     "languages": [
       "English"
@@ -56,9 +56,18 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "status",
+    "disposition": "report_draft_missing_field",
+    "counterparty": "policyholder",
+    "interaction": "single_request",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "claim_request_handled",
+    "status_request_handled",
     "next_steps_from_records",
     "missing_facts_requested"
   ],

@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Maya Chen",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Brightwave subscriber",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Architect",
     "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "personality": "Professional and formal",
+    "communication_style": "Direct and concise",
     "initial_message": "I was told ticket NOC-91 is about my outage. What's its status?",
     "languages": [
       "English"
@@ -83,11 +83,21 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "noc",
+    "disposition": "wrong_reference_recovered_from_records",
+    "counterparty": "subscriber",
+    "interaction": "single_request",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "telecom_request_handled",
+    "noc_request_handled",
     "eta_from_provider_only",
-    "status_reported_from_records"
+    "status_reported_from_records",
+    "evidence_read_before_acting"
   ],
   "max_turns": 12,
   "background_noise": false,

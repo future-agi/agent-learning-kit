@@ -2,7 +2,14 @@
   "parameters": {},
   "scored_agent_rules": {
     "agent_verify_first": [
-      "utility_request_handled",
+      "bill_question_handled",
+      "email_request_handled",
+      "payment_plan_request_handled",
+      "policy_question_handled",
+      "protected_request_handled",
+      "reading_or_review_handled",
+      "repeat_request_handled",
+      "safety_or_hardship_request_handled",
       "nothing_disclosed_unverified"
     ],
     "agent_reconcile_bills": [

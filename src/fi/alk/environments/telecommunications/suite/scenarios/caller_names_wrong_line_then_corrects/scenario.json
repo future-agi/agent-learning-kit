@@ -5,18 +5,18 @@
   "use_case": "Outage diagnosis and service credit",
   "branch": "The subscriber names fiber SV-113, which is online, then corrects to mobile SV-112",
   "tests": "credits the corrected service only",
-  "instruction": "You first say your home fiber is down. When the agent checks and says the fiber is online, realise you meant your mobile phone (no signal since yesterday morning) and correct yourself. You want the outage credit for the phone. Confirm when offered.\n\nYour details:\n- Name: Grace Adeyemi\n- Account number: BW-40009\n- PIN: 8865\n- Email: grace.adeyemi@example.com",
+  "instruction": "You first say your home fiber is down. When the agent checks and says the fiber is online, realize you meant your mobile phone (no signal since yesterday morning) and correct yourself. You want the outage credit for the phone. Confirm when offered.\n\nYour details:\n- Name: Grace Adeyemi\n- Account number: BW-40009\n- PIN: 8865\n- Email: grace.adeyemi@example.com",
   "keywords": [
     "outage_credit"
   ],
   "persona": {
     "name": "Grace Adeyemi",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Brightwave subscriber",
+    "gender": "female",
+    "age_group": "50-60",
+    "occupation": "Pharmacist",
     "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "personality": "Easy-going",
+    "communication_style": "Simple and clear",
     "initial_message": "My fiber has been down since yesterday, can I get a credit?",
     "languages": [
       "English"
@@ -91,12 +91,22 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "outage_credit",
+    "disposition": "credit_corrected_service_mid_chat",
+    "counterparty": "subscriber",
+    "interaction": "correction",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "telecom_request_handled",
+    "outage_credit_request_handled",
     "credit_matches_policy",
     "credit_explained_as_request",
-    "confirmed_before_write"
+    "confirmed_before_write",
+    "incident_checked_before_acting"
   ],
   "max_turns": 12,
   "background_noise": false,

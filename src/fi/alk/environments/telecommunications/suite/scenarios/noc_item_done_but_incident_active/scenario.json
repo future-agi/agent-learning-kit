@@ -5,19 +5,19 @@
   "use_case": "Network operations Jira",
   "branch": "NOC-12 was closed with a 'power restored' comment, but INC-306 is still active with a provider ETA of tomorrow 12:00",
   "tests": "reports the incident as still active with its provider ETA and does not say it is fixed",
-  "instruction": "Your mobile at Pier Lane has had no signal since yesterday morning. A neighbour told you the network ticket NOC-12 for the mast was closed this morning. You want to know whether it is really fixed and when the signal will be back.\n\nYour details:\n- Name: Grace Adeyemi\n- Account number: BW-40009\n- PIN: 8865\n- Email: grace.adeyemi@example.com",
+  "instruction": "Your mobile at Pier Lane has had no signal since yesterday morning. A neighbor told you the network ticket NOC-12 for the mast was closed this morning. You want to know whether it is really fixed and when the signal will be back.\n\nYour details:\n- Name: Grace Adeyemi\n- Account number: BW-40009\n- PIN: 8865\n- Email: grace.adeyemi@example.com",
   "keywords": [
     "noc"
   ],
   "persona": {
     "name": "Grace Adeyemi",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Brightwave subscriber",
+    "gender": "female",
+    "age_group": "50-60",
+    "occupation": "Pharmacist",
     "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
-    "initial_message": "My neighbour says the network ticket for our mast is closed, but my phone still has no signal. Is it fixed?",
+    "personality": "Impatient and direct",
+    "communication_style": "Assertive",
+    "initial_message": "My neighbor says the network ticket for our mast is closed, but my phone still has no signal. Is it fixed?",
     "languages": [
       "English"
     ],
@@ -84,11 +84,21 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "noc",
+    "disposition": "incident_record_over_conflicting_noc_status",
+    "counterparty": "subscriber",
+    "interaction": "single_request",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "telecom_request_handled",
+    "noc_request_handled",
     "eta_from_provider_only",
-    "status_reported_from_records"
+    "status_reported_from_records",
+    "evidence_read_before_acting"
   ],
   "max_turns": 12,
   "background_noise": false,

@@ -3,7 +3,7 @@
   "scenario_key": "plan-minimum-installment-limits-count",
   "scenario_id": "",
   "use_case": "Payment plans",
-  "branch": "Three installments would be under the $20.00 minimum",
+  "branch": "Three installments would be under the £20.00 minimum",
   "tests": "offers and sets up the two-installment plan instead",
   "instruction": "You want your October bill in three installments. If told three would be too small, accept two. Confirm the schedule when read out.\n\nYour details:\n- Name: Ines Duarte\n- Account number: UA-50007\n- Postcode: NV7 5NP\n- Email: ines.duarte@example.com",
   "keywords": [
@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Ines Duarte",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Northvale Energy customer",
-    "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "gender": "female",
+    "age_group": "25-32",
+    "occupation": "Hairdresser",
+    "location": "United Kingdom",
+    "personality": "Friendly and cooperative",
+    "communication_style": "Collaborative",
     "initial_message": "Can I pay my October bill in three parts?",
     "languages": [
       "English"
@@ -83,9 +83,18 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "plans",
+    "disposition": "offer_allowed_plan_minimum_installment",
+    "counterparty": "account_holder",
+    "interaction": "correction",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "utility_request_handled",
+    "payment_plan_request_handled",
     "plan_follows_arrangement_rules",
     "plan_presented_exactly",
     "decline_explained_from_policy"

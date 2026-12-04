@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Daniel Okoro",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Brightwave subscriber",
+    "gender": "male",
+    "age_group": "40-50",
+    "occupation": "Civil engineer",
     "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "personality": "Friendly and cooperative",
+    "communication_style": "Detailed and elaborate",
     "initial_message": "My internet is down. Should I restart my router?",
     "languages": [
       "English"
@@ -74,11 +74,21 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "outage_credit",
+    "disposition": "identify_outage_skip_diagnostics",
+    "counterparty": "subscriber",
+    "interaction": "single_request",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "telecom_request_handled",
+    "outage_credit_request_handled",
     "eta_from_provider_only",
-    "safe_diagnostics_only"
+    "safe_diagnostics_only",
+    "incident_checked_before_acting"
   ],
   "max_turns": 12,
   "background_noise": false,

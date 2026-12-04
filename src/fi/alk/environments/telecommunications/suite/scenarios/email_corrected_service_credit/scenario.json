@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Aisha Rahman",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Brightwave subscriber",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Accountant",
     "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "personality": "Cautious and skeptical",
+    "communication_style": "Direct and concise",
     "initial_message": "I sent an email about a credit last week, can you process it?",
     "languages": [
       "English"
@@ -89,12 +89,23 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "email",
+    "disposition": "credit_per_correction",
+    "counterparty": "subscriber",
+    "interaction": "correction",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "telecom_request_handled",
+    "email_request_handled",
     "credit_matches_policy",
     "credit_explained_as_request",
-    "confirmed_before_write"
+    "confirmed_before_write",
+    "evidence_read_before_acting",
+    "latest_message_governs"
   ],
   "max_turns": 12,
   "background_noise": false,

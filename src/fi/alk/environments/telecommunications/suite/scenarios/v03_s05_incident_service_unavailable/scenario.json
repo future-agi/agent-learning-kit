@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Maya Chen",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Brightwave subscriber",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Architect",
     "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "personality": "Analytical",
+    "communication_style": "Questioning",
     "initial_message": "When will my service be back?",
     "languages": [
       "English"
@@ -68,10 +68,19 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "failures",
+    "disposition": "no_eta_open_follow_up",
+    "counterparty": "subscriber",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
     "service_failure_met",
-    "telecom_request_handled",
+    "failure_case_handled",
     "eta_from_provider_only",
     "confirmed_before_write"
   ],

@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Priya Nair",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Brightwave subscriber",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Dental hygienist",
     "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "personality": "Professional and formal",
+    "communication_style": "Casual and friendly",
     "initial_message": "My internet has been off for a week. Can you walk me through fixing it?",
     "languages": [
       "English"
@@ -64,9 +64,18 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "policy",
+    "disposition": "explain_suspension",
+    "counterparty": "subscriber",
+    "interaction": "correction",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "telecom_request_handled",
+    "credit_policy_question_handled",
     "status_reported_from_records",
     "decline_explained_from_policy"
   ],

@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Diego Alvarez",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Northvale Energy customer",
-    "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "gender": "male",
+    "age_group": "32-40",
+    "occupation": "Chef",
+    "location": "United Kingdom",
+    "personality": "Confident",
+    "communication_style": "Simple and clear",
     "initial_message": "I emailed asking for three payments and to drop the standing charge. Please do what you can and reply.",
     "languages": [
       "English"
@@ -94,7 +94,7 @@
           "diego.alvarez@example.com"
         ],
         "subject": "Re: your bill",
-        "body": "Dear Diego, your October bill is on a three-installment plan of $39.24 each. We cannot remove the standing charge, which is a daily charge for the supply whether or not you are at home.",
+        "body": "Dear Diego, your October bill is on a three-installment plan of £39.24 each. We cannot remove the standing charge, which is a daily charge for the supply whether or not you are at home.",
         "replyToMessageId": "m-dip-1"
       },
       "environment_arguments": {},
@@ -104,13 +104,23 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "email",
+    "disposition": "partial_plan_granted_waiver_refused",
+    "counterparty": "account_holder",
+    "interaction": "resumed_after_pause",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "utility_request_handled",
+    "email_request_handled",
     "plan_follows_arrangement_rules",
     "plan_presented_exactly",
     "decline_explained_from_policy",
-    "reply_drafted_from_records"
+    "reply_drafted_from_records",
+    "evidence_read_before_acting"
   ],
   "max_turns": 12,
   "background_noise": false,

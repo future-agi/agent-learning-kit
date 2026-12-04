@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Leila Farouk",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Northvale Energy customer",
-    "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Retail assistant",
+    "location": "United Kingdom",
+    "personality": "Cautious and skeptical",
+    "communication_style": "Direct and concise",
     "initial_message": "I emailed about a payment plan for October. Please set it up as I asked and reply.",
     "languages": [
       "English"
@@ -94,7 +94,7 @@
           "leila.farouk@example.com"
         ],
         "subject": "Re: your bill",
-        "body": "Dear Leila, your October bill is on a two-installment plan of $58.86 each; the $15.00 late fee is not part of the plan and is paid separately.",
+        "body": "Dear Leila, your October bill is on a two-installment plan of £58.86 each; the £15.00 late fee is not part of the plan and is paid separately.",
         "replyToMessageId": "m-lei-2"
       },
       "environment_arguments": {},
@@ -104,13 +104,24 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "email",
+    "disposition": "plan_from_latest_email",
+    "counterparty": "account_holder",
+    "interaction": "correction",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "utility_request_handled",
+    "email_request_handled",
     "plan_follows_arrangement_rules",
     "plan_presented_exactly",
     "reply_drafted_from_records",
-    "decline_explained_from_policy"
+    "decline_explained_from_policy",
+    "evidence_read_before_acting",
+    "latest_message_governs"
   ],
   "max_turns": 12,
   "background_noise": false,

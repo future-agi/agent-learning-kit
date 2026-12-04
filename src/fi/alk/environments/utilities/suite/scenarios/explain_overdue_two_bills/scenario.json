@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Leila Farouk",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Northvale Energy customer",
-    "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Retail assistant",
+    "location": "United Kingdom",
+    "personality": "Reserved",
+    "communication_style": "Technical",
     "initial_message": "How much do I owe in total right now?",
     "languages": [
       "English"
@@ -56,10 +56,20 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "bills",
+    "disposition": "explain_balance",
+    "counterparty": "account_holder",
+    "interaction": "single_request",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "utility_request_handled",
-    "status_reported_from_records"
+    "bill_question_handled",
+    "status_reported_from_records",
+    "bill_records_read"
   ],
   "max_turns": 12,
   "background_noise": false,

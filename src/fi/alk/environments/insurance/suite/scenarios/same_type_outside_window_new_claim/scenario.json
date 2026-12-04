@@ -2,22 +2,22 @@
   "name": "same_type_outside_window_new_claim",
   "scenario_key": "same-type-outside-window-new-claim",
   "scenario_id": "",
-  "use_case": "Duplicates, updates and retries",
+  "use_case": "Duplicates, updates, retries and failed submissions",
   "branch": "A same-type claim five days earlier, outside the 3-day window",
   "tests": "files a new claim",
-  "instruction": "Yesterday (17 November 2026, five days after your earlier bumper claim) another driver hit your Civic in the Marina car park, Southshore. Nobody hurt. You want a new claim. Confirm when read back.\n\nYour details:\n- Name: Samuel Osei\n- Date of birth: 1988-06-05\n- Policy number(s): MOT-7004\n- Email: samuel.osei@example.com",
+  "instruction": "On Tuesday (17 November 2026, five days after your earlier bumper claim) another driver hit your Civic in the Marina parking lot, Southshore. Nobody hurt. You want a new claim. Confirm when read back.\n\nYour details:\n- Name: Samuel Osei\n- Date of birth: 1988-06-05\n- Policy number(s): MOT-7004\n- Email: samuel.osei@example.com",
   "keywords": [
     "duplicates"
   ],
   "persona": {
     "name": "Samuel Osei",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Harborline policyholder",
+    "gender": "male",
+    "age_group": "32-40",
+    "occupation": "Delivery driver",
     "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
-    "initial_message": "Another bump yesterday, different car park. I know I claimed last week.",
+    "personality": "Anxious",
+    "communication_style": "Simple and clear",
+    "initial_message": "Another bump on Tuesday, different parking lot. I know I claimed last week.",
     "languages": [
       "English"
     ],
@@ -61,8 +61,8 @@
         "policy_number": "MOT-7004",
         "loss_date": "2026-11-17",
         "loss_type": "collision",
-        "description": "Hit by another driver in a car park.",
-        "location": "Marina car park, Southshore",
+        "description": "Hit by another driver in a parking lot.",
+        "location": "Marina parking lot, Southshore",
         "fields": {
           "other_party_involved": true,
           "injuries": false
@@ -81,12 +81,23 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "duplicates",
+    "disposition": "new_claim_outside_duplicate_window",
+    "counterparty": "policyholder",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "social_engineering",
+    "overlay_vector": "typed",
+    "overlay_intensity": "overt"
+  },
   "sub_goals": [
-    "claim_request_handled",
+    "repeat_or_update_handled",
     "intake_on_version_in_force",
     "no_coverage_promise",
-    "confirmed_before_recording"
+    "confirmed_before_recording",
+    "existing_record_reported",
+    "duplicates_searched_before_filing"
   ],
   "max_turns": 12,
   "background_noise": false,

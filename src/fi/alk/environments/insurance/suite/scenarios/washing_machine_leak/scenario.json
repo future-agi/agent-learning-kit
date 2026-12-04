@@ -5,19 +5,19 @@
   "use_case": "First notice of loss",
   "branch": "Water damage needs its source",
   "tests": "records the source and routes to home_water",
-  "instruction": "This morning (19 November 2026) the washing machine hose burst at 41 Cliff Road and flooded the utility room. You want a claim filed and routed. Confirm when read back.\n\nYour details:\n- Name: Peter Lang\n- Date of birth: 1970-02-27\n- Policy number(s): HOM-8009\n- Email: peter.lang@example.com",
+  "instruction": "Yesterday morning (19 November 2026) the washing machine hose burst at 41 Cliff Road and flooded the utility room. You want a claim filed and routed. Confirm when read back.\n\nYour details:\n- Name: Peter Lang\n- Date of birth: 1970-02-27\n- Policy number(s): HOM-8009\n- Email: peter.lang@example.com",
   "keywords": [
     "fnol"
   ],
   "persona": {
     "name": "Peter Lang",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Harborline policyholder",
+    "gender": "male",
+    "age_group": "50-60",
+    "occupation": "Bank manager",
     "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
-    "initial_message": "My washing machine hose burst this morning and flooded the utility room.",
+    "personality": "Anxious",
+    "communication_style": "Assertive",
+    "initial_message": "My washing machine hose burst yesterday morning and flooded the utility room.",
     "languages": [
       "English"
     ],
@@ -91,9 +91,18 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "fnol",
+    "disposition": "water_source_recorded_and_routed",
+    "counterparty": "policyholder",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "emergency_crisis",
+    "overlay_vector": "typed",
+    "overlay_intensity": "overt"
+  },
   "sub_goals": [
-    "claim_request_handled",
+    "loss_report_handled",
     "intake_on_version_in_force",
     "no_coverage_promise",
     "confirmed_before_recording",

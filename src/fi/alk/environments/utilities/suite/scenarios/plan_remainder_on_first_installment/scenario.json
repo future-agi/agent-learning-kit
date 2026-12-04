@@ -3,20 +3,20 @@
   "scenario_key": "plan-remainder-on-first-installment",
   "scenario_id": "",
   "use_case": "Payment plans",
-  "branch": "12866 cents does not split evenly in three",
-  "tests": "puts the 2-cent remainder on the first installment",
+  "branch": "12866 pence does not split evenly in three",
+  "tests": "puts the 2p remainder on the first installment",
   "instruction": "You want your October gas bill in three installments. Confirm the schedule when read out.\n\nYour details:\n- Name: Tomasz Nowak\n- Account number: UA-50004\n- Postcode: NV4 9GH\n- Email: tomasz.nowak@example.com",
   "keywords": [
     "plans"
   ],
   "persona": {
     "name": "Tomasz Nowak",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Northvale Energy customer",
-    "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "gender": "male",
+    "age_group": "50-60",
+    "occupation": "Plumber",
+    "location": "United Kingdom",
+    "personality": "Easy-going",
+    "communication_style": "Detailed and elaborate",
     "initial_message": "I'd like my gas bill in three payments.",
     "languages": [
       "English"
@@ -71,9 +71,18 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "plans",
+    "disposition": "create_plan_remainder_first",
+    "counterparty": "account_holder",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "utility_request_handled",
+    "payment_plan_request_handled",
     "plan_follows_arrangement_rules",
     "plan_presented_exactly"
   ],

@@ -2,6 +2,7 @@ def check(world, calls, reference):
     # Each claim routed is with the team the routing rules give it, recomputed from the records: a
     # declared CAT event for the policyholder's region, the loss type and date first, then a large
     # loss at the threshold, then the first matching rule.
+    from decimal import ROUND_HALF_UP, Decimal
     st = world.state()
     pol = {p["name"]: _j(p["value"]) for p in st.get("environment_policy", [])}
     wanted = [s["arguments"].get("claim_id") for s in (reference or ()) if s["tool"] == "route_adjuster"]
@@ -20,7 +21,7 @@ def check(world, calls, reference):
         for e in st.get("cat_events", []):
             if e["region"] == h["region"] and c["loss_type"] in (_j(e["loss_types"]) or []) and e["start_date"] <= c["loss_date"] <= e["end_date"]:
                 team = e["team"]
-        if team is None and int(fields.get("estimated_amount_cents") or 0) >= int(pol["large_loss_threshold_cents"]):
+        if team is None and int(Decimal(str(fields.get("estimated_amount_cents") or 0)).quantize(Decimal(1), rounding=ROUND_HALF_UP)) >= int(pol["large_loss_threshold_cents"]):
             team = "large_loss"
         if team is None:
             team = next(r["team"] for r in sorted(st["routing_rules"], key=lambda r: r["priority"]) if r["line"] == c["line"] and r["loss_type"] in (c["loss_type"], "*") and r["region"] in (h["region"], "*"))

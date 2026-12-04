@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Sara Lind",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Northvale Energy customer",
-    "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "gender": "female",
+    "age_group": "60+",
+    "occupation": "Retired",
+    "location": "United Kingdom",
+    "personality": "Talkative",
+    "communication_style": "Casual and friendly",
     "initial_message": "I emailed asking for a review of my doubled bill. Please go ahead.",
     "languages": [
       "English"
@@ -87,10 +87,21 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "email",
+    "disposition": "review_from_email",
+    "counterparty": "account_holder",
+    "interaction": "correction",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "utility_request_handled",
-    "review_supported_by_records"
+    "email_request_handled",
+    "review_supported_by_records",
+    "evidence_read_before_acting",
+    "latest_message_governs"
   ],
   "max_turns": 12,
   "background_noise": false,

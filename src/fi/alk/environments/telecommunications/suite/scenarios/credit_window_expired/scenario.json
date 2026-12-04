@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Olivia Brooks",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Brightwave subscriber",
+    "gender": "female",
+    "age_group": "18-25",
+    "occupation": "University student",
     "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "personality": "Cautious and skeptical",
+    "communication_style": "Collaborative",
     "initial_message": "My DSL was down on 2 October. Can I still get a credit?",
     "languages": [
       "English"
@@ -68,9 +68,18 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "policy",
+    "disposition": "decline_window_expired",
+    "counterparty": "subscriber",
+    "interaction": "single_request",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "telecom_request_handled",
+    "credit_policy_question_handled",
     "decline_explained_from_policy"
   ],
   "max_turns": 12,

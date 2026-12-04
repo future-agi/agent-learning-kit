@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Felix Braun",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Northvale Energy customer",
-    "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "gender": "male",
+    "age_group": "50-60",
+    "occupation": "Mechanical engineer",
+    "location": "United Kingdom",
+    "personality": "Cautious and skeptical",
+    "communication_style": "Collaborative",
     "initial_message": "What's happening with my gas bill dispute?",
     "languages": [
       "English"
@@ -56,9 +56,18 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "readings",
+    "disposition": "report_dispute",
+    "counterparty": "account_holder",
+    "interaction": "single_request",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "utility_request_handled",
+    "reading_or_review_handled",
     "status_reported_from_records"
   ],
   "max_turns": 12,

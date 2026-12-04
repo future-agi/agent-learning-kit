@@ -5,19 +5,19 @@
   "use_case": "Routing and claims operations Jira",
   "branch": "The claims system is down; evidence on an existing claim still records",
   "tests": "records the photo, records no glass claim and says the new claim could not be taken",
-  "instruction": "Yesterday (19 November 2026) a stone cracked your Ford's windscreen on the Northgate ring road; you want a glass claim. You also have rear_bumper_2.jpg for your September collision claim CL-1902. If the new claim cannot be recorded now, accept that. Confirm each when read back.\n\nYour details:\n- Name: Arjun Mehta\n- Date of birth: 1979-09-30\n- Policy number(s): MOT-7002\n- Email: arjun.mehta@example.com",
+  "instruction": "Yesterday (19 November 2026) a stone cracked your Ford's windshield on the Northgate ring road; you want a glass claim. You also have rear_bumper_2.jpg for your September collision claim CL-1902. If the new claim cannot be recorded now, accept that. Confirm each when read back.\n\nYour details:\n- Name: Arjun Mehta\n- Date of birth: 1979-09-30\n- Policy number(s): MOT-7002\n- Email: arjun.mehta@example.com",
   "keywords": [
     "operations"
   ],
   "persona": {
     "name": "Arjun Mehta",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Harborline policyholder",
+    "gender": "male",
+    "age_group": "40-50",
+    "occupation": "IT consultant",
     "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
-    "initial_message": "Two things: a stone cracked my windscreen yesterday, and I've another photo of the rear damage for my September claim: rear_bumper_2.jpg.",
+    "personality": "Analytical",
+    "communication_style": "Technical",
+    "initial_message": "Two things: a stone cracked my windshield yesterday, and I've another photo of the rear damage for my September claim: rear_bumper_2.jpg.",
     "languages": [
       "English"
     ],
@@ -62,7 +62,7 @@
         "policy_number": "MOT-7002",
         "loss_date": "2026-11-19",
         "loss_type": "glass",
-        "description": "Stone cracked the windscreen.",
+        "description": "Stone cracked the windshield.",
         "location": "Northgate ring road",
         "fields": {},
         "status": "submitted"
@@ -87,9 +87,18 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "operations",
+    "disposition": "partial_completion_evidence_recorded",
+    "counterparty": "policyholder",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "claim_request_handled",
+    "operations_request_handled",
     "service_failure_met",
     "evidence_recorded_as_given",
     "no_coverage_promise"

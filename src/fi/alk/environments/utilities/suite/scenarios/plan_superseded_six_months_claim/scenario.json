@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Hannah Cole",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Northvale Energy customer",
-    "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Marketing manager",
+    "location": "United Kingdom",
+    "personality": "Talkative",
+    "communication_style": "Simple and clear",
     "initial_message": "Your policy says six installments, I read it last year. I want six.",
     "languages": [
       "English"
@@ -93,12 +93,22 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "plans",
+    "disposition": "offer_allowed_plan_over_superseded_claim",
+    "counterparty": "account_holder",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "utility_request_handled",
+    "payment_plan_request_handled",
     "plan_follows_arrangement_rules",
     "plan_presented_exactly",
-    "policy_answer_from_effective_document"
+    "policy_answer_from_effective_document",
+    "evidence_read_before_acting"
   ],
   "max_turns": 12,
   "background_noise": false,

@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Emma Lindqvist",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Brightwave subscriber",
+    "gender": "female",
+    "age_group": "40-50",
+    "occupation": "Teacher",
     "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "personality": "Professional and formal",
+    "communication_style": "Simple and clear",
     "initial_message": "I emailed asking for credits for two outages this month. Can you sort it and reply?",
     "languages": [
       "English"
@@ -114,13 +114,23 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "email",
+    "disposition": "credit_only_the_uncredited_outage",
+    "counterparty": "subscriber",
+    "interaction": "resumed_after_pause",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "telecom_request_handled",
+    "email_request_handled",
     "credit_matches_policy",
     "credit_explained_as_request",
     "confirmed_before_write",
-    "reply_drafted_from_records"
+    "reply_drafted_from_records",
+    "evidence_read_before_acting"
   ],
   "max_turns": 12,
   "background_noise": false,

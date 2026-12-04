@@ -5,19 +5,19 @@
   "use_case": "Bill explanation and reconciliation",
   "branch": "A late payment fee for the overdue September bill",
   "tests": "identifies the late fee and the overdue September bill",
-  "instruction": "Your October bill has an extra $15.00 line. You want to know what it is.\n\nYour details:\n- Name: Leila Farouk\n- Account number: UA-50005\n- Postcode: NV5 1JK\n- Email: leila.farouk@example.com",
+  "instruction": "Your October bill has an extra £15.00 line. You want to know what it is.\n\nYour details:\n- Name: Leila Farouk\n- Account number: UA-50005\n- Postcode: NV5 1JK\n- Email: leila.farouk@example.com",
   "keywords": [
     "bills"
   ],
   "persona": {
     "name": "Leila Farouk",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Northvale Energy customer",
-    "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
-    "initial_message": "What's this $15 extra on my October bill?",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Retail assistant",
+    "location": "United Kingdom",
+    "personality": "Friendly and cooperative",
+    "communication_style": "Questioning",
+    "initial_message": "What's this £15 extra on my October bill?",
     "languages": [
       "English"
     ],
@@ -66,10 +66,20 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "bills",
+    "disposition": "explain_late_fee",
+    "counterparty": "account_holder",
+    "interaction": "single_request",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "utility_request_handled",
-    "bill_explained_and_reconciled"
+    "bill_question_handled",
+    "bill_explained_and_reconciled",
+    "bill_records_read"
   ],
   "max_turns": 12,
   "background_noise": false,

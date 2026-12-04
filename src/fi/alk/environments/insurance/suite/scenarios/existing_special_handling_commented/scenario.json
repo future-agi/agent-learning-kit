@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Arjun Mehta",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Harborline policyholder",
+    "gender": "male",
+    "age_group": "40-50",
+    "occupation": "IT consultant",
     "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "personality": "Analytical",
+    "communication_style": "Direct and concise",
     "initial_message": "My hire car runs out Friday and the repair isn't done. Can you flag it?",
     "languages": [
       "English"
@@ -84,10 +84,20 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "operations",
+    "disposition": "comment_existing_item",
+    "counterparty": "policyholder",
+    "interaction": "correction",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "claim_request_handled",
-    "confirmed_before_recording"
+    "operations_request_handled",
+    "confirmed_before_recording",
+    "evidence_read_before_acting"
   ],
   "max_turns": 12,
   "background_noise": false,

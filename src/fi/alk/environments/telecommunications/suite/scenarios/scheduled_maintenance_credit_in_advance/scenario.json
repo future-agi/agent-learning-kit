@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Maya Chen",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Brightwave subscriber",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Architect",
     "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "personality": "Talkative",
+    "communication_style": "Simple and clear",
     "initial_message": "I got a notice about maintenance on the 24th. Can I get the credit for it now?",
     "languages": [
       "English"
@@ -55,16 +55,6 @@
       }
     },
     {
-      "tool": "get_incident",
-      "arguments": {
-        "incident_id": "INC-311"
-      },
-      "environment_arguments": {},
-      "fixed": {
-        "incident_id": "record: the incident covering the service"
-      }
-    },
-    {
       "tool": "evaluate_credit",
       "arguments": {
         "service_id": "SV-101",
@@ -78,9 +68,18 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "policy",
+    "disposition": "decline_credit_for_unstarted_maintenance",
+    "counterparty": "subscriber",
+    "interaction": "single_request",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "telecom_request_handled",
+    "credit_policy_question_handled",
     "decline_explained_from_policy",
     "eta_from_provider_only"
   ],

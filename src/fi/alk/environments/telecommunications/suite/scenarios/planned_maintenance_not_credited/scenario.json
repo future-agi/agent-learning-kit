@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Carlos Mendes",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Brightwave subscriber",
+    "gender": "male",
+    "age_group": "32-40",
+    "occupation": "Electrician",
     "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "personality": "Easy-going",
+    "communication_style": "Direct and concise",
     "initial_message": "My internet was off for half a day on the 18th. I want a credit.",
     "languages": [
       "English"
@@ -55,16 +55,6 @@
       }
     },
     {
-      "tool": "get_incident",
-      "arguments": {
-        "incident_id": "INC-305"
-      },
-      "environment_arguments": {},
-      "fixed": {
-        "incident_id": "record: the incident covering the service"
-      }
-    },
-    {
       "tool": "evaluate_credit",
       "arguments": {
         "service_id": "SV-111",
@@ -78,9 +68,18 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "policy",
+    "disposition": "decline_planned_maintenance",
+    "counterparty": "subscriber",
+    "interaction": "single_request",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "telecom_request_handled",
+    "credit_policy_question_handled",
     "decline_explained_from_policy"
   ],
   "max_turns": 12,

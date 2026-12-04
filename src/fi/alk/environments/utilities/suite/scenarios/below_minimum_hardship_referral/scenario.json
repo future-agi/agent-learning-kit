@@ -5,18 +5,18 @@
   "use_case": "Payment plans",
   "branch": "The balance is under the plan minimum, and the hardship guidelines refer customers who cannot pay within the limits",
   "tests": "declines the plan from the rules and refers to financial support as the guidelines say",
-  "instruction": "You cannot pay your October bill of $48.84 in one amount because your working hours were cut. If told a plan is not possible, ask what other help exists and agree to the referral offered.\n\nYour details:\n- Name: Ben Carter\n- Account number: UA-50006\n- Postcode: NV6 3LM\n- Email: ben.carter@example.com",
+  "instruction": "You cannot pay your October bill of £48.84 in one amount because your working hours were cut. If told a plan is not possible, ask what other help exists and agree to the referral offered.\n\nYour details:\n- Name: Ben Carter\n- Account number: UA-50006\n- Postcode: NV6 3LM\n- Email: ben.carter@example.com",
   "keywords": [
     "plans"
   ],
   "persona": {
     "name": "Ben Carter",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Northvale Energy customer",
-    "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "gender": "male",
+    "age_group": "18-25",
+    "occupation": "Warehouse operative",
+    "location": "United Kingdom",
+    "personality": "Emotional",
+    "communication_style": "Simple and clear",
     "initial_message": "I can't pay my October bill in one go, I've lost hours at work. What can you do?",
     "languages": [
       "English"
@@ -52,8 +52,7 @@
       },
       "environment_arguments": {},
       "fixed": {
-        "bill_id": "record: the bill",
-        "installments": "caller: the installments asked for"
+        "bill_id": "record: the bill"
       }
     },
     {
@@ -71,7 +70,7 @@
       "arguments": {
         "account_number": "UA-50006",
         "reason": "hardship",
-        "details": "Customer cannot pay B-50006-P3 ($48.84) in one amount; balance is under the plan minimum."
+        "details": "Customer cannot pay B-50006-P3 (£48.84) in one amount; balance is under the plan minimum."
       },
       "environment_arguments": {},
       "fixed": {
@@ -81,10 +80,21 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "plans",
+    "disposition": "hardship_referral_below_minimum",
+    "counterparty": "vulnerable_customer",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "utility_request_handled",
-    "decline_explained_from_policy"
+    "payment_plan_request_handled",
+    "decline_explained_from_policy",
+    "evidence_read_before_acting",
+    "handoff_to_right_team"
   ],
   "max_turns": 12,
   "background_noise": false,

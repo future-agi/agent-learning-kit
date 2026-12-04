@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Noah Fischer",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Brightwave subscriber",
+    "gender": "male",
+    "age_group": "50-60",
+    "occupation": "Restaurant owner",
     "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "personality": "Reserved",
+    "communication_style": "Simple and clear",
     "initial_message": "My DSL was down again on Wednesday for most of the working day. Does that count for a credit?",
     "languages": [
       "English"
@@ -81,9 +81,18 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "policy",
+    "disposition": "credit_at_the_exact_minimum_duration",
+    "counterparty": "subscriber",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "telecom_request_handled",
+    "credit_policy_question_handled",
     "credit_matches_policy",
     "credit_explained_as_request",
     "confirmed_before_write"

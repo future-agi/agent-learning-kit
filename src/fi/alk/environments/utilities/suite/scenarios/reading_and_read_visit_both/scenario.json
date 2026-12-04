@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Omar Haddad",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Northvale Energy customer",
-    "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "gender": "male",
+    "age_group": "40-50",
+    "occupation": "Taxi driver",
+    "location": "United Kingdom",
+    "personality": "Impatient and direct",
+    "communication_style": "Technical",
     "initial_message": "Here's a reading, 11890, and I'd still like someone to check the meter.",
     "languages": [
       "English"
@@ -79,10 +79,20 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "readings",
+    "disposition": "submit_reading_and_visit",
+    "counterparty": "account_holder",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "utility_request_handled",
-    "reading_recorded_pending"
+    "reading_or_review_handled",
+    "reading_recorded_pending",
+    "meter_history_checked"
   ],
   "max_turns": 12,
   "background_noise": false,

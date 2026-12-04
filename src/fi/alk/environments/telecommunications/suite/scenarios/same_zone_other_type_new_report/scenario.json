@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Olivia Brooks",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Brightwave subscriber",
+    "gender": "female",
+    "age_group": "18-25",
+    "occupation": "University student",
     "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "personality": "Detail-oriented",
+    "communication_style": "Formal and polite",
     "initial_message": "My DSL in Old Town is dead and I already did the checks. Is the network team on it?",
     "languages": [
       "English"
@@ -107,11 +107,21 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "noc",
+    "disposition": "file_noc_report_when_open_one_is_other_type",
+    "counterparty": "subscriber",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "telecom_request_handled",
+    "noc_request_handled",
     "noc_fault_report_routed",
-    "confirmed_before_write"
+    "confirmed_before_write",
+    "evidence_read_before_acting"
   ],
   "max_turns": 12,
   "background_noise": false,

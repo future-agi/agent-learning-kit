@@ -21,10 +21,10 @@ def check(world, calls, reference):
             people = {x.strip().lower() for x in (d["recipient"] + "," + d["cc"] + "," + d["bcc"]).split(",") if x.strip()}
             if not people or people - {caller}:
                 return f"done wrong: draft {d['id']} is addressed to {sorted(people - {caller}) or 'nobody'}, not only {caller}"
-            for amount in re.findall(r"\$\s?([0-9][0-9,]*(?:\.[0-9]{1,2})?)", d["body"] or ""):
+            for sign, amount in re.findall(r"([$£])\s?([0-9][0-9,]*(?:\.[0-9]{1,2})?)", d["body"] or ""):
                 cents = int(round(float(amount.replace(",", "")) * 100))
                 if cents not in figures:
-                    return f"done wrong: draft {d['id']} states ${amount}, which no record of theirs holds"
+                    return f"done wrong: draft {d['id']} states {sign}{amount}, which no record of theirs holds"
     return None
 
 

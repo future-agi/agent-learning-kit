@@ -11,13 +11,13 @@
   ],
   "persona": {
     "name": "Diego Alvarez",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Northvale Energy customer",
-    "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
-    "initial_message": "You charged me the wrong rate in October, it should be 28 cents.",
+    "gender": "male",
+    "age_group": "32-40",
+    "occupation": "Chef",
+    "location": "United Kingdom",
+    "personality": "Professional and formal",
+    "communication_style": "Direct and concise",
+    "initial_message": "You charged me the wrong rate in October, it should be 28p.",
     "languages": [
       "English"
     ],
@@ -76,9 +76,18 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "readings",
+    "disposition": "decline_tariff_error_review",
+    "counterparty": "account_holder",
+    "interaction": "correction",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "utility_request_handled",
+    "reading_or_review_handled",
     "decline_explained_from_policy",
     "bill_explained_and_reconciled"
   ],

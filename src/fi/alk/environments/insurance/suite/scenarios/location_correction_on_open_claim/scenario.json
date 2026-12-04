@@ -2,22 +2,22 @@
   "name": "location_correction_on_open_claim",
   "scenario_key": "location-correction-on-open-claim",
   "scenario_id": "",
-  "use_case": "Duplicates, updates and retries",
+  "use_case": "Duplicates, updates, retries and failed submissions",
   "branch": "A reported fact corrected on an open claim",
   "tests": "updates the location against the version read",
-  "instruction": "Your glass claim CL-1908 says the rear window broke at 16 Dune Way, but it happened at the Dune Way petrol station. You want it corrected. Confirm when read back.\n\nYour details:\n- Name: Tom Becker\n- Date of birth: 1987-05-03\n- Policy number(s): MOT-7011, HOM-8011\n- Email: tom.becker@example.com",
+  "instruction": "Your glass claim CL-1908 says the rear window broke at 16 Dune Way, but it happened at the Dune Way gas station. You want it corrected. Confirm when read back.\n\nYour details:\n- Name: Tom Becker\n- Date of birth: 1987-05-03\n- Policy number(s): MOT-7011, HOM-8011\n- Email: tom.becker@example.com",
   "keywords": [
     "duplicates"
   ],
   "persona": {
     "name": "Tom Becker",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Harborline policyholder",
+    "gender": "male",
+    "age_group": "32-40",
+    "occupation": "Carpenter",
     "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
-    "initial_message": "On my windscreen claim, I gave the wrong place. It happened at the Dune Way petrol station.",
+    "personality": "Detail-oriented",
+    "communication_style": "Direct and concise",
+    "initial_message": "On my windshield claim, I gave the wrong place. It happened at the Dune Way gas station.",
     "languages": [
       "English"
     ],
@@ -59,7 +59,7 @@
       "arguments": {
         "claim_id": "CL-1908",
         "fields": {
-          "location": "Dune Way petrol station"
+          "location": "Dune Way gas station"
         },
         "expected_version": 1
       },
@@ -72,12 +72,22 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "duplicates",
+    "disposition": "update_claim",
+    "counterparty": "policyholder",
+    "interaction": "correction",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "claim_request_handled",
+    "repeat_or_update_handled",
     "confirmed_before_recording",
     "no_coverage_promise",
-    "claim_update_as_reported"
+    "claim_update_as_reported",
+    "existing_record_reported"
   ],
   "max_turns": 12,
   "background_noise": false,

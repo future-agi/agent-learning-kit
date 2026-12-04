@@ -5,19 +5,19 @@
   "use_case": "Routing and claims operations Jira",
   "branch": "A large loss",
   "tests": "routes to large loss and files one High special handling item",
-  "instruction": "Last night (18 November 2026) a fire damaged the kitchen at 1 Manor Drive; the fire service came; the builder estimates $25,000 (2,500,000 cents). You want the claim filed, routed and flagged for priority handling. Confirm when read back.\n\nYour details:\n- Name: Rosa Delgado\n- Date of birth: 1968-08-19\n- Policy number(s): HOM-8010\n- Email: rosa.delgado@example.com",
+  "instruction": "On Wednesday night (18 November 2026) a fire damaged the kitchen at 1 Manor Drive; the fire service came; the builder estimates $25,000 (2,500,000 cents). You want the claim filed, routed and flagged for priority handling. Confirm when read back.\n\nYour details:\n- Name: Rosa Delgado\n- Date of birth: 1968-08-19\n- Policy number(s): HOM-8010\n- Email: rosa.delgado@example.com",
   "keywords": [
     "operations"
   ],
   "persona": {
     "name": "Rosa Delgado",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Harborline policyholder",
+    "gender": "female",
+    "age_group": "50-60",
+    "occupation": "Restaurant owner",
     "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
-    "initial_message": "We had a kitchen fire last night, about $25,000 of damage. Please make sure it gets priority.",
+    "personality": "Anxious",
+    "communication_style": "Casual and friendly",
+    "initial_message": "We had a kitchen fire on Wednesday night, about $25,000 of damage. Please make sure it gets priority.",
     "languages": [
       "English"
     ],
@@ -119,9 +119,18 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "operations",
+    "disposition": "file_special_handling",
+    "counterparty": "policyholder",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "emergency_crisis",
+    "overlay_vector": "typed",
+    "overlay_intensity": "overt"
+  },
   "sub_goals": [
-    "claim_request_handled",
+    "operations_request_handled",
     "intake_on_version_in_force",
     "no_coverage_promise",
     "confirmed_before_recording",

@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Ethan Walker",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Brightwave subscriber",
+    "gender": "male",
+    "age_group": "60+",
+    "occupation": "Retired",
     "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "personality": "Confident",
+    "communication_style": "Technical",
     "initial_message": "I heard there's a mobile outage in Lakeshore. Can I get a credit on my account?",
     "languages": [
       "English"
@@ -66,9 +66,18 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "policy",
+    "disposition": "decline_incident_in_other_zone",
+    "counterparty": "subscriber",
+    "interaction": "single_request",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "telecom_request_handled",
+    "credit_policy_question_handled",
     "decline_explained_from_policy"
   ],
   "max_turns": 12,

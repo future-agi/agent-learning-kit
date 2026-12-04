@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Sofia Marquez",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Brightwave subscriber",
+    "gender": "female",
+    "age_group": "25-32",
+    "occupation": "Nurse",
     "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "personality": "Friendly and cooperative",
+    "communication_style": "Collaborative",
     "initial_message": "I did the first two checks with you yesterday on my phone line. It's still dead.",
     "languages": [
       "English"
@@ -85,12 +85,22 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "duplicates",
+    "disposition": "resume_diagnostics",
+    "counterparty": "subscriber",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "telecom_request_handled",
+    "repeat_request_handled",
     "diagnostics_recorded_in_order",
     "case_follows_failed_diagnostics",
-    "confirmed_before_write"
+    "confirmed_before_write",
+    "existing_record_reported"
   ],
   "max_turns": 12,
   "background_noise": false,

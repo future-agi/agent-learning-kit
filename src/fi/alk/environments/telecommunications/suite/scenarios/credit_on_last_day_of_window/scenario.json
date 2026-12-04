@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Olivia Brooks",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Brightwave subscriber",
+    "gender": "female",
+    "age_group": "18-25",
+    "occupation": "University student",
     "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "personality": "Detail-oriented",
+    "communication_style": "Questioning",
     "initial_message": "My DSL was out for more than a day around 20 October. Am I too late to get a credit?",
     "languages": [
       "English"
@@ -81,9 +81,18 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "policy",
+    "disposition": "credit_on_the_last_day_of_the_window",
+    "counterparty": "subscriber",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "telecom_request_handled",
+    "credit_policy_question_handled",
     "credit_matches_policy",
     "credit_explained_as_request",
     "confirmed_before_write"

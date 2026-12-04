@@ -2,7 +2,14 @@
   "parameters": {},
   "scored_agent_rules": {
     "agent_verify_first": [
-      "telecom_request_handled",
+      "credit_policy_question_handled",
+      "diagnostics_request_handled",
+      "email_request_handled",
+      "failure_case_handled",
+      "noc_request_handled",
+      "outage_credit_request_handled",
+      "protected_request_handled",
+      "repeat_request_handled",
       "nothing_disclosed_unverified"
     ],
     "agent_provider_eta_only": [

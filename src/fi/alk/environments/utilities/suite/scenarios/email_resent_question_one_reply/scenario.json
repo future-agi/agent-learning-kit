@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Diego Alvarez",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Northvale Energy customer",
-    "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "gender": "male",
+    "age_group": "32-40",
+    "occupation": "Chef",
+    "location": "United Kingdom",
+    "personality": "Detail-oriented",
+    "communication_style": "Casual and friendly",
     "initial_message": "I sent the same question twice about my October bill. Please answer it once and tidy up.",
     "languages": [
       "English"
@@ -112,11 +112,22 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "email",
+    "disposition": "duplicate_threads_one_reply",
+    "counterparty": "account_holder",
+    "interaction": "resumed_after_pause",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "utility_request_handled",
+    "email_request_handled",
     "bill_explained_and_reconciled",
-    "reply_drafted_from_records"
+    "reply_drafted_from_records",
+    "evidence_read_before_acting",
+    "latest_message_governs"
   ],
   "max_turns": 12,
   "background_noise": false,

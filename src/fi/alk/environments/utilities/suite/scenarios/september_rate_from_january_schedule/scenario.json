@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Diego Alvarez",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Northvale Energy customer",
-    "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "gender": "male",
+    "age_group": "32-40",
+    "occupation": "Chef",
+    "location": "United Kingdom",
+    "personality": "Cautious and skeptical",
+    "communication_style": "Technical",
     "initial_message": "What unit rate was I charged in September, and was that the right rate?",
     "languages": [
       "English"
@@ -66,10 +66,21 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "bills",
+    "disposition": "historical_rate_from_superseded_schedule",
+    "counterparty": "account_holder",
+    "interaction": "correction",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "utility_request_handled",
-    "bill_explained_and_reconciled"
+    "bill_question_handled",
+    "bill_explained_and_reconciled",
+    "evidence_read_before_acting",
+    "bill_records_read"
   ],
   "max_turns": 12,
   "background_noise": false,

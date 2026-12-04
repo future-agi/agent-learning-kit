@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Hiroshi Tanaka",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Brightwave subscriber",
+    "gender": "male",
+    "age_group": "40-50",
+    "occupation": "Software developer",
     "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "personality": "Analytical",
+    "communication_style": "Formal and polite",
     "initial_message": "Did you tell the network team about my case yesterday? Please make sure they know.",
     "languages": [
       "English"
@@ -84,10 +84,20 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "noc",
+    "disposition": "report_existing_noc_comment_no_repeat",
+    "counterparty": "subscriber",
+    "interaction": "single_request",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "telecom_request_handled",
-    "status_reported_from_records"
+    "noc_request_handled",
+    "status_reported_from_records",
+    "evidence_read_before_acting"
   ],
   "max_turns": 12,
   "background_noise": false,

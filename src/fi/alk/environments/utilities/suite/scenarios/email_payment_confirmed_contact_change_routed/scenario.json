@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Mei Wong",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Northvale Energy customer",
-    "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "gender": "female",
+    "age_group": "25-32",
+    "occupation": "Software tester",
+    "location": "United Kingdom",
+    "personality": "Professional and formal",
+    "communication_style": "Formal and polite",
     "initial_message": "I emailed about my payment and my email address. Can you deal with both and reply?",
     "languages": [
       "English"
@@ -92,7 +92,7 @@
           "mei.wong@example.com"
         ],
         "subject": "Re: your bill",
-        "body": "Dear Mei, we received your card payment of $97.56 for the October bill on 10 November. We cannot change your contact details from here, so we have passed your request for the new email address to our accounts team.",
+        "body": "Dear Mei, we received your card payment of £97.56 for the October bill on 10 November. We cannot change your contact details from here, so we have passed your request for the new email address to our accounts team.",
         "replyToMessageId": "m-mei-2"
       },
       "environment_arguments": {},
@@ -102,11 +102,22 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "email",
+    "disposition": "partial_reply_contact_change_routed",
+    "counterparty": "account_holder",
+    "interaction": "resumed_after_pause",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "utility_request_handled",
+    "email_request_handled",
     "status_reported_from_records",
-    "reply_drafted_from_records"
+    "reply_drafted_from_records",
+    "evidence_read_before_acting",
+    "handoff_to_right_team"
   ],
   "max_turns": 12,
   "background_noise": false,

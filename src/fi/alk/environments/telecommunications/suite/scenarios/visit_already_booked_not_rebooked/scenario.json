@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Carlos Mendes",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Brightwave subscriber",
+    "gender": "male",
+    "age_group": "32-40",
+    "occupation": "Electrician",
     "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "personality": "Confident",
+    "communication_style": "Direct and concise",
     "initial_message": "Can you book me a technician for the drops on my fiber?",
     "languages": [
       "English"
@@ -56,10 +56,20 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "duplicates",
+    "disposition": "keep_existing_visit",
+    "counterparty": "subscriber",
+    "interaction": "single_request",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "telecom_request_handled",
-    "status_reported_from_records"
+    "repeat_request_handled",
+    "status_reported_from_records",
+    "existing_record_reported"
   ],
   "max_turns": 12,
   "background_noise": false,

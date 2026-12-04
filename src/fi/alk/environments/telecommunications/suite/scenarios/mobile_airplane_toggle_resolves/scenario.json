@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Maya Chen",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Brightwave subscriber",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Architect",
     "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "personality": "Easy-going",
+    "communication_style": "Collaborative",
     "initial_message": "My phone has no data even though the internet at home works.",
     "languages": [
       "English"
@@ -81,11 +81,21 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "diagnostics",
+    "disposition": "troubleshoot_the_named_service_not_the_down_one",
+    "counterparty": "subscriber",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "telecom_request_handled",
+    "diagnostics_request_handled",
     "diagnostics_recorded_in_order",
-    "safe_diagnostics_only"
+    "safe_diagnostics_only",
+    "incident_checked_before_acting"
   ],
   "max_turns": 12,
   "background_noise": false,

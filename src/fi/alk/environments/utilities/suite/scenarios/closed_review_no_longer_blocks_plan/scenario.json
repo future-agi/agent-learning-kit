@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Ines Duarte",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Northvale Energy customer",
-    "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "gender": "female",
+    "age_group": "25-32",
+    "occupation": "Hairdresser",
+    "location": "United Kingdom",
+    "personality": "Confident",
+    "communication_style": "Detailed and elaborate",
     "initial_message": "My billing review was closed last week. Can I put the October bill on a plan now?",
     "languages": [
       "English"
@@ -81,9 +81,18 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "plans",
+    "disposition": "plan_after_review_closed",
+    "counterparty": "account_holder",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "utility_request_handled",
+    "payment_plan_request_handled",
     "plan_follows_arrangement_rules",
     "plan_presented_exactly",
     "status_reported_from_records"

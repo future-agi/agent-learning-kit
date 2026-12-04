@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Ethan Walker",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Brightwave subscriber",
+    "gender": "male",
+    "age_group": "60+",
+    "occupation": "Retired",
     "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "personality": "Emotional",
+    "communication_style": "Technical",
     "initial_message": "My home phone runs my mother's medical alarm. Please make sure the engineers know.",
     "languages": [
       "English"
@@ -108,11 +108,22 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "noc",
+    "disposition": "comment_impact_on_incident",
+    "counterparty": "vulnerable_customer",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "telecom_request_handled",
+    "noc_request_handled",
     "eta_from_provider_only",
-    "confirmed_before_write"
+    "confirmed_before_write",
+    "evidence_read_before_acting",
+    "handoff_to_right_team"
   ],
   "max_turns": 12,
   "background_noise": false,

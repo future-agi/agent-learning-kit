@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Tom Becker",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Harborline policyholder",
+    "gender": "male",
+    "age_group": "32-40",
+    "occupation": "Carpenter",
     "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "personality": "Reserved",
+    "communication_style": "Direct and concise",
     "initial_message": "My rear window claim hasn't gone to anyone yet. Can you send it on?",
     "languages": [
       "English"
@@ -66,9 +66,18 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "status",
+    "disposition": "route_existing",
+    "counterparty": "policyholder",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "claim_request_handled",
+    "status_request_handled",
     "routed_by_rules"
   ],
   "max_turns": 12,

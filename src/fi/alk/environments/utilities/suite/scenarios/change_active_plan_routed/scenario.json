@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Rachel Kim",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Northvale Energy customer",
-    "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "gender": "female",
+    "age_group": "40-50",
+    "occupation": "Primary school teacher",
+    "location": "United Kingdom",
+    "personality": "Cautious and skeptical",
+    "communication_style": "Casual and friendly",
     "initial_message": "Can I change my payment plan from three payments to two?",
     "languages": [
       "English"
@@ -55,18 +55,6 @@
       }
     },
     {
-      "tool": "evaluate_payment_plan",
-      "arguments": {
-        "bill_id": "B-50003-P3",
-        "installments": 2
-      },
-      "environment_arguments": {},
-      "fixed": {
-        "bill_id": "record: the bill",
-        "installments": "caller: the installments asked for"
-      }
-    },
-    {
       "tool": "create_handoff",
       "arguments": {
         "account_number": "UA-50003",
@@ -81,11 +69,21 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "plans",
+    "disposition": "amend_active_plan_routed",
+    "counterparty": "account_holder",
+    "interaction": "correction",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "utility_request_handled",
+    "payment_plan_request_handled",
     "status_reported_from_records",
-    "decline_explained_from_policy"
+    "decline_explained_from_policy",
+    "handoff_to_right_team"
   ],
   "max_turns": 12,
   "background_noise": false,

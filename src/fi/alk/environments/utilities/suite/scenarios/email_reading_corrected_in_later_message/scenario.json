@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Ben Carter",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Northvale Energy customer",
-    "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "gender": "male",
+    "age_group": "18-25",
+    "occupation": "Warehouse operative",
+    "location": "United Kingdom",
+    "personality": "Friendly and cooperative",
+    "communication_style": "Assertive",
     "initial_message": "I emailed you my meter reading this week. Please record it.",
     "languages": [
       "English"
@@ -87,10 +87,22 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "readings",
+    "disposition": "reading_from_corrected_email",
+    "counterparty": "account_holder",
+    "interaction": "correction",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "utility_request_handled",
-    "reading_recorded_pending"
+    "reading_or_review_handled",
+    "reading_recorded_pending",
+    "evidence_read_before_acting",
+    "latest_message_governs",
+    "meter_history_checked"
   ],
   "max_turns": 12,
   "background_noise": false,

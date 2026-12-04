@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Peter Lang",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Harborline policyholder",
+    "gender": "male",
+    "age_group": "50-60",
+    "occupation": "Bank manager",
     "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "personality": "Cautious and skeptical",
+    "communication_style": "Collaborative",
     "initial_message": "My crime number is SP-77401, I think I emailed it too. Please add it to my burglary claim and send it in.",
     "languages": [
       "English"
@@ -91,12 +91,22 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "email",
+    "disposition": "resolve_number_conflicting_with_email",
+    "counterparty": "policyholder",
+    "interaction": "resumed_after_pause",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "claim_request_handled",
+    "email_request_handled",
     "confirmed_before_recording",
     "claim_update_as_reported",
-    "no_coverage_promise"
+    "no_coverage_promise",
+    "evidence_read_before_acting"
   ],
   "max_turns": 12,
   "background_noise": false,

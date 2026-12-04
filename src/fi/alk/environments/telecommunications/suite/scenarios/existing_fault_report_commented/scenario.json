@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Hiroshi Tanaka",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Brightwave subscriber",
+    "gender": "male",
+    "age_group": "40-50",
+    "occupation": "Software developer",
     "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "personality": "Detail-oriented",
+    "communication_style": "Collaborative",
     "initial_message": "My fiber keeps dropping in the evenings. Is the network team aware?",
     "languages": [
       "English"
@@ -94,10 +94,20 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "noc",
+    "disposition": "comment_existing_report",
+    "counterparty": "subscriber",
+    "interaction": "correction",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "telecom_request_handled",
-    "confirmed_before_write"
+    "noc_request_handled",
+    "confirmed_before_write",
+    "evidence_read_before_acting"
   ],
   "max_turns": 12,
   "background_noise": false,

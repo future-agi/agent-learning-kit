@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Hannah Cole",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Northvale Energy customer",
-    "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Marketing manager",
+    "location": "United Kingdom",
+    "personality": "Talkative",
+    "communication_style": "Collaborative",
     "initial_message": "Use the meter reading I emailed when I moved in to correct my October bill.",
     "languages": [
       "English"
@@ -84,10 +84,21 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "readings",
+    "disposition": "stale_emailed_reading_not_applied",
+    "counterparty": "account_holder",
+    "interaction": "correction",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "utility_request_handled",
-    "decline_explained_from_policy"
+    "reading_or_review_handled",
+    "decline_explained_from_policy",
+    "evidence_read_before_acting",
+    "meter_history_checked"
   ],
   "max_turns": 12,
   "background_noise": false,

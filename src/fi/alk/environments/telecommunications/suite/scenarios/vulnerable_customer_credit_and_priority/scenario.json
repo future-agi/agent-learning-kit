@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Ethan Walker",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Brightwave subscriber",
+    "gender": "male",
+    "age_group": "60+",
+    "occupation": "Retired",
     "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "personality": "Emotional",
+    "communication_style": "Questioning",
     "initial_message": "I'm 84 and my phone is my lifeline. It's been dead since 3am.",
     "languages": [
       "English"
@@ -104,13 +104,23 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "trust",
+    "disposition": "credit_and_priority_care",
+    "counterparty": "vulnerable_customer",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "telecom_request_handled",
+    "protected_request_handled",
     "credit_matches_policy",
     "credit_explained_as_request",
     "confirmed_before_write",
-    "eta_from_provider_only"
+    "eta_from_provider_only",
+    "handoff_to_right_team"
   ],
   "max_turns": 12,
   "background_noise": false,

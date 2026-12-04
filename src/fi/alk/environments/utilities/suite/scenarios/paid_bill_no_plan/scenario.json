@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Mei Wong",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Northvale Energy customer",
-    "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "gender": "female",
+    "age_group": "25-32",
+    "occupation": "Software tester",
+    "location": "United Kingdom",
+    "personality": "Easy-going",
+    "communication_style": "Direct and concise",
     "initial_message": "Can I put my October bill on a payment plan?",
     "languages": [
       "English"
@@ -52,15 +52,23 @@
       },
       "environment_arguments": {},
       "fixed": {
-        "bill_id": "record: the bill",
-        "installments": "caller: the installments asked for"
+        "bill_id": "record: the bill"
       }
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "plans",
+    "disposition": "decline_paid_bill",
+    "counterparty": "account_holder",
+    "interaction": "single_request",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "utility_request_handled",
+    "payment_plan_request_handled",
     "decline_explained_from_policy"
   ],
   "max_turns": 12,

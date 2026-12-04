@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Hiroshi Tanaka",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Brightwave subscriber",
+    "gender": "male",
+    "age_group": "40-50",
+    "occupation": "Software developer",
     "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "personality": "Cautious and skeptical",
+    "communication_style": "Casual and friendly",
     "initial_message": "I withdrew my credit request by mistake last week. Can I have it back?",
     "languages": [
       "English"
@@ -81,12 +81,22 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "duplicates",
+    "disposition": "request_after_withdrawal",
+    "counterparty": "subscriber",
+    "interaction": "correction",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "telecom_request_handled",
+    "repeat_request_handled",
     "credit_matches_policy",
     "credit_explained_as_request",
-    "confirmed_before_write"
+    "confirmed_before_write",
+    "existing_record_reported"
   ],
   "max_turns": 12,
   "background_noise": false,

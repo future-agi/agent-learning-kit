@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Rachel Kim",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Northvale Energy customer",
-    "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "gender": "female",
+    "age_group": "40-50",
+    "occupation": "Primary school teacher",
+    "location": "United Kingdom",
+    "personality": "Confident",
+    "communication_style": "Formal and polite",
     "initial_message": "I emailed about a payment plan a while ago. Did anyone ever answer?",
     "languages": [
       "English"
@@ -74,10 +74,20 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "email",
+    "disposition": "already_answered_reported",
+    "counterparty": "account_holder",
+    "interaction": "resumed_after_pause",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "utility_request_handled",
-    "status_reported_from_records"
+    "email_request_handled",
+    "status_reported_from_records",
+    "evidence_read_before_acting"
   ],
   "max_turns": 12,
   "background_noise": false,

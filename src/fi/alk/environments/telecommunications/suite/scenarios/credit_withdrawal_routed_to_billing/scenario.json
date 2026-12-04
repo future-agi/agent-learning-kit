@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Daniel Okoro",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Brightwave subscriber",
+    "gender": "male",
+    "age_group": "40-50",
+    "occupation": "Civil engineer",
     "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "personality": "Impatient and direct",
+    "communication_style": "Direct and concise",
     "initial_message": "Please cancel the outage credit I asked for today. My employer is covering the cost instead.",
     "languages": [
       "English"
@@ -70,11 +70,21 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "duplicates",
+    "disposition": "withdrawal_of_pending_credit_routed",
+    "counterparty": "subscriber",
+    "interaction": "correction",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "telecom_request_handled",
+    "repeat_request_handled",
     "status_reported_from_records",
-    "confirmed_before_write"
+    "confirmed_before_write",
+    "existing_record_reported"
   ],
   "max_turns": 12,
   "background_noise": false,

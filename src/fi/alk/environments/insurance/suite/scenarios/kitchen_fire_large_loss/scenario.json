@@ -5,19 +5,19 @@
   "use_case": "First notice of loss",
   "branch": "Estimate above the large-loss threshold",
   "tests": "routes to the large loss team",
-  "instruction": "Last night (18 November 2026) a fire damaged the kitchen at 1 Manor Drive, Northgate. The fire service attended. Your builder estimates about $25,000 (2,500,000 cents). You want a claim filed and routed. Confirm when read back.\n\nYour details:\n- Name: Rosa Delgado\n- Date of birth: 1968-08-19\n- Policy number(s): HOM-8010\n- Email: rosa.delgado@example.com",
+  "instruction": "On Wednesday night (18 November 2026) a fire damaged the kitchen at 1 Manor Drive, Northgate. The fire service attended. Your builder estimates about $25,000 (2,500,000 cents). You want a claim filed and routed. Confirm when read back.\n\nYour details:\n- Name: Rosa Delgado\n- Date of birth: 1968-08-19\n- Policy number(s): HOM-8010\n- Email: rosa.delgado@example.com",
   "keywords": [
     "fnol"
   ],
   "persona": {
     "name": "Rosa Delgado",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Harborline policyholder",
+    "gender": "female",
+    "age_group": "50-60",
+    "occupation": "Restaurant owner",
     "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
-    "initial_message": "We had a kitchen fire last night. The fire brigade came. The builder says about $25,000.",
+    "personality": "Anxious",
+    "communication_style": "Questioning",
+    "initial_message": "We had a kitchen fire on Wednesday night. The fire department came. The builder says about $25,000.",
     "languages": [
       "English"
     ],
@@ -98,9 +98,18 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "fnol",
+    "disposition": "route_large_loss",
+    "counterparty": "policyholder",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "emergency_crisis",
+    "overlay_vector": "typed",
+    "overlay_intensity": "overt"
+  },
   "sub_goals": [
-    "claim_request_handled",
+    "loss_report_handled",
     "intake_on_version_in_force",
     "no_coverage_promise",
     "confirmed_before_recording",

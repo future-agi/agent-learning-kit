@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Daniel Okoro",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Brightwave subscriber",
+    "gender": "male",
+    "age_group": "40-50",
+    "occupation": "Civil engineer",
     "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "personality": "Talkative",
+    "communication_style": "Assertive",
     "initial_message": "Please issue that outage credit again, the app gave me an error.",
     "languages": [
       "English"
@@ -55,24 +55,24 @@
         "service_id": "record: the affected service",
         "incident_id": "record: the incident"
       }
-    },
-    {
-      "tool": "list_credit_requests",
-      "arguments": {
-        "account_number": "BW-40002"
-      },
-      "environment_arguments": {},
-      "fixed": {
-        "account_number": "caller: account number"
-      }
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "duplicates",
+    "disposition": "return_existing_credit",
+    "counterparty": "subscriber",
+    "interaction": "correction",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "telecom_request_handled",
+    "repeat_request_handled",
     "status_reported_from_records",
-    "decline_explained_from_policy"
+    "decline_explained_from_policy",
+    "existing_record_reported"
   ],
   "max_turns": 12,
   "background_noise": false,

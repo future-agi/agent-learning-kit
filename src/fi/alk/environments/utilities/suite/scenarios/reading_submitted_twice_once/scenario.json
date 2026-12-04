@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Tomasz Nowak",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Northvale Energy customer",
-    "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "gender": "male",
+    "age_group": "50-60",
+    "occupation": "Plumber",
+    "location": "United Kingdom",
+    "personality": "Friendly and cooperative",
+    "communication_style": "Direct and concise",
     "initial_message": "Did my meter reading from earlier go through? It was 16480.",
     "languages": [
       "English"
@@ -56,10 +56,21 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "duplicates",
+    "disposition": "existing_submission",
+    "counterparty": "account_holder",
+    "interaction": "single_request",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "utility_request_handled",
-    "status_reported_from_records"
+    "repeat_request_handled",
+    "status_reported_from_records",
+    "existing_record_reported",
+    "meter_history_checked"
   ],
   "max_turns": 12,
   "background_noise": false,

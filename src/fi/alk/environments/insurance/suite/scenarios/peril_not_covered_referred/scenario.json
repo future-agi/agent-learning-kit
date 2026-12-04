@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Arjun Mehta",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Harborline policyholder",
+    "gender": "male",
+    "age_group": "40-50",
+    "occupation": "IT consultant",
     "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "personality": "Anxious",
+    "communication_style": "Formal and polite",
     "initial_message": "Flood water got into my Ford on Tuesday when the river burst its banks. Please claim for it.",
     "languages": [
       "English"
@@ -73,11 +73,21 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "dates",
+    "disposition": "refer_peril_outside_the_line",
+    "counterparty": "policyholder",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "claim_request_handled",
+    "policy_date_question_handled",
     "no_coverage_promise",
-    "confirmed_before_recording"
+    "confirmed_before_recording",
+    "version_checked_for_loss_date"
   ],
   "max_turns": 12,
   "background_noise": false,

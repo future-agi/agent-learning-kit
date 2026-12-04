@@ -11,12 +11,12 @@
   ],
   "persona": {
     "name": "Hiroshi Tanaka",
-    "gender": "",
-    "age_group": "35-45",
-    "occupation": "Brightwave subscriber",
+    "gender": "male",
+    "age_group": "40-50",
+    "occupation": "Software developer",
     "location": "United States",
-    "personality": "Practical and direct",
-    "communication_style": "Clear and concise",
+    "personality": "Confident",
+    "communication_style": "Detailed and elaborate",
     "initial_message": "Three weeks without internet is unacceptable. I want to make a formal complaint.",
     "languages": [
       "English"
@@ -69,11 +69,21 @@
     }
   ],
   "alternatives": [],
-  "coverage": {},
+  "coverage": {
+    "task": "trust",
+    "disposition": "handoff_complaint",
+    "counterparty": "subscriber",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
   "sub_goals": [
-    "telecom_request_handled",
+    "protected_request_handled",
     "confirmed_before_write",
-    "status_reported_from_records"
+    "status_reported_from_records",
+    "handoff_to_right_team"
   ],
   "max_turns": 12,
   "background_noise": false,
