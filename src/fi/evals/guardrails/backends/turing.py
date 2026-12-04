@@ -16,9 +16,10 @@ from fi.evals.protect import Protect
 from fi.utils.utils import get_keys_from_env
 
 # Refusal codes Protect sets itself when a check did not run (as opposed to a
-# server refusal such as a rate or plan limit).
+# server refusal such as a rate or plan limit). "invalid_input" is not one: the
+# input itself was rejected, so it blocks like a verdict, even with fail_open.
 _NOT_RUN_CODES = frozenset(
-    {"timeout", "budget_exhausted", "no_verdict", "check_error", "transport", "invalid_input"}
+    {"timeout", "budget_exhausted", "no_verdict", "check_error", "transport"}
 )
 
 
@@ -146,6 +147,8 @@ class TuringBackend(BaseBackend):
                 not_run = True
 
             if not_run:
+                # Only a "failed" result carries not-run reasons; a "passed"
+                # or unknown status may carry "All checks passed" or anything.
                 results.append(
                     GuardrailResult(
                         passed=False,  # Fail closed by default
@@ -153,7 +156,11 @@ class TuringBackend(BaseBackend):
                         score=0.0,
                         model=self.model_name,
                         reason="Error during classification: "
-                        + (str(reasons[0]) if reasons else f"check did not run (status: {status})"),
+                        + (
+                            str(reasons[0])
+                            if status == "failed" and reasons
+                            else "check did not run"
+                        ),
                         action="block",
                         latency_ms=elapsed_ms,
                     )

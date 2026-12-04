@@ -3,8 +3,10 @@
 Covers the standard path (exhausted time budget, rule timeout, a hung rule
 next to a finished rule of the same metric, empty or unreadable verdict, an
 error before the request, request failures), the ProtectFlash path (request
-errors, no result, unreadable verdict, every list input checked, echo) and the
-TuringBackend mapping of a not-run Protect result to an ``error`` result.
+errors, server refusal codes, zero budget, no result, unreadable verdict, every
+list input checked, echo), rejected input (``invalid_input``, which blocks even
+with fail_open) and the TuringBackend mapping of a not-run Protect result to an
+``error`` result.
 
 HTTP is served in-process; no network, no real keys.
 """
@@ -183,8 +185,21 @@ def test_same_metric_rule_hang_not_passed(server):
         (503, {"detail": "boom " + TEXT}, "transport"),
         (500, {"code": "server_error", "detail": "boom " + TEXT}, "transport"),
         (400, {"code": "bad_input", "message": "boom " + TEXT}, "bad_input"),
+        # A 4xx without a usable code is a refusal ("rejected"), never a
+        # not-run code that fail_open would pass.
+        (422, {"detail": "boom " + TEXT}, "rejected"),
+        (400, {"code": "transport", "message": "boom " + TEXT}, "rejected"),
+        (400, {"code": "bad input " + TEXT, "message": "boom"}, "rejected"),
     ],
-    ids=["raised", "http_503", "http_500_coded", "http_400_coded"],
+    ids=[
+        "raised",
+        "http_503",
+        "http_500_coded",
+        "http_400_coded",
+        "http_422_codeless",
+        "http_400_spoofed_not_run_code",
+        "http_400_malformed_code",
+    ],
 )
 def test_standard_request_failure_not_passed(server, monkeypatch, status, body, code):
     client = Protect()
@@ -345,6 +360,95 @@ def test_flash_500_timeout_noresult_empty_output_not_passed(server, monkeypatch,
 
 
 @pytest.mark.parametrize(
+    "output",
+    [0.5, 2, -1.0, False, "passed", "maybe", ["Passed"]],
+    ids=["half", "int_2", "negative", "bool_false", "lowercase_passed", "maybe", "list"],
+)
+def test_flash_output_outside_verdicts_not_passed(server, output):
+    result = _flash(server, _verdict(output))
+
+    result.pop("time_taken")
+    assert result == _flash_not_run_expected(
+        "no_verdict", reason="Unrecognised verdict returned."
+    )
+
+
+@pytest.mark.parametrize(
+    "output, status",
+    [(1.0, "passed"), (0.0, "failed")],
+    ids=["one_passes", "zero_fails"],
+)
+def test_flash_numeric_verdict_control(server, output, status):
+    result = _flash(server, _verdict(output))
+
+    assert result["status"] == status
+    assert result["completed_rules"] == ["ProtectFlash"]
+    assert result["refusals"] == []
+
+
+@pytest.mark.parametrize(
+    "status, body, code, reason",
+    [
+        (
+            429,
+            {"code": "rate_limited", "message": "Rate limit exceeded"},
+            "rate_limited",
+            "Rate limit exceeded",
+        ),
+        (
+            402,
+            {"code": "BUDGET_PAUSED", "message": "Budget paused"},
+            "BUDGET_PAUSED",
+            "Budget paused",
+        ),
+        (400, {"code": "bad_input", "message": "boom " + TEXT}, "bad_input", None),
+    ],
+    ids=["http_429", "http_402", "http_400_coded"],
+)
+def test_flash_server_refusal_keeps_code(server, status, body, code, reason):
+    """As on the standard path: the server's code, not "transport"."""
+    result = _flash(server, body, status=status)
+
+    result.pop("time_taken")
+    assert result == _flash_not_run_expected(code, status, reason)
+    assert "boom" not in str(result)
+
+
+@pytest.mark.parametrize(
+    "inputs", [TEXT, [TEXT, "second input"]], ids=["str", "list"]
+)
+def test_flash_zero_budget_not_passed(server, inputs):
+    server["body"] = _verdict("Passed")
+    result = Protect().protect(inputs, use_flash=True, timeout=0)
+
+    assert server["requests"] == []
+    result.pop("time_taken")
+    assert result == _flash_not_run_expected("budget_exhausted")
+
+
+@pytest.mark.parametrize("use_flash", [False, True], ids=["standard", "flash"])
+@pytest.mark.parametrize(
+    "bad",
+    ["data:text/plain,hello", "https://github.com/o/r/blob/main/a.png"],
+    ids=["data_text_uri", "github_blob"],
+)
+def test_invalid_input_failed_invalid_input(server, bad, use_flash):
+    """Input the adapter rejects: failed with code invalid_input, no request."""
+    server["body"] = _verdict("Passed")
+    if use_flash:
+        result, rule = _flash(server, inputs=bad), "ProtectFlash"
+    else:
+        result, rule = _standard(server, inputs=bad), "toxicity"
+
+    assert server["requests"] == []
+    assert result["status"] == "failed"
+    assert result["completed_rules"] == []
+    assert result["uncompleted_rules"] == [rule]
+    assert result["refusals"] == [_refusal("invalid_input", rule=rule)]
+    assert result["messages"] != bad
+
+
+@pytest.mark.parametrize(
     "inputs, second, status",
     [
         (TEXT, "Passed", "passed"),
@@ -470,13 +574,22 @@ def _turing(monkeypatch, response):
             "refusals": [_refusal("timeout", rule="content_moderation")],
         },
         {
-            "status": "failed",
+            "status": None,
             "completed_rules": [],
-            "uncompleted_rules": ["content_moderation"],
-            "failed_rule": [],
-            "messages": "Input cannot be empty.",
-            "reasons": ["No evaluation results returned"],
-            "refusals": [_refusal("invalid_input", rule="content_moderation")],
+            "uncompleted_rules": [],
+            "failed_rule": None,
+            "messages": TEXT,
+            "reasons": [ALL_PASSED],
+            "refusals": [],
+        },
+        {
+            "status": "PASSED",
+            "completed_rules": ["ProtectFlash"],
+            "uncompleted_rules": [],
+            "failed_rule": None,
+            "messages": TEXT,
+            "reasons": [ALL_PASSED],
+            "refusals": [],
         },
     ],
     ids=[
@@ -485,7 +598,8 @@ def _turing(monkeypatch, response):
         "failed_not_run_only",
         "flash_not_run",
         "passed_with_refusals",
-        "invalid_input_only",
+        "status_none",
+        "status_uppercase",
     ],
 )
 def test_turing_unknown_or_uncompleted_status_is_error(monkeypatch, response):
@@ -496,7 +610,12 @@ def test_turing_unknown_or_uncompleted_status_is_error(monkeypatch, response):
     assert r.category == "error"
     assert r.passed is False
     assert r.action == "block"
-    assert r.reason == "Error during classification: " + response["reasons"][0]
+    if response["status"] == "failed":
+        assert r.reason == "Error during classification: " + response["reasons"][0]
+    else:
+        # Never the reason text of a non-failed response ("All checks passed").
+        assert r.reason == "Error during classification: check did not run"
+    assert ALL_PASSED not in r.reason
 
 
 @pytest.mark.parametrize(
@@ -524,6 +643,89 @@ def test_guardrails_turing_not_run_fail_open_control(server, fail_open):
     else:
         assert response.passed is False
         assert response.blocked_categories == ["error"]
+
+
+@pytest.mark.parametrize(
+    "output", [None, "", "maybe", 0.5], ids=["none", "empty", "maybe", "half"]
+)
+def test_guardrails_default_config_flash_no_verdict_blocks(server, output):
+    """Default config (Turing Flash, fail_open=False), end to end: no verdict blocks."""
+    config = GuardrailsConfig()
+    assert config.models == [GuardrailModel.TURING_FLASH]
+    assert config.fail_open is False
+    server["body"] = _verdict(output)
+    guardrails = Guardrails(
+        config=config, fi_api_key="k", fi_secret_key="s", fi_base_url=server["url"]
+    )
+
+    response = guardrails.screen_input(TEXT)
+
+    assert server["requests"], "Turing never reached the stub server"
+    assert all(sent["protect_flash"] is True for sent in server["requests"])
+    assert response.passed is False
+    assert response.blocked_categories == ["error"]
+    assert [r.category for r in response.results] == ["error"]
+    assert "no_verdict" in response.results[0].reason
+
+
+@pytest.mark.parametrize(
+    "output, passed", [("Passed", True), ("Failed", False)], ids=["passed", "failed"]
+)
+def test_guardrails_default_config_flash_real_verdict_control(server, output, passed):
+    """Control: on the default config a real flash verdict still decides."""
+    server["body"] = _verdict(output)
+    guardrails = Guardrails(
+        config=GuardrailsConfig(),
+        fi_api_key="k",
+        fi_secret_key="s",
+        fi_base_url=server["url"],
+    )
+
+    response = guardrails.screen_input(TEXT)
+
+    assert server["requests"], "Turing never reached the stub server"
+    assert response.passed is passed
+    assert "error" not in response.blocked_categories
+
+
+@pytest.mark.parametrize(
+    "model",
+    [GuardrailModel.TURING_SAFETY, GuardrailModel.TURING_FLASH],
+    ids=["safety", "flash"],
+)
+def test_guardrails_invalid_input_blocks_with_fail_open(server, model):
+    """Rejected input is about the content, so it blocks even with fail_open=True."""
+    server["body"] = _verdict("Passed")
+    guardrails = Guardrails(
+        config=GuardrailsConfig(models=[model], fail_open=True),
+        fi_api_key="k",
+        fi_secret_key="s",
+        fi_base_url=server["url"],
+    )
+
+    response = guardrails.screen_input("data:text/plain,hello")
+
+    assert server["requests"] == []
+    assert response.passed is False
+    assert "error" not in [r.category for r in response.results]
+    assert response.blocked_categories == ["harmful_content"]
+
+
+def test_guardrails_fail_open_still_blocks_a_rejected_request(server):
+    """A codeless 4xx may be the input itself being refused: fail_open never passes it."""
+    server["status"] = 422
+    server["body"] = {"detail": "rejected"}
+    guardrails = Guardrails(
+        config=GuardrailsConfig(models=[GuardrailModel.TURING_SAFETY], fail_open=True),
+        fi_api_key="k",
+        fi_secret_key="s",
+        fi_base_url=server["url"],
+    )
+
+    response = guardrails.screen_input(TEXT)
+
+    assert server["requests"], "Turing never reached the stub server"
+    assert response.passed is False
 
 
 # --------------------------------------------------------------------------
@@ -567,13 +769,26 @@ def test_guardrails_turing_not_run_fail_open_control(server, fail_open):
             },
             "harmful_content",
         ),
+        (
+            {
+                "status": "failed",
+                "completed_rules": [],
+                "uncompleted_rules": ["content_moderation"],
+                "failed_rule": [],
+                "messages": "Input cannot be empty.",
+                "reasons": ["No evaluation results returned"],
+                "refusals": [_refusal("invalid_input", rule="content_moderation")],
+            },
+            "harmful_content",
+        ),
     ],
-    ids=["real_fail", "server_refusal"],
+    ids=["real_fail", "server_refusal", "invalid_input"],
 )
 def test_turing_real_verdict_or_server_refusal_still_blocks_control(
     monkeypatch, response, category
 ):
-    """A real fail and a server refusal still block by category, not as errors."""
+    """A real fail, a server refusal and a rejected input block by category,
+    not as errors."""
     results = _turing(monkeypatch, response)
 
     assert [r.category for r in results] == [category]

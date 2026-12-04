@@ -51,6 +51,14 @@ class ProtectCheckRefused(SDKException):
         super().__init__(reason or "Protect check was not run.")
 
 
+# A server refusal code is kept only in this shape, and never as one of the
+# codes Protect sets itself for a check that did not run.
+_SERVER_CODE = re.compile(r"[A-Za-z0-9_.-]{1,64}")
+_SDK_NOT_RUN_CODES = frozenset(
+    {"timeout", "budget_exhausted", "no_verdict", "check_error", "transport"}
+)
+
+
 class _ProtectResponseHandler(EvalResponseHandler):
     """Keeps the HTTP status, server code and reason of a refused check."""
 
@@ -63,9 +71,17 @@ class _ProtectResponseHandler(EvalResponseHandler):
         if not isinstance(body, dict):
             body = {}
         code = body.get("code") or body.get("error_code")
-        if response.status_code >= 500 or not isinstance(code, str) or not code:
+        if response.status_code >= 500:
             # A failed request, not a server refusal; drop the remote body.
             raise ProtectCheckRefused(status_code=response.status_code, code="transport")
+        if (
+            not isinstance(code, str)
+            or not _SERVER_CODE.fullmatch(code)
+            or code in _SDK_NOT_RUN_CODES
+        ):
+            # The server rejected the request (it may be the input itself), so
+            # this is a refusal, never a check that merely did not run.
+            code = "rejected"
         reason = next(
             (
                 body[key]
@@ -601,8 +617,8 @@ class Protect:
         if use_flash and SUPPORT_PROTECT_FLASH and len(inputs_list) > 1:
             flash_start = time.time()
             for input_text in inputs_list:
-                left = timeout - (time.time() - flash_start) * 1000 if timeout else 0
-                if timeout and left <= 0:
+                left = timeout - (time.time() - flash_start) * 1000
+                if left <= 0:
                     return self._flash_not_run(
                         code="budget_exhausted", time_taken=time.time() - flash_start
                     )
@@ -615,9 +631,22 @@ class Protect:
 
         # If using ProtectFlash, we can use a simpler approach by directly calling the API with protect_flash=True
         if use_flash and SUPPORT_PROTECT_FLASH:
-            # Create a test case with appropriate payload
-            test_case = ProtectInputAdapter(input=inputs_list[0], call_type="protect")
-            
+            flash_start = time.time()
+            # Create a test case with appropriate payload. A rejected input is
+            # a result on the content (invalid_input), not an exception.
+            try:
+                test_case = ProtectInputAdapter(input=inputs_list[0], call_type="protect")
+            except ValueError:  # includes pydantic's ValidationError
+                return self._flash_not_run(
+                    code="invalid_input", time_taken=time.time() - flash_start
+                )
+
+            # A zero or spent time budget: the check does not run.
+            if timeout <= 0:
+                return self._flash_not_run(
+                    code="budget_exhausted", time_taken=time.time() - flash_start
+                )
+
             # Prepare the protect API call with protect_flash flag
             template_class = self.metric_map[protect_rules_copy[0]["metric"]]
             template = template_class(config={"call_type": "protect"})
@@ -638,29 +667,30 @@ class Protect:
             }
             
             # Make a direct request using the evaluator's request method
-            flash_start = time.time()
             try:
                 response = self.evaluator.request(
                     config=RequestConfig(
                         method=HttpMethod.POST,
                         url=f"{self.evaluator._base_url}/{Routes.evaluate.value}",
                         json=payload,
-                        timeout=(
-                            max(1, math.ceil(timeout / 1000))
-                            if timeout
-                            else self.evaluator._default_timeout
-                        ),
+                        timeout=max(1, math.ceil(timeout / 1000)),
                     ),
                     response_handler=_ProtectResponseHandler,
+                )
+            except ProtectCheckRefused as refused:
+                # Not run: keep the server's code (rate, budget or plan limit)
+                # as the standard path does; "transport" for a failed request.
+                return self._flash_not_run(
+                    code=refused.code or "transport",
+                    status_code=refused.status_code,
+                    reason=self._sanitize_reason(refused.reason),
+                    time_taken=time.time() - flash_start,
                 )
             except Exception as exc:
                 # The request failed: the check did not run.
                 return self._flash_not_run(
                     code="transport",
                     status_code=getattr(exc, "status_code", None),
-                    reason=self._sanitize_reason(
-                        exc.reason if isinstance(exc, ProtectCheckRefused) else None
-                    ),
                     time_taken=time.time() - flash_start,
                 )
             # Process the response
@@ -708,7 +738,7 @@ class Protect:
         # Convert inputs to MLLMTestCase instances with call_type="protect"
         try:
             test_cases = [ProtectInputAdapter(input=input_text, call_type="protect") for input_text in inputs_list]
-        except ValidationError as ve:
+        except ValueError as ve:  # includes pydantic's ValidationError
             msg = self._format_adapter_error(ve)
             return {
                 "status": "failed",
