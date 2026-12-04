@@ -54,8 +54,21 @@ def _files(value: Any) -> dict[str, str]:
     return {str(k): str(v) for k, v in value.items()}
 
 
+def _outside_root(rel: str) -> bool:
+    """True when ``rel`` would not land on a file inside the dir it is written under.
+
+    Rooted or drive paths, paths that climb out with ``..`` and paths that name the
+    dir itself are all outside. Lexical only: the tree holds regular files, no links.
+    """
+
+    path = Path(os.path.normpath(rel))
+    return bool(path.anchor) or not path.parts or path.parts[0] == ".."
+
+
 def _write_tree(root: Path, files: Mapping[str, str]) -> None:
     for rel, content in files.items():
+        if _outside_root(rel):
+            continue
         dest = root / rel
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_text(content, encoding="utf-8")
@@ -116,6 +129,14 @@ def run_command_graded(
     ``raw["infra_error"]`` when the lane could not run at all.
     """
 
+    # A candidate path must stay inside the work dir; files are written on the
+    # host before any sandbox starts. This is the candidate's fault, so a fail.
+    outside = [str(rel) for rel in candidate_files if _outside_root(str(rel))]
+    if outside:
+        return _empty_result(
+            f"candidate file path outside the work dir: {outside[0]!r}",
+            {"sandbox": sandbox, "grading": GRADING_COMMAND},
+        )
     if sandbox == "docker":
         from ._docker import docker_available
 

@@ -4,6 +4,11 @@ All notable release changes for Agent Learning Kit are tracked here.
 
 ## Unreleased
 
+- `agent-learn bench --mode artifact_in --submission-file` now passes each task's submission through as the
+  JSON gave it. It turned every value into a string, so a command-graded `{path: content}` file map was scored
+  fail even when correct, and a voice turn list stopped the run with exit 1. `--reference` was not affected.
+- A command-graded submission whose file path is absolute, climbs out with `..` or names the work folder itself
+  is now scored fail without writing any file, in both the subprocess and docker sandboxes.
 - A run reported to the platform now links to its connected agent, `/dashboard/agents/connected/{id}/overview`
   (a page added in platform v1.53.0, so a self-hosted platform before v1.53.0 shows a missing page there),
   instead of the old simulation view (`/dashboard/simulate/test/...`), which is being retired. A platform `ui_url`

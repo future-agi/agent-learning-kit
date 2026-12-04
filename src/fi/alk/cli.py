@@ -851,7 +851,11 @@ def _bench(args: Sequence[str]) -> int:
     )
     parser.add_argument(
         "--submission-file",
-        help="artifact_in: JSON file mapping task_id -> candidate source.",
+        help=(
+            "artifact_in: JSON file mapping task_id -> submission: a source string "
+            "(checks-graded), a {path: content} file map (command-graded) or a "
+            "turn list (voice)."
+        ),
     )
     parser.add_argument(
         "--reference",
@@ -903,7 +907,7 @@ def _bench(args: Sequence[str]) -> int:
             print(f"agent-learn bench: --agent must be valid JSON: {exc}", file=sys.stderr)
             return 1
 
-    submission: dict[str, str] | None = None
+    submission: dict[str, Any] | None = None
     if parsed.mode == "artifact_in":
         if parsed.reference:
             try:
@@ -924,11 +928,14 @@ def _bench(args: Sequence[str]) -> int:
             if not isinstance(loaded, dict):
                 print(
                     "agent-learn bench: --submission-file must be a JSON object "
-                    "{task_id: source}",
+                    "{task_id: submission}, where a submission is a source string, "
+                    "a {path: content} file map or a turn list",
                     file=sys.stderr,
                 )
                 return 1
-            submission = {str(k): str(v) for k, v in loaded.items()}
+            # Each value goes through as JSON gave it: a command-graded task takes a
+            # file map and a voice task a turn list, which a string would break.
+            submission = {str(k): v for k, v in loaded.items()}
         else:
             print(
                 "agent-learn bench: artifact_in needs --submission-file PATH or --reference",
