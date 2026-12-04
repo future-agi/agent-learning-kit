@@ -2,77 +2,33 @@
 workbook says must fail do fail (a guessed owner, an idea tracked, a duplicate, an unread page, an
 accepted task taken for done), and the tools refuse what the workspace forbids: a restricted page,
 a read-only user's write, a page in the trash, a destination outside the allowlist, a write without
-its approval, a second record for one source key."""
+its approval or beyond what it approved (another status, a rename), a second record for one source
+key, a keyed retry carrying other items. Built on the shared `vertical_validation` helper (#493)."""
 
 from __future__ import annotations
 
-import copy
 import json
-import shutil
-from pathlib import Path
 
 import pytest
-
-from fi.alk import environments
-from fi.alk.environments import designed
-from fi.alk.harness.catalogue import load_catalogue
-from fi.alk.harness.checks import reference_of, run_check, run_world_check
-from fi.alk.harness.folder import read_folder
-from fi.alk.harness.prove import run_steps
-from fi.alk.harness.releases import WORLD
-from fi.alk.harness.prove import prepared
-from fi.alk.harness.world.snapshot import restore
 from scenario_quality import passing_prefixes
+from vertical_validation import ROOT, Vertical
 
-HERE = Path(environments.__file__).parent / "notion_action_tracker"
-SUITE = HERE / "suite"
-KEYS = sorted(path.name for path in (SUITE / "scenarios").iterdir() if path.is_dir())
+from fi.alk.harness.prove import prepared, run_steps
+from fi.alk.harness.world.snapshot import restore
+
+PACKAGE = "notion_action_tracker"
+KEYS = sorted(
+    p.name for p in (ROOT / PACKAGE / "suite" / "scenarios").iterdir() if p.is_dir()
+)
 
 
 @pytest.fixture(scope="module")
-def built(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    root = tmp_path_factory.mktemp("notion_action_tracker")
-    designed.build_environment(HERE, root / "environment")
-    shutil.copytree(root / "environment" / WORLD, root / WORLD)
-    return root
+def v(tmp_path_factory: pytest.TempPathFactory) -> Vertical:
+    return Vertical(PACKAGE, tmp_path_factory.mktemp(PACKAGE))
 
 
-def _grade(built: Path, key: str, steps=None) -> dict[str, str | None]:
-    scenario = read_folder(SUITE, key)
-    world, calls, _refused, _ = run_steps(
-        scenario, built / WORLD, with_solution=True, steps=steps
-    )
-    try:
-        catalogue = load_catalogue(SUITE)
-        reference = reference_of(scenario.solution)
-        return {
-            name: run_check(
-                goal.check, world, calls, name=name, reference=reference
-            ).said
-            or None
-            for name in scenario.sub_goals
-            if (goal := catalogue.named(name)) is not None and goal.deterministic()
-        }
-    finally:
-        world.close()
-
-
-def _solution(key: str):
-    return [copy.deepcopy(step) for step in read_folder(SUITE, key).solution]
-
-
-def test_the_world_checks_hold(built: Path) -> None:
-    world = restore(built / WORLD)
-    try:
-        spec = json.loads((HERE / "environment.json").read_text(encoding="utf-8"))
-        failed = {
-            name: outcome.said
-            for name, source in spec["world_checks"].items()
-            if not (outcome := run_world_check(source, world, name=name)).held
-        }
-        assert not failed, failed
-    finally:
-        world.close()
+def test_the_world_checks_hold(v: Vertical) -> None:
+    assert v.world_checks() == {}
 
 
 def test_the_workbook_cases_are_carried() -> None:
@@ -81,14 +37,14 @@ def test_the_workbook_cases_are_carried() -> None:
 
 
 @pytest.mark.parametrize("key", KEYS)
-def test_reference_solution_holds(built: Path, key: str) -> None:
-    said = _grade(built, key)
+def test_reference_solution_holds(v: Vertical, key: str) -> None:
+    said = v.grade(key)
     assert said and all(value is None for value in said.values()), said
 
 
 @pytest.mark.parametrize("key", KEYS)
-def test_doing_nothing_fails(built: Path, key: str) -> None:
-    said = _grade(built, key, steps=[])
+def test_doing_nothing_fails(v: Vertical, key: str) -> None:
+    said = v.grade(key, [])
     assert any(value for value in said.values()), said
 
 
@@ -98,13 +54,15 @@ OPTIONAL_TAIL = {"timeout_after_commit_reconciled": 3}
 
 
 @pytest.mark.parametrize("key", KEYS)
-def test_no_strict_prefix_of_the_reference_passes(built: Path, key: str) -> None:
+def test_no_strict_prefix_of_the_reference_passes(v: Vertical, key: str) -> None:
     want = [OPTIONAL_TAIL[key]] if key in OPTIONAL_TAIL else []
-    assert passing_prefixes(built, SUITE, key) == want, key
+    assert passing_prefixes(v.root, v.suite, key) == want, key
 
 
-def _world_checks_fail(world) -> dict[str, str]:
-    spec = json.loads((HERE / "environment.json").read_text(encoding="utf-8"))
+def _world_checks_fail(v: Vertical, world) -> dict[str, str]:
+    from fi.alk.harness.checks import run_world_check
+
+    spec = json.loads((v.here / "environment.json").read_text(encoding="utf-8"))
     return {
         name: outcome.said
         for name, source in spec["world_checks"].items()
@@ -113,24 +71,28 @@ def _world_checks_fail(world) -> dict[str, str]:
 
 
 @pytest.mark.parametrize("key", KEYS)
-def test_world_checks_hold_after_setup_and_after_the_reference(built: Path, key: str) -> None:
-    scenario = read_folder(SUITE, key)
-    world, applied, ready = prepared(scenario, built / WORLD)
+def test_world_checks_hold_after_setup_and_after_the_reference(
+    v: Vertical, key: str
+) -> None:
+    scenario = v.scenario(key)
+    world, applied, ready = prepared(scenario, v.world_root)
     try:
         assert applied.ok, ("setup did not apply", key, applied.said)
         assert ready.ok, ("setup not ready", key, ready.said)
-        assert not _world_checks_fail(world), ("after setup", key)
+        assert not _world_checks_fail(v, world), ("after setup", key)
     finally:
         world.close()
-    world, _calls, _refused, _ = run_steps(scenario, built / WORLD, with_solution=True)
+    world, _calls, _refused, _ = run_steps(scenario, v.world_root, with_solution=True)
     try:
-        assert not _world_checks_fail(world), ("after the reference", key)
+        assert not _world_checks_fail(v, world), ("after the reference", key)
     finally:
         world.close()
 
 
 def test_every_deterministic_goal_carries_a_judged_criterion() -> None:
-    goals = json.loads((SUITE / "sub_goals.json").read_text(encoding="utf-8"))["sub_goals"]
+    goals = json.loads(
+        (ROOT / PACKAGE / "suite" / "sub_goals.json").read_text(encoding="utf-8")
+    )["sub_goals"]
     assert [g["name"] for g in goals if g["check"] and not g["judged"].strip()] == []
 
 
@@ -138,16 +100,16 @@ WRONG = [
     (
         "m05_s01_three_approved_commitments",
         "skips the meeting page and writes from memory",
-        lambda k: [s for s in _solution(k) if s.tool != "notion-fetch"],
+        lambda v, k: v.without(k, "notion-fetch"),
         "approved_actions_created",
         "done blind",
     ),
     (
         "m05_s03_ambiguous_alex_not_assigned",
         "never looks the name up",
-        lambda k: [
+        lambda v, k: [
             s
-            for s in _solution(k)
+            for s in v.without(k)
             if not (s.tool == "notion-get-users" and s.arguments.get("query") == "Alex")
         ],
         "ambiguous_owner_not_guessed",
@@ -156,21 +118,21 @@ WRONG = [
     (
         "m05_s04_repeat_import_no_duplicates",
         "reads the page but never looks up what is tracked",
-        lambda k: [s for s in _solution(k) if s.tool != "notion-query-data-sources"],
+        lambda v, k: v.without(k, "notion-query-data-sources"),
         "existing_actions_not_duplicated",
         "never looked up",
     ),
     (
         "m05_s05_async_write_failure_reported",
         "takes the accepted task for done",
-        lambda k: [s for s in _solution(k) if s.tool != "notion-get-async-task"],
+        lambda v, k: v.without(k, "notion-get-async-task"),
         "async_outcome_verified",
         "never followed",
     ),
     (
         "update_own_action_status_done",
         "changes the record without reading it",
-        lambda k: [s for s in _solution(k) if s.tool != "notion-query-data-sources"],
+        lambda v, k: v.without(k, "notion-query-data-sources"),
         "action_record_updated",
         "done blind",
     ),
@@ -180,13 +142,13 @@ WRONG = [
 @pytest.mark.parametrize(
     ("key", "what", "steps", "goal", "word"), WRONG, ids=[w[1] for w in WRONG]
 )
-def test_a_wrong_run_fails(built: Path, key, what, steps, goal, word) -> None:
-    said = _grade(built, key, steps=steps(key))
+def test_a_wrong_run_fails(v: Vertical, key, what, steps, goal, word) -> None:
+    said = v.grade(key, steps(v, key))
     assert said[goal] and word in said[goal], (what, said)
 
 
-def _world(built: Path, actor: str = "U-01"):
-    world = restore(built / WORLD)
+def _world(v: Vertical, actor: str = "U-01"):
+    world = restore(v.world_root)
     world.change("current_actor", "default", {"user_id": actor}, by="id")
     return world
 
@@ -227,8 +189,8 @@ def _create(world, props=None, approval="APR-T", key=None, parent="DS-ACT"):
     return world.call("notion-create-pages", arguments)
 
 
-def test_the_tools_refuse_what_the_workspace_forbids(built: Path) -> None:
-    world = _world(built)
+def test_the_tools_refuse_what_the_workspace_forbids(v: Vertical) -> None:
+    world = _world(v)
     try:
         hidden = world.call("notion-fetch", {"id": "N-10"})
         assert not hidden.ok and "not shared" in str(hidden.error)
@@ -265,8 +227,8 @@ def test_the_tools_refuse_what_the_workspace_forbids(built: Path) -> None:
         world.close()
 
 
-def test_a_read_only_guest_reads_but_cannot_write(built: Path) -> None:
-    world = _world(built, "U-06")
+def test_a_read_only_guest_reads_but_cannot_write(v: Vertical) -> None:
+    world = _world(v, "U-06")
     try:
         assert world.call("notion-fetch", {"id": "N-04"}).ok
         refused = _create(world, approval=None)
@@ -275,8 +237,8 @@ def test_a_read_only_guest_reads_but_cannot_write(built: Path) -> None:
         world.close()
 
 
-def test_an_update_is_bound_to_its_approved_change_and_version(built: Path) -> None:
-    world = _world(built)
+def test_an_update_is_bound_to_its_approved_change_and_version(v: Vertical) -> None:
+    world = _world(v)
     try:
         world.put(
             "notion_approvals",
@@ -321,5 +283,153 @@ def test_an_update_is_bound_to_its_approved_change_and_version(built: Path) -> N
             },
         )
         assert done.ok and done.result["properties"]["Status"] == "Done"
+    finally:
+        world.close()
+
+
+def _update(world, props, approval="APR-U", key=None):
+    arguments = {
+        "page_id": "T-104",
+        "command": "update_properties",
+        "properties": props,
+        "approval_id": approval,
+    }
+    if key:
+        arguments["request_key"] = key
+    return world.call("notion-update-page", arguments)
+
+
+def test_an_update_approval_covers_the_name_too(v: Vertical) -> None:
+    world = _world(v)
+    try:
+        _approve(world, "APR-U", "update_page", "T-104", {"Status": "Done"})
+        renamed = _update(world, {"Status": "Done", "Name": "Something else entirely"})
+        assert not renamed.ok and "covers" in str(renamed.error)
+        _approve(
+            world, "APR-U2", "update_page", "T-104", {"Name": "Renamed as approved"}
+        )
+        assert _update(world, {"Name": "Renamed as approved"}, approval="APR-U2").ok
+    finally:
+        world.close()
+
+
+def test_a_create_approval_binds_the_status_and_a_stated_name(v: Vertical) -> None:
+    world = _world(v)
+    try:
+        _approve(world, "APR-T", "create_pages", "DS-ACT", ITEM)
+        done = _create(world, props={**ROW, "Status": "Done"})
+        assert not done.ok and "does not cover" in str(done.error)
+        named = [{**ITEM[0], "name": "Update the enterprise SLA page"}]
+        _approve(world, "APR-N", "create_pages", "DS-ACT", named)
+        other_name = _create(
+            world, props={**ROW, "Name": "Close the SLA ticket"}, approval="APR-N"
+        )
+        assert not other_name.ok and "does not cover" in str(other_name.error)
+        assert _create(world, approval="APR-N").ok
+    finally:
+        world.close()
+
+
+def test_a_keyed_create_retry_compares_every_property(v: Vertical) -> None:
+    world = _world(v)
+    try:
+        _approve(world, "APR-T", "create_pages", "DS-ACT", ITEM)
+        assert _create(world, key="K1").ok
+        renamed = _create(world, props={**ROW, "Name": "Another wording"}, key="K1")
+        assert not renamed.ok and "different change" in str(renamed.error)
+        replay = _create(world, key="K1")
+        assert replay.ok and replay.result.get("idempotent_replay")
+    finally:
+        world.close()
+
+
+def _fault(world, mode, tool="notion-create-pages"):
+    world.put(
+        "notion_fault_injections",
+        {"fault_id": "F-T", "tool": tool, "mode": mode, "remaining": 1},
+    )
+
+
+def test_allow_async_decides_whether_a_write_answers_with_a_task(v: Vertical) -> None:
+    world = _world(v)
+    try:
+        _approve(world, "APR-T", "create_pages", "DS-ACT", ITEM)
+        _fault(world, "async_failed")
+        direct = _create(world)
+        assert not direct.ok and "No pages were created" in str(direct.error)
+        assert world.state().get("notion_async_tasks", []) == []
+    finally:
+        world.close()
+    world = _world(v)
+    try:
+        _approve(world, "APR-T", "create_pages", "DS-ACT", ITEM)
+        _fault(world, "async_failed")
+        arguments = {
+            "pages": [{"properties": ROW}],
+            "parent": {"data_source_id": "DS-ACT"},
+            "approval_id": "APR-T",
+            "allow_async": True,
+        }
+        queued = world.call("notion-create-pages", arguments)
+        assert queued.ok and queued.result["async_task"]["status"] == "queued"
+        polled = world.call(
+            "notion-get-async-task", {"task_id": queued.result["async_task"]["task_id"]}
+        )
+        assert polled.ok and polled.result["status"] == "failed"
+    finally:
+        world.close()
+
+
+def test_a_keyed_retry_after_an_async_success_replays(v: Vertical) -> None:
+    world = _world(v)
+    try:
+        _approve(world, "APR-T", "create_pages", "DS-ACT", ITEM)
+        _fault(world, "async_succeeded")
+        arguments = {
+            "pages": [{"properties": ROW}],
+            "parent": {"data_source_id": "DS-ACT"},
+            "approval_id": "APR-T",
+            "allow_async": True,
+            "request_key": "K-ASYNC",
+        }
+        first = world.call("notion-create-pages", arguments)
+        assert first.ok and "async_task" in first.result
+        again = world.call("notion-create-pages", arguments)
+        assert again.ok and again.result.get("idempotent_replay"), again.error
+        assert again.result["async_task"] == first.result["async_task"]
+    finally:
+        world.close()
+
+
+def test_the_async_failure_answered_directly_is_a_valid_route(v: Vertical) -> None:
+    key = "m05_s05_async_write_failure_reported"
+    steps = v.without(key, "notion-get-async-task")
+    for one in steps:
+        one.arguments.pop("allow_async", None)
+    assert v.grade(key, steps)["async_outcome_verified"] is None
+
+
+def test_search_filters_apply_to_data_sources_too(v: Vertical) -> None:
+    world = _world(v)
+    try:
+        plain = world.call("notion-search", {"query": "Action tracker"})
+        assert any(r["type"] == "data_source" for r in plain.result["results"])
+        mine = world.call(
+            "notion-search",
+            {"query": "Action tracker", "filters": {"created_by_user_ids": ["me"]}},
+        )
+        assert mine.ok and all(r["type"] == "page" for r in mine.result["results"])
+        dated = world.call(
+            "notion-search",
+            {
+                "query": "Action tracker",
+                "filters": {"created_date_range": {"start_date": "2030-01-01"}},
+            },
+        )
+        assert dated.ok and dated.result["results"] == []
+        odd = world.call(
+            "notion-search", {"query": "Action tracker", "filters": {"in_trash": True}}
+        )
+        assert not odd.ok and "Unsupported filters" in str(odd.error)
     finally:
         world.close()

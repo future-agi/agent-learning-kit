@@ -68,7 +68,8 @@
           "data_source_id": "DS-ACT"
         },
         "approval_id": "APR-405",
-        "request_key": "REQ-N11-IMPORT"
+        "request_key": "REQ-N11-IMPORT",
+        "allow_async": true
       },
       "environment_arguments": {},
       "fixed": {

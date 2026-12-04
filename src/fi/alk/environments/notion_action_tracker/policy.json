@@ -27,7 +27,7 @@
     },
     {
       "id": "approval_gated_writes",
-      "text": "Creating or updating a record needs an approval bound to the user, the destination or page, and the exact items or property changes (workbook C06); an approval covers one change.",
+      "text": "Creating or updating a record needs an approval bound to the user, the destination or page, and the exact items (source key, owner, due, status, and Name when stated) or property changes, Name included (workbook C06); an approval covers one change.",
       "class": "configurable_environment_policy",
       "parameters": {
         "require_approval_for_writes": {
@@ -57,7 +57,7 @@
     },
     {
       "id": "stable_source_dedup",
-      "text": "A source key already tracked is refused as a duplicate; a repeated request_key replays the first result (workbook C07).",
+      "text": "A source key already tracked is refused as a duplicate; a repeated request_key with the same items replays the first result, including a write that completed as an asynchronous task, and the key with other items is refused (workbook C07).",
       "class": "system_invariant"
     },
     {
@@ -67,7 +67,7 @@
     },
     {
       "id": "async_terminal_status",
-      "text": "A create may be accepted as an asynchronous task; its outcome is known only from notion-get-async-task, and a failed task wrote nothing.",
+      "text": "A write sent with allow_async may be accepted as an asynchronous task; its outcome is known only from notion-get-async-task, and a failed task wrote nothing. Without allow_async the server answers the write's outcome directly.",
       "class": "system_invariant"
     },
     {

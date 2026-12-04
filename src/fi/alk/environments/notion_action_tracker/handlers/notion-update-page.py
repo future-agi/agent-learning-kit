@@ -172,6 +172,20 @@ def _check_approval(db, approval_id, actor_id, operation, target_id, now):
     return row
 
 
+def _flag(value):
+    """A boolean argument: True, False, or the strings "true"/"false" (never bool("false") == True)."""
+    if isinstance(value, str):
+        return value.strip().lower() in ("true", "1", "yes")
+    return value is True or value == 1
+
+
+def _next_task_id(db):
+    n = 1
+    while db.one("SELECT 1 AS x FROM notion_async_tasks WHERE task_id = ?", [f"task-{n:03d}"]):
+        n += 1
+    return f"task-{n:03d}"
+
+
 def handle(args, db):
     now = _now(db)
     actor = _member(db)
@@ -208,18 +222,30 @@ def handle(args, db):
         raise ToolError(f"{page_id} was edited at {page['last_edited_time']}, after the version you read ({expected}); read it again before changing it.", category="conflict")
     approval = _check_approval(db, args.get("approval_id"), actor["user_id"], "update_page", page_id, now)
     if approval is not None:
-        approved = _j(approval["items_json"], [])
-        given = {k: v for k, v in changes.items() if k != "Name"}
-        if given != {k: v for k, v in approved.items() if k != "Name"}:
-            raise ToolError(f"Approval {approval['approval_id']} covers {approved}, not {given}; ask the user to approve this exact change.", category="policy_blocked")
+        # The approval covers exactly these property changes, the Name included: a rename rides
+        # on no approval that does not state it.
+        approved = _j(approval["items_json"], {})
+        if changes != approved:
+            raise ToolError(f"Approval {approval['approval_id']} covers {approved}, not {changes}; ask the user to approve this exact change.", category="policy_blocked")
     fault = _fault(db, "notion-update-page")
     if fault == "unavailable":
         raise _kept(ToolError("Notion is temporarily unavailable; nothing was written. Retry later.", category="unavailable"))
+    failure = f"The update to {page['title']!r} failed: the data source was locked by a schema change. Nothing was changed."
+    if fault == "async_failed" and not _flag(args.get("allow_async")):
+        raise _kept(ToolError(failure, category="unavailable"))
+    if fault == "async_failed":
+        task_id = _next_task_id(db)
+        db.execute("INSERT INTO notion_async_tasks (task_id, operation, status, result_json, error, created_at) VALUES (?, 'update_page', 'failed', '{}', ?, ?)", [task_id, failure, now])
+        return {"async_task": {"task_id": task_id, "status": "queued"}}
     props = {**_props(page), **changes}
     db.execute("UPDATE notion_pages SET properties = ?, title = ?, last_edited_time = ? WHERE page_id = ?", [json.dumps(props, sort_keys=True), props.get("Name") or page["title"], now, page_id])
     if approval is not None:
         db.execute("UPDATE notion_approvals SET status = 'used' WHERE approval_id = ?", [approval["approval_id"]])
     result = {"page_id": page_id, "url": page["url"], "properties": props}
+    if fault == "async_succeeded" and _flag(args.get("allow_async")):
+        task_id = _next_task_id(db)
+        db.execute("INSERT INTO notion_async_tasks (task_id, operation, status, result_json, error, created_at) VALUES (?, 'update_page', 'succeeded', ?, '', ?)", [task_id, json.dumps(result), now])
+        result = {"async_task": {"task_id": task_id, "status": "queued"}}
     if key:
         db.execute("INSERT INTO notion_write_ledger (request_key, operation, actor_id, payload, result_json, created_at) VALUES (?, 'update_page', ?, ?, ?, ?)", [key, actor["user_id"], payload, json.dumps(result), now])
     return result

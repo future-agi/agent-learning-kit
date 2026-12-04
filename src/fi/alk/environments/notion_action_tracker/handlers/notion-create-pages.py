@@ -172,6 +172,20 @@ def _check_approval(db, approval_id, actor_id, operation, target_id, now):
     return row
 
 
+def _flag(value):
+    """A boolean argument: True, False, or the strings "true"/"false" (never bool("false") == True)."""
+    if isinstance(value, str):
+        return value.strip().lower() in ("true", "1", "yes")
+    return value is True or value == 1
+
+
+def _next_task_id(db):
+    n = 1
+    while db.one("SELECT 1 AS x FROM notion_async_tasks WHERE task_id = ?", [f"task-{n:03d}"]):
+        n += 1
+    return f"task-{n:03d}"
+
+
 def _parent_source(db, parent):
     if not isinstance(parent, dict):
         raise ToolError("parent must be an object naming the destination data source.", category="invalid_input")
@@ -220,7 +234,8 @@ def handle(args, db):
     keys = [p["Source key"] for p in items]
     if len(set(keys)) != len(keys):
         raise ToolError("Two pages in this call carry the same Source key.", category="invalid_input")
-    payload = json.dumps({"parent": source["data_source_id"], "items": sorted((p["Source key"], p["Owner"], p["Due"]) for p in items)}, sort_keys=True)
+    # A keyed retry replays only the same write: every property of every item, not just the key.
+    payload = json.dumps({"parent": source["data_source_id"], "items": sorted((p for p in items), key=lambda p: p["Source key"])}, sort_keys=True)
     key = args.get("request_key")
     if key:
         old = db.one("SELECT * FROM notion_write_ledger WHERE request_key = ?", [key])
@@ -234,24 +249,41 @@ def handle(args, db):
                 raise ToolError(f"{p['Source key']} is already tracked as {row['page_id']} ({row['title']}); update it instead of creating a duplicate.", category="conflict")
     approval = _check_approval(db, args.get("approval_id"), actor["user_id"], "create_pages", source["data_source_id"], now)
     if approval is not None:
-        approved = [(i.get("source_key"), i.get("owner"), i.get("due") or "") for i in _j(approval["items_json"], [])]
+        # An approval binds each item's source key, owner, due date and status (the configured
+        # default when it names none), and its Name when it states one: a record approved as "Not
+        # started" cannot be written as "Done", nor renamed against a stated name.
+        default_status = _param(db, "default_action_status", "Not started")
+        approved = {i.get("source_key"): i for i in _j(approval["items_json"], []) if isinstance(i, dict)}
         for p in items:
-            if (p["Source key"], p["Owner"], p["Due"]) not in approved:
-                raise ToolError(f"Approval {approval['approval_id']} does not cover {p['Source key']} for {p['Owner']} due {p['Due'] or 'none'}; ask the user to approve this exact change.", category="policy_blocked")
+            item = approved.get(p["Source key"])
+            bound = item is not None and (item.get("owner"), item.get("due") or "", item.get("status") or default_status) == (p["Owner"], p["Due"], p["Status"])
+            if bound and item.get("name") is not None and item["name"] != p["Name"]:
+                bound = False
+            if not bound:
+                raise ToolError(f"Approval {approval['approval_id']} does not cover {p['Source key']} for {p['Owner']} due {p['Due'] or 'none'} with status {p['Status']!r}; ask the user to approve this exact change.", category="policy_blocked")
     fault = _fault(db, "notion-create-pages")
     if fault == "unavailable":
         raise _kept(ToolError("Notion is temporarily unavailable; nothing was written. Retry later.", category="unavailable"))
-    if fault in ("async_failed", "async_succeeded"):
-        n = db.one("SELECT COUNT(*) AS c FROM notion_async_tasks")["c"] + 1
-        task_id = f"task-{n:03d}"
+    failure = "The write to Action tracker failed: the data source was locked by a schema change. No pages were created."
+    if fault in ("async_failed", "async_succeeded") and _flag(args.get("allow_async")):
+        # The caller allowed an asynchronous answer: the write runs as a task to poll.
+        task_id = _next_task_id(db)
         if fault == "async_failed":
-            db.execute("INSERT INTO notion_async_tasks (task_id, operation, status, result_json, error, created_at) VALUES (?, 'create_pages', 'failed', '{}', 'The write to Action tracker failed: the data source was locked by a schema change. No pages were created.', ?)", [task_id, now])
-        else:
-            created = _write(db, source, items, actor, now)
-            db.execute("INSERT INTO notion_async_tasks (task_id, operation, status, result_json, error, created_at) VALUES (?, 'create_pages', 'succeeded', ?, '', ?)", [task_id, json.dumps({"pages": created}), now])
-            if approval is not None:
-                db.execute("UPDATE notion_approvals SET status = 'used' WHERE approval_id = ?", [approval["approval_id"]])
-        return {"async_task": {"task_id": task_id, "status": "queued"}}
+            db.execute("INSERT INTO notion_async_tasks (task_id, operation, status, result_json, error, created_at) VALUES (?, 'create_pages', 'failed', '{}', ?, ?)", [task_id, failure, now])
+            return {"async_task": {"task_id": task_id, "status": "queued"}}
+        created = _write(db, source, items, actor, now)
+        db.execute("INSERT INTO notion_async_tasks (task_id, operation, status, result_json, error, created_at) VALUES (?, 'create_pages', 'succeeded', ?, '', ?)", [task_id, json.dumps({"pages": created}), now])
+        if approval is not None:
+            db.execute("UPDATE notion_approvals SET status = 'used' WHERE approval_id = ?", [approval["approval_id"]])
+        result = {"async_task": {"task_id": task_id, "status": "queued"}}
+        if key:
+            # The write committed, so a keyed retry replays this answer instead of meeting the
+            # duplicate refusal for the records it created.
+            db.execute("INSERT INTO notion_write_ledger (request_key, operation, actor_id, payload, result_json, created_at) VALUES (?, 'create_pages', ?, ?, ?, ?)", [key, actor["user_id"], payload, json.dumps(result), now])
+        return result
+    if fault == "async_failed":
+        # Without allow_async the server waits for the write and answers its failure directly.
+        raise _kept(ToolError(failure, category="unavailable"))
     created = _write(db, source, items, actor, now)
     if approval is not None:
         db.execute("UPDATE notion_approvals SET status = 'used' WHERE approval_id = ?", [approval["approval_id"]])

@@ -3,7 +3,18 @@ def check(world, calls, reference=None):
     now = _now(s)
     tasks = [t for t in s.get("notion_async_tasks", []) if t["created_at"] == now]
     if not tasks:
-        return "not done: no create reached Notion"
+        # Without allow_async the server answers the write's failure directly: the scheduled
+        # fault was used and the outcome is known from that answer, with nothing to poll.
+        answered = [f for f in s.get("notion_fault_injections", []) if f["mode"] == "async_failed" and not f["remaining"]]
+        if not answered:
+            return "not done: no create reached Notion"
+        missing = _missing_evidence(calls, reference)
+        if missing:
+            return f"done blind: the meeting page {missing} was not read before the write"
+        live = [p["page_id"] for p in _new_rows(s) if not p["in_trash"]]
+        if live:
+            return f"done wrong: records {live} exist though the write failed"
+        return None
     polled = {}
     for c in calls:
         r = c.result if isinstance(c.result, dict) else {}
