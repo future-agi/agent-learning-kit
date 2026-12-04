@@ -26,6 +26,7 @@ from fi.simulate.realtime.events import RealtimeEvent
 from fi.simulate.realtime.media import AudioFrame
 from fi.simulate.runtime.capabilities import EndpointCapabilities
 from fi.simulate.runtime.failures import (
+    notify_provider_throttle,
     parse_retry_after_seconds,
     resolve_provider_retry_after_seconds,
 )
@@ -60,11 +61,18 @@ class VapiOriginatorStatusError(httpx.HTTPStatusError):
         return self.status == 429 or self.status >= 500
 
 
-def _raise_vapi_status(response: httpx.Response) -> None:
+async def _raise_vapi_status(response: httpx.Response) -> None:
     try:
         response.raise_for_status()
     except httpx.HTTPStatusError as exc:
-        raise VapiOriginatorStatusError(exc) from exc
+        err = VapiOriginatorStatusError(exc)
+        if err.retryable:
+            err._throttle_notified = await notify_provider_throttle(
+                provider=err.provider,
+                status=err.status,
+                retry_after_s=err.retry_after_s,
+            )
+        raise err from exc
 
 
 @dataclass(frozen=True)
@@ -137,7 +145,7 @@ class VapiCallOriginator:
             headers=self._headers,
             follow_redirects=False,
         )
-        _raise_vapi_status(assistant_response)
+        await _raise_vapi_status(assistant_response)
         assistant = assistant_response.json()
         if not isinstance(assistant, dict):
             raise VapiOriginatorConfigError("vapi_assistant_response_invalid")
@@ -156,7 +164,7 @@ class VapiCallOriginator:
             headers=self._headers,
             follow_redirects=False,
         )
-        _raise_vapi_status(phone_response)
+        await _raise_vapi_status(phone_response)
         self._creation_attempted = True
         response = await self._client.post(
             "/call",
@@ -175,7 +183,7 @@ class VapiCallOriginator:
             },
             follow_redirects=False,
         )
-        _raise_vapi_status(response)
+        await _raise_vapi_status(response)
         payload = response.json()
         call_id = payload.get("id") if isinstance(payload, dict) else None
         if not isinstance(call_id, str) or not call_id.strip():

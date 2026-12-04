@@ -25,6 +25,7 @@ from fi.simulate.realtime.events import RealtimeEvent
 from fi.simulate.realtime.media import AudioFrame
 from fi.simulate.runtime.capabilities import EndpointCapabilities
 from fi.simulate.runtime.failures import (
+    notify_provider_throttle,
     parse_retry_after_seconds,
     resolve_provider_retry_after_seconds,
 )
@@ -227,20 +228,26 @@ class RetellCallOriginator:
         except self._sdk.APIStatusError as exc:
             status_code = getattr(exc, "status_code", None)
             headers = getattr(getattr(exc, "response", None), "headers", None)
+            retryable = isinstance(status_code, int) and (
+                status_code == 429 or status_code >= 500
+            )
+            retry_after_s = resolve_provider_retry_after_seconds(
+                status=status_code if isinstance(status_code, int) else None,
+                retry_after_s=parse_retry_after_seconds(headers),
+            )
             setattr(exc, "provider", "retell")
-            setattr(
-                exc,
-                "retryable",
-                isinstance(status_code, int) and (status_code == 429 or status_code >= 500),
-            )
-            setattr(
-                exc,
-                "retry_after_s",
-                resolve_provider_retry_after_seconds(
-                    status=status_code if isinstance(status_code, int) else None,
-                    retry_after_s=parse_retry_after_seconds(headers),
-                ),
-            )
+            setattr(exc, "retryable", retryable)
+            setattr(exc, "retry_after_s", retry_after_s)
+            if retryable:
+                setattr(
+                    exc,
+                    "_throttle_notified",
+                    await notify_provider_throttle(
+                        provider="retell",
+                        status=status_code if isinstance(status_code, int) else None,
+                        retry_after_s=retry_after_s,
+                    ),
+                )
             raise
         # A 2xx without a JSON content-type is passed through by the SDK as
         # raw text (or NoneType for a 204), not the typed PhoneCallResponse

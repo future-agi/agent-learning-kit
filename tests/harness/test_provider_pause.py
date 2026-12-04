@@ -1946,13 +1946,18 @@ def test_isolated_chat_worker_signals_pause_before_cleanup_barrier(
     _write_retell_bundle(bundle_dir, ("s1", "s2", "s3"))
 
     s1_failed_marker = tmp_path / "s1_failed_once"
-    s2_in_flight_marker = tmp_path / "s2_in_flight"
     s3_dispatched_marker = tmp_path / "s3_dispatched"
 
-    # Parent-owned TCP barrier sockets for the child workers.
+    # Parent-owned TCP barrier sockets for child synchronization (zero real sleeps).
+    s1_start_srv = stdlib_socket.socket(stdlib_socket.AF_INET, stdlib_socket.SOCK_STREAM)
+    s1_start_srv.settimeout(45.0)
+    s1_start_srv.bind(("127.0.0.1", 0))
+    s1_start_srv.listen(4)
+    s1_start_port = s1_start_srv.getsockname()[1]
+
     s1_barrier_srv = stdlib_socket.socket(stdlib_socket.AF_INET, stdlib_socket.SOCK_STREAM)
-    s1_barrier_srv.bind(("127.0.0.1", 0))
     s1_barrier_srv.settimeout(45.0)
+    s1_barrier_srv.bind(("127.0.0.1", 0))
     s1_barrier_srv.listen(4)
     s1_barrier_port = s1_barrier_srv.getsockname()[1]
 
@@ -1971,8 +1976,8 @@ def test_isolated_chat_worker_signals_pause_before_cleanup_barrier(
         "from fi.alk.harness.retell_chat_call_runner import RetellChatError, RetellChatWrapper",
         "from fi.alk.harness.run.conversation import Exchange, Transcript",
         f"S1_FAILED = Path({str(s1_failed_marker)!r})",
-        f"S2_IN_FLIGHT = Path({str(s2_in_flight_marker)!r})",
         f"S3_DISPATCHED = Path({str(s3_dispatched_marker)!r})",
+        f"S1_START_PORT = {s1_start_port}",
         f"S1_PORT = {s1_barrier_port}",
         f"S2_PORT = {s2_barrier_port}",
         "def _wait_barrier(port: int) -> None:",
@@ -1984,12 +1989,10 @@ def test_isolated_chat_worker_signals_pause_before_cleanup_barrier(
         "        S3_DISPATCHED.touch()",
         "        return Transcript(exchanges=[Exchange(speaker='caller', text='hi'), Exchange(speaker='agent', text='done')])",
         "    if key == 's2':",
-        "        S2_IN_FLIGHT.touch()",
         "        await asyncio.to_thread(_wait_barrier, S2_PORT)",
         "        return Transcript(exchanges=[Exchange(speaker='caller', text='hi'), Exchange(speaker='agent', text='done')])",
         "    if key == 's1' and not S1_FAILED.exists():",
-        "        while not S2_IN_FLIGHT.exists():",
-        "            await asyncio.sleep(0.01)",
+        "        await asyncio.to_thread(_wait_barrier, S1_START_PORT)",
         "        S1_FAILED.touch()",
         "        target._wrapper._chat_id = 'chat-s1'",
         "        raise RetellChatError('retell 429', status=429, retry_after_s=25)",
@@ -2070,13 +2073,21 @@ def test_isolated_chat_worker_signals_pause_before_cleanup_barrier(
             )
         )
 
+        s1_start_conn = None
         s1_conn = None
         s2_conn = None
         try:
-            # Wait for s2 worker to be in flight and s1 worker to enter end-chat cleanup barrier.
+            # Wait for both s2 and s1 workers to be in flight via explicit socket barriers.
             s2_conn, _ = await asyncio.wait_for(
                 asyncio.to_thread(s2_barrier_srv.accept), timeout=45.0
             )
+            s1_start_conn, _ = await asyncio.wait_for(
+                asyncio.to_thread(s1_start_srv.accept), timeout=45.0
+            )
+            # Release s1 to hit 429 and block inside end-chat cleanup.
+            s1_start_conn.sendall(b"g")
+            s1_start_conn.close()
+            s1_start_conn = None
             s1_conn, _ = await asyncio.wait_for(
                 asyncio.to_thread(s1_barrier_srv.accept), timeout=45.0
             )
@@ -2113,9 +2124,10 @@ def test_isolated_chat_worker_signals_pause_before_cleanup_barrier(
             clock.release_next_sleep()
             result = await asyncio.wait_for(run_task, timeout=45.0)
         finally:
-            for conn in (s1_conn, s2_conn):
+            for conn in (s1_start_conn, s1_conn, s2_conn):
                 if conn is not None:
                     conn.close()
+            s1_start_srv.close()
             s1_barrier_srv.close()
             s2_barrier_srv.close()
             await pool.close()
@@ -2411,3 +2423,351 @@ def test_voice_worker_channel_delivers_provider_throttled_immediately() -> None:
             parent_sock.close()
 
     asyncio.run(check_channel())
+
+
+def test_livekit_audio_bridge_signals_pause_before_bridge_and_connector_cleanup_barrier(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Real LiveKitAudioBridge + VapiWebSocketConnector notify the scheduler BEFORE
+    connector.disconnect() and bridge.aclose() cleanup run."""
+    from fi.simulate.simulation.bridge import livekit as bridge_livekit
+
+    bundle_dir = tmp_path / "bundle"
+    for key in ("s1", "s2", "s3"):
+        scenario_dir = bundle_dir / "scenarios" / key
+        scenario_dir.mkdir(parents=True)
+        (scenario_dir / "scenario.json").write_text(
+            json.dumps(
+                {
+                    "scenario_key": key,
+                    "instruction": "Book an appointment",
+                    "persona": {"name": "Caller", "background": "Needs help"},
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    usage_reporter = _RecordingUsageReporter()
+    secrets = {
+        "LIVEKIT_API_KEY": "lk-key",
+        "LIVEKIT_API_SECRET": "lk-secret",
+        "DEEPGRAM_API_KEY": "dg-key",
+        "GEMINI_API_KEY": "gm-key",
+        "VAPI_API_KEY": "vapi-key",
+    }
+    context = cr.CallRunnerContext(
+        job=_voice_job("vapi"),
+        bundle_dir=bundle_dir,
+        work_directory=tmp_path / "work",
+        evidence_seam=None,
+        target_provider_secret_values=secrets,
+        simulator_provider_secret_values=secrets,
+        attempt_number=1,
+        usage_reporter=usage_reporter,  # type: ignore[arg-type]
+    )
+
+    async def run_scenario() -> None:
+        clock = ManualPauseClock()
+        outbound = _RecordingOutbound()
+        pool = _make_pool(tmp_path, 2, outbound)
+        await pool.start()
+
+        connector_disconnect_entered = asyncio.Event()
+        release_connector_disconnect = asyncio.Event()
+        bridge_aclose_entered = asyncio.Event()
+        release_bridge_aclose = asyncio.Event()
+        s2_in_flight = asyncio.Event()
+        release_s2 = asyncio.Event()
+        s2_finished = asyncio.Event()
+        dispatched: list[str] = []
+        s1_failed_once = False
+
+        class _FakeParticipant:
+            async def publish_track(self, *_args: Any, **_kwargs: Any) -> None:
+                return None
+
+        class _FakeRoom:
+            def __init__(self) -> None:
+                self.local_participant = _FakeParticipant()
+                self.remote_participants: dict[str, Any] = {}
+
+            def on(self, _event: str) -> Any:
+                def decorator(fn: Any) -> Any:
+                    return fn
+
+                return decorator
+
+            async def connect(self, *_args: Any, **_kwargs: Any) -> None:
+                return None
+
+            async def disconnect(self) -> None:
+                bridge_aclose_entered.set()
+                await release_bridge_aclose.wait()
+
+        class _FakeResponse:
+            status = 429
+            headers = {"Retry-After": "24"}
+
+            async def __aenter__(self) -> "_FakeResponse":
+                return self
+
+            async def __aexit__(self, *_args: Any) -> None:
+                return None
+
+        class _FakeSession:
+            closed = False
+
+            def post(self, *_args: Any, **_kwargs: Any) -> _FakeResponse:
+                return _FakeResponse()
+
+            async def close(self) -> None:
+                connector_disconnect_entered.set()
+                await release_connector_disconnect.wait()
+                self.closed = True
+
+        monkeypatch.setattr(bridge_livekit.rtc, "Room", _FakeRoom)
+        class _FakeAudioSource:
+            async def aclose(self) -> None:
+                return None
+
+        monkeypatch.setattr(
+            bridge_livekit.rtc, "AudioSource", lambda *_a, **_kw: _FakeAudioSource()
+        )
+        monkeypatch.setattr(
+            bridge_livekit.rtc.LocalAudioTrack,
+            "create_audio_track",
+            staticmethod(lambda *_a, **_kw: object()),
+        )
+        monkeypatch.setattr(vapi_bridge.aiohttp, "ClientSession", _FakeSession)
+
+        async def fake_place_call(spec: Any, **_kwargs: Any) -> SimulationReport:
+            nonlocal s1_failed_once
+            scenario_key = spec.scenario.name
+            dispatched.append(scenario_key)
+            now = datetime(2026, 12, 4, 12, 0, 0, tzinfo=timezone.utc)
+            persona = SimPersona(
+                persona={"name": "Caller"}, situation="Book", outcome="Booked"
+            )
+            if scenario_key == "s1" and not s1_failed_once:
+                await s2_in_flight.wait()
+                s1_failed_once = True
+                connector = VapiWebSocketConnector(
+                    ConnectorConfig(
+                        api_key="vapi-key",
+                        assistant_id="asst_123",
+                        api_url="https://api.vapi.ai/call",
+                    )
+                )
+                bridge = bridge_livekit.LiveKitAudioBridge(
+                    url="wss://example.livekit.cloud",
+                    api_key="lk-key",
+                    api_secret="lk-secret-012345678901234567890123",
+                    room_name="room-s1",
+                    identity="bridge-s1",
+                    connector=connector,
+                )
+                try:
+                    await bridge.connect()
+                except Exception as exc:
+                    case_outcome = _web_bridge_start_failure(exc, provider="vapi")
+                    assert case_outcome.failure is not None
+                    return SimulationReport(
+                        run_id=spec.run_id,
+                        plan_id="plan-1",
+                        spec_hash="hash-1",
+                        status=RunStatus.FAILED,
+                        started_at=now,
+                        ended_at=now,
+                        artifacts=ArtifactManifest(run_id=spec.run_id),
+                        failure=case_outcome.failure,
+                        test_cases=[
+                            SimulationTestCaseResult(
+                                test_case_id="case-s1",
+                                status=CaseStatus.FAILED,
+                                persona=persona,
+                                started_at=now,
+                                ended_at=now,
+                                failure=case_outcome.failure,
+                            )
+                        ],
+                    )
+                raise AssertionError("bridge.connect() should have raised VapiWebSocketError")
+            if scenario_key == "s2":
+                s2_in_flight.set()
+                await release_s2.wait()
+            return SimulationReport(
+                run_id=spec.run_id,
+                plan_id="plan-1",
+                spec_hash="hash-1",
+                status=RunStatus.COMPLETED,
+                started_at=now,
+                ended_at=now,
+                artifacts=ArtifactManifest(run_id=spec.run_id),
+                test_cases=[
+                    SimulationTestCaseResult(
+                        test_case_id=f"case-{scenario_key}",
+                        status=CaseStatus.COMPLETED,
+                        persona=persona,
+                        started_at=now,
+                        ended_at=now,
+                        result=SimTestCaseResult(
+                            persona=persona,
+                            transcript="caller: hi\nagent: done",
+                            messages=[
+                                {"role": "user", "content": "hi"},
+                                {"role": "assistant", "content": "done"},
+                            ],
+                            metadata={},
+                        ),
+                    )
+                ],
+            )
+
+        orig_receipt = outbound.receipt
+
+        async def track_receipt(receipt: hs.ResultReceipt) -> None:
+            await orig_receipt(receipt)
+            if receipt.scenario_key == "s2":
+                s2_finished.set()
+
+        outbound.receipt = track_receipt  # type: ignore[method-assign]
+
+        runner = cr.CallRunnerImpl(
+            _DummyUploader(),
+            context,
+            place_call=fake_place_call,
+            environ={"LIVEKIT_URL": "wss://example.livekit.cloud"},
+        )
+        scheduler = hs.HostedScheduler(
+            pool=pool,
+            world_factory=_FakeWorldFactory(),
+            call_runner=runner,
+            outbound=outbound,
+            job_seed=1,
+            monotonic_clock=clock.clock,
+            pause_sleep=clock.sleep,
+        )
+        run_task = asyncio.create_task(
+            scheduler.run(
+                [
+                    _FakeScenario("s1", "id-1", requires_tool_evidence=False),
+                    _FakeScenario("s2", "id-2", requires_tool_evidence=False),
+                    _FakeScenario("s3", "id-3", requires_tool_evidence=False),
+                ]
+            )
+        )
+
+        # s1 hits 429 and enters VapiWebSocketConnector.disconnect() cleanup barrier.
+        await asyncio.wait_for(connector_disconnect_entered.wait(), timeout=5.0)
+        await clock.wait_until_sleeping()
+
+        # BEFORE connector.disconnect() OR bridge.aclose() completes:
+        # provider_paused is ALREADY emitted!
+        assert [p for kind, p in outbound.events if kind == "provider_paused"] == [
+            {"provider": "vapi", "status_code": 429, "retry_after_s": 24, "queued": 2}
+        ]
+
+        # s2 finishes and releases its world while connector.disconnect() is STILL blocked!
+        release_s2.set()
+        await asyncio.wait_for(s2_finished.wait(), timeout=5.0)
+        for _ in range(10):
+            await asyncio.sleep(0)
+        assert "s3" not in dispatched
+
+        # Release connector.disconnect() -> enters LiveKitAudioBridge.aclose() room disconnect barrier!
+        release_connector_disconnect.set()
+        await asyncio.wait_for(bridge_aclose_entered.wait(), timeout=5.0)
+        for _ in range(10):
+            await asyncio.sleep(0)
+        assert "s3" not in dispatched
+        assert len([p for kind, p in outbound.events if kind == "provider_paused"]) == 1
+
+        # Release bridge.aclose() -> no duplicate pause; s3 still held until Retry-After expires.
+        release_bridge_aclose.set()
+        for _ in range(10):
+            await asyncio.sleep(0)
+        assert len([p for kind, p in outbound.events if kind == "provider_paused"]) == 1
+        assert "s3" not in dispatched
+
+        # Release Retry-After=24 -> provider_resumed emits ONCE, s1 attempt 2 and s3 pass.
+        clock.release_next_sleep()
+        result = await asyncio.wait_for(run_task, timeout=5.0)
+        await pool.close()
+
+        assert [r.status for r in result.receipts] == ["passed", "passed", "passed"]
+        assert [p for kind, p in outbound.events if kind == "provider_resumed"] == [
+            {"provider": "vapi"}
+        ]
+        failed_usage = [
+            record for record in usage_reporter.records if record["outcome"] == "failed"
+        ]
+        assert len(failed_usage) == 1
+        assert failed_usage[0]["failure_domain"] is FailureDomain.CONNECTIVITY
+
+    asyncio.run(run_scenario())
+
+
+def test_retell_connector_notifies_throttle_before_disconnect_and_deduplicates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """RetellWebCallConnector notifies PROVIDER_THROTTLED before self.disconnect(),
+    and _announce_provider_throttled deduplicates the already-notified exception."""
+    from fi.simulate.simulation.engines.livekit import (
+        PROVIDER_THROTTLED,
+        _announce_provider_throttled,
+    )
+
+    async def check_retell_early_notify() -> None:
+        order: list[str] = []
+        notified: list[tuple[str, int, int]] = []
+
+        async def on_throttled(
+            provider: str, status_code: int, retry_after_s: int
+        ) -> None:
+            order.append("notified")
+            notified.append((provider, status_code, retry_after_s))
+
+        class _FakeResponse:
+            status = 503
+            headers = {"Retry-After": "40"}
+
+            async def __aenter__(self) -> "_FakeResponse":
+                return self
+
+            async def __aexit__(self, *_args: Any) -> None:
+                return None
+
+        class _FakeSession:
+            closed = False
+
+            def post(self, *_args: Any, **_kwargs: Any) -> _FakeResponse:
+                return _FakeResponse()
+
+            async def close(self) -> None:
+                order.append("disconnected")
+                self.closed = True
+
+        monkeypatch.setattr(retell_bridge.aiohttp, "ClientSession", lambda **_kw: _FakeSession())
+        connector = RetellWebCallConnector(
+            ConnectorConfig(
+                api_key="retell-key",
+                assistant_id="agent_123",
+                api_url="https://api.retellai.com/v2/create-web-call",
+            )
+        )
+        token = PROVIDER_THROTTLED.set(on_throttled)
+        try:
+            with pytest.raises(RetellWebCallError) as exc_info:
+                await connector.connect()
+            # Notification fired BEFORE connector.disconnect()!
+            assert order == ["notified", "disconnected"]
+            assert notified == [("retell", 503, 40)]
+
+            # Later boundary (_announce_provider_throttled) deduplicates and does not notify twice.
+            outcome = _web_bridge_start_failure(exc_info.value, provider="retell")
+            await _announce_provider_throttled(outcome, exc=exc_info.value)
+            assert notified == [("retell", 503, 40)]
+        finally:
+            PROVIDER_THROTTLED.reset(token)
+
+    asyncio.run(check_retell_early_notify())

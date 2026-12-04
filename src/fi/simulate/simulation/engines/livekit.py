@@ -123,6 +123,7 @@ from fi.simulate.runtime import (
 )
 from fi.simulate.runtime.failures import (
     MAX_PROVIDER_RETRY_AFTER_SECONDS,
+    PROVIDER_THROTTLE_NOTIFIER,
     PROVIDER_THROTTLE_STATUS_CODES,
     parse_retry_after_seconds,
     resolve_provider_retry_after_seconds,
@@ -1653,8 +1654,12 @@ async def _announce_call(provider_call_id: str | None) -> None:
         )
 
 
-async def _announce_provider_throttled(outcome: "_CaseOutcome") -> None:
+async def _announce_provider_throttled(
+    outcome: "_CaseOutcome", *, exc: BaseException | None = None
+) -> None:
     """Tell the hosting harness immediately when a provider returned retryable 429/503."""
+    if exc is not None and getattr(exc, "_throttle_notified", False):
+        return
     on_throttled = PROVIDER_THROTTLED.get()
     if on_throttled is None or outcome.failure is None or not outcome.failure.retryable:
         return
@@ -2556,6 +2561,16 @@ class LiveKitEngine(BaseEngine):
                     test_case_id,
                 )
             if profile.uses_web_audio_bridge:
+                observed_throttle: list[tuple[str, int, int]] = []
+                parent_throttle = PROVIDER_THROTTLED.get()
+
+                async def _capture_bridge_throttle(
+                    provider: str, status_code: int, retry_after_s: int
+                ) -> None:
+                    observed_throttle.append((provider, status_code, retry_after_s))
+                    if parent_throttle is not None:
+                        await parent_throttle(provider, status_code, retry_after_s)
+
                 try:
                     connector = profile.build_connector(
                         provider_target,
@@ -2569,20 +2584,42 @@ class LiveKitEngine(BaseEngine):
                         identity=bridge_identity or "fagi-provider-bridge",
                         connector=connector,
                     )
-                    await asyncio.wait_for(
-                        audio_bridge.connect(), timeout=connect_timeout
-                    )
+                    throttle_token = PROVIDER_THROTTLED.set(_capture_bridge_throttle)
+                    try:
+                        await asyncio.wait_for(
+                            audio_bridge.connect(), timeout=connect_timeout
+                        )
+                    finally:
+                        PROVIDER_THROTTLED.reset(throttle_token)
                     provider_call_id = audio_bridge.call_id
                     bridge_task = asyncio.create_task(audio_bridge.run())
                     announce_task = _announce_in_background(provider_call_id)
                 except asyncio.TimeoutError:
-                    outcome = _failure_outcome(
-                        TestCaseStatus.TIMED_OUT,
-                        FailureStage.PREPARING,
-                        "web_bridge_start_timeout",
-                        "Provider web call creation exceeded its deadline",
-                        retryable=True,
-                    )
+                    if observed_throttle:
+                        throttled_provider, throttled_status, throttled_retry_after = (
+                            observed_throttle[-1]
+                        )
+                        outcome = _failure_outcome(
+                            TestCaseStatus.FAILED,
+                            FailureStage.PREPARING,
+                            "web_bridge_start_failed",
+                            "Failed to start the provider web bridge",
+                            retryable=True,
+                            details={
+                                "operation": "web_bridge_start",
+                                "provider": throttled_provider,
+                                "http_status": throttled_status,
+                                "retry_after_s": throttled_retry_after,
+                            },
+                        )
+                    else:
+                        outcome = _failure_outcome(
+                            TestCaseStatus.TIMED_OUT,
+                            FailureStage.PREPARING,
+                            "web_bridge_start_timeout",
+                            "Provider web call creation exceeded its deadline",
+                            retryable=True,
+                        )
                     raise _PreparationFailed
                 except Exception as exc:
                     logger.warning(
@@ -2597,7 +2634,8 @@ class LiveKitEngine(BaseEngine):
                     outcome = _web_bridge_start_failure(
                         exc, provider=profile.bridge_provider
                     )
-                    await _announce_provider_throttled(outcome)
+                    if not observed_throttle:
+                        await _announce_provider_throttled(outcome, exc=exc)
                     raise _PreparationFailed
             if profile.places_outbound_call and api_client is not None:
                 try:
@@ -2739,7 +2777,7 @@ class LiveKitEngine(BaseEngine):
                         retryable=originator_retryable,
                         details=originator_details,
                     )
-                    await _announce_provider_throttled(outcome)
+                    await _announce_provider_throttled(outcome, exc=exc)
                     raise _PreparationFailed
             if (
                 _dispatch_ack_enabled()
@@ -4128,9 +4166,7 @@ CALL_CONNECTED: contextvars.ContextVar[Callable[[str], Awaitable[None]] | None] 
     contextvars.ContextVar("livekit_call_connected", default=None)
 )
 
-PROVIDER_THROTTLED: contextvars.ContextVar[
-    Callable[[str, int, int], Awaitable[None]] | None
-] = contextvars.ContextVar("livekit_provider_throttled", default=None)
+PROVIDER_THROTTLED = PROVIDER_THROTTLE_NOTIFIER
 
 
 # After a person's Stop the call is sealed with what it has: teardown gets this much in all, so the transcript and the

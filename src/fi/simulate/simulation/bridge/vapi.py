@@ -9,6 +9,7 @@ import aiohttp
 
 from fi.simulate.agent.definition import VapiTargetConfig
 from fi.simulate.runtime.failures import (
+    notify_provider_throttle,
     parse_retry_after_seconds,
     resolve_provider_retry_after_seconds,
 )
@@ -124,13 +125,20 @@ class VapiWebSocketConnector(ProviderConnector):
                 json=payload,
             ) as response:
                 if response.status != 201:
-                    raise VapiWebSocketError(
+                    err = VapiWebSocketError(
                         "vapi_websocket_call_create_failed",
                         response.status,
                         retry_after_s=parse_retry_after_seconds(
                             getattr(response, "headers", None)
                         ),
                     )
+                    if err.retryable:
+                        err._throttle_notified = await notify_provider_throttle(
+                            provider=err.provider,
+                            status=err.status,
+                            retry_after_s=err.retry_after_s,
+                        )
+                    raise err
                 payload = await response.json()
             call_id = payload.get("id") if isinstance(payload, dict) else None
             transport = payload.get("transport") if isinstance(payload, dict) else None
@@ -149,13 +157,20 @@ class VapiWebSocketConnector(ProviderConnector):
             try:
                 self._ws = await self._session.ws_connect(websocket_url)
             except aiohttp.WSServerHandshakeError as exc:
-                raise VapiWebSocketError(
+                err = VapiWebSocketError(
                     "vapi_websocket_handshake_failed",
                     exc.status,
                     retry_after_s=parse_retry_after_seconds(
                         getattr(exc, "headers", None)
                     ),
-                ) from exc
+                )
+                if err.retryable:
+                    err._throttle_notified = await notify_provider_throttle(
+                        provider=err.provider,
+                        status=err.status,
+                        retry_after_s=err.retry_after_s,
+                    )
+                raise err from exc
             self._connected = True
             logger.info("vapi_websocket_connected", extra={"call_id": call_id})
         except Exception:

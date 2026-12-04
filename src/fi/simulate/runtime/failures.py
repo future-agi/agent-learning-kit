@@ -1,17 +1,26 @@
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
+import contextvars
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from enum import Enum
+import logging
 import math
 from typing import Any
 
 from pydantic import BaseModel, Field, JsonValue
 
+logger = logging.getLogger(__name__)
+
 PROVIDER_THROTTLE_STATUS_CODES: frozenset[int] = frozenset({429, 503})
 DEFAULT_PROVIDER_RETRY_AFTER_SECONDS = 5
 MAX_PROVIDER_RETRY_AFTER_SECONDS = 3600
+
+ProviderThrottleNotifier = Callable[[str, int, int], Awaitable[None]]
+PROVIDER_THROTTLE_NOTIFIER: contextvars.ContextVar[
+    ProviderThrottleNotifier | None
+] = contextvars.ContextVar("fi_provider_throttle_notifier", default=None)
 
 
 def parse_retry_after_seconds(
@@ -73,6 +82,32 @@ def resolve_provider_retry_after_seconds(
     if status in PROVIDER_THROTTLE_STATUS_CODES:
         return max(0, min(int(default_seconds), max_seconds))
     return None
+
+
+async def notify_provider_throttle(
+    *,
+    provider: str,
+    status: int | None,
+    retry_after_s: int | None = None,
+) -> bool:
+    """Signal the active throttle callback immediately on 429/503, before cleanup."""
+    if isinstance(status, bool) or status not in PROVIDER_THROTTLE_STATUS_CODES:
+        return False
+    resolved_retry_after = resolve_provider_retry_after_seconds(
+        status=status,
+        retry_after_s=retry_after_s,
+    )
+    if resolved_retry_after is None:
+        return False
+    callback = PROVIDER_THROTTLE_NOTIFIER.get()
+    if callback is None:
+        return False
+    try:
+        await callback(provider.strip().lower(), status, resolved_retry_after)
+        return True
+    except Exception:  # noqa: BLE001 - notification must never mask provider error
+        logger.warning("provider throttle notification failed", exc_info=True)
+        return False
 
 
 class FailureStage(str, Enum):
