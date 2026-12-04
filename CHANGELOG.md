@@ -4,6 +4,17 @@ All notable release changes for Agent Learning Kit are tracked here.
 
 ## Unreleased
 
+- Hosted outbound event reporting now implements vocabulary v1.4 (up from v1.3), adding six best-effort live-view
+  event types (`heartbeat`, `scenario_turn`, `scenario_grading`, `provider_paused`, `provider_resumed`, and
+  `call_monitor`), decoupled 5 s heartbeats and <= 2 s periodic event flushes, and `call_connected` emission across
+  `phone` and `livekit` call paths in addition to Vapi and Retell web calls. Provider `429`/`503` throttling now
+  honours `Retry-After` by pausing queued calls and records unrecoverable throttling under the new unbilled
+  `provider_rate_limited` failure code (`connectivity` domain). Against older (v1.3 / pre-G2) platforms that reject
+  unknown v1.4 events via HTTP `400`/`422` or per-event HTTP `200` rejections, `EventsClient` drops only the
+  unsupported v1.4 records and advances spool watermarks cleanly so v1.3 events, terminal delivery, and result
+  receipts complete normally. `call_monitor.listen_url` capability URLs stay strictly in the in-memory ephemeral
+  spool (never written to disk) and are stripped from logs and rejected-event diagnostic artifacts (see
+  `docs/reference/hosted-outbound-channels.md`).
 - Each trial now reads only its own tool calls from the agent's tool-call trace, also when per-user isolation keeps
   the harness from removing that trace between trials. Before, every trial after the first in a world read the
   earlier trials' calls too, counted them against its own door rows, and was graded unmeasured.

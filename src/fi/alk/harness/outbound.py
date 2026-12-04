@@ -2922,6 +2922,38 @@ def _is_call_monitor_record(record: SpooledRecord) -> bool:
     )
 
 
+def _extract_call_monitor_urls(records: Collection[SpooledRecord]) -> tuple[str, ...]:
+    extracted: list[str] = []
+    for record in records:
+        _, record_secrets = sanitize_rejected_event_record(record.body)
+        for secret in record_secrets:
+            if secret not in extracted:
+                extracted.append(secret)
+    return tuple(extracted)
+
+
+def _scrub_capability_urls(value: str, secrets: tuple[str, ...]) -> str:
+    cleaned = value
+    for secret in secrets:
+        cleaned = cleaned.replace(secret, "[REDACTED]")
+    return cleaned
+
+
+def _scrub_channel_error(
+    error: ChannelError, secrets: tuple[str, ...]
+) -> ChannelError:
+    if not secrets:
+        return error
+    return ChannelError(
+        outcome=error.outcome,
+        domain=error.domain,
+        code=_scrub_capability_urls(error.code, secrets),
+        message=_scrub_capability_urls(error.message, secrets),
+        retry_after_seconds=error.retry_after_seconds,
+        status_code=error.status_code,
+    )
+
+
 class EventsClient:
     """Delivers `OutboundSpool`-backed Channel 1 events to `endpoints.events`. One `flush()` call
     sends one batch (<= `EVENTS_MAX_BATCH` events, <= `EVENTS_MAX_BATCH_BYTES`) of everything
@@ -2999,6 +3031,7 @@ class EventsClient:
         error: ChannelError | None = None
         dropped_v14_records: list[SpooledRecord] = []
         dropped_v14_rejected: list[dict[str, Any]] = []
+        batch_capability_urls = _extract_call_monitor_urls(batch)
         while True:
             body_bytes = _encode_events_batch(batch)
             headers = {
@@ -3032,8 +3065,15 @@ class EventsClient:
             except (HostedFencedError, HostedChannelFailedError) as exc:
                 if isinstance(exc, HostedFencedError):
                     self._spool.clear_ephemeral()
-                self._channel_state.latch(exc)
-                raise
+                sanitized_exc = (
+                    type(exc)(_scrub_channel_error(exc.error, batch_capability_urls))
+                    if batch_capability_urls
+                    else exc
+                )
+                self._channel_state.latch(sanitized_exc)
+                if sanitized_exc is exc:
+                    raise
+                raise sanitized_exc from None
             # N7: a 413 on the events channel -- reactively halve the batch and try again rather
             # than returning a permanent, non-progressing error for the whole thing. Stops once a
             # single event alone still 413s (defensive; should not happen under EVENT_PAYLOAD_MAX_BYTES).
@@ -3073,8 +3113,12 @@ class EventsClient:
                             {
                                 "event_id": decoded_event_id if isinstance(decoded_event_id, str) else "",
                                 "sequence": record.sequence,
-                                "code": error.code,
-                                "message": error.message,
+                                "code": _scrub_capability_urls(
+                                    error.code, batch_capability_urls
+                                ),
+                                "message": _scrub_capability_urls(
+                                    error.message, batch_capability_urls
+                                ),
                             }
                         )
                     else:
@@ -3092,7 +3136,7 @@ class EventsClient:
                         "events flush: HTTP %s (%s) on batch with unsupported best-effort "
                         "event(s) %s -- dropping those records and retrying %d remaining",
                         error.status_code,
-                        error.code,
+                        _scrub_capability_urls(error.code, batch_capability_urls),
                         [record.sequence for record in v14_records],
                         len(remaining_records),
                     )
@@ -3119,6 +3163,8 @@ class EventsClient:
             break
 
         if error is not None or response is None:
+            if error is not None and batch_capability_urls:
+                error = _scrub_channel_error(error, batch_capability_urls)
             return EventsFlushResult(
                 delivered_count=0,
                 acked_through_sequence=None,
@@ -3187,7 +3233,17 @@ class EventsClient:
                 and not isinstance(sequence, bool)
                 and sequence in batch_sequences
             ):
-                valid_rejected.append(entry)
+                if batch_capability_urls:
+                    sanitized_entry = dict(entry)
+                    for field_name in ("code", "message"):
+                        field_value = sanitized_entry.get(field_name)
+                        if isinstance(field_value, str):
+                            sanitized_entry[field_name] = _scrub_capability_urls(
+                                field_value, batch_capability_urls
+                            )
+                    valid_rejected.append(sanitized_entry)
+                else:
+                    valid_rejected.append(entry)
             else:
                 logger.warning(
                     "events flush: rejected entry names sequence=%r, which was not sent in this "
