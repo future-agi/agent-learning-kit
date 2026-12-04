@@ -64,6 +64,10 @@ class BaseInstrumentor(ABC):
         """Prompt text as the content policy allows it, or None to omit it."""
         return content_policy.apply(text, "prompt", getattr(self, "_capture_prompts", None))
 
+    def _captures_prompts(self) -> bool:
+        """Check before formatting a prompt, so nothing is built or consumed when it is not captured."""
+        return content_policy.captures("prompt", getattr(self, "_capture_prompts", None))
+
     def _completion_value(self, text: Any) -> Optional[str]:
         """Completion text as the content policy allows it, or None to omit it."""
         return content_policy.apply(text, "completion", getattr(self, "_capture_completions", None))

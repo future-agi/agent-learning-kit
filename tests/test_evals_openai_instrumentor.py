@@ -243,7 +243,8 @@ def test_setup_tracing_publishes_the_production_policy(publish_policy, monkeypat
     config.cost.enabled = False
     setup_tracing(config)
     try:
-        assert get_content_policy() is config.content
+        assert get_content_policy() == config.content
+        assert get_content_policy() is not config.content
         instrumentor = OpenAIInstrumentor()
         exporter = _export_to_memory(instrumentor)
         _run_chat(
@@ -421,3 +422,335 @@ def test_stream_finalize_redacts_the_completion(publish_policy, provider, is_asy
 
     assert received == items
     assert _only_span(exporter)[COMPLETION_ATTR] == "write to [REDACTED] or [REDACTED]"
+
+
+def _anthropic_reply():
+    return SimpleNamespace(model="m", id="msg_1", usage=None, stop_reason="end_turn", content=[])
+
+
+GUARDED = f"call {PHONE} or mail {EMAIL}"
+
+
+@pytest.mark.parametrize(
+    "content,rail,expected",
+    [
+        ("production", "input", "call [REDACTED] or mail [REDACTED]"),
+        ("production", "output", "call [REDACTED] or mail [REDACTED]"),
+        ("production", "retrieval", "call [REDACTED] or mail [REDACTED]"),
+        (ContentConfig(capture_prompts=False), "input", None),
+        (ContentConfig(capture_prompts=False), "retrieval", None),
+        (ContentConfig(capture_completions=False), "output", None),
+    ],
+    ids=["prod-input", "prod-output", "prod-retrieval", "no-prompts-input",
+         "no-prompts-retrieval", "no-completions-output"],
+)
+def test_guardrail_spans_follow_the_policy(publish_policy, monkeypatch, content, rail, expected):
+    guardrails_base = pytest.importorskip("fi.evals.guardrails.base")
+    from opentelemetry import trace
+
+    from fi.evals.guardrails.config import RailType
+    from fi.evals.otel import enrichment
+
+    if content == "production":
+        content = TraceConfig.production(service_name="svc", otlp_endpoint="localhost:4317").content
+    publish_policy(content)
+    monkeypatch.setattr(enrichment, "_auto_enrichment_enabled", True)
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    monkeypatch.setattr(trace, "get_tracer", provider.get_tracer)
+
+    @guardrails_base._trace_guardrail
+    def screen(_self, content, rail_type, **kwargs):
+        return SimpleNamespace(passed=True, blocked_categories=[], total_latency_ms=1.0)
+
+    screen(None, GUARDED, RailType(rail))
+
+    (span,) = exporter.get_finished_spans()
+    assert span.name == f"guardrail.screen_{rail}"
+    assert span.attributes.get("gen_ai.input.messages") == expected
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {"pii_types": ["credit_card"]},
+        {"redact_patterns": ["("]},
+        {"redact_patterns": [123]},
+        {"redact_patterns": [rb"acct-\d{6}"]},
+        {"redact_patterns": ACCOUNT_PATTERN},
+        {"pii_types": "email"},
+        {"pii_types": b"email"},
+        {"max_content_length": 0},
+        {"max_content_length": -1},
+        {"max_content_length": True},
+    ],
+    ids=["pii-type", "bad-regex", "int-pattern", "bytes-pattern", "bare-string",
+         "bare-string-pii", "bytes-pii", "length-0", "length-negative", "length-bool"],
+)
+def test_content_config_refuses_unsafe_settings(settings):
+    with pytest.raises(ValueError):
+        ContentConfig(**settings)
+
+
+def test_setup_tracing_refuses_content_changed_after_construction(publish_policy, monkeypatch):
+    from opentelemetry import trace
+
+    from fi.evals.otel.tracer import setup_tracing
+
+    monkeypatch.setattr(trace, "set_tracer_provider", lambda provider: None)
+    config = TraceConfig.production(service_name="svc", otlp_endpoint="localhost:4317")
+    config.exporters = []
+    config.processors = []
+    config.evaluation.enabled = False
+    config.cost.enabled = False
+    config.content.redact_patterns = [rb"acct-\d{6}"]
+    with pytest.raises(ValueError):
+        setup_tracing(config)
+    assert get_content_policy() is None
+
+
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+def test_failing_redaction_drops_the_content_not_the_call(publish_policy, is_async):
+    content = ContentConfig(redact_patterns=[ACCOUNT_PATTERN])
+    content.redact_patterns = [rb"acct-\d{6}"]  # changed after validation
+    publish_policy(content)
+    instrumentor = OpenAIInstrumentor()
+    exporter = _export_to_memory(instrumentor)
+    _run_chat(instrumentor, [{"role": "user", "content": f"about {ACCOUNT}"}], f"done {ACCOUNT}", is_async)
+
+    attrs = _only_span(exporter)
+    assert PROMPT not in attrs and COMPLETION_ATTR not in attrs
+    assert attrs["gen_ai.request.model"] == "stub-model"
+
+
+def test_list_content_is_redacted_as_its_text(publish_policy):
+    # In a repr the newline is a backslash and an "n", which the pattern does not match.
+    publish_policy(ContentConfig(redact_pii=True, redact_patterns=[r"secret:\s+\w+"]))
+    parts = [
+        {"type": "text", "text": "hello"},
+        {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}},
+        {"type": "text", "text": "secret:\nabc"},
+    ]
+    instrumentor = OpenAIInstrumentor()
+    exporter = _export_to_memory(instrumentor)
+    _run_chat(instrumentor, [{"role": "user", "content": parts}], "ok")
+    assert _only_span(exporter)[PROMPT] == "[user]: hello\n[REDACTED]"
+
+    instrumentor = AnthropicInstrumentor()
+    exporter = _export_to_memory(instrumentor)
+    instrumentor._wrap_messages_create(lambda _self, **kwargs: _anthropic_reply(), is_async=False)(
+        None,
+        model="m",
+        system=[{"type": "text", "text": "secret:\tabc"}, {"type": "text", "text": f"ssn {SSN}"}],
+        messages=[{"role": "user", "content": parts}],
+    )
+    assert _only_span(exporter)[PROMPT] == (
+        "[system]: [REDACTED]\nssn [REDACTED]\n[user]: hello\n[REDACTED]"
+    )
+
+
+@pytest.mark.parametrize("capture", [False, True], ids=["capture-off", "capture-on"])
+@pytest.mark.parametrize("provider", ["openai", "anthropic"])
+def test_generator_messages_still_reach_the_client(publish_policy, provider, capture):
+    publish_policy(ContentConfig(capture_prompts=capture))
+    messages = [{"role": "user", "content": "hi"}]
+    sent = []
+
+    def create(_self, **kwargs):
+        sent.extend(kwargs["messages"])
+        return _chat_response("hello") if provider == "openai" else _anthropic_reply()
+
+    if provider == "openai":
+        instrumentor = OpenAIInstrumentor()
+        wrapped = instrumentor._wrap_chat_create(create, is_async=False)
+    else:
+        instrumentor = AnthropicInstrumentor()
+        wrapped = instrumentor._wrap_messages_create(create, is_async=False)
+    exporter = _export_to_memory(instrumentor)
+    wrapped(None, model="m", messages=(message for message in messages))
+
+    assert sent == messages
+    assert _only_span(exporter).get(PROMPT) == ("[user]: hi" if capture else None)
+
+
+@pytest.mark.parametrize("limit", [20, 5000])
+def test_patterns_see_a_bounded_window_of_long_content(publish_policy, monkeypatch, limit):
+    from fi.evals.otel import content_policy
+
+    publish_policy(ContentConfig(redact_patterns=[ACCOUNT_PATTERN], max_content_length=limit))
+    policy, (pattern,) = content_policy._state
+    seen = []
+
+    class _Spy:
+        def sub(self, repl, text):
+            seen.append(len(text))
+            return pattern.sub(repl, text)
+
+    monkeypatch.setattr(content_policy, "_state", (policy, [_Spy()]))
+    instrumentor = OpenAIInstrumentor()
+    exporter = _export_to_memory(instrumentor)
+    _run_chat(instrumentor, [{"role": "user", "content": f"{ACCOUNT} {'x' * 100_000}"}], "ok")
+
+    # The margin is 1024 characters, or the limit when that is larger.
+    assert _only_span(exporter)[PROMPT] == f"[user]: [REDACTED] {'x' * 100_000}"[:limit]
+    assert seen and max(seen) == limit + max(content_policy._MARGIN, limit)
+
+
+def test_a_match_cut_at_the_pattern_window_is_not_exported(publish_policy):
+    # The y-run collapses to [REDACTED], which would pull the cut "acct-1" inside the limit.
+    publish_policy(ContentConfig(redact_patterns=[r"y{100,}", ACCOUNT_PATTERN], max_content_length=100))
+    instrumentor = OpenAIInstrumentor()
+    exporter = _export_to_memory(instrumentor)
+    _run_chat(instrumentor, [{"role": "user", "content": f"{'y' * 1110}{ACCOUNT}{'z' * 5000}"}], "ok")
+
+    attrs = _only_span(exporter)
+    assert PROMPT not in attrs
+    assert attrs[COMPLETION_ATTR] == "ok"
+
+
+def test_evaluation_explanation_follows_the_completion_policy(publish_policy, monkeypatch):
+    from fi.evals.otel import enrichment
+
+    monkeypatch.setattr(enrichment, "_auto_enrichment_enabled", True)
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    tracer = provider.get_tracer("test")
+    for content in (ContentConfig(redact_pii=True), ContentConfig(capture_completions=False)):
+        publish_policy(content)
+        span = tracer.start_span("eval")
+        assert enrichment.enrich_span_with_evaluation(
+            "relevance", 0.5, reason=f"quotes {EMAIL}", span=span
+        )
+        span.end()
+
+    redacted, omitted = exporter.get_finished_spans()
+    assert redacted.attributes["gen_ai.evaluation.explanation"] == "quotes [REDACTED]"
+    assert "gen_ai.evaluation.explanation" not in omitted.attributes
+
+
+def test_one_shot_pattern_and_pii_iterables_are_kept_and_redact(publish_policy):
+    content = ContentConfig(
+        redact_pii=True,
+        redact_patterns=(pattern for pattern in [ACCOUNT_PATTERN]),
+        pii_types=(pii for pii in ["email"]),
+    )
+    content.validate()  # setup_tracing checks again; the first check must not use them up
+    assert content.redact_patterns == [ACCOUNT_PATTERN] and content.pii_types == ["email"]
+    publish_policy(content)
+    instrumentor = OpenAIInstrumentor()
+    exporter = _export_to_memory(instrumentor)
+    _run_chat(instrumentor, [{"role": "user", "content": f"{ACCOUNT} {EMAIL}"}], f"{EMAIL} {PHONE}")
+
+    attrs = _only_span(exporter)
+    assert attrs[PROMPT] == "[user]: [REDACTED] [REDACTED]"
+    assert attrs[COMPLETION_ATTR] == f"[REDACTED] {PHONE}"
+
+
+def test_setup_tracing_keeps_a_snapshot_of_the_content_settings(publish_policy, monkeypatch):
+    from opentelemetry import trace
+
+    from fi.evals.otel.tracer import setup_tracing, shutdown_tracing
+
+    monkeypatch.setattr(trace, "set_tracer_provider", lambda provider: None)
+    config = TraceConfig.production(service_name="svc", otlp_endpoint="localhost:4317")
+    config.content = ContentConfig(redact_patterns=[ACCOUNT_PATTERN], max_content_length=30)
+    config.exporters = []
+    config.processors = []
+    config.evaluation.enabled = False
+    config.cost.enabled = False
+    setup_tracing(config)
+    try:
+        config.content.max_content_length = -1
+        config.content.capture_prompts = False
+        config.content.capture_completions = False
+        config.content.redact_patterns.clear()
+        instrumentor = OpenAIInstrumentor()
+        exporter = _export_to_memory(instrumentor)
+        _run_chat(
+            instrumentor,
+            [{"role": "user", "content": f"about {ACCOUNT} {'x' * 50}"}],
+            f"done {ACCOUNT}",
+        )
+        attrs = _only_span(exporter)
+        assert attrs[PROMPT] == f"[user]: about [REDACTED] {'x' * 50}"[:30]
+        assert attrs[COMPLETION_ATTR] == "done [REDACTED]"
+    finally:
+        shutdown_tracing()
+
+
+@pytest.mark.parametrize("limit", [0, -1, True, "10"], ids=["zero", "negative", "bool", "str"])
+def test_content_is_omitted_when_the_limit_is_not_a_positive_int(publish_policy, limit):
+    content = ContentConfig()
+    content.max_content_length = limit  # changed after validation
+    publish_policy(content)
+    instrumentor = OpenAIInstrumentor()
+    exporter = _export_to_memory(instrumentor)
+    _run_chat(instrumentor, [{"role": "user", "content": "hi"}], "hello")
+
+    attrs = _only_span(exporter)
+    assert PROMPT not in attrs and COMPLETION_ATTR not in attrs
+    assert attrs["gen_ai.request.model"] == "stub-model"
+
+
+def test_llm_processor_omits_content_when_redaction_fails_or_leaves_nothing(caplog):
+    import logging
+    import re
+
+    from fi.evals.otel.processors.llm import LLMSpanProcessor
+
+    processor = LLMSpanProcessor(redact_patterns=[r"y{100,}"], max_content_length=100)
+    # The completion's window is all y-run, so only the truncation suffix would be left.
+    attrs = processor._extract_llm_attributes(
+        {"llm.prompt": f"see {'y' * 200}", "llm.completion": f"{'y' * 2000}{'z' * 5000}"}
+    )
+    assert attrs["gen_ai.input.messages"] == "see [REDACTED]"
+    assert "gen_ai.output.messages" not in attrs
+
+    failing = LLMSpanProcessor()
+    failing._compiled_patterns = [re.compile(rb"acct-\d{6}")]
+    with caplog.at_level(logging.WARNING, logger="fi.evals.otel.processors.llm"):
+        attrs = failing._extract_llm_attributes(
+            {"llm.prompt": f"about {ACCOUNT}", "llm.completion": f"done {ACCOUNT}"}
+        )
+    assert "gen_ai.input.messages" not in attrs and "gen_ai.output.messages" not in attrs
+    assert "TypeError" in caplog.text and ACCOUNT not in caplog.text
+
+
+@pytest.mark.parametrize("provider", ["openai", "anthropic"])
+def test_object_messages_are_redacted_as_their_text(publish_policy, provider):
+    # In str(message) the newline is a backslash and an "n", which the pattern does not match.
+    publish_policy(ContentConfig(redact_patterns=[r"secret:\s+\w+"]))
+    message = SimpleNamespace(role="user", content="secret:\nabc")
+    if provider == "openai":
+        instrumentor = OpenAIInstrumentor()
+        exporter = _export_to_memory(instrumentor)
+        _run_chat(instrumentor, [message], "ok")
+    else:
+        instrumentor = AnthropicInstrumentor()
+        exporter = _export_to_memory(instrumentor)
+        instrumentor._wrap_messages_create(lambda _self, **kwargs: _anthropic_reply(), is_async=False)(
+            None, model="m", messages=[message]
+        )
+
+    assert _only_span(exporter)[PROMPT] == "[user]: [REDACTED]"
+
+
+def test_evaluation_attributes_follow_the_completion_policy(publish_policy):
+    from fi.evals.otel.conventions import create_evaluation_attributes
+
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    tracer = provider.get_tracer("test")
+    for content in (ContentConfig(redact_pii=True), ContentConfig(capture_completions=False)):
+        publish_policy(content)
+        span = tracer.start_span("eval")
+        span.set_attributes(create_evaluation_attributes("relevance", 0.5, reason=f"quotes {EMAIL}"))
+        span.end()
+
+    redacted, omitted = exporter.get_finished_spans()
+    assert redacted.attributes["gen_ai.evaluation.explanation"] == "quotes [REDACTED]"
+    assert "gen_ai.evaluation.explanation" not in omitted.attributes
+    assert omitted.attributes["gen_ai.evaluation.score.value"] == 0.5

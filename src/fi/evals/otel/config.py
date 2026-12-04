@@ -89,7 +89,11 @@ class CostConfig:
 class ContentConfig:
     """Content capture for prompt/completion attributes on exported spans.
 
-    setup_tracing publishes it to the instrumentors; redaction runs before truncation.
+    setup_tracing publishes a snapshot of it to the instrumentors, so later changes
+    need another setup_tracing call. Redaction runs before truncation. Patterns see
+    at most max_content_length plus a margin of max(1024, max_content_length)
+    characters, so a very long multi-line secret needs a pattern that matches its
+    opening marker.
     """
 
     capture_prompts: bool = True
@@ -102,15 +106,29 @@ class ContentConfig:
     pii_types: List[str] = field(default_factory=lambda: ["email", "phone", "ssn"])
 
     def __post_init__(self):
+        self.validate()
+
+    def validate(self) -> None:
+        """Raise ValueError for settings that would leave content unredacted or break calls."""
+        if isinstance(self.pii_types, (str, bytes)):
+            raise ValueError("pii_types must be a list of strings")
+        if isinstance(self.redact_patterns, (str, bytes)):
+            raise ValueError("redact_patterns must be a list of strings")
+        # Kept as lists, so a one-shot iterable is not used up by this check.
+        self.pii_types = list(self.pii_types)
+        self.redact_patterns = list(self.redact_patterns or [])
         unknown = sorted(set(self.pii_types) - set(PII_PATTERNS))
         if unknown:
             raise ValueError(f"Unsupported pii_types {unknown}; supported: {sorted(PII_PATTERNS)}")
-        if not isinstance(self.max_content_length, int) or self.max_content_length <= 0:
+        length = self.max_content_length
+        if not isinstance(length, int) or isinstance(length, bool) or length <= 0:
             raise ValueError("max_content_length must be a positive integer")
-        for pattern in self.redact_patterns or []:
+        for pattern in self.redact_patterns:
+            if not isinstance(pattern, str):
+                raise ValueError(f"Redact patterns must be str, got {type(pattern).__name__}")
             try:
                 re.compile(pattern)
-            except (re.error, TypeError) as e:
+            except re.error as e:
                 # A pattern that cannot compile would leave its content unredacted.
                 raise ValueError(f"Invalid redact pattern: {e}") from None
 

@@ -10,6 +10,7 @@ import functools
 import logging
 
 from .base import BaseInstrumentor
+from ..content_policy import message_text
 from ..processors import OTEL_AVAILABLE
 from ..conventions import (
     GenAIAttributes,
@@ -175,8 +176,12 @@ class AnthropicInstrumentor(BaseInstrumentor):
         if max_tokens is not None:
             attributes[GenAIAttributes.REQUEST_MAX_TOKENS] = max_tokens
 
-        # Capture prompt
-        prompt_text = self._prompt_value(self._format_messages(messages, system))
+        # Capture prompt; a one-shot iterable is materialised so the client still gets every message
+        prompt_text = None
+        if self._captures_prompts():
+            if messages and not isinstance(messages, (list, tuple)):
+                messages = kwargs["messages"] = list(messages)
+            prompt_text = self._prompt_value(self._format_messages(messages or [], system))
         if prompt_text:
             attributes[GenAIAttributes.prompt_content(0)] = prompt_text
 
@@ -328,26 +333,19 @@ class AnthropicInstrumentor(BaseInstrumentor):
         """Format messages list as string."""
         parts = []
 
-        # Add system prompt if present
+        # Add system prompt if present; it can be a list of text blocks
         if system:
-            parts.append(f"[system]: {system}")
+            parts.append(f"[system]: {message_text(system)}")
 
         for msg in messages:
+            # Content can be string or list of content blocks
             if isinstance(msg, dict):
                 role = msg.get("role", "unknown")
-                content = msg.get("content", "")
-                # Content can be string or list of content blocks
-                if isinstance(content, list):
-                    text_parts = []
-                    for block in content:
-                        if isinstance(block, dict) and block.get("type") == "text":
-                            text_parts.append(block.get("text", ""))
-                        elif isinstance(block, str):
-                            text_parts.append(block)
-                    content = "\n".join(text_parts)
-                parts.append(f"[{role}]: {content}")
+                content = message_text(msg.get("content", ""))
             else:
-                parts.append(str(msg))
+                role = getattr(msg, "role", "unknown")
+                content = message_text(getattr(msg, "content", ""))
+            parts.append(f"[{role}]: {content}")
 
         return "\n".join(parts)
 

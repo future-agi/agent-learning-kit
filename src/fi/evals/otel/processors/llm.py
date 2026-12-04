@@ -441,11 +441,19 @@ class LLMSpanProcessor(BaseSpanProcessor):
         content = str(content)
         return self._process_content(content)
 
-    def _process_content(self, content: str) -> str:
-        """Process content: redact, then truncate."""
-        return redact_and_truncate(
-            content, self._compiled_patterns, self._max_content_length, "... [truncated]"
-        )
+    def _process_content(self, content: str) -> Optional[str]:
+        """Process content: redact, then truncate; None if redaction fails or leaves nothing."""
+        suffix = "... [truncated]"
+        try:
+            text = redact_and_truncate(
+                content, self._compiled_patterns, self._max_content_length, suffix
+            )
+        except Exception as e:
+            logger.warning(f"Content redaction failed, content omitted: {type(e).__name__}")
+            return None
+        if not text or text == suffix:
+            return None
+        return text
 
 
 __all__ = ["LLMSpanProcessor"]

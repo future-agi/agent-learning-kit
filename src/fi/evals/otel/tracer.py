@@ -92,6 +92,7 @@ def setup_tracing(
                 endpoint=otlp_endpoint,
             )]
 
+    config.content.validate()  # also catches changes made after construction
     set_content_policy(config.content)  # instrumentors read it at call time
 
     if not config.enabled:

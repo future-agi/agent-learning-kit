@@ -10,6 +10,7 @@ import functools
 import logging
 
 from .base import BaseInstrumentor
+from ..content_policy import message_text
 from ..processors import OTEL_AVAILABLE
 from ..conventions import (
     GenAIAttributes,
@@ -230,8 +231,12 @@ class OpenAIInstrumentor(BaseInstrumentor):
         if max_tokens is not None:
             attributes[GenAIAttributes.REQUEST_MAX_TOKENS] = max_tokens
 
-        # Capture prompt
-        prompt_text = self._prompt_value(self._format_messages(messages)) if messages else None
+        # Capture prompt; a one-shot iterable is materialised so the client still gets every message
+        prompt_text = None
+        if messages and self._captures_prompts():
+            if not isinstance(messages, (list, tuple)):
+                messages = kwargs["messages"] = list(messages)
+            prompt_text = self._prompt_value(self._format_messages(messages))
         if prompt_text:
             attributes[GenAIAttributes.prompt_content(0)] = prompt_text
 
@@ -382,10 +387,11 @@ class OpenAIInstrumentor(BaseInstrumentor):
         for msg in messages:
             if isinstance(msg, dict):
                 role = msg.get("role", "unknown")
-                content = msg.get("content", "")
-                parts.append(f"[{role}]: {content}")
+                content = message_text(msg.get("content", ""))
             else:
-                parts.append(str(msg))
+                role = getattr(msg, "role", "unknown")
+                content = message_text(getattr(msg, "content", ""))
+            parts.append(f"[{role}]: {content}")
         return "\n".join(parts)
 
     def _wrap_stream_response(self, stream: Any, span: Any):
