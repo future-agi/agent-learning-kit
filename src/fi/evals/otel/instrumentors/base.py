@@ -10,6 +10,7 @@ from typing import Any, Callable, Dict, List, Optional, Set
 import functools
 import logging
 
+from .. import content_policy
 from ..processors import OTEL_AVAILABLE
 from ..conventions import GenAIAttributes, normalize_system_name
 
@@ -55,6 +56,17 @@ class BaseInstrumentor(ABC):
         self._instrumented = False
         self._original_methods: Dict[str, Callable] = {}
         self._tracer: Optional[Any] = None
+        # None follows the content policy published by setup_tracing.
+        self._capture_prompts: Optional[bool] = None
+        self._capture_completions: Optional[bool] = None
+
+    def _prompt_value(self, text: Any) -> Optional[str]:
+        """Prompt text as the content policy allows it, or None to omit it."""
+        return content_policy.apply(text, "prompt", getattr(self, "_capture_prompts", None))
+
+    def _completion_value(self, text: Any) -> Optional[str]:
+        """Completion text as the content policy allows it, or None to omit it."""
+        return content_policy.apply(text, "completion", getattr(self, "_capture_completions", None))
 
     @property
     def is_instrumented(self) -> bool:
@@ -147,9 +159,9 @@ class BaseInstrumentor(ABC):
             # Extract input if possible
             if extract_input:
                 try:
-                    input_text = extract_input(args, kwargs)
+                    input_text = instrumentor._prompt_value(extract_input(args, kwargs))
                     if input_text:
-                        attributes[GenAIAttributes.prompt_content(0)] = input_text[:10000]
+                        attributes[GenAIAttributes.prompt_content(0)] = input_text
                 except Exception as e:
                     logger.debug(f"Failed to extract input: {e}")
 
@@ -161,11 +173,11 @@ class BaseInstrumentor(ABC):
                     # Extract response data
                     if extract_output:
                         try:
-                            output = extract_output(result)
+                            output = instrumentor._completion_value(extract_output(result))
                             if output:
                                 span.set_attribute(
                                     GenAIAttributes.completion_content(0),
-                                    output[:10000]
+                                    output
                                 )
                         except Exception as e:
                             logger.debug(f"Failed to extract output: {e}")
@@ -241,9 +253,9 @@ class BaseInstrumentor(ABC):
 
             if extract_input:
                 try:
-                    input_text = extract_input(args, kwargs)
+                    input_text = instrumentor._prompt_value(extract_input(args, kwargs))
                     if input_text:
-                        attributes[GenAIAttributes.prompt_content(0)] = input_text[:10000]
+                        attributes[GenAIAttributes.prompt_content(0)] = input_text
                 except Exception as e:
                     logger.debug(f"Failed to extract input: {e}")
 
@@ -253,11 +265,11 @@ class BaseInstrumentor(ABC):
 
                     if extract_output:
                         try:
-                            output = extract_output(result)
+                            output = instrumentor._completion_value(extract_output(result))
                             if output:
                                 span.set_attribute(
                                     GenAIAttributes.completion_content(0),
-                                    output[:10000]
+                                    output
                                 )
                         except Exception as e:
                             logger.debug(f"Failed to extract output: {e}")

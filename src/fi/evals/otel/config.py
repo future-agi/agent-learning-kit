@@ -5,10 +5,12 @@ Configuration types and defaults for the OTEL integration.
 Supports multiple exporters for the "export anywhere" philosophy.
 """
 
+import re
 from typing import Dict, List, Optional, Any, Union
 from dataclasses import dataclass, field
 from enum import Enum
 
+from .content_policy import PII_PATTERNS
 from .types import ExporterType, ProcessorType
 
 
@@ -85,7 +87,10 @@ class CostConfig:
 
 @dataclass
 class ContentConfig:
-    """Configuration for content capture (prompts/completions)."""
+    """Content capture for prompt/completion attributes on exported spans.
+
+    setup_tracing publishes it to the instrumentors; redaction runs before truncation.
+    """
 
     capture_prompts: bool = True
     capture_completions: bool = True
@@ -95,6 +100,19 @@ class ContentConfig:
     # PII handling
     redact_pii: bool = False
     pii_types: List[str] = field(default_factory=lambda: ["email", "phone", "ssn"])
+
+    def __post_init__(self):
+        unknown = sorted(set(self.pii_types) - set(PII_PATTERNS))
+        if unknown:
+            raise ValueError(f"Unsupported pii_types {unknown}; supported: {sorted(PII_PATTERNS)}")
+        if not isinstance(self.max_content_length, int) or self.max_content_length <= 0:
+            raise ValueError("max_content_length must be a positive integer")
+        for pattern in self.redact_patterns or []:
+            try:
+                re.compile(pattern)
+            except (re.error, TypeError) as e:
+                # A pattern that cannot compile would leave its content unredacted.
+                raise ValueError(f"Invalid redact pattern: {e}") from None
 
 
 @dataclass
@@ -205,7 +223,7 @@ class TraceConfig:
         """
         Create a production configuration.
 
-        Exports to OTLP, samples evaluations, async processing.
+        Exports to OTLP, samples evaluations, async processing, redacts PII.
         """
         return cls(
             service_name=service_name,

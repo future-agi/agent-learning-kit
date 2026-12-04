@@ -4,6 +4,10 @@ All notable release changes for Agent Learning Kit are tracked here.
 
 ## Unreleased
 
+- Tracing content settings now govern exported spans. `TraceConfig.content` (`capture_prompts`, `capture_completions`,
+  `max_content_length`, `redact_patterns`, `redact_pii`) applies to every instrumentor's prompt and completion attributes,
+  redacting before truncating, so `TraceConfig.production()` no longer exports raw prompts and completions.
+  Unsupported `pii_types`, invalid redact patterns and non-positive lengths are refused when the config is built.
 - The environment builder (Build from scratch) now decides the agent type, chat or voice, from how people reach
   the agent: the person's words or attached recordings (.wav, .mp3, .m4a). A design started with a type keeps it.
   When the type is not settled, the approval card asks how people reach the agent instead of offering "Build this",

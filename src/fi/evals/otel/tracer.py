@@ -15,6 +15,7 @@ from .config import (
     ExporterConfig,
     SamplingStrategy,
 )
+from .content_policy import redaction_patterns, reset_content_policy, set_content_policy
 from .types import ExporterType, ProcessorType
 from .processors import (
     OTEL_AVAILABLE,
@@ -90,6 +91,8 @@ def setup_tracing(
                 type=ExporterType.OTLP_GRPC,
                 endpoint=otlp_endpoint,
             )]
+
+    set_content_policy(config.content)  # instrumentors read it at call time
 
     if not config.enabled:
         logger.info("Tracing is disabled")
@@ -339,7 +342,7 @@ def _create_custom_processors(config: TraceConfig) -> Optional[CompositeSpanProc
             capture_prompts=config.content.capture_prompts,
             capture_completions=config.content.capture_completions,
             max_content_length=config.content.max_content_length,
-            redact_patterns=config.content.redact_patterns,
+            redact_patterns=redaction_patterns(config.content),
         ))
 
     # Evaluation processor
@@ -455,6 +458,7 @@ def shutdown_tracing() -> None:
 
     _tracer_provider = None
     _is_initialized = False
+    reset_content_policy()
 
 
 class _NoOpTracer:

@@ -5,7 +5,7 @@ Automatic instrumentation for the Anthropic Python client library.
 Supports both sync and async APIs.
 """
 
-from typing import Any, Dict, Callable
+from typing import Any, Dict, Callable, Optional
 import functools
 import logging
 
@@ -55,16 +55,16 @@ class AnthropicInstrumentor(BaseInstrumentor):
 
     def __init__(
         self,
-        capture_prompts: bool = True,
-        capture_completions: bool = True,
+        capture_prompts: Optional[bool] = None,
+        capture_completions: Optional[bool] = None,
         capture_streaming: bool = True,
     ):
         """
         Initialize the Anthropic instrumentor.
 
         Args:
-            capture_prompts: Whether to capture input prompts
-            capture_completions: Whether to capture outputs
+            capture_prompts: Whether to capture input prompts (None: content policy)
+            capture_completions: Whether to capture outputs (None: content policy)
             capture_streaming: Whether to trace streaming responses
         """
         super().__init__()
@@ -176,9 +176,9 @@ class AnthropicInstrumentor(BaseInstrumentor):
             attributes[GenAIAttributes.REQUEST_MAX_TOKENS] = max_tokens
 
         # Capture prompt
-        if self._capture_prompts:
-            prompt_text = self._format_messages(messages, system)
-            attributes[GenAIAttributes.prompt_content(0)] = prompt_text[:10000]
+        prompt_text = self._prompt_value(self._format_messages(messages, system))
+        if prompt_text:
+            attributes[GenAIAttributes.prompt_content(0)] = prompt_text
 
         span_name = "anthropic.messages.create"
 
@@ -299,7 +299,7 @@ class AnthropicInstrumentor(BaseInstrumentor):
                 )
 
             # Content
-            if self._capture_completions and hasattr(response, "content"):
+            if hasattr(response, "content"):
                 content = response.content
                 if content and len(content) > 0:
                     # Anthropic returns list of content blocks
@@ -310,10 +310,11 @@ class AnthropicInstrumentor(BaseInstrumentor):
                         elif hasattr(block, "type") and block.type == "text":
                             text_parts.append(getattr(block, "text", ""))
 
-                    if text_parts:
+                    text = self._completion_value("\n".join(text_parts))
+                    if text:
                         span.set_attribute(
                             GenAIAttributes.completion_content(0),
-                            "\n".join(text_parts)[:10000]
+                            text
                         )
                         span.set_attribute(
                             GenAIAttributes.completion_role(0),
@@ -352,20 +353,20 @@ class AnthropicInstrumentor(BaseInstrumentor):
 
     def _wrap_stream_response(self, stream: Any, span: Any):
         """Wrap a streaming response to capture data."""
-        return _AnthropicStreamWrapper(stream, span, self._capture_completions)
+        return _AnthropicStreamWrapper(stream, span, self)
 
     def _wrap_async_stream_response(self, stream: Any, span: Any):
         """Wrap an async streaming response."""
-        return _AnthropicAsyncStreamWrapper(stream, span, self._capture_completions)
+        return _AnthropicAsyncStreamWrapper(stream, span, self)
 
 
 class _AnthropicStreamWrapper:
     """Wrapper for sync streaming responses from Anthropic."""
 
-    def __init__(self, stream, span, capture_content: bool):
+    def __init__(self, stream, span, instrumentor: BaseInstrumentor):
         self._stream = stream
         self._span = span
-        self._capture_content = capture_content
+        self._instrumentor = instrumentor
         self._content_parts = []
         self._usage = {"input_tokens": 0, "output_tokens": 0}
 
@@ -410,11 +411,11 @@ class _AnthropicStreamWrapper:
 
     def _finalize(self):
         """Finalize the stream and update span."""
-        if self._capture_content and self._content_parts:
-            content = "".join(self._content_parts)
+        content = self._instrumentor._completion_value("".join(self._content_parts))
+        if content:
             self._span.set_attribute(
                 GenAIAttributes.completion_content(0),
-                content[:10000]
+                content
             )
 
         if self._usage["input_tokens"]:
@@ -440,10 +441,10 @@ class _AnthropicStreamWrapper:
 class _AnthropicAsyncStreamWrapper:
     """Wrapper for async streaming responses from Anthropic."""
 
-    def __init__(self, stream, span, capture_content: bool):
+    def __init__(self, stream, span, instrumentor: BaseInstrumentor):
         self._stream = stream
         self._span = span
-        self._capture_content = capture_content
+        self._instrumentor = instrumentor
         self._content_parts = []
         self._usage = {"input_tokens": 0, "output_tokens": 0}
 
@@ -487,11 +488,11 @@ class _AnthropicAsyncStreamWrapper:
 
     def _finalize(self):
         """Finalize the stream and update span."""
-        if self._capture_content and self._content_parts:
-            content = "".join(self._content_parts)
+        content = self._instrumentor._completion_value("".join(self._content_parts))
+        if content:
             self._span.set_attribute(
                 GenAIAttributes.completion_content(0),
-                content[:10000]
+                content
             )
 
         if self._usage["input_tokens"]:

@@ -10,6 +10,7 @@ import logging
 import json
 
 from .base import BaseSpanProcessor, OTEL_AVAILABLE
+from ..content_policy import compile_patterns, redact_and_truncate
 from ..conventions import (
     GenAIAttributes,
     normalize_system_name,
@@ -105,13 +106,7 @@ class LLMSpanProcessor(BaseSpanProcessor):
 
     def _compile_redact_patterns(self) -> None:
         """Compile redaction regex patterns."""
-        import re
-        self._compiled_patterns = []
-        for pattern in self._redact_patterns:
-            try:
-                self._compiled_patterns.append(re.compile(pattern))
-            except Exception as e:
-                logger.warning(f"Invalid redact pattern '{pattern}': {e}")
+        self._compiled_patterns = compile_patterns(self._redact_patterns)
 
     def should_process(self, span: ReadableSpan) -> bool:
         """Check if this span should be processed as an LLM span."""
@@ -447,16 +442,10 @@ class LLMSpanProcessor(BaseSpanProcessor):
         return self._process_content(content)
 
     def _process_content(self, content: str) -> str:
-        """Process content: truncate and redact."""
-        # Truncate
-        if len(content) > self._max_content_length:
-            content = content[:self._max_content_length] + "... [truncated]"
-
-        # Redact patterns
-        for pattern in self._compiled_patterns:
-            content = pattern.sub("[REDACTED]", content)
-
-        return content
+        """Process content: redact, then truncate."""
+        return redact_and_truncate(
+            content, self._compiled_patterns, self._max_content_length, "... [truncated]"
+        )
 
 
 __all__ = ["LLMSpanProcessor"]
