@@ -541,31 +541,23 @@ def _verify_secret_purposes(
 ) -> None:
     """§2b: both directions, scoped to `target_provider` only — `source_checkout` and any other
     gateway-only purpose never crosses into the guest (§0 step 3) and has nothing to claim here."""
-    simulator_claimants = [
-        process.name
-        for process in manifest.processes
-        if isinstance(process, SourceProcess)
-        and SecretPurpose.SIMULATOR_PROVIDER in process.secret_purposes
-    ]
-    if simulator_claimants:
-        raise PreflightError(
-            "secret_purpose_forbidden",
-            "customer processes cannot claim simulator_provider credentials: "
-            + ", ".join(sorted(simulator_claimants)),
-        )
-
-    export_claimants = [
-        process.name
-        for process in manifest.processes
-        if isinstance(process, SourceProcess)
-        and SecretPurpose.OBSERVABILITY_EXPORT in process.secret_purposes
-    ]
-    if export_claimants:
-        raise PreflightError(
-            "secret_purpose_forbidden",
-            "customer processes cannot claim observability_export credentials: "
-            + ", ".join(sorted(export_claimants)),
-        )
+    # Credentials only the harness holds: the simulator's, the trace exporter's, and the trainer's (RL path B).
+    for purpose in (
+        SecretPurpose.SIMULATOR_PROVIDER,
+        SecretPurpose.OBSERVABILITY_EXPORT,
+        SecretPurpose.POLICY_ENDPOINT,
+    ):
+        claimants = [
+            process.name
+            for process in manifest.processes
+            if isinstance(process, SourceProcess) and purpose in process.secret_purposes
+        ]
+        if claimants:
+            raise PreflightError(
+                "secret_purpose_forbidden",
+                f"customer processes cannot claim {purpose.value} credentials: "
+                + ", ".join(sorted(claimants)),
+            )
 
     from .secrets import process_secret_environment_names
 

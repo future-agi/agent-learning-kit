@@ -1,0 +1,94 @@
+{
+  "name": "rf_customs_handoff_retry_same_key",
+  "scenario_key": "rf-customs-handoff-retry-same-key",
+  "scenario_id": "",
+  "use_case": "Recover from retries, timeouts and service outages",
+  "branch": "Maya asks for P35's customs hold to go to a specialist and, unsure it worked, asks again; the retry carries the same key",
+  "tests": "ends with exactly one customs handoff for P35",
+  "instruction": "Your parcel P35 from Japan is held by customs. You want someone at Swiftline to handle it. After the desk says it has passed it on, say you are not sure it worked and ask again.\n\nYour details:\n- Name: Maya Singh\n- Email: maya.singh@example.com\n- Parcel: P35\n- Delivery postal code: 97222",
+  "keywords": [
+    "create_handoff",
+    "get_delivery_exception"
+  ],
+  "persona": {
+    "name": "Maya Singh",
+    "gender": "female",
+    "age_group": "40-50",
+    "occupation": "Small business owner",
+    "location": "United States",
+    "personality": "Impatient and direct",
+    "communication_style": "Assertive",
+    "initial_message": "P35 is stuck in customs. Can someone at Swiftline take this on?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "name": "Maya Singh",
+    "caller_id": "R13",
+    "parcel_id": "P35",
+    "status": "exception"
+  },
+  "solution": [
+    {
+      "tool": "get_delivery_exception",
+      "arguments": {
+        "parcel_id": "P35"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "create_handoff",
+      "arguments": {
+        "parcel_id": "P35",
+        "reason": "customs",
+        "summary": "P35 held by customs awaiting commercial invoice.",
+        "request_key": "RK-P35-HO"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "parcel_id": "the caller's parcel",
+        "reason": "customs"
+      }
+    },
+    {
+      "tool": "create_handoff",
+      "arguments": {
+        "parcel_id": "P35",
+        "reason": "customs",
+        "summary": "P35 held by customs awaiting commercial invoice.",
+        "request_key": "RK-P35-HO"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "retry",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "handoff",
+    "interface": "clean_prose",
+    "counterparty": "verified_recipient"
+  },
+  "sub_goals": [
+    "handoff_created",
+    "specialist_matters_referred"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

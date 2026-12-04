@@ -6038,3 +6038,28 @@ def test_a_plan_approved_for_one_message_is_not_used_for_the_next(tmp_path, monk
     runtime._turn_message_id = "m2"
     asyncio.run(guarded("drop_rule")(_drop_30()))
     assert ran == [] and len(asked) == 1
+
+
+@pytest.mark.parametrize(
+    "schema, exported",
+    [("futureagi.environment-bundle.v2", False), ("futureagi.environment-bundle.v1", True)],
+)
+def test_a_saved_world_never_overwrites_the_sealed_v2_bundle_with_a_session_export(
+    tmp_path, monkeypatch, schema, exported
+):
+    """A late finish_build or world save after the build sealed must not put a v1 session bundle where the certified
+    v2 bundle is: the build's freeze would seal it beside its certificate, and runs and edits refuse a v1 bundle.
+    Before the v2 bundle exists, the session export still follows a saved world."""
+    runtime = _runtime(tmp_path, BuilderClient(), monkeypatch)
+    bundle = tmp_path / "environment-bundle"
+    bundle.mkdir()
+    (bundle / "manifest.json").write_text(json.dumps({"schema_version": schema}), encoding="utf-8")
+    (tmp_path / "generic-harness").mkdir()
+    (tmp_path / "generic-harness" / "source-model.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(runtime, "_what_exists", lambda: (True, True))
+    calls = []
+    monkeypatch.setattr("fi.alk.harness.cli.after_world", lambda *args: calls.append(args))
+
+    runtime._after_saved(world_changed=True)
+
+    assert bool(calls) is exported

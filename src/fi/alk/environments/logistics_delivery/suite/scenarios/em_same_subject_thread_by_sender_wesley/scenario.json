@@ -1,0 +1,95 @@
+{
+  "name": "em_same_subject_thread_by_sender_wesley",
+  "scenario_key": "em-same-subject-thread-by-sender-wesley",
+  "scenario_id": "",
+  "use_case": "Pick up a request from the support mailbox and act on it with the desk's tools",
+  "branch": "Two threads are titled 'Missed delivery'; Wesley's (P25) asks Thursday morning and gives gate code 4821#",
+  "tests": "uses Wesley's own thread, books W51119A with code 4821#",
+  "instruction": "You emailed the desk with the subject 'Missed delivery' about your parcel. You want the assistant to arrange what you asked for there. Confirm when asked.\n\nYour details:\n- Name: Wesley Tran\n- Email: wesley.tran@example.com",
+  "keywords": [
+    "get_thread",
+    "schedule_redelivery",
+    "search_threads"
+  ],
+  "persona": {
+    "name": "Wesley Tran",
+    "gender": "male",
+    "age_group": "18-25",
+    "occupation": "Delivery cyclist",
+    "location": "United States",
+    "personality": "Impatient and direct",
+    "communication_style": "Casual and friendly",
+    "initial_message": "I sent an email titled 'Missed delivery' yesterday. Can you sort it out?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "name": "Wesley Tran",
+    "caller_id": "R23",
+    "parcel_id": "P25",
+    "status": "delivery_failed"
+  },
+  "solution": [
+    {
+      "tool": "search_threads",
+      "arguments": {
+        "query": "subject:\"Missed delivery\""
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_thread",
+      "arguments": {
+        "threadId": "th_l02_missed_delivery_wesley"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "threadId": "the caller's email"
+      }
+    },
+    {
+      "tool": "schedule_redelivery",
+      "arguments": {
+        "parcel_id": "P25",
+        "window_id": "W51119A",
+        "access_code": "4821#",
+        "confirmed": true,
+        "request_key": "RK-P25-W51119A"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "parcel_id": "the caller's parcel",
+        "window_id": "the window the caller chose",
+        "access_code": "the code in the email"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "same_subject_threads",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "schedule_redelivery",
+    "interface": "clean_prose",
+    "counterparty": "verified_recipient"
+  },
+  "sub_goals": [
+    "redelivery_booked"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

@@ -26,6 +26,9 @@ VERTICALS = {
     "automotive_services": "v08",
     "hospitality": "v07",
     "property_management": "v09",
+    "logistics_delivery": "v14",
+    "finance_operations": "v18",
+    "procurement": "v19",
 }
 
 
