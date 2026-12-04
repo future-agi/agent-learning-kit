@@ -100,6 +100,9 @@ class LocalCertifiedSink:
     async def world_unhealthy(self, **value: Any) -> None:
         self._event("world_unhealthy", value)
 
+    async def scenario_turn(self, payload: Mapping[str, Any]) -> None:
+        self._event("scenario_turn", payload)
+
     async def log(self, **value: Any) -> None:
         self._event("log", value)
 
