@@ -113,7 +113,8 @@ def test_backend_error_result_with_clean_scanners_blocks(monkeypatch):
     response = g.screen_input(SAFE_TEXT)
 
     _assert_error_block(response)
-    assert response.error == "backend down"
+    # The error names the check, never the backend's reason text.
+    assert response.error == f"{M1.value}: error"
     models = sorted(r.model for r in response.results)
     assert models == ["scanner:jailbreak", M1.value]
 
@@ -166,7 +167,7 @@ def test_async_backend_exception_blocks_no_scanners(monkeypatch):
     response = asyncio.run(g.screen_input_async(SAFE_TEXT))
 
     _assert_error_block(response)
-    assert response.error == f"{M2.value}: RuntimeError"
+    assert response.error == f"{M2.value}: error"
     errors = [r for r in response.results if r.category == "error"]
     assert len(errors) == 1
     assert errors[0].model == M2.value
@@ -184,7 +185,7 @@ def test_async_scanner_exception_blocks(monkeypatch):
     response = asyncio.run(g.screen_input_async(SAFE_TEXT))
 
     _assert_error_block(response)
-    assert response.error == "scanner_pipeline: RuntimeError"
+    assert response.error == "scanner_pipeline: error"
 
 
 @pytest.mark.parametrize("mode", ["sync", "async"])
@@ -194,7 +195,8 @@ def test_empty_results_block(monkeypatch, mode):
     response = _screen(g, SAFE_TEXT, mode)
 
     _assert_error_block(response)
-    assert response.error == f"{M1.value}: no verdict"
+    detail = "no verdict" if mode == "sync" else "error"
+    assert response.error == f"{M1.value}: {detail}"
 
 
 @pytest.mark.parametrize("mode", ["parallel", "sequential", "async"])
@@ -208,7 +210,8 @@ def test_empty_backend_with_other_results_blocks(monkeypatch, mode):
     response = _screen(g, SAFE_TEXT, "async" if mode == "async" else "sync")
 
     _assert_error_block(response)
-    assert response.error == f"{M2.value}: no verdict"
+    detail = "error" if mode == "async" else "no verdict"
+    assert response.error == f"{M2.value}: {detail}"
     assert any(r.model == M1.value and r.category == "safe" for r in response.results)
 
 
@@ -314,6 +317,52 @@ def test_weighted_early_exit_not_counted_as_error(monkeypatch):
         f"{M2.value}: RuntimeError",
         f"{M3.value}: RuntimeError",
     }
+
+
+LEAK = "secret backend text"
+
+
+def _jailbreak(model):
+    return [
+        GuardrailResult(
+            passed=False, category="jailbreak", score=0.9, model=model.value, action="block"
+        )
+    ]
+
+
+@pytest.mark.parametrize(
+    "scenario", ["sync_raise", "sync_error_result", "async_raise", "async_timeout"]
+)
+def test_error_block_keeps_detected_categories(monkeypatch, scenario):
+    # One check errors, another detects "jailbreak": both categories are reported.
+    if scenario == "async_timeout":
+        # fail_fast=False so the backend runs (and times out) after the scanner block.
+        g = _build(
+            monkeypatch,
+            [_Stub(M1, delay=0.3)],
+            scanners=_scanners(fail_fast=False),
+            timeout_ms=50,
+        )
+        response = asyncio.run(g.screen_input_async(INST_TEXT))
+        assert response.error == "Timeout waiting for backends"
+        assert [r.model for r in response.results] == ["scanner:jailbreak"]
+    else:
+        if scenario == "sync_error_result":
+            failing = _Stub(M2, results=lambda m: _error(m, LEAK))
+        else:
+            failing = _Stub(M2, exc=RuntimeError(LEAK))
+        g = _build(monkeypatch, [_Stub(M1, results=_jailbreak), failing])
+        mode = "async" if scenario == "async_raise" else "sync"
+        response = _screen(g, SAFE_TEXT, mode)
+        expected = (
+            f"{M2.value}: RuntimeError" if scenario == "sync_raise" else f"{M2.value}: error"
+        )
+        assert response.error == expected
+        assert any(r.model == M1.value and r.category == "jailbreak" for r in response.results)
+
+    assert response.passed is False
+    assert response.blocked_categories == ["error", "jailbreak"]
+    assert LEAK not in response.error
 
 
 def test_create_error_blocked_categories():
@@ -447,7 +496,7 @@ def test_pipeline_error_result_stays_blocked_through_aggregation(monkeypatch, th
     response = g._aggregate_results(SAFE_TEXT, _results(), 0.0)
 
     _assert_error_block(response)
-    assert response.error == "scanner_pipeline: RuntimeError; down"
+    assert response.error == f"scanner_pipeline: error; {M1.value}: error"
     assert response.flagged_categories == []
 
 

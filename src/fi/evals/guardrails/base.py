@@ -602,7 +602,7 @@ class Guardrails:
         if errors and not self.config.fail_open:
             return GuardrailsResponse.create_blocked(
                 content=content,
-                blocked_categories=["error"],
+                blocked_categories=self._error_block_categories(all_results),
                 latency_ms=elapsed_ms,
                 models_used=[m.value for m in self.backends.keys()],
                 results=all_results,
@@ -692,10 +692,14 @@ class Guardrails:
             )
         except asyncio.TimeoutError:
             if not self.config.fail_open:
-                return GuardrailsResponse.create_error(
+                # Keep the scanner results and their detections
+                return GuardrailsResponse.create_blocked(
                     content=content,
-                    error="Timeout waiting for backends",
-                    fail_open=False,
+                    blocked_categories=self._error_block_categories(all_results),
+                    latency_ms=(time.time() - start_time) * 1000,
+                    models_used=[m.value for m in self.backends.keys()],
+                    results=all_results,
+                    reason="Timeout waiting for backends",
                 )
             # Failing open: still aggregate scanner results so hard blocks apply
             results_list = []
@@ -758,6 +762,19 @@ class Guardrails:
                 r.model.startswith("scanner:")
                 and not r.passed
                 and r.action == "block"
+                and r.category not in categories
+            ):
+                categories.append(r.category)
+        return categories
+
+    @staticmethod
+    def _error_block_categories(results: List[GuardrailResult]) -> List[str]:
+        """["error"] plus the categories of results that detected something."""
+        categories: List[str] = ["error"]
+        for r in results:
+            if (
+                not r.passed
+                and r.category not in ("error", "safe", "empty")
                 and r.category not in categories
             ):
                 categories.append(r.category)
@@ -828,11 +845,12 @@ class Guardrails:
                         results=results,
                     )
             else:
-                error_msg = "; ".join(r.reason or "Unknown error" for r in error_results)
+                # Name the check only: a backend reason can carry raw error text.
+                error_msg = "; ".join(f"{r.model}: error" for r in error_results)
                 return GuardrailsResponse(
                     passed=False,
                     results=results,
-                    blocked_categories=["error"],
+                    blocked_categories=self._error_block_categories(results),
                     original_content=content,
                     total_latency_ms=elapsed_ms,
                     models_used=models_used,

@@ -23,6 +23,7 @@ from fi.evals.guardrails.scanners.eval_delegate import (
     EvalDelegateConfig,
     EvalDelegateScanner,
 )
+from fi.evals.guardrails.scanners.pipeline import ScannerPipeline
 
 CONTENT = "Hello, have a pleasant day."
 
@@ -339,6 +340,44 @@ def test_string_verdict_failed_blocks_passed_passes(server, fail_open):
     result = nsfw.scan(CONTENT)
     assert result.passed
     assert _cat(result, "nsfw") == {"passed": True, "score": 1.0, "source": "cloud"}
+
+
+@pytest.mark.parametrize(
+    "action", [ScannerAction.FLAG, ScannerAction.WARN], ids=["flag", "warn"]
+)
+def test_not_run_blocks_whatever_the_action(server, monkeypatch, action):
+    # No evaluator: the check did not run.
+    monkeypatch.delenv("FI_API_KEY", raising=False)
+    monkeypatch.delenv("FI_SECRET_KEY", raising=False)
+    scanner = _scanner(action=action)
+
+    result = scanner.scan(CONTENT)
+
+    assert server["posts"] == []
+    assert not result.passed
+    assert result.action == ScannerAction.BLOCK
+    assert _cat(result, "toxicity") == {"passed": False, "score": 0.0, "source": "none"}
+
+    piped = ScannerPipeline(scanners=[scanner], parallel=False).scan(CONTENT)
+    assert piped.passed is False
+    assert piped.blocked_by == ["eval_delegate"]
+
+    # Control: fail_open=True still passes a check that did not run.
+    opened = _scanner(action=action, fail_open=True)
+    assert opened.scan(CONTENT).passed
+    assert ScannerPipeline(scanners=[opened], parallel=False).scan(CONTENT).passed
+
+    # Control: a real detection keeps the configured action, so the pipeline
+    # does not block on it.
+    monkeypatch.setenv("FI_API_KEY", "k")
+    monkeypatch.setenv("FI_SECRET_KEY", "s")
+    server["output"] = "Failed"
+    detecting = _scanner(action=action)
+    detected = detecting.scan(CONTENT)
+    assert not detected.passed
+    assert detected.action == action
+    assert _cat(detected, "toxicity") == {"passed": False, "score": 1.0, "source": "cloud"}
+    assert ScannerPipeline(scanners=[detecting], parallel=False).scan(CONTENT).passed
 
 
 def test_aggregation_all_with_error_blocks(server):

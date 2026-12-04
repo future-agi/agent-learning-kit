@@ -8,10 +8,13 @@ All notable release changes for Agent Learning Kit are tracked here.
   backend or scanner error, timeout or empty result, even when other checks pass; before, an error only blocked
   when every check had failed. A scanner that raises now blocks (`ScannerPipeline` takes a new `fail_open`
   argument), and a scanner block can no longer be undone by category thresholds, category actions or voting.
-  `EvalDelegateScanner` (and the PII, toxicity and prompt-injection scanners built on it) now sends the request
-  shape the evaluation endpoint accepts, and blocks on missing keys, errors, timeouts or an unreadable verdict;
-  it takes new `fail_open` and `api_secret` arguments. Reasons name the check and the error type, never the
-  checked content. Set `fail_open=True` to keep passing checks that did not run.
+  A blocked response keeps the categories detected in the same run alongside `"error"` (for example
+  `["error", "jailbreak"]`), and `GuardrailsResponse.create_error(fail_open=False)` now reports
+  `blocked_categories` `["error"]`. `EvalDelegateScanner` (and the PII, toxicity and prompt-injection scanners
+  built on it) now sends the request shape the evaluation endpoint accepts, and blocks on missing keys, errors,
+  timeouts or an unreadable verdict, whatever its configured action (`FLAG` or `WARN` included); it takes new
+  `fail_open` and `api_secret` arguments. Scanner reasons and the response `error` name the check, never the
+  error's message text or the checked content. Set `fail_open=True` to keep passing checks that did not run.
 - A run reported to the platform now links to its connected agent, `/dashboard/agents/connected/{id}/overview`
   (a page added in platform v1.53.0, so a self-hosted platform before v1.53.0 shows a missing page there),
   instead of the old simulation view (`/dashboard/simulate/test/...`), which is being retired. A platform `ui_url`

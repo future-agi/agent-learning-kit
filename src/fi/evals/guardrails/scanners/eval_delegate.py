@@ -632,7 +632,7 @@ class EvalDelegateScanner(BaseScanner):
 
         total_latency = (time.perf_counter() - start_time) * 1000
 
-        return self._create_result(
+        result = self._create_result(
             passed=passed,
             matches=matches,
             score=avg_score,
@@ -651,6 +651,11 @@ class EvalDelegateScanner(BaseScanner):
                 },
             },
         )
+        # A check that did not run blocks whatever the configured action, so
+        # the pipeline blocks and voting cannot outvote it.
+        if not_run and not self.fail_open:
+            result.action = ScannerAction.BLOCK
+        return result
 
 
 # Convenience aliases
