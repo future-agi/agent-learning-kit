@@ -887,7 +887,10 @@ def test_caller_cut_in_marks_agent_turn_interrupted_on_native_livekit_transcript
             wait_for_interjection=lambda: asyncio.sleep(0),
             interjected_current_turn=True,
         )
-        # Opening legal disclosure is suppressed and must NOT emit a turn.
+        replies: list[str] = []
+        session.generate_reply = lambda *, user_input=None: replies.append(str(user_input or ""))
+
+        # Opening legal disclosure does not trigger a simulator reply, but still emits a live turn.
         await livekit._forward_target_transcription(
             _FakeTranscriptionReader("This call may be recorded for quality assurance."),
             session,
@@ -904,14 +907,18 @@ def test_caller_cut_in_marks_agent_turn_interrupted_on_native_livekit_transcript
             record_forwarded_target_text=emitter.record_forwarded_target_text,
         )
         await emitter.aclose(1.0)
+        assert replies == []
 
     asyncio.run(exercise())
-    assert len(emitted) == 1
-    assert emitted[0]["turn"] == 0
+    assert [t["turn"] for t in emitted] == [0, 1]
     assert emitted[0]["role"] == "agent"
-    assert emitted[0]["text"] == "Sure, let me explain all the terms—"
-    assert emitted[0]["interrupted"] is True
+    assert emitted[0]["text"] == "This call may be recorded for quality assurance."
+    assert emitted[0]["interrupted"] is False
     assert isinstance(emitted[0]["end_ms"], int)
+    assert emitted[1]["role"] == "agent"
+    assert emitted[1]["text"] == "Sure, let me explain all the terms—"
+    assert emitted[1]["interrupted"] is True
+    assert isinstance(emitted[1]["end_ms"], int)
 
 
 # ---------------------------------------------------------------------------
@@ -1116,7 +1123,7 @@ def test_child_worker_channel_delivers_call_connected_and_ordered_turns_to_outbo
                     request = receive_message(harness_end, limit=MAX_CHANNEL_MESSAGE_BYTES)
                     reply = serve(request)
                     send_message(harness_end, encode_message(reply))
-            except EOFError:
+            except (EOFError, OSError):
                 return
 
         server_thread = threading.Thread(target=parent_server, daemon=True)
@@ -1155,8 +1162,8 @@ def test_child_worker_channel_delivers_call_connected_and_ordered_turns_to_outbo
             )
         finally:
             channel.close()
+            server_thread.join(timeout=2.0)
             harness_end.close()
-        server_thread.join(timeout=2.0)
 
         # call_connected flushed immediately; scenario_turn events sit in spool until periodic/explicit flush.
         assert [ev["type"] for ev in transport.events] == ["call_connected"]
@@ -1627,3 +1634,256 @@ def test_outbound_adapter_scenario_turn_normalizes_invalid_types_safely(
         }
     ]
     ob.ScenarioTurnPayload.model_validate(payload)
+
+
+def test_suppressed_opening_disclosures_and_prompt_opening_emit_turns_without_reply_or_duplicate() -> None:
+    clock = _FakeClock(start_mono=300.0, start_epoch=1_700_000_000.0)
+    emitted: list[dict[str, Any]] = []
+
+    async def capture(payload: dict[str, Any]) -> None:
+        emitted.append(payload)
+
+    async def exercise() -> None:
+        emitter = _VoiceTurnEmitter(
+            capture,
+            caller_participant="Jordan",
+            agent_participant="SupportLine",
+            call_started_mono=clock.monotonic(),
+            call_started_epoch=clock.time(),
+            mono_clock=clock.monotonic,
+            epoch_clock=clock.time,
+        )
+
+        # 1. Native LiveKit: opening legal disclosure + split continuation -> both emit, zero replies
+        native_session = _FakeEventSession()
+        native_session.on(
+            "conversation_item_added",
+            lambda event: emitter.emit_session_message(getattr(event, "item", None)),
+        )
+        native_replies: list[str] = []
+        orig_generate_reply = native_session.generate_reply
+
+        def tracking_generate_reply(*, user_input: str | None = None) -> None:
+            if user_input is not None:
+                native_replies.append(user_input)
+            orig_generate_reply(user_input=user_input)
+
+        native_session.generate_reply = tracking_generate_reply  # type: ignore[method-assign]
+        preamble_detected = asyncio.Event()
+        preamble_classified = asyncio.Event()
+        await livekit._forward_target_transcription(
+            _FakeTranscriptionReader("This call is being recorded for quality purposes."),
+            native_session,
+            opening_turn=True,
+            opening_preamble_detected=preamble_detected,
+            opening_transcription_classified=preamble_classified,
+            on_target_turn=emitter.emit_agent_turn,
+            record_forwarded_target_text=emitter.record_forwarded_target_text,
+        )
+        await livekit._forward_target_transcription(
+            _FakeTranscriptionReader("it."),
+            native_session,
+            opening_turn=False,
+            await_opening_classification=True,
+            opening_preamble_detected=preamble_detected,
+            opening_transcription_classified=preamble_classified,
+            on_target_turn=emitter.emit_agent_turn,
+            record_forwarded_target_text=emitter.record_forwarded_target_text,
+        )
+        assert native_replies == []
+
+        # 2. Native LiveKit: prompt_opening suppression -> disclosure emits with no reply;
+        # accepted greeting emits once with no duplicate when generate_reply echoes conversation_item_added.
+        gate = livekit.PromptOpeningGate("Greeting: Please share your PIN to get started.")
+        await livekit._forward_target_transcription(
+            _FakeTranscriptionReader("This Uber call is being recorded."),
+            native_session,
+            prompt_opening=gate,
+            on_target_turn=emitter.emit_agent_turn,
+            record_forwarded_target_text=emitter.record_forwarded_target_text,
+        )
+        assert native_replies == []
+        await livekit._forward_target_transcription(
+            _FakeTranscriptionReader("Hello, please share your PIN to get started."),
+            native_session,
+            prompt_opening=gate,
+            on_target_turn=emitter.emit_agent_turn,
+            record_forwarded_target_text=emitter.record_forwarded_target_text,
+        )
+        assert native_replies == ["Hello, please share your PIN to get started."]
+
+        # 3. STT path: _TestRunnerAgent.on_user_turn_completed prompt_opening suppression ->
+        # emits turn with timing and raises StopResponse (no simulator reply, no duplicate).
+        stt_gate = livekit.PromptOpeningGate("Greeting: Ask how to help the caller.")
+        runner_agent = livekit._TestRunnerAgent(
+            persona=_scenario("Jordan").dataset[0],
+            instructions="Be a caller.",
+        )
+        runner_agent._prompt_opening = stt_gate
+        runner_agent._on_suppressed_user_turn = (
+            lambda msg, interrupted: emitter.emit_session_message(
+                msg, interrupted_override=interrupted
+            )
+        )
+        stt_disclosure = ChatMessage(
+            id="stt-disclosure-1",
+            role="user",
+            content=["This call may be monitored for training."],
+            created_at=clock.time() + 2.0,
+            metrics={
+                "started_speaking_at": clock.time() + 2.0,
+                "stopped_speaking_at": clock.time() + 3.2,
+            },
+        )
+        with pytest.raises(livekit.StopResponse):
+            await runner_agent.on_user_turn_completed(None, stt_disclosure)
+        # Even if conversation_item_added fired for the same message id, dedupe prevents double emit.
+        emitter.emit_session_message(stt_disclosure)
+
+        await emitter.aclose(1.0)
+
+    asyncio.run(exercise())
+
+    assert [t["turn"] for t in emitted] == [0, 1, 2, 3, 4]
+    assert [t["text"] for t in emitted] == [
+        "This call is being recorded for quality purposes.",
+        "it.",
+        "This Uber call is being recorded.",
+        "Hello, please share your PIN to get started.",
+        "This call may be monitored for training.",
+    ]
+    assert all(t["role"] == "agent" and t["interrupted"] is False for t in emitted)
+    assert emitted[4]["start_ms"] == 2000
+    assert emitted[4]["end_ms"] == 3200
+
+
+def test_engine_to_outbound_redacts_secrets_crossing_metadata_boundaries(
+    tmp_path: Path,
+) -> None:
+    caller_secret = "SECRET_CALLER_BOUNDARY_VALUE_9911"
+    agent_secret = "SECRET_AGENT_BOUNDARY_VALUE_8822"
+    tool_id_secret = "SECRET_TOOLID_BOUNDARY_VALUE_7733"
+    tool_name_secret = "SECRET_TOOLNAME_BOUNDARY_VALUE_6644"
+    handoff_from_secret = "SECRET_HFROM_BOUNDARY_VALUE_5555"
+    handoff_to_secret = "SECRET_HTO_BOUNDARY_VALUE_4466"
+    worker_secret = "SECRET_WORKER_BOUNDARY_VALUE_3377"
+    all_secrets = (
+        caller_secret,
+        agent_secret,
+        tool_id_secret,
+        tool_name_secret,
+        handoff_from_secret,
+        handoff_to_secret,
+        worker_secret,
+    )
+
+    transport = _RecordingTransport()
+    adapter = _build_outbound_adapter(
+        tmp_path,
+        transport,
+        extra_secret_values=all_secrets,
+    )
+    clock = _FakeClock(start_mono=10.0, start_epoch=1_700_000_000.0)
+    worker_end, harness_end = socket.socketpair()
+
+    async def exercise() -> None:
+        loop = asyncio.get_running_loop()
+        serve = _call_connected_server(
+            None,
+            "scenario-boundary-redaction",
+            loop,
+            scenario_turn=adapter.scenario_turn,
+        )
+        assert serve is not None
+
+        def parent_server() -> None:
+            try:
+                while True:
+                    request = receive_message(harness_end, limit=MAX_CHANNEL_MESSAGE_BYTES)
+                    reply = serve(request)
+                    send_message(harness_end, encode_message(reply))
+            except (EOFError, OSError):
+                return
+
+        server_thread = threading.Thread(target=parent_server, daemon=True)
+        server_thread.start()
+
+        channel = _WorkerChannel(worker_end.detach())
+        try:
+            emitter = _VoiceTurnEmitter(
+                channel.scenario_turn,
+                caller_participant=("c" * 110) + caller_secret + "_tail",
+                agent_participant=("a" * 110) + agent_secret + "_tail",
+                call_started_mono=clock.monotonic(),
+                call_started_epoch=clock.time(),
+                mono_clock=clock.monotonic,
+                epoch_clock=clock.time(),
+            )
+            # Turn 0: caller participant crosses 120-char boundary with declared secret
+            emitter.emit_session_message(
+                ChatMessage(
+                    id="caller-sec",
+                    role="assistant",
+                    content=["Hello from caller."],
+                    created_at=clock.time() + 0.2,
+                    metrics={
+                        "started_speaking_at": clock.time() + 0.2,
+                        "stopped_speaking_at": clock.time() + 0.8,
+                    },
+                )
+            )
+            # Turn 1: agent participant (>120), tool id (>128), tool name (>255),
+            # handoff.from (>120), handoff.to (>120) ALL cross contract boundaries with secrets!
+            emitter.record_tool_call(
+                {
+                    "id": ("i" * 118) + tool_id_secret + "_tail",
+                    "name": ("n" * 245) + tool_name_secret + "_tail",
+                    "status": "ok",
+                    "latency_ms": 12,
+                    "args": {"k": "v"},
+                    "result": "done",
+                }
+            )
+            emitter.record_handoff(
+                ("f" * 110) + handoff_from_secret + "_tail",
+                ("t" * 110) + handoff_to_secret + "_tail",
+            )
+            emitter.emit_agent_turn(
+                "Checking that now.",
+                started_mono=clock.monotonic() + 1.0,
+                stopped_mono=clock.monotonic() + 1.5,
+            )
+            # Turn 2: worker participant (>120) crosses boundary in both participant and handoff.to
+            emitter.emit_worker_turn(
+                ("w" * 110) + worker_secret + "_tail",
+                "Worker chiming in.",
+                started_mono=clock.monotonic() + 2.0,
+                stopped_mono=clock.monotonic() + 2.5,
+                on_line=True,
+            )
+            await emitter.aclose(2.0)
+        finally:
+            channel.close()
+            server_thread.join(timeout=2.0)
+            harness_end.close()
+        await adapter.aflush_events()
+
+    asyncio.run(exercise())
+
+    assert len(transport.events) == 3
+    for event in transport.events:
+        serialized = json.dumps(event)
+        for secret in all_secrets:
+            assert secret not in serialized
+            # Also verify no partial prefix (first 10 chars of secret) leaked across boundary!
+            assert secret[:10] not in serialized
+        payload = event["payload"]
+        ob.ScenarioTurnPayload.model_validate(payload)
+        assert len(payload["participant"]) <= ob.SCENARIO_TURN_PARTICIPANT_MAX_CHARS
+        assert len(ob.canonical_bytes(payload)) <= ob.EVENT_PAYLOAD_MAX_BYTES
+        for call in payload["tool_calls"]:
+            assert len(call["id"]) <= 128
+            assert len(call["name"]) <= 255
+        if payload["handoff"] is not None:
+            assert len(payload["handoff"]["from"]) <= ob.SCENARIO_TURN_PARTICIPANT_MAX_CHARS
+            assert len(payload["handoff"]["to"]) <= ob.SCENARIO_TURN_PARTICIPANT_MAX_CHARS
