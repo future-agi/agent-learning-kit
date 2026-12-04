@@ -26,6 +26,7 @@ Each package's `README.md` lists its tools, scenarios, coverage map and known ga
 | `service_scheduling` | V12 Service scheduling | 18 + Calendar 8 + Gmail 8 | 100 | 5/5 | Wave A increment 8: two time zones and a clock change, holds, waitlist and confirmations after commit, 100 scenarios across 8 jobs, `tests/harness/test_service_scheduling_validation.py` |
 | `sales_intake` | V17 Sales intake | 19 + Gmail 8 + Calendar 8 + Slack 7 | 100 | 5/5 | Wave A increment 9: three capabilities in one world, rubric, territories with a fallback queue, demos on the owner's calendar, 100 scenarios across 8 jobs, `tests/harness/test_sales_intake_validation.py` |
 | `internal_knowledge` | V11 Internal knowledge | 15 + Drive 5 + Slack 7 | 100 | 5/5 | Wave A increment 10: the corpus is the business system, versions, precedence and Slack decisions, 100 scenarios across 8 jobs, `tests/harness/test_internal_knowledge_validation.py` |
+| `taskly_site` | Simulated website (Taskly 1.0) | 6 (`site-server` `/api/*`) | 6 | — | Hosted browser-agent simulated site (`app.taskly.test`, Seed A · 120 todos, 6 pages), stateless browser sessions, `tests/harness/test_taskly_site_validation.py` |
 
 ### Workbook cases
 

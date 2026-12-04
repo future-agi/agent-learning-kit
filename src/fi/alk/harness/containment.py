@@ -118,6 +118,22 @@ class Leaf:
             return True
         return "populated 0" in events
 
+    def populated(self) -> bool:
+        """True while a process still runs in this leaf; False once it is empty, gone or unreadable."""
+        try:
+            return "populated 1" in (self.path / "cgroup.events").read_text(
+                encoding="utf-8"
+            )
+        except OSError:
+            return False
+
+
+def harness_cgroup() -> Path | None:
+    """The cgroup every containment root of this sandbox's harness processes sits in (the parent of
+    ``alk-<pid>``), or None when containment is off."""
+    active_containment = _containment
+    return active_containment.root.parent if active_containment is not None else None
+
 
 class Containment:
     """The harness's own cgroup subtree, ``<own cgroup>/alk-<pid>``, and its leaves."""

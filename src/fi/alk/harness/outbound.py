@@ -2765,6 +2765,10 @@ def _without_unsent_fields(body: dict[str, Any], draft: "ResultReceiptDraft") ->
         body.pop("benchmark_artifacts", None)
     if "benchmark_verdict" not in draft.model_fields_set:
         body.pop("benchmark_verdict", None)
+    if draft.failure is not None:
+        for name in ("retryable", "details"):
+            if name not in draft.failure.model_fields_set:
+                body["failure"].pop(name, None)
 
 
 class ResultReceiptDraft(BaseModel):
@@ -2788,7 +2792,7 @@ class ResultReceiptDraft(BaseModel):
     sub_goals: list[SubGoalResult]
     evaluations: list[EvaluationResult]
     call: CallSummary | None
-    failure: TerminalFailure | None
+    failure: TerminalEventFailure | None
     reason: str | None = None
     benchmark_artifacts: dict[str, Any] | None = None
     benchmark_verdict: dict[str, Any] | None = None

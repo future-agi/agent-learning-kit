@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import ast
 import hashlib
+import html
 import json
 import os
 import re
@@ -29,6 +30,7 @@ from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import SchemaError
@@ -58,6 +60,8 @@ SUITE_MANIFEST = "suite.json"
 TOOLS = "tools.json"
 POLICY = "policy.json"
 SERVERS = "servers.json"
+SITE = "site"
+SITE_MANIFEST = "site.json"
 WORLD = "world"
 PROOFS = "proofs.json"
 # The platform creates a suite's scenario records from this, exactly as the guest's provision
@@ -196,6 +200,256 @@ def _check_servers(root: Path, tools: Sequence[ToolDefinition]) -> None:
         load_servers(root), Path(root), tools, Path(root) / WORLD / "world.sqlite"
     ):
         raise ReleaseError("environment_servers_invalid", "; ".join(problems))
+
+
+_SITE_HOST_LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+_SITE_HOST_PATTERN = re.compile(rf"^{_SITE_HOST_LABEL}(?:\.{_SITE_HOST_LABEL})+$", re.ASCII)
+# RFC 2606 non-resolving TLDs only (never .localhost, which resolves to loopback).
+_RESERVED_SITE_TLDS = frozenset({"test", "example", "invalid"})
+_SITE_BINARY_EXTENSIONS = frozenset(
+    {
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".gif",
+        ".webp",
+        ".ico",
+        ".avif",
+        ".woff",
+        ".woff2",
+        ".ttf",
+        ".otf",
+        ".eot",
+    }
+)
+_SITE_JS_EXTENSIONS = frozenset({".js", ".mjs", ".cjs"})
+_SITE_MARKUP_EXTENSIONS = frozenset({".html", ".htm", ".svg", ".xml", ".xhtml"})
+_SITE_EXTERNAL_SCHEME = re.compile(
+    r"\b(https?|wss?):[/\\]{2,}([^\s\"'`<>()]+)", re.IGNORECASE | re.ASCII
+)
+_SITE_PROTOCOL_RELATIVE_JS = re.compile(
+    r"""['"`]\s*(?:/[/\\]+|\\/)([^\s"'`<>()]+)""",
+    re.ASCII,
+)
+_SITE_PROTOCOL_RELATIVE_MARKUP = re.compile(
+    r"""(?:^|[\s"'`(=,])(?:/[/\\]+|\\/)([^\s"'`<>()]+)""",
+    re.ASCII,
+)
+_SITE_API_CALL = re.compile(r"/api/([A-Za-z_][A-Za-z0-9_-]*)")
+_SITE_SEED_PREVIEW_ROWS = 20
+_SITE_RUNTIME_TABLES = frozenset({"clock", "session_caller", "current_actor"})
+
+
+def _check_site_url_authority(raw_url: str, *, own_host: str, rel: str) -> None:
+    """Refuse any URL whose authority is not `own_host` (including userinfo, IPv6, percent-encoding)."""
+    try:
+        parsed = urlsplit(raw_url)
+    except ValueError as exc:
+        raise ReleaseError(
+            "site_external_reference",
+            f"{rel}: malformed URL {raw_url!r} is forbidden in a simulated site",
+        ) from exc
+    netloc = parsed.netloc
+    if (
+        not netloc
+        or parsed.username is not None
+        or parsed.password is not None
+        or "@" in netloc
+        or "[" in netloc
+        or "]" in netloc
+        or "%" in netloc
+        or "\\" in netloc
+        or not parsed.hostname
+        or parsed.hostname.lower() != own_host
+    ):
+        raise ReleaseError(
+            "site_external_reference",
+            f"{rel}: external URL authority {netloc!r} is forbidden in a simulated site",
+        )
+
+
+class SiteManifest(_Strict):
+    """A simulated website packaged inside an environment release (`site.json`)."""
+
+    host: str = Field(min_length=1)
+    name: str = Field(min_length=1)
+    kind: str = Field(min_length=1)
+    version: str = Field(min_length=1)
+    pages: list[str] = Field(min_length=1)
+    seed_label: str = Field(min_length=1)
+    reset_method: str = Field(min_length=1)
+    changes: str = ""
+
+    @field_validator("pages")
+    @classmethod
+    def _page_paths(cls, value: list[str]) -> list[str]:
+        for page in value:
+            if not isinstance(page, str) or not page.startswith("/"):
+                raise ValueError(f"page route must start with '/': {page!r}")
+        return value
+
+
+def validate_site_host(host: str) -> str:
+    """Validate that a simulated site host is a single hostname under a reserved TLD."""
+    if not isinstance(host, str) or not host or host != host.strip():
+        raise ReleaseError(
+            "site_host_invalid",
+            f"simulated site host {host!r} must be a single hostname under a reserved TLD "
+            f"({', '.join('.' + t for t in sorted(_RESERVED_SITE_TLDS))})",
+        )
+    normalized = host.lower()
+    if (
+        len(normalized) > 253
+        or _SITE_HOST_PATTERN.fullmatch(normalized) is None
+        or normalized.rsplit(".", 1)[-1] not in _RESERVED_SITE_TLDS
+    ):
+        raise ReleaseError(
+            "site_host_invalid",
+            f"simulated site host {host!r} must be a single hostname under a reserved TLD "
+            f"({', '.join('.' + t for t in sorted(_RESERVED_SITE_TLDS))})",
+        )
+    return normalized
+
+
+def is_site_release(root: Path) -> bool:
+    """Whether `root` packages a simulated website (`site.json`)."""
+    return (Path(root) / SITE_MANIFEST).is_file()
+
+
+def load_site_manifest(root: Path) -> SiteManifest | None:
+    """Load and validate `site.json` beside `site/index.html`, or None for a non-site release."""
+    root = Path(root)
+    manifest_path = root / SITE_MANIFEST
+    site_dir = root / SITE
+    if not manifest_path.is_file():
+        if site_dir.exists():
+            raise ReleaseError(
+                "environment_site_invalid",
+                f"{SITE}/ is present without {SITE_MANIFEST}",
+            )
+        return None
+    raw = _read_json(manifest_path, "environment_site_invalid")
+    if isinstance(raw, dict) and isinstance(raw.get("host"), str):
+        validate_site_host(raw["host"])
+    site = _validated(SiteManifest, raw, "environment_site_invalid")
+    validate_site_host(site.host)
+    if not site_dir.is_dir() or not (site_dir / "index.html").is_file():
+        raise ReleaseError(
+            "environment_site_invalid",
+            f"{SITE_MANIFEST} requires {SITE}/index.html",
+        )
+    return site
+
+
+def _check_site(root: Path, tools: Sequence[ToolDefinition]) -> SiteManifest | None:
+    """Validate `site.json` and scan static site assets (defense-in-depth alongside runtime CSP and egress)."""
+    site = load_site_manifest(root)
+    if site is None:
+        return None
+    own_host = site.host.lower()
+    known_tools = {tool.name for tool in tools}
+    site_dir = Path(root) / SITE
+    for path in sorted(site_dir.rglob("*")):
+        rel = path.relative_to(root).as_posix()
+        if path.is_symlink():
+            raise ReleaseError(
+                "environment_site_invalid",
+                f"{rel}: symlinks are forbidden inside {SITE}/",
+            )
+        if not path.is_file():
+            continue
+        if _is_stray(path.relative_to(root)):
+            continue
+        suffix = path.suffix.lower()
+        if suffix in _SITE_BINARY_EXTENSIONS:
+            continue
+        try:
+            text = path.read_text(encoding="utf-8")
+        except UnicodeDecodeError as exc:
+            raise ReleaseError(
+                "site_external_reference",
+                f"{rel}: non-UTF-8 text asset cannot be verified for external references",
+            ) from exc
+        views = [text]
+        if suffix in _SITE_MARKUP_EXTENSIONS:
+            unescaped = html.unescape(text)
+            if unescaped != text:
+                views.append(unescaped)
+        proto_pattern = (
+            _SITE_PROTOCOL_RELATIVE_JS
+            if suffix in _SITE_JS_EXTENSIONS
+            else _SITE_PROTOCOL_RELATIVE_MARKUP
+        )
+        for content in views:
+            for match in _SITE_EXTERNAL_SCHEME.finditer(content):
+                scheme = match.group(1).lower()
+                rest = match.group(2).lstrip("/\\")
+                if not rest:
+                    raise ReleaseError(
+                        "site_external_reference",
+                        f"{rel}: malformed external URL {match.group(0)!r} is forbidden in a simulated site",
+                    )
+                _check_site_url_authority(f"{scheme}://{rest}", own_host=own_host, rel=rel)
+            for match in proto_pattern.finditer(content):
+                target = match.group(1).lstrip("/\\")
+                if not target:
+                    continue
+                _check_site_url_authority("http://" + target, own_host=own_host, rel=rel)
+        for match in _SITE_API_CALL.finditer(text):
+            tool_name = match.group(1)
+            if tool_name not in known_tools:
+                raise ReleaseError(
+                    "site_tool_unknown",
+                    f"{rel}: /api/{tool_name} is not declared in {TOOLS}",
+                )
+    return site
+
+
+def _site_seed_preview(database: Path) -> list[dict[str, Any]]:
+    """Per-table seed preview (name, row count, columns, first 20 rows) for `metadata.site`."""
+    if not database.is_file():
+        return []
+    connection = sqlite3.connect(database)
+    try:
+        tables = [
+            row[0]
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name"
+            )
+            if not row[0].startswith(("_", "sqlite_"))
+            and row[0] != POLICY_TABLE
+            and row[0] not in _SITE_RUNTIME_TABLES
+        ]
+        previews: list[dict[str, Any]] = []
+        for table in tables:
+            info = connection.execute(f'PRAGMA table_info("{table}")').fetchall()
+            columns = [str(col[1]) for col in info]
+            pk_cols = [str(col[1]) for col in sorted(info, key=lambda c: c[5]) if col[5] > 0]
+            order = (
+                " ORDER BY " + ", ".join(f'"{col}"' for col in pk_cols)
+                if pk_cols
+                else ""
+            )
+            row_count = int(
+                connection.execute(f'SELECT count(*) FROM "{table}"').fetchone()[0]
+            )
+            rows = [
+                dict(zip(columns, row, strict=True))
+                for row in connection.execute(
+                    f'SELECT * FROM "{table}"{order} LIMIT {_SITE_SEED_PREVIEW_ROWS}'
+                ).fetchall()
+            ]
+            previews.append(
+                {
+                    "name": table,
+                    "rows": row_count,
+                    "columns": columns,
+                    "preview": rows,
+                }
+            )
+        return previews
+    finally:
+        connection.close()
 
 
 def server_problems(
@@ -891,6 +1145,7 @@ def _check_environment_contents(
             f"{POLICY_TABLE} holds {seeded} but the policy defaults are {defaults}",
         )
     _check_servers(root, tools)
+    _check_site(root, tools)
     return tools, policy
 
 
@@ -1033,6 +1288,13 @@ def seal_environment_release(
         root / ENVIRONMENT_MANIFEST,
         {"extends": extends.model_dump() if extends else None},
     )
+    effective_metadata = dict(metadata or {})
+    if site := load_site_manifest(root):
+        effective_metadata["site"] = {
+            **site.model_dump(mode="json"),
+            "host": site.host.lower(),
+            "seed_preview": _site_seed_preview(root / WORLD / "world.sqlite"),
+        }
     release = _validated(
         EnvironmentReleaseV1,
         {
@@ -1048,7 +1310,7 @@ def seal_environment_release(
                 record.model_dump() for record in list_files(root, ENVIRONMENT_MANIFEST)
             ],
             "provenance": {"derived_from": derived_from},
-            "metadata": dict(metadata or {}),
+            "metadata": effective_metadata,
         },
         "environment_release_invalid",
     )
@@ -1898,18 +2160,23 @@ def seal_agent_binding(
         "binding_invalid",
     )
     if binding.mode is BindingMode.CANONICAL:
-        known = {
-            tool.name for tool in load_tools(Path(environment_root))
-        } | attached_tool_names(Path(environment_root))
-        if unknown := sorted(set(agent_tools) - known):
-            raise ReleaseError("binding_tool_unknown", ", ".join(unknown))
-        # A canonical binding serves every environment tool: an agent declaring fewer would be
-        # granted the rest. It is bound tool_routed, onto its own tools only.
-        if missing := sorted(known - set(agent_tools)):
-            raise ReleaseError(
-                "binding_tools_differ",
-                f"a canonical agent has every environment tool; this one lacks {', '.join(missing)}",
-            )
+        if not agent_tools and is_site_release(Path(environment_root)):
+            # A zero-tool browser agent on a simulated site acts through the site's pages
+            # rather than calling the release's tools directly.
+            pass
+        else:
+            known = {
+                tool.name for tool in load_tools(Path(environment_root))
+            } | attached_tool_names(Path(environment_root))
+            if unknown := sorted(set(agent_tools) - known):
+                raise ReleaseError("binding_tool_unknown", ", ".join(unknown))
+            # A canonical binding serves every environment tool: an agent declaring fewer would be
+            # granted the rest. It is bound tool_routed, onto its own tools only.
+            if missing := sorted(known - set(agent_tools)):
+                raise ReleaseError(
+                    "binding_tools_differ",
+                    f"a canonical agent has every environment tool; this one lacks {', '.join(missing)}",
+                )
     if binding.mode is BindingMode.TOOL_ROUTED:
         check_tool_routed(
             binding,
@@ -2032,6 +2299,10 @@ HOSTED_AGENT = "hosted_agent"
 MCP_CLIENT = "mcp_client"
 WORLD_MCP = "world-mcp"
 WORLD_MCP_CAPABILITY = "world_mcp"
+SITE_SERVER = "site-server"
+SITE_CAPABILITY = "site"
+SITE_KEY_HEADER = "x-alk-site-key"
+SIMULATED_SITES = "simulated_sites"
 _COMPOSABLE_CONNECTORS = {"retell_chat", "retell", "vapi", HOSTED_AGENT, MCP_CLIENT}
 CHAT_CONNECTORS = frozenset({"retell_chat", HOSTED_AGENT, MCP_CLIENT})
 _COMPOSABLE_MODES = {BindingMode.CANONICAL, BindingMode.TOOL_ROUTED}
@@ -2115,6 +2386,8 @@ def _contract(
     modality: str,
     tools: Sequence[Any],
     runtime: Mapping[str, Any] | None = None,
+    *,
+    environment_needs: Sequence[str] = (),
 ) -> dict[str, Any]:
     """The `contract.json` the runners read: the agent's view of the tools it calls (release
     `ToolDefinition`s, or a `tool_routed` binding's `agent_tools`), and, for a code agent the run
@@ -2140,8 +2413,25 @@ def _contract(
         agent=name,
         modality=modality,
         tools=specs,
+        environment_needs=list(environment_needs),
         runtime=Runtime.model_validate(dict(runtime)) if runtime else None,
     ).model_dump(mode="json")
+
+
+def _copy_site_assets(world_root: Path, server: Path) -> None:
+    """Copy a simulated site's static assets and manifest into the bundle's tool-server dir."""
+    if (world_root / SITE).is_dir():
+        def _ignore_stray(directory: str, names: list[str]) -> set[str]:
+            base = Path(directory)
+            return {
+                name
+                for name in names
+                if _is_stray((base / name).relative_to(world_root))
+            }
+
+        shutil.copytree(world_root / SITE, server / SITE, ignore=_ignore_stray)
+    if (world_root / SITE_MANIFEST).is_file():
+        shutil.copyfile(world_root / SITE_MANIFEST, server / SITE_MANIFEST)
 
 
 CODE_AGENT = "code_agent"  # the job metadata key of a declared agent the run starts from its source
@@ -2152,6 +2442,9 @@ def _code_agent_process(
     job: Any,
     code_agent: Mapping[str, Any],
     agent_tools: Sequence[str] = (),
+    *,
+    browser_only: bool = False,
+    depends_on: Sequence[str] = (WORLD_MCP,),
 ) -> tuple[Any, dict[str, Any], list[Any]]:
     """The process of a customer's code agent on a prebuilt world, its capabilities and readiness.
 
@@ -2206,61 +2499,71 @@ def _code_agent_process(
             "compose_agent_unplanned",
             f"the agent needs services a prebuilt world does not run: {', '.join(extra)}",
         )
-    bound = in_process_door_bindings(entrypoints, language)
-    if not bound:
-        raise ReleaseError(
-            "compose_agent_tools_unbound",
-            "none of the agent's tools runs in its own process, so none can be routed to the world",
+    if browser_only:
+        # A zero-tool browser agent on a simulated site drives the browser against site-server
+        # instead of routing in-process tools through a world door or MCP endpoint. Do not set
+        # ALK_WORLD_DOOR_* so require_world_door never waits for a door mark that will not come.
+        control = control.model_copy(
+            update={
+                "depends_on": list(depends_on),
+            }
         )
-    if unrouted := sorted(set(agent_tools) - {item["name"] for item in bound}):
-        raise ReleaseError(
-            "compose_agent_tools_unbound",
-            "these tools of the agent can't be routed to the world, so they would run their own "
-            f"code against your systems: {', '.join(unrouted)}",
+    else:
+        bound = in_process_door_bindings(entrypoints, language)
+        if not bound:
+            raise ReleaseError(
+                "compose_agent_tools_unbound",
+                "none of the agent's tools runs in its own process, so none can be routed to the world",
+            )
+        if unrouted := sorted(set(agent_tools) - {item["name"] for item in bound}):
+            raise ReleaseError(
+                "compose_agent_tools_unbound",
+                "these tools of the agent can't be routed to the world, so they would run their own "
+                f"code against your systems: {', '.join(unrouted)}",
+            )
+        run_command = run_bound_script_as_module(
+            control.run_command, bound, control.environment
         )
-    run_command = run_bound_script_as_module(
-        control.run_command, bound, control.environment
-    )
-    # Only a start compose reads to the end is run: a module started by its file
-    # path runs as `__main__`, out of the door's reach, and a start it can't read may
-    # do that or keep the door's hook from loading. The files it loads are compared
-    # with the bound modules' files in the source, so a bound module's file imported
-    # under another name is refused too.
-    refusal = route_start_refusal(
-        run_command,
-        bound,
-        control.environment,
-        source=source,
-        working_directory=control.working_directory,
-        subfolder=getattr(getattr(job, "source", None), "subfolder", None),
-    )
-    if refusal:
-        names = ", ".join(sorted(item["name"] for item in bound))
-        raise ReleaseError(
-            "compose_agent_tools_unbound",
-            "these tools of the agent can't be routed to the world, because "
-            f"{refusal}, so they would run their own code against your systems: "
-            f"{names}. Start the agent with {ROUTE_START_FORMS}",
+        # Only a start compose reads to the end is run: a module started by its file
+        # path runs as `__main__`, out of the door's reach, and a start it can't read may
+        # do that or keep the door's hook from loading. The files it loads are compared
+        # with the bound modules' files in the source, so a bound module's file imported
+        # under another name is refused too.
+        refusal = route_start_refusal(
+            run_command,
+            bound,
+            control.environment,
+            source=source,
+            working_directory=control.working_directory,
+            subfolder=getattr(getattr(job, "source", None), "subfolder", None),
         )
-    environment = {
-        **control.environment,
-        "ALK_WORLD_DOOR_URL": f"{{{{{WORLD_MCP_CAPABILITY.upper()}_URL}}}}",
-        "ALK_WORLD_DOOR_ROUTE": "mcp",
-        "ALK_WORLD_DOOR_BINDINGS": json.dumps(bound, sort_keys=True),
-        # The door writes this once it is in place; the runner waits for it before
-        # the first turn.
-        "ALK_WORLD_DOOR_MARK": "{{WORLD_DIR}}/world-door.installed",
-    }
-    framework = str(code_agent.get("framework") or "").strip()
-    if framework:
-        environment["ALK_WORLD_DOOR_FRAMEWORK"] = framework
-    control = control.model_copy(
-        update={
-            "environment": environment,
-            "run_command": run_command,
-            "depends_on": [WORLD_MCP],
+        if refusal:
+            names = ", ".join(sorted(item["name"] for item in bound))
+            raise ReleaseError(
+                "compose_agent_tools_unbound",
+                "these tools of the agent can't be routed to the world, because "
+                f"{refusal}, so they would run their own code against your systems: "
+                f"{names}. Start the agent with {ROUTE_START_FORMS}",
+            )
+        environment = {
+            **control.environment,
+            "ALK_WORLD_DOOR_URL": f"{{{{{WORLD_MCP_CAPABILITY.upper()}_URL}}}}",
+            "ALK_WORLD_DOOR_ROUTE": "mcp",
+            "ALK_WORLD_DOOR_BINDINGS": json.dumps(bound, sort_keys=True),
+            # The door writes this once it is in place; the runner waits for it before
+            # the first turn.
+            "ALK_WORLD_DOOR_MARK": "{{WORLD_DIR}}/world-door.installed",
         }
-    )
+        framework = str(code_agent.get("framework") or "").strip()
+        if framework:
+            environment["ALK_WORLD_DOOR_FRAMEWORK"] = framework
+        control = control.model_copy(
+            update={
+                "environment": environment,
+                "run_command": run_command,
+                "depends_on": list(depends_on),
+            }
+        )
     capabilities = {
         slug: capability
         for slug, capability in plan.capabilities.items()
@@ -2868,6 +3171,7 @@ def compose_bundle(
             f"on {MCP_CLIENT} are",
         )
     target_id = ""
+    declared_tools: list[Any] | None = None
     if hosted:
         from .hosted_agent import AgentSpec
 
@@ -2880,10 +3184,11 @@ def compose_bundle(
                 "run_inputs_mismatch", "the run's agent spec is not the one bound"
             )
     elif declared:
-        from .adaptation.declared import declared_digest
+        from .adaptation.declared import declared_digest, declared_profile
 
         try:
             digest = declared_digest(job.agent.config)
+            declared_tools = list(declared_profile(job.agent.config).get("tools") or [])
         except ValueError as exc:
             raise ReleaseError("compose_job_invalid", str(exc)) from exc
         if digest != binding.agent.provider_digest:
@@ -2907,15 +3212,22 @@ def compose_bundle(
         raise ReleaseError("compose_output_exists", str(output))
 
     world_root = directories[-1]
+    site = load_site_manifest(world_root)
     tools = load_tools(world_root)
-    agent_tools = (
-        list(binding.agent_tools) if binding.mode is BindingMode.TOOL_ROUTED else tools
-    )
+    browser_only_site = site is not None and declared and not declared_tools
+    if browser_only_site:
+        agent_tools: list[Any] = []
+        environment_needs: list[str] = ["browser"]
+    else:
+        agent_tools = (
+            list(binding.agent_tools) if binding.mode is BindingMode.TOOL_ROUTED else tools
+        )
+        environment_needs = []
     agent_tool_names = sorted(tool.name for tool in agent_tools)
     modality = "chat" if connector in CHAT_CONNECTORS else "voice"
     # Provider agents reach the world's tools through the webhook tool server; our agent and a
     # declared agent reach the same tools over MCP (a declared agent under its own tool names,
-    # through the binding). All run from the same directory through WorldTools.
+    # through the binding). A zero-tool browser agent on a simulated site uses site-server alone.
     if over_mcp:
         server_name, capability, health = WORLD_MCP, WORLD_MCP_CAPABILITY, "/healthz"
         run_command = [interpreter, "-m", "fi.alk.harness.world_mcp"]
@@ -2928,7 +3240,8 @@ def compose_bundle(
             "EVENT_PATH": PROVIDER_EVENT_PATH,
             "REQUEST_BINDING": "1",
         }
-    if reads_database(load_servers(world_root)):
+    needs_reader = reads_database(load_servers(world_root))
+    if needs_reader:
         server_environment["WORLD_READER_DATABASE_URL"] = (
             "{{WORLD_READER_DATABASE_URL}}"
         )
@@ -2942,9 +3255,100 @@ def compose_bundle(
             job,
             code_agent,
             [tool.name for tool in agent_tools],
+            browser_only=browser_only_site,
+            depends_on=[SITE_SERVER] if browser_only_site else [WORLD_MCP],
         )
         agent_processes = [agent_process]
         agent_runtime = code_agent["runtime"]
+    site_processes: list[Any] = []
+    site_capabilities: dict[str, Any] = {}
+    site_readiness: list[Any] = []
+    site_metadata: dict[str, Any] = {}
+    if site is not None:
+        site_env = {
+            "PORT": f"{{{{PORT_{SITE_SERVER}}}}}",
+            "DATABASE_URL": "{{WORLD_DATABASE_URL}}",
+            "SITE_KEY": "{{SITE_KEY}}",
+        }
+        if needs_reader:
+            site_env["WORLD_READER_DATABASE_URL"] = "{{WORLD_READER_DATABASE_URL}}"
+        site_processes = [
+            SourceProcess(
+                name=SITE_SERVER,
+                working_directory=TOOL_SERVER_DIRECTORY,
+                source_origin="bundle",
+                run_command=[interpreter, "-m", "fi.alk.harness.site_server"],
+                environment=site_env,
+                started_check=StartedCheck(port=True, timeout_seconds=180),
+                user=ProcessUser.SVC_TOOLS,
+                depends_on=["world-db"],
+            )
+        ]
+        site_capabilities = {
+            SITE_CAPABILITY: CapabilityV2(
+                protocol=CapabilityProtocol.HTTP,
+                service=SITE_SERVER,
+                container_port=8080,
+                configuration_name="SITE_URL",
+            )
+        }
+        site_readiness = [
+            ReadinessProbeV2(
+                capability=SITE_CAPABILITY, path="/healthz", timeout_seconds=180
+            )
+        ]
+        site_metadata = {
+            SIMULATED_SITES: [
+                {
+                    "host": site.host.lower(),
+                    "name": site.name,
+                    "capability": SITE_CAPABILITY,
+                    "release": environments[-1].digest,
+                    "version": site.version,
+                }
+            ]
+        }
+    tool_server_processes = (
+        []
+        if browser_only_site
+        else [
+            SourceProcess(
+                name=server_name,
+                working_directory=TOOL_SERVER_DIRECTORY,
+                source_origin="bundle",
+                run_command=run_command,
+                environment={
+                    "PORT": f"{{{{PORT_{server_name}}}}}",
+                    "DATABASE_URL": "{{WORLD_DATABASE_URL}}",
+                    **server_environment,
+                },
+                started_check=StartedCheck(port=True, timeout_seconds=180),
+                user=ProcessUser.SVC_TOOLS,
+                depends_on=["world-db"],
+            )
+        ]
+    )
+    tool_server_capabilities = (
+        {}
+        if browser_only_site
+        else {
+            capability: CapabilityV2(
+                protocol=CapabilityProtocol.HTTP,
+                service=server_name,
+                container_port=8080,
+                configuration_name=f"{capability.upper()}_URL",
+            )
+        }
+    )
+    tool_server_readiness = (
+        []
+        if browser_only_site
+        else [
+            ReadinessProbeV2(
+                capability=capability, path=health, timeout_seconds=180
+            )
+        ]
+    )
     staging = Path(tempfile.mkdtemp(prefix=f".{output.name}.", dir=output.parent))
     try:
         shutil.copytree(
@@ -2967,13 +3371,21 @@ def compose_bundle(
             shutil.copyfile(world_root / SERVERS, server / SERVERS)
         if (world_root / ATTACHED).is_dir():
             shutil.copytree(world_root / ATTACHED, server / ATTACHED)
+        if site is not None:
+            _copy_site_assets(world_root, server)
         shutil.copyfile(binding_path, server / BINDING_FILE)
         shutil.copyfile(
             Path(__file__).with_name("release_tool_server.py"), server / "server.py"
         )
         (staging / "contract.json").write_text(
             json.dumps(
-                _contract(suite.name, modality, agent_tools, agent_runtime),
+                _contract(
+                    suite.name,
+                    modality,
+                    agent_tools,
+                    agent_runtime,
+                    environment_needs=environment_needs,
+                ),
                 indent=2,
                 sort_keys=True,
             )
@@ -2998,20 +3410,8 @@ def compose_bundle(
             ),
             processes=[
                 _managed_world_db(),
-                SourceProcess(
-                    name=server_name,
-                    working_directory=TOOL_SERVER_DIRECTORY,
-                    source_origin="bundle",
-                    run_command=run_command,
-                    environment={
-                        "PORT": f"{{{{PORT_{server_name}}}}}",
-                        "DATABASE_URL": "{{WORLD_DATABASE_URL}}",
-                        **server_environment,
-                    },
-                    started_check=StartedCheck(port=True, timeout_seconds=180),
-                    user=ProcessUser.SVC_TOOLS,
-                    depends_on=["world-db"],
-                ),
+                *tool_server_processes,
+                *site_processes,
                 *agent_processes,
             ],
             seed=Seed(
@@ -3040,19 +3440,14 @@ def compose_bundle(
                     container_port=5432,
                     configuration_name="WORLD_DATABASE_URL",
                 ),
-                capability: CapabilityV2(
-                    protocol=CapabilityProtocol.HTTP,
-                    service=server_name,
-                    container_port=8080,
-                    configuration_name=f"{capability.upper()}_URL",
-                ),
+                **tool_server_capabilities,
+                **site_capabilities,
                 **agent_capabilities,
             },
             readiness=[
                 ReadinessProbeV2(capability="world_db", timeout_seconds=180),
-                ReadinessProbeV2(
-                    capability=capability, path=health, timeout_seconds=180
-                ),
+                *tool_server_readiness,
+                *site_readiness,
                 *agent_readiness,
             ],
             files=list_files(staging, BUNDLE_V2_MANIFEST),
@@ -3089,6 +3484,7 @@ def compose_bundle(
                         ).model_dump(mode="json")
                     }
                 ),
+                **site_metadata,
                 "release": {
                     "run_manifest": manifest.digest,
                     "environment": [ref.digest for ref in manifest.environment],
