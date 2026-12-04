@@ -2001,29 +2001,34 @@ _ELSEWHERE = "elsewhere.test"
 def _redirecting_transport(monkeypatch, status):
     """Answer the collector with a redirect to another host, and anything else 200.
 
-    At the adapter, below every session, so a redirect a session follows shows up as
-    a second request. Returns the list of (host, headers) each request carried.
+    At urllib3's connection pool, below every session and adapter, so the routing
+    functions of requests stay as they are (fi-instrumentation checks them) and a
+    redirect a session follows shows up as a second request. Returns the list of
+    (host, headers) each request carried.
     """
-    from urllib.parse import urlsplit
+    import io
+
+    import urllib3
+    from urllib3.connectionpool import HTTPConnectionPool
 
     seen = []
 
-    def send(self, request, **kwargs):
-        host = urlsplit(request.url).hostname
-        seen.append((host, dict(request.headers)))
-        response = requests.Response()
-        response.request = request
-        response.url = request.url
-        response.raw = None
-        response._content = b""
-        if host == _COLLECTOR:
-            response.status_code = status
-            response.headers["Location"] = f"http://{_ELSEWHERE}/v1/traces"
-        else:
-            response.status_code = 200
-        return response
+    def urlopen(self, method, url, body=None, headers=None, **kwargs):
+        seen.append((self.host, dict(headers or {})))
+        answer = {"Content-Length": "0"}
+        code = 200
+        if self.host == _COLLECTOR:
+            code = status
+            answer["Location"] = f"http://{_ELSEWHERE}/v1/traces"
+        return urllib3.HTTPResponse(
+            body=io.BytesIO(b""),
+            headers=answer,
+            status=code,
+            preload_content=False,
+            request_method=method,
+        )
 
-    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", send)
+    monkeypatch.setattr(HTTPConnectionPool, "urlopen", urlopen)
     return seen
 
 
