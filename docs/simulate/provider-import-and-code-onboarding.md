@@ -115,6 +115,14 @@ Every stdio server in the file is replaced, including one that serves none of th
 answers every call as not served. A `.mcp.json` that can't be read is refused at compose. Other
 entries (HTTP servers) and every other key of the file are kept as they are.
 
+A setting the agent's reading lists as required, but that only a replaced stdio server reads (named
+in the server's own module or its entry's `env`), is not asked of the agent at compose, since no
+world ever runs that server. It is still asked for when any other file of the agent names it (code
+in any language, config, an example env file, a start script, including hidden folders such as
+`.agent/`), or when the agent's own code imports the server's module. Documents, version-control,
+virtual-env, cache and dependency folders don't count, and a file too large or unreadable to scan
+keeps every setting.
+
 Not covered yet: Node and other languages; servers the agent's code starts itself rather than
 through `.mcp.json`; other config files (`mcp.json`, `claude_desktop_config.json`, a framework's own
 settings); Windows-style paths in a server's command.
