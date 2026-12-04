@@ -2072,19 +2072,52 @@ def test_exporters_built_elsewhere_keep_their_default_redirects(_collector_env):
 
 
 def test_an_exporter_whose_redirects_cannot_be_bounded_turns_tracing_off(
-    _real_begin, monkeypatch
+    _real_begin, monkeypatch, caplog
 ):
-    from fi_instrumentation import otel as fi_otel
+    from fi_instrumentation.otel import HTTPSpanExporter
 
-    class _NoSession:
-        def __init__(self, *args, **kwargs):
-            pass
+    built = []
 
-    monkeypatch.setattr(fi_otel, "HTTPSpanExporter", _NoSession)
-    monkeypatch.setattr(observability, "_exporter", _REAL_EXPORTER)
+    def sessionless_exporter():
+        # A real exporter, so register() and everything before it run as usual; only
+        # this exporter's session is gone, so the bound itself is what fails.
+        exporter = HTTPSpanExporter()
+        exporter._session = None
+        built.append(exporter)
+        observability._refuse_redirects(exporter)
+        return exporter
+
+    monkeypatch.setattr(observability, "_exporter", sessionless_exporter)
 
     _real_begin.begin()
 
+    assert len(built) == 1
+    assert _warnings(caplog) == ["tracing off: RuntimeError"]
     assert observability._tracer is None
     assert observability._provider is None
     assert _real_begin.posts == []
+
+
+@pytest.mark.parametrize("session", [None, object()])
+def test_refusing_redirects_without_a_bounded_session_raises(session):
+    class _Exporter:
+        pass
+
+    exporter = _Exporter()
+    exporter._session = session
+
+    with pytest.raises(RuntimeError):
+        observability._refuse_redirects(exporter)
+
+
+def test_refusing_redirects_bounds_only_this_exporters_session():
+    class _Exporter:
+        pass
+
+    exporter = _Exporter()
+    exporter._session = requests.Session()
+
+    observability._refuse_redirects(exporter)
+
+    assert exporter._session.max_redirects == 0
+    assert requests.Session().max_redirects == requests.models.DEFAULT_REDIRECT_LIMIT
