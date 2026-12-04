@@ -8,9 +8,10 @@ meet it. It is kept apart from `process_runtime.py`, which calls it, and imports
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
 from pydantic import ValidationError
 
@@ -24,20 +25,80 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-def read_browser_allowed_sites(work_directory: Path) -> tuple[str, ...] | None:
-    """The sites the environment's browser may open, from `/work/job.json` `metadata.browser_allowed_sites`; None
-    when the environment has no browser. A list that is present and wrong fails the spawn, as the build's start
-    would have."""
-    from .browser_environment import SitesProblem, allowed_sites
+def read_simulated_sites(
+    bundle_metadata: Mapping[str, Any] | None,
+) -> tuple[tuple[str, str], ...]:
+    """Validate `(host, capability)` simulated-site declarations from a bundle's metadata."""
+    from .browser_environment import SIMULATED_SITES
+    from .releases import SITE_CAPABILITY, ReleaseError, validate_site_host
 
+    if (
+        not isinstance(bundle_metadata, Mapping)
+        or SIMULATED_SITES not in bundle_metadata
+    ):
+        return ()
+    raw = bundle_metadata[SIMULATED_SITES]
+    if raw is None:
+        return ()
+    if not isinstance(raw, list):
+        raise _browser_unknown("the bundle's simulated_sites must be a list")
+    sites: dict[str, str] = {}
+    for index, entry in enumerate(raw):
+        if not isinstance(entry, Mapping):
+            raise _browser_unknown(
+                f"the bundle's simulated_sites[{index}] must be an object with a host"
+            )
+        try:
+            host = validate_site_host(entry.get("host"))  # type: ignore[arg-type]
+        except ReleaseError as exc:
+            raise _browser_unknown(str(exc)) from exc
+        raw_cap = entry.get("capability")
+        if raw_cap is None:
+            capability = SITE_CAPABILITY
+        elif isinstance(raw_cap, str) and raw_cap.strip():
+            capability = raw_cap.strip()
+        else:
+            raise _browser_unknown(
+                f"simulated site {host!r} has an invalid capability name"
+            )
+        existing = sites.get(host)
+        if existing is not None and existing != capability:
+            raise _browser_unknown(
+                f"simulated site {host!r} maps to conflicting capabilities"
+            )
+        sites[host] = capability
+    return tuple(sites.items())
+
+
+def read_browser_allowed_sites(
+    work_directory: Path,
+    *,
+    bundle_metadata: Mapping[str, Any] | None = None,
+) -> tuple[str, ...] | None:
+    """The sites the environment's browser may open, from `/work/job.json` `metadata.browser_allowed_sites`
+    and/or `metadata.simulated_sites` (on the job or sealed bundle); None when the environment has no browser.
+    A list that is present and wrong fails the spawn, as the build's start would have."""
+    from .browser_environment import SIMULATED_SITES, SitesProblem, allowed_sites
     from .process_runtime import read_job_json
 
+    bundle_sim = read_simulated_sites(bundle_metadata)
     raw = read_job_json(work_directory, _browser_unknown)
-    if raw is None:
+    if raw is None and not bundle_sim:
         return None
-    metadata = raw.get("metadata") if isinstance(raw, dict) else None
+    metadata: dict[str, Any] = (
+        dict(raw["metadata"])
+        if isinstance(raw, dict) and isinstance(raw.get("metadata"), dict)
+        else {}
+    )
+    if bundle_sim:
+        bundle_entries = [{"host": host, "capability": cap} for host, cap in bundle_sim]
+        existing_sim = metadata.get(SIMULATED_SITES)
+        if existing_sim is None:
+            metadata[SIMULATED_SITES] = bundle_entries
+        elif isinstance(existing_sim, list):
+            metadata[SIMULATED_SITES] = [*existing_sim, *bundle_entries]
     try:
-        return allowed_sites(metadata if isinstance(metadata, dict) else None)
+        return allowed_sites(metadata)
     except SitesProblem as problem:
         raise _browser_unknown(problem.failure.message) from problem
 
@@ -91,8 +152,62 @@ def contract_needs_browser(bundle_dir: Path | None) -> bool:
     return "browser" in how_it_runs(contract).needs
 
 
+def has_browser_sites(context: SpawnContext) -> bool:
+    return context.browser_allowed_sites is not None or bool(context.simulated_sites)
+
+
 def browser_started(context: SpawnContext) -> bool:
-    return context.browser_allowed_sites is not None and context.needs_browser
+    return has_browser_sites(context) and context.needs_browser
+
+
+def simulated_site_routes(
+    context: SpawnContext,
+    world_index: int,
+    endpoints: Mapping[str, RuntimeEndpoint],
+) -> dict[str, tuple[int, str]]:
+    """Build `{host: (loopback_port, site_key)}` routes for this world's browser proxy.
+
+    Fails closed when simulated sites are declared without a rotated `SITE_KEY` or a loopback HTTP
+    endpoint for their capability.
+    """
+    from .releases import ReleaseError, validate_site_host
+
+    if not context.simulated_sites:
+        return {}
+    site_key = context.site_keys.get(world_index)
+    if not site_key:
+        raise _browser_unknown(
+            f"world {world_index} declares simulated sites but has no SITE_KEY"
+        )
+    routes: dict[str, tuple[int, str]] = {}
+    for raw_host, capability in context.simulated_sites:
+        try:
+            host = validate_site_host(raw_host)
+        except ReleaseError as exc:
+            raise _browser_unknown(str(exc)) from exc
+        endpoint = endpoints.get(capability)
+        if endpoint is None:
+            raise _browser_unknown(
+                f"simulated site {host!r} capability {capability!r} has no endpoint in world {world_index}"
+            )
+        parsed = urlsplit(endpoint.address)
+        endpoint_host = (parsed.hostname or "").strip().lower()
+        try:
+            port = parsed.port
+        except ValueError:
+            port = None
+        if (
+            endpoint.protocol != "http"
+            or parsed.scheme.lower() != "http"
+            or endpoint_host not in ("127.0.0.1", "localhost", "::1")
+            or port is None
+            or not 1 <= port <= 65535
+        ):
+            raise _browser_unknown(
+                f"simulated site {host!r} endpoint for capability {capability!r} is not a loopback HTTP address"
+            )
+        routes[host] = (port, site_key)
+    return routes
 
 
 def world_browser_environment(
@@ -102,6 +217,7 @@ def world_browser_environment(
     spawn of the world; nothing where the environment gives the agent no browser."""
     if not browser_started(context):
         return {}
+    routes = simulated_site_routes(context, world_index, endpoints)
     browser = context.browsers.get(world_index)
     if browser is None:
         from .browser_blocked_log import BlockedFileLog
@@ -134,6 +250,14 @@ def world_browser_environment(
                 domain=FailureDomain.INFRASTRUCTURE,
             ) from exc
         context.browsers[world_index] = browser
+    set_routes = getattr(browser, "set_routes", None)
+    if callable(set_routes):
+        try:
+            set_routes(routes)
+        except ValueError as exc:
+            raise _browser_unknown(
+                f"the environment's browser routes are invalid: {exc}"
+            ) from exc
     try:
         browser.start()
     except (OSError, RuntimeError) as exc:
@@ -192,9 +316,17 @@ def kit_browser_factory(context: SpawnContext) -> Callable[[int, Any], Any]:
             if uid is not None:
                 context.chown(profile, uid, gid if gid is not None else -1)
 
+        sim_hosts = {
+            host.strip().lower().rstrip(".") for host, _ in context.simulated_sites
+        }
+        live_sites = tuple(
+            site
+            for site in (context.browser_allowed_sites or ())
+            if site.strip().lower().rstrip(".") not in sim_hosts
+        )
         return KitBrowser(
             binary=binary,
-            sites=context.browser_allowed_sites or (),
+            sites=live_sites,
             log=log,
             directory=world_scratch_dir(
                 context.work_directory, world_index, KIT_BROWSER_FOLDER
@@ -217,7 +349,7 @@ def kit_browser_factory(context: SpawnContext) -> Callable[[int, Any], Any]:
 
 def browser_metadata(context: SpawnContext, world_index: int) -> dict[str, Any]:
     """What the world's runtime says of its browser, for the trial's notices."""
-    if context.browser_allowed_sites is None:
+    if not has_browser_sites(context):
         return {}
     if not context.needs_browser:
         return {"browser": {"state": "not_started"}}

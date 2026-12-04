@@ -1083,3 +1083,243 @@ def test_ci_runs_the_real_chromium_tests_with_the_hosted_image_s_chromium_and_fa
     assert "playwright install --with-deps --no-shell chromium" in steps
     assert "ALK_CHROMIUM" in steps and "websockets" in steps
     assert '! grep -q "skipped"' in steps
+
+
+# Simulated-site routing, HttpsUpgrades, and X-ALK-Site-Key isolation
+
+
+class _KeyedSite(BaseHTTPRequestHandler):
+    expected_key: str = ""
+    seen: list[tuple[str, str, dict[str, str], bytes]] = []
+
+    def log_message(self, *_args: object) -> None:
+        return
+
+    def _handle(self) -> None:
+        length = int(self.headers.get("content-length") or 0)
+        body = self.rfile.read(length) if length else b""
+        headers = {k.lower(): v for k, v in self.headers.items()}
+        _KeyedSite.seen.append((self.command, self.path, headers, body))
+        if (
+            _KeyedSite.expected_key
+            and headers.get("x-alk-site-key") != _KeyedSite.expected_key
+        ):
+            payload = b'{"ok": false, "error": "direct access"}'
+            self.send_response(403)
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+            return
+        payload = json.dumps(
+            {"ok": True, "path": self.path, "headers": headers}
+        ).encode()
+        self.send_response(200)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    do_GET = do_POST = _handle  # noqa: N802 - BaseHTTPRequestHandler API
+
+
+@pytest.fixture()
+def keyed_site():
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _KeyedSite)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    _KeyedSite.expected_key = "lease-site-key-1"
+    _KeyedSite.seen = []
+    try:
+        yield server
+    finally:
+        server.shutdown()
+
+
+def _through_with_headers(
+    proxy: BrowserProxy,
+    url: str,
+    *,
+    headers: dict[str, str] | None = None,
+    data: bytes | None = None,
+) -> tuple[int, bytes]:
+    req = request.Request(url, data=data, headers=headers or {})
+    opener = request.build_opener(request.ProxyHandler({"http": proxy.url}))
+    try:
+        with opener.open(req, timeout=5) as answer:
+            return answer.status, answer.read()
+    except error.HTTPError as exc:
+        return exc.code, exc.read()
+
+
+def _raw_connect(proxy: BrowserProxy, target: str) -> bytes:
+    port = int(proxy.url.rsplit(":", 1)[1])
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as connection:
+        connection.sendall(
+            f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n".encode()
+        )
+        return connection.recv(4096)
+
+
+def test_chromium_arguments_disable_https_upgrades(tmp_path) -> None:
+    argv = chromium_arguments(
+        "/opt/alk-chromium", profile=tmp_path, proxy_url="http://127.0.0.1:4100"
+    )
+    [features_arg] = [arg for arg in argv if arg.startswith("--disable-features=")]
+    features = set(features_arg.split("=", 1)[1].split(","))
+    assert "HttpsUpgrades" in features
+
+
+def test_browser_proxy_routes_simulated_site_injects_key_skips_dns_and_never_leaks_externally(
+    keyed_site,
+) -> None:
+    # A second local server standing in for an allowed live external host via `connect`.
+    external_seen: list[dict[str, str]] = []
+
+    class _External(BaseHTTPRequestHandler):
+        def log_message(self, *_args: object) -> None:
+            return
+
+        def do_GET(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
+            external_seen.append({k.lower(): v for k, v in self.headers.items()})
+            content = b"external-ok"
+            self.send_response(200)
+            self.send_header("content-length", str(len(content)))
+            self.end_headers()
+            self.wfile.write(content)
+
+    external = ThreadingHTTPServer(("127.0.0.1", 0), _External)
+    threading.Thread(target=external.serve_forever, daemon=True).start()
+
+    resolved: list[str] = []
+
+    def spy_resolve(host: str) -> list[str]:
+        resolved.append(host)
+        return ["127.0.0.1"]
+
+    def connect_external(host: str, port: int) -> socket.socket:
+        if host == "docs.example.com":
+            return socket.create_connection(
+                ("127.0.0.1", external.server_port), timeout=5
+            )
+        raise AssertionError(f"unexpected connect for {host}:{port}")
+
+    log = MemoryLog()
+    proxy = BrowserProxy(
+        ["docs.example.com"],
+        log,
+        routes={"app.taskly.test": (keyed_site.server_port, "lease-site-key-1")},
+        connect=connect_external,
+        resolve=spy_resolve,
+    )
+    try:
+        # 1. Routed simulated host bypasses DNS and loopback refusal and gets authoritative X-ALK-Site-Key.
+        status, body = _through_with_headers(
+            proxy,
+            "http://APP.TASKLY.TEST./api/taskly_list_todos",
+            headers={"X-ALK-Site-Key": "spoofed"},
+            data=b"{}",
+        )
+        assert status == 200
+        assert json.loads(body)["headers"]["x-alk-site-key"] == "lease-site-key-1"
+        assert resolved == []
+
+        # 2. Direct unproxied request to site-server without the key fails 403.
+        try:
+            with request.urlopen(
+                f"http://127.0.0.1:{keyed_site.server_port}/", timeout=5
+            ) as resp:
+                direct_status = resp.status
+        except error.HTTPError as exc:
+            direct_status = exc.code
+        assert direct_status == 403
+
+        # 3. Allowed live external host never receives X-ALK-Site-Key (even if client tried sending one).
+        ext_status, ext_body = _through_with_headers(
+            proxy,
+            "http://docs.example.com/guide",
+            headers={"X-ALK-Site-Key": "leaked-by-client"},
+        )
+        assert (ext_status, ext_body) == (200, b"external-ok")
+        assert len(external_seen) == 1
+        assert "x-alk-site-key" not in external_seen[0]
+
+        # 4. Unlisted subdomain or sibling simulated host fails closed (403, logged egress_blocked).
+        sub_status, _ = _through_with_headers(proxy, "http://evil.app.taskly.test/")
+        assert sub_status == 403
+        assert [row["arguments"]["host"] for row in log.rows()] == [
+            "evil.app.taskly.test"
+        ]
+
+        # 5. CONNECT to routed simulated host is refused (v1 is http-only) without logging egress_blocked.
+        before_rows = len(log.rows())
+        connect_reply = _raw_connect(proxy, "app.taskly.test:443")
+        assert connect_reply.startswith(b"HTTP/1.0 403") or connect_reply.startswith(
+            b"HTTP/1.1 403"
+        )
+        assert len(log.rows()) == before_rows
+
+        # 6. Other hosts still refuse loopback.
+        loop_status, _ = _through_with_headers(
+            proxy, f"http://127.0.0.1:{keyed_site.server_port}/"
+        )
+        assert loop_status == 403
+    finally:
+        proxy.close()
+        external.shutdown()
+
+
+def test_browser_proxy_set_routes_rotates_site_key_atomically(keyed_site) -> None:
+    proxy = BrowserProxy(
+        [],
+        MemoryLog(),
+        routes={"app.taskly.test": (keyed_site.server_port, "lease-site-key-1")},
+    )
+    try:
+        assert _through(proxy, "http://app.taskly.test/")[0] == 200
+        # Rotate site server key to lease 2; old key fails 403 until proxy routes rotate.
+        _KeyedSite.expected_key = "lease-site-key-2"
+        assert _through(proxy, "http://app.taskly.test/")[0] == 403
+        proxy.set_routes(
+            {"app.taskly.test": (keyed_site.server_port, "lease-site-key-2")}
+        )
+        assert _through(proxy, "http://app.taskly.test/")[0] == 200
+    finally:
+        proxy.close()
+
+
+def test_stopped_kit_browser_refuses_routed_simulated_site(
+    devtools, keyed_site, tmp_path
+) -> None:
+    log = MemoryLog()
+    kit, _ = _held_kit(tmp_path, devtools, log)
+    kit.set_routes({"app.taskly.test": (keyed_site.server_port, "lease-site-key-1")})
+    try:
+        kit.start()
+        assert _through(kit.proxy, "http://app.taskly.test/")[0] == 200
+        kit.stop()
+        assert _through(kit.proxy, "http://app.taskly.test/")[0] == 403
+        # Refusals while stopped are never logged as the next trial's.
+        assert log.rows() == []
+    finally:
+        kit.close()
+
+
+@pytest.mark.parametrize(
+    "bad_routes",
+    [
+        {"github.com": (8080, "valid-key")},
+        {"*.taskly.test": (8080, "valid-key")},
+        {"localhost": (8080, "valid-key")},
+        {"app.taskly.test": (0, "valid-key")},
+        {"app.taskly.test": (70000, "valid-key")},
+        {"app.taskly.test": (True, "valid-key")},
+        {"app.taskly.test": (8080, "")},
+        {"app.taskly.test": (8080, "bad\r\nX-Injected: 1")},
+        {"app.taskly.test": (8080, "bad key with space")},
+    ],
+)
+def test_browser_proxy_rejects_invalid_simulated_site_routes_fail_closed(
+    bad_routes,
+) -> None:
+    with pytest.raises(ValueError):
+        BrowserProxy([], MemoryLog(), routes=bad_routes)

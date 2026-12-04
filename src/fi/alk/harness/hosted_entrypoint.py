@@ -1741,6 +1741,11 @@ class OutboundAdapter:
                 "stage": receipt.failure.stage,
                 "code": receipt.failure.code,
                 "message": _cap_failure_message(redacted_failure_message),
+                **(
+                    {"details": receipt.failure.details}
+                    if receipt.failure.details is not None
+                    else {}
+                ),
             }
         wire = ob.build_result_receipt(
             job_id=self._capabilities.job_id,

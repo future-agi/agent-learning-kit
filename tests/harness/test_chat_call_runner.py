@@ -3159,3 +3159,173 @@ def test_the_runner_waits_only_for_a_routed_agent_s_door_mark(tmp_path: Path) ->
     asyncio.run(chat.require_world_door(routed, wait_seconds=0.2))
     # Without route mode there is nothing to wait for.
     asyncio.run(chat.require_world_door(SimpleNamespace(metadata={}), wait_seconds=0))
+
+
+def test_site_world_records_start_diff_state_changes_and_reset_ms_without_door_endpoint(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """A simulated-site world has `site` (no `world_door`/`tool_proxy`), yet still wires mirror_dsn,
+    sets door_sees_tools=True, skips sealed_without_door, and preserves start/records/state_changes."""
+    from fi.alk.harness import call_runner
+    from fi.alk.harness.world.runtime import Call
+    from fi.alk.harness.world_door import AGENT, MemoryLog
+    from fi.alk.harness.world_snapshot import from_rows
+
+    context = _context(tmp_path)
+    # Write a bundle manifest declaring simulated_sites and a contract with include_tools=False.
+    (context.bundle_dir / "manifest.json").write_text(
+        json.dumps({"metadata": {"simulated_sites": [{"host": "app.taskly.test", "version": "1.0"}]}}),
+        encoding="utf-8",
+    )
+    contract_path = context.bundle_dir / "contract.json"
+    contract_doc = json.loads(contract_path.read_text(encoding="utf-8"))
+    contract_doc["runtime"]["interface"]["include_tools"] = False
+    contract_path.write_text(json.dumps(contract_doc), encoding="utf-8")
+
+    # Seeded snapshot before trial and changed snapshot after trial.
+    before_snap = from_rows({"taskly_todo_items": (["id"], [{"id": "t-001", "status": "open"}])})
+    after_snap = from_rows({"taskly_todo_items": (["id"], [{"id": "t-001", "status": "done"}])})
+    from fi.alk.harness.world_snapshot import digest
+
+    artifacts_dir = context.work_directory / "artifacts"
+    artifacts_dir.mkdir(parents=True, exist_ok=True)
+    (artifacts_dir / "build.json").write_text(
+        json.dumps({"stores": [{"seed_digest": digest(before_snap)}]}),
+        encoding="utf-8",
+    )
+
+    snaps = [before_snap, before_snap, after_snap]
+    monkeypatch.setattr(call_runner.TrialRecords, "_read", staticmethod(lambda _dsn, _m: snaps.pop(0)))
+
+    mirror_dsns: list[str | None] = []
+    mirrored_rows = [
+        {
+            "name": "taskly_list_todos",
+            "actor_id": AGENT,
+            "outcome": "committed",
+            "effect": "read",
+            "ok": True,
+            "at": 1e12,
+        },
+        {
+            "name": "taskly_set_status",
+            "actor_id": AGENT,
+            "outcome": "committed",
+            "effect": "write",
+            "ok": True,
+            "at": 1e12 + 1,
+        },
+    ]
+
+    def fake_chat_door(world, mirror_dsn, roster, faults, **kwargs):
+        mirror_dsns.append(mirror_dsn)
+        log = MemoryLog()
+        log.mirror = SimpleNamespace(rows=lambda: list(mirrored_rows))
+        return SimpleNamespace(log=log)
+
+    monkeypatch.setattr(chat, "chat_door", fake_chat_door)
+    monkeypatch.setattr(chat, "tool_world", lambda *_args: _ToolWorld())
+    monkeypatch.setattr(chat, "_drive_conversation", _single_exchange)
+    monkeypatch.setattr(
+        chat,
+        "collect_seam_calls",
+        lambda *_args, **_kwargs: [
+            Call(name="taskly_list_todos", arguments={}, ok=True),
+            Call(name="taskly_set_status", arguments={"todo_id": "t-001", "status": "done"}, ok=True),
+        ],
+    )
+
+    class Wrapper:
+        def __init__(self, **_kwargs: Any) -> None:
+            return
+
+        async def call(self, _request: Any) -> AgentResponse:
+            return AgentResponse(content="Done.")
+
+    monkeypatch.setattr(chat, "HTTPAgentWrapper", Wrapper)
+
+    runtime = EnvironmentRuntime(
+        runtime_id="runtime-site-1",
+        world_index=0,
+        bundle_digest="sha256:" + "a" * 64,
+        state=RuntimeState.READY,
+        endpoints={
+            "target_http": RuntimeEndpoint(capability="target_http", protocol="http", address="http://localhost:18080"),
+            "world_db": RuntimeEndpoint(capability="world_db", protocol="postgres", address="postgresql://u:p@localhost:5432/w0"),
+            "site": RuntimeEndpoint(capability="site", protocol="http", address="http://localhost:18090"),
+        },
+    )
+    adapter = _Adapter()
+    runner = chat.HostedChatCallRunner(adapter, context)
+    start_state = asyncio.run(runner.before_setup(runtime, reset_ms=1450))
+    assert start_state == {
+        "state": "seeded",
+        "tables": [],
+        "against": "sealed_seed",
+        "reset_ms": 1450,
+    }
+    outcome = asyncio.run(
+        runner.run(SimpleNamespace(scenario_key="one", scenario_id="scenario-1"), runtime)
+    )
+
+    assert mirror_dsns == ["postgresql://u:p@localhost:5432/w0"]
+    assert outcome.missing_evidence == {}
+    transcript_payloads = []
+    for raw in adapter.uploads:
+        try:
+            parsed = json.loads(raw.decode("utf-8"))
+        except json.JSONDecodeError:
+            continue
+        if isinstance(parsed, dict) and "world_actors" in parsed:
+            transcript_payloads.append(parsed)
+    assert len(transcript_payloads) == 1
+    world_actors = transcript_payloads[0]["world_actors"]
+    assert world_actors.get("recorded") is not False
+    assert world_actors["start"] == {
+        "state": "seeded",
+        "tables": [],
+        "against": "sealed_seed",
+        "reset_ms": 1450,
+    }
+    assert len(world_actors["records"]["changes"]) == 1
+    assert world_actors["records"]["changes"][0]["kind"] == "changed"
+    agent_state = world_actors["state_changes"][0]
+    assert agent_state["committed_actions"] == ["taskly_set_status"]
+    assert agent_state["read_actions"] == ["taskly_list_todos"]
+    assert agent_state["no_change"] is False
+
+
+def test_site_world_empty_sealed_seed_reads_unknown_and_marks_world_state_missing(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """On a site job, an empty sealed seed reads `unknown` (never `first_trial`), and
+    `missing_evidence` marks `world_state` missing with NO_RESET_RECORD while non-site worlds are unchanged."""
+    from fi.alk.harness import call_runner
+    from fi.alk.harness.world_snapshot import from_rows
+
+    snap = from_rows({"taskly_todo_items": (["id"], [{"id": "t-001", "status": "open"}])})
+    monkeypatch.setattr(call_runner.TrialRecords, "_read", staticmethod(lambda _dsn, _m: snap))
+
+    # Site job with missing/empty sealed seed -> unknown (never first_trial).
+    site_records = call_runner.TrialRecords(lambda: None, require_sealed_seed=True)
+    site_records.before_setup("k1", "postgresql://u:p@localhost/w0")
+    site_start = site_records.peek_start("k1")
+    assert site_start == {"state": "unknown", "tables": [], "against": "sealed_seed"}
+    assert call_runner.missing_evidence([], {"start": site_start}, require_reset_record=True) == {
+        "world_state": call_runner.NO_RESET_RECORD
+    }
+
+    # Non-site job keeps existing fallback to first_trial and does not mark world_state missing on unknown.
+    normal_records = call_runner.TrialRecords(lambda: None, require_sealed_seed=False)
+    normal_records.before_setup("k2", "postgresql://u:p@localhost/w0")
+    assert normal_records.peek_start("k2") == {"state": "seeded", "tables": [], "against": "first_trial"}
+    assert call_runner.missing_evidence([], {"start": {"state": "unknown", "tables": []}}) == {}
+
+
+def test_sealed_without_door_exempts_site_endpoint() -> None:
+    from fi.alk.harness.call_runner import sealed_without_door
+    from fi.alk.harness.world.runtime import Call
+
+    calls = [Call(name="taskly_add_todo", arguments={}, ok=True)]
+    assert sealed_without_door({}, calls, []) is True
+    assert sealed_without_door({"site": object()}, calls, []) is False

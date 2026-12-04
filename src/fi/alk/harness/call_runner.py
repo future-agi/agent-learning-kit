@@ -2540,10 +2540,58 @@ def world_failure_notices(log: Sequence[Mapping[str, Any]] | None) -> list[dict[
     ]
 
 
-def missing_evidence(notices: Sequence[Mapping[str, Any]], records: Mapping[str, Any] | None) -> dict[str, str]:
+NO_RESET_RECORD = "No reset record: whether this trial started from the site's seed could not be read."
+
+
+def simulated_sites_from_bundle(
+    bundle_dir: Path | str | None,
+    metadata: Mapping[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Simulated site entries declared in `metadata.simulated_sites` or `bundle_dir/manifest.json`."""
+    if isinstance(metadata, Mapping) and isinstance(metadata.get("simulated_sites"), list):
+        return [dict(item) for item in metadata["simulated_sites"] if isinstance(item, Mapping)]
+    if bundle_dir is not None:
+        manifest_path = Path(bundle_dir) / "manifest.json"
+        if manifest_path.is_file():
+            try:
+                raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                raw = None
+            if isinstance(raw, Mapping):
+                bundle_meta = raw.get("metadata")
+                if isinstance(bundle_meta, Mapping) and isinstance(
+                    bundle_meta.get("simulated_sites"), list
+                ):
+                    return [
+                        dict(item)
+                        for item in bundle_meta["simulated_sites"]
+                        if isinstance(item, Mapping)
+                    ]
+    return []
+
+
+def is_site_bundle(
+    bundle_dir: Path | str | None,
+    runtime: Any = None,
+    metadata: Mapping[str, Any] | None = None,
+) -> bool:
+    """Whether this trial runs against a simulated website (`site` endpoint or `metadata.simulated_sites`)."""
+    endpoints = getattr(runtime, "endpoints", None)
+    if isinstance(endpoints, Mapping) and endpoints.get("site") is not None:
+        return True
+    return bool(simulated_sites_from_bundle(bundle_dir, metadata=metadata))
+
+
+def missing_evidence(
+    notices: Sequence[Mapping[str, Any]],
+    records: Mapping[str, Any] | None,
+    *,
+    require_reset_record: bool = False,
+) -> dict[str, str]:
     """Each kind of evidence a trial is missing or could not read, with why: the action log (`tool_calls`) when it
     could not be read or a call ran without the door recording it, and the records before and after (`world_state`)
-    when they could not be read. A sub-goal that reads one is unmeasured."""
+    when they could not be read (or on simulated-site runs, when the reset record `start` is unknown). A sub-goal
+    that reads one is unmeasured."""
     missing: dict[str, str] = {}
     log_codes = (DUPLICATES_UNREADABLE["code"], EVIDENCE_INCOMPLETE)
     log = [str(one.get("message")) for one in notices if one.get("code") in log_codes]
@@ -2551,6 +2599,10 @@ def missing_evidence(notices: Sequence[Mapping[str, Any]], records: Mapping[str,
         missing["tool_calls"] = " ".join(log)
     if ((records or {}).get("records") or {}).get("unreadable"):
         missing["world_state"] = "The world's records before and after the trial could not be read."
+    elif require_reset_record:
+        start = (records or {}).get("start")
+        if not isinstance(start, Mapping) or start.get("state") == "unknown":
+            missing["world_state"] = NO_RESET_RECORD
     return missing
 
 
@@ -5054,12 +5106,19 @@ class TrialRecords:
     end against, and whether it started clean. Snapshots are read on a connection that cannot write; one that cannot
     be read is sealed as unreadable, never a failed trial."""
 
-    def __init__(self, sealed_seed: Callable[[], dict[str, str] | None] | None = None) -> None:
+    def __init__(
+        self,
+        sealed_seed: Callable[[], dict[str, str] | None] | None = None,
+        *,
+        require_sealed_seed: bool = False,
+    ) -> None:
         self.seeded: dict[str, str] | None = None
         # What every trial's start is compared against: the seed's digest the build took at seal time (never a
-        # connection to the template every world is reset from); trial 1's start only when none was sealed.
+        # connection to the template every world is reset from); trial 1's start only when none was sealed
+        # (disabled on simulated-site runs, where a missing sealed seed reads `unknown`, never `first_trial`).
         self.seeded_from = ""
         self._sealed_seed = sealed_seed
+        self._require_sealed_seed = require_sealed_seed
         self._seeded_taken = False
         self._starts: dict[Any, tuple[Any, dict[str, Any]]] = {}
         self._read_before_setup: set[Any] = set()
@@ -5090,6 +5149,8 @@ class TrialRecords:
                 sealed = self._sealed_seed() if self._sealed_seed is not None else None
                 if sealed:
                     self.seeded, self.seeded_from = sealed, "sealed_seed"
+                elif self._require_sealed_seed:
+                    self.seeded, self.seeded_from = None, "sealed_seed"
                 else:
                     self.seeded, self.seeded_from = start, "first_trial"
             self._starts[key] = (taken, {**start_state(self.seeded, start), "against": self.seeded_from})
@@ -5107,6 +5168,17 @@ class TrialRecords:
         with self._lock:
             self._starts[key] = (None, state)
             self._read_before_setup.add(key)
+
+    def enable_sealed_seed_requirement(self) -> None:
+        """Require a sealed seed digest (so missing seed reads `unknown`, never `first_trial`)."""
+        with self._lock:
+            self._require_sealed_seed = True
+
+    def peek_start(self, key: Any) -> dict[str, Any] | None:
+        """Read a trial's recorded start without consuming it."""
+        with self._lock:
+            found = self._starts.get(key)
+        return dict(found[1]) if found is not None else None
 
     def start_of(self, key: Any) -> dict[str, Any] | None:
         """Whether a trial started from the seed, as read before its setup, handed on to the process that runs it."""
@@ -5143,6 +5215,29 @@ class TrialRecords:
             return {"records": {"unreadable": True}, "start": start}
         # The end state itself is kept apart (`END_STATE_KEY`): stored as its own artifact, never in the transcript.
         return {"records": diff(before, after), "start": start, END_STATE_KEY: after}
+
+
+async def record_before_setup(
+    records: TrialRecords,
+    reset_ms_by_key: dict[int, int],
+    runtime: EnvironmentRuntime,
+    *,
+    reset_ms: int | None = None,
+) -> dict[str, Any] | None:
+    """Record a trial's pre-setup start state and optional lease reset duration for a runner."""
+    if runtime.endpoints.get("site") is not None:
+        records.enable_sealed_seed_requirement()
+    world_db = runtime.endpoints.get("world_db")
+    dsn = world_db.address if world_db is not None and world_db.protocol == "postgres" else None
+    await asyncio.to_thread(records.before_setup, id(runtime), dsn)
+    if reset_ms is not None:
+        reset_ms_by_key[id(runtime)] = reset_ms
+    else:
+        reset_ms_by_key.pop(id(runtime), None)
+    state = records.peek_start(id(runtime))
+    if state is None:
+        return None
+    return {**state, **({"reset_ms": reset_ms} if reset_ms is not None else {})}
 
 
 def sealed_seed(work_directory: Path) -> Callable[[], dict[str, str] | None]:
@@ -5213,11 +5308,12 @@ SEALED_WITHOUT_DOOR = {"recorded": False, "why": "sealed_without_door"}
 def sealed_without_door(
     endpoints: Mapping[str, Any], calls: Sequence[Call], log: Sequence[Mapping[str, Any]] | None
 ) -> bool:
-    """Whether a trial ran on a seal with no world door and no tool proxy while the agent's calls passed no door: what
-    it changed in the world is unknown."""
+    """Whether a trial ran on a seal with no world door, tool proxy or site server while the agent's calls passed
+    no door: what it changed in the world is unknown."""
     return (
         endpoints.get("world_door") is None
         and endpoints.get("tool_proxy") is None
+        and endpoints.get("site") is None
         and calls_passed_no_door(calls, log)
     )
 
@@ -5252,7 +5348,14 @@ class CallRunnerImpl:
         # A place-call that takes `stop_when`, and the call worker, which gets the stop as a signal, hang up at the
         # next turn boundary on a user stop; the scheduler gives them the seal bound to do so before it cuts the task.
         self.stops_at_turn_boundary = place_call is None or _takes_stop_when(place_call)
-        self._records = TrialRecords(sealed_seed(context.work_directory))
+        self._is_site = is_site_bundle(
+            context.bundle_dir, metadata=getattr(context.job, "metadata", None)
+        )
+        self._records = TrialRecords(
+            sealed_seed(context.work_directory),
+            require_sealed_seed=self._is_site,
+        )
+        self._reset_ms: dict[int, int] = {}
         simulator_secret_values = _canonical_simulator_secrets(
             context.simulator_provider_secret_values
         )
@@ -5389,11 +5492,23 @@ class CallRunnerImpl:
         self._scenario_room_counts: dict[str, int] = {}
         self._closed = False
 
-    async def before_setup(self, runtime: EnvironmentRuntime) -> None:
+    async def before_setup(
+        self, runtime: EnvironmentRuntime, *, reset_ms: int | None = None
+    ) -> dict[str, Any] | None:
         """Read the trial's start on its reset world, before the scenario's setup writes."""
+        if runtime.endpoints.get("site") is not None:
+            self._records.enable_sealed_seed_requirement()
         world_database = _find_postgres_endpoint(runtime)
         dsn = world_database.address if world_database is not None else None
         await asyncio.to_thread(self._records.before_setup, id(runtime), dsn)
+        if reset_ms is not None:
+            self._reset_ms[id(runtime)] = reset_ms
+        else:
+            self._reset_ms.pop(id(runtime), None)
+        state = self._records.peek_start(id(runtime))
+        if state is None:
+            return None
+        return {**state, **({"reset_ms": reset_ms} if reset_ms is not None else {})}
 
     def _cleanup_credentials(self) -> None:
         if self._adc_path is None:
@@ -5750,6 +5865,10 @@ class CallRunnerImpl:
 
         async def place_with_world_actors() -> SimulationReport:
             # The trial's starting records, after its reset: whether it started from the seed.
+            if self._is_site or is_site_bundle(
+                self._context.bundle_dir, runtime, getattr(self._context.job, "metadata", None)
+            ):
+                self._records.enable_sealed_seed_requirement()
             await asyncio.to_thread(self._records.begin, id(runtime), records_dsn)
             if actors is None:
                 return await place()
@@ -5988,6 +6107,9 @@ class CallRunnerImpl:
             if case is not None and door_seen
             else {}
         )
+        reset_ms = self._reset_ms.pop(id(runtime), None)
+        if records and reset_ms is not None and isinstance(records.get("start"), dict):
+            records["start"] = {**records["start"], "reset_ms": reset_ms}
         # A worker the world told apart is kept beside the actors, so its refused attempts are never lost.
         workers_acted = any(str(entry.get("who") or "").startswith("worker:") for entry in changes or ())
         if records:

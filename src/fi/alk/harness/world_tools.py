@@ -460,6 +460,17 @@ class WorldTools:
         exec(code, namespace)  # noqa: S102 - sealed release handlers only
         return namespace["handle"](dict(arguments), Db(connection))
 
+    def _mutates_state(self, tool_name: str) -> bool:
+        """Whether `tool_name` declares `mutates_state`; unknown tools default to True (write)."""
+        for tool in self.environment_tools:
+            if getattr(tool, "name", None) == tool_name:
+                return bool(getattr(tool, "mutates_state", True))
+        if self.attached is not None:
+            for tool in self.attached.definitions:
+                if getattr(tool, "name", None) == tool_name:
+                    return bool(getattr(tool, "mutates_state", True))
+        return True
+
     def _trace(
         self,
         connection: psycopg.Connection,
@@ -492,6 +503,8 @@ class WorldTools:
             }
             if "outcome" in logged:
                 row["outcome"] = _OUTCOMES.get(outcome.status, "faulted")
+            if "effect" in logged:
+                row["effect"] = "write" if self._mutates_state(name) else "read"
             if "refusal_code" in logged and outcome.status == "refused":
                 # The handler's own refusal, which `checks.answered` counts as an answer.
                 row["refusal_code"] = WORLD_RULE

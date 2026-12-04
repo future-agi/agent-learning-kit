@@ -21,6 +21,7 @@ from ..bindings import UnsupportedToolBinding, agent_call_problems
 from ..catalogue import load_catalogue
 from ..folder import read_folder
 from ..releases import (
+    SITE_MANIFEST,
     BindingMode,
     ReleaseError,
     ScenarioOrigin,
@@ -217,17 +218,23 @@ class Workbench:
         self.finished_marker = finished_marker
         self.output.mkdir(parents=True, exist_ok=True)
         self._load_releases()
+        self.is_site_release = (self.target_root / SITE_MANIFEST).is_file()
         write_json(self.output / PROFILE, profile.document())
-        self.mode = select_mode(profile, self.environment_tools)
+        self.mode = select_mode(
+            profile, self.environment_tools, site_release=self.is_site_release
+        )
         # The pairing the person reviewed, when the platform sent one: every binding submitted
         # is held to it in code (`submit_binding`), whoever wrote it.
         self.pairing: dict[str, str | None] | None = None
         if pairing is not None:
             self.freeze_pairing(pairing)
             # A canonical binding serves every environment tool, so one the person left unpaired
-            # is served only by a routed binding, which holds to the pairing.
-            if self.mode is BindingMode.CANONICAL and any(
-                name != paired for name, paired in pairing.items()
+            # is served only by a routed binding, which holds to the pairing — except a zero-tool
+            # browser agent on a simulated site, which acts through the site's pages instead.
+            if (
+                self.mode is BindingMode.CANONICAL
+                and not (self.is_site_release and not profile.admitted)
+                and any(name != paired for name, paired in pairing.items())
             ):
                 self.mode = BindingMode.TOOL_ROUTED
         self.binding: Any = None
@@ -262,18 +269,20 @@ class Workbench:
                     for one in profile.admitted
                 ]
                 # The agent calls the environment's tools by name, so a scenario whose solution
-                # needs a tool it lacks (an attached MCP server's, say) cannot be passed.
-                for entry in self.base_suite.scenarios:
-                    scenario = read_folder(self.suite_root, Path(entry.path).name)
-                    if missing := sorted(
-                        {step.tool for step in scenario.solution} - admitted
-                    ):
-                        self.alignment["unscorable"].append(
-                            {
-                                "scenario_key": entry.key,
-                                "reason": f"the agent has no {', '.join(missing)}",
-                            }
-                        )
+                # needs a tool it lacks (an attached MCP server's, say) cannot be passed — except
+                # a zero-tool browser agent on a simulated site, which drives the site's pages.
+                if not (self.is_site_release and not admitted):
+                    for entry in self.base_suite.scenarios:
+                        scenario = read_folder(self.suite_root, Path(entry.path).name)
+                        if missing := sorted(
+                            {step.tool for step in scenario.solution} - admitted
+                        ):
+                            self.alignment["unscorable"].append(
+                                {
+                                    "scenario_key": entry.key,
+                                    "reason": f"the agent has no {', '.join(missing)}",
+                                }
+                            )
             else:
                 self.alignment["unscorable"] = [
                     {
