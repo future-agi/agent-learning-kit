@@ -10,6 +10,7 @@ from __future__ import annotations
 import ast
 import importlib.metadata
 import json
+import os
 import shutil
 import sys
 import textwrap
@@ -378,6 +379,137 @@ def test_adk_hands_each_tool_call_to_its_telemetry_and_writes_no_content_on_pinn
     assert [
         value for value in written if any(piece in value for piece in content)
     ] == []
+
+
+# What the kit's own span hook writes for ADK's tool spans on the reference's pin, with content turned on:
+# the kit turning traceAI's package on, or the agent turning it on itself with a plain TraceConfig. Also
+# the span that is current where ADK hands each call to its telemetry, held against the line's event id.
+
+PROBE_DRIVER = textwrap.dedent(
+    """
+    import atexit
+    import json
+    import sys
+
+    spec = json.loads(sys.argv[1])
+    if spec["own"]:
+        # Imported before ADK, as an agent that instruments ADK itself does.
+        import traceai_google_adk
+
+    from google.adk.telemetry import tracing
+    from opentelemetry import trace
+
+    if spec["own"]:
+        from fi_instrumentation import TraceConfig
+
+        traceai_google_adk.GoogleADKInstrumentor().instrument(config=TraceConfig())
+    handed = []
+    original = tracing.trace_tool_call
+
+
+    def recorded(tool, args, function_response_event, *rest, **named):
+        span = trace.get_current_span()
+        handed.append(
+            {
+                "tool": tool.name,
+                "span_id": format(span.get_span_context().span_id, "016x"),
+                "recording": span.is_recording(),
+                "span_name": getattr(span, "name", None),
+            }
+        )
+        return original(tool, args, function_response_event, *rest, **named)
+
+
+    tracing.trace_tool_call = recorded
+
+
+    def written():
+        provider = trace.get_tracer_provider()
+        if hasattr(provider, "force_flush"):
+            provider.force_flush()
+        with open(spec["handed"], "w", encoding="utf-8") as out:
+            json.dump(handed, out)
+
+
+    atexit.register(written)
+    exec(compile(spec["driver"], "driver", "exec"), {"__name__": "__main__"})
+    """
+)
+
+
+@pytest.mark.parametrize(
+    "case", ["kit_on_content_on", "process_own_content_on", "process_own_plain"]
+)
+def test_probe_the_kit_s_adk_tool_lines_on_pinned_libraries(
+    tmp_path: Path, case: str
+) -> None:
+    pinned = _pinned_adk()
+    if importlib.metadata.version("google-adk") != pinned:
+        pytest.skip(
+            f"needs google-adk {pinned}, the reference's pin (CI job google-adk-reference)"
+        )
+    from fi.alk.harness import simulation_mark_bootstrap, simulation_worker_events
+
+    run = copy_example(EXAMPLE, tmp_path / "run", (".adk",))
+    hook = tmp_path / "hook"
+    hook.mkdir()
+    for module in (simulation_mark_bootstrap, simulation_worker_events):
+        shutil.copy2(module.__file__, hook)
+    (hook / "sitecustomize.py").write_text(
+        "import simulation_mark_bootstrap\nsimulation_mark_bootstrap.install()\n",
+        encoding="utf-8",
+    )
+    trace = tmp_path / "calls.jsonl"
+    handed = tmp_path / "handed.json"
+    content_on = case.endswith("content_on")
+    spec = {
+        "folder": str(run),
+        "script": SCRIPT,
+        "turns": TURNS,
+        "driver": DRIVER,
+        "handed": str(handed),
+        "own": case.startswith("process_own"),
+    }
+
+    completed = run_tracer(
+        [sys.executable, "-c", PROBE_DRIVER, json.dumps(spec)],
+        hook,
+        run,
+        {
+            **dict.fromkeys(ENVIRONMENT),
+            "ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS": "true" if content_on else None,
+            "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT": (
+                "SPAN_AND_EVENT" if content_on else None
+            ),
+            "PYTHONPATH": os.pathsep.join([str(hook), str(REPO / "src"), str(run)]),
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "HARNESS_TOOL_TRACE": str(trace),
+            "ALK_OBSERVE_FRAMEWORKS": "1",
+            "ALK_TOOL_TRACE_BINDINGS": None,
+        },
+    )
+
+    assert json.loads(completed.stdout.splitlines()[-1])["replies"] == [
+        SCRIPT[1][1],
+        SCRIPT[4][1],
+    ]
+    lines = [
+        json.loads(line) for line in trace.read_text(encoding="utf-8").splitlines()
+    ]
+    calls = json.loads(handed.read_text(encoding="utf-8"))
+    observing = (trace.parent / (trace.name + ".observing")).read_text(encoding="utf-8")
+    print(f"PROBE {case} observing: {observing.strip()}")
+    print(f"PROBE {case} handed: {json.dumps(calls)}")
+    for line in lines:
+        print(f"PROBE {case} line: {json.dumps(line, sort_keys=True)}")
+    tool_lines = [
+        line for line in lines if line.get("source") == "otel" and line["name"] in TOOLS
+    ]
+    assert [one["tool"] for one in calls] == list(TOOLS[:1]) + list(TOOLS[1:])
+    # Each call is handed over while its own tool span is current, and the kit writes that span's line.
+    assert sorted(line["event_id"] for line in tool_lines) == sorted(
+        one["span_id"] for one in calls
+    )
 
 
 # T4: the model wiring -----------------------------------------------------------------------

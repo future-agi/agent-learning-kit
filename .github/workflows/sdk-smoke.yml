@@ -242,7 +242,7 @@ jobs:
         shell: bash
         run: |
           python -m pytest -q -rs tests/harness/test_google_adk_reference.py \
-            -k pinned_libraries | tee pytest.out
+            -k pinned_libraries -s | tee pytest.out
           ! grep -q "skipped" pytest.out
 
   clean-install:
