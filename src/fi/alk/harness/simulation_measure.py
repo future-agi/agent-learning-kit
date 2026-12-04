@@ -14,10 +14,11 @@ and the resource holds the simulation's own attributes only. They go to the addr
 names under the agent's ingest key, and the mark hook stamps each with the call it belongs to.
 
 A model call this cannot see makes the process ``partial``: one through an SDK with no instrumentor
-here, through an SDK the agent instruments itself, or a raw HTTP request to a model API: a public
-one, or a host the platform names (``FI_SIMULATION_MODEL_HOSTS``, such as its model gateway). A span
-stamped ``fi.simulation.instrumentation=partial`` goes out with that call, and every span after it
-carries the stamp, so the platform reads the call's cost as unknown, never as too low.
+here, through an SDK the agent instruments itself, or a raw HTTP request (httpx, http.client or
+aiohttp) to a model API: a public one, or a host the platform names (``FI_SIMULATION_MODEL_HOSTS``,
+such as its model gateway). A span stamped ``fi.simulation.instrumentation=partial`` goes out with
+that call, and every span after it carries the stamp, so the platform reads the call's cost as
+unknown, never as too low.
 
 Like the mark hook beside it, it runs in the customer's interpreter: standard library only until
 the agent imports an SDK, and Python 3.9 syntax.
@@ -155,6 +156,8 @@ def register(patches: dict, write, mark) -> bool:
     # same send.
     patches.setdefault("httpx2", _patch_httpx)
     patches.setdefault("http.client", _patch_http_client)
+    # aiohttp has an HTTP stack of its own, which sends through none of the above.
+    patches.setdefault("aiohttp", _patch_aiohttp)
     atexit.register(_flush)
     _flush_on_sigterm()
     return True
@@ -544,6 +547,22 @@ def _patch_http_client(module) -> None:
     # Every standard-library request starts here: urllib.request's, and urllib3's under
     # requests and botocore.
     _wrap(module.HTTPConnection, "putrequest", _connection_target)
+
+
+def _session_target(session, args, kwargs):
+    """The host and path an aiohttp request goes to. A relative URL goes to the session's base
+    URL's host."""
+    url = args[1] if len(args) > 1 else kwargs.get("str_or_url")
+    parts = urllib.parse.urlsplit(str(url or ""))
+    if parts.hostname:
+        return parts.hostname, parts.path
+    base = urllib.parse.urlsplit(str(getattr(session, "_base_url", None) or ""))
+    return base.hostname, parts.path
+
+
+def _patch_aiohttp(module) -> None:
+    # Every aiohttp request starts here, its WebSocket connections' too.
+    _wrap(module.ClientSession, "_request", _session_target)
 
 
 def _flush() -> None:
