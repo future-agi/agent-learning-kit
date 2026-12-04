@@ -1992,7 +1992,9 @@ def test_a_price_or_a_count_with_the_pins_digits_is_kept(declared, text):
 
 # --- the harness's exporter follows no redirect ---------------------------------
 
-_COLLECTOR = "collector.test"
+# Loopback, as fi-instrumentation requires for a plain-http endpoint; the transport
+# is stubbed below every session, so nothing is actually sent.
+_COLLECTOR = "127.0.0.1"
 _ELSEWHERE = "elsewhere.test"
 
 
