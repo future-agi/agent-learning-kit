@@ -61,7 +61,11 @@
         "actor_id": "U06_ADMIN"
       },
       "environment_arguments": {},
-      "fixed": {}
+      "fixed": {
+        "tenant_id": "caller: T06",
+        "category": "caller: waiver",
+        "invoice_id": "caller: inv_06_curr"
+      }
     }
   ],
   "alternatives": [],
