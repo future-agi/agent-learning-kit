@@ -474,22 +474,23 @@ def test_guardrail_spans_follow_the_policy(publish_policy, monkeypatch, content,
 @pytest.mark.parametrize(
     "settings,match",
     [
-        ({"pii_types": ["credit_card"]}, None),
-        ({"redact_patterns": ["("]}, None),
-        ({"redact_patterns": [123]}, None),
-        ({"redact_patterns": [rb"acct-\d{6}"]}, None),
-        ({"redact_patterns": ACCOUNT_PATTERN}, None),
+        ({"pii_types": ["credit_card"]}, "Unsupported pii_types"),
+        ({"redact_patterns": ["("]}, "Invalid redact pattern"),
+        ({"redact_patterns": [123]}, "Redact patterns must be str, got int"),
+        ({"redact_patterns": [rb"acct-\d{6}"]}, "Redact patterns must be str, got bytes"),
+        ({"redact_patterns": "acct"}, "redact_patterns must be a list of strings"),
+        ({"redact_patterns": b"acct"}, "redact_patterns must be a list of strings"),
         ({"pii_types": "email"}, "pii_types must be a list of strings"),
         ({"pii_types": b"email"}, "pii_types must be a list of strings"),
-        ({"max_content_length": 0}, None),
-        ({"max_content_length": -1}, None),
-        ({"max_content_length": True}, None),
+        ({"max_content_length": 0}, "max_content_length must be a positive integer"),
+        ({"max_content_length": -1}, "max_content_length must be a positive integer"),
+        ({"max_content_length": True}, "max_content_length must be a positive integer"),
         ({"capture_prompts": "false"}, "capture_prompts must be a bool"),
         ({"capture_completions": 0}, "capture_completions must be a bool"),
         ({"redact_pii": "yes"}, "redact_pii must be a bool"),
         ({"redact_pii": None}, "redact_pii must be a bool"),
     ],
-    ids=["pii-type", "bad-regex", "int-pattern", "bytes-pattern", "bare-string",
+    ids=["pii-type", "bad-regex", "int-pattern", "bytes-pattern", "bare-string", "bare-bytes",
          "bare-string-pii", "bytes-pii", "length-0", "length-negative", "length-bool",
          "str-capture-prompts", "int-capture-completions", "str-redact-pii", "none-redact-pii"],
 )
@@ -867,3 +868,12 @@ def test_span_attributes_dict_follows_the_content_policy(publish_policy):
         assert key not in omitted
     assert omitted["gen_ai.request.model"] == "m"
     assert omitted["gen_ai.evaluation.score.value"] == 0.5
+
+    # The explanation is the named metric's own reason, never another metric's.
+    publish_policy(ContentConfig())
+    paired = SpanAttributes(
+        eval_scores={"relevance": 0.5, "toxicity": 0.1},
+        eval_reasons={"relevance": "relevance reason"},
+    ).to_dict()
+    assert paired["gen_ai.evaluation.name"] == "toxicity"
+    assert "gen_ai.evaluation.explanation" not in paired

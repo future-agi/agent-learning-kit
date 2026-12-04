@@ -163,10 +163,15 @@ class SpanAttributes:
         for metric, score in self.eval_scores.items():
             attrs["gen_ai.evaluation.name"] = metric
             attrs["gen_ai.evaluation.score.value"] = score
-        for metric, reason in self.eval_reasons.items():
-            explanation = content_policy.apply(reason, "completion")
-            if explanation is not None:
-                attrs["gen_ai.evaluation.explanation"] = explanation
+        # The one explanation attribute belongs to the metric named above, never
+        # to another metric's reason.
+        names = list(self.eval_scores) or list(self.eval_reasons)
+        reason = self.eval_reasons.get(names[-1]) if names else None
+        explanation = (
+            content_policy.apply(reason, "completion") if reason is not None else None
+        )
+        if explanation is not None:
+            attrs["gen_ai.evaluation.explanation"] = explanation
 
         if self.user_id:
             attrs["user.id"] = self.user_id
