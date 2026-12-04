@@ -370,15 +370,29 @@ class FrontDesk(Agent):
 '''
 
 
+_ENTRYPOINT = '''
+import threading
+
+# LiveKit's plugins register on import, and only on the main thread: an agent's entrypoint module imports them.
+if threading.current_thread() is not threading.main_thread():
+    raise RuntimeError("Plugins must be registered on the main thread")
+
+
+async def start_call(client) -> str:
+    return (await client.call("start_call", lead_id="L-1"))["session_id"]
+'''
+
+
 def _entrypoint_handlers(log: Path) -> dict[str, str]:
     """Sealed handlers as `tools._binding` writes them for a factory that sets the agent up as its entrypoint does."""
     from fi.alk.harness.world.tools import _binding
 
     intake = (
+        # The entrypoint's module, as Alderway's factory imports `agent.agent` for resolve_lead.
+        "from entrypoint import start_call\n"
         "from intake_agent import IntakeState, ToolsClient\n"
         f"client = ToolsClient({str(log)!r})\n"
-        'started = await client.call("start_call", lead_id="L-1")\n'
-        'return IntakeAgent(IntakeState(session_id=started["session_id"]), client, {"company": "Alderway"})'
+        'return IntakeAgent(IntakeState(session_id=await start_call(client)), client, {"company": "Alderway"})'
     )
     desk = (
         "from intake_agent import Calendar, Userdata\n"
@@ -398,6 +412,7 @@ def entrypoint_episode(tmp_path: Path):
     folder.mkdir()
     (folder / "lk_fake.py").write_text(_LK_FAKE)
     (folder / "intake_agent.py").write_text(_INTAKE_AGENT)
+    (folder / "entrypoint.py").write_text(_ENTRYPOINT)
     log = tmp_path / "tools-api.log"
     handlers = _entrypoint_handlers(log)
     children = []
