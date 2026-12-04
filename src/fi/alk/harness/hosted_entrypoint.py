@@ -3796,6 +3796,7 @@ async def run_job(
                 scenario_key=scenario_key, provider_call_id=provider_call_id
             ),
             scenario_turn=adapter.scenario_turn,
+            monotonic_clock=deps.monotonic_clock,
         )
         call_runner = deps.build_call_runner(adapter, call_runner_context)
         scheduler = HostedScheduler(

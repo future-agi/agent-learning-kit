@@ -38,6 +38,7 @@ from .chat_call_runner import (
     _stopped_call,
     _with_scenario_edits,
 )
+from .chat_turns import create_chat_turn_emitter
 from .contract import AgentContract
 from .hosted_scheduler import CallAborted, CallCancelled, CallOutcome, Scenario, World
 from .outbound import ArtifactKind, format_rfc3339_millis
@@ -233,12 +234,24 @@ class HostedAgentCallRunner:
         started = datetime.now(timezone.utc)
         transcript: Transcript | None = None
         failure: CallAborted | None = None
+        turn_emitter = create_chat_turn_emitter(
+            self._context,
+            scenario_key=scenario.scenario_key,
+            agent_name=(
+                self._spec.name.strip()
+                or (self._contract.agent or "").strip()
+                or "agent"
+            ),
+        )
         try:
             transcript = await converse(
                 agent,
                 conversation_scenario,
                 self._contract,
                 world_root=self._context.bundle_dir,
+                on_exchange=(
+                    turn_emitter.on_exchange if turn_emitter is not None else None
+                ),
             )
         except CallAborted as exc:
             failure = exc
@@ -260,15 +273,19 @@ class HostedAgentCallRunner:
             raise wrapped from exc
         finally:
             sealing.set()
-            await _record_text_usage(
-                self._context.usage_reporter,
-                scenario_key=scenario.scenario_key,
-                started=started,
-                funding=funding,
-                transcript=transcript,
-                failure=failure,
-                agent_tokens=agent.tokens,
-            )
+            try:
+                if turn_emitter is not None:
+                    await turn_emitter.drain()
+            finally:
+                await _record_text_usage(
+                    self._context.usage_reporter,
+                    scenario_key=scenario.scenario_key,
+                    started=started,
+                    funding=funding,
+                    transcript=transcript,
+                    failure=failure,
+                    agent_tokens=agent.tokens,
+                )
         ended = datetime.now(timezone.utc)
         trace = _read_tool_trace(runtime)
         calls = trace or ()
