@@ -314,18 +314,22 @@ class _Episode:
         self.tool = tool
         self.userdata = held.get("userdata", _UNSET)
         self.attributes: dict[str, dict[str, Any]] = dict(held.get("attributes") or {})
+        # Each class a factory built this episode, with what its constructor was given (`agent_instance`).
+        self.made: dict[str, tuple[tuple[Any, ...], dict[str, Any]]] = dict(held.get("made") or {})
         self.instances: dict[str, Any] = {}
         # The userdata type the constructed classes' tools declare, for a context annotated without one.
         self.kind: type | None = None
         self.used = bool(held)
 
     def build(self, kind: type, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
-        key = f"{kind.__module__}.{kind.__qualname__}"
+        key = _key(kind)
         if key not in self.instances:
             self.kind = self.kind or _userdata_type(kind)
             instance = kind(*args, **self._constructor_arguments(kind, args, kwargs))
             instance.__dict__.update(self.attributes.get(key, {}))
             self.instances[key], self.used = instance, True
+            if (args or kwargs) and _pickles((args, kwargs)):
+                self.made[key] = (args, kwargs)
         return self.instances[key]
 
     def _constructor_arguments(self, kind: type, args: tuple[Any, ...], kwargs: dict[str, Any]) -> dict[str, Any]:
@@ -367,7 +371,7 @@ class _Episode:
         attributes = dict(self.attributes)
         for key, instance in self.instances.items():
             attributes[key] = {name: value for name, value in vars(instance).items() if _pickles(value)}
-        held: dict[str, Any] = {"attributes": attributes}
+        held: dict[str, Any] = {"attributes": attributes, "made": self.made}
         if self.userdata is not _UNSET:
             held["userdata"] = self.userdata
         try:
@@ -380,6 +384,27 @@ class _Episode:
 
 # The episode of the handler running now on this thread (`run_handler`); None outside one.
 _EPISODE: contextvars.ContextVar[_Episode | None] = contextvars.ContextVar("alk_episode", default=None)
+
+
+def _key(kind: type) -> str:
+    return f"{kind.__module__}.{kind.__qualname__}"
+
+
+def agent_instance(kind: Any, factory: Any) -> Any:
+    """The object a construct handler calls a tool on, from the builder's factory: the steps the agent's entrypoint takes
+    before its session starts, returning the agent, or the agent and the userdata its session is given. The steps run
+    once per episode: a later call builds the class again from the arguments its constructor was given then (they ride
+    in the world's session), so a session the factory opened with the agent's tools service is opened once. Arguments
+    that do not pickle cannot ride: the factory then runs again on each call."""
+    episode = _EPISODE.get()
+    if isinstance(kind, _Constructed) and episode is not None and (held := episode.made.get(_key(kind._kind))):
+        return episode.build(kind._kind, *held)
+    built = settled(factory())
+    if isinstance(built, tuple) and len(built) == 2:
+        built, userdata = built
+        if episode is not None:
+            episode.userdata, episode.used = userdata, True
+    return built
 
 
 class _Constructed:
@@ -1182,9 +1207,9 @@ def _serve_agent(descriptor: int) -> None:
 
 
 def main() -> None:
-    if len(sys.argv) > 1:
+    if _AGENT_SOCKET is not None:
         # The agent's own code runs here as it does in its own process: no address-space cap of ours.
-        _serve_agent(int(sys.argv[1]))
+        _serve_agent(_AGENT_SOCKET)
     else:
         _limit_memory()
     while (request := _receive()) is not None:
@@ -1234,22 +1259,29 @@ def _reply(answer: dict[str, Any], call: dict[str, Any], db: _Db) -> None:
         _send({"raised": _raised(exc)})
 
 
-if __name__ == "__main__":
-    # Run as `-c` with nothing on disk visible: the parent hands world_door's (stdlib-only) source in.
-    from types import ModuleType
+# An agent's child is given only its socket's descriptor (`fi.alk.harness.handler_child`); a world's, world_door's source.
+_AGENT_SOCKET = int(sys.argv[1]) if __name__ == "__main__" and len(sys.argv) > 1 and sys.argv[1].isdigit() else None
 
-    _door = ModuleType("world_door")
-    sys.modules["world_door"] = _door
-    exec(compile(sys.argv[1], "world_door.py", "exec"), _door.__dict__)  # noqa: S102 - the kit's own module
-    from world_door import (  # noqa: E402
-        AGENT,
-        is_committed,
-        is_pre_run,
-        is_read,
-        logged_as,
-        named_alike,
-        row_arguments,
-        same_write,
-    )
+
+if __name__ == "__main__":
+    if _AGENT_SOCKET is None:
+        # Run as `-c` with nothing on disk visible: the parent hands world_door's (stdlib-only) source in. An agent's
+        # child runs handlers, never the checks that read the action log, so it goes without: world_door does not
+        # import on the oldest Pythons an agent may use.
+        from types import ModuleType
+
+        _door = ModuleType("world_door")
+        sys.modules["world_door"] = _door
+        exec(compile(sys.argv[1], "world_door.py", "exec"), _door.__dict__)  # noqa: S102 - the kit's own module
+        from world_door import (  # noqa: E402
+            AGENT,
+            is_committed,
+            is_pre_run,
+            is_read,
+            logged_as,
+            named_alike,
+            row_arguments,
+            same_write,
+        )
 
     main()
