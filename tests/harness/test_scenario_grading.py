@@ -1020,10 +1020,157 @@ def test_older_platform_rejecting_scenario_grading_does_not_break_grading_or_rec
     assert len(older_transport.terminal_events()) == 1
 
 
-def test_batch_422_on_scenario_grading_does_not_break_grading_or_receipt(
+def test_scenario_grading_flushes_past_more_than_one_batch_backlog_before_grading() -> None:
+    batch_sizes: list[int] = []
+    seen_during_check: list[tuple[str, dict[str, Any]]] = []
+    harness: entrypoint_tests.Harness | None = None
+
+    class BatchRecordingTransport(entrypoint_tests.FakeTransport):
+        def request(
+            self,
+            method: str,
+            url: str,
+            *,
+            headers: dict[str, str],
+            json_body: dict[str, Any] | None = None,
+            data: bytes | Any | None = None,
+            timeout: float = 30.0,
+        ) -> ob.TransportResponse:
+            if "/events/" in url and method == "POST":
+                body_bytes = data if isinstance(data, (bytes, bytearray)) else b""
+                body = json.loads(body_bytes.decode("utf-8")) if body_bytes else {"events": []}
+                batch_sizes.append(len(body.get("events", [])))
+            return super().request(
+                method,
+                url,
+                headers=headers,
+                json_body=json_body,
+                data=data,
+                timeout=timeout,
+            )
+
+    class BacklogCallRunner(entrypoint_tests.FakeCallRunner):
+        async def run(
+            self, scenario: entrypoint_tests.FakeScenario, runtime: EnvironmentRuntime
+        ) -> hs.CallOutcome:
+            # Queue > EVENTS_MAX_BATCH events ahead of scenario_grading without flushing.
+            for index in range(ob.EVENTS_MAX_BATCH + 25):
+                await self._adapter.log(level="info", message=f"backlog-{index}")
+            return await super().run(scenario, runtime)
+
+    transport = BatchRecordingTransport()
+
+    def check(_world: Any, _calls: Any) -> None:
+        seen_during_check.extend(
+            (record["type"], record["payload"])
+            for record in transport.event_records
+            if record["type"] == "scenario_grading"
+        )
+
+    scenario = entrypoint_tests.FakeScenario(
+        "backlog-trial__t1",
+        "platform-backlog-trial__t1",
+        [scheduler_tests.FakeSubGoal("holds", check)],
+    )
+    harness = entrypoint_tests._build_harness(scenarios=[scenario])
+    harness.deps = he.HostedEntrypointDeps(
+        **{
+            **harness.deps.__dict__,
+            "build_transport": lambda: transport,
+            "build_call_runner": lambda adapter, _ctx: BacklogCallRunner(adapter),
+        }
+    )
+
+    exit_code = entrypoint_tests._run(harness)
+
+    assert exit_code == he.EXIT_OK
+    assert seen_during_check == [("scenario_grading", {"scenario_key": "backlog-trial__t1"})]
+    assert all(1 <= size <= ob.EVENTS_MAX_BATCH for size in batch_sizes)
+    assert any(size == ob.EVENTS_MAX_BATCH for size in batch_sizes)
+    assert transport.receipts[("job-1", "backlog-trial__t1")]["status"] == "passed"
+
+
+def test_scenario_grading_backlog_flush_stops_cleanly_on_non_progressing_error(
     tmp_path: Path,
 ) -> None:
-    class Rejecting422Transport(entrypoint_tests.FakeTransport):
+    attempts = {"posts": 0}
+
+    class FailingEventsTransport(entrypoint_tests.FakeTransport):
+        def request(
+            self,
+            method: str,
+            url: str,
+            *,
+            headers: dict[str, str],
+            json_body: dict[str, Any] | None = None,
+            data: bytes | Any | None = None,
+            timeout: float = 30.0,
+        ) -> ob.TransportResponse:
+            if "/events/" in url and method == "POST":
+                attempts["posts"] += 1
+                return ob.TransportResponse(
+                    500,
+                    {"error": "server_error", "message": "down", "retryable": True},
+                    {},
+                )
+            return super().request(
+                method,
+                url,
+                headers=headers,
+                json_body=json_body,
+                data=data,
+                timeout=timeout,
+            )
+
+    transport = FailingEventsTransport()
+    capabilities = entrypoint_tests._capabilities()
+    channel_state = ob.ChannelState()
+    retry_policy = ob.RetryPolicy(max_attempts=1)
+    spool = ob.OutboundSpool(tmp_path / "spool", "events", sequenced=True)
+    adapter = he.OutboundAdapter(
+        capabilities,
+        events_spool=spool,
+        events_client=ob.EventsClient(
+            capabilities,
+            spool,
+            transport,
+            retry_policy=retry_policy,
+            sleep=lambda _s: None,
+            channel_state=channel_state,
+        ),
+        results_client=ob.ResultsClient(
+            capabilities,
+            transport,
+            retry_policy=retry_policy,
+            sleep=lambda _s: None,
+            channel_state=channel_state,
+        ),
+        artifacts_client=ob.ArtifactsClient(
+            capabilities,
+            transport,
+            retry_policy=retry_policy,
+            sleep=lambda _s: None,
+            channel_state=channel_state,
+        ),
+        channel_state=channel_state,
+    )
+
+    async def run() -> None:
+        for index in range(ob.EVENTS_MAX_BATCH + 10):
+            await adapter.log(level="info", message=f"queued-{index}")
+        await adapter.scenario_grading(scenario_key="stalled-net__t1")
+
+    asyncio.run(run())
+    assert attempts["posts"] == 1
+
+
+@pytest.mark.parametrize("status_code", [422, 400])
+def test_batch_4xx_on_scenario_grading_preserves_grading_receipt_and_terminal_delivery(
+    status_code: int,
+) -> None:
+    rejected_batches = {"count": 0}
+
+    class RejectingBatchTransport(entrypoint_tests.FakeTransport):
         def request(
             self,
             method: str,
@@ -1040,8 +1187,9 @@ def test_batch_422_on_scenario_grading_does_not_break_grading_or_receipt(
                 and isinstance(data, (bytes, bytearray))
                 and b'"type":"scenario_grading"' in bytes(data)
             ):
+                rejected_batches["count"] += 1
                 return ob.TransportResponse(
-                    422,
+                    status_code,
                     {
                         "error": "event_type_unknown",
                         "message": "unknown event type: scenario_grading",
@@ -1058,49 +1206,238 @@ def test_batch_422_on_scenario_grading_does_not_break_grading_or_receipt(
                 timeout=timeout,
             )
 
-    transport = Rejecting422Transport()
-    adapter = entrypoint_tests._build_adapter(transport)
+    transport = RejectingBatchTransport()
     graded = {"called": False}
 
     def check(_world: Any, _calls: Any) -> None:
         graded["called"] = True
 
-    async def run_trial() -> hs.RunResult:
-        runtime = EnvironmentRuntime(
-            runtime_id="rt-422",
-            world_index=0,
-            bundle_digest="sha256:" + "e" * 64,
-            state=RuntimeState.READY,
-        )
-        pool = _single_world_pool(runtime, outbound=adapter, tmp_path=tmp_path)
-        await pool.start()
-        try:
-            runner = scheduler_tests.FakeCallRunner(
-                {"s1": scheduler_tests._call_outcome(calls=(hs.Call(name="x", arguments={}),))}
+    harness = entrypoint_tests._build_harness(
+        scenarios=[
+            entrypoint_tests.FakeScenario(
+                "compat-422",
+                "platform-compat-422",
+                [scheduler_tests.FakeSubGoal("holds", check)],
             )
-            scheduler = hs.HostedScheduler(
-                pool=pool,
-                world_factory=scheduler_tests.FakeWorldFactory(),
-                call_runner=runner,
-                outbound=adapter,
-                job_seed=1,
-            )
-            return await scheduler.run(
-                [
-                    scheduler_tests.FakeScenario(
-                        "s1",
-                        "id-1",
-                        sub_goals=[scheduler_tests.FakeSubGoal("holds", check)],
-                    )
-                ]
-            )
-        finally:
-            await pool.close()
+        ]
+    )
+    harness.deps = he.HostedEntrypointDeps(
+        **{
+            **harness.deps.__dict__,
+            "build_transport": lambda: transport,
+        }
+    )
 
-    result = asyncio.run(run_trial())
+    exit_code = entrypoint_tests._run(harness)
+
+    assert exit_code == he.EXIT_OK
+    assert rejected_batches["count"] == 1
     assert graded["called"] is True
-    assert result.receipts[0].status == "passed"
-    assert transport.receipts[("job-1", "s1")]["status"] == "passed"
+    assert transport.receipts[("job-1", "compat-422")]["status"] == "passed"
+    assert len(transport.terminal_events()) == 1
+    assert transport.terminal_events()[0]["payload"]["stage"] == "completed"
+    assert any(
+        record["type"] == "log"
+        and "event_type_unknown" in record["payload"]["message"]
+        for record in transport.event_records
+    )
+    assert any(
+        b'"type":"scenario_grading"' in payload
+        for payload in transport.artifacts.values()
+    )
+    assert len(transport.manifests) == 1
+
+
+def test_batch_422_on_mixed_batch_drops_only_scenario_grading_and_delivers_other_events(
+    tmp_path: Path,
+) -> None:
+    delivered_batches: list[list[tuple[int, str]]] = []
+
+    class MixedBatch422Transport:
+        def request(
+            self,
+            method: str,
+            url: str,
+            *,
+            headers: dict[str, str],
+            json_body: dict[str, Any] | None = None,
+            data: bytes | Any | None = None,
+            timeout: float = 30.0,
+        ) -> ob.TransportResponse:
+            del method, url, headers, json_body, timeout
+            body = json.loads(bytes(data).decode("utf-8"))
+            events = body["events"]
+            if any(event["type"] == "scenario_grading" for event in events):
+                return ob.TransportResponse(
+                    422,
+                    {
+                        "error": "event_type_unknown",
+                        "message": "unknown event type: scenario_grading",
+                        "retryable": False,
+                    },
+                    {},
+                )
+            delivered_batches.append([(event["sequence"], event["type"]) for event in events])
+            watermark = max(event["sequence"] for event in events)
+            return ob.TransportResponse(
+                200,
+                {"acked_through_sequence": watermark, "rejected": []},
+                {},
+            )
+
+    capabilities = entrypoint_tests._capabilities()
+    builder = capabilities.event_builder()
+    spool = ob.OutboundSpool(tmp_path / "spool", "events", sequenced=True)
+    now = datetime(2026, 12, 4, 12, 0, 0, tzinfo=timezone.utc)
+    spool.append(
+        builder(
+            event_id="event_1",
+            emitted_at=now,
+            stage=he.HarnessStage.RUNNING,
+            type=ob.OutboundEventType.SCENARIO_STARTED,
+            payload={"scenario_key": "s1", "world_index": 0, "scenario_attempt": 1},
+        )
+    )
+    spool.append(
+        builder(
+            event_id="event_2",
+            emitted_at=now,
+            stage=he.HarnessStage.RUNNING,
+            type=ob.OutboundEventType.SCENARIO_GRADING,
+            payload={"scenario_key": "s1"},
+        )
+    )
+    spool.append(
+        builder(
+            event_id="event_3",
+            emitted_at=now,
+            stage=he.HarnessStage.COMPLETED,
+            type=ob.OutboundEventType.TERMINAL,
+            payload={
+                "stage": "completed",
+                "reason": None,
+                "failure": None,
+                "scenario_counts": {"passed": 1, "failed": 0, "errored": 0, "skipped": 0},
+            },
+        )
+    )
+    client = ob.EventsClient(
+        capabilities,
+        spool,
+        MixedBatch422Transport(),
+        retry_policy=ob.RetryPolicy(max_attempts=1),
+        sleep=lambda _s: None,
+    )
+
+    result = client.flush()
+
+    assert result.error is None
+    assert result.delivered_count == 2
+    assert result.acked_through_sequence == 3
+    assert [entry["sequence"] for entry in result.rejected] == [2]
+    assert result.rejected[0]["code"] == "event_type_unknown"
+    assert [record.sequence for record in result.dropped_records] == [2]
+    assert delivered_batches == [[(1, "scenario_started"), (3, "terminal")]]
+    assert spool.watermark() == 3
+    assert spool.pending_since_watermark() == []
+
+
+def test_batch_409_does_not_drop_scenario_grading(tmp_path: Path) -> None:
+    class Conflict409Transport:
+        def request(self, *args: Any, **kwargs: Any) -> ob.TransportResponse:
+            del args, kwargs
+            return ob.TransportResponse(
+                409,
+                {
+                    "error": "attempt_superseded",
+                    "message": "higher attempt registered",
+                    "retryable": False,
+                },
+                {},
+            )
+
+    capabilities = entrypoint_tests._capabilities()
+    builder = capabilities.event_builder()
+    spool = ob.OutboundSpool(tmp_path / "spool", "events", sequenced=True)
+    spool.append(
+        builder(
+            event_id="event_1",
+            emitted_at=datetime(2026, 12, 4, 12, 0, 0, tzinfo=timezone.utc),
+            stage=he.HarnessStage.RUNNING,
+            type=ob.OutboundEventType.SCENARIO_GRADING,
+            payload={"scenario_key": "s1"},
+        )
+    )
+    client = ob.EventsClient(
+        capabilities,
+        spool,
+        Conflict409Transport(),
+        retry_policy=ob.RetryPolicy(max_attempts=1),
+        sleep=lambda _s: None,
+    )
+
+    result = client.flush()
+
+    assert result.error is not None
+    assert result.error.status_code == 409
+    assert result.dropped_records == []
+    assert [record.sequence for record in spool.pending_since_watermark()] == [1]
+
+
+def test_batch_422_with_unrelated_failing_event_preserves_other_event_and_returns_error(
+    tmp_path: Path,
+) -> None:
+    requests_seen: list[list[int]] = []
+
+    class Always422Transport:
+        def request(self, *args: Any, **kwargs: Any) -> ob.TransportResponse:
+            del args
+            body = json.loads(bytes(kwargs["data"]).decode("utf-8"))
+            requests_seen.append([event["sequence"] for event in body["events"]])
+            return ob.TransportResponse(
+                422,
+                {"error": "validation_error", "message": "bad batch", "retryable": False},
+                {},
+            )
+
+    capabilities = entrypoint_tests._capabilities()
+    builder = capabilities.event_builder()
+    spool = ob.OutboundSpool(tmp_path / "spool", "events", sequenced=True)
+    now = datetime(2026, 12, 4, 12, 0, 0, tzinfo=timezone.utc)
+    spool.append(
+        builder(
+            event_id="event_1",
+            emitted_at=now,
+            stage=he.HarnessStage.RUNNING,
+            type=ob.OutboundEventType.LOG,
+            payload={"level": "info", "message": "keep-me"},
+        )
+    )
+    spool.append(
+        builder(
+            event_id="event_2",
+            emitted_at=now,
+            stage=he.HarnessStage.RUNNING,
+            type=ob.OutboundEventType.SCENARIO_GRADING,
+            payload={"scenario_key": "s1"},
+        )
+    )
+    client = ob.EventsClient(
+        capabilities,
+        spool,
+        Always422Transport(),
+        retry_policy=ob.RetryPolicy(max_attempts=1),
+        sleep=lambda _s: None,
+    )
+
+    result = client.flush()
+
+    assert requests_seen == [[1, 2], [1]]
+    assert result.error is not None
+    assert result.error.status_code == 422
+    assert [record.sequence for record in result.dropped_records] == [2]
+    assert [record.sequence for record in spool.pending_since_watermark()] == [1]
+    assert spool.watermark() == 0
 
 
 def test_scheduler_continues_grading_when_scenario_grading_emit_raises() -> None:

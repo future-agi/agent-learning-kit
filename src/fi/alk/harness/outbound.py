@@ -2235,6 +2235,24 @@ _EVENTS_BATCH_PREFIX = (
     b'{"schema_version":"' + EVENT_SCHEMA_VERSION.encode("utf-8") + b'","events":['
 )
 _EVENTS_BATCH_SUFFIX = b"]}"
+_BEST_EFFORT_UNSUPPORTED_EVENT_TYPES = frozenset(
+    {OutboundEventType.SCENARIO_GRADING.value}
+)
+
+
+def _spooled_event_metadata(record: SpooledRecord) -> tuple[str | None, str | None]:
+    try:
+        decoded = json.loads(record.body.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None, None
+    if not isinstance(decoded, dict):
+        return None, None
+    event_id = decoded.get("event_id")
+    event_type = decoded.get("type")
+    return (
+        event_id if isinstance(event_id, str) else None,
+        event_type if isinstance(event_type, str) else None,
+    )
 
 
 def _encode_events_batch(records: list[SpooledRecord]) -> bytes:
@@ -2323,9 +2341,11 @@ class EventsClient:
                 error=None,
             )
 
+        dropped_best_effort: list[SpooledRecord] = []
+        rejected_best_effort: list[dict[str, Any]] = []
         response: TransportResponse | None = None
         error: ChannelError | None = None
-        while True:
+        while batch:
             body_bytes = _encode_events_batch(batch)
             headers = {
                 **self._capabilities.auth_headers(),
@@ -2363,11 +2383,70 @@ class EventsClient:
                 )
                 batch = batch[: len(batch) // 2]
                 continue
+            if (
+                error is not None
+                and error.outcome is ChannelOutcome.PERMANENT_ITEM
+                and error.status_code in (400, 422)
+            ):
+                unsupported: list[tuple[SpooledRecord, str | None]] = []
+                remaining: list[SpooledRecord] = []
+                for record in batch:
+                    event_id, event_type = _spooled_event_metadata(record)
+                    if (
+                        record.sequence is not None
+                        and event_type in _BEST_EFFORT_UNSUPPORTED_EVENT_TYPES
+                    ):
+                        unsupported.append((record, event_id))
+                    else:
+                        remaining.append(record)
+                if unsupported:
+                    self._spool.drop_many(
+                        [
+                            record.sequence
+                            for record, _ in unsupported
+                            if record.sequence is not None
+                        ]
+                    )
+                    for record, event_id in unsupported:
+                        dropped_best_effort.append(record)
+                        rejected_best_effort.append(
+                            {
+                                "event_id": event_id or "",
+                                "sequence": record.sequence,
+                                "code": error.code,
+                                "message": error.message,
+                            }
+                        )
+                    logger.warning(
+                        "events flush: HTTP %s (%s) on batch with unsupported best-effort "
+                        "event(s) %s -- dropping those records and retrying %d remaining",
+                        error.status_code,
+                        error.code,
+                        [record.sequence for record, _ in unsupported],
+                        len(remaining),
+                    )
+                    batch = remaining
+                    error = None
+                    response = None
+                    continue
             break
+
+        if not batch and dropped_best_effort:
+            return EventsFlushResult(
+                delivered_count=0,
+                acked_through_sequence=self._spool.watermark(),
+                rejected=rejected_best_effort,
+                error=None,
+                dropped_records=dropped_best_effort,
+            )
 
         if error is not None or response is None:
             return EventsFlushResult(
-                delivered_count=0, acked_through_sequence=None, rejected=[], error=error
+                delivered_count=0,
+                acked_through_sequence=None,
+                rejected=rejected_best_effort,
+                error=error,
+                dropped_records=dropped_best_effort,
             )
 
         # N2/N3: the ack body is untrusted platform input, defensively parsed -- a wrong type or a
@@ -2408,9 +2487,10 @@ class EventsClient:
             return EventsFlushResult(
                 delivered_count=0,
                 acked_through_sequence=self._spool.watermark(),
-                rejected=[],
+                rejected=rejected_best_effort,
                 error=None,
                 ack_missing=True,
+                dropped_records=dropped_best_effort,
             )
 
         # N1: filter rejected[] to sequences the guest ACTUALLY sent in this batch, before doing
@@ -2465,10 +2545,10 @@ class EventsClient:
             return EventsFlushResult(
                 delivered_count=0,
                 acked_through_sequence=self._spool.watermark(),
-                rejected=[],
+                rejected=rejected_best_effort,
                 error=None,
                 ack_out_of_range=True,
-                dropped_records=dropped_records,
+                dropped_records=dropped_best_effort + dropped_records,
             )
 
         delivered_count = sum(
@@ -2481,9 +2561,9 @@ class EventsClient:
         return EventsFlushResult(
             delivered_count=delivered_count,
             acked_through_sequence=acked_through,
-            rejected=valid_rejected,
+            rejected=rejected_best_effort + valid_rejected,
             error=None,
-            dropped_records=dropped_records,
+            dropped_records=dropped_best_effort + dropped_records,
         )
 
 

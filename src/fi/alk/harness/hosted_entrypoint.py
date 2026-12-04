@@ -1462,9 +1462,9 @@ class OutboundAdapter:
         stage: HarnessStage,
         type_: ob.OutboundEventType,
         payload: dict[str, Any],
-    ) -> None:
+    ) -> int | None:
         if self.is_fenced:
-            return  # "stop emitting" -- no event of any type once fenced.
+            return None  # "stop emitting" -- no event of any type once fenced.
         if self._terminal_emitted:
             # `_bounded_close()` runs after the terminal is spooled -- an in-flight reconcile
             # inside it can still call back into world_unhealthy/log. v1.3's "terminal ... exactly
@@ -1478,7 +1478,7 @@ class OutboundAdapter:
                 type_.value,
                 stage.value,
             )
-            return
+            return None
         event_id = f"event_{uuid.uuid4().hex}"
         record = self._event_builder(
             event_id=event_id,
@@ -1491,6 +1491,7 @@ class OutboundAdapter:
         if type_ is ob.OutboundEventType.TERMINAL:
             self._terminal_sequence = spooled.sequence
         self._current_stage = stage
+        return spooled.sequence
 
     async def _aemit_event(
         self,
@@ -1498,10 +1499,10 @@ class OutboundAdapter:
         stage: HarnessStage,
         type_: ob.OutboundEventType,
         payload: dict[str, Any],
-    ) -> None:
+    ) -> int | None:
         # the spool append fsyncs the file AND its directory -- routed off the event loop so
         # it never stalls every other concurrently-running scenario at W>1.
-        await asyncio.to_thread(
+        return await asyncio.to_thread(
             self._emit_event, stage=stage, type_=type_, payload=payload
         )
 
@@ -1584,13 +1585,42 @@ class OutboundAdapter:
         # wait knows it is in flight.
         await self.aflush_events()
 
+    def _pending_sequences(self, *, max_sequence: int | None = None) -> frozenset[int]:
+        return frozenset(
+            record.sequence
+            for record in self._spool.pending_since_watermark()
+            if record.sequence is not None
+            and (max_sequence is None or record.sequence <= max_sequence)
+        )
+
+    async def _aflush_events_through(
+        self, target_sequence: int | None, *, deadline: float | None = None
+    ) -> None:
+        while not self.is_fenced:
+            before = await asyncio.to_thread(
+                self._pending_sequences, max_sequence=target_sequence
+            )
+            if not before:
+                break
+            await self.aflush_events(deadline=deadline)
+            if self.is_fenced:
+                break
+            after = await asyncio.to_thread(
+                self._pending_sequences, max_sequence=target_sequence
+            )
+            if not after or (before & after) == before:
+                break
+            if deadline is not None and time.monotonic() >= deadline:
+                break
+
     async def scenario_grading(self, *, scenario_key: str) -> None:
-        await self._aemit_event(
+        sequence = await self._aemit_event(
             stage=HarnessStage.RUNNING,
             type_=ob.OutboundEventType.SCENARIO_GRADING,
             payload={"scenario_key": scenario_key},
         )
-        await self.aflush_events()
+        if sequence is not None:
+            await self._aflush_events_through(sequence)
 
     async def call_connected(self, *, scenario_key: str, provider_call_id: str) -> None:
         await self._aemit_event(
@@ -2067,15 +2097,7 @@ class OutboundAdapter:
         bounded loop as `drain()` (a backlog bigger than one `EVENTS_MAX_BATCH` must not
         strand the terminal), stopping short of the manifest push -- that still belongs after
         skipped receipts, not here. Returns whether a fence was observed."""
-        while True:
-            before = self._spool.watermark()
-            await self.aflush_events(deadline=deadline)
-            if self.is_fenced or not self._spool.pending_since_watermark():
-                break
-            if self._spool.watermark() == before or (
-                deadline is not None and time.monotonic() >= deadline
-            ):
-                break
+        await self._aflush_events_through(None, deadline=deadline)
         return self.is_fenced
 
     async def drain(self, *, complete: bool, deadline: float | None = None) -> bool:
@@ -2092,15 +2114,7 @@ class OutboundAdapter:
         until the spool is actually empty, a fence is observed, a flush makes no further progress,
         or the deadline is gone -- whichever comes first.
         """
-        while True:
-            before = self._spool.watermark()
-            await self.aflush_events(deadline=deadline)
-            if self.is_fenced or not self._spool.pending_since_watermark():
-                break
-            if self._spool.watermark() == before or (
-                deadline is not None and time.monotonic() >= deadline
-            ):
-                break
+        await self._aflush_events_through(None, deadline=deadline)
         await self.push_manifest(complete=complete, deadline=deadline)
         return self.is_fenced
 
