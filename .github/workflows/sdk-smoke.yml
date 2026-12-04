@@ -52,6 +52,7 @@ jobs:
         run: >-
           python -m pip install . pytest
           -r examples/harness/langgraph_support/requirements.txt
+          'traceai-langchain==0.2.1'
       - name: Run the reference on its pins, failing if it skips
         shell: bash
         run: |
@@ -178,6 +179,46 @@ jobs:
             -k pinned_libraries | tee pytest.out
           ! grep -q "skipped" pytest.out
 
+  kit-browser-chromium:
+    # The kit's browser against a real Chromium: the hosted image's build, from the Playwright
+    # release Dockerfile.hosted pins, installed for this job only. Its start, its sites and its
+    # relay are tried only here.
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install the kit, and Playwright at the hosted image's pin with its Chromium
+        shell: bash
+        run: |
+          set -euo pipefail
+          PLAYWRIGHT_VERSION=$(sed -n 's/^ARG PLAYWRIGHT_VERSION=//p' Dockerfile.hosted)
+          test -n "$PLAYWRIGHT_VERSION"
+          websockets=$(python -c "import tomllib; print(next(p['version'] for p in tomllib.load(open('uv.lock', 'rb'))['package'] if p['name'] == 'websockets'))")
+          python -m pip install . pytest "websockets==$websockets" "playwright==$PLAYWRIGHT_VERSION"
+          PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/ms-playwright" python -m playwright install --with-deps --no-shell chromium
+          chrome=$(find "$RUNNER_TEMP/ms-playwright" -path '*/chrome-linux*/chrome' -type f | head -n 1)
+          test -n "$chrome"
+          echo "ALK_CHROMIUM=$chrome" >> "$GITHUB_ENV"
+          "$chrome" --version
+      - name: Run the real-Chromium tests, failing if they skip
+        shell: bash
+        run: |
+          set -o pipefail
+          python -m pytest -q -rs tests/harness/test_kit_browser_chromium.py | tee chromium.out
+          ! grep -q "skipped" chromium.out
+      - name: Show how each browser that failed to start began its output
+        if: failure()
+        shell: bash
+        # The error quotes the end of the browser's output; the reason is at its start.
+        run: |
+          find /tmp/pytest-of-"$(id -un)" -name browser.log -size +0 2>/dev/null | head -n 5 | while read -r log; do
+            echo "== $log"; head -n 60 "$log"
+          done
+
   clean-install:
     # Install, doctor, the local simulation and the suites that need their own SDK versions. The
     # long test run is kit-tests: this job takes 1 to 4 of its 15 minutes.
@@ -225,6 +266,8 @@ jobs:
         run: >-
           python -m pip install '.[livekit]' pytest pytest-asyncio 'hypothesis>=6.140'
           'livekit-agents==1.8.3'
+          'livekit-plugins-anthropic==1.8.3'
+          'anthropic>=0.41,<1'
           'livekit-plugins-cartesia==1.8.3'
           'livekit-plugins-deepgram==1.8.3'
           'livekit-plugins-elevenlabs==1.8.3'
@@ -324,6 +367,8 @@ jobs:
         run: >-
           python -m pip install '.[livekit,documents]' pytest pytest-asyncio 'hypothesis>=6.140'
           'livekit-agents==1.8.3'
+          'livekit-plugins-anthropic==1.8.3'
+          'anthropic>=0.41,<1'
           'livekit-plugins-cartesia==1.8.3'
           'livekit-plugins-deepgram==1.8.3'
           'livekit-plugins-elevenlabs==1.8.3'
@@ -358,6 +403,7 @@ jobs:
           tests/test_retell_evidence.py
           tests/test_retell_webcall_bridge.py
           tests/harness/test_process_runtime.py
+          tests/harness/test_provider_import.py
           tests/harness/test_multi_agent_compatibility_references.py
           tests/harness/test_source_folder.py
           tests/test_harness_sandbox_server.py
@@ -373,8 +419,11 @@ jobs:
           tests/harness/test_http_completed_events.py
           tests/harness/test_http_native_response.py
           tests/harness/test_http_sse_stream.py
+          tests/harness/test_kit_browser.py
+          tests/harness/test_kit_browser_runtime.py
           tests/test_harness_secrets.py
           tests/test_evals_openai_instrumentor.py
+          tests/test_cloud_engine_history_roles.py
           tests/test_live_mcp_worker_errors.py
           tests/harness/test_grade.py
           tests/harness/test_vertex_gemini_backend.py
@@ -423,6 +472,7 @@ jobs:
           tests/harness/test_observability.py
           tests/harness/test_scenario_source_provision_agent.py
           tests/harness/test_outbound.py
+          tests/harness/test_artifact_masking.py
           tests/harness/test_contract_writer.py
           tests/harness/test_framework_detection.py
           tests/harness/test_framework_support.py
@@ -435,6 +485,7 @@ jobs:
           tests/harness/test_google_adk_reference.py
           tests/harness/test_http_streamed_tool_calls.py
           tests/harness/test_livekit_reference.py
+          tests/harness/test_livekit_claude_reference.py
           tests/harness/test_python_source_codecs.py
           tests/harness/test_executor_completed_counts.py
           tests/harness/test_deep_agents_reference.py
@@ -470,11 +521,12 @@ jobs:
           tests/test_environment_inputs.py
           tests/test_environment_source_transport.py
           tests/episode
-      - name: Run the LiveKit reference on the version it pins, failing if it skips
+      - name: Run the LiveKit references on the version they pin, failing if any skips
         if: matrix.dependencies == 'minimum-livekit'
-        # This row installs livekit-agents 1.8.3, the reference's pin. The newest row has no
-        # livekit extra, so the tests that import the example skip there.
+        # This row installs livekit-agents 1.8.3 and its plugins, the references' pins. The
+        # newest row has no livekit extra, so the tests that import an example skip there.
         shell: bash
         run: |
-          python -m pytest -q -rs tests/harness/test_livekit_reference.py | tee livekit.out
+          python -m pytest -q -rs tests/harness/test_livekit_reference.py \
+            tests/harness/test_livekit_claude_reference.py | tee livekit.out
           ! grep -q "skipped" livekit.out

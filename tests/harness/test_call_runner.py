@@ -35,6 +35,7 @@ from fi.alk.harness.hosted_scheduler import CallAborted, CallOutcome
 from fi.alk.harness.job import (
     AgentConnection,
     ExecutionMode,
+    FailureDomain,
     HarnessJob,
     ProviderExecutionMode,
     RepositorySource,
@@ -1454,6 +1455,150 @@ def test_provider_import_calls_runtime_clone_instead_of_source_target(
 
     definition = captured["spec"].environment.config["agent_definition"]
     assert definition["target"]["assistant_id"] == "cloned-assistant"
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        {},
+        {"provider_target_id": "source-assistant"},
+        {
+            "provider_target_id": "other-source",
+            "provider_import_source_target_id": "other-source",
+        },
+    ],
+    ids=["rebuilt-without-clone", "source-as-clone", "recorded-source-as-clone"],
+)
+def test_provider_import_without_its_clone_never_calls_the_source_target(
+    tmp_path: Path, metadata: dict[str, Any]
+) -> None:
+    _job_obj, context = _context(
+        tmp_path=tmp_path,
+        connector="vapi",
+        mode=ProviderExecutionMode.PROVIDER_IMPORT,
+        config={
+            cr.LIVEKIT_URL_CONFIG_KEY: "wss://custom.livekit.cloud",
+            "assistant_id": "source-assistant",
+        },
+        secrets={**_ALL_SECRETS, "VAPI_API_KEY": "provider-key"},
+    )
+    _write_scenario_doc(context.bundle_dir, scenario_key="provider-import-call")
+    placed: list[Any] = []
+
+    async def place_call(spec):
+        placed.append(spec)
+        return _report()
+
+    runner = cr.CallRunnerImpl(FakeAdapter(), context, place_call=place_call)
+    with pytest.raises(CallAborted, match="provider_clone_unavailable"):
+        _run(
+            runner,
+            _FakeScenario("provider-import-call"),
+            _runtime(metadata=metadata),
+        )
+
+    assert placed == []
+
+
+_BUNDLE_TARGET_SPECS = {
+    "provider_import": {
+        "type": "vapi",
+        "source_target_id": "source-assistant",
+        "public_capability": "tools",
+    },
+    "provider_lifecycle": {"type": "vapi", "public_capability": "tools"},
+}
+
+
+def _write_bundle_target(bundle_dir: Path, key: str) -> None:
+    (bundle_dir / "manifest.json").write_text(
+        json.dumps({"metadata": {key: _BUNDLE_TARGET_SPECS[key]}}),
+        encoding="utf-8",
+    )
+
+
+@pytest.mark.parametrize("mode", [None, ProviderExecutionMode.CONNECT_ONLY])
+@pytest.mark.parametrize("key", sorted(_BUNDLE_TARGET_SPECS))
+def test_a_bundle_that_provisions_its_target_calls_the_clone_in_any_job_mode(
+    tmp_path: Path, key: str, mode: ProviderExecutionMode | None
+) -> None:
+    # A release bundle declares its target whatever mode the job was submitted in.
+    _job_obj, context = _context(
+        tmp_path=tmp_path,
+        connector="vapi",
+        mode=mode,
+        config={
+            cr.LIVEKIT_URL_CONFIG_KEY: "wss://custom.livekit.cloud",
+            "assistant_id": "source-assistant",
+        },
+        secrets={**_ALL_SECRETS, "VAPI_API_KEY": "provider-key"},
+    )
+    _write_bundle_target(context.bundle_dir, key)
+    _write_scenario_doc(context.bundle_dir, scenario_key="provider-import-call")
+    placed: list[Any] = []
+
+    async def place_call(spec):
+        placed.append(spec)
+        return _report()
+
+    runner = cr.CallRunnerImpl(FakeAdapter(), context, place_call=place_call)
+    with pytest.raises(CallAborted, match="provider_clone_unavailable"):
+        _run(runner, _FakeScenario("provider-import-call"), _runtime())
+    assert placed == []
+
+    _run(
+        cr.CallRunnerImpl(FakeAdapter(), context, place_call=place_call),
+        _FakeScenario("provider-import-call"),
+        _runtime(metadata={"provider_target_id": "cloned-assistant"}),
+    )
+
+    definition = placed[0].environment.config["agent_definition"]
+    assert definition["target"]["assistant_id"] == "cloned-assistant"
+
+
+@pytest.mark.parametrize(
+    ("connector", "target_key"), [("vapi", "assistant_id"), ("retell", "agent_id")]
+)
+def test_a_phone_dial_on_a_bundle_that_imports_its_target_dials_the_number(
+    tmp_path: Path, connector: str, target_key: str
+) -> None:
+    # A phone dial reaches the number, so a world with no clone still places it.
+    _job_obj, context = _context(
+        tmp_path=tmp_path,
+        connector=connector,
+        mode=ProviderExecutionMode.CONNECT_ONLY,
+        config={
+            "phone_number": "+14155551234",
+            "target_system_prompt": "You help callers book appointments.",
+            target_key: "source-assistant",
+        },
+        secrets={"VAPI_API_KEY": "test-vapi", "RETELL_API_KEY": "test-retell"},
+        simulator_secrets={
+            "LIVEKIT_URL": "wss://platform-livekit.example",
+            "LIVEKIT_API_KEY": "platform-livekit-key",
+            "LIVEKIT_API_SECRET": "platform-livekit-secret",
+            "DEEPGRAM_API_KEY": "platform-deepgram-key",
+            "GEMINI_API_KEY": "platform-gemini-key",
+            "SIP_OUTBOUND_TRUNK_ID": "trunk-platform",
+            "SIP_OUTBOUND_FROM_NUMBER": "+14155550000",
+        },
+    )
+    _write_bundle_target(context.bundle_dir, "provider_import")
+    _write_scenario_doc(context.bundle_dir, scenario_key="phone-call")
+    placed: list[Any] = []
+
+    async def place_call(spec):
+        placed.append(spec)
+        return _report()
+
+    runner = cr.CallRunnerImpl(
+        FakeAdapter(), context, place_call=place_call, environ={}
+    )
+    _run(runner, _FakeScenario("phone-call"), _runtime())
+
+    transport = placed[0].environment.config["agent_definition"]["transport"]
+    assert transport["kind"] == "sip_outbound"
+    assert transport["sip_call_to"] == "+14155551234"
 
 
 def test_scenario_attempt_counter_increments_per_scenario_key_across_retries(
@@ -4337,7 +4482,7 @@ def test_a_record_one_participant_touched_is_not_shared() -> None:
 
 def test_write_comes_from_contract_effects_and_unknown_is_null() -> None:
     log = [
-        {**_row("issue_refund", "order_lookup", order_id="1"), "idempotency_key": "seed:h0"},
+        {**_row("issue_refund", order_id="1"), "actor_id": "priya", "idempotency_key": "t:priya:h0"},
         _row("issue_refund", "order_lookup", order_id="1"),
         _row("list_refunds", "refund", order_id="1"),
         _row("unknown_tool", "refund", order_id="1"),
@@ -4980,17 +5125,21 @@ def test_a_voice_trial_whose_in_process_tool_ran_past_a_door_that_went_down_miss
     assert "1 of the agent's calls ran without the world's door recording them" in outcome.missing_evidence["tool_calls"]
 
 
-def test_each_call_is_paired_with_its_own_row_past_a_door_mark_and_a_row_from_before_the_run(monkeypatch):
+def test_each_call_is_paired_with_its_own_row_past_a_door_mark_and_an_actor_s_row_whatever_key_the_agent_sent(
+    monkeypatch,
+):
     from types import SimpleNamespace
 
     from fi.alk.harness.world_door import EVIDENCE_INCOMPLETE
 
     log = [
-        {"name": "issue_refund", "actor_id": "agent", "action_id": "seed", "idempotency_key": "t:agent:h0",
+        {"name": "issue_refund", "actor_id": "priya", "action_id": "seed", "idempotency_key": "t:priya:h0",
          "outcome": "committed"},
         {"name": "issue_refund", "actor_id": "agent", "action_id": "mark", "refusal_code": EVIDENCE_INCOMPLETE,
          "outcome": "unrecorded"},
-        {"name": "issue_refund", "actor_id": "agent", "action_id": "a1", "outcome": "committed"},
+        # The agent's own key, shaped like a pre-run one: still the agent's row.
+        {"name": "issue_refund", "actor_id": "agent", "action_id": "a1", "idempotency_key": "r:h1",
+         "outcome": "committed"},
         {"name": "issue_refund", "actor_id": "agent", "action_id": "a2", "outcome": "refused"},
     ]
     monkeypatch.setattr(cr, "_find_postgres_endpoint", lambda runtime: SimpleNamespace(address="dsn"))
@@ -5010,6 +5159,211 @@ def test_a_retry_whose_flag_is_true_where_the_first_had_1_is_another_write():
         _logged("issue_refund", {"order": 7, "notify": True}),
     ]
     assert duplicate_commits(log) == []
+
+
+class _Refunds:
+    """A world that commits every refund it is asked for, and keeps who each call it ran was from."""
+
+    def __init__(self) -> None:
+        self.ran: list[str] = []
+
+    def run(self, call):
+        from fi.alk.harness.world_door import Executed
+
+        self.ran.append(call.actor)
+        return Executed(200, {"refund": 1})
+
+
+def _refund_door(**options: Any):
+    """A door on that world, its log kept in memory: two actors may refund, and the manager may approve too."""
+    from fi.alk.harness.world_door import DictRoster, MemoryLog, WorldDoor
+
+    log = MemoryLog()
+    roster = DictRoster(
+        {
+            "manager": {"permitted_actions": ["orders.refund", "orders.approve"], "on_behalf_of": None},
+            "priya": {"permitted_actions": ["orders.refund"], "on_behalf_of": None},
+        }
+    )
+    return WorldDoor(_Refunds(), log, roster, **options), log
+
+
+def test_an_agent_key_shaped_like_a_pre_run_key_is_still_graded_as_the_agent_s_write():
+    from fi.alk.harness.actor_dispatch import ActorDispatcher
+    from fi.alk.harness.call_runner import duplicate_commits, trial_state_changes
+    from fi.alk.harness.world.handler_child import committed_writes, repeated_commits
+    from fi.alk.harness.world_door import ToolCall, is_pre_run
+
+    class _Log:
+        def __init__(self, rows):
+            self.rows = rows
+
+        def events(self, actor_id=None, outcome=None):
+            return [
+                row
+                for row in self.rows
+                if (actor_id is None or (row.get("actor_id") or "agent") == actor_id)
+                and (outcome is None or row.get("outcome") == outcome)
+            ]
+
+    door, log = _refund_door(
+        faults=lambda: [{"action": "orders.refund", "mode": "timeout_after_commit", "on_call": 1, "delay_seconds": 0}],
+    )
+    # The agent sends its own Idempotency-Key: each of these ends in `:h` and a number, and each is new, so all commit.
+    for key in ("x:h3", "r:h1", "r:h2"):
+        door.enter(ToolCall(action="orders.refund", name="refund", arguments={"order": 7}, key=key))
+    # A pre-run session's message: an actor's row under the history key the dispatcher gives it.
+    door.enter(ToolCall(action="orders.refund", name="refund", arguments={"order": 7}, actor="manager", key="t:manager:h1"))
+    rows = log.rows()
+    agent = [row for row in rows if row["actor_id"] == "agent"]
+    [history] = [row for row in rows if row["actor_id"] == "manager"]
+    assert [row["outcome"] for row in agent] == ["committed"] * 3 and agent[0]["error"] == "response_lost"
+    assert history["outcome"] == "committed" and is_pre_run(history)
+    assert not any(is_pre_run(row) for row in agent)
+
+    # The check helpers see both later commits as repeats, and every write the agent made.
+    world = _Log(rows)
+    assert [one["later_action_id"] for one in repeated_commits(world)] == [row["action_id"] for row in agent[1:]]
+    assert [one["action_id"] for one in committed_writes(world)] == [row["action_id"] for row in agent]
+    # The scenario's duplicate rule finds both retries after the lost answer.
+    assert [one["repeat_action_id"] for one in duplicate_commits(rows)] == [row["action_id"] for row in agent[1:]]
+    # The agent's line counts all three; the pre-run message is the trial's starting point, on no one's line.
+    changes = trial_state_changes(rows, {})
+    assert [one["who"] for one in changes] == ["agent"] and changes[0]["committed"] == 3
+    # Actors' triggers see every agent row and never the pre-run one.
+    assert [row["action_id"] for row in ActorDispatcher._agent_rows(rows)] == [row["action_id"] for row in agent]
+
+
+def test_an_approval_the_agent_asked_for_under_a_key_shaped_like_a_pre_run_key_is_on_the_approvals_line():
+    from fi.alk.harness.call_runner import approvals
+    from fi.alk.harness.world_door import ToolCall
+
+    door, log = _refund_door()
+    asked = door.enter(
+        ToolCall(action="orders.request_approval", name="request_approval", arguments={"order": 7}, key="r:h1")
+    )
+    # The manager answers the agent's request.
+    door.enter(
+        ToolCall(
+            action="orders.approve",
+            name="approve",
+            arguments={"order": 7},
+            actor="manager",
+            key="t:manager:0",
+            parent=asked.action_id,
+        )
+    )
+
+    [line] = approvals(log.rows())
+    assert line["request"]["action_id"] == asked.action_id
+    assert (line["decision"]["by"], line["decision"]["outcome"]) == ("manager", "committed")
+
+
+def test_a_record_the_agent_named_under_a_key_shaped_like_a_pre_run_key_is_shared_with_the_actor_on_it():
+    from fi.alk.harness.world_door import ToolCall
+
+    door, log = _refund_door()
+    door.enter(ToolCall(action="orders.refund", name="refund", arguments={"order_id": "1042"}, key="r:h1"))
+    door.enter(
+        ToolCall(action="orders.refund", name="refund", arguments={"order_id": "1042"}, actor="manager", key="t:manager:0")
+    )
+
+    [record] = cr.trial_shared_record_fields(log.rows(), _RETURNS_TOOLS, _KEYS)["shared_records"]
+    assert record["key"] == "order_id=1042"
+    assert [one["who"] for one in record["actions"]] == ["agent", "manager"]
+
+
+def test_an_actor_sees_the_agent_s_row_under_a_key_shaped_like_a_pre_run_key_and_never_another_actor_s_history():
+    from fi.alk.harness.actor_dispatch import ActorDispatcher
+    from fi.alk.harness.actors import Actor
+    from fi.alk.harness.world_door import ToolCall
+
+    async def act(*_args, **_kwargs):
+        return {}
+
+    door, log = _refund_door()
+    refund = {"action": "orders.refund", "name": "refund", "arguments": {"order": 7}}
+    door.enter(ToolCall(**refund, key="r:h1"))
+    # Priya's pre-run message, under the history key the dispatcher gives it, then a message of hers in the run.
+    door.enter(ToolCall(**refund, actor="priya", key="t:priya:h1"))
+    door.enter(ToolCall(**refund, actor="priya", key="t:priya:0"))
+    agent, history, later = log.rows()
+    assert [row["actor_id"] for row in (agent, history, later)] == ["agent", "priya", "priya"]
+    dispatcher = ActorDispatcher({}, [], act=act, trial_id="t", read_log=log.rows, seed="t")
+    manager = Actor(id="manager", name="Mia", permitted_actions=["orders.refund"])
+
+    assert dispatcher._sees(manager, agent)
+    # Another actor's pre-run message stays hidden; the same actor's message in the run is seen.
+    assert not dispatcher._sees(manager, history)
+    assert dispatcher._sees(manager, later)
+
+
+def test_an_agent_request_naming_an_actor_under_that_actor_s_history_key_is_logged_as_the_agent_s_own(
+    tmp_path, monkeypatch
+):
+    import http.client
+
+    from fi.alk.harness import tool_trace_proxy as proxy
+    from fi.alk.harness.actor_dispatch import ActorDispatcher
+    from fi.alk.harness.world_door import is_pre_run
+
+    door, log = _refund_door()
+    monkeypatch.setattr(proxy, "_door", lambda: door)
+    monkeypatch.setattr(proxy, "WORKER_CHANNELS_FILE", "")
+    monkeypatch.setattr(proxy, "ACTIONS_FILE", str(tmp_path / "actions.json"))
+    monkeypatch.setattr(proxy, "READ_ACTIONS", [])
+    statuses: list[int] = []
+
+    def post(headers: dict[str, str]) -> None:
+        # The request as the proxy's handler reads it: its headers parsed as the HTTP server parses them.
+        body = json.dumps({"order": 7}).encode()
+        sent = {"Content-Type": "application/json", "Content-Length": str(len(body)), **headers}
+        handler = object.__new__(proxy.Handler)
+        handler.headers = http.client.parse_headers(
+            io.BytesIO("".join(f"{name}: {value}\r\n" for name, value in sent.items()).encode() + b"\r\n")
+        )
+        handler.rfile = io.BytesIO(body)
+        handler.path, handler.command = "/orders/refund", "POST"
+        handler.wfile = io.BytesIO()
+        handler.send_response = statuses.append
+        handler.send_header = lambda *_args: None
+        handler.end_headers = lambda: None
+        handler._enter()
+
+    post({"X-ALK-Actor": "priya", "Idempotency-Key": "t:priya:h1"})
+    post({"Idempotency-Key": "t:priya:h1"})
+    refused, committed = log.rows()
+
+    assert statuses == [403, 200]
+    # Naming an actor it cannot prove it is: refused before the world saw it, and logged as the agent's.
+    assert (refused["actor_id"], refused["outcome"], refused["refusal_code"]) == ("agent", "refused", "identity_conflict")
+    assert door.executor.ran == ["agent"]
+    # Under that actor's own history key, the agent's call is the agent's: no row it makes is from before the run.
+    assert (committed["actor_id"], committed["idempotency_key"], committed["outcome"]) == (
+        "agent",
+        "t:priya:h1",
+        "committed",
+    )
+    assert not any(is_pre_run(row) for row in (refused, committed))
+    assert ActorDispatcher._agent_rows(log.rows()) == [refused, committed]
+
+
+@pytest.mark.parametrize(
+    "actor, key, pre_run",
+    [
+        ("priya", "t:priya:h1", True),
+        ("h", "t:h:h12", True),
+        ("agent", "r:h1", False),
+        (None, "r:h1", False),
+        ("agent", "t:priya:h1", False),
+        ("priya", "t:hr_manager:h1", False),
+    ],
+)
+def test_only_an_actor_s_row_under_its_own_history_key_is_from_before_the_run(actor, key, pre_run):
+    from fi.alk.harness.world_door import is_pre_run
+
+    # The agent picks its own key, so no key it sends makes its row history; nor does another actor's key.
+    assert is_pre_run({"actor_id": actor, "idempotency_key": key}) is pre_run
 
 
 def test_a_voice_trial_writes_a_fault_named_by_its_tool_as_that_tool_s_route_action(tmp_path, monkeypatch) -> None:
@@ -5967,3 +6321,161 @@ def test_a_voice_call_with_no_binding_still_falls_back_to_the_providers_calls(tm
 
     assert [call.name for call in outcome.calls] == ["find_orders"]
     assert outcome.tool_capture_failed is False
+
+
+# --- Text rehearsal: asked for by the job only --------------------------------------------------
+
+
+def _voice_params(tmp_path: Path, simulator_config: dict[str, Any]) -> dict[str, Any]:
+    spec = cr._build_spec(
+        run_id="r1",
+        room_name="room",
+        agent_name="agent-w0",
+        doc={
+            "instruction": "Book a ride.",
+            "persona": {"name": "Noor", "gender": "female"},
+        },
+        livekit_url="wss://example.livekit.cloud",
+        call_timeout_seconds=60.0,
+        run_seconds=60.0,
+        recordings_root=tmp_path,
+        simulator_config=simulator_config,
+        environ={"DEEPGRAM_API_KEY": "dg"},
+    )
+    return dict(spec.environment.config["params"])
+
+
+def test_a_job_asking_for_text_rehearsal_reaches_the_call_and_no_other_job_changes(
+    tmp_path: Path,
+) -> None:
+    from fi.simulate.environments.voice import _filter_hosted_voice_params
+    from fi.simulate.voice import run_voice_simulation
+
+    spoken = _voice_params(tmp_path, {})
+    other = _voice_params(tmp_path, {"run_mode": "audio"})
+    rehearsed = _voice_params(tmp_path, {"run_mode": "text_rehearsal"})
+
+    assert "text_rehearsal" not in spoken
+    assert other == spoken
+    assert rehearsed == {**spoken, "record_audio": False, "text_rehearsal": True}
+    # The voice environment keeps only what the voice run takes; this one must get through.
+    assert (
+        _filter_hosted_voice_params(rehearsed, run_voice_simulation)["text_rehearsal"]
+        is True
+    )
+
+
+@pytest.mark.parametrize(
+    "run_mode, did",
+    [(None, None), ("text_rehearsal", "text_rehearsal"), ("text_rehearsal", None)],
+)
+def test_a_text_rehearsal_call_sends_its_mode_and_no_speed_figure(
+    tmp_path: Path, monkeypatch, run_mode, did
+) -> None:
+    config = dict(_ALL_CONFIG)
+    if run_mode:
+        config["run_mode"] = run_mode
+    _job_obj, context = _context(tmp_path=tmp_path, config=config)
+    _write_scenario_doc(
+        context.bundle_dir, scenario_key="k1", instruction="Book a table."
+    )
+    reported = {"provider": "livekit", "latency": {"e2e_ms": 900}}
+    monkeypatch.setattr(cr, "_target_metrics", lambda _case: dict(reported))
+
+    async def place_call(spec):
+        # The engine says the mode only when the call ran in it (not when refused before dialling).
+        return _report(
+            result_metadata={
+                "stop_reason": "simulator_end_call",
+                **({"mode": did} if did else {}),
+            }
+        )
+
+    outcome = _run(
+        cr.CallRunnerImpl(FakeAdapter(), context, place_call=place_call),
+        _FakeScenario("k1"),
+        _runtime(metadata={"livekit_agent_name": "agent-w0"}),
+    )
+
+    assert outcome.mode == did
+    assert outcome.target_metrics == (None if run_mode else reported)
+
+
+class _UsageSeen:
+    def __init__(self) -> None:
+        self.recorded: list[dict[str, Any]] = []
+
+    def check(self, action: str) -> None:
+        pass
+
+    def record(self, **facts: Any) -> None:
+        self.recorded.append(facts)
+
+
+@pytest.mark.parametrize(
+    "code, refused",
+    [
+        ("text_rehearsal_no_reply", False),
+        ("text_rehearsal_unsupported_transport", True),
+        ("text_rehearsal_call_actors_unsupported", True),
+    ],
+)
+def test_a_text_rehearsal_ending_keeps_its_code_and_a_refused_one_places_no_call(
+    tmp_path: Path, code: str, refused: bool
+) -> None:
+    _job_obj, context = _context(
+        tmp_path=tmp_path, config={**_ALL_CONFIG, "run_mode": "text_rehearsal"}
+    )
+    usage = _UsageSeen()
+    context = replace(context, usage_reporter=usage)
+    _write_scenario_doc(context.bundle_dir, scenario_key="k1")
+
+    async def place_call(spec):
+        return _report(
+            case_status=CaseStatus.FAILED,
+            failure=SimulationFailure(
+                stage=FailureStage.PREPARING if refused else FailureStage.RUNNING,
+                code=code,
+                message="What was seen, and what to check.",
+                details={"caller_lines_sent": "2"},
+            ),
+        )
+
+    aborted = _run_expect_abort(
+        cr.CallRunnerImpl(FakeAdapter(), context, place_call=place_call),
+        _FakeScenario("k1"),
+        _runtime(metadata={"livekit_agent_name": "agent-w0"}),
+    )
+
+    assert aborted.code == code
+    assert str(aborted) == "What was seen, and what to check."
+    assert (aborted.partial is None) is refused
+    assert [one["failure_domain"] for one in usage.recorded] == (
+        [] if refused else [FailureDomain.ENVIRONMENT]
+    )
+
+
+def test_a_caller_line_that_was_not_sent_is_our_call_failure(tmp_path: Path) -> None:
+    _job_obj, context = _context(
+        tmp_path=tmp_path, config={**_ALL_CONFIG, "run_mode": "text_rehearsal"}
+    )
+    _write_scenario_doc(context.bundle_dir, scenario_key="k1")
+
+    async def place_call(spec):
+        return _report(
+            case_status=CaseStatus.FAILED,
+            failure=SimulationFailure(
+                stage=FailureStage.RUNNING,
+                code="text_rehearsal_line_not_sent",
+                message="A line could not be sent (caller_line:RuntimeError).",
+            ),
+        )
+
+    aborted = _run_expect_abort(
+        cr.CallRunnerImpl(FakeAdapter(), context, place_call=place_call),
+        _FakeScenario("k1"),
+        _runtime(metadata={"livekit_agent_name": "agent-w0"}),
+    )
+
+    assert aborted.code == "call_failed"
+    assert "caller_line:RuntimeError" in str(aborted)

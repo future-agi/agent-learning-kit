@@ -63,6 +63,8 @@ PROOFS = "proofs.json"
 # The platform creates a suite's scenario records from this, exactly as the guest's provision
 # request would describe them (`scenario_source._presented`), without re-deriving the mapping.
 PROVISION = "provision.json"
+# The suite's train/test split, decided once at the suite root (`suite_splits`).
+SPLITS = "splits.json"
 SCENARIOS = "scenarios"
 SUB_GOALS = "sub_goals.json"
 
@@ -1689,7 +1691,9 @@ def seal_suite_release(
     metadata: Mapping[str, JsonValue] | None = None,
     postgres_dsn: str | None = None,
 ) -> SuiteReleaseV1:
-    """Prove every scenario against the environment, then write `proofs.json` and `suite.json`.
+    """Prove every scenario against the environment, then write `proofs.json`, `splits.json` and
+    `suite.json`. A re-seal keeps every split `splits.json` already holds; a derived suite (with
+    `parent_root`) carries its parent's unchanged (`suite_splits.sealed_splits`).
 
     `scenarios` defaults to every folder under `scenarios/`, keyed by its own `scenario_key`, all
     with `origin`. A derived suite passes its entries explicitly. With `postgres_dsn` (a role that
@@ -1751,6 +1755,9 @@ def seal_suite_release(
         raise ReleaseError("suite_check_files_invalid", "; ".join(drift))
     _check_rule_coverage(root, profile, loaded)
     _check_simulator_prompt(root)
+    from .suite_splits import sealed_splits
+
+    splits = sealed_splits(root, name, loaded, parent[0] if parent else None)
     (root / PROOFS).unlink(missing_ok=True)
     proofs = _prove_all(root, environment_root, policy, profile, loaded)
     if not postgres_dsn and any(
@@ -1782,6 +1789,8 @@ def seal_suite_release(
     )
     from .scenario_source import _presented
 
+    if splits is not None:
+        (root / SPLITS).write_bytes(splits)
     (root / PROVISION).write_text(
         json.dumps(
             {
@@ -1842,6 +1851,11 @@ def load_suite_release(root: str | Path) -> SuiteReleaseV1:
     _verify_files(root, SUITE_MANIFEST, suite.files)
     _check_digest(suite, "suite_digest_mismatch")
     _check_suite_contents(root, suite.scenarios, parent=None)
+    from .suite_splits import read_splits
+
+    # The split may name scenarios the suite no longer has: a split is kept once decided. A
+    # release sealed before splits has no file and still loads.
+    read_splits(root)
     proofs = _read_json(root / PROOFS, "suite_release_invalid")
     if proofs.get("environment") != suite.environment.digest or set(
         proofs.get("scenarios") or {}
@@ -2149,9 +2163,11 @@ def _code_agent_process(
     binding's `agent_tools` must be one the door stands in front of: a tool it cannot route would
     run its own body against the customer's systems, so the agent is refused instead."""
     from .bundle_author_v2 import (
+        ROUTE_START_FORMS,
         BundleAuthorError,
         in_process_door_bindings,
         resolve_environment_plan,
+        route_start_refusal,
         run_bound_script_as_module,
     )
 
@@ -2206,11 +2222,38 @@ def _code_agent_process(
             "these tools of the agent can't be routed to the world, so they would run their own "
             f"code against your systems: {', '.join(unrouted)}",
         )
+    run_command = run_bound_script_as_module(
+        control.run_command, bound, control.environment
+    )
+    # Only a start compose reads to the end is run: a module started by its file
+    # path runs as `__main__`, out of the door's reach, and a start it can't read may
+    # do that or keep the door's hook from loading. The files it loads are compared
+    # with the bound modules' files in the source, so a bound module's file imported
+    # under another name is refused too.
+    refusal = route_start_refusal(
+        run_command,
+        bound,
+        control.environment,
+        source=source,
+        working_directory=control.working_directory,
+        subfolder=getattr(getattr(job, "source", None), "subfolder", None),
+    )
+    if refusal:
+        names = ", ".join(sorted(item["name"] for item in bound))
+        raise ReleaseError(
+            "compose_agent_tools_unbound",
+            "these tools of the agent can't be routed to the world, because "
+            f"{refusal}, so they would run their own code against your systems: "
+            f"{names}. Start the agent with {ROUTE_START_FORMS}",
+        )
     environment = {
         **control.environment,
         "ALK_WORLD_DOOR_URL": f"{{{{{WORLD_MCP_CAPABILITY.upper()}_URL}}}}",
         "ALK_WORLD_DOOR_ROUTE": "mcp",
         "ALK_WORLD_DOOR_BINDINGS": json.dumps(bound, sort_keys=True),
+        # The door writes this once it is in place; the runner waits for it before
+        # the first turn.
+        "ALK_WORLD_DOOR_MARK": "{{WORLD_DIR}}/world-door.installed",
     }
     framework = str(code_agent.get("framework") or "").strip()
     if framework:
@@ -2218,9 +2261,7 @@ def _code_agent_process(
     control = control.model_copy(
         update={
             "environment": environment,
-            "run_command": run_bound_script_as_module(
-                control.run_command, bound, control.environment
-            ),
+            "run_command": run_command,
             "depends_on": [WORLD_MCP],
         }
     )

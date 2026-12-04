@@ -4406,6 +4406,193 @@ def test_a_world_check_that_cannot_fail_is_named(tmp_path):
     assert blind(survived) == ["hollow"]
 
 
+_MUTATION_CHECKS = {
+    "real": "def check(world):\n    return None if world.state()['items'] else 'no items'\n",
+    "hollow": "def check(world):\n    return None\n",
+}
+
+
+def _mutation_world(tmp_path, **saved):
+    """A small synthetic world, saved where the mutation test restores its damaged copies."""
+    from fi.alk.harness.world.runtime import GeneratedWorld
+    from fi.alk.harness.world.snapshot import save
+
+    world = GeneratedWorld(":memory:")
+    world.connection.executescript(
+        "CREATE TABLE items (id TEXT); INSERT INTO items VALUES ('a');"
+    )
+    world.connection.commit()
+    world.handlers["add"] = (
+        "def handle(args, db):\n"
+        "    db.execute('INSERT INTO items (id) VALUES (?)', [args['id']])\n"
+        "    return 'added'\n"
+    )
+    save(world, tmp_path, sequences=[{"name": "x", "calls": []}], **saved)
+    world.close()
+    return tmp_path
+
+
+def _child_verdict(source, world):
+    """What the two mutation checks would say, without running their code: `real` reads the
+    items, `hollow` reads nothing."""
+    from fi.alk.harness.world.handler_child import AuthoredOutcome
+
+    return AuthoredOutcome("no items" not in source or bool(world.state().get("items")))
+
+
+def test_damaged_copies_of_an_isolated_world_run_their_checks_in_the_child(
+    tmp_path, monkeypatch
+):
+    """A designed world's checks are model-written and run in the isolated child. The copies the
+    mutation test damages are restored from a snapshot whose manifest may not say so; they must
+    still run every check there, never in this process."""
+    from fi.alk.harness import checks
+    from fi.alk.harness.world import handler_host
+    from fi.alk.harness.world import tools as world_tools
+    from fi.alk.harness.world.mutate import EMPTIED, SILENCED
+    from fi.alk.harness.world.snapshot import read_manifest
+
+    root = _mutation_world(tmp_path)
+    # Saved as the mutation copy used to be: nothing in the manifest says it is isolated.
+    assert read_manifest(root)["tool_implementation"] == "synthetic"
+
+    in_child = []
+
+    def child(source, world, *, kind, name, mode, **_rest):
+        in_child.append((kind, mode, world.isolated))
+        return _child_verdict(source, world)
+
+    def in_process(*_args, **_kwargs):
+        raise AssertionError("a check of an isolated world ran in process")
+
+    monkeypatch.setenv("ALK_HANDLER_ISOLATION", "process")
+    monkeypatch.setattr(handler_host, "run_authored", child)
+    monkeypatch.setattr(checks, "evaluate_authored", in_process)
+
+    blinded, survived = world_tools._blind_checks(
+        root, dict(_MUTATION_CHECKS), isolated=True
+    )
+
+    assert blinded == ["hollow"]
+    assert set(survived) == {EMPTIED, SILENCED}
+    # Both checks on each of the two damaged copies, every one in the child on an isolated copy.
+    assert in_child == [("world-check", "process", True)] * 4
+
+
+def test_damaged_copies_of_a_world_bound_to_agent_code_still_run_in_process(
+    tmp_path, monkeypatch
+):
+    """A synthetic or source-bound world is not isolated, and its damaged copies are not made
+    so: they run the checks in process as before."""
+    from fi.alk.harness import checks
+    from fi.alk.harness.world import handler_host
+    from fi.alk.harness.world import tools as world_tools
+
+    root = _mutation_world(tmp_path)
+    in_process = []
+    evaluate = checks.evaluate_authored
+
+    def spy(source, world, **kwargs):
+        in_process.append(world.isolated)
+        return evaluate(source, world, **kwargs)
+
+    def child(*_args, **_kwargs):
+        raise AssertionError("a check of a non-isolated world ran in the child")
+
+    monkeypatch.setenv("ALK_HANDLER_ISOLATION", "process")
+    monkeypatch.setattr(handler_host, "run_authored", child)
+    monkeypatch.setattr(checks, "evaluate_authored", spy)
+
+    blinded, _survived = world_tools._blind_checks(
+        root, dict(_MUTATION_CHECKS), isolated=False
+    )
+
+    assert blinded == ["hollow"]
+    assert in_process == [False] * 4
+
+
+@pytest.mark.parametrize(
+    ("implementation", "isolated"), [("environment", True), (None, False)]
+)
+def test_a_world_saved_as_an_environment_restores_isolated(
+    tmp_path, implementation, isolated
+):
+    """Restore reads isolation from `tool_implementation`, so a save that drops it hands back a
+    world that runs its model-written code in process."""
+    from fi.alk.harness.world.snapshot import restore
+
+    again = restore(_mutation_world(tmp_path, implementation=implementation))
+    try:
+        assert again.isolated is isolated
+    finally:
+        again.close()
+
+
+@pytest.mark.parametrize(
+    ("saved_with", "opened_with", "isolated"),
+    [
+        # A hosted design session: the world is designed, its snapshot not yet saved as one.
+        (None, "environment", True),
+        # A designed world reopened without the implementation: isolated from its manifest,
+        # while the mutation copy records none, so only the caller's flag keeps it isolated.
+        ("environment", None, True),
+        # A world bound to agent code: nothing isolated, as before.
+        (None, None, False),
+    ],
+)
+def test_a_designed_worlds_mutation_copy_is_saved_and_checked_isolated(
+    tmp_path, monkeypatch, saved_with, opened_with, isolated
+):
+    """`check_world` on a designed environment's world: the snapshot its mutation test restores
+    from records the session's implementation, and every damaged copy a world check is handed
+    is as isolated as the world being built."""
+    import asyncio
+
+    from fi.alk.harness.world import tools as world_tools
+    from fi.alk.harness.world.snapshot import save
+
+    # The child is never started here: the probe would send the real handlers to it.
+    monkeypatch.delenv("ALK_HANDLER_ISOLATION", raising=False)
+    world, contract = _cart_world()
+    menu = "def check(world):\n    return None if world.state()['menu'] else 'no menu'\n"
+    save(
+        world,
+        tmp_path,
+        sequences=_SEQUENCE,
+        world_checks={"menu": menu},
+        implementation=saved_with,
+    )
+
+    saved_as = []
+    real_save = world_tools.save
+
+    def save_spy(*args, **kwargs):
+        saved_as.append((kwargs.get("notes"), kwargs.get("implementation")))
+        return real_save(*args, **kwargs)
+
+    handed = []
+    real_check = world_tools.run_world_check
+
+    def check_spy(source, checked, **kwargs):
+        handed.append(checked)
+        return real_check(source, checked, **kwargs)
+
+    monkeypatch.setattr(world_tools, "save", save_spy)
+    monkeypatch.setattr(world_tools, "run_world_check", check_spy)
+
+    server, built = world_tools.world_tools(
+        contract, tmp_path, implementation=opened_with
+    )
+    assert built.isolated is isolated
+    tools = {one.name: one.handler for one in server.tools}
+    said = asyncio.run(tools["check_world"]({}))["content"][0]["text"]
+
+    assert ("mutation", opened_with) in saved_as, said
+    copies = [one for one in handed if one is not built]
+    assert copies, said
+    assert all(one.isolated is isolated for one in copies)
+
+
 def test_live_world_checks_are_mutated_in_place_and_fully_restored():
     """A provisioned store already knows how to checkpoint itself; mutation testing must not
     turn it into a generic temporary database that needs a second schema or container."""
@@ -12293,3 +12480,179 @@ def test_a_stored_role_with_odd_spacing_still_matches_a_new_one(tmp_path):
     assert {one.id: one.role for one in load_actors(tmp_path).actors}[
         "ana"
     ] == "Store  manager"
+
+
+# --- Where a reported run links to on the platform ---------------------------------------------
+
+from fi.alk.harness import _links as _platform_links  # noqa: E402
+from fi.alk.harness import platform as _link_platform  # noqa: E402
+from fi.alk.harness import sandbox_server as _link_sandbox_server  # noqa: E402
+
+_LINK_AGENT = "3f2b8c1e-9d4a-4e7b-8c6f-1a2b3c4d5e6f"
+_LINK_OVERVIEW = f"/dashboard/agents/connected/{_LINK_AGENT}/overview"
+
+
+class _LinkRecording:
+    def __init__(self, provision=None, start=None):
+        self.provision_answer = provision or {}
+        self.start_answer = start or {}
+        self.provisioned = 0
+        self.started = 0
+
+    def provision(self, name, personas, modality="text"):
+        self.provisioned += 1
+        return {"run_test_id": "rt-1", **self.provision_answer}
+
+    def start(self, run_test_id, scenario_ids=None, **_selectors):
+        self.started += 1
+        return {"test_execution_id": f"te-{self.started}", **self.start_answer}
+
+    def batch(self, test_execution_id, count):
+        return {"call_execution_ids": [f"ce-{n}" for n in range(count)]}
+
+    def result(self, call_execution_id, payload):
+        return {"status": "ingested"}
+
+
+def test_platform_link_a_new_run_links_to_the_connected_agent_overview():
+    api = _LinkRecording(provision={"agent_definition_id": _LINK_AGENT})
+
+    reported, _ = _link_platform.begin([], name="s", platform=api)
+
+    assert reported.agent_definition_id == _LINK_AGENT
+    assert reported.url == _LINK_OVERVIEW
+
+
+def test_platform_link_the_platform_link_wins_when_it_is_a_plain_dashboard_path():
+    execution_link = "/dashboard/simulate/environments/env-1/runs/rt-1/te-1"
+    api = _LinkRecording(
+        provision={"agent_definition_id": _LINK_AGENT, "ui_url": _LINK_OVERVIEW},
+        start={"ui_url": execution_link},
+    )
+
+    reported, _ = _link_platform.begin([], name="s", platform=api)
+
+    assert reported.url == execution_link
+
+
+def test_platform_link_an_unsafe_platform_link_is_ignored():
+    for unsafe in (
+        "https://elsewhere.example/dashboard/x",
+        "//elsewhere.example/dashboard/x",
+        "/dashboard/../admin",
+        "/dashboard/x?next=https://elsewhere.example",
+        "/admin/agents",
+        "javascript:alert(1)",
+    ):
+        api = _LinkRecording(
+            provision={"agent_definition_id": _LINK_AGENT}, start={"ui_url": unsafe}
+        )
+        reported, _ = _link_platform.begin([], name="s", platform=api)
+        assert reported.url == _LINK_OVERVIEW, unsafe
+
+
+def test_platform_link_an_agent_id_that_is_not_a_uuid_is_never_put_in_a_link():
+    for bad in ("../../admin", "agent 1", f"{_LINK_AGENT}/../x", ""):
+        assert _platform_links.agent_overview_path(bad) == ""
+    api = _LinkRecording(provision={"agent_definition_id": "../../admin"})
+    reported, _ = _link_platform.begin([], name="s", platform=api)
+    assert reported.url == "/dashboard/simulate/test/rt-1/te-1"
+
+
+def test_platform_link_a_backend_without_an_agent_id_keeps_the_old_link():
+    reported, _ = _link_platform.begin([], name="s", platform=_LinkRecording())
+
+    assert reported.url == "/dashboard/simulate/test/rt-1/te-1"
+
+
+def test_platform_link_a_reused_session_keeps_its_agent_link(tmp_path):
+    api = _LinkRecording(provision={"agent_definition_id": _LINK_AGENT})
+    first = _link_platform.report([], [], name="s", platform=api)
+    _link_platform.remember(tmp_path, first)
+
+    saved = json.loads((tmp_path / "platform.json").read_text(encoding="utf-8"))
+    assert saved["agent_definition_id"] == _LINK_AGENT
+    assert saved["url"] == _LINK_OVERVIEW
+    assert _link_platform.remembered_agent(tmp_path) == _LINK_AGENT
+
+    second = _link_platform.report(
+        [],
+        [],
+        name="s",
+        run_test_id=_link_platform.remembered(tmp_path),
+        agent_definition_id=_link_platform.remembered_agent(tmp_path),
+        platform=api,
+    )
+    assert api.provisioned == 1
+    assert second.test_execution_id == "te-2"
+    assert second.url == _LINK_OVERVIEW
+
+
+def test_platform_link_a_session_saved_before_agent_ids_were_kept_has_none(tmp_path):
+    (tmp_path / "platform.json").write_text(
+        json.dumps({"run_test_id": "rt-1", "test_execution_id": "te-1"}),
+        encoding="utf-8",
+    )
+
+    assert _link_platform.remembered_agent(tmp_path) == ""
+
+
+def _link_simulation_output(run_root):
+    outputs = _link_sandbox_server._stage_outputs(run_root)
+    return next(item for item in outputs if item["kind"] == "simulation")
+
+
+def test_platform_link_the_hosted_card_links_to_the_connected_agent(tmp_path):
+    (tmp_path / "platform.json").write_text(
+        json.dumps(
+            {
+                "run_test_id": "11111111-1111-1111-1111-111111111111",
+                "test_execution_id": "22222222-2222-2222-2222-222222222222",
+                "agent_definition_id": _LINK_AGENT,
+                "url": "https://untrusted.example/ignored",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    card = _link_simulation_output(tmp_path)
+
+    assert card["id"] == "simulation"
+    assert card["data"]["url"] == _LINK_OVERVIEW
+    assert card["summary"] == "Open the connected agent on the platform"
+    assert "untrusted.example" not in json.dumps(card)
+
+
+def test_platform_link_the_hosted_card_refuses_an_agent_id_that_is_not_a_uuid(tmp_path):
+    (tmp_path / "platform.json").write_text(
+        json.dumps(
+            {
+                "run_test_id": "11111111-1111-1111-1111-111111111111",
+                "test_execution_id": "22222222-2222-2222-2222-222222222222",
+                "agent_definition_id": "../../admin",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    card = _link_simulation_output(tmp_path)
+
+    assert card["data"]["url"] == (
+        "/dashboard/simulate/test/11111111-1111-1111-1111-111111111111/"
+        "22222222-2222-2222-2222-222222222222"
+    )
+    assert card["summary"] == "Open this run in the simulation view"
+    assert "admin" not in json.dumps(card)
+
+
+def test_platform_link_an_unsafe_execution_link_keeps_the_provision_link():
+    provision_link = f"/dashboard/agents/connected/{_LINK_AGENT}/environments"
+    api = _LinkRecording(
+        provision={"agent_definition_id": _LINK_AGENT, "ui_url": provision_link},
+        start={"ui_url": "https://elsewhere.example/dashboard/x"},
+    )
+
+    reported, _ = _link_platform.begin([], name="s", platform=api)
+
+    assert reported.ui_url == provision_link
+    assert reported.url == provision_link
